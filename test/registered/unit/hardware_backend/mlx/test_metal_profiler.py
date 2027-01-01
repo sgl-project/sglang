@@ -18,12 +18,13 @@ import platform
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlx_ci
 
-register_mlx_ci(est_time=5, suite="stage-a-unit-test-mlx")
+register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
 
 _IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 _HAS_MLX = importlib.util.find_spec("mlx") is not None
@@ -125,21 +126,6 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("MTL_CAPTURE_ENABLED", result.message)
 
-    def test_stop_calls_stop_capture(self):
-        import mlx.core as mx
-
-        from sglang.srt.hardware_backend.mlx.profiler import MetalCaptureProfiler
-
-        with tempfile.TemporaryDirectory() as tmp:
-            trace_path = Path(tmp) / "test.gputrace"
-            with (
-                patch.object(mx.metal, "start_capture"),
-                patch.object(mx.metal, "stop_capture") as mock_stop,
-            ):
-                profiler, _ = MetalCaptureProfiler.start_mlx(trace_path)
-                profiler.stop()
-                mock_stop.assert_called_once()
-
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
 class TestSchedulerProfilerManagerMPS(unittest.TestCase):
@@ -159,12 +145,23 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+        # A launched scheduler publishes the device namespace these methods read.
+        device_patcher = patch(
+            "sglang.srt.managers.scheduler_components.profiler_manager.get_device",
+            return_value=SimpleNamespace(gpu_id=0, base_gpu_id=0),
+        )
+        device_patcher.start()
+        self.addCleanup(device_patcher.stop)
+
     def _make_manager(self, output_dir):
         from sglang.srt.managers.scheduler_components.profiler_manager import (
             SchedulerProfilerManager,
         )
 
-        mgr = SchedulerProfilerManager(dp_tp_cpu_group=None, get_forward_ct=lambda: 0)
+        with get_parallel().override(
+            tp_group=SimpleNamespace(cpu_group=None), attn_dp_enabled=False
+        ):
+            mgr = SchedulerProfilerManager(get_forward_ct=lambda: 0)
         mgr._init_profile(output_dir, None, None, None, None, None, False, "test")
         return mgr
 

@@ -1,26 +1,32 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import msgspec
 import torch
 
-from sglang.kernels.ops.speculative.gather_spec_extras import gather_spec_extras
+from sglang.kernels.ops.speculative.gather_spec_extras import (
+    gather_seq_lens_and_bonus,
+    gather_spec_extras,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-    from sglang.srt.speculative.eagle_info import EagleDraftInput
     from sglang.srt.speculative.ngram_info import NgramVerifyInput
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 
 def decide_needs_cpu_seq_lens(
@@ -29,8 +35,8 @@ def decide_needs_cpu_seq_lens(
     """Whether FutureMap must publish seq_lens_cpu / sum.
 
     OR over per-backend needs_cpu_seq_lens; force True under TBO (it reads the
-    CPU mirror outside the backend layer to split the batch) or ngram (its
-    USE_FULL_MASK verify path reads the host mirror regardless of backend).
+    CPU mirror outside the backend layer to split the batch) or NGRAM (it
+    needs host lengths even when the attention backend opts out).
     """
     # Local import: keep overlap_utils' module-level deps leaf-only so it stays
     # importable everywhere; spec_info pulls in the spec/schedule_batch graph.
@@ -41,8 +47,8 @@ def decide_needs_cpu_seq_lens(
         return True
     algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
     if algo.is_ngram():
-        # ngram's USE_FULL_MASK verify path reads seq_lens_cpu per req to size
-        # the tree mask, regardless of the attn backend (e.g. Triton opts out).
+        # Full-mask backends use host lengths to size masks. Ascend uses them
+        # to compute the KV lengths for FIA verification.
         return True
     # Skip unset slots (e.g. draft_extend_attn_backend on some spec configs);
     # missing flag -> True so undeclared backends stay on the legacy path.
@@ -59,7 +65,7 @@ def decide_needs_confidence_relay() -> bool:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
     algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    if not algo.is_dspark():
+    if not algo.is_dflash_family():
         return False
     return read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
 
@@ -74,6 +80,20 @@ _is_npu = is_npu()
 _DEBUG_ASSERT = envs.SGLANG_IS_IN_CI.get()
 
 
+def spec_relay_bypass_enabled(
+    spec_algo: SpeculativeAlgorithm | None = None,
+) -> bool:
+    """Whether an unchanged top-k-1 EAGLE batch may keep its relay in place.
+
+    ``spec_algo`` is omitted by the EAGLE-only draft-extend runner.
+    """
+    return (
+        envs.SGLANG_OPT_SPEC_RELAY_IN_PLACE.get()
+        and (get_spec().speculative_eagle_topk or 1) == 1
+        and (spec_algo is None or spec_algo.is_eagle() or spec_algo.is_standalone())
+    )
+
+
 @torch.compile(dynamic=True, disable=_is_npu)
 def _assert_nonneg_and_invalidate(
     values: torch.Tensor, buf: torch.Tensor, indices: torch.Tensor
@@ -84,16 +104,59 @@ def _assert_nonneg_and_invalidate(
     buf[indices] = -1
 
 
-def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
+class FutureRelayBuffers:
+    """Seq-lens / bonus buffers a static verify graph scatters into; captured before
+    the FutureMap exists, which adopts them (SGLANG_OPT_DSV41_DSPARK_POST_FOLD, or a
+    megakernel's DSpark runtime)."""
+
+    def __init__(self, *, req_pool_size: int, device) -> None:
+        self.new_seq_lens = torch.empty(
+            (req_pool_size,), dtype=torch.int64, device=device
+        )
+        self.output_tokens = torch.empty(
+            (req_pool_size,), dtype=torch.int64, device=device
+        )
+        self.adopted = False
+        # The step's accept outputs the graph already scattered: publish / stash of
+        # these very tensors skip their scatter (strong refs, so ids never recycle).
+        self.published_seq_lens: Optional[torch.Tensor] = None
+        self.published_bonus: Optional[torch.Tensor] = None
+
+
+_offered_relay: Optional[FutureRelayBuffers] = None
+
+
+def offer_future_relay_buffers(relay: FutureRelayBuffers) -> None:
+    global _offered_relay
+    _offered_relay = relay
+
+
+def resolve_forward_inputs(
+    batch: ScheduleBatch, future_map: Optional[FutureMap]
+) -> None:
     """Materialize input_ids at forward entry. Two sources:
 
     - Prefill: H2D copy from pinned CPU staging (prefill_input_ids_cpu).
     - Decode/spec_v2: gather from FutureMap (last iter's sampled token).
     """
+    # future_map is None for standalone prefill callers (e.g. the LLaDA-Image
+    # conditioning stage), which have no deferred relay to flush.
+    if future_map is not None and not future_map.takes_deferred_relay(batch):
+        future_map.flush_deferred_relay()
     if batch.prefill_input_ids_cpu is not None:
         prefill_gpu = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
         if batch.mix_running_indices is not None:
-            if batch.enable_overlap and not batch.spec_algorithm.is_none():
+            # Keep mix_running_indices (= the mixed-in running batch's req_pool_indices, freed
+            # after merge_batch) alive on the forward stream until this gather completes.
+            # CPU has no cross-stream reuse hazard (and record_stream rejects CPU tensors).
+            if batch.mix_running_indices.device.type != "cpu":
+                batch.mix_running_indices.record_stream(
+                    torch.get_device_module(batch.device).current_stream()
+                )
+            if (
+                not batch.spec_algorithm.is_none()
+                and get_schedule().launches_before_result
+            ):
                 future_map.resolve_mixed_spec_tails(batch)
             decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
             if _DEBUG_ASSERT:
@@ -114,9 +177,7 @@ def resolve_forward_inputs(batch: ScheduleBatch, future_map: FutureMap) -> None:
                 batch.input_ids, future_map.output_tokens_buf, batch.req_pool_indices
             )
 
-    # Only the overlap path relays spec extras through the future_map; the
-    # synchronous (non-overlap) V2 path installs next_draft_input directly.
-    if batch.enable_overlap and not batch.spec_algorithm.is_none():
+    if future_map is not None and not batch.spec_algorithm.is_none():
         future_map._resolve_spec_extras(batch)
 
 
@@ -144,6 +205,9 @@ class RelayPayload:
     # ngram delays the draft extend (ngram update)
     accept_tokens: Optional[torch.Tensor] = None
     accept_lens: Optional[torch.Tensor] = None
+    # Per-slot metadata; None preserves existing slot state (bonus-only refresh).
+    has_dsa_topk: Optional[bool] = None
+    cuda_graph_compatible: Optional[bool] = None
 
     @classmethod
     def from_ngram(cls, draft_input: NgramVerifyInput) -> RelayPayload:
@@ -156,14 +220,16 @@ class RelayPayload:
         )
 
     @classmethod
-    def from_draft_input(cls, draft_input: EagleDraftInput) -> RelayPayload:
+    def from_draft_input(cls, draft_input: SpecInput) -> RelayPayload:
         return cls(
             bonus_tokens=draft_input.bonus_tokens,
             topk_p=draft_input.topk_p,
             topk_index=draft_input.topk_index,
             hidden_states=draft_input.hidden_states,
-            draft_probs=getattr(draft_input, "draft_probs", None),
+            draft_probs=draft_input.draft_probs,
             dsa_topk_indices=draft_input.dsa_topk_indices,
+            has_dsa_topk=draft_input.dsa_topk_indices is not None,
+            cuda_graph_compatible=draft_input.cuda_graph_compatible,
         )
 
 
@@ -184,7 +250,7 @@ class ConfidenceRelay(msgspec.Struct):
         self.confidence_buf = torch.empty(
             (self.req_pool_size, gamma), dtype=torch.float32, device=self.device
         )
-        if _is_cuda:
+        if _is_cuda or _is_npu:
             depth = CONFIDENCE_RELAY_RING_DEPTH
             self.conf_ring = torch.empty(
                 (depth, self.req_pool_size, gamma),
@@ -199,6 +265,12 @@ class ConfidenceRelay(msgspec.Struct):
     def scatter(self, indices: torch.Tensor, confidence: torch.Tensor) -> None:
         if not self.initialized:
             self._lazy_init(confidence)
+        elif self.copy_done is not None and self.ring_pos > 0:
+            # The last ring copy reads confidence_buf on another stream.
+            last = (self.ring_pos - 1) % CONFIDENCE_RELAY_RING_DEPTH
+            torch.get_device_module(self.device).current_stream().wait_event(
+                self.copy_done[last]
+            )
         self.confidence_buf[indices] = confidence.to(self.confidence_buf.dtype)
 
     def issue_ring_copy(self, *, stream, publish_ready) -> None:
@@ -217,11 +289,7 @@ class ConfidenceRelay(msgspec.Struct):
     ) -> Optional[ResolvedConfidence]:
         if not self.initialized:
             return None
-        draft_input = batch.spec_info
-        if draft_input is None:
-            return None
-        fi = draft_input.future_indices
-        if fi is None or fi.shape[0] == 0:
+        if not batch.forward_mode.is_decode() or batch.req_pool_indices.shape[0] == 0:
             return None
 
         if stream is None or publish_ready is None:
@@ -235,8 +303,7 @@ class ConfidenceRelay(msgspec.Struct):
         if self.ring_pos < CONFIDENCE_RELAY_RING_LAG:
             return None
         slot = (self.ring_pos - CONFIDENCE_RELAY_RING_LAG) % CONFIDENCE_RELAY_RING_DEPTH
-        if not self.copy_done[slot].query():
-            return None
+        self.copy_done[slot].synchronize()
 
         idx_cpu = batch.req_pool_indices_cpu
         return ResolvedConfidence(
@@ -249,6 +316,11 @@ class FutureMap:
     """Always-on pool-indexed relay for cross-iter values. Forward writes via
     publish/stash; next iter reads via resolve_forward_inputs / resolve_seq_lens_cpu.
     """
+
+    _relay: Optional[FutureRelayBuffers] = None
+    _pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+    _bonus_before_publish: bool = False
+    _logged_fused_relay_gather: bool = False
 
     def __init__(
         self,
@@ -285,15 +357,15 @@ class FutureMap:
             self.new_seq_lens_buf = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, device=self.device
             )
-        # Pinned host copy of new_seq_lens_buf + private stream for fwd-prepare
-        # D2H pulls (gated only on publish, off the schedule stream). CUDA-only:
-        # recovers occupancy lost to the WAR barrier (also CUDA-only); other
-        # platforms have no barrier and use the plain .cpu() bootstrap path.
-        if _is_cuda:
+        # CUDA and NPU update the pinned seq-lens mirror after publish
+        # on a private D2H stream, independently of the schedule stream.
+        if _is_cuda or _is_npu:
             self.new_seq_lens_cpu_pinned = torch.empty(
                 (self.req_pool_size,), dtype=torch.int64, pin_memory=True
             )
-            self.fwd_prepare_d2h_stream = torch.get_device_module(self.device).Stream()
+            self.fwd_prepare_d2h_stream = torch.get_device_module(self.device).Stream(
+                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
+            )
         else:
             self.new_seq_lens_cpu_pinned = None
             self.fwd_prepare_d2h_stream = None
@@ -319,6 +391,132 @@ class FutureMap:
             req_pool_size=self.req_pool_size,
             pool=req_to_token_pool,
         )
+        self._slot_cuda_graph_compatible_cpu = torch.ones(
+            (self.req_pool_size,), dtype=torch.bool
+        )
+        self._num_incompatible_slots = 0
+        self._slot_has_dsa_topk_cpu = torch.zeros(
+            (self.req_pool_size,), dtype=torch.bool
+        )
+        self._num_dsa_topk_slots = 0
+
+        self.relay_bypass = spec_relay_bypass_enabled(spec_algo)
+        self._deferred_relay: Optional[tuple[torch.Tensor, RelayPayload, SpecInput]] = (
+            None
+        )
+        self._relay: Optional[FutureRelayBuffers] = None
+        # (req_pool_indices, bonus_tokens) gathered with the committed lengths, taken
+        # by the next _resolve_spec_extras.
+        self._pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        # The last stash left its bonus rows to the forward's in-graph relay, written
+        # before publish_ready: a gather behind that event reads them.
+        self._bonus_before_publish = False
+        self._logged_fused_relay_gather = False
+        if (
+            _offered_relay is not None
+            and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
+        ):
+            self._adopt_relay(_offered_relay)
+
+    def _adopt_relay(self, relay: FutureRelayBuffers) -> None:
+        if _DEBUG_ASSERT:
+            relay.new_seq_lens.fill_(-1)
+            relay.output_tokens.fill_(-1)
+        self.new_seq_lens_buf = relay.new_seq_lens
+        self.output_tokens_buf = relay.output_tokens
+        relay.adopted = True
+        self._relay = relay
+
+    def _update_slot_flags(
+        self,
+        req_pool_indices: torch.Tensor,
+        payload: RelayPayload,
+        indices_cpu: Optional[torch.Tensor] = None,
+    ) -> None:
+        need_cg = payload.cuda_graph_compatible is not None and (
+            not payload.cuda_graph_compatible or self._num_incompatible_slots > 0
+        )
+        need_dsa = payload.has_dsa_topk is not None and (
+            payload.has_dsa_topk or self._num_dsa_topk_slots > 0
+        )
+        if (not need_cg and not need_dsa) or req_pool_indices.shape[0] == 0:
+            return
+        idx_cpu = indices_cpu if indices_cpu is not None else req_pool_indices.cpu()
+        if need_cg:
+            val = payload.cuda_graph_compatible
+            if bool((self._slot_cuda_graph_compatible_cpu[idx_cpu] != val).any()):
+                self._slot_cuda_graph_compatible_cpu[idx_cpu] = val
+                self._num_incompatible_slots = int(
+                    (~self._slot_cuda_graph_compatible_cpu).sum()
+                )
+        if need_dsa:
+            val = payload.has_dsa_topk
+            if bool((self._slot_has_dsa_topk_cpu[idx_cpu] != val).any()):
+                self._slot_has_dsa_topk_cpu[idx_cpu] = val
+                self._num_dsa_topk_slots = int(self._slot_has_dsa_topk_cpu.sum())
+
+    def is_cuda_graph_compatible(self, req_pool_indices_cpu: torch.Tensor) -> bool:
+        if self._num_incompatible_slots == 0 or req_pool_indices_cpu.numel() == 0:
+            return True
+        return bool(self._slot_cuda_graph_compatible_cpu[req_pool_indices_cpu].all())
+
+    def _has_dsa_topk(self, req_pool_indices_cpu: torch.Tensor) -> bool:
+        if self._num_dsa_topk_slots == 0 or req_pool_indices_cpu.numel() == 0:
+            return False
+        return bool(self._slot_has_dsa_topk_cpu[req_pool_indices_cpu].all())
+
+    def defer_relay(
+        self,
+        req_pool_indices: torch.Tensor,
+        payload: RelayPayload,
+        draft_input: SpecInput,
+        *,
+        indices_cpu: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Hold a round's stash until the next batch shows whether it reads the
+        draft input in place; the payload tensors must stay unwritten until then."""
+        self.flush_deferred_relay()
+        self._update_slot_flags(req_pool_indices, payload, indices_cpu)
+        self._deferred_relay = (req_pool_indices, payload, draft_input)
+
+    def relay(
+        self,
+        req_pool_indices: torch.Tensor,
+        payload: RelayPayload,
+        *,
+        draft_input: SpecInput | None,
+        accepted_lengths: torch.Tensor | None,
+        allow_defer: bool = True,
+        indices_cpu: Optional[torch.Tensor] = None,
+    ) -> None:
+        can_defer = (
+            self.relay_bypass and accepted_lengths is not None
+        ) or not get_schedule().launches_before_result
+        if (
+            allow_defer
+            and can_defer
+            and draft_input is not None
+            and req_pool_indices.shape[0] > 0
+        ):
+            self.defer_relay(
+                req_pool_indices, payload, draft_input, indices_cpu=indices_cpu
+            )
+            return
+        self.stash(req_pool_indices, payload, indices_cpu=indices_cpu)
+
+    def takes_deferred_relay(self, batch: ScheduleBatch) -> bool:
+        """The batch is the deferred round's own decode, with its rows unchanged."""
+        relay = self._deferred_relay
+        return (
+            relay is not None
+            and batch.forward_mode.is_decode()
+            and batch.req_pool_indices is relay[0]
+        )
+
+    def flush_deferred_relay(self) -> None:
+        relay, self._deferred_relay = self._deferred_relay, None
+        if relay is not None:
+            self._stash(relay[0], relay[1])
 
     def _maybe_init_forward_bufs(self, payload: RelayPayload) -> None:
         # Local import (see decide_needs_cpu_seq_lens): keep module-level deps leaf.
@@ -404,26 +602,44 @@ class FutureMap:
         )
 
     def _resolve_spec_extras(self, batch: ScheduleBatch) -> None:
+        if not batch.forward_mode.is_decode():
+            return
+        indices = batch.req_pool_indices
+        if indices.shape[0] == 0:
+            return
+        if batch.spec_info is not None and batch.spec_info.is_verify_input():
+            # PP+spec decode already rebuilt EagleVerifyInput from the PP relay table.
+            return
+        if self.takes_deferred_relay(batch):
+            _, payload, relay_draft_input = self._deferred_relay
+            self._deferred_relay = None
+            if batch.spec_info is None:
+                if not self.spec_algo.is_ngram():
+                    relay_draft_input.bonus_tokens = relay_draft_input.bonus_tokens.to(
+                        self.output_tokens_buf.dtype
+                    )
+                batch.spec_info = relay_draft_input
+            else:
+                # Preserve intra-step decode-prep fields built by prepare_for_decode.
+                batch.spec_info.bonus_tokens = payload.bonus_tokens.to(
+                    self.output_tokens_buf.dtype
+                )
+            return
+        self.flush_deferred_relay()
+        draft_input = batch.spec_info
+        if draft_input is None:
+            from sglang.srt.speculative.spec_utils import make_decode_spec_input
+
+            draft_input = make_decode_spec_input(
+                self.spec_algo, self.device, batch.seq_lens
+            )
+            batch.spec_info = draft_input
         if self.spec_algo.is_ngram():
-            draft_input = batch.spec_info
-            if draft_input is None or draft_input.future_indices is None:
-                return
-            indices = draft_input.future_indices
-            if indices.shape[0] == 0:
-                return
             draft_input.accept_tokens = self.accept_tokens_buf[indices].flatten()
             draft_input.accept_lens = self.accept_lens_buf[indices]
             return
-        draft_input: EagleDraftInput = batch.spec_info
-        if draft_input is None:
-            # FIXME(lsyin): only prefill; not compatible with mixed mode
-            return
-        indices = draft_input.future_indices
-        if indices.shape[0] == 0:
-            return
-        # FIXME: indices = batch.req_pool_indices, pinned 2 iters via
-        # record_batch_in_overlap; record_stream here is redundant.
-        indices.record_stream(torch.get_device_module(self.device).current_stream())
+        if indices.device.type != "cpu":
+            indices.record_stream(torch.get_device_module(self.device).current_stream())
         if self.need_topk:
             hidden_states_buf = (
                 self.hidden_states_buf if self.need_hidden_states else None
@@ -443,13 +659,13 @@ class FutureMap:
             draft_input.bonus_tokens = bonus_tokens
             if hidden_states is not None:
                 draft_input.hidden_states = hidden_states
-            if self.draft_probs_buf is not None and draft_input.draft_probs is not None:
+            if self.draft_probs_buf is not None:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
         else:
-            draft_input.bonus_tokens = self.output_tokens_buf[indices]
+            draft_input.bonus_tokens = self._take_bonus_tokens(indices)
         if self.need_hidden_states and not self.need_topk:
             draft_input.hidden_states = self.hidden_states_buf[indices]
-        if draft_input.future_dsa_topk_indices_available:
+        if self._has_dsa_topk(batch.req_pool_indices_cpu):
             assert self.dsa_topk_indices_buf is not None
             draft_input.dsa_topk_indices = self.dsa_topk_indices_buf[indices]
         else:
@@ -459,17 +675,38 @@ class FutureMap:
                 draft_input.bonus_tokens, self.output_tokens_buf, indices
             )
 
-    def stash_bonus_tokens(
-        self, indices: torch.Tensor, bonus_tokens: torch.Tensor
-    ) -> None:
-        """Write only output_tokens_buf rows; for relays carrying no draft
-        extras (stash() would lazy-init the spec bufs from the payload)."""
-        self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
+    def _take_bonus_tokens(self, indices: torch.Tensor) -> torch.Tensor:
+        pregathered, self._pregathered_bonus = self._pregathered_bonus, None
+        if pregathered is None or pregathered[0] is not indices:
+            return self.output_tokens_buf[indices]
+        bonus_tokens = pregathered[1]
+        if bonus_tokens.device.type != "cpu":
+            bonus_tokens.record_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
+        return bonus_tokens
+
+    def _gathers_bonus_with_seq_lens(self, batch: ScheduleBatch) -> bool:
+        """The bonus gather of _resolve_spec_extras can run with the length gather,
+        behind publish_ready: the bonus rows were relayed in the forward's graph, no
+        stash is deferred, and no other extra is read."""
+        return (
+            self._bonus_before_publish
+            and self.publish_ready is not None
+            and self._deferred_relay is None
+            and not self.spec_algo.is_ngram()
+            and not self.need_topk
+            and not self.need_hidden_states
+            and self.dsa_topk_indices_buf is None
+            and get_schedule().launches_before_result
+            and batch.prefill_input_ids_cpu is None
+        )
 
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
         """Late-bind a spec mixed batch's decode tails (overlap): schedule-time
         lengths lag the in-flight step's accept count, so rebuild the tail rows
         from the published committed lengths behind the publish fence."""
+        self.flush_deferred_relay()
         idx = batch.mix_running_indices
         n = int(idx.shape[0])
         if n == 0:
@@ -510,18 +747,21 @@ class FutureMap:
             int(x) for x in fresh_cpu.tolist()
         ]
 
-    def resolve_seq_lens_cpu(self, batch: ScheduleBatch) -> None:
+    def resolve_seq_lens_cpu(
+        self, batch: ScheduleBatch, stream_ordered: bool = False
+    ) -> None:
         # Lazy pull from new_seq_lens_buf for spec_v2 (accept_lens not known to
         # schedule). The CPU mirror is gated by needs_cpu_seq_lens; backends that
         # opt out take the GPU-only path below. A private D2H stream overlaps the copy.
-        draft_input = batch.spec_info
-        if draft_input is None:
+        if not batch.forward_mode.is_decode() or self.spec_algo.is_none():
             return
 
-        fi = draft_input.future_indices
-        if fi is None:
+        indices = batch.req_pool_indices
+        if indices.shape[0] == 0:
             return
-        if self.publish_ready is not None:
+        if self.publish_ready is not None and stream_ordered:
+            self._publish_fresh = False
+        elif self.publish_ready is not None:
             if _DEBUG_ASSERT:
                 # Consume-once: every event wait must be re-armed by a fresh
                 # forward publish; a stale consume means a publish went missing.
@@ -532,7 +772,20 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
-        batch.seq_lens = self.new_seq_lens_buf[fi]
+        self._pregathered_bonus = None
+        if self._gathers_bonus_with_seq_lens(batch):
+            batch.seq_lens, bonus_tokens = gather_seq_lens_and_bonus(
+                indices, self.new_seq_lens_buf, self.output_tokens_buf
+            )
+            self._pregathered_bonus = (indices, bonus_tokens)
+            if not self._logged_fused_relay_gather:
+                self._logged_fused_relay_gather = True
+                logger.info(
+                    "Spec relay: committed lengths and bonus tokens gathered in one "
+                    "launch (first step)."
+                )
+        else:
+            batch.seq_lens = self.new_seq_lens_buf[indices]
 
         if not self.needs_cpu_seq_lens:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
@@ -543,14 +796,18 @@ class FutureMap:
                 # Poison consumed rows: each row must be re-published/seeded
                 # before the next resolve gathers it (safe here: the forward's
                 # re-publish is fenced behind this stream via wait_stream).
-                _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+                _assert_nonneg_and_invalidate(
+                    batch.seq_lens, self.new_seq_lens_buf, indices
+                )
             return
 
         if self.fwd_prepare_d2h_stream is None or self.publish_ready is None:
             batch.seq_lens_cpu = batch.seq_lens.cpu()  # bootstrap / non-CUDA
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
             if _DEBUG_ASSERT:
-                _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+                _assert_nonneg_and_invalidate(
+                    batch.seq_lens, self.new_seq_lens_buf, indices
+                )
             return
 
         # Mechanism: don't sync the schedule stream; gate a private stream on the
@@ -560,24 +817,31 @@ class FutureMap:
             self.new_seq_lens_cpu_pinned.copy_(self.new_seq_lens_buf, non_blocking=True)
         self.fwd_prepare_d2h_stream.synchronize()
 
-        # FIXME: fi == batch.req_pool_indices; unify future_indices and req_pool_indices.
         batch.seq_lens_cpu = self.new_seq_lens_cpu_pinned[batch.req_pool_indices_cpu]
         batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
         if _DEBUG_ASSERT:
             # After the D2H copy completed (synchronize above), so the pinned
             # mirror is not poisoned.
-            _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
+            _assert_nonneg_and_invalidate(
+                batch.seq_lens, self.new_seq_lens_buf, indices
+            )
 
     def publish(
         self,
-        future_indices: torch.Tensor,
+        req_pool_indices: torch.Tensor,
         new_seq_lens: torch.Tensor,
         confidence: Optional[torch.Tensor] = None,
     ) -> None:
-        indices = future_indices
+        indices = req_pool_indices
         if indices.shape[0] == 0:
             return  # DP idle
-        self.new_seq_lens_buf[indices] = new_seq_lens.to(self.new_seq_lens_buf.dtype)
+        relay = self._relay
+        if relay is not None and new_seq_lens is relay.published_seq_lens:
+            relay.published_seq_lens = None
+        else:
+            self.new_seq_lens_buf[indices] = new_seq_lens.to(
+                self.new_seq_lens_buf.dtype
+            )
         publish_confidence = self.needs_confidence_relay and confidence is not None
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
@@ -593,8 +857,19 @@ class FutureMap:
                 publish_ready=self.publish_ready,
             )
 
-    def stash(self, future_indices: torch.Tensor, payload: RelayPayload) -> None:
-        indices = future_indices
+    def stash(
+        self,
+        req_pool_indices: torch.Tensor,
+        payload: RelayPayload,
+        *,
+        indices_cpu: Optional[torch.Tensor] = None,
+    ) -> None:
+        self.flush_deferred_relay()
+        self._update_slot_flags(req_pool_indices, payload, indices_cpu)
+        self._stash(req_pool_indices, payload)
+
+    def _stash(self, req_pool_indices: torch.Tensor, payload: RelayPayload) -> None:
+        indices = req_pool_indices
         if indices.shape[0] == 0:
             # DP idle: payload is empty stub; lazy-init shape peek would IndexError.
             return
@@ -605,15 +880,27 @@ class FutureMap:
             return
         self._maybe_init_forward_bufs(payload)
         self._maybe_init_dsa_topk_indices_buf(payload)
-        self.output_tokens_buf[indices] = payload.bonus_tokens.to(
-            self.output_tokens_buf.dtype
+        relay = self._relay
+        self._pregathered_bonus = None
+        self._bonus_before_publish = (
+            relay is not None and payload.bonus_tokens is relay.published_bonus
         )
-        if self.need_topk:
+        if self._bonus_before_publish:
+            relay.published_bonus = None
+        else:
+            self.output_tokens_buf[indices] = payload.bonus_tokens.to(
+                self.output_tokens_buf.dtype
+            )
+
+        # Staging transitions refresh only the bonus token. Preserve top-k and
+        # hidden state already published by the preceding target forward.
+        if self.need_topk and payload.topk_p is not None:
+            assert payload.topk_index is not None
             self.topk_p_buf[indices] = payload.topk_p.to(self.topk_p_buf.dtype)
             self.topk_index_buf[indices] = payload.topk_index.to(
                 self.topk_index_buf.dtype
             )
-        if self.need_hidden_states:
+        if self.need_hidden_states and payload.hidden_states is not None:
             self.hidden_states_buf[indices] = payload.hidden_states.to(
                 self.hidden_states_buf.dtype
             )

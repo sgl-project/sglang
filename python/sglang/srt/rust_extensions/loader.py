@@ -15,6 +15,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,8 @@ _BUILD_ENVIRONMENT_VARIABLES = (
 )
 
 _RUST_WORKSPACE = Path(__file__).resolve().parents[4] / "rust"
+# Long enough for rustup to download the pinned toolchain (about 105 MB).
+_TOOLCHAIN_QUERY_TIMEOUT_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -122,13 +125,14 @@ def load_rust_extension(
 
     crate = _discover_crate(workspace, python_module)
     features = tuple(dict.fromkeys((*crate.features, *additional_features)))
+    cache_root = _cache_root(cache_dir)
     context = _build_context(
         crate,
         features=features,
         build_fingerprint=build_fingerprint,
         extension_module=load_module,
+        cache_dir=cache_root,
     )
-    cache_root = _cache_root(cache_dir)
     extension_path = _cached_extension_path(
         cache_root, crate, context.fingerprint, load_module
     )
@@ -151,6 +155,7 @@ def load_rust_extension(
         artifact = _cargo_build(
             crate,
             target_dir,
+            cache_dir=cache_root,
             features=features,
             build_environment=build_environment,
         )
@@ -249,18 +254,16 @@ def _build_context(
     features: tuple[str, ...] | None = None,
     build_fingerprint: Mapping[str, object] | None = None,
     extension_module: str | None = None,
+    cache_dir: Path | None = None,
 ) -> _BuildContext:
     if features is None:
         features = crate.features
     if extension_module is None:
         extension_module = crate.python_module
     source_digest = _source_digest(crate.workspace, crate.source_inputs)
-    toolchain = {
-        "cargo": _command_version(
-            "cargo", "--version", "--verbose", cwd=crate.workspace
-        ),
-        "rustc": _command_version("rustc", "-vV", cwd=crate.workspace),
-    }
+    toolchain = query_rust_toolchain(
+        crate.workspace, cache_dir, timeout=_TOOLCHAIN_QUERY_TIMEOUT_S
+    )
     python_abi = {
         "cache_tag": sys.implementation.cache_tag,
         "ext_suffix": sysconfig.get_config_var("EXT_SUFFIX"),
@@ -329,7 +332,62 @@ def _source_files(workspace: Path) -> Iterator[Path]:
             yield root_path / filename
 
 
-def _command_version(command: str, *arguments: str, cwd: Path) -> str:
+def query_rust_toolchain(
+    workspace: Path,
+    cache_dir: Path | None = None,
+    timeout: float | None = None,
+    locked_only: bool = False,
+) -> dict[str, str]:
+    """The cargo and rustc versions that key cached builds of ``workspace``.
+
+    The first attempt runs without the cache lock and with rustup's auto-install
+    off, so an installed toolchain never waits in a queue. Only when it fails does
+    the query retake the lock and let rustup install the pinned toolchain, because
+    concurrent installs into one ``RUSTUP_HOME`` fail. ``locked_only`` skips the
+    first attempt. ``timeout`` covers the whole query, lock wait included.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if not locked_only:
+        try:
+            return _query_versions(workspace, deadline=deadline, auto_install=False)
+        except RuntimeError:
+            pass
+    lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
+    with _filesystem_lock(path=lock_path, deadline=deadline):
+        return _query_versions(workspace, deadline=deadline, auto_install=True)
+
+
+def _query_versions(
+    workspace: Path, *, deadline: float | None, auto_install: bool
+) -> dict[str, str]:
+    environment = None if auto_install else {**os.environ, "RUSTUP_AUTO_INSTALL": "0"}
+    return {
+        "cargo": _command_version(
+            "cargo",
+            "--version",
+            "--verbose",
+            cwd=workspace,
+            deadline=deadline,
+            environment=environment,
+        ),
+        "rustc": _command_version(
+            "rustc",
+            "-vV",
+            cwd=workspace,
+            deadline=deadline,
+            environment=environment,
+        ),
+    }
+
+
+def _command_version(
+    command: str,
+    *arguments: str,
+    cwd: Path,
+    deadline: float | None,
+    environment: Mapping[str, str] | None = None,
+) -> str:
+    command_line = f"{command} {' '.join(arguments)}"
     try:
         result = subprocess.run(
             [command, *arguments],
@@ -337,10 +395,22 @@ def _command_version(command: str, *arguments: str, cwd: Path) -> str:
             capture_output=True,
             text=True,
             cwd=cwd,
+            env=environment,
+            timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"failed to query the Rust toolchain with `{command} {' '.join(arguments)}`"
+            f"querying the Rust toolchain with `{command_line}` timed out"
+        ) from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stderr = (
+            (exc.stderr or "").strip()
+            if isinstance(exc, subprocess.CalledProcessError)
+            else ""
+        )
+        raise RuntimeError(
+            f"failed to query the Rust toolchain with `{command_line}`"
+            + (f": {stderr}" if stderr else "")
         ) from exc
     return result.stdout.strip()
 
@@ -379,10 +449,20 @@ def _cached_extension_path(
 
 
 @contextmanager
-def _filesystem_lock(path: Path) -> Iterator[None]:
+def _filesystem_lock(path: Path, deadline: float | None = None) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"timed out waiting for {path}") from None
+                    time.sleep(0.1)
         try:
             yield
         finally:
@@ -393,6 +473,7 @@ def _cargo_build(
     crate: _CrateSpec,
     target_dir: Path,
     *,
+    cache_dir: Path | None = None,
     features: tuple[str, ...] | None = None,
     build_environment: Mapping[str, str] | None = None,
 ) -> Path:
@@ -411,6 +492,23 @@ def _cargo_build(
         command.extend(("--features", ",".join(features)))
 
     environment = dict(os.environ if build_environment is None else build_environment)
+    # The unlocked query accepts a toolchain without the components that
+    # rust-toolchain.toml lists; add them here under the lock, not in racing builds.
+    try:
+        query_rust_toolchain(
+            crate.workspace,
+            cache_dir,
+            timeout=_TOOLCHAIN_QUERY_TIMEOUT_S,
+            locked_only=True,
+        )
+    except RuntimeError as exc:
+        # The components are not needed to build, so an offline host still builds.
+        logger.warning(
+            "Could not complete the pinned Rust toolchain (%s); building with the "
+            "installed components.",
+            exc,
+        )
+        environment["RUSTUP_AUTO_INSTALL"] = "0"
     environment["CARGO_TARGET_DIR"] = os.fspath(target_dir)
     environment["PYO3_PYTHON"] = sys.executable
     logger.info("Building %s with `%s`", crate.python_module, " ".join(command))

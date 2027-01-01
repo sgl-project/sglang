@@ -22,12 +22,36 @@ import torch.distributed as dist
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    broadcast_values,
+    export_peer_tensor,
+    open_peer_tensor,
+)
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 
 
 class _Unsupported(RuntimeError):
     """This topology cannot run the transport -- an expected outcome, not a bug."""
+
+
+def ipc_shareable_zeros(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+    """Zeros for a buffer exported over CUDA IPC, kept out of expandable segments.
+
+    Freeing an expandable segment that was exported over IPC breaks the CUDA
+    allocator on fabric-handle systems (GB200/GB300): empty_cache raises
+    "std::get: wrong index for variant" or "bad optional access" on some ranks,
+    which then diverge and hang the next collective. Importing an fd-handle
+    segment needs pidfd_getfd, which containers without ptrace rights deny.
+    """
+    if "expandable_segments:True" not in torch._C._accelerator_getAllocatorSettings():
+        return torch.zeros(*shape, dtype=dtype, device="cuda")
+    torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+    try:
+        return torch.zeros(*shape, dtype=dtype, device="cuda")
+    finally:
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
 
 
 def _peer_cuda_device(group, rank: int, device: int) -> int:
@@ -39,7 +63,7 @@ def _peer_cuda_device(group, rank: int, device: int) -> int:
         )
 
     members: list[tuple[str, int] | None] = [None] * world_size
-    dist.all_gather_object(
+    gather_values(
         members,
         (socket.gethostname(), device),
         group=group,
@@ -78,6 +102,8 @@ class IpcA2AState:
         self.calls = 0
         self.rank = None
         self.group = None
+        # global ranks of the pair the peer mappings connect
+        self.ranks = None
         self.failed = False
         self.inited = False
 
@@ -101,37 +127,39 @@ class IpcA2AState:
         """Exchange `t` with the peer via torch IPC, re-opening the handle in
         the LOCAL device context (the mapping is only dereferenceable from the
         context that opened it)."""
-        from torch.multiprocessing.reductions import reduce_tensor
 
-        fn, args = reduce_tensor(t)
-        mine = [(fn, args)]
+        mine = [export_peer_tensor(t)]
         theirs = [None]
         r0 = dist.get_global_rank(group, 0)
         r1 = dist.get_global_rank(group, 1)
         if self.rank == 0:
-            dist.broadcast_object_list(mine, src=r0, group=group)
-            dist.broadcast_object_list(theirs, src=r1, group=group)
+            broadcast_values(mine, src=r0, group=group)
+            broadcast_values(theirs, src=r1, group=group)
         else:
-            dist.broadcast_object_list(theirs, src=r0, group=group)
-            dist.broadcast_object_list(mine, src=r1, group=group)
-        pf, pa = theirs[0]
-        pa = list(pa)
-        dev = torch.cuda.current_device()
-        for i, v in enumerate(pa):
-            if isinstance(v, torch.device):
-                pa[i] = torch.device(f"cuda:{dev}")
-            elif isinstance(v, int) and i == 6:
-                # rebuild_cuda_tensor positional device index
-                pa[i] = dev
-        return pf(*pa)
+            broadcast_values(theirs, src=r0, group=group)
+            broadcast_values(mine, src=r1, group=group)
+        return open_peer_tensor(theirs[0])
 
     def init(self, group):
         import ctypes
 
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+        from sglang.multimodal_gen.runtime.platforms.cuda import (
+            device_id_to_physical_device_id,
+        )
+
         self.rank = dist.get_rank(group=group)
         self.group = group
+        self.ranks = dist.get_process_group_ranks(group)
         dev = torch.cuda.current_device()
         peer_dev = _peer_cuda_device(group, self.rank, dev)
+        # Peer access alone also admits PCIe pairs, where this NVLink transport
+        # can stall in its GPU-side flag wait. Query the same pair on both ranks.
+        physical_devices = sorted(
+            device_id_to_physical_device_id(d) for d in (dev, peer_dev)
+        )
+        if not current_platform.is_full_nvlink(physical_devices):
+            raise _Unsupported("requires an NVLink-connected GPU pair")
         try:
             has_peer_access = torch.cuda.can_device_access_peer(dev, peer_dev)
         except RuntimeError as e:
@@ -143,11 +171,15 @@ class IpcA2AState:
                 f"no peer-to-peer access between CUDA devices {dev} and {peer_dev}"
             )
         # kernel-level dereference of peer mappings needs explicit peer access
-        ctypes.CDLL("libcudart.so").cudaDeviceEnablePeerAccess(peer_dev, 0)
+        cudart = ctypes.CDLL("libcudart.so")
+        cudart.cudaDeviceEnablePeerAccess(peer_dev, 0)
+        # access enabled at worker start (worker_bootstrap) leaves
+        # cudaErrorPeerAccessAlreadyEnabled behind; it is not this call's failure
+        cudart.cudaGetLastError()
         self.ops = load_ipc_a2a_sync()
-        self.flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+        self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.my_seq = torch.zeros(1, dtype=torch.int32, device="cuda")
-        self.timed_out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        self.timed_out = ipc_shareable_zeros(1, dtype=torch.int32)
         self.budget_ns = int(envs.SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS * 1e6)
         self.max_buffers = envs.SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS
         self.peer_flag = self._share(self.flag, group)
@@ -168,7 +200,7 @@ class IpcA2AState:
         if pair is None:
             if torch.cuda.is_current_stream_capturing():
                 return None
-            local = torch.zeros(2, n_local, dtype=dtype, device="cuda")
+            local = ipc_shareable_zeros(2, n_local, dtype=dtype)
             peer = self._share(local, group)
             pair = (local, peer)
             if len(self.staging) >= self.max_buffers:
@@ -253,7 +285,13 @@ def ipc_a2a_ready(group) -> bool:
 
     if not envs.SGLANG_DIFFUSION_IPC_A2A:
         return False
-    if IPC_A2A.group is not None and IPC_A2A.group is not group:
+    # AllToAll4D passes the SP device group and USP the Ulysses group: distinct
+    # handles over one pair, so only a different pair invalidates the mappings.
+    if (
+        IPC_A2A.group is not None
+        and group is not IPC_A2A.group
+        and dist.get_process_group_ranks(group) != IPC_A2A.ranks
+    ):
         IPC_A2A.reset()
     if IPC_A2A.failed:
         return False

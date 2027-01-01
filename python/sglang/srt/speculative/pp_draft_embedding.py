@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import re
-from typing import Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -20,6 +20,9 @@ from torch import nn
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,7 @@ _REOPENABLE_LOAD_FORMATS = (
     LoadFormat.AUTO,
     LoadFormat.SAFETENSORS,
     LoadFormat.FASTSAFETENSORS,
+    LoadFormat.INSTANTTENSOR,
     LoadFormat.MISTRAL,
     LoadFormat.PT,
     LoadFormat.NPCACHE,
@@ -76,11 +80,21 @@ def _weight_or_none(module: Optional[nn.Module]) -> Optional[torch.Tensor]:
 
 
 def resolve_target_embed_and_head(
-    target_model: nn.Module,
+    target_model: nn.Module, *, draft_model: Optional[nn.Module] = None
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """PP-safe getter: a PPMissingLayer embedding maps to ``embed=None``; any
     other AttributeError propagates."""
     try:
+        if draft_model is not None and hasattr(
+            target_model, "get_embed_and_head_for_draft"
+        ):
+            found = _find_draft_embedding_module(draft_model, allow_replicated=True)
+            if found is None:
+                raise ValueError(
+                    f"Draft model {draft_model.__class__.__name__} has no single "
+                    "input embedding for target embedding sharing."
+                )
+            return target_model.get_embed_and_head_for_draft(found[1])
         return target_model.get_embed_and_head()
     except AttributeError:
         if not _target_input_embedding_is_missing(target_model):
@@ -88,22 +102,36 @@ def resolve_target_embed_and_head(
         return None, _weight_or_none(target_model.lm_head)
 
 
-def find_draft_embedding_param(
-    draft_model: nn.Module,
-) -> Optional[Tuple[str, nn.Parameter]]:
-    """The draft's own input embedding: its single ``VocabParallelEmbedding``."""
+def _find_draft_embedding_module(
+    draft_model: nn.Module, *, allow_replicated: bool = False
+) -> Optional[Tuple[str, nn.Module]]:
+    """Find a single vocab-parallel or named replicated input embedding."""
     from sglang.srt.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         VocabParallelEmbedding,
     )
 
     found = [
-        (f"{name}.weight", module.weight)
+        (f"{name}.weight", module)
         for name, module in draft_model.named_modules()
-        if isinstance(module, VocabParallelEmbedding)
+        if (
+            isinstance(module, VocabParallelEmbedding)
+            or (
+                allow_replicated
+                and isinstance(module, nn.Embedding)
+                and name.rsplit(".", 1)[-1] in _EMBED_ATTR_NAMES
+            )
+        )
         and not isinstance(module, ParallelLMHead)
     ]
     return found[0] if len(found) == 1 else None
+
+
+def find_draft_embedding_param(
+    draft_model: nn.Module,
+) -> Optional[Tuple[str, nn.Parameter]]:
+    found = _find_draft_embedding_module(draft_model)
+    return (found[0], found[1].weight) if found is not None else None
 
 
 def _is_input_embedding_key(key: str) -> bool:
@@ -232,10 +260,31 @@ def resolve_draft_embed_and_head(
     load_config: LoadConfig,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Embed/head to bind into a draft; a stage without the target embedding
-    loads the draft's own from the checkpoint."""
-    embed, head = resolve_target_embed_and_head(target_model)
-    if embed is None:
+    uses the draft's own, loading it from the checkpoint unless the draft did."""
+    embed, head = resolve_target_embed_and_head(target_model, draft_model=draft_model)
+    if embed is None and getattr(draft_model, "loaded_input_embedding", False):
+        found = find_draft_embedding_param(draft_model)
+        if found is None:
+            raise ValueError(
+                f"Draft model {draft_model.__class__.__name__} loaded an input "
+                "embedding but has no single VocabParallelEmbedding to share."
+            )
+        embed = found[1]
+    elif embed is None:
         embed = load_draft_embedding_from_checkpoint(
             draft_model, model_path, revision=revision, load_config=load_config
         )
     return embed, head
+
+
+def resolve_draft_embed_and_head_for_runners(
+    target_runner: ModelRunner,
+    draft_runner: ModelRunner,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    return resolve_draft_embed_and_head(
+        target_model=target_runner.model,
+        draft_model=draft_runner.model,
+        model_path=target_runner.model_config.model_path,
+        revision=target_runner.model_config.revision,
+        load_config=target_runner.load_config,
+    )

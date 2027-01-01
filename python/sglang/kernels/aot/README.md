@@ -12,7 +12,7 @@
 `sglang-kernel` provides optimized compute primitives for LLM inference engines, enabling efficient inference for large language models and vision-language models through custom kernel operations. The source tree lives under the `python/sglang/kernels/aot/` directory and the Python import path remains `sgl_kernel`.
 
 ## Installation
-Requires torch == 2.13.0
+Requires torch == 2.14.1
 
 ```bash
 # Latest version
@@ -22,7 +22,7 @@ pip3 install sglang-kernel --upgrade
 ## Building from Source
 Requires
 - CMake ≥3.31,
-- Python ≥3.10
+- Python ≥3.11
 - scikit-build-core
 - ninja(optional)
 
@@ -137,7 +137,3 @@ The tool generates:
   - Individual kernel sizes (sorted by size)
 
 Use this to identify large kernels and potential template instantiation bloat.
-
-## FAQ
-- Q: Segmentation fault with CUDA 12.6
-- A: Update ptxas to 12.8, reference: [segment fault error](https://github.com/Dao-AILab/flash-attention/issues/1453)

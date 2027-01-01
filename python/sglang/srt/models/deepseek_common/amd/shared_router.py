@@ -64,7 +64,7 @@ def try_shared_router(moe, x, forward_batch, skip_shared_experts):
         or moe.gate.e_score_correction_bias_vl is not None
     ):
         return None
-    from sglang.kernels.ops.quantization.mxfp8_native_amd_gfx95 import (
+    from sglang.kernels.ops.gemm.mxfp8_native_amd_gfx95 import (
         _m_bucket,
         _select_config,
     )

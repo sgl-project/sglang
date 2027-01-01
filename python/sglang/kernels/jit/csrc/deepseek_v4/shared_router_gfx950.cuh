@@ -55,7 +55,7 @@ struct SharedRouterGfx950Kernel {
       tvm::ffi::TensorView part) {
     using namespace host;
     auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
     auto m = SymbolicSize{"M"};
     TensorMatcher({72, 40, 2048}).with_dtype<uint8_t>().with_device(device).verify(sw);
     TensorMatcher({36, 160}).with_dtype<uint8_t>().with_device(device).verify(ss);

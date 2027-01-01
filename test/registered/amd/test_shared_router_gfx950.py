@@ -10,6 +10,10 @@ import torch
 from sglang.kernels.ops.activation.silu_and_mul_clamp_hip import (
     silu_and_mul_clamp_triton,
 )
+from sglang.kernels.ops.gemm.mxfp8_native_amd_gfx95 import (
+    mxfp8_gemv,
+    prepare_mxfp8_native_weight,
+)
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_gemv_split_k
 from sglang.kernels.ops.moe.rocm_router_gate import rocm_router_gate
 from sglang.kernels.ops.moe.shared_router_gfx950 import (
@@ -17,10 +21,6 @@ from sglang.kernels.ops.moe.shared_router_gfx950 import (
     project,
     shared_router,
     unpack_shared_down,
-)
-from sglang.kernels.ops.quantization.mxfp8_native_amd_gfx95 import (
-    mxfp8_gemv,
-    prepare_mxfp8_native_weight,
 )
 from sglang.srt.environ import envs
 from sglang.srt.models.deepseek_common.amd.shared_router import try_shared_router
@@ -87,31 +87,22 @@ class TestSharedRouter(CustomTestCase):
         from sglang.srt.models import deepseek_v2 as model
 
         x = torch.zeros((6, 5120), device="cuda", dtype=torch.bfloat16)
+        shared = torch.ones_like(x)
         topk = object()
         batch = NS(moe_num_token_non_padded=lambda: None)
-        moe = NS(tp_size=4, is_deepseek_v4=True, routed_scaling_factor=1.5)
-        for fused, skip, has_mhc in (
-            (True, False, True),
-            (False, False, True),
+        moe = model.DeepseekV2MoE.__new__(model.DeepseekV2MoE)
+        torch.nn.Module.__init__(moe)
+        moe.moe_runner_backend = NS(is_gluon=lambda: False)
+        moe._shared_expert_tp1 = False
+        moe.routed_scaling_factor = 1.5
+        for reduce_results, return_pieces, leave_sum in (
+            (True, False, False),
             (False, False, False),
-            (False, True, True),
+            (True, True, False),
+            (True, False, True),
         ):
-            events = []
-            mhc = (
-                NS(start_stats_before_all_reduce=lambda: events.append("stats"))
-                if has_mhc
-                else None
-            )
+            moe.reduce_results = reduce_results
             moe.experts = Mock(return_value=x)
-
-            def fused_reduce(*args):
-                events.append("fused")
-                return fused
-
-            def ordinary_reduce(value):
-                events.append("ordinary")
-                return value
-
             with (
                 patch(
                     "sglang.srt.layers.moe.mega_moe.should_use_mega_moe",
@@ -124,37 +115,34 @@ class TestSharedRouter(CustomTestCase):
                 ),
                 patch(
                     "sglang.srt.models.deepseek_common.amd.shared_router.try_shared_router",
-                    return_value=(x, topk),
+                    return_value=(shared, topk),
                 ),
                 patch.object(
                     model, "maybe_fuse_routed_scale_and_shared_add", return_value=x
-                ),
-                patch.object(
-                    model, "should_skip_post_experts_all_reduce", return_value=skip
-                ),
-                patch(
-                    "sglang.srt.layers.moe.mhc_post_fusion.current_mhc_post_fusion",
-                    return_value=mhc,
-                ),
-                patch.object(
-                    model._hip_moe, "fused_all_reduce_mhc", side_effect=fused_reduce
-                ),
-                patch.object(
-                    model, "post_experts_all_reduce", side_effect=ordinary_reduce
-                ),
+                ) as merge,
+                patch.object(model, "post_experts_all_reduce", return_value=x) as reduce,
             ):
-                self.assertIs(model.DeepseekV2MoE.forward(moe, x, batch), x)
+                result = moe(
+                    x,
+                    batch,
+                    return_moe_output=return_pieces,
+                    leave_output_sum=leave_sum,
+                )
             moe.experts.assert_called_once_with(x, topk)
-            expected = (
-                ["ordinary"]
-                if skip
-                else ["fused"]
-                if fused
-                else ["fused", "stats", "ordinary"]
-                if has_mhc
-                else ["fused", "ordinary"]
-            )
-            self.assertEqual(events, expected)
+            if return_pieces or leave_sum:
+                self.assertIsInstance(result, model.MoEOutput)
+                self.assertIs(result.routed, x)
+                self.assertIs(result.shared, shared)
+                self.assertFalse(result.shared_is_replicated)
+                merge.assert_not_called()
+                reduce.assert_not_called()
+            else:
+                self.assertIs(result, x)
+                merge.assert_called_once_with(moe.experts, x, shared, 1.5)
+                if reduce_results:
+                    reduce.assert_called_once_with(x)
+                else:
+                    reduce.assert_not_called()
 
     def test_graph_dynamic_padding_postprocess(self):
         # Exercise the actual HIP masks used by the model integration, not a

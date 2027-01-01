@@ -1,7 +1,6 @@
 import json
 import logging
 import re
-from enum import Enum
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -16,7 +15,14 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import safe_literal_eval
+from sglang.srt.function_call.glm_xml import (
+    ARG_PAIR_RE,
+    ARG_VALUE_END_TAG,
+    KEY_START_STATES,
+    StreamState,
+    unique_argument_pairs,
+)
+from sglang.srt.function_call.utils import _convert_to_number, safe_literal_eval
 
 logger = logging.getLogger(__name__)
 
@@ -36,20 +42,10 @@ def _glm47_native_structural_tag_available() -> bool:
         return False
 
 
-class StreamState(str, Enum):
-    """State machine states for XML to JSON streaming conversion."""
-
-    INIT = "INIT"
-    BETWEEN = "BETWEEN"
-    IN_KEY = "IN_KEY"
-    WAITING_VALUE = "WAITING_VALUE"
-    IN_VALUE = "IN_VALUE"
-
-
 _UNSET = object()
 
 
-def _json_type(value: Any) -> str:
+def _json_type(value: Any) -> Optional[str]:
     if isinstance(value, float) and value.is_integer():
         return "integer"
     return {
@@ -60,11 +56,12 @@ def _json_type(value: Any) -> str:
         str: "string",
         list: "array",
         dict: "object",
-    }[type(value)]
+    }.get(type(value))
 
 
 def _json_equal(left: Any, right: Any) -> bool:
-    if _json_type(left) != _json_type(right):
+    left_type = _json_type(left)
+    if left_type is None or left_type != _json_type(right):
         return False
     if isinstance(left, dict):
         return left.keys() == right.keys() and all(
@@ -210,24 +207,6 @@ def _needs_argument_context(schema: Any) -> bool:
     return False
 
 
-def _convert_to_number(value: str) -> Any:
-    """Convert string to appropriate number type (int or float).
-
-    Args:
-        value: String value to convert
-
-    Returns:
-        Converted number or original string if conversion fails
-    """
-    try:
-        if "." in value or "e" in value.lower():
-            return float(value)
-        else:
-            return int(value)
-    except (ValueError, AttributeError):
-        return value
-
-
 def _convert_to_integer(value: str) -> Any:
     try:
         return int(value)
@@ -286,8 +265,10 @@ def parse_arguments(
     # Strategy 3: ast.literal_eval
     try:
         parsed_value = safe_literal_eval(json_value)
+        # Tool arguments are sent as JSON, so Python-only literals fall back to text.
+        json.dumps(parsed_value)
         return parsed_value, True
-    except (ValueError, SyntaxError):
+    except (ValueError, SyntaxError, TypeError):
         pass
 
     # Strategy 4: Treat as string
@@ -305,27 +286,33 @@ class Glm47MoeDetector(BaseFormatDetector):
       <tool_call>get_weather<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>date</arg_key><arg_value>2024-06-27</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>上海</arg_value><arg_key>date</arg_key><arg_value>2024-06-27</arg_value></tool_call>
     """
 
+    _STREAMING_PARTIAL_PATTERN = re.compile(
+        r"<tool_call>(.*?)(?:(<arg_key.*?))?(?:(</tool_call>)|$)", re.DOTALL
+    )
+    _TOOL_CALL_END_PATTERN = re.compile(r"</tool_call>|$")
+
     def __init__(self):
         super().__init__()
         self.use_full_assistant_constraint = False
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
-        self.func_call_regex = r"<tool_call>.*?</tool_call>"
+        # An unclosed trailing call matches the second branch, with group 1 unset,
+        # so the scan does not restart from every opener in the unclosed tail.
+        self.func_call_regex = r"(<tool_call>.*?</tool_call>)|<tool_call>.*"
+        # Each split call starts at its opener, and a later opener sees a subset of
+        # the text, so anchoring keeps a failed search from rescanning per opener.
         self.func_detail_regex = re.compile(
-            r"<tool_call>(.*?)(<arg_key>.*?)?</tool_call>", re.DOTALL
+            r"\A<tool_call>(.*?)(<arg_key>.*?)?</tool_call>", re.DOTALL
         )
-        self.func_arg_regex = re.compile(
-            r"<arg_key>(.*?)</arg_key>(?:\\n|\s)*<arg_value>(.*?)</arg_value>",
-            re.DOTALL,
-        )
-        self._last_arguments = ""
+        self.func_arg_regex = ARG_PAIR_RE
         self.current_tool_id = -1
         self.current_tool_name_sent = False
         self._streamed_raw_length = 0
-        self._tool_call_completed = False  # Track if tool call has been completed
         self._sent_empty_object = (
             False  # Track if empty object has been sent for no-arg functions
         )
+        self._open_call: Optional[tuple[str, int]] = None
+        self._end_scan_pos = 0
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -334,12 +321,11 @@ class Glm47MoeDetector(BaseFormatDetector):
         self._current_key = ""
         self._current_value = ""
         self._xml_tag_buffer = ""
-        self._is_first_param = True
+        self._emitted_keys: set[str] = set()
         self._value_started = False
         self._cached_value_type: Optional[str] = (
             None  # Cache the value type for consistency
         )
-        self._tool_call_completed = False  # Reset tool call completion status
         self._sent_empty_object = False  # Reset empty object sent status
         self._buffer_arguments = None
 
@@ -353,7 +339,7 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         :param text: The complete text to parse.
         :param tools: List of available tools.
-        :return: ParseResult indicating success or failure, consumed text, leftover text, and parsed calls.
+        :return: StreamingParseResult with normal text and parsed tool calls.
         """
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=text, calls=[])
@@ -364,6 +350,8 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         # Find all tool call matches
         for match in re.finditer(self.func_call_regex, text, re.DOTALL):
+            if match.group(1) is None:
+                continue
             # Add text before this tool call
             if match.start() > last_end:
                 normal_text_parts.append(text[last_end : match.start()])
@@ -385,11 +373,11 @@ class Glm47MoeDetector(BaseFormatDetector):
                 func_detail = self.func_detail_regex.search(match_result)
                 if func_detail is None:
                     continue
-                func_name = func_detail.group(1) if func_detail.group(1) else ""
+                func_name = func_detail.group(1).strip() if func_detail.group(1) else ""
                 func_args = func_detail.group(2) if func_detail.group(2) else ""
                 arguments = {}
                 if func_args:
-                    pairs = self.func_arg_regex.findall(func_args)
+                    pairs = unique_argument_pairs(func_args)
                     # Parse arguments using shared method
                     arguments = self._parse_argument_pairs(pairs, func_name, tools)
 
@@ -435,36 +423,42 @@ class Glm47MoeDetector(BaseFormatDetector):
         for char in raw_increment:
             self._xml_tag_buffer += char
 
-            if self._stream_state in [StreamState.INIT, StreamState.BETWEEN]:
-                if self._xml_tag_buffer.endswith("<arg_key>"):
-                    self._stream_state = StreamState.IN_KEY
-                    self._current_key = ""
-                    self._xml_tag_buffer = ""
-                    json_output += "{" if self._is_first_param else ", "
-                    self._is_first_param = False
+            if self._stream_state in KEY_START_STATES and self._xml_tag_buffer.endswith(
+                "<arg_key>"
+            ):
+                if self._stream_state == StreamState.INIT:
+                    json_output += "{"
+                self._stream_state = StreamState.IN_KEY
+                self._xml_tag_buffer = ""
 
             elif self._stream_state == StreamState.IN_KEY:
                 if self._xml_tag_buffer.endswith("</arg_key>"):
                     self._current_key = self._xml_tag_buffer[:-10].strip()
                     self._xml_tag_buffer = ""
                     self._stream_state = StreamState.WAITING_VALUE
-                    json_output += (
-                        json.dumps(self._current_key, ensure_ascii=False) + ": "
-                    )
 
             elif self._stream_state == StreamState.WAITING_VALUE:
                 if self._xml_tag_buffer.endswith("<arg_value>"):
+                    self._xml_tag_buffer = ""
+                    if self._current_key in self._emitted_keys:
+                        self._stream_state = StreamState.SKIP_VALUE
+                        continue
+                    if self._emitted_keys:
+                        json_output += ", "
+                    self._emitted_keys.add(self._current_key)
+                    json_output += (
+                        json.dumps(self._current_key, ensure_ascii=False) + ": "
+                    )
                     self._stream_state = StreamState.IN_VALUE
                     self._current_value = ""
-                    self._xml_tag_buffer = ""
                     self._value_started = False
                     self._cached_value_type = self._get_value_type(
                         func_name, self._current_key, tools
                     )
 
             elif self._stream_state == StreamState.IN_VALUE:
-                if self._xml_tag_buffer.endswith("</arg_value>"):
-                    final_value = self._xml_tag_buffer[:-12]
+                if self._xml_tag_buffer.endswith(ARG_VALUE_END_TAG):
+                    final_value = self._xml_tag_buffer[: -len(ARG_VALUE_END_TAG)]
                     self._current_value += final_value
 
                     value_type = self._cached_value_type or "string"
@@ -495,10 +489,9 @@ class Glm47MoeDetector(BaseFormatDetector):
                     self._value_started = False
                     self._cached_value_type = None
                 else:
-                    closing_tag = "</arg_value>"
                     is_potential_closing = len(self._xml_tag_buffer) <= len(
-                        closing_tag
-                    ) and closing_tag.startswith(self._xml_tag_buffer)
+                        ARG_VALUE_END_TAG
+                    ) and ARG_VALUE_END_TAG.startswith(self._xml_tag_buffer)
 
                     if not is_potential_closing:
                         content = self._xml_tag_buffer
@@ -526,6 +519,15 @@ class Glm47MoeDetector(BaseFormatDetector):
                                 self._current_value += content
                                 self._xml_tag_buffer = ""
 
+            elif self._stream_state == StreamState.SKIP_VALUE:
+                if self._xml_tag_buffer.endswith(ARG_VALUE_END_TAG):
+                    self._xml_tag_buffer = ""
+                    self._stream_state = StreamState.BETWEEN
+                else:
+                    self._xml_tag_buffer = self._xml_tag_buffer[
+                        -len(ARG_VALUE_END_TAG) :
+                    ]
+
         return json_output
 
     def _extract_match_groups(self, match: re.Match) -> tuple[str, str, str]:
@@ -541,6 +543,30 @@ class Glm47MoeDetector(BaseFormatDetector):
         func_args_raw = match.group(2).strip() if match.group(2) else ""
         is_tool_end = match.group(3) or ""
         return func_name, func_args_raw, is_tool_end
+
+    def _match_tool_call(self, text: str) -> Optional[tuple[str, str, str, int]]:
+        """Same as `_extract_match_groups` plus end() on the streaming pattern.
+
+        Once an open call reaches its args, text only grows at the end, so the
+        name and args start stay put and only the new tail needs scanning for
+        the closer. Rescanning the whole buffer every chunk is O(n^2) for a
+        long arg.
+        """
+        if self._open_call is None:
+            match = self._STREAMING_PARTIAL_PATTERN.search(text)
+            if match is None:
+                return None
+            if match.group(2) is None or match.group(3):
+                return *self._extract_match_groups(match), match.end()
+            self._open_call = match.group(1).strip(), match.start(2)
+            self._end_scan_pos = match.start(2)
+        func_name, args_start = self._open_call
+        end = self._TOOL_CALL_END_PATTERN.search(text, self._end_scan_pos)
+        if end.group():
+            self._open_call = None
+        else:
+            self._end_scan_pos = max(args_start, len(text) - len(self.eot_token) + 1)
+        return func_name, text[args_start : end.start()].strip(), end.group(), end.end()
 
     def _send_tool_name_if_needed(
         self, func_name: str, has_arg_key: bool, is_tool_end: str
@@ -625,7 +651,6 @@ class Glm47MoeDetector(BaseFormatDetector):
         if not json_increment:
             return None
 
-        self._last_arguments += json_increment
         self.streamed_args_for_tool[self.current_tool_id] += json_increment
 
         return ToolCallItem(
@@ -658,7 +683,7 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         if self._buffer_arguments:
             arguments = self._parse_argument_pairs(
-                self.func_arg_regex.findall(func_args_raw), func_name, tools
+                unique_argument_pairs(func_args_raw), func_name, tools
             )
             serialized = json.dumps(arguments, ensure_ascii=False)
             calls.append(
@@ -666,39 +691,25 @@ class Glm47MoeDetector(BaseFormatDetector):
                     tool_index=self.current_tool_id, name=None, parameters=serialized
                 )
             )
-            self._last_arguments += serialized
             self.streamed_args_for_tool[self.current_tool_id] += serialized
             self._sent_empty_object = True
 
-        # Handle no-arg function or need to close braces
-        if self._is_first_param and not self._sent_empty_object:
+        if not self._sent_empty_object:
+            # The first key opens the outer object, even if its value never came.
+            suffix = "{}" if self._stream_state == StreamState.INIT else "}"
             calls.append(
                 ToolCallItem(
                     tool_index=self.current_tool_id,
                     name=None,
-                    parameters="{}",
+                    parameters=suffix,
                 )
             )
-            self._last_arguments += "{}"
-            self.streamed_args_for_tool[self.current_tool_id] += "{}"
-            self._sent_empty_object = True
-        elif not self._is_first_param and not self._sent_empty_object:
-            # The streamed outer `{` is only closed here; a trailing "}" in
-            # _last_arguments may belong to a nested object value.
-            calls.append(
-                ToolCallItem(
-                    tool_index=self.current_tool_id,
-                    name=None,
-                    parameters="}",
-                )
-            )
-            self._last_arguments += "}"
-            self.streamed_args_for_tool[self.current_tool_id] += "}"
+            self.streamed_args_for_tool[self.current_tool_id] += suffix
             self._sent_empty_object = True
 
         if func_args_raw:
             try:
-                pairs = self.func_arg_regex.findall(func_args_raw)
+                pairs = unique_argument_pairs(func_args_raw)
                 if pairs:
                     arguments = self._parse_argument_pairs(pairs, func_name, tools)
                     self.prev_tool_call_arr[self.current_tool_id]["arguments"] = (
@@ -710,9 +721,7 @@ class Glm47MoeDetector(BaseFormatDetector):
         self._buffer = current_text[match_end_pos:]
 
         # Reset state for next tool call
-        self._tool_call_completed = True
         self.current_tool_id += 1
-        self._last_arguments = ""
         self.current_tool_name_sent = False
         self._streamed_raw_length = 0
         self._reset_streaming_state()
@@ -764,53 +773,57 @@ class Glm47MoeDetector(BaseFormatDetector):
             # Update buffer to only include from the bot token onwards
             self._buffer = current_text
 
-        if not hasattr(self, "_tool_indices"):
-            self._tool_indices = self._get_tool_indices(tools)
-
         calls: list[ToolCallItem] = []
         try:
             # Try to match a partial or complete tool call
             # Use a single flexible regex pattern that handles all cases
-            partial_match = re.search(
-                r"<tool_call>(.*?)(?:(<arg_key.*?))?(?:(</tool_call>)|$)",
-                current_text,
-                re.DOTALL,
-            )
+            partial_match = self._match_tool_call(current_text)
 
             if not partial_match:
                 return StreamingParseResult(normal_text=normal_text, calls=[])
 
-            # Extract match groups using helper method
-            func_name, func_args_raw, is_tool_end = self._extract_match_groups(
-                partial_match
-            )
+            func_name, func_args_raw, is_tool_end, match_end = partial_match
 
-            # Initialize tool call state if needed (keeping existing logic)
-            if self.current_tool_id == -1:
-                self.current_tool_id = 0
-                self.prev_tool_call_arr = []
-                self.streamed_args_for_tool = [""]
-                self._streamed_raw_length = 0
-                self.current_tool_name_sent = False  # Reset for new tool call
-                self._reset_streaming_state()
-            # Check if this is a continuation of an existing tool call or a new one
-            elif not self.current_tool_name_sent:
-                # Only increment tool_id if we're truly starting a NEW tool call
-                # Don't increment if this is just the first time we're processing
-                # a tool call that was received in the buffer
-                # The key insight: only increment when we've COMPLETED a previous tool call
-                # and now see another bot_token in new_text
-                pass  # Remove the problematic auto-increment logic
-
-            # Ensure tracking arrays are large enough (keeping existing logic)
-            while len(self.prev_tool_call_arr) <= self.current_tool_id:
-                self.prev_tool_call_arr.append({})
-            while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                self.streamed_args_for_tool.append("")
+            # detect_and_parse drops a call to a tool the request does not
+            # define; stream nothing for it either, and drop its text once the
+            # call is closed. The name is complete once <arg_key or the end
+            # marker follows it.
+            if (
+                not self.current_tool_name_sent
+                and func_name
+                and ("<arg_key" in current_text or is_tool_end == self.eot_token)
+                and self._drops_undefined_tool(func_name, tools)
+            ):
+                if is_tool_end == self.eot_token:
+                    logger.warning(
+                        "Model attempted to call undefined function: %s", func_name
+                    )
+                    self._buffer = current_text[match_end:]
+                return StreamingParseResult(normal_text=normal_text, calls=[])
 
             # Determine if function name is complete by checking for <arg_key> in the full text
             # This is important for streaming scenarios where args come in later chunks
             has_arg_key = "<arg_key" in current_text
+
+            # Allocate the slot only once the name is accepted; a slot left by a
+            # dropped call makes the final flush send "{}" for an unnamed call.
+            if self.current_tool_name_sent or (
+                func_name and (has_arg_key or is_tool_end == self.eot_token)
+            ):
+                # Initialize tool call state if needed (keeping existing logic)
+                if self.current_tool_id == -1:
+                    self.current_tool_id = 0
+                    self.prev_tool_call_arr = []
+                    self.streamed_args_for_tool = [""]
+                    self._streamed_raw_length = 0
+                    self.current_tool_name_sent = False  # Reset for new tool call
+                    self._reset_streaming_state()
+
+                # Ensure tracking arrays are large enough (keeping existing logic)
+                while len(self.prev_tool_call_arr) <= self.current_tool_id:
+                    self.prev_tool_call_arr.append({})
+                while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                    self.streamed_args_for_tool.append("")
 
             # Send tool name if needed
             tool_name_item = self._send_tool_name_if_needed(
@@ -828,12 +841,12 @@ class Glm47MoeDetector(BaseFormatDetector):
                     calls.append(arg_item)
 
                 # Finalize tool call if end token is encountered
-                if is_tool_end == self.eot_token and not self._tool_call_completed:
+                if is_tool_end == self.eot_token:
                     finalize_calls = self._finalize_tool_call(
                         func_name,
                         func_args_raw,
                         tools,
-                        partial_match.end(),
+                        match_end,
                         current_text,
                     )
                     calls.extend(finalize_calls)
