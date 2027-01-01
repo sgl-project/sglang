@@ -161,9 +161,9 @@ def bf16_gemv_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_fp8w_block32(weight: torch.Tensor):
-    """BF16 [N, K] -> (uint8 e4m3 [N, K], uint8 UE8M0 [N, K // 32]).
+    """BF16 [N, K] -> (int8 [N, K], uint8 UE8M0 [N, K // 32]).
 
-    Per 32-element group: scale = 2 ** ceil(log2(amax / 448)), q = round(w / scale).
+    Per 32-element group: scale = 2 ** ceil(log2(amax / 127)), q = round(w / scale).
     Computed in row chunks so a 262144-row lm_head does not materialize a full
     float32 copy.
     """

@@ -366,49 +366,6 @@ def gdp_decode_triton(
     )
 
 
-def gdp_verify_fla_batched(
-    *,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    ssm_states: torch.Tensor,
-    cache_indices: torch.Tensor,
-) -> torch.Tensor:
-    """One draft step of verify through batched FLA ``chunk_gated_delta_rule``.
-
-    Batched rather than varlen for the same reason as :func:`gdp_decode_fla`:
-    the varlen path builds chunk tables on the host, which a HIP graph capture
-    forbids."""
-    from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
-
-    batch, n, num_heads, head_k_dim = key.shape
-    head_v_dim = value.shape[-1]
-    if batch == 0:
-        return value.new_empty((0, num_heads, head_v_dim))
-    log_alpha = alpha.float().clamp_min(1e-38).log()
-    q_b = query.new_zeros((batch, n, num_heads, head_k_dim))
-    q_b[:, n - 1] = query
-    k_b = key.reshape(batch, n, num_heads, head_k_dim).contiguous()
-    v_b = value.reshape(batch, n, num_heads, head_v_dim).contiguous()
-    g_b = torch.zeros((batch, n, num_heads), dtype=torch.float32, device=query.device)
-    g_b[:, 0] = log_alpha
-    b_b = beta.float().reshape(batch, n, num_heads).contiguous()
-    o_b, *_ = chunk_gated_delta_rule(
-        q=q_b,
-        k=k_b,
-        v=v_b,
-        g=g_b,
-        beta=b_b,
-        initial_state=ssm_states,
-        initial_state_indices=cache_indices.to(torch.int32).contiguous(),
-        use_qk_l2norm_in_kernel=True,
-        inplace_update=True,
-    )
-    return o_b[:, n - 1].contiguous()
-
-
 def gdp_verify_triton(
     *,
     layer: RadixLinearAttention,
@@ -447,7 +404,7 @@ def gdp_verify_triton(
     value = value.view(batch, num_draft_tokens, n, num_heads, head_v_dim)
     out = query.new_empty((batch, num_draft_tokens, num_heads, head_v_dim))
     for step in range(num_draft_tokens):
-        out[:, step] = gdp_verify_fla_batched(
+        out[:, step] = gdp_decode_fla(
             query=query[:, step],
             key=key[:, step],
             value=value[:, step],

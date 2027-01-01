@@ -33,12 +33,12 @@ def fp8w_enabled() -> bool:
 
 def _warmup_gemv(w_u8: torch.Tensor, scale_u8: torch.Tensor) -> None:
     """Compile the kernel for each decode M variant before graph capture."""
-    key = (w_u8.shape[0] >= 8192, w_u8.shape[0] % 16, w_u8.shape[1], w_u8.device)
+    n = w_u8.shape[0]
+    k = w_u8.shape[1]
+    key = (n, k, w_u8.device)
     if key in _WARMED:
         return
     _WARMED.add(key)
-    k = w_u8.shape[1]
-    n = w_u8.shape[0]
     out = torch.empty((_MAX_M, n), dtype=torch.bfloat16, device=w_u8.device)
     for m in (1, 2, 4, 8):
         x = torch.zeros((m, k), dtype=torch.bfloat16, device=w_u8.device)

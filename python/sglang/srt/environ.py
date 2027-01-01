@@ -2486,18 +2486,6 @@ class Envs:
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
-    # Mistral 5: keep BF16 for the checkpoint's block-32 MXFP8 trunk modules
-    # instead of using the native MXFP8 path (platforms without FP8 GEMM).
-    SGLANG_MISTRAL5_NANO_DENSE_BF16 = EnvBool(False)
-    # Mistral 5 decode: keep an int8 + UE8M0 block-32 copy of BF16 trunk linears
-    # (and the LM head) and use a Triton GEMV for small batches.
-    SGLANG_MISTRAL5_W8_DECODE = EnvBool(False)
-    # Mistral 5 MoE: use the BF16 router-gate GEMV for small batches.
-    SGLANG_MISTRAL5_TRITON_GATE = EnvBool(False)
-    # Gated DeltaProduct: use the fused single-token decode / variable-length
-    # prefill Triton kernels instead of the FLA chunk pipeline.
-    SGLANG_GDP_DECODE_KERNEL = EnvBool(False)
-    SGLANG_GDP_PREFILL_KERNEL = EnvBool(False)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
@@ -2600,6 +2588,22 @@ class Envs:
     # target-verify CUDA graph (epilogue) instead of launching it after the replay.
     SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(_nv_mega_default)
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
+
+    # ===================================================================
+    # Mistral 5
+    # ===================================================================
+    # Keep BF16 for the checkpoint's block-32 MXFP8 trunk modules instead of
+    # using the native MXFP8 path (platforms without FP8 GEMM).
+    SGLANG_MISTRAL5_NANO_DENSE_BF16 = EnvBool(False)
+    # Decode: keep an int8 + UE8M0 block-32 copy of BF16 trunk linears (and the
+    # LM head) and use a Triton GEMV for small batches.
+    SGLANG_MISTRAL5_W8_DECODE = EnvBool(False)
+    # MoE: use the BF16 router-gate GEMV for small batches.
+    SGLANG_MISTRAL5_TRITON_GATE = EnvBool(False)
+    # Gated DeltaProduct: use the fused single-token decode / variable-length
+    # prefill Triton kernels instead of the FLA chunk pipeline.
+    SGLANG_GDP_DECODE_KERNEL = EnvBool(False)
+    SGLANG_GDP_PREFILL_KERNEL = EnvBool(False)
 
     # ===================================================================
     # Inkling
