@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -53,7 +54,21 @@ def _jit_gguf_moe_vec_module(dtype: torch.dtype, quant_type: int) -> Module:
     )
 
 
-@torch.library.custom_op("sglang::gguf_moe_a8_vec", mutates_args=())
+def _gguf_moe_a8_vec_fake(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    topk_ids: torch.Tensor,
+    top_k: int,
+    quant_type: int,
+    row: int,
+    tokens: int,
+) -> torch.Tensor:
+    return input.new_empty((tokens * top_k, row))
+
+
+@register_custom_op(
+    op_name="gguf_moe_a8_vec", mutates_args=[], fake_impl=_gguf_moe_a8_vec_fake
+)
 def _gguf_moe_a8_vec_op(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -73,19 +88,6 @@ def _gguf_moe_a8_vec_op(
         input, weight, topk_ids, output, quantized_input, top_k, row, tokens
     )
     return output
-
-
-@_gguf_moe_a8_vec_op.register_fake
-def _gguf_moe_a8_vec_fake(
-    input: torch.Tensor,
-    weight: torch.Tensor,
-    topk_ids: torch.Tensor,
-    top_k: int,
-    quant_type: int,
-    row: int,
-    tokens: int,
-) -> torch.Tensor:
-    return input.new_empty((tokens * top_k, row))
 
 
 @debug_kernel_api

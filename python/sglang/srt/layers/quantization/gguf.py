@@ -78,12 +78,9 @@ def _register_gguf_fake_ops() -> None:
     """Register FakeTensor/Meta kernels for sgl_kernel GGUF ops when missing so torch.compile traces them."""
     if not (_is_cuda or _is_musa):
         return
-    sgl_ns = getattr(torch.ops, "sgl_kernel", None)
-    if sgl_ns is None:
-        return
 
     def _missing_meta(op_name: str, overload: str = "default") -> bool:
-        op = getattr(sgl_ns, op_name, None)
+        op = getattr(torch.ops.sgl_kernel, op_name, None)
         if op is None or overload not in op.overloads():
             return False
         pkt = getattr(op, overload)
