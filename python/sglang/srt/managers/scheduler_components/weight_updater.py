@@ -31,6 +31,7 @@ from sglang.srt.distributed.communication_op import (
     control_request_all_gather_object,
     control_request_barrier,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -183,6 +184,7 @@ class SchedulerWeightUpdaterManager:
             )
         return success, message
 
+    @mark_stage(Stage.WEIGHTS)
     def _refresh_draft_weight_copies(self) -> None:
         """Let the draft re-copy weights it derived from the model (a DFlash2
         draft's hot lm_head rows). Runs on the stage that hosts the draft after
@@ -481,6 +483,7 @@ class SchedulerWeightUpdaterManager:
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
         )
 
+    @mark_stage(Stage.WEIGHTS)
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
         if self._session is None:

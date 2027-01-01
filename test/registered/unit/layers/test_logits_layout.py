@@ -165,7 +165,9 @@ class TestLogitsLayout(CustomTestCase):
 
             seen = {}
 
-            def fake_argmax(logits, softcap, valid_width, col_offset):
+            def fake_argmax(
+                logits, softcap, valid_width, col_offset, *, split_rows=False
+            ):
                 seen["valid_width"] = valid_width
                 seen["col_offset"] = col_offset
                 return torch.zeros((logits.shape[0], 2), dtype=torch.float32)
