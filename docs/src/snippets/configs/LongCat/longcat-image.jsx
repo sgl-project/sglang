@@ -35,7 +35,6 @@ export const config = (() => {
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

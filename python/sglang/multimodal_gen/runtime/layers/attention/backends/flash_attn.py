@@ -481,7 +481,9 @@ class FlashAttentionImpl(AttentionImpl):
                 return_softmax_lse=return_softmax_lse,
                 ver=fa_ver,
             )
-            return output
+            # FA3 appends its split accumulators after the LSE. Callers expect
+            # the same (output, lse) pair as FA4.
+            return output[:2] if return_softmax_lse else output
 
         if fa_ver == 4:
             if return_softmax_lse:

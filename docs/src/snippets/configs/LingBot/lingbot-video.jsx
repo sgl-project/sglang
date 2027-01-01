@@ -25,7 +25,6 @@ export const config = (() => {
     modelName: "LingBot-Video 1.0",
     supportedHardware: ["cuda"],
     hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [],
     commandBuilder: {

@@ -5,6 +5,7 @@
 """Custom normalization layers."""
 
 import functools
+import weakref
 from typing import Optional, Tuple, Union
 
 import torch
@@ -557,6 +558,11 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         if torch.is_grad_enabled():
             return param.float().to(device=device)
 
+        # Inference tensors do not track a version counter and can be mutated
+        # in place under inference_mode, so caching them is never sound.
+        if param.is_inference():
+            return param.detach().to(device=device, dtype=torch.float32)
+
         key = (
             param.data_ptr(),
             param._version,
@@ -565,12 +571,21 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
             param.dtype,
         )
         cache = self.__dict__.get(attr)
-        if cache is not None and cache[0] == key:
+        if cache is not None and cache[0] == key and cache[2]() is param:
             return cache[1]
 
         fp32_param = param.detach().to(device=device, dtype=torch.float32)
-        self.__dict__[attr] = (key, fp32_param)
+        self.__dict__[attr] = (key, fp32_param, weakref.ref(param))
         return fp32_param
+
+    def _apply(self, fn, recurse=True):
+        out = super()._apply(fn, recurse=recurse)
+        # .to()/.cuda() replace param.data in place; the allocator may reuse a
+        # freed address with version 0, which the (data_ptr, version) key
+        # alone cannot distinguish from the cached entry.
+        self.__dict__.pop("_weight_fp32_cache", None)
+        self.__dict__.pop("_bias_fp32_cache", None)
+        return out
 
     def forward_native(self, inputs: torch.Tensor) -> torch.Tensor:
         origin_dtype = inputs.dtype

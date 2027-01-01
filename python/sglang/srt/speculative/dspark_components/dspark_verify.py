@@ -6,6 +6,9 @@ from typing import Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.communication.dspark_sharded_accept import (
+    accept_sampling_sharded,
+)
 from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
@@ -28,15 +31,14 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     build_ring_commit_inject_layout,
     scatter_compact_to_strided_into,
 )
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
-    accept_sampling_sharded,
-)
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_sample_graph,
 )
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.vocab_parallel_embedding import lm_head_vp_group
 from sglang.srt.managers.overlap_utils import (
     FutureRelayBuffers,
     offer_future_relay_buffers,
@@ -54,6 +56,11 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
+from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
+    DsparkVpShard,
+    accept_vp_shards,
+    resolve_verify_shards,
+)
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
@@ -62,12 +69,13 @@ from sglang.srt.speculative.spec_utils import (
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cuda, is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 logger = logging.getLogger(__name__)
 
+_is_cuda = is_cuda()
 _is_npu = is_npu()
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
@@ -105,6 +113,7 @@ def draft_folds_static_commit(
 class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
+    expert_distribution_metrics: Optional[ExpertDistributionMetrics]
 
 
 def candidate_request_length_bound(
@@ -134,7 +143,7 @@ def candidate_request_length_bound(
 class ShardVerify(msgspec.Struct, frozen=True):
     """SGLANG_INKLING2_DSPARK_SHARDED_VERIFY: the target's LogitsProcessor, which leaves a target verify's logits on
     this rank's vocab shard (defer_verify_gather, set before graph capture), and the row alignment hint for the
-    sharded accept on that shard (sharded_accept_hip._target_row)."""
+    sharded accept on that shard (dspark_sharded_accept._target_row)."""
 
     processor: object
     row_align: int
@@ -308,6 +317,8 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        target_sharded: bool = False,
+        vp_stacked_target: bool = False,
         target_on_shard: bool = False,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
@@ -331,17 +342,24 @@ class TargetVerifyExecutor:
             draft_input=draft_input,
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
+            prefix_lens=prefix_lens,
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            target_sharded=target_sharded,
+            vp_stacked_target=vp_stacked_target,
+            simulated_num_correct_drafts=(
+                self._simulated_num_correct_drafts if target_sharded else None
+            ),
             split_group=self._split_accept_group,
             target_shard_align=(
                 self.shard_verify.row_align if target_on_shard else None
             ),
         )
-        greedy_bonus = (
-            simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
-        )
+        # When target_sharded=True, accept_sampling_sharded already drew the
+        # simulated bonus across all vocab shards.
+        sim_bonus_info = None if target_sharded else simulate_bonus_sampling_info
+        greedy_bonus = sim_bonus_info is None and sampling_info.facts.all_greedy
         sync_site = (
             SpecTpSyncSite.DSPARK_ACCEPT_GREEDY
             if greedy_bonus
@@ -357,9 +375,11 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
-            target_logits=target_logits,
-            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            simulated_num_correct_drafts=(
+                None if target_sharded else self._simulated_num_correct_drafts
+            ),
+            target_logits=None if target_sharded else target_logits,
+            simulate_bonus_sampling_info=sim_bonus_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
             candidates=verify_ids_2d,
             draft_block=draft_block,
@@ -406,7 +426,14 @@ class TargetVerifyExecutor:
         *,
         batch: ScheduleBatch,
         idle_layout: Optional[RaggedVerifyLayout],
-    ) -> None:
+        draft_sampler=None,
+        markov_head=None,
+        noise=None,
+        draft_bsg: int = 0,
+        greedy_draft: bool = False,
+        sharded_accept: bool = False,
+        vp_shard: DsparkVpShard | None = None,
+    ) -> Optional[ExpertDistributionMetrics]:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
         device = self.model_runner.device
@@ -447,11 +474,58 @@ class TargetVerifyExecutor:
         )
         if not _is_npu:
             verify_forward_batch.mark_forward_metadata_ready()
-        self.target_worker.forward_batch_generation(
+        target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
+        metrics = target_out.expert_distribution_metrics
+        if vp_shard is None or not vp_shard.spans_replicas:
+            return metrics
+        vp_group = vp_shard.group
+        vp_size = vp_group.world_size
+        logits_output = target_out.logits_output
+        shard_meta = logits_output.vocab_slice if logits_output is not None else None
+        has_draft_vp = draft_bsg > 0 and draft_sampler is not None and not greedy_draft
+        slots = self.verify_num_draft_tokens
+        bsg = (
+            logits_output.next_token_logits.shape[0] // (vp_size * slots)
+            if shard_meta is not None
+            else 0
+        )
+        local_can_vp_sharded = (
+            shard_meta is not None
+            and sharded_accept
+            and draft_sampler is not None
+            and markov_head is not None
+            and noise is not None
+            and not self._block_verification
+            and draft_bsg == bsg
+        )
+        use_vp_sharded, _ = resolve_verify_shards(
+            vp_group,
+            logits_output,
+            draft_sampler.step_logits[: vp_size * draft_bsg] if has_draft_vp else None,
+            bs=0,
+            slots=slots,
+            draft_vocab_size=(
+                draft_sampler.model.lm_head.org_vocab_size if has_draft_vp else 0
+            ),
+            can_accept=local_can_vp_sharded,
+            need_full_draft=False,
+            spans_replicas=vp_shard.spans_replicas,
+        )
+        if use_vp_sharded:
+            accept_vp_shards(
+                vp_group,
+                markov_head.vocab_shard,
+                noise,
+                target_logits=logits_output.next_token_logits,
+                draft_logits=draft_sampler.step_logits,
+                slots=slots,
+                simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            )
+        return metrics
 
     def run_non_compact(
         self,
@@ -525,6 +599,7 @@ class TargetVerifyExecutor:
         return TargetVerifyResult(
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
+            expert_distribution_metrics=target_out.expert_distribution_metrics,
         )
 
     def commit_hidden(
@@ -614,7 +689,12 @@ class TargetVerifyExecutor:
         batch.out_cache_loc = ragged_window.verify_cache_loc
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
+        # DeepSeek-V4 adds the verify rows when building attention metadata.
+        # Its candidate graph selector also expects committed lengths.
+        if (
+            seq_lens_cpu_backup is not None
+            and not self._verify_backend_self_adds_seq_lens()
+        ):
             verify_lens_cpu = (
                 layout.verify_lens_cpu
                 if layout.verify_lens_cpu is not None
@@ -888,6 +968,7 @@ class DsparkVerifyEpilogue:
         if (
             not isinstance(out, LogitsProcessorOutput)
             or out.next_token_logits is None
+            or out.vocab_slice is not None
             or out.hidden_states is None
         ):
             return
@@ -971,17 +1052,18 @@ class DsparkVerifyEpilogue:
             self.inject_gate_buf,
         )
         if committed_engram and (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+            or (_is_npu and torch.npu.is_current_stream_capturing())
         ):
             self.folds_engram_commit = True
         if self._post_fold:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)
         if not self.folds_static_commit:
             return
-        gated_commit_lens = (
-            torch.minimum(accept_lens, self.verify_lens_buf[:bs].to(torch.int32))
-            * self.inject_gate_buf
-        )
+        # Write the minimum directly to int32 to avoid a separate cast on replay.
+        gated_commit_lens = torch.empty_like(accept_lens)
+        torch.minimum(accept_lens, self.verify_lens_buf[:bs], out=gated_commit_lens)
+        gated_commit_lens.mul_(self.inject_gate_buf)
         if self._draft_folds_static_commit:
             with draft_model_scope():
                 self.commit_ctx.draft_model.store_verify_commit(
@@ -1062,7 +1144,8 @@ class DsparkVerifyEpilogue:
             return
         if self.future_relay is None:
             assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+                or (_is_npu and torch.npu.is_current_stream_capturing())
             ), "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
@@ -1430,11 +1513,10 @@ def _accepts_on_shards(
 ) -> bool:
     # The sharded accept is a Triton chain rule on temperature-only target
     # probabilities; block verification and truncated sampling need the whole vocab.
-    # A SimpleNamespace stand-in (unit tests) has no vocab_shard.
-    shard = getattr(draft_block, "vocab_shard", None)
     return (
-        shard is not None
-        and not getattr(draft_block, "greedy_draft", False)
+        draft_block.vocab_shard is not None
+        and not draft_block.greedy_draft
+        and not facts.seeded
         and not block_verification
         and not facts.truncates
     )
@@ -1442,7 +1524,7 @@ def _accepts_on_shards(
 
 def _whole_vocab_logits(draft_block: DraftBlockResult, vocab_size: int) -> torch.Tensor:
     logits = draft_block.corrected_logits
-    shard = getattr(draft_block, "vocab_shard", None)
+    shard = draft_block.vocab_shard
     if shard is None:
         return logits
     # Kept on the shards, but this batch needs the whole vocab.
@@ -1492,6 +1574,68 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
     return draft_probs
 
 
+def _seeded_target_predictions(
+    target_logits: torch.Tensor,
+    sampling_info,
+    prefix_lens: torch.Tensor,
+    width: int,
+) -> torch.Tensor:
+    """Draw from the ordinary target at each absolute decode position."""
+    from sglang.srt.layers.sampler import (
+        multinomial_with_seed,
+        sampling_from_probs_torch,
+        top_k_top_p_min_p_filter_sorted_probs_torch,
+        top_k_top_p_min_p_sampling_from_probs_torch,
+    )
+
+    vocab = target_logits.shape[-1]
+    target_logits = target_logits.view(-1, vocab)
+    # Bound scratch at 4M entries per group (32 MiB per fp64 buffer).
+    group = max(1, (4 * 1024 * 1024) // vocab)
+    slots = torch.arange(width, dtype=prefix_lens.dtype, device=prefix_lens.device)
+    positions = (prefix_lens[:, None] + slots).flatten()
+    seeds = sampling_info.sampling_seeds.repeat_interleave(width)
+    temperatures = sampling_info.temperatures.repeat_interleave(width, dim=0)
+    facts = sampling_info.facts
+    if facts.truncates:
+        top_ks = sampling_info.top_ks.repeat_interleave(width)
+        top_ps = sampling_info.top_ps.repeat_interleave(width)
+        min_ps = sampling_info.min_ps.repeat_interleave(width)
+
+    draws = []
+    for start in range(0, positions.numel(), group):
+        span = slice(start, start + group)
+        probs = torch.softmax(target_logits[span] / temperatures[span], dim=-1)
+        if not facts.truncates:
+            tokens = sampling_from_probs_torch(probs, seeds[span], positions[span])
+        elif facts.max_top_k is None:
+            tokens = top_k_top_p_min_p_sampling_from_probs_torch(
+                probs,
+                top_ks[span],
+                top_ps[span],
+                min_ps[span],
+                facts.need_min_p,
+                seeds[span],
+                positions[span],
+            )
+        else:
+            # Preserve full-vocabulary tie order and cumulative ranks. Only
+            # the seeded noise after masking can ignore the zero-weight tail.
+            weights, indices = probs.sort(dim=-1, descending=True)
+            top_k_top_p_min_p_filter_sorted_probs_torch(
+                weights, top_ks[span], top_ps[span], min_ps[span], facts.need_min_p
+            )
+            # A tiny first draw can leave the shared compiled sampler with
+            # a small reduction tile for later full-vocabulary draws.
+            support = weights[:, : max(facts.max_top_k, 4096)].to(torch.float64)
+            selected = multinomial_with_seed(
+                support.log_(), seeds[span], positions[span]
+            )
+            tokens = indices.gather(1, selected).view(-1).to(torch.int32)
+        draws.append(tokens)
+    return torch.cat(draws).view(-1, width)
+
+
 def accept_draft_tokens(
     *,
     candidates: torch.Tensor,
@@ -1501,15 +1645,19 @@ def accept_draft_tokens(
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
+    prefix_lens: Optional[torch.Tensor] = None,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    target_sharded: bool = False,
+    vp_stacked_target: bool = False,
+    simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     split_group=None,
     target_shard_align: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """target_shard_align: None, target_logits hold the whole vocab; else they are this rank's vocab shard
     (column 0 = draft_block.vocab_shard.start), which only the sharded sampling accept reads, with this row
-    alignment hint (sharded_accept_hip._target_row)."""
+    alignment hint (dspark_sharded_accept._target_row)."""
     if target_shard_align is not None:
         assert not sampling_info.facts.any_greedy and _accepts_on_shards(
             draft_block, sampling_info.facts, block_verification
@@ -1523,24 +1671,58 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
         )
-    if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
+    if _is_cuda and sampling_info.facts.seeded:
+        # Seeding acceptance coins alone still ties output to the random draft.
+        # Keep the matching prefix and emit the first differing target draw.
+        assert prefix_lens is not None
+        sampled = AcceptGreedy.execute(
+            candidates=candidates,
+            target_logits=target_logits,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=_seeded_target_predictions(
+                target_logits, sampling_info, prefix_lens, verify_num_draft_tokens
+            ),
+        )
+    elif _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
-        sampled = accept_sampling_sharded(
-            candidates=candidates,
-            target_logits=target_logits,
-            draft_logits=draft_block.corrected_logits,
-            temperatures=draft_block.temperatures,
-            vocab_start=shard.start,
-            width=shard.width,
-            gather_stacked=shard.gather.gather_stacked,
-            key=draft_block.noise.key,
-            offset=draft_block.noise.offset,
-            verify_lens=cutoff_verify_lens,
-            target_col_offset=None if target_shard_align is None else 0,
-            target_row_align=1 if target_shard_align is None else target_shard_align,
+        vp_group = (
+            lm_head_vp_group() if (target_sharded and vp_stacked_target) else None
         )
+        if vp_group is not None:
+            sampled = accept_vp_shards(
+                vp_group,
+                shard,
+                draft_block.noise,
+                target_logits=target_logits,
+                draft_logits=draft_block.corrected_logits,
+                slots=candidates.shape[1],
+                candidates=candidates,
+                temperatures=draft_block.temperatures,
+                cutoff_verify_lens=cutoff_verify_lens,
+                simulated_num_correct_drafts=simulated_num_correct_drafts,
+            )
+        else:
+            sampled = accept_sampling_sharded(
+                candidates=candidates,
+                target_logits=target_logits,
+                draft_logits=draft_block.corrected_logits,
+                temperatures=draft_block.temperatures,
+                vocab_start=shard.start,
+                width=shard.width,
+                gather_stacked=shard.gather.gather_stacked,
+                key=draft_block.noise.key,
+                offset=draft_block.noise.offset,
+                verify_lens=cutoff_verify_lens,
+                target_sharded=target_sharded,
+                simulated_num_correct_drafts=simulated_num_correct_drafts,
+                target_col_offset=None if target_shard_align is None else 0,
+                target_row_align=1
+                if target_shard_align is None
+                else target_shard_align,
+            )
     elif _blockwise_rejection_applies(
         facts=sampling_info.facts,
         rejection_noise=rejection_noise,
@@ -1551,7 +1733,9 @@ def accept_draft_tokens(
             candidates=candidates,
             target_logits=target_logits,
             draft_logits=(
-                None if draft_block.greedy_draft else draft_block.corrected_logits
+                None
+                if draft_block.greedy_draft
+                else _whole_vocab_logits(draft_block, target_logits.shape[-1])
             ),
             target_temperatures=sampling_info.temperatures,
             draft_temperatures=draft_block.temperatures,

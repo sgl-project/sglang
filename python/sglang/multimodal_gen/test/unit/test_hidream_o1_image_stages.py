@@ -21,6 +21,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
     HiDreamO1ImagePipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.hidream_o1_image import (
+    _VARIANT_DEFAULTS,
     HiDreamO1ImageSamplingParams,
 )
 from sglang.multimodal_gen.registry import _get_config_info, get_model_info
@@ -31,15 +32,12 @@ from sglang.multimodal_gen.runtime.models.dits.hidream_o1_image import _mixed_at
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
     FlowUniPCMultistepScheduler,
 )
-from sglang.multimodal_gen.runtime.pipelines.hidream_o1_image import (
-    HIDREAM_O1_FLOW_SHIFT,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hidream_o1_image import (
     HIDREAM_O1_MROPE_FIX_POINT,
-    HIDREAM_O1_NOISE_SCALE,
     HIDREAM_O1_T_EPS,
     HiDreamO1ImageDenoisingStage,
     _attention_schedule,
+    _maybe_attach_attention_schedule,
     _resolve_single_prompt,
     build_hidream_o1_attention_mask,
     build_hidream_o1_position_ids,
@@ -49,6 +47,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
 
 PATCH_SIZE = 32
 CPU = torch.device("cpu")
+
+# Flow shift the reference implementation trains and samples with; a named
+# constant because the tests pin the UniPC contract against it.
+HIDREAM_O1_FLOW_SHIFT = 3.0
+
+noise_scale = _VARIANT_DEFAULTS["full"]["noise_scale_start"]
 
 
 class TestHiDreamO1PositionIds(unittest.TestCase):
@@ -327,8 +331,10 @@ class TestHiDreamO1MaskedGQA(unittest.TestCase):
         self.assertEqual(static.shape, actual.shape)
 
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0),
-        "requires SM100",
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
+        "requires SM100 or SM103",
     )
     def test_explicit_backend_and_other_requests_keep_the_original_path(self):
         module = hidream_dit.HiDreamO1Attention.__new__(hidream_dit.HiDreamO1Attention)
@@ -405,8 +411,10 @@ class TestHiDreamO1Noise(unittest.TestCase):
     def test_seed_offset_is_one(self) -> None:
         """The reference draws noise from ``seed + 1`` on a CPU generator.
 
-        Dropping the offset would still produce a valid image, just a different
-        one than every published sample, so nothing else would flag it.
+        The scale itself comes from the per-variant recipe table now, so the
+        test passes the Dev variant's noise_scale_start explicitly. Dropping
+        the offset would still produce a valid image, just a different one
+        than every published sample, so nothing else would flag it.
         """
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hidream_o1_image import (
             HiDreamO1ImageBeforeDenoisingStage,
@@ -423,13 +431,12 @@ class TestHiDreamO1Noise(unittest.TestCase):
             channels=3,
             dtype=torch.float32,
             device=CPU,
+            noise_scale=noise_scale,
         )
 
         def reference(seed: int) -> torch.Tensor:
             generator = torch.Generator("cpu").manual_seed(seed)
-            noise = HIDREAM_O1_NOISE_SCALE * torch.randn(
-                (1, 3, 64, 64), generator=generator
-            )
+            noise = noise_scale * torch.randn((1, 3, 64, 64), generator=generator)
             return patchify_pixels(noise, PATCH_SIZE)
 
         self.assertTrue(torch.equal(latents, reference(42)))
@@ -575,9 +582,8 @@ class TestHiDreamO1Config(unittest.TestCase):
             with self.subTest(option=option), self.assertRaisesRegex(ValueError, flag):
                 config.validate_server_args(SimpleNamespace(sp_degree=1))
 
-    def test_dynamic_batching_is_disabled(self) -> None:
-        """A merged multi-prompt batch fails every request in it."""
-        self.assertFalse(HiDreamO1ImagePipelineConfig().supports_dynamic_batching())
+    def test_dynamic_batching_is_enabled(self) -> None:
+        self.assertTrue(HiDreamO1ImagePipelineConfig().supports_dynamic_batching())
 
     def test_multi_prompt_is_refused(self) -> None:
         self.assertEqual(_resolve_single_prompt("a cat", field_name="prompt"), "a cat")
@@ -672,6 +678,43 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
                     ).transpose(1, 2)
                     actual = _mixed_attention(q, k, v, text_len - 1, 0.25)
                     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+
+    def test_attention_schedule_enables_on_sm100_and_sm103(self) -> None:
+        mask = torch.ones(1, 1, 4, 4)
+        ids = torch.arange(4)
+        policy = CFGPolicy(
+            branches=[
+                CFGBranch("positive", True, {"input_ids": ids, "attention_mask": mask}),
+            ]
+        )
+        batch = SimpleNamespace(
+            sampling_params=SimpleNamespace(
+                quality="high",
+                attention_backend_override=None,
+                skip_softmax_params=None,
+            ),
+            sigmas=[1.0, 0.5, 0.25],
+        )
+        for hip, cap, expected in (
+            (None, (10, 0), True),
+            (None, (10, 3), True),
+            (None, (9, 0), False),
+            ("6.3.0", (10, 3), False),
+        ):
+            with self.subTest(hip=hip, capability=cap):
+                ctx = SimpleNamespace(
+                    target_dtype=torch.bfloat16,
+                    latents=SimpleNamespace(device=torch.device("cuda", 0)),
+                    cfg_policy=policy,
+                    timesteps=[0, 1, 2],
+                    extra={},
+                )
+                with (
+                    patch.object(torch.version, "hip", hip),
+                    patch.object(torch.cuda, "get_device_capability", return_value=cap),
+                ):
+                    _maybe_attach_attention_schedule(batch, ctx)
+                self.assertEqual("attention_schedule" in ctx.extra, expected)
 
 
 if __name__ == "__main__":

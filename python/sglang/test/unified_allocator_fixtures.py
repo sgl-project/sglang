@@ -1411,3 +1411,37 @@ def fused_draft_layout_summary(bundle, placement, bindings) -> dict:
         drafts.append(draft)
     out["drafts"] = tuple(drafts)
     return out
+
+
+def build_window_forward_batch(runner, ids, mode, rows, prefix_lens, input_lens):
+    """Build and plan-bind a ForwardBatch for extend or decode over unified window pools."""
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+    seq_lens = [p + n for p, n in zip(prefix_lens, input_lens)]
+    positions = [p + i for p, n in zip(prefix_lens, input_lens) for i in range(n)]
+    out = torch.cat(
+        [ids[r][p : p + n] for r, p, n in zip(rows, prefix_lens, input_lens)]
+    )
+    batch = ForwardBatch(
+        forward_mode=mode,
+        batch_size=len(rows),
+        input_ids=torch.zeros(len(positions), dtype=torch.int64, device="cuda"),
+        req_pool_indices=torch.tensor(rows, dtype=torch.int32, device="cuda"),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
+        seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
+        out_cache_loc=out,
+        seq_lens_sum=sum(seq_lens),
+        positions=torch.tensor(positions, dtype=torch.int64, device="cuda"),
+    )
+    runner.runner_ids.bind_own_plan(batch)
+    if mode.is_extend():
+        batch.extend_prefix_lens = torch.tensor(
+            prefix_lens, dtype=torch.int32, device="cuda"
+        )
+        batch.extend_prefix_lens_cpu = list(prefix_lens)
+        batch.extend_seq_lens = torch.tensor(
+            input_lens, dtype=torch.int32, device="cuda"
+        )
+        batch.extend_seq_lens_cpu = list(input_lens)
+        batch.extend_num_tokens = sum(input_lens)
+    return batch
