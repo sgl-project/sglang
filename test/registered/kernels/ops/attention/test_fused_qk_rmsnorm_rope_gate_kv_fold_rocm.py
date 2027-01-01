@@ -128,7 +128,9 @@ class TestKVFoldBitwise(CustomTestCase):
         loc[: min(2, num_tokens - 1)] = 0
         return q_gate, k, v, q_weight, k_weight, positions, loc
 
-    def _run(self, q_gate, k, v, q_weight, k_weight, positions, kv_cache=None):
+    def _run(
+        self, q_gate, k, v, q_weight, k_weight, positions, kv_cache=None, copy_gate=True
+    ):
         mrope = positions.dim() == 2
         return fused_qk_gemma_rmsnorm_rope_gate(
             q_gate,
@@ -144,6 +146,7 @@ class TestKVFoldBitwise(CustomTestCase):
             ROTARY_DIM,
             has_gate=True,
             mrope_axis_map=self.rope.axis_map if mrope else None,
+            copy_gate=copy_gate,
             v=v if kv_cache is not None else None,
             kv_cache=kv_cache,
         )
@@ -212,20 +215,29 @@ class TestKVFoldBitwise(CustomTestCase):
         )
 
     def test_fold_matches_unfolded_kernel_plus_set_kv_buffer(self):
-        """At decode (T=1, 8), verify / draft extend (T=32) and the largest served
-        verify batch (T=192), 1-D and mrope positions, bf16: q/k/gate unchanged by
-        the fold and within rounding of an fp32 reference, the K/V pool rows
+        """At decode (T=1, 8), verify / draft extend (T=32) and a large verify batch
+        (T=192), 1-D and mrope positions, bf16, with the gate copied and as the
+        in-place view the Qwen3.5 prepare uses (copy_gate=False): q/k/gate unchanged
+        by the fold and within rounding of an fp32 reference, the K/V pool rows
         identical to set_kv_buffer's, and slot 0 left untouched; int32 slots too."""
-        for num_tokens in (1, 8, 32, 192):
-            for mrope in (False, True):
-                with self.subTest(T=num_tokens, mrope=mrope):
-                    self._check_fold(num_tokens, torch.bfloat16, mrope)
+        for copy_gate in (False, True):
+            for num_tokens in (1, 8, 32, 192):
+                for mrope in (False, True):
+                    with self.subTest(T=num_tokens, mrope=mrope, copy_gate=copy_gate):
+                        self._check_fold(
+                            num_tokens, torch.bfloat16, mrope, copy_gate=copy_gate
+                        )
         with self.subTest(T=32, mrope=True, loc="int32"):
             self._check_fold(32, torch.bfloat16, True, loc_dtype=torch.int32)
 
     def test_slots_outside_the_pool_are_not_written(self):
         """store_cache device-asserts a slot outside the pool; the fold never writes
         one (nor a negative one), so the pool equals the store of the valid rows."""
+        for copy_gate in (False, True):
+            with self.subTest(copy_gate=copy_gate):
+                self._check_outside_slots(copy_gate)
+
+    def _check_outside_slots(self, copy_gate):
         q_gate, k, v, q_weight, k_weight, positions, loc = self._inputs(
             8, torch.bfloat16, mrope=True
         )
@@ -235,7 +247,7 @@ class TestKVFoldBitwise(CustomTestCase):
         bad = loc.clone()
         bad[2], bad[3], bad[4] = rows, 10**6, -3
         args = (q_gate, k, v, q_weight, k_weight, positions)
-        want = self._run(*args)
+        want = self._run(*args, copy_gate=copy_gate)
         want_pool = _new_pool()
         valid = torch.where((bad > 0) & (bad < rows), bad, torch.zeros_like(bad))
         want_pool.set_kv_buffer(
@@ -244,7 +256,7 @@ class TestKVFoldBitwise(CustomTestCase):
             want[1].view(8, NUM_KV_HEADS, HEAD_DIM),
             v.view(8, NUM_KV_HEADS, HEAD_DIM),
         )
-        got = self._run(*args, kv_cache=(*buffers, bad))
+        got = self._run(*args, kv_cache=(*buffers, bad), copy_gate=copy_gate)
         for name, a, b in zip(("q", "k", "gate"), got, want):
             self.assertTrue(torch.equal(a.view(torch.int16), b.view(torch.int16)), name)
         for name, a, b in (
@@ -271,14 +283,16 @@ class TestKVFoldBitwise(CustomTestCase):
                 kv_cache=(*pool.get_fp8_cast_store_buffers(0), loc),
             )
 
-    def _check_fold(self, num_tokens, dtype, mrope, loc_dtype=torch.int64):
+    def _check_fold(
+        self, num_tokens, dtype, mrope, loc_dtype=torch.int64, copy_gate=True
+    ):
         q_gate, k, v, q_weight, k_weight, positions, loc = self._inputs(
             num_tokens, dtype, mrope
         )
         args = (q_gate, k, v, q_weight, k_weight, positions)
 
         want_pool = _new_pool()
-        want = self._run(*args)
+        want = self._run(*args, copy_gate=copy_gate)
         want_pool.set_kv_buffer(
             SimpleNamespace(layer_id=0),
             loc,
@@ -289,7 +303,9 @@ class TestKVFoldBitwise(CustomTestCase):
         got_pool = _new_pool()
         buffers = got_pool.get_fp8_cast_store_buffers(0)
         self.assertIsNotNone(buffers)
-        got = self._run(*args, kv_cache=(*buffers, loc.to(loc_dtype)))
+        got = self._run(
+            *args, kv_cache=(*buffers, loc.to(loc_dtype)), copy_gate=copy_gate
+        )
 
         for name, a, b in zip(("q", "k", "gate"), got, want):
             self.assertTrue(torch.equal(a.view(torch.int16), b.view(torch.int16)), name)
