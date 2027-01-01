@@ -194,9 +194,9 @@ class BenchArgs:
             type=str,
             default=None,
             help=(
-                "JSON string defining random request profiles. "
-                "Each profile may contain: width, height, num_inference_steps, etc. "
-                "The 'weight' field controls sampling probability (relative weight)."
+                "JSON array of sampling profiles for --dataset random. "
+                "Each profile requires a relative weight, for example "
+                '[{"weight": 1, "width": 512, "height": 512}].'
             ),
         )
         parser.add_argument(
