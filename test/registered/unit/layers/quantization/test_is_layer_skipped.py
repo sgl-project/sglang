@@ -1,7 +1,19 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from sglang.srt.layers.quantization.awq.awq import AWQConfig, is_layer_skipped_awq
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.layers.quantization.awq.awq import (
+    AWQConfig,
+    AWQMarlinConfig,
+    is_layer_skipped_awq,
+)
+from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
 from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.model_loader.weight_utils import _maybe_attach_checkpoint_tensor_names
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -138,7 +150,7 @@ QWEN3_5_MAPPING = {
 }
 
 
-def _awq_config(modules_to_not_convert, packed_modules_mapping=None):
+def _awq_config(modules_to_not_convert, packed_modules_mapping=None, cls=AWQConfig):
     config = {
         "quant_method": "awq",
         "bits": 4,
@@ -148,7 +160,7 @@ def _awq_config(modules_to_not_convert, packed_modules_mapping=None):
     }
     if packed_modules_mapping is not None:
         config["packed_modules_mapping"] = packed_modules_mapping
-    return AWQConfig.from_config(config)
+    return cls.from_config(config)
 
 
 def _skipped(prefix, modules_to_not_convert, packed_modules_mapping=None):
@@ -219,6 +231,80 @@ class TestIsLayerSkippedAWQ(CustomTestCase):
                 "visual.blocks.0.attn.qkv_proj", ["visual"], self._qwen2_5_vl_mapping()
             )
         )
+
+    def test_manifest_overrides_exclusions_across_awq_configs(self):
+        """Mapped vision tensors and split text projections take precedence over exclusions."""
+        from sglang.srt.models.qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
+
+        vision = "visual.blocks.0.attn.qkv_proj"
+        text = "model.layers.0.self_attn"
+        names = [
+            "model.visual.blocks.0.attn.qkv.weight",
+            *(f"{text}.{proj}_proj.qweight" for proj in "qkv"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": dict.fromkeys(names, "model.safetensors")})
+            )
+            model = SimpleNamespace(model_path=folder, revision=None)
+            for cls in (AWQConfig, AWQMarlinConfig, MoeWNA16Config):
+                with (
+                    self.subTest(config=cls.__name__),
+                    patch(
+                        "sglang.srt.layers.quantization.awq.awq.verify_marlin_supported"
+                    ),
+                    patch(
+                        "sglang.srt.layers.quantization.moe_wna16.get_device_capability",
+                        return_value=(8, 0),
+                    ),
+                ):
+                    config = _awq_config([text], self._qwen2_5_vl_mapping(), cls)
+                    _maybe_attach_checkpoint_tensor_names(config, model, LoadConfig())
+                    config.apply_weight_name_mapper(
+                        Qwen2_5_VLForConditionalGeneration.hf_to_sglang_mapper
+                    )
+                    self.assertTrue(config.is_linear_unquantized(vision))
+                    self.assertFalse(config.is_linear_unquantized(f"{text}.qkv_proj"))
+                    config.set_checkpoint_tensor_names(None)
+                    self.assertTrue(config.is_linear_unquantized(f"{text}.qkv_proj"))
+
+    def test_direct_manifest_hit_precedes_fusion(self):
+        """A single checkpoint tensor takes precedence over a declared fusion."""
+        config = _awq_config(["mlp"], {"query_key_value": ["query", "key", "value"]})
+        config.set_checkpoint_tensor_names(
+            ["attn.query_key_value.weight", "mlp.gate_up_proj.qweight"]
+        )
+        self.assertTrue(config.is_linear_unquantized("attn.query_key_value"))
+        self.assertFalse(config.is_linear_unquantized("mlp.gate_up_proj"))
+
+    def test_manifest_requires_exact_scoped_shards(self):
+        """Only K=V layers can omit v_proj, including under a multimodal wrapper."""
+        attn = "layers.0.self_attn"
+        other = "layers.1.self_attn"
+        for root in ("model", "model.language_model"):
+            with self.subTest(root=root):
+                config = _awq_config([])
+                config.set_checkpoint_tensor_names(
+                    [
+                        f"{layer}.{proj}_proj.weight"
+                        for layer in (attn, other)
+                        for proj in ("q", "k")
+                    ]
+                )
+                config.update_packed_modules_mapping(
+                    {f"{attn}.qkv_proj": [f"{attn}.q_proj", f"{attn}.k_proj"]}
+                )
+                self.assertTrue(config.is_linear_unquantized(f"{root}.{attn}.qkv_proj"))
+                with self.assertRaisesRegex(ValueError, "v_proj"):
+                    config.is_linear_unquantized(f"{root}.{other}.qkv_proj")
+
+    def test_manifest_rejects_mixed_precision(self):
+        config = _awq_config(["mlp"])
+        config.set_checkpoint_tensor_names(
+            ["mlp.gate_proj.weight", "mlp.up_proj.qweight"]
+        )
+        with self.assertRaisesRegex(ValueError, "same precision"):
+            config.is_linear_unquantized("mlp.gate_up_proj")
 
     def test_shard_name_match_does_not_decide_for_the_other_shards(self):
         """Whisper: "v_proj" inside "kv_proj" leaves K quantized, so it is rejected."""

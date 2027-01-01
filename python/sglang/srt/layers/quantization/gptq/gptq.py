@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from copy import deepcopy
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
 
@@ -13,6 +13,10 @@ from sglang.srt.layers.quantization.base_config import (
     LinearMethodBase,
     QuantizationConfig,
     QuantizeMethodBase,
+)
+from sglang.srt.layers.quantization.checkpoint import (
+    _canonicalize_module_prefix,
+    _CheckpointMixin,
 )
 from sglang.srt.layers.quantization.marlin_utils import check_marlin_supported
 from sglang.srt.layers.quantization.utils import (
@@ -41,7 +45,6 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
-    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 logger = logging.getLogger(__name__)
 _, scalar_types = get_scalar_types()
@@ -66,7 +69,7 @@ def _moe_expert_modules(quant_config, layer: torch.nn.Module, prefix: str) -> Li
         found = sorted(m for m in modules if m.startswith(head))
         if found:
             return found
-        canon_head = _canonicalize_gptq_module_prefix(prefix) + "."
+        canon_head = _canonicalize_module_prefix(prefix) + "."
         canon = manifest.canon_weight_modules | manifest.canon_qweight_modules
         found = sorted(m for m in canon if m.startswith(canon_head))
         if found:
@@ -79,127 +82,9 @@ def _moe_expert_modules(quant_config, layer: torch.nn.Module, prefix: str) -> Li
     ]
 
 
-def _canonicalize_gptq_module_prefix(name: str) -> str:
-    """Normalize checkpoint and runtime wrapper prefixes without conflating MTP."""
-    name = name.lstrip(".").replace(".self_attn.", ".")
-    for wrapper in (
-        "model.language_model.",
-        "language_model.model.",
-        "language_model.",
-        "model.",
-    ):
-        if name.startswith(wrapper):
-            return name.removeprefix(wrapper)
-    return name
-
-
-class _CheckpointTensorManifest:
-    """Immutable index of dense vs GPTQ-quantized checkpoint modules.
-
-    ``__deepcopy__`` returns ``self`` in O(1) because ``get_linear_quant_method``
-    deep-copies the quantization config once per linear layer.
-    """
-
-    def __init__(
-        self,
-        weight_modules: Iterable[str],
-        qweight_modules: Iterable[str],
-    ) -> None:
-        self.weight_modules = frozenset(m.lstrip(".") for m in weight_modules if m)
-        self.qweight_modules = frozenset(m.lstrip(".") for m in qweight_modules if m)
-        self.canon_weight_modules = frozenset(
-            _canonicalize_gptq_module_prefix(m) for m in self.weight_modules
-        )
-        self.canon_qweight_modules = frozenset(
-            _canonicalize_gptq_module_prefix(m) for m in self.qweight_modules
-        )
-
-    @classmethod
-    def from_tensor_names(
-        cls, tensor_names: Iterable[str]
-    ) -> _CheckpointTensorManifest:
-        weight_modules: Set[str] = set()
-        qweight_modules: Set[str] = set()
-        for name in tensor_names:
-            if name.endswith(".weight"):
-                weight_modules.add(name.removesuffix(".weight"))
-            elif name.endswith(".qweight"):
-                qweight_modules.add(name.removesuffix(".qweight"))
-        return cls(weight_modules, qweight_modules)
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> _CheckpointTensorManifest:
-        return self
-
-    def with_weight_name_mapper(
-        self, hf_to_sglang_mapper: WeightsMapper
-    ) -> _CheckpointTensorManifest:
-        def _map_set(modules: frozenset[str]) -> Set[str]:
-            mapped_set = set(modules)
-            for mod in modules:
-                mapped = hf_to_sglang_mapper._map_name(f"{mod}.weight")
-                if mapped is not None and mapped.endswith(".weight"):
-                    mapped_set.add(mapped.removesuffix(".weight"))
-            return mapped_set
-
-        return _CheckpointTensorManifest(
-            _map_set(self.weight_modules),
-            _map_set(self.qweight_modules),
-        )
-
-    def classify_module(self, target: str) -> Optional[str]:
-        raw_target = target.lstrip(".")
-        has_dense = raw_target in self.weight_modules
-        has_quant = raw_target in self.qweight_modules
-        if has_dense and has_quant:
-            raise ValueError(
-                f"Checkpoint contains both dense '.weight' and quantized "
-                f"'.qweight' tensors for '{target}'."
-            )
-        if has_quant:
-            return "quantized"
-        if has_dense:
-            return "dense"
-
-        canon = _canonicalize_gptq_module_prefix(raw_target)
-        has_dense = canon in self.canon_weight_modules
-        has_quant = canon in self.canon_qweight_modules
-        if has_dense and has_quant:
-            raise ValueError(
-                f"Checkpoint contains both dense '.weight' and quantized "
-                f"'.qweight' tensors for '{target}'."
-            )
-        if has_quant:
-            return "quantized"
-        if has_dense:
-            return "dense"
-        return None
-
-
-class _GPTQCheckpointMixin:
-    """Shared checkpoint-manifest & packed-shard resolution for GPTQ configs."""
-
-    _checkpoint_tensor_manifest: Optional[_CheckpointTensorManifest] = None
-
-    def set_checkpoint_tensor_names(
-        self, tensor_names: Optional[Iterable[str]]
-    ) -> None:
-        if tensor_names is None:
-            self._checkpoint_tensor_manifest = None
-        else:
-            self._checkpoint_tensor_manifest = (
-                _CheckpointTensorManifest.from_tensor_names(tensor_names)
-            )
-
-    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper) -> None:
-        if self._checkpoint_tensor_manifest is not None:
-            self._checkpoint_tensor_manifest = (
-                self._checkpoint_tensor_manifest.with_weight_name_mapper(
-                    hf_to_sglang_mapper
-                )
-            )
-
+class _GPTQCheckpointMixin(_CheckpointMixin):
     def is_checkpoint_module_unquantized(self, prefix: str) -> bool:
-        manifest = getattr(self, "_checkpoint_tensor_manifest", None)
+        manifest = self._checkpoint_tensor_manifest
         if not prefix or manifest is None:
             return False
 
@@ -213,16 +98,9 @@ class _GPTQCheckpointMixin:
             return False
 
         parent = prefix[: -len(proj_name)]
-        shard_states = [
-            manifest.classify_module(f"{parent}{shard}") for shard in fused_shards
-        ]
-        if "dense" in shard_states and "quantized" in shard_states:
-            raise ValueError(
-                f"Detected mixed dense and quantized shards for fused layer "
-                f"'{prefix}' in checkpoint ({dict(zip(fused_shards, shard_states))}). "
-                "All shards of a fused layer must share the same precision."
-            )
-        return all(state == "dense" for state in shard_states)
+        return manifest.is_fused_layer_dense(
+            prefix, (parent + shard for shard in fused_shards), require_all=False
+        )
 
     def is_linear_unquantized(self, prefix: str) -> bool:
         return get_dynamic_override(

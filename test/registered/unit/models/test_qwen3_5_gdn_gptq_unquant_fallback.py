@@ -791,7 +791,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
         ):
             marlin_cfg = _make_wna16_gptq_config()
         self.assertTrue(marlin_cfg.use_marlin)
-        self.assertIsInstance(marlin_cfg._get_gptq_config(), GPTQMarlinConfig)
+        self.assertIsInstance(marlin_cfg._get_linear_config(), GPTQMarlinConfig)
         marlin_cfg.set_checkpoint_tensor_names(
             {
                 "model.layers.0.linear_attn.in_proj_b.weight",
@@ -807,20 +807,6 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
             marlin_cfg.get_quant_method(
                 ba_layer, "model.layers.0.linear_attn.in_proj_qkvz"
             )
-
-        with patch(
-            "sglang.srt.layers.quantization.moe_wna16.get_device_capability",
-            return_value=(8, 0),
-        ):
-            awq_cfg = MoeWNA16Config.from_config(
-                {
-                    "quant_method": "awq",
-                    "bits": 4,
-                    "group_size": 128,
-                    "zero_point": True,
-                }
-            )
-        self.assertFalse(awq_cfg.uses_checkpoint_tensor_manifest)
 
 
 if __name__ == "__main__":
