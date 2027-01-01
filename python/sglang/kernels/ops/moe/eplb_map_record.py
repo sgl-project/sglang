@@ -66,6 +66,14 @@ def _launch_map_record_hist(
     output: Optional[torch.Tensor] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> None:
+    if topk_ids.is_cuda and torch.version.cuda and not torch.compiler.is_compiling():
+        from sglang.kernels.ops.moe.eplb_cute import try_cute_map_record
+
+        if try_cute_map_record(
+            topk_ids, load_buffer, dispatch, output, num_token_non_padded
+        ):
+            return
+
     num_physical = load_buffer.numel()
     numel = topk_ids.numel()
     _eplb_map_record_hist_kernel[(triton.cdiv(numel, 256),)](
