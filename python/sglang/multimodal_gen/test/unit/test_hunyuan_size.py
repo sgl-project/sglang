@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -15,48 +14,19 @@ from sglang.multimodal_gen.configs.sample.hunyuan import (
     HunyuanSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.configs.task_type import DataType
-from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import (
     InputValidationStage,
 )
 from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
+from sglang.multimodal_gen.test.unit._helpers import _build_video_sampling
+from sglang.multimodal_gen.test.unit._helpers import _server_args as _make_server_args
 
 
 def _server_args(pipeline_config):
-    return SimpleNamespace(
-        model_path="hunyuanvideo-community/HunyuanVideo",
-        model_id=None,
-        backend="sglang",
-        performance_mode="manual",
-        pipeline_class_name=None,
-        pipeline_config=pipeline_config,
-        output_path=None,
-        comfyui_mode=True,
-        enable_cfg_parallel=False,
-        enable_breakable_cuda_graph=False,
-        enable_torch_compile=False,
-        enable_trace=False,
-        attention_backend_config={},
-        num_gpus=1,
-        warmup_steps=1,
-        warmup_num_frames=None,
+    return _make_server_args(
+        pipeline_config, model_path="hunyuanvideo-community/HunyuanVideo"
     )
-
-
-def _build_video_sampling(server_args, sampling_cls, fields):
-    with (
-        patch.object(openai_utils, "get_global_server_args", return_value=server_args),
-        patch.object(SamplingParams, "from_pretrained", return_value=sampling_cls()),
-    ):
-        return openai_utils.build_sampling_params(
-            "size",
-            prompt="a cat",
-            request_data_type=DataType.VIDEO,
-            num_frames=17,
-            **fields,
-        )
 
 
 @pytest.mark.parametrize(

@@ -239,7 +239,13 @@ class ParallelExecutor(PipelineExecutor):
                         use_nvtx,
                     )
                 elif paradigm == StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS:
-                    with use_sequence_parallel_group(get_cfg_sequence_parallel_group()):
+                    cfg_sp_group = get_cfg_sequence_parallel_group()
+                    if cfg_sp_group is None:
+                        raise RuntimeError(
+                            "SEQUENCE_PARALLEL_OVER_CFG_RANKS requires CFG "
+                            "parallelism to be initialized"
+                        )
+                    with use_sequence_parallel_group(cfg_sp_group):
                         batch = self._run_stage_with_executor_hooks(
                             stage,
                             stage_index,
