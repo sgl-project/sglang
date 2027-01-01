@@ -469,5 +469,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
 
     run_hook(validate_training_free_loop, server_args)
+    run_hook(validate_prefill_decode_interval, server_args)
 
     server_args._resolution_finished = True

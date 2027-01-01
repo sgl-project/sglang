@@ -308,6 +308,9 @@ from sglang.srt.managers.scheduler_components.checkpoint_manager import (
 from sglang.srt.managers.scheduler_components.decode_token_estimator import (
     DecodeTokenEstimator,
 )
+from sglang.srt.managers.scheduler_components.decode_wait_budget import (
+    DecodeWaitBudget,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -622,6 +625,8 @@ class Scheduler(
     SchedulerMlxOverlapMixin,
 ):
     """A scheduler that manages a tensor parallel GPU worker."""
+
+    _decode_wait_budget: Optional[DecodeWaitBudget] = None
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
@@ -1711,6 +1716,18 @@ class Scheduler(
         self._prefill_decode_interval_remaining = 0
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
+        )
+        decode_max_wait_ms = get_schedule().decode_max_wait_ms
+        self._decode_wait_budget = (
+            DecodeWaitBudget(
+                max_wait_ms=decode_max_wait_ms,
+                tp_rank_in_group=self.tp_group.rank_in_group,
+                tp_world_size=self.tp_group.world_size,
+                tp_first_rank=self.tp_group.first_rank,
+                tp_cpu_group=self.tp_cpu_group,
+            )
+            if decode_max_wait_ms > 0
+            else None
         )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
@@ -5658,6 +5675,15 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
+        elif (
+            self._decode_wait_budget is not None
+            and self._decode_wait_budget.should_defer_prefill(
+                running_batch,
+                last_batch,
+                get_finishing_reqs=self._reqs_finishing_inflight,
+            )
+        ):
+            new_batch = None
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
