@@ -1041,6 +1041,8 @@ def compare_first_actions(
             "openpi_shape": list(openpi_actions.shape),
         }
     diff = np.abs(sglang_actions[:horizon, :dim] - openpi_actions[:horizon, :dim])
+    if not np.isfinite(diff).all():
+        raise ValueError("Non-finite values in Pi0.5 action differences")
     return {
         "available": True,
         "common_shape": [int(horizon), int(dim)],
