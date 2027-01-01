@@ -234,7 +234,7 @@ class ImagePatcher:
     ) -> Step3Image:
         if isinstance(img, Image.Image):
             return img.crop((j, i, j + tw, i + th))
-        return img[:, i : i + th, j : j + tw].contiguous()
+        return F.crop(img, i, j, th, tw).contiguous()
 
     def __call__(
         self, img: Step3Image
@@ -494,6 +494,7 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         Step3p7ForConditionalGeneration,
         Step5ForConditionalGeneration,
     ]
+    video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # TODO, check _processor is tokenizer or processor.

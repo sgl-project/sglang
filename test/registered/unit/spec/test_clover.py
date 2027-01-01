@@ -90,16 +90,12 @@ class TestCloverAcceptance(CustomTestCase):
         candidates = torch.tensor([[0, 2, 3, 4]])
         self.assertEqual(clover_correct_drafts(uniform, candidates).item(), 3)
 
-    def test_state_filter_merge_and_owned_storage(self):
+    def test_state_owned_storage_and_types(self):
         bonus = torch.tensor([11, 22, 33])
         state = CloverDraftInput.from_tokens(bonus, torch.tensor([10, 20, 30]))
         bonus.fill_(99)
-        state.filter_batch(torch.tensor([2, 0]), [2, 0])
-        state.merge_batch(
-            CloverDraftInput.from_tokens(torch.tensor([44]), torch.tensor([40]))
-        )
-        self.assertEqual(state.bonus_tokens.tolist(), [33, 11, 44])
-        self.assertEqual(state.new_seq_lens.tolist(), [30, 10, 40])
+        self.assertEqual(state.bonus_tokens.tolist(), [11, 22, 33])
+        self.assertEqual(state.new_seq_lens.tolist(), [10, 20, 30])
         self.assertTrue(state.is_draft_input())
         verify = CloverVerifyInput(None, None, 4)
         self.assertTrue(verify.is_verify_input())

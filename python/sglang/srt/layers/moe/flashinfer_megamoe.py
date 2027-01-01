@@ -39,6 +39,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.utils.device import get_device_sm
 
 logger = logging.getLogger(__name__)
@@ -272,6 +273,7 @@ def _get_or_init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> Any:
     return layer._flashinfer_megamoe_layer
 
 
+@mark_stage(Stage.CONSTRUCT)
 def _ensure_flashinfer_megamoe_layer(
     layer: FusedMoE,
     *,

@@ -315,6 +315,18 @@ class _GroupedNopadWarmupExecutor_int8(_BaseWarmupExecutor):
         )
 
 
+class _RouterWarmupExecutor(_BaseWarmupExecutor):
+    def setup_tensors(self, max_m, n, k, num_groups):
+        rows = min(max_m, 32)
+        self.lhs = _empty_token_bf16((rows, k))
+        self.rhs = _empty_block_bf16((n, k))
+        self.out = _empty_token_bf16((rows, n))
+
+    def execute(self, m):
+        if 2 <= m <= self.lhs.shape[0]:
+            deep_gemm.bf16_gemm_nt(self.lhs[:m], self.rhs, self.out[:m])
+
+
 class _GroupedNopadWarmupExecutor_bf16(_BaseWarmupExecutor):
     def __init__(self, max_m: int, n: int, k: int, num_groups: int):
         super().__init__(max_m, n, k, num_groups)
@@ -614,6 +626,7 @@ _SAIL_WARMUP_EXECUTORS = {
     SailDeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_CONTIG: _GroupedContWarmupExecutor_int8,
     SailDeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_NOPAD: _GroupedNopadWarmupExecutor_int8,
     SailDeepGemmKernelType.GEMM_NT_I8I8BF16: _NormalWarmupExecutor_int8,
+    SailDeepGemmKernelType.GEMM_NT_BF16_ROUTER: _RouterWarmupExecutor,
     SailDeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD: _GroupedNopadWarmupExecutor_bf16,
     SailDeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_MASKED: _GroupedMaskedWarmupExecutor_fp4,
     SailDeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_NOPAD: _GroupedNopadWarmupExecutor_fp4,

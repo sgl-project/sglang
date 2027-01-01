@@ -280,6 +280,11 @@ class ExecKernel(msgspec.Struct):
         "select the kernel by workload. Pass --no-enable-lean-attention to "
         "always use standard Triton decode.",
     ] = None
+    model_forward_backend: A[
+        Optional[Literal["mono"]],
+        "Use mono for the ROCm model forward and its supported draft. "
+        "Omit to use SGLang's built-in forward. Experimental feature.",
+    ] = None
     enable_megakernel: A[
         bool,
         "Enable the megakernel provider for the model and platform. NVIDIA uses sgl-nvidia-mega or the MSA plugin for MiniMax-M3.1. Out-of-tree platforms require a provider registered for the model architecture and device target. Unsupported configurations fail at startup. Experimental feature.",
@@ -466,8 +471,8 @@ class ExecKernel(msgspec.Struct):
     dsa_paged_mqa_logits_backend: A[
         str,
         Arg(
-            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'cutedsl' (CuTe DSL kernel, SM 100 (Blackwell) only; wins at low batch size and long context), 'aiter' (ROCm only).",
-            choices=["auto", "deepgemm", "cutedsl", "aiter"],
+            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'flashinfer' (FlashInfer CuTe DSL kernel, SM 100 (Blackwell) only), 'aiter' (ROCm only).",
+            choices=["auto", "deepgemm", "flashinfer", "aiter"],
         ),
     ] = "auto"
     dsa_topk_backend: A[
@@ -1084,10 +1089,12 @@ class ExecMoe(msgspec.Struct):
         Arg(no_cli=True),
     ] = None
     flashinfer_mxfp4_moe_precision: A[
-        Literal["default", "bf16", "fp8"],
+        Literal["default", "bf16", "fp8", "fp4"],
         "Choose the computation precision of flashinfer mxfp4 moe. "
         "On SM90, `fp8` selects the Humming-style MXFP4-weight x FP8-activation "
-        "path introduced by FlashInfer #3738 and requires FlashInfer >= 0.6.18.",
+        "path introduced by FlashInfer #3738 and requires FlashInfer >= 0.6.18. "
+        "With `--moe-runner-backend flashinfer_batch_invariant`, `default`/`fp8` "
+        "selects MXFP4 x MXFP8 and `fp4` selects MXFP4 x MXFP4.",
     ] = "default"
     deepep_mode: A[
         Literal["auto", "normal", "low_latency"],
@@ -1205,12 +1212,16 @@ class ExecMoe(msgspec.Struct):
         "finishes. 'external' parks it instead, so an orchestrator can terminate it "
         "after /is_scaling_elastic_ep reports the survivors committed.",
     ] = "self_exit"
+    elastic_ep_live_scale: A[
+        bool, "Keep serving on existing ranks during elastic EP scale-up preparation."
+    ] = False
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
         "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
         "the width it was captured at, and the transport masks the retired ranks. "
-        "A scale-up still recaptures.",
+        "A synchronous scale-up still recaptures; --elastic-ep-live-scale growth "
+        "with NIXL reuses them.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."

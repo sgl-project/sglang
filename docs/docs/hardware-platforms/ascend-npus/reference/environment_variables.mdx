@@ -53,6 +53,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA</code></td>
+      <td>Enables fused LIM and CopySFA with <code>SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD=1</code>. For disaggregated decode, set `--max-running-requests` across all attention DP ranks. Each rank shares its remaining HBM across requests, capped by `--max-total-tokens` per rank. Longer requests consume more pages and can reduce concurrency.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>
