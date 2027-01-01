@@ -147,8 +147,9 @@ _needs_gfx950 = pytest.mark.skipif(
 @pytest.mark.parametrize("fp8", [False, True])
 def test_intree_table_opens_every_front2k_row(monkeypatch, tmp_path, fp8):
     """With the knob on and the in-tree fused-MoE rows installed, AITER's own resolver picks, at every row count of
-    65-512 on Inkling-2-Small at TP8, a two-stage config that reads the two-launch front's input (block_m 32,
-    pre-quantized MX); a row tuned again with another tile or mode would turn the front off there with only a log."""
+    65-256 on Inkling-2-Small at TP8, a two-stage config that reads the two-launch front's input (block_m 32,
+    pre-quantized MX). The 512-token rows (257-512) are block_m 64 since #58965, so the front stays off there; a row
+    tuned again with another tile or mode would turn it off at that row too, with only a log."""
     pytest.importorskip("aiter")
     import aiter.fused_moe as fused_moe
     from aiter import dtypes
@@ -178,7 +179,7 @@ def test_intree_table_opens_every_front2k_row(monkeypatch, tmp_path, fp8):
             rows = moe._front2k_state(experts, state)
     finally:
         fused_moe.get_2stage_cfgs.cache_clear()
-    assert rows == frozenset(range(65, 513))
+    assert rows == frozenset(range(65, 257))
 
 
 if __name__ == "__main__":
