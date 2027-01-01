@@ -114,6 +114,10 @@ class TestUnifiedMambaHiCache(UnifiedRadixTreeTestMixin, CustomTestCase):
                 "extra_buffer",
                 "--mamba-track-interval",
                 str(MAMBA_TRACK_INTERVAL),
+                # Preserve seeded prefixes on unbranched paths for late-fork reuse
+                # when max_running_requests=4 splits a 3-branch group across waves.
+                "--hybrid-cache-checkpoints-level",
+                "3",
                 "--enable-hierarchical-cache",
                 "--hicache-ratio",
                 "4",

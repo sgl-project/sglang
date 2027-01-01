@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import array
+import hashlib
 import json
+import threading
+import weakref
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 from fastapi import HTTPException
@@ -13,6 +18,155 @@ from sglang.srt.entrypoints.openai.chat_encoding import continues_final_assistan
 from sglang.srt.entrypoints.openai.protocol import FunctionResponse, ToolCall
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.runtime_context import get_serving
+
+if TYPE_CHECKING:
+    from sglang.srt.tokenizer.ergo_tokenizer import ErgoTokenizer
+
+_TOKEN_CACHE_MAX_TOKENS = 1 << 20
+_TOKEN_CACHE_MAX_TOTAL_TOKENS = 4 << 20
+_TOKEN_CACHE_MIN_CHARS = 512
+_TOKEN_CACHE_MAX_BYTES = 64 << 20
+_TOKEN_CACHE_MAX_ENTRY_BYTES = 8 << 20
+_TOKEN_CACHE_CHUNK_CHARS = 65_536
+_TOKEN_CACHE_TAIL_CHUNK_CHARS = 4_096
+_TOKEN_CACHE_ENTRY_OVERHEAD = 160
+
+
+class _TokenCache(msgspec.Struct):
+    entries: OrderedDict[tuple[int, bytes], array.array] = msgspec.field(
+        default_factory=OrderedDict
+    )
+    tokens: int = 0
+    cache_bytes: int = 0
+    can_split_newlines: Optional[bool] = None
+
+
+_TOKEN_CACHES: weakref.WeakKeyDictionary[ErgoTokenizer, _TokenCache] = (
+    weakref.WeakKeyDictionary()
+)
+_TOKEN_CACHE_LOCK = threading.Lock()
+
+
+def _check_newline_split_safe(tokenizer: ErgoTokenizer) -> bool:
+    sp = getattr(tokenizer, "sp_model", None)
+    if sp is None:
+        return False
+    try:
+        # lazy: optional sentencepiece proto dependency
+        from sentencepiece import sentencepiece_model_pb2
+
+        mp = sentencepiece_model_pb2.ModelProto()
+        mp.ParseFromString(sp.serialized_model_proto())
+        ns = mp.normalizer_spec
+        if ns.add_dummy_prefix or ns.remove_extra_whitespaces:
+            return False
+        if ns.name not in ("", "identity"):
+            return False
+        if sp.piece_to_id("\n") == sp.unk_id():
+            return False
+        for i in range(sp.vocab_size()):
+            piece = sp.id_to_piece(i)
+            if "\n" in piece and any(ch != "\n" for ch in piece):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _split_newline_chunks(text: str) -> list[str]:
+    n = len(text)
+    if n <= _TOKEN_CACHE_TAIL_CHUNK_CHARS:
+        return [text]
+    chunks: list[str] = []
+    start = 0
+    while start < n:
+        rem = n - start
+        if rem <= _TOKEN_CACHE_TAIL_CHUNK_CHARS:
+            chunks.append(text[start:])
+            break
+        step = (
+            _TOKEN_CACHE_CHUNK_CHARS
+            if rem > _TOKEN_CACHE_CHUNK_CHARS
+            else _TOKEN_CACHE_TAIL_CHUNK_CHARS
+        )
+        nl = text.find("\n", start + step)
+        if nl == -1:
+            chunks.append(text[start:])
+            break
+        end = nl + 1
+        while end < n and text[end] == "\n":
+            end += 1
+        chunks.append(text[start:end])
+        start = end
+    return chunks
+
+
+def _evict_cache(cache: _TokenCache) -> None:
+    while cache.entries and (
+        cache.tokens > _TOKEN_CACHE_MAX_TOTAL_TOKENS
+        or cache.cache_bytes > _TOKEN_CACHE_MAX_BYTES
+    ):
+        _, evicted = cache.entries.popitem(last=False)
+        cache.tokens -= len(evicted)
+        cache.cache_bytes -= (
+            len(evicted) * evicted.itemsize + _TOKEN_CACHE_ENTRY_OVERHEAD
+        )
+
+
+def _encode_cached_segment(
+    tokenizer: ErgoTokenizer,
+    cache: _TokenCache,
+    segment: str,
+) -> list[int]:
+    if (
+        len(segment) < _TOKEN_CACHE_MIN_CHARS
+        or len(segment) > _TOKEN_CACHE_MAX_ENTRY_BYTES
+    ):
+        return tokenizer.encode(segment)
+    raw = segment.encode("utf-8")
+    if len(raw) > _TOKEN_CACHE_MAX_ENTRY_BYTES:
+        return tokenizer.encode(segment)
+    key = (len(raw), hashlib.blake2b(raw, digest_size=32).digest())
+    with _TOKEN_CACHE_LOCK:
+        _evict_cache(cache)
+        cached = cache.entries.get(key)
+        if cached is not None:
+            cache.entries.move_to_end(key)
+            return cached.tolist()
+    ids = tokenizer.encode(segment)
+    if 0 < len(ids) <= _TOKEN_CACHE_MAX_TOKENS:
+        arr = array.array("I", ids)
+        entry_bytes = len(arr) * arr.itemsize + _TOKEN_CACHE_ENTRY_OVERHEAD
+        if entry_bytes <= _TOKEN_CACHE_MAX_BYTES:
+            with _TOKEN_CACHE_LOCK:
+                if key not in cache.entries:
+                    cache.entries[key] = arr
+                    cache.tokens += len(arr)
+                    cache.cache_bytes += entry_bytes
+                _evict_cache(cache)
+    return ids
+
+
+def _encode_text(tokenizer: ErgoTokenizer, text: str) -> list[int]:
+    if len(text) < _TOKEN_CACHE_MIN_CHARS:
+        return tokenizer.encode(text)
+    with _TOKEN_CACHE_LOCK:
+        cache = _TOKEN_CACHES.setdefault(tokenizer, _TokenCache())
+        can_split = cache.can_split_newlines
+    if can_split is None:
+        can_split = _check_newline_split_safe(tokenizer)
+        with _TOKEN_CACHE_LOCK:
+            cache.can_split_newlines = can_split
+    if not can_split or len(text) <= _TOKEN_CACHE_TAIL_CHUNK_CHARS:
+        return _encode_cached_segment(tokenizer, cache, text)
+    chunks = _split_newline_chunks(text)
+    if len(chunks) == 1:
+        return _encode_cached_segment(tokenizer, cache, text)
+    out: list[int] = []
+    for chunk in chunks:
+        out.extend(_encode_cached_segment(tokenizer, cache, chunk))
+    return out
+
 
 _TEXT_PARSING_ERROR = (
     "Ergo reasoning and tool calls are framed by CONTROL token ids, not decoded text"
@@ -103,7 +257,9 @@ class ErgoChatEncodingAdapter:
         kw["starts_in_reasoning"] = require_reasoning
         return ErgoOutputParser(self._tokenizer, **kw)
 
-    def parse_responses_segments(self, *, request, output_ids, finish_reason, **kw):
+    def parse_responses_segments(
+        self, *, request, output_ids, finish_reason, tools, **kw
+    ):
         lp = kw.pop("output_logprobs", None)
         p = self._resp_parser(track_spans=lp is not None, **kw)
         d, out = p.finish(output_ids, finish_reason, keep_matched_stop=False), []
@@ -118,7 +274,7 @@ class ErgoChatEncodingAdapter:
         j = lambda k: "".join(v for t, v, _ in segs if t == k)
         return j("reasoning"), j("content"), [v for k, v, _ in segs if k == "tool_call"]
 
-    def new_responses_stream(self, *, request, **kw) -> ErgoResponsesStream:
+    def new_responses_stream(self, *, request, tools, **kw) -> ErgoResponsesStream:
         s = _request_stops(request)
         return ErgoResponsesStream(self._resp_parser(stop=s, track_spans=False, **kw))
 
@@ -136,6 +292,7 @@ class ErgoChatEncodingAdapter:
         kw |= {"separate_reasoning": req.separate_reasoning, "track_spans": False}
         kw |= {"stream_reasoning": req.stream_reasoning, "ignore_eos": req.ignore_eos}
         kw["stop"] = _request_stops(req)
+        kw["ignore_stop_in_reasoning"] = req.ignore_stop_in_reasoning
         return ErgoOutputParser(self._tokenizer, **kw)
 
     def _chat_tool_calls(self, calls, req: Any) -> list[ToolCall]:
@@ -213,8 +370,8 @@ def encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
         if role not in _SPEAKER_LABELS:
             raise ValueError(f"Unsupported Ergo chat role: {role!r}")
         if not joined:
-            pre = tokenizer.encode("\n") if out else ()
-            out += [*pre, *tokenizer.encode(_SPEAKER_LABELS[role]), p.open_id]
+            pre = _encode_text(tokenizer, "\n") if out else ()
+            out += [*pre, *_encode_text(tokenizer, _SPEAKER_LABELS[role]), p.open_id]
         if role == "assistant":
             out += _encode_assistant_body(msg, tokenizer, joined=joined)
         else:
@@ -222,12 +379,12 @@ def encode_messages(messages, *, tokenizer: Any, **kw) -> list[int]:
             if role in ("system", "developer") and pending_tools:
                 # Concatenate before tokenizing so trailing "\n" merges as in training.
                 text, pending_tools = text + _format_tool_definitions(pending_tools), []
-            out += tokenizer.encode(text)
+            out += _encode_text(tokenizer, text)
         nxt = ordered[idx + 1] if idx + 1 < len(ordered) else None
         if not (nxt and nxt.get(_JOINED)) and not (cont and nxt is None):
             out.append(p.close_id)
     if not cont:
-        out += [*tokenizer.encode("\nAssistant"), p.open_id, p.reasoning_open_id]
+        out += [*_encode_text(tokenizer, "\nAssistant"), p.open_id, p.reasoning_open_id]
         if not thinking:
             out.append(p.reasoning_close_id)
     return out
@@ -281,8 +438,8 @@ def _encode_assistant_body(msg, tok: Any, *, joined: bool = False):
     c = _content_to_text(msg.get("content"), role="assistant")
     out = []
     if r or not joined:
-        out = [p.reasoning_open_id, *tok.encode(r), p.reasoning_close_id]
-    out += tok.encode(c)
+        out = [p.reasoning_open_id, *_encode_text(tok, r), p.reasoning_close_id]
+    out += _encode_text(tok, c)
     for call in msg.get("tool_calls") or []:
         fn = call["function"]
         args = fn.get("arguments") or {}
@@ -291,7 +448,7 @@ def _encode_assistant_body(msg, tok: Any, *, joined: bool = False):
             raise ValueError("Ergo assistant tool call arguments must be a JSON object")
         d = {"name": fn["name"], "arguments": args}
         js = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
-        out += [p.function_open_id, *tok.encode(js), p.function_close_id]
+        out += [p.function_open_id, *_encode_text(tok, js), p.function_close_id]
     return out
 
 
@@ -364,6 +521,9 @@ class ErgoOutputParser:
         )
         self._parse_tools = parse_tool_calls
         self._sep_reason = kw.get("separate_reasoning", True)
+        self._stop_start = (
+            None if starts_in_reasoning and kw.get("ignore_stop_in_reasoning") else 0
+        )
         self._hold_r = not kw.get("stream_reasoning", True) and self._sep_reason
         self._track_spans, self._r_buf = kw.get("track_spans", True), []
         self._in_reasoning, self._payload_ids = starts_in_reasoning, None
@@ -407,16 +567,36 @@ class ErgoOutputParser:
         pre = self._ctx_ids + self._undecoded + (self._payload_ids or []) + ids[:-1]
         tail = len(self._decode_suffix(pre, ids[-1:])) if is_str else 0
         segs: list[tuple[str, str | ErgoToolCall]] = []
+        offset = self._pos
         self._consume(ids, segs)
         self._finish(segs)
         if is_str and segs and segs[-1][0] in ("reasoning", "content"):
-            k, txt = segs[-1]
-            cut = txt.find(m, max(0, len(txt) - (tail + len(m) - 1)))
-            if cut != -1:
-                cut += len(m) if keep_matched_stop else 0
-                segs[-1:] = [(k, txt[:cut])] if cut else []
-                sp = self._spans[-1]
-                self._spans[-1:] = [[x for x in sp if x[0] < cut]] if cut else []
+            remaining = tail + len(m) - 1
+            # Match the scheduler's answer-only window even when reasoning and
+            # content have already been folded into a single output segment.
+            if self._stop_start is None:
+                remaining = 0
+            elif self._stop_start > offset:
+                answer = ids[self._stop_start - offset :]
+                remaining = min(remaining, len(self._tok.decode(answer)))
+            suffix = []
+            for kind, text in reversed(segs):
+                if kind == "tool_call" or not remaining:
+                    break
+                suffix.append(text[-remaining:])
+                remaining -= len(suffix[-1])
+            text = "".join(reversed(suffix))
+            hit = text.find(m)
+            if hit != -1:
+                trim = len(text) - hit - (len(m) if keep_matched_stop else 0)
+                while trim and len(segs[-1][1]) <= trim:
+                    trim -= len(segs.pop()[1])
+                    self._spans.pop()
+                if trim:
+                    k, txt = segs[-1]
+                    cut = len(txt) - trim
+                    segs[-1] = (k, txt[:cut])
+                    self._spans[-1] = [x for x in self._spans[-1] if x[0] < cut]
         return _build_delta(segs)
 
     def _release_pending(self) -> list[int]:
@@ -452,6 +632,8 @@ class ErgoOutputParser:
                 self._ended = True
             elif self._in_reasoning:
                 if tid == p.reasoning_close_id:
+                    if self._stop_start is None:
+                        self._stop_start = self._pos
                     self._flush_r(segs)
                     self._add(segs, "reasoning", *self._flush())
                     self._in_reasoning = False

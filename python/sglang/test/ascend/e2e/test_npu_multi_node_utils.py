@@ -13,6 +13,7 @@ from typing import Iterable, Optional, Union
 import requests
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.ascend.visible_device_utils import parse_visible_device_index
 from sglang.test.server_fixtures.disaggregation_fixture import (
     SGL_ROUTER_REQUEST_TIMEOUT_SECS,
     find_sgl_router_binary,
@@ -39,13 +40,16 @@ ASCEND_RT_VISIBLE_DEVICES = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
 SERVICE_PORT = (
     6677
     if not ASCEND_RT_VISIBLE_DEVICES
-    else 6677 + int(ASCEND_RT_VISIBLE_DEVICES.strip().split(",")[0])
+    else 6677 + parse_visible_device_index(ASCEND_RT_VISIBLE_DEVICES)
 )
 PREFILL_DECODE_PORT = 8000
 BOOTSTRAP_INIT_PORT = 8995
 
 # Timeouts and delays
 ROUTER_CONFIGMAP_TIMEOUT = 300
+# The router serves only after every worker port is ready, and HiCache L3
+# sync-group setup over the world HCCL domain measured 1650-2415s, over 3600s once.
+ROUTER_READY_TIMEOUT = 4800
 PD_WORKER_READY_TIMEOUT = 600
 MOONCAKE_MASTER_READY_TIMEOUT = 300
 SERVER_INITIALIZATION_DELAY = 30
@@ -1340,7 +1344,7 @@ def launch_router(model_config, router_binary, process_holder=None):
 
     # Check all node port ready
     if not wait_for_all_ports_ready(
-        ips=node_ip_list, port=PREFILL_DECODE_PORT, timeout=LOCAL_TIMEOUT
+        ips=node_ip_list, port=PREFILL_DECODE_PORT, timeout=ROUTER_READY_TIMEOUT
     ):
         raise RuntimeError("Failed to wait for all nodes to be ready")
 
@@ -1406,6 +1410,7 @@ def start_router_thread(model_config, base_url):
     logger.info(f"Waiting for router to be ready at {health_check_url}")
     wait_server_ready(
         health_check_url,
+        timeout=ROUTER_READY_TIMEOUT,
         process_holder=process_holder,
         launch_thread=router_thread,
     )

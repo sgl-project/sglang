@@ -172,6 +172,17 @@ def get_pp_layer_partition(pp_size: int) -> Optional[Tuple[int, ...]]:
     return partitions
 
 
+def get_last_pp_stage_layers(
+    num_hidden_layers: int,
+    pp_size: int,
+    kv_source_layers: Optional[Sequence[int]],
+) -> range:
+    """The layers the last PP stage holds, given the model's KV-sharing sources."""
+    return range(
+        *get_pp_indices(num_hidden_layers, pp_size - 1, pp_size, kv_source_layers)
+    )
+
+
 def get_pp_indices(
     num_hidden_layers: int,
     pp_rank: int,

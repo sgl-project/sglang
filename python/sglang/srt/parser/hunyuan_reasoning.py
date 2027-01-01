@@ -35,7 +35,7 @@ def normalize_hunyuan_reasoning_effort(
     elif effort in ("none", "no_think"):
         normalized_effort = "no_think"
     elif effort in ("minimal", "low"):
-        normalized_effort = "low"
+        normalized_effort = "low" if reasoning_config.supports_low_effort else "high"
     elif effort in ("medium", "high", "xhigh", "max"):
         normalized_effort = "high"
     else:

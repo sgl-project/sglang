@@ -18,6 +18,13 @@ def get_mamba_tracking_slots(
     if not extra_buffer:
         return 0
     if lazy:
+        # A lazy boundary needs a second logical position even though it
+        # takes only one physical slot at admission. Only overlap provides it.
+        if not overlap:
+            raise ValueError(
+                "extra_buffer_lazy requires overlap scheduling. "
+                "Use extra_buffer without overlap."
+            )
         return 1
     return 2 if overlap else 1
 

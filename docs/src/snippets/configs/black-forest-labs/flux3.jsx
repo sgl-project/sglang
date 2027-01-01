@@ -6,7 +6,7 @@ const modelOf = (s) => s.variant === "distilled"
   : "black-forest-labs/flux-3-image-klein-base";
 const hardware = [
   { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
-  { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "consumer" },
+  { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell", vram: "96GB", vendor: "blackwell" },
   { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
 ];
 const hardwareLabels = { rtx5090: "RTX 5090", rtxpro6000: "RTX PRO 6000", h100: "H100", h200: "H200", b200: "B200", b300: "B300", gb200: "GB200", gb300: "GB300", arc_b: "BMG" };
@@ -50,7 +50,7 @@ const measuredProfiles = [
   ...["base", "distilled"].flatMap((variant) =>
     ["exact", "lossless"].map((quality) => ({
       hw: "arc_b", variant, quant: "bf16", mode: "t2i",
-      gpus_per_node: 2, tp_size: 2, attention: "fa", quality,
+      gpus_per_node: 2, tp_size: 2, placement: "auto", attention: "fa", quality,
     }))),
 ].map((recipe, index) => ({
   id: `measured-${index}`, nodes: 1, gpus_per_node: 1,
@@ -82,7 +82,7 @@ return {
     {
       id: "variant",
       title: "Model",
-      scope: "serve",
+      scope: "base",
       description:
         "Base and distilled are self-contained repositories. Base uses CFG; distilled is a flow map without CFG.",
       default: "base",
@@ -133,7 +133,7 @@ return {
       description: "A 1 MP, batch-1 workload fits resident on RTX 5090. Larger references or batches need additional headroom; use auto or offload when necessary.",
       default: "resident",
       options: [
-        { id: "auto", label: "Auto", flags: [] },
+        { id: "auto", label: "Auto", flags: [], recommendedWhen: (s) => s.hw === "arc_b" },
         {
           id: "offload",
           label: "CPU offload",
@@ -146,7 +146,7 @@ return {
           id: "resident",
           label: "GPU resident",
           flags: ["--component-residency all=resident"],
-          recommendedWhen: (s) => s.hw !== "rtx5090" || Number(s.batch_size) === 1,
+          recommendedWhen: (s) => s.hw !== "arc_b" && (s.hw !== "rtx5090" || Number(s.batch_size) === 1),
         },
       ],
     },
