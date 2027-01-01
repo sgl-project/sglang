@@ -31,8 +31,24 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO, CLOVER. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
+    speculative_clover_accept_rule: A[
+        Literal["threshold", "exact"],
+        "Clover draft acceptance: probability threshold or exact verify argmax match. "
+        "Neither rule provides distribution-preserving stochastic acceptance.",
+    ] = "threshold"
+    speculative_clover_accept_ratio: A[
+        float,
+        "Clover threshold-rule ceiling (Medusa typical-acceptance epsilon). "
+        "Binds only below the entropy term, which never exceeds the delta, "
+        "so the default 1.0 leaves it inactive. (Optional)",
+    ] = 1.0
+    speculative_clover_accept_delta: A[
+        float,
+        "Clover threshold-rule entropy factor (Medusa typical-acceptance delta). "
+        "The 0.6 default matches the reference Clover serving implementation.",
+    ] = 0.6
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
         Optional[str],
@@ -126,7 +142,7 @@ class Spec(msgspec.Struct):
     speculative_use_block_verification: A[
         bool,
         "Use block verification for EAGLE/EAGLE3/NEXTN (requires topk=1) or for "
-        "sampled DFLASH/DSPARK drafts, on CUDA or ROCm.",
+        "sampled DFLASH/DSPARK drafts, on CUDA, ROCm, or NPU.",
     ] = False
     speculative_token_map: A[
         Optional[str],
@@ -202,7 +218,7 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_draft_window_size: A[
         Optional[int],
-        "Sliding window size for the draft model. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
+        "Sliding window size for the draft model. Honored by Llama EAGLE-3 (`LlamaForCausalLMEagle3`), DFLASH, and the built-in EAGLE/MTP/STANDALONE draft-decode path on the Triton and FlashInfer draft backends; other EAGLE-3 backends (e.g. MLA-based drafters) silently ignore it. For Llama EAGLE-3, the drafter only attends to the most recent N keys (verifier hidden states + its own outputs); the verifier is unaffected. For DFLASH, the draft worker keeps a recent target-token window in its local KV cache (paged backends may retain up to one extra page on the left for alignment). For the built-in EAGLE/MTP/STANDALONE draft, each draft-decode step attends to a --speculative-draft-sink-size sink plus the most recent N tokens, leaving the target verify pass unchanged; it is ignored (with a warning) if the draft model has a native sliding window of its own. Default is full attention/context.",
     ] = None
     speculative_dflash_draft_kv_ring: A[
         bool,
@@ -220,7 +236,7 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_draft_sink_size: A[
         Optional[int],
-        "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",
+        "Number of leading 'attention sink' tokens the draft always attends to, in addition to the --speculative-draft-window-size recent window (StreamingLLM-style). Honored only by the built-in EAGLE/MTP/STANDALONE draft-decode path on the Triton and FlashInfer draft backends; the Llama EAGLE-3 and DFLASH windows ignore it. 0/unset => pure recent window. Requires --speculative-draft-window-size.",
     ] = None
     speculative_moe_runner_backend: A[
         Optional[str],
@@ -252,6 +268,7 @@ class Spec(msgspec.Struct):
                 "megamoe",
                 "deepep_v2",
                 "pplx",
+                "mscclpp",
                 "ascend_ops",
             ],
             resolvable=True,

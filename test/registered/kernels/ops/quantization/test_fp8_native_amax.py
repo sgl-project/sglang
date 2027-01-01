@@ -2,9 +2,11 @@ import os
 import subprocess
 import sys
 
-from sglang.test.ci.ci_register import register_cpu_ci
+import pytest
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+from sglang.test.ci.ci_register import register_amd_ci
+
+register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 _CPU_CHECK = r"""
 import importlib
@@ -58,3 +60,7 @@ def test_native_fp8_fallback_uses_value_only_reduction():
         text=True,
     )
     assert result.returncode == 0, result.stderr[-3000:]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

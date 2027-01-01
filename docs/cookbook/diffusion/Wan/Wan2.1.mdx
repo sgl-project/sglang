@@ -58,7 +58,20 @@ Current supported optimization options are listed in the [SGLang diffusion suppo
 - `--sp-degree {SP_SIZE}`: Sequence parallelism degree.
 - `--ulysses-degree {ULYSSES_DEGREE}`: Degree of DeepSpeed-Ulysses-style SP in USP.
 - `--ring-degree {RING_DEGREE}`: Degree of ring attention-style SP in USP.
+- `--kv-gather-degree {KV_GATHER_DEGREE}`: Degree of K/V-gather SP in USP (composes with `--ulysses-degree` for 2D `Ulysses × K/V-Gather`; mutually exclusive with `--ring-degree > 1`; see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
 - `--text-encoder-cpu-offload`, `--dit-cpu-offload`, `--vae-cpu-offload`: Use CPU offload to reduce peak GPU memory when needed.
+
+#### 8-GPU sequence parallelism on Wan2.1-T2V-1.3B (12 attention heads)
+
+`Wan-AI/Wan2.1-T2V-1.3B-Diffusers` has **12 attention heads**, which is not divisible by 8, so pure 8-rank Ulysses (`--ulysses-degree 8`) is unavailable. On 8 GPUs, compose Ulysses with K/V-gather (`--ulysses-degree 4 --kv-gather-degree 2`, 2D `U4×K2`) or run 1D K/V-gather (`--ulysses-degree 1 --kv-gather-degree 8`, `K8`) — neither requires an attention backend with softmax LSE support for Ring Attention.
+
+Measured end to end on **8× AMD MI350X** (ROCm `aiter`, `main @ 139be336`, `480×832`, 81 frames, 20 steps, `guidance_scale=5.0`, seed 42, `--warmup-mode off --use-fsdp-inference false`):
+
+| Layout | Flags | Denoising time | Per-step | Speedup vs 1 GPU | Post-mux MP4 PSNR vs 1 GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 GPU | `--num-gpus 1` | 8.24 s | 0.411 s/step | 1.00× | Reference |
+| 8 GPUs (`U4×K2`) | `--num-gpus 8 --ulysses-degree 4 --kv-gather-degree 2` | 3.08 s | 0.153 s/step | 2.68× | 25.46 dB |
+| 8 GPUs (`K8`) | `--num-gpus 8 --ulysses-degree 1 --kv-gather-degree 8` | 2.49 s | 0.124 s/step | 3.31× | 25.46 dB |
 
 #### Optional UMT5 padding trim
 

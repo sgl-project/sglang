@@ -24,7 +24,11 @@ from sglang.multimodal_gen.test.runner.diffusion_suite_runner import (
     PartitionAssignment,
     build_local_partition_assignment,
 )
-from sglang.multimodal_gen.test.runner.pytest_runner import _server_log_chunks
+from sglang.multimodal_gen.test.runner.pytest_runner import (
+    _server_log_chunks,
+    parse_junit_xml_for_case_results,
+    parse_junit_xml_for_executed_cases,
+)
 from sglang.multimodal_gen.test.server.gpu_cases import (
     CUDA_STANDALONE_FILES,
     PARAMETRIZED_CASE_GROUPS,
@@ -133,9 +137,10 @@ def test_file_suite_runs_each_file_once(monkeypatch, tmp_path, total_partitions)
     monkeypatch.setitem(run_suite.FILE_SUITES, "unit", files)
     executed = []
 
-    def run_files(assigned, filter_expr, junit_xml_path):
+    def run_files(assigned, filter_expr, junit_xml_path, faulthandler_timeout):
         assert assigned
         assert filter_expr == "not ltx2_vae_channels_last"
+        assert faulthandler_timeout == 300
         executed.extend(assigned)
         return 1, [], {}
 
@@ -153,12 +158,13 @@ def test_file_suite_runs_each_file_once(monkeypatch, tmp_path, total_partitions)
     assert sorted(executed) == sorted(str(tmp_path / filename) for filename in files)
 
 
-@pytest.mark.parametrize("failure", [None, "failed", "missing"])
+@pytest.mark.parametrize("failure", [None, "failed", "missing", "four_gpu"])
 def test_b200_servers_share_runner_without_sharing_state(
     monkeypatch, tmp_path, failure
 ):
     monkeypatch.setenv("SUITE", "base-b-diffusion-test-4-gpu-b200")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("SGLANG_IS_IN_CI", "true")
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1,2,0")
     monkeypatch.setattr(run_suite.torch.cuda, "device_count", lambda: 4)
@@ -172,15 +178,29 @@ def test_b200_servers_share_runner_without_sharing_state(
     ):
         monkeypatch.delenv(key, raising=False)
 
+    monkeypatch.setattr(
+        run_suite.FOUR_GPU_B200_CASES[0].server_args, "model_path", str(tmp_path)
+    )
     calls = {}
     barrier = threading.Barrier(2, timeout=10)
+    disabled_ids = {case.id for case in run_suite.ONE_GPU_B200_CASES if case.disabled}
 
-    def record(files, junit_xml_path, env):
+    def record(files, junit_xml_path=None, env=None):
+        if env is None:
+            assert files == [
+                f"{target}/test_server_b200.py::TestDiffusionServerFourGpuB200"
+            ]
+            assert not calls
+            calls["four_gpu"] = True
+            return int(failure == "four_gpu"), [], {}
+        assert calls["four_gpu"]
         device = env["CUDA_VISIBLE_DEVICES"]
         ids = [node.split("[")[1].rstrip("]") for node in files]
         calls[device] = (ids, env, junit_xml_path)
         barrier.wait()
-        results = dict.fromkeys(ids, "pass")
+        results = {
+            case_id: "skip" if case_id in disabled_ids else "pass" for case_id in ids
+        }
         if failure == "missing" and device == "3":
             results.pop(ids[0])
         return int(failure == "failed" and device == "1"), ids, results
@@ -191,6 +211,9 @@ def test_b200_servers_share_runner_without_sharing_state(
     )
     target = Path(__file__).resolve().parents[1] / "server"
     assert run_suite._run_file_suite(args, target) == int(failure is not None)
+    if failure == "four_gpu":
+        assert calls == {"four_gpu": True}
+        return
     assert delays == [15]
     a, b = calls["3"], calls["1"]
     assert sorted(a[0] + b[0]) == sorted(
@@ -512,6 +535,55 @@ def test_coverage_uses_latest_partition_report(
     )
     assert not complete
     assert missing == {"1-gpu": {"old-only"}}
+
+
+def test_coverage_counts_only_disabled_skips(tmp_path, monkeypatch):
+    """Only a case disabled on purpose may be skipped; any other skip fails coverage."""
+    junit_xml = tmp_path / "junit.xml"
+    junit_xml.write_text(
+        textwrap.dedent("""\
+        <testsuites><testsuite>
+          <testcase name="test_diffusion_generation[ran]"/>
+          <testcase name="test_diffusion_generation[disabled]">
+            <skipped message="covered elsewhere"/>
+          </testcase>
+          <testcase name="test_diffusion_generation[runtime]">
+            <skipped message="required diffusers pipeline class is not available"/>
+          </testcase>
+        </testsuite></testsuites>
+        """)
+    )
+    executed = parse_junit_xml_for_executed_cases(str(junit_xml))
+    results = parse_junit_xml_for_case_results(str(junit_xml))
+    assert results == {"ran": "pass", "disabled": "skip", "runtime": "skip"}
+
+    report_dir = tmp_path / "reports/sglang/multimodal_gen/test"
+    report_dir.mkdir(parents=True)
+    monkeypatch.setattr(
+        run_suite, "__file__", str(report_dir / "runner/diffusion_suite_runner.py")
+    )
+    run_suite.write_execution_report(
+        "1-gpu",
+        0,
+        1,
+        executed_cases=executed,
+        case_results=results,
+        disabled_cases={"disabled": "covered elsewhere"},
+    )
+
+    monkeypatch.syspath_prepend(str(_PLANNER_DIR))
+    namespace = runpy.run_path(str(_PLANNER_DIR / "verify_diffusion_coverage.py"))
+    reports = namespace["load_execution_reports"](tmp_path / "reports")
+    complete, missing = namespace["verify_coverage"](
+        {"1-gpu": {"ran", "disabled", "runtime"}},
+        namespace["collect_executed_cases"](reports),
+    )
+    assert not complete
+    assert missing == {"1-gpu": {"runtime"}}
+    assert namespace["print_results_summary"](
+        namespace["collect_case_results"](reports),
+        namespace["collect_disabled_cases"](reports),
+    ) == (1, 0, 0)
 
 
 def test_two_gpu_cases_have_h100_full_test_time_estimates():

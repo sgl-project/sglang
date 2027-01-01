@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -238,7 +239,7 @@ def _arm_tick(cache, sync_counts=False):
     live-prefetch digest check runs."""
     cache.pp_size = 1
     cache.enable_storage = True
-    cache._bound_async_work = Mock()
+    cache.pp_sync_send_window = PPSyncSendWindow(rounds=1)
     cache.flush_pending_backups = Mock()
     if sync_counts:
         cc = cache.cache_controller

@@ -293,9 +293,9 @@ class RealtimeConnection:
         if isinstance(event, SessionUpdateEvent):
             await self._on_session_update(event)
         elif isinstance(event, InputAudioBufferCommitEvent):
-            await self._on_input_audio_buffer_commit(event)
+            await self._on_input_audio_buffer_commit()
         elif isinstance(event, InputAudioBufferClearEvent):
-            await self._on_input_audio_buffer_clear(event)
+            await self._on_input_audio_buffer_clear()
         return False
 
     async def _on_session_update(self, event: SessionUpdateEvent) -> None:
@@ -482,9 +482,7 @@ class RealtimeConnection:
                 return True
         return False
 
-    async def _on_input_audio_buffer_commit(
-        self, event: InputAudioBufferCommitEvent
-    ) -> None:
+    async def _on_input_audio_buffer_commit(self) -> None:
         if not self.config.configured:
             await self._send_error("invalid_state", "Send session.update before commit")
             return
@@ -562,9 +560,7 @@ class RealtimeConnection:
 
         self._start_next_item()
 
-    async def _on_input_audio_buffer_clear(
-        self, event: InputAudioBufferClearEvent
-    ) -> None:
+    async def _on_input_audio_buffer_clear(self) -> None:
         # Reserve a fresh current_item_id so post-clear pre-commit deltas
         # don't share an item_id with deltas the client already received
         # for the abandoned audio. previous_item_id is NOT touched — the

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.vla.pi05_segment import (
+from sglang.multimodal_gen.runtime.vla.pi05.segment import (
     Pi05FlowState,
     advance_pi05_segment,
     collate_prefixes,
