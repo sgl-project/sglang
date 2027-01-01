@@ -300,8 +300,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
             (["media.example.com"], 7, 3.0, False, False, [allowed_dir]),
         )
 
-    def test_serving_offsets_come_from_mm_spans(self):
-        """Adjacent images form one placeholder run; only mm_spans can divide it."""
+    def _serving_processor(self, strategy):
         reset_context()
         self.addCleanup(reset_context)
         server_args = ServerArgs(
@@ -313,9 +312,14 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
         )
         publish(server_args, role="test")
         processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-            _ImageWidthStrategy, TokenSpaceServingSpec
+            strategy, TokenSpaceServingSpec
         )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
         self.addCleanup(processor.shutdown)
+        return processor
+
+    def test_serving_offsets_come_from_mm_spans(self):
+        """Adjacent images form one placeholder run; only mm_spans can divide it."""
+        processor = self._serving_processor(_ImageWidthStrategy)
         output = asyncio.run(
             processor.process_mm_data_async(
                 image_data=[Image.new("RGB", (2, 1)), Image.new("RGB", (3, 1))],
@@ -342,20 +346,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
                     "num_image_tokens": [2],
                 }
 
-        reset_context()
-        self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            enable_token_space_processor=True,
-            mm_processor_worker_num=1,
-        )
-        publish(server_args, role="test")
-        processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-            _GridStrategy, TokenSpaceServingSpec
-        )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
-        self.addCleanup(processor.shutdown)
+        processor = self._serving_processor(_GridStrategy)
 
         def item_hash(size):
             output = asyncio.run(
@@ -370,20 +361,7 @@ class TestTokenSpaceSGLangProcessor(CustomTestCase):
 
     def test_finalizing_cache_identities_keeps_the_served_identity(self):
         """The tokenizer manager calls it on every multimodal request; bound items keep their identity."""
-        reset_context()
-        self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            enable_token_space_processor=True,
-            mm_processor_worker_num=1,
-        )
-        publish(server_args, role="test")
-        processor = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-            _ImageWidthStrategy, TokenSpaceServingSpec
-        )(SimpleNamespace(to_dict=dict), server_args, _bare_tokenizer(), None)
-        self.addCleanup(processor.shutdown)
+        processor = self._serving_processor(_ImageWidthStrategy)
         output = asyncio.run(
             processor.process_mm_data_async(
                 image_data=[Image.new("RGB", (2, 1))], input_ids=[1, IMAGE, 2]

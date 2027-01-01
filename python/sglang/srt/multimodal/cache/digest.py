@@ -9,7 +9,7 @@ change its identity. Callers own the inputs until hashing finishes.
 import dataclasses
 import struct
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from operator import attrgetter
 
@@ -21,14 +21,17 @@ from PIL import Image
 from sglang.kernels.selector import get_kernel
 
 _DOMAIN = b"sglang-mm-structured-identity-v1"
-# Arbitrary; large enough that thread dispatch is a small share of the hash.
-_PARALLEL_HASH_MIN_BYTES = 1 << 20
+# Use a bounded number of BLAKE3 workers to limit CPU contention between
+# concurrent requests.
+_PARALLEL_HASH_MIN_BYTES = 2 << 20
+_PARALLEL_HASH_THREADS = 4
 
 
 def _blake3(data) -> bytes:
     # BLAKE3 digests do not depend on the thread count.
     large = memoryview(data).nbytes >= _PARALLEL_HASH_MIN_BYTES
-    return blake3.blake3(data, max_threads=blake3.blake3.AUTO if large else 1).digest()
+    threads = _PARALLEL_HASH_THREADS if large else 1
+    return blake3.blake3(data, max_threads=threads).digest()
 
 
 def _frame(tag: bytes, *parts: bytes) -> bytes:
@@ -154,19 +157,30 @@ def _encode(value, gpu_digests) -> bytes:
     raise TypeError(f"Unsupported multimodal identity input: {type(value).__name__}")
 
 
+def structured_digests(values: Sequence) -> list[bytes]:
+    """Return 32-byte digests for multiple payloads with one GPU sync per device."""
+    if not values:
+        return []
+    batches = defaultdict(dict)
+    for value in values:
+        _gpu_leaves(value, batches)
+    gpu_digests = {}
+    for tensors in batches.values():
+        digests = get_kernel("memory.gpu_tensors_blake3")(list(tensors.values()))
+        gpu_digests.update(zip(tensors, digests))
+    return [
+        blake3.blake3(_DOMAIN + _encode(value, gpu_digests)).digest()
+        for value in values
+    ]
+
+
 def structured_digest(value) -> bytes:
     """Return all 32 bytes; never use a truncated integer as a cache key.
 
     GPU leaves are hashed independently and only their digests leave the GPU.
     One host synchronization per device also covers nested multi-image inputs.
     """
-    batches = defaultdict(dict)
-    _gpu_leaves(value, batches)
-    gpu_digests = {}
-    for tensors in batches.values():
-        digests = get_kernel("memory.gpu_tensors_blake3")(list(tensors.values()))
-        gpu_digests.update(zip(tensors, digests))
-    return blake3.blake3(_DOMAIN + _encode(value, gpu_digests)).digest()
+    return structured_digests((value,))[0]
 
 
 def media_identity(content_config_digest: bytes, *, modality: str, metadata) -> bytes:

@@ -3,13 +3,14 @@ title: Anima
 description: "Deploy Anima Base v1.0 with SGLang Diffusion for anime and illustration generation, using native components and single- or multi-GPU execution."
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["anime + illustration", "2B transformer"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>anime + illustration</span><span>2B transformer</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/CircleStone/anima.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "anime + illustration", "2B transformer"]} />
 
 ## 1. Quick start
 

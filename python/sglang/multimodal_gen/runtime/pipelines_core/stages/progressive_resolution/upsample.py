@@ -26,6 +26,8 @@ def dct_upsample_2d(
     sigma_t: float,
     seed: int | Sequence[int],
     rewind: bool = False,
+    *,
+    use_half_spectrum: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, float]:
     """DCT-II 2× upsample: embed low-res coefficients top-left, noise-pad, IDCT.
 
@@ -81,7 +83,7 @@ def dct_upsample_2d(
     big[..., :H, :W] = X_low
 
     # 2-D IDCT-II → spatial domain, then cast back to original dtype.
-    result = idct_2d(big, norm="ortho").to(x.dtype)
+    result = idct_2d(big, norm="ortho", use_half_spectrum=use_half_spectrum).to(x.dtype)
 
     if rewind:
         gamma = 1.0 + sigma_t
@@ -96,13 +98,19 @@ def apply_upsample(
     sigma_t: float,
     seed: int | Sequence[int],
     mode: str,
+    *,
+    use_half_spectrum: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, float]:
     """Dispatch to the requested upsample function.
 
     Returns tensor for plain modes, (tensor, t_eff) for rewind modes.
     """
-    if mode == "dct":
-        return dct_upsample_2d(x, sigma_t, seed, rewind=False)
-    if mode == "dct_rewind":
-        return dct_upsample_2d(x, sigma_t, seed, rewind=True)
+    if mode in ("dct", "dct_rewind"):
+        return dct_upsample_2d(
+            x,
+            sigma_t,
+            seed,
+            rewind=mode == "dct_rewind",
+            use_half_spectrum=use_half_spectrum,
+        )
     raise ValueError(f"Unsupported progressive upsample mode: {mode!r}")

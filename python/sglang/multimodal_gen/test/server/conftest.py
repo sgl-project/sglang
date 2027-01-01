@@ -1,11 +1,22 @@
 import json
 import os
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
+from filelock import FileLock
 
 _PERF_RESULTS = pytest.StashKey[list]()
+
+
+def _report_lock():
+    # concurrent pytest workers append to the same job artifacts
+    if os.environ.get("SUITE") == "base-b-diffusion-test-4-gpu-b200" and (
+        directory := os.environ.get("RUNNER_TEMP")
+    ):
+        return FileLock(Path(directory) / "diffusion-reports.lock")
+    return nullcontext()
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -50,13 +61,16 @@ def pytest_runtest_makereport(item, call):
     path = Path(artifact_dir) / "diffusion-test-summary.json"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-        if not isinstance(records, list):
-            raise ValueError("Expected a list of test results")
-        records.append(record)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(records, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        with _report_lock():
+            records = (
+                json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+            )
+            if not isinstance(records, list):
+                raise ValueError("Expected a list of test results")
+            records.append(record)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(records, indent=2), encoding="utf-8")
+            temporary.replace(path)
     except (OSError, ValueError) as exc:
         print(f"::warning:: Cannot write diffusion test summary: {exc}")
 
@@ -64,6 +78,16 @@ def pytest_runtest_makereport(item, call):
 @pytest.fixture(scope="session")
 def perf_results(request):
     """Share results through pytest rather than importing this conftest module."""
+    # Keep collection and spawned workers independent of server baseline loading.
+    from sglang.multimodal_gen.test.server.testcase_configs import BASELINE_CONFIG
+
+    print()
+    if BASELINE_CONFIG.runner_prefix:
+        print(f"--- Performance Runner Baseline: {BASELINE_CONFIG.runner_prefix} ---")
+    print(
+        f"--- Performance Tolerance Profile: {BASELINE_CONFIG.tolerances.profile_name} ---",
+        flush=True,
+    )
     return request.config.stash.setdefault(_PERF_RESULTS, [])
 
 
@@ -233,10 +257,8 @@ def pytest_sessionfinish(session):
     print(json.dumps(sorted_results, indent=2, sort_keys=True))
     print("=" * 91)
 
-    # Write to GitHub Step Summary (new behavior for CI monitoring)
     markdown_report = _generate_diffusion_markdown_report(sorted_results)
-    if markdown_report:
-        _write_github_step_summary(markdown_report)
-
-    # Write results to JSON file for CI artifact collection
-    _write_results_json(sorted_results)
+    with _report_lock():
+        if markdown_report:
+            _write_github_step_summary(markdown_report)
+        _write_results_json(sorted_results)

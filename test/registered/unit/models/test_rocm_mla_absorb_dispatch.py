@@ -35,6 +35,7 @@ def _attn(w_dtype):
     return SimpleNamespace(
         w_kc=weight(_HEADS, _QK_NOPE_HEAD_DIM, _KV_LORA_RANK),
         w_vc=weight(_HEADS, _KV_LORA_RANK, _V_HEAD_DIM),
+        w_vc_bf16=None,
         w_scale=_W_SCALE,
         num_local_heads=_HEADS,
         o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),

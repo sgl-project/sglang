@@ -51,6 +51,7 @@ def _attn(heads: int, v_head_dim: int):
         # The absorb gate reads only w_kc's dtype, which matches w_vc's.
         w_kc=w_vc,
         w_vc=w_vc,
+        w_vc_bf16=w_vc.to(torch.bfloat16) * w_scale,
         w_scale=w_scale,
         num_local_heads=heads,
         o_proj=SimpleNamespace(weight=torch.empty(1, device="cuda")),

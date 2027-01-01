@@ -46,6 +46,50 @@ class TestChunkedPrefixCacheGate(CustomTestCase):
         get_context().set_server_args(sa)  # what a later republish would do
         self.assertFalse(get_schedule().disable_chunked_prefix_cache)
 
+    def test_paged_canary_preserves_cached_mla_dispatch(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common.attention_backend_handler import (
+            handle_attention_fa3,
+            handle_attention_fa4,
+        )
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
+            AttnForwardMethod,
+        )
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_prefix_lens_cpu=[8192],
+            seq_lens_cpu=[8193],
+            attn_cp_metadata=None,
+        )
+        for name, dispatch, capacity, expected in (
+            ("fa3", handle_attention_fa3, 8193, AttnForwardMethod.MHA_ONE_SHOT),
+            ("fa3", handle_attention_fa3, 8192, AttnForwardMethod.MHA_CHUNKED_KV),
+            ("fa4", handle_attention_fa4, 8193, AttnForwardMethod.MHA_CHUNKED_KV),
+        ):
+            batch.get_max_chunk_capacity = lambda cap=capacity: cap
+            for mode in ("none", "log", "raise"):
+                with (
+                    self.subTest(backend=name, capacity=capacity, mode=mode),
+                    get_context().override_server_args(
+                        prefill_attention_backend=name,
+                        decode_attention_backend="flashmla",
+                        page_size=64,
+                        kv_canary=mode,
+                    ),
+                ):
+                    maybe_disable_chunked_prefix_cache(
+                        use_mla_backend=True, is_draft_worker=False
+                    )
+                    self.assertFalse(get_schedule().disable_chunked_prefix_cache)
+                    attn = SimpleNamespace(
+                        chunked_prefix_cache_threshold=1,
+                        disable_chunked_prefix_cache=get_schedule().disable_chunked_prefix_cache,
+                    )
+                    self.assertEqual(dispatch(attn, batch), expected)
+
     def test_the_gate_survives_a_draft_build(self):
         # The draft build no longer publishes a config of its own, so the gate
         # the target resolved stays in the bags for the rest of the process.
