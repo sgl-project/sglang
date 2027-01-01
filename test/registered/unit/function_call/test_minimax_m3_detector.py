@@ -626,6 +626,9 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
         )
 
     def test_item_beside_named_children_stays_object(self):
+        """A named sibling keeps an inferred <item> list an object; repeated
+        items fold back into that list in both parse modes. Only repeated
+        invoke parameters are first-wins."""
         segments = self._fetch(
             "<meta>",
             "<item>a",
@@ -635,6 +638,43 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
             "</meta>",
         )
         self._assert_body(segments, {"meta": {"item": "a", "name": "b"}})
+
+        segments = self._fetch(
+            "<meta>",
+            "<item>a",
+            "</item>",
+            "<name>b",
+            "</name>",
+            "<item>c",
+            "</item>",
+            "</meta>",
+        )
+        self._assert_body(
+            segments, {"meta": {"item": ["a", "c"], "name": "b"}}
+        )
+
+        segments = self._fetch(
+            "<item>a",
+            "</item>",
+            "<name>b",
+            "</name>",
+            "<item>c",
+            "</item>",
+        )
+        expected = {"item": ["a", "c"], "name": "b"}
+        self._assert_body(segments, expected)
+
+        wire = _wire(*segments)
+        for size in (1, 7, len(wire)):
+            with self.subTest(chunk_size=size):
+                detector = MinimaxM3Detector()
+                all_calls = []
+                for i in range(0, len(wire), size):
+                    all_calls += detector.parse_streaming_increment(
+                        wire[i : i + size], self.tools
+                    ).calls
+                raw = _collect_streamed_tool_calls(all_calls)[0]["parameters"]
+                self.assertEqual(json.loads(raw)["body"], expected)
 
     def test_array_of_bare_objects(self):
         segments = (

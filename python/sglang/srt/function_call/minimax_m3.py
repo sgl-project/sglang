@@ -344,7 +344,7 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         self._current_param_buffer += self._buffer[:end]
         value = self._parse_parameter(
-            self._current_param_buffer, self._current_param_schema
+            self._current_param_buffer, self._current_param_schema, invoke_root=False
         )
         self._append_stream_call(calls, json.dumps(value, ensure_ascii=False))
         self._buffer = self._buffer[end + len(end_token) :]
@@ -547,12 +547,19 @@ class MinimaxM3Detector(BaseFormatDetector):
             parent_value.append(child_value)
             return
 
-        # Streaming cannot retract an earlier value. Keep the first one here
-        # too, so a repeated dict member resolves the same in both modes.
-        if child_tag not in parent_value:
-            parent_value[child_tag] = child_value
+        if child_tag in parent_value:
+            existing_value = parent_value[child_tag]
+            if isinstance(existing_value, list):
+                existing_value.append(child_value)
+            else:
+                parent_value[child_tag] = [existing_value, child_value]
+            return
 
-    def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> dict:
+        parent_value[child_tag] = child_value
+
+    def _parse_parameter(
+        self, body: str, parameters_schema: Optional[Dict], invoke_root: bool = True
+    ) -> dict:
         if self._schema_has_type(
             parameters_schema, ("array",)
         ) and self._body_starts_with_item(body):
@@ -584,6 +591,15 @@ class MinimaxM3Detector(BaseFormatDetector):
                     )
 
                 frame = stack.pop()
+                # A repeated invoke parameter keeps its first value; streaming
+                # cannot retract it. Nested keys keep list-folding.
+                if (
+                    invoke_root
+                    and len(stack) == 1
+                    and isinstance(stack[-1]["value"], dict)
+                    and frame["tag"] in stack[-1]["value"]
+                ):
+                    continue
                 self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
                 continue
 
