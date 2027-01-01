@@ -7,7 +7,6 @@ Run with:
 
 import itertools
 import unittest
-from types import SimpleNamespace
 
 import torch
 
@@ -17,6 +16,7 @@ from sglang.kernels.ops.quantization.gptq_triton import (
 from sglang.srt.hardware_backend.gpu.quantization.gptq_triton_kernels import (
     GPTQTritonLinearKernel,
 )
+from sglang.srt.layers.quantization.gptq.gptq import GPTQConfig
 from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,7 +44,17 @@ def pack_along_n(codes: torch.Tensor) -> torch.Tensor:
     return to_int32(sum(codes[:, :, j] << (4 * j) for j in range(8)))
 
 
-def make_layer(k, n, group_size, sym, dtype, checkpoint_format=""):
+def make_layer(
+    k,
+    n,
+    group_size,
+    sym,
+    dtype,
+    checkpoint_format="",
+    *,
+    raw_symmetric_qzeros=False,
+    quant_config=None,
+):
     """Random GPTQ checkpoint loaded through the kernel, plus its fp32 weight."""
     eff_group_size = k if group_size == -1 else group_size
     num_groups = k // eff_group_size
@@ -57,8 +67,13 @@ def make_layer(k, n, group_size, sym, dtype, checkpoint_format=""):
     ref_weight = (codes - zeros.repeat_interleave(eff_group_size, 0)).float()
     ref_weight *= scales.float().repeat_interleave(eff_group_size, 0)
 
-    # GPTQ v1 checkpoints store zero - 1; v2 stores the zero point itself.
-    stored_zeros = zeros if checkpoint_format == "gptq_v2" else zeros - 1
+    # GPTQ v1 checkpoints store zero - 1; v2 (and some AutoRound sym exports)
+    # store the zero point itself.
+    stored_zeros = (
+        zeros
+        if checkpoint_format == "gptq_v2" or (sym and raw_symmetric_qzeros)
+        else zeros - 1
+    )
 
     def param(t):
         return torch.nn.Parameter(t, requires_grad=False)
@@ -70,13 +85,17 @@ def make_layer(k, n, group_size, sym, dtype, checkpoint_format=""):
     layer.g_idx = param(
         torch.arange(k, device=device, dtype=torch.int32) // eff_group_size
     )
-    config = SimpleNamespace(
-        weight_bits=4,
-        group_size=group_size,
-        desc_act=False,
-        checkpoint_format=checkpoint_format,
-    )
-    kernel = GPTQTritonLinearKernel(config)
+    if quant_config is None:
+        quant_config = GPTQConfig(
+            weight_bits=4,
+            group_size=group_size,
+            desc_act=False,
+            lm_head_quantized=False,
+            dynamic={},
+            checkpoint_format=checkpoint_format,
+            is_sym=sym,
+        )
+    kernel = GPTQTritonLinearKernel(quant_config)
     kernel.process_weights_after_loading(layer)
     return kernel, layer, ref_weight
 
@@ -140,6 +159,52 @@ class TestGPTQTriton(CustomTestCase):
         self.assertEqual(tuple(out.shape), (2, 5, 512))
         self.assertLess(rel_error(out, x.float() @ ref_weight), 1e-2)
 
+    def test_symmetric_v1_raw_qzeros_are_ignored(self):
+        """Symmetric v1 checkpoints ignore unoffset qzeros (0x88888888)."""
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+
+        auto_round = AutoRoundConfig.from_config(
+            {
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "packing_format": "auto_round:auto_gptq",
+                "backend": "gptq",
+            }
+        )
+        auto_round_layer = LinearBase(
+            input_size=256,
+            output_size=128,
+            quant_config=auto_round,
+            prefix="model.layers.0.mlp.gate_proj",
+        )
+        configs = [
+            (
+                "gptq",
+                GPTQConfig.from_config(
+                    {"bits": 4, "group_size": 128, "desc_act": False, "sym": True}
+                ),
+            ),
+            ("auto_round", auto_round_layer.quant_method.quant_config),
+        ]
+        x = torch.randn(8, 256, device=device, dtype=torch.float16)
+        for name, quant_config in configs:
+            with self.subTest(quantization=name):
+                kernel, layer, ref_weight = make_layer(
+                    256,
+                    128,
+                    128,
+                    True,
+                    torch.float16,
+                    raw_symmetric_qzeros=True,
+                    quant_config=quant_config,
+                )
+                self.assertIsNone(layer.qzeros)
+                self.assertLess(
+                    rel_error(kernel.apply(layer, x), x.float() @ ref_weight), 1e-2
+                )
+
     def test_unsupported_configs_raise(self):
         cases = [
             (dict(weight_bits=8, group_size=128, desc_act=False), NotImplementedError),
@@ -149,7 +214,7 @@ class TestGPTQTriton(CustomTestCase):
         for fields, error in cases:
             with self.subTest(**fields):
                 kernel = GPTQTritonLinearKernel(
-                    SimpleNamespace(checkpoint_format="", **fields)
+                    GPTQConfig(lm_head_quantized=False, dynamic={}, **fields)
                 )
                 with self.assertRaises(error):
                     kernel.process_weights_after_loading(torch.nn.Module())

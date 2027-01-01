@@ -623,8 +623,8 @@ class AutoRoundConfig(QuantizationConfig):
         if _is_npu:
             quant_args = GPTQAscendConfig(
                 **self.get_gptq_config_kwargs(weight_bits, group_size),
+                is_sym=sym,
             )
-            quant_args.sym = sym
 
             if isinstance(layer, FusedMoE):
                 layer.scheme = quant_args.get_moe_scheme(layer)
@@ -690,8 +690,8 @@ class AutoRoundConfig(QuantizationConfig):
 
             quant_args = GPTQConfig(
                 **self.get_gptq_config_kwargs(weight_bits, group_size),
+                is_sym=sym,
             )
-            quant_args.sym = sym
 
         if isinstance(layer, FusedMoE):
             if use_marlin:
