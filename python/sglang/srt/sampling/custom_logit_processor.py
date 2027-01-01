@@ -5,7 +5,7 @@ import logging
 from abc import ABC, abstractmethod
 from array import array
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 import dill
 import meteorjson
@@ -455,31 +455,27 @@ def _ngram_banned_tokens(
 
     # vLLM hands the processor generated tokens only, so the window
     # slides over the output, not the prompt.
-    if params.get(NGRAM_OUTPUT_ONLY_KEY):
-        sequence = output_ids[-window_size:]
-    elif len(output_ids) >= window_size:
-        sequence = output_ids[-window_size:]
-    else:
-        # only the searched tail can contribute a repeated n-gram
+    sequence = output_ids
+    if not params.get(NGRAM_OUTPUT_ONLY_KEY) and len(output_ids) < window_size:
         prompt_tokens = window_size - len(output_ids)
         sequence = req.origin_input_ids[-prompt_tokens:] + output_ids
-    if len(sequence) < ngram_size:
+    start = max(0, len(sequence) - window_size)
+    if len(sequence) - start < ngram_size:
         return []
 
-    search_start = max(0, len(sequence) - window_size)
-    search_end = len(sequence) - ngram_size + 1
-    if search_end <= search_start:
-        return []
-
-    if ngram_size > 1:
-        current_prefix = sequence[-(ngram_size - 1) :]
+    if ngram_size == 1:
+        banned_tokens = set(sequence[start:])
     else:
-        current_prefix = array("q")
-
-    banned_tokens: Set[int] = set()
-    for idx in range(search_start, search_end):
-        if ngram_size == 1 or sequence[idx : idx + ngram_size - 1] == current_prefix:
-            banned_tokens.add(sequence[idx + ngram_size - 1])
+        prefix_len = ngram_size - 1
+        prefix = sequence[-prefix_len:]
+        first = prefix[0]
+        # Reject mismatches before allocating a prefix slice at every position.
+        banned_tokens = {
+            sequence[i + prefix_len]
+            for i in range(start, len(sequence) - prefix_len)
+            if sequence[i] == first
+            and (prefix_len == 1 or sequence[i : i + prefix_len] == prefix)
+        }
 
     whitelist_ids = params.get("whitelist_token_ids") or []
     try:
