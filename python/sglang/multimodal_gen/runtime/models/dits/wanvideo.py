@@ -156,11 +156,13 @@ class _WanGELUMLP(MLP):
             NVFP4_BIAS_GELU.mark(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        fast_in = try_sm120_quack_linear_gelu_tanh(self.fc_in, x)
+        fast_in = None
+        if FUSED_LINEAR_GELU.is_enabled(self):
+            fast_in = try_sm120_quack_linear_gelu_tanh(self.fc_in, x)
+            if fast_in is None and can_use_linear_gelu(self.fc_in, x):
+                fast_in = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
         if fast_in is not None:
             x = fast_in
-        elif FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
-            x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
         else:
             x, bias = self.fc_in(x)
             x = self._apply_activation(
