@@ -2,7 +2,9 @@
 """Unit tests for warmup-calibrated auto residency adjustment."""
 
 import itertools
+from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,8 +14,16 @@ from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime import platforms as platforms_mod
+from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget_mod,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    manager as layerwise_manager_mod,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_LIFETIME_STAGE,
@@ -22,6 +32,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    targets as targets_mod,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     workload as workload_module,
@@ -84,6 +97,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload i
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
+from sglang.multimodal_gen.runtime.server_args import server_args as server_args_mod
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
     SERVER_WARMUP_VIDEO_STEPS,
@@ -96,13 +111,30 @@ PLANNER_UNAVAILABLE = "residency planner not available"
 
 
 @pytest.fixture(autouse=True)
-def _discrete_host_for_planner_tests(monkeypatch):
+def _discrete_host_for_planner_tests():
     # Pin discrete-GPU assumptions when this suite runs on unified-memory hosts.
-    monkeypatch.setattr(
-        type(current_platform),
-        "device_shares_host_memory",
-        classmethod(lambda cls: False),
-    )
+    # Patch each unique current_platform instance via patch.object so neither an
+    # earlier instance patch on pytest <9.2 nor a replaced module reference can
+    # shadow this override, and teardown never pollutes instance __dict__.
+    seen: set[int] = set()
+    with ExitStack() as stack:
+        for module in (
+            platforms_mod,
+            gpu_worker_mod,
+            targets_mod,
+            host_memory_budget_mod,
+            layerwise_manager_mod,
+            server_args_mod,
+            auto_tune_mod,
+        ):
+            plat = module.current_platform
+            if id(plat) in seen:
+                continue
+            seen.add(id(plat))
+            stack.enter_context(
+                patch.object(plat, "device_shares_host_memory", return_value=False)
+            )
+        yield
 
 
 def _record(

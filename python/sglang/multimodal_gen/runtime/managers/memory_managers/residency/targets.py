@@ -8,6 +8,7 @@ from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 import torch.nn as nn
 
+from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     tensor_storage_bytes,
 )
@@ -16,6 +17,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
     is_dit_component_name,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    LayerwiseOffloadManager,
     compute_streamed_layers,
     estimate_layer_weight_bytes,
 )
@@ -289,6 +291,32 @@ def _layerwise_streamed_mapped_bytes(
                 continue
             total += mapped.get(layer_idx, 0)
     return total
+
+
+def resolve_pending_layerwise_mapped_weights(
+    modules: Mapping[str, object],
+) -> None:
+    """Resolve pending CPU refits across enabled managers with one maps scan."""
+    pending: list[LayerwiseOffloadManager] = []
+    seen: set[int] = set()
+    for module in modules.values():
+        if not isinstance(module, LayerwiseOffloadableModuleMixin):
+            continue
+        for manager in module.layerwise_offload_managers:
+            if (
+                id(manager) in seen
+                or not manager.enabled
+                or not isinstance(manager, LayerwiseOffloadManager)
+            ):
+                continue
+            seen.add(id(manager))
+            if manager.has_pending_file_backed_refits():
+                pending.append(manager)
+    if not pending:
+        return
+    regions = MappedRegions()
+    for manager in pending:
+        manager.resolve_pending_file_backed(regions)
 
 
 def _sum_enabled_manager_bytes(

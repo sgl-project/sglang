@@ -372,11 +372,11 @@ class LayerwiseOffloadManager:
         self._owned_mapped_weights: Dict[int, Set[str]] = {}
         # layer_idx -> names in _mapped_cpu_weights still backed by a file mapping
         self._file_backed_mapped_weights: Dict[int, Set[str]] = {}
+        # layer_idx -> names in _mapped_cpu_weights replaced by a CPU tensor
+        # whose file backing is resolved lazily against /proc/self/maps at query time
+        self._pending_refit_cpu_weights: Dict[int, Set[str]] = {}
         self._mapped_bytes = 0
         self._file_backed_mapped_bytes = 0
-        # File-backed VMA ranges whose tensors were dropped since _mapped_regions
-        # was captured; a later CPU update landing here re-reads /proc/self/maps.
-        self._stale_mapped_ranges: Set[Tuple[int, int]] = set()
         # mps keeps the original CPU tensor for each layer instead of building a
         # second flattened host copy
         self._mps_cpu_weights: Dict[int, Dict[str, torch.Tensor]] = {}
@@ -1518,6 +1518,7 @@ class LayerwiseOffloadManager:
 
     def _should_direct_read_mapped(self) -> bool:
         """Whether a newly constructed mapped courier should enable O_DIRECT."""
+        self.resolve_pending_file_backed()
         file_backed_bytes = self._file_backed_mapped_bytes
         if not file_backed_bytes:
             return False
@@ -1788,12 +1789,12 @@ class LayerwiseOffloadManager:
         self._mapped_cpu_weights.clear()
         self._owned_mapped_weights.clear()
         self._file_backed_mapped_weights.clear()
+        self._pending_refit_cpu_weights.clear()
         self._mps_cpu_weights.clear()
         self._weight_metadata.clear()
         self._prefetch_events.clear()
         self._mapped_bytes = 0
         self._file_backed_mapped_bytes = 0
-        self._stale_mapped_ranges.clear()
         self._configured = False
 
     @torch.compiler.disable
@@ -1851,46 +1852,37 @@ class LayerwiseOffloadManager:
             src = src.contiguous()
         dest.copy_(src)
 
-    def _refresh_mapped_regions(self) -> None:
-        self._mapped_regions = MappedRegions()
-        self._stale_mapped_ranges.clear()
-
-    def _mark_mapped_tensor_released(self, tensor: torch.Tensor | None) -> None:
-        if tensor is None:
+    def _discard_pending_refit_cpu_weight(self, layer_idx: int, name: str) -> None:
+        pending = self._pending_refit_cpu_weights.get(layer_idx)
+        if pending is None:
             return
-        try:
-            ptr = tensor.untyped_storage().data_ptr()
-        except Exception:
-            return
-        region = self._mapped_regions.range_for_pointer(ptr)
-        if region is not None and region[2]:
-            self._stale_mapped_ranges.add((region[0], region[1]))
+        pending.discard(name)
+        if not pending:
+            del self._pending_refit_cpu_weights[layer_idx]
 
-    def _is_file_backed_cpu_weight(self, src: torch.Tensor) -> bool:
-        if src.device.type != "cpu":
-            return False
-        try:
-            ptr = src.untyped_storage().data_ptr()
-        except Exception:
-            return False
-        if ptr == 0:
-            return False
-        if not self._mapped_store_dirty:
-            # First CPU replacement of a refit: take one fresh snapshot so
-            # mappings added or unmapped since load/serving are reflected across
-            # all subsequent single-parameter update_cpu_weights calls.
-            self._refresh_mapped_regions()
-        region = self._mapped_regions.range_for_pointer(ptr)
-        if region is not None:
-            start, end, is_file_backed = region
-            if is_file_backed and (start, end) in self._stale_mapped_ranges:
-                self._refresh_mapped_regions()
-                return self._mapped_regions.holds_pointer(ptr)
-            return is_file_backed
-        if not self._mapped_regions.available:
-            return False
-        self._refresh_mapped_regions()
-        return self._mapped_regions.holds_pointer(ptr)
+    def has_pending_file_backed_refits(self) -> bool:
+        """Whether refitted CPU weights still await file-backing resolution."""
+        return bool(self._pending_refit_cpu_weights)
+
+    def resolve_pending_file_backed(self, regions: MappedRegions | None = None) -> None:
+        """Classify pending CPU refits against a fresh process mapping snapshot."""
+        if not self._pending_refit_cpu_weights:
+            return
+        snapshot = MappedRegions() if regions is None else regions
+        for layer_idx, names in self._pending_refit_cpu_weights.items():
+            weights = self._mapped_cpu_weights.get(layer_idx)
+            if not weights:
+                continue
+            file_backed = self._file_backed_mapped_weights.setdefault(layer_idx, set())
+            for name in names:
+                tensor = weights.get(name)
+                if tensor is not None and snapshot.holds(tensor):
+                    if name not in file_backed:
+                        file_backed.add(name)
+                        self._file_backed_mapped_bytes += (
+                            tensor.numel() * tensor.element_size()
+                        )
+        self._pending_refit_cpu_weights.clear()
 
     @torch.compiler.disable
     def update_cpu_weights(
@@ -1988,35 +1980,33 @@ class LayerwiseOffloadManager:
                     # the caller wrote this manager's own buffer in place
                     host_weight = existing
                     file_backed.discard(name)
+                    self._discard_pending_refit_cpu_weight(layer_idx, name)
                 elif src.device.type == "cpu":
-                    # kept as it is, as at load: a new checkpoint stays mapped
+                    # kept as it is, as at load: a new checkpoint stays mapped,
+                    # and its file backing is resolved lazily at query time
                     host_weight = src
                     owned.discard(name)
-                    if self._is_file_backed_cpu_weight(src):
-                        file_backed.add(name)
-                    else:
-                        file_backed.discard(name)
+                    file_backed.discard(name)
+                    self._pending_refit_cpu_weights.setdefault(layer_idx, set()).add(
+                        name
+                    )
                 elif name in owned:
                     host_weight = existing
                     self._issue_host_copy(host_weight, src)
                     file_backed.discard(name)
+                    self._discard_pending_refit_cpu_weight(layer_idx, name)
                 else:
                     host_weight = torch.empty(meta["shape"], dtype=dtype)
                     self._issue_host_copy(host_weight, src)
                     owned.add(name)
                     file_backed.discard(name)
-                if was_file_backed and host_weight is not existing:
-                    self._mark_mapped_tensor_released(existing)
+                    self._discard_pending_refit_cpu_weight(layer_idx, name)
                 self._mapped_cpu_weights[layer_idx][name] = host_weight
-                now_file_backed = name in file_backed
-                if now_file_backed != was_file_backed:
+                if was_file_backed:
                     nbytes = host_weight.numel() * host_weight.element_size()
-                    if now_file_backed:
-                        self._file_backed_mapped_bytes += nbytes
-                    else:
-                        self._file_backed_mapped_bytes = max(
-                            0, self._file_backed_mapped_bytes - nbytes
-                        )
+                    self._file_backed_mapped_bytes = max(
+                        0, self._file_backed_mapped_bytes - nbytes
+                    )
                 self._mapped_store_dirty = True
                 self._courier_inflight.discard(layer_idx)
                 courier = self._mapped_courier
@@ -2081,6 +2071,7 @@ class LayerwiseOffloadManager:
 
     def mapped_layer_bytes(self) -> dict[int, int]:
         """Per-layer bytes still backed by a checkpoint file mapping."""
+        self.resolve_pending_file_backed()
         result: dict[int, int] = {}
         for layer_idx, weights in self._mapped_cpu_weights.items():
             file_backed = self._file_backed_mapped_weights.get(layer_idx)
@@ -2097,7 +2088,10 @@ class LayerwiseOffloadManager:
 
     def mapped_layers_use_direct_read(self) -> bool:
         """Whether mapped layers currently bypass the OS page cache via O_DIRECT."""
-        if not self.enabled or not self._file_backed_mapped_bytes:
+        if not self.enabled:
+            return False
+        self.resolve_pending_file_backed()
+        if not self._file_backed_mapped_bytes:
             return False
         courier = self._mapped_courier
         if courier is not None and not self._mapped_store_dirty:

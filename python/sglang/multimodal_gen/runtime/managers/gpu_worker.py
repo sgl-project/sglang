@@ -136,6 +136,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
     layerwise_host_pin_capacity_bytes,
     layerwise_pinned_host_bytes,
     layerwise_streamed_cache_bytes_by_component,
+    resolve_pending_layerwise_mapped_weights,
     shared_pool_device_budget_bytes,
     shared_pool_mapped_stream_cost_multiplier,
     shared_pool_reserve_streamed_cache,
@@ -2395,6 +2396,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         shared_memory_pool = current_platform.device_shares_host_memory()
         mapped_stream_cost_multiplier = 0
         if shared_memory_pool:
+            resolve_pending_layerwise_mapped_weights(modules)
             cache_backed_total = layerwise_cache_backed_mapped_bytes(modules)
             direct_read_total = layerwise_direct_read_mapped_bytes(modules)
             (
@@ -2846,6 +2848,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         effective_peak_bytes = max(estimated_peak_bytes or 0, minimum_device_need_bytes)
         reserved_cache_bytes_by_component: dict[str, int] | None = None
         if shared_memory_pool:
+            resolve_pending_layerwise_mapped_weights(modules)
             desirable_cache_by_component = layerwise_streamed_cache_bytes_by_component(
                 modules,
                 layerwise_layer_uses=layerwise_layer_uses,

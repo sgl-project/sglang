@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
     MiniMaxH3ImagePipelineConfig,
 )
+from sglang.multimodal_gen.runtime import platforms as platforms_mod
 from sglang.multimodal_gen.runtime.loader import utils as loader_utils_mod
 from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
@@ -61,6 +63,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
     _layerwise_streamed_mapped_bytes,
     _layerwise_transfer_work_bytes,
     collect_residency_targets,
+    resolve_pending_layerwise_mapped_weights,
     shared_pool_device_budget_bytes,
     shared_pool_mapped_stream_cost_multiplier,
     shared_pool_reserve_streamed_cache,
@@ -74,7 +77,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     ResidencyTarget,
     WarmupMemoryRecord,
 )
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.platforms.interface import Platform, PlatformEnum
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
@@ -192,8 +194,20 @@ class _GB10Platform(Platform):
         return self._shared_memory
 
 
+def _set_vma(
+    vma_rows: list[tuple[int, int, bool]], start: int, end: int, backed: bool
+) -> None:
+    """Replace any overlapping fake /proc/self/maps rows with [start, end)."""
+    vma_rows[:] = [row for row in vma_rows if row[1] <= start or row[0] >= end]
+    vma_rows.append((start, end, backed))
+
+
 def _make_mapped_offload_manager(
-    monkeypatch, *, num_layers: int
+    monkeypatch,
+    *,
+    num_layers: int,
+    vma_rows: list[tuple[int, int, bool]] | None = None,
+    read_count: list[int] | None = None,
 ) -> tuple[LayerwiseOffloadManager, int, list[tuple[int, int, bool]], list[int]]:
     """Build a real LayerwiseOffloadManager backed by a controllable VMA table."""
     _patch_fake_device(monkeypatch)
@@ -205,20 +219,20 @@ def _make_mapped_offload_manager(
         [torch.nn.Linear(8, 8, bias=False) for _ in range(num_layers)]
     )
     block_bytes = 8 * 8 * 4
-    vma_rows: list[tuple[int, int, bool]] = [
-        (
-            block.weight.untyped_storage().data_ptr(),
-            block.weight.untyped_storage().data_ptr() + block_bytes,
-            True,
-        )
-        for block in model.blocks
-    ]
-    read_count = [0]
+    rows = [] if vma_rows is None else vma_rows
+    for block in model.blocks:
+        ptr = block.weight.untyped_storage().data_ptr()
+        _set_vma(rows, ptr, ptr + block_bytes, True)
+    reads = [0] if read_count is None else read_count
 
     def _fake_read_process_mappings():
-        read_count[0] += 1
-        rows = sorted(vma_rows)
-        return [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows]
+        reads[0] += 1
+        sorted_rows = sorted(rows)
+        return (
+            [r[0] for r in sorted_rows],
+            [r[1] for r in sorted_rows],
+            [r[2] for r in sorted_rows],
+        )
 
     monkeypatch.setattr(
         loader_utils_mod, "_read_process_mappings", _fake_read_process_mappings
@@ -232,7 +246,7 @@ def _make_mapped_offload_manager(
         pin_budget=HostPinBudget(available_bytes=0, reserve_bytes=0),
         prefetch_size=1,
     )
-    return mgr, block_bytes, vma_rows, read_count
+    return mgr, block_bytes, rows, reads
 
 
 def _shared_pool_worker(
@@ -291,13 +305,43 @@ def _shared_pool_worker(
     return worker
 
 
+@contextmanager
+def _shared_memory_pool_platform(shared: bool):
+    """Override device_shares_host_memory on every bound current_platform instance.
+
+    Using patch.object on each unique instance overrides any shadowed instance
+    attribute left by earlier tests on pytest <9.2, covers modules whose
+    current_platform binding diverged, and leaves instance __dict__ clean on exit.
+    """
+    seen: set[int] = set()
+    with ExitStack() as stack:
+        for module in (
+            platforms_mod,
+            gpu_worker_mod,
+            targets_mod,
+            host_memory_budget,
+            layerwise_manager_mod,
+            args_module,
+            auto_tune_module,
+        ):
+            plat = module.current_platform
+            if id(plat) in seen:
+                continue
+            seen.add(id(plat))
+            stack.enter_context(
+                patch.object(plat, "device_shares_host_memory", return_value=shared)
+            )
+        yield
+
+
+@contextmanager
 def _patch_shared_pool_worker_env(
     monkeypatch,
     *,
     available_host_bytes: int,
     reserved_device_bytes: int = 0,
     allocated_device_bytes: int = 2 * GIB_BYTES,
-) -> None:
+):
     device_module = SimpleNamespace(
         memory_reserved=lambda: reserved_device_bytes,
         memory_allocated=lambda: allocated_device_bytes,
@@ -317,11 +361,6 @@ def _patch_shared_pool_worker_env(
         lambda: available_host_bytes,
     )
     monkeypatch.setattr(
-        type(gpu_worker_mod.current_platform),
-        "device_shares_host_memory",
-        classmethod(lambda cls: True),
-    )
-    monkeypatch.setattr(
         gpu_worker_mod,
         "peek_global_component_residency_manager",
         lambda: None,
@@ -336,6 +375,8 @@ def _patch_shared_pool_worker_env(
     monkeypatch.setattr(
         targets_mod, "_module_weight_bytes", lambda module: module.full_weight_bytes
     )
+    with _shared_memory_pool_platform(True):
+        yield
 
 
 def _permanent_report(*, rank: int = 0, released_cache: int) -> RankResidencyReport:
@@ -472,129 +513,131 @@ def test_worker_report_reconciles_cache_reservation_credit_and_gb10_promotion(
         == 0
     )
 
-    _patch_shared_pool_worker_env(
+    with _patch_shared_pool_worker_env(
         monkeypatch,
         available_host_bytes=93 * GIB_BYTES,
         reserved_device_bytes=0,
         allocated_device_bytes=2 * GIB_BYTES,
-    )
-    modules = {
-        "text_encoder": _PoolModule(
-            {i: 45 * GIB_BYTES // 30 for i in range(30)}, 45 * GIB_BYTES
-        ),
-        "transformer": _PoolModule(
-            {i: 50 * GIB_BYTES // 50 for i in range(50)}, 57 * GIB_BYTES
-        ),
-        "video_vae": _PoolModule(
-            {i: 4 * GIB_BYTES // 8 for i in range(8)}, 4 * GIB_BYTES
-        ),
-    }
-    phases = {
-        "encode": ("text_encoder",),
-        "denoise": ("transformer",),
-        "decode": ("video_vae",),
-    }
-    workload = DefaultWorkload(
-        width=1344, height=768, num_frames=124, num_inference_steps=50
-    )
-    record = WarmupMemoryRecord(
-        width=1344,
-        height=768,
-        num_frames=124,
-        baseline_allocated_bytes=2 * GIB_BYTES,
-        peak_allocated_bytes=int(9.4 * GIB_BYTES),
-        peak_reserved_bytes=int(9.4 * GIB_BYTES),
-        succeeded=True,
-        phase_peak_allocated_bytes={
-            "encode": 3 * GIB_BYTES,
-            "denoise": int(9.4 * GIB_BYTES),
-            "decode": 7 * GIB_BYTES,
-        },
-        phase_active_components=phases,
-        phase_used_components=phases,
-        layerwise_layer_uses={
-            "text_encoder": {"layers": (1,) * 30},
-            "transformer": {"layers": (50,) * 50},
-            "video_vae": {"layers": (16,) * 8},
-        },
-        num_inference_steps=50,
-        total_duration_ms=291_000.0,
-        stage_duration_ms={
-            "encode": 46_000.0,
-            "denoise": 200_000.0,
-            "decode": 42_000.0,
-        },
-    )
-    worker = _shared_pool_worker(modules)
-    report = worker._build_auto_residency_report(workload=workload, records=[record])
+    ):
+        modules = {
+            "text_encoder": _PoolModule(
+                {i: 45 * GIB_BYTES // 30 for i in range(30)}, 45 * GIB_BYTES
+            ),
+            "transformer": _PoolModule(
+                {i: 50 * GIB_BYTES // 50 for i in range(50)}, 57 * GIB_BYTES
+            ),
+            "video_vae": _PoolModule(
+                {i: 4 * GIB_BYTES // 8 for i in range(8)}, 4 * GIB_BYTES
+            ),
+        }
+        phases = {
+            "encode": ("text_encoder",),
+            "denoise": ("transformer",),
+            "decode": ("video_vae",),
+        }
+        workload = DefaultWorkload(
+            width=1344, height=768, num_frames=124, num_inference_steps=50
+        )
+        record = WarmupMemoryRecord(
+            width=1344,
+            height=768,
+            num_frames=124,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=int(9.4 * GIB_BYTES),
+            peak_reserved_bytes=int(9.4 * GIB_BYTES),
+            succeeded=True,
+            phase_peak_allocated_bytes={
+                "encode": 3 * GIB_BYTES,
+                "denoise": int(9.4 * GIB_BYTES),
+                "decode": 7 * GIB_BYTES,
+            },
+            phase_active_components=phases,
+            phase_used_components=phases,
+            layerwise_layer_uses={
+                "text_encoder": {"layers": (1,) * 30},
+                "transformer": {"layers": (50,) * 50},
+                "video_vae": {"layers": (16,) * 8},
+            },
+            num_inference_steps=50,
+            total_duration_ms=291_000.0,
+            stage_duration_ms={
+                "encode": 46_000.0,
+                "denoise": 200_000.0,
+                "decode": 42_000.0,
+            },
+        )
+        worker = _shared_pool_worker(modules)
+        report = worker._build_auto_residency_report(
+            workload=workload, records=[record]
+        )
 
-    # Worker reserves BOTH the 50 GiB repeated DiT and the 4 GiB repeated video VAE.
-    assert report.budget_bytes == (93 - 50 - 4) * GIB_BYTES
-    permanent_by_name = {
-        c.component_name: c
-        for c in report.candidates
-        if c.permanent_residency and c.target_mode() == RESIDENT
-    }
-    assert permanent_by_name["transformer"].released_cache_bytes == 50 * GIB_BYTES
-    assert permanent_by_name["video_vae"].released_cache_bytes == 4 * GIB_BYTES
-    assert permanent_by_name["text_encoder"].released_cache_bytes == 0
+        # Worker reserves BOTH the 50 GiB repeated DiT and the 4 GiB repeated video VAE.
+        assert report.budget_bytes == (93 - 50 - 4) * GIB_BYTES
+        permanent_by_name = {
+            c.component_name: c
+            for c in report.candidates
+            if c.permanent_residency and c.target_mode() == RESIDENT
+        }
+        assert permanent_by_name["transformer"].released_cache_bytes == 50 * GIB_BYTES
+        assert permanent_by_name["video_vae"].released_cache_bytes == 4 * GIB_BYTES
+        assert permanent_by_name["text_encoder"].released_cache_bytes == 0
 
-    plan = plan_auto_residency(
-        reports=[
-            msgspec.structs.replace(
-                report,
-                peak_allocation_limit_bytes=None,
-                phase_allocation_limit_bytes={},
-            )
-        ]
-    )
-    chosen = {c.component_name: c.target_residency_mode for c in plan.changes}
-    assert chosen.get("transformer") == RESIDENT
-    assert "text_encoder" not in chosen
+        plan = plan_auto_residency(
+            reports=[
+                msgspec.structs.replace(
+                    report,
+                    peak_allocation_limit_bytes=None,
+                    phase_allocation_limit_bytes={},
+                )
+            ]
+        )
+        chosen = {c.component_name: c.target_residency_mode for c in plan.changes}
+        assert chosen.get("transformer") == RESIDENT
+        assert "text_encoder" not in chosen
 
-    # Even with the worker's frozen initial allocation limit intact, a fully
-    # mapped component whose released cache covers its weight promotes with zero
-    # net allocation growth directly from the unmodified worker report.
-    zero_growth_modules = dict(modules)
-    zero_growth_modules["transformer"] = _PoolModule(
-        {i: 50 * GIB_BYTES // 50 for i in range(50)}, 50 * GIB_BYTES
-    )
-    zero_growth_report = _shared_pool_worker(
-        zero_growth_modules
-    )._build_auto_residency_report(workload=workload, records=[record])
-    zero_growth_plan = plan_auto_residency(reports=[zero_growth_report])
-    zero_growth_chosen = {
-        c.component_name: c.target_residency_mode for c in zero_growth_plan.changes
-    }
-    assert zero_growth_chosen.get("transformer") == RESIDENT
-    assert "text_encoder" not in zero_growth_chosen
+        # Even with the worker's frozen initial allocation limit intact, a fully
+        # mapped component whose released cache covers its weight promotes with zero
+        # net allocation growth directly from the unmodified worker report.
+        zero_growth_modules = dict(modules)
+        zero_growth_modules["transformer"] = _PoolModule(
+            {i: 50 * GIB_BYTES // 50 for i in range(50)}, 50 * GIB_BYTES
+        )
+        zero_growth_report = _shared_pool_worker(
+            zero_growth_modules
+        )._build_auto_residency_report(workload=workload, records=[record])
+        zero_growth_plan = plan_auto_residency(reports=[zero_growth_report])
+        zero_growth_chosen = {
+            c.component_name: c.target_residency_mode for c in zero_growth_plan.changes
+        }
+        assert zero_growth_chosen.get("transformer") == RESIDENT
+        assert "text_encoder" not in zero_growth_chosen
 
-    # Without layer-use measurements, reservation and credit fall back identically
-    # to the DiT predicate (0 reserved and 0 credited for the non-DiT video VAE).
-    unmeasured_record = WarmupMemoryRecord(
-        width=1344,
-        height=768,
-        num_frames=124,
-        baseline_allocated_bytes=2 * GIB_BYTES,
-        peak_allocated_bytes=int(9.4 * GIB_BYTES),
-        peak_reserved_bytes=int(9.4 * GIB_BYTES),
-        succeeded=True,
-        phase_peak_allocated_bytes=record.phase_peak_allocated_bytes,
-        phase_active_components=phases,
-        phase_used_components=phases,
-        num_inference_steps=50,
-    )
-    unmeasured_report = _shared_pool_worker(modules)._build_auto_residency_report(
-        workload=workload, records=[unmeasured_record]
-    )
-    assert unmeasured_report.budget_bytes == (93 - 50) * GIB_BYTES
-    unmeasured_perm = {
-        c.component_name: c
-        for c in unmeasured_report.candidates
-        if c.permanent_residency and c.target_mode() == RESIDENT
-    }
-    assert unmeasured_perm["transformer"].released_cache_bytes == 50 * GIB_BYTES
-    assert unmeasured_perm["video_vae"].released_cache_bytes == 0
+        # Without layer-use measurements, reservation and credit fall back identically
+        # to the DiT predicate (0 reserved and 0 credited for the non-DiT video VAE).
+        unmeasured_record = WarmupMemoryRecord(
+            width=1344,
+            height=768,
+            num_frames=124,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=int(9.4 * GIB_BYTES),
+            peak_reserved_bytes=int(9.4 * GIB_BYTES),
+            succeeded=True,
+            phase_peak_allocated_bytes=record.phase_peak_allocated_bytes,
+            phase_active_components=phases,
+            phase_used_components=phases,
+            num_inference_steps=50,
+        )
+        unmeasured_report = _shared_pool_worker(modules)._build_auto_residency_report(
+            workload=workload, records=[unmeasured_record]
+        )
+        assert unmeasured_report.budget_bytes == (93 - 50) * GIB_BYTES
+        unmeasured_perm = {
+            c.component_name: c
+            for c in unmeasured_report.candidates
+            if c.permanent_residency and c.target_mode() == RESIDENT
+        }
+        assert unmeasured_perm["transformer"].released_cache_bytes == 50 * GIB_BYTES
+        assert unmeasured_perm["video_vae"].released_cache_bytes == 0
 
 
 def test_shared_pool_direct_read_vs_page_cache_fallback(monkeypatch):
@@ -634,11 +677,7 @@ def test_shared_pool_direct_read_vs_page_cache_fallback(monkeypatch):
     # mapped_layers_use_direct_read() to False even while the old O_DIRECT
     # courier is still attached before the next prefetch resets it.
     monkeypatch.setattr(layerwise_manager_mod.os, "O_DIRECT", 0x4000, raising=False)
-    monkeypatch.setattr(
-        layerwise_manager_mod.envs,
-        "SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ",
-        False,
-    )
+    monkeypatch.setenv("SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ", "0")
     monkeypatch.setattr(
         mapped_weights_mod, "MAPPED_DIRECT_READ_MIN_BYTES", int(2.5 * block_bytes)
     )
@@ -659,104 +698,107 @@ def test_shared_pool_direct_read_vs_page_cache_fallback(monkeypatch):
         mapped_weights_mod, "MAPPED_DIRECT_READ_MIN_BYTES", 2 * block_bytes
     )
     assert mgr.mapped_layers_use_direct_read() is True
-    monkeypatch.setattr(
-        layerwise_manager_mod.envs,
-        "SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ",
-        True,
-    )
+    monkeypatch.setenv("SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ", "1")
     assert mgr.mapped_layers_use_direct_read() is False
 
     # 2. Worker-level report with 50 GiB DiT + 4 GiB VAE fitting inside 93 GiB RAM.
-    _patch_shared_pool_worker_env(
+    with _patch_shared_pool_worker_env(
         monkeypatch,
         available_host_bytes=93 * GIB_BYTES,
         reserved_device_bytes=0,
         allocated_device_bytes=2 * GIB_BYTES,
-    )
-    workload = DefaultWorkload(
-        width=1344, height=768, num_frames=124, num_inference_steps=50
-    )
-    phases = {"denoise": ("transformer",), "decode": ("video_vae",)}
-    record = WarmupMemoryRecord(
-        width=1344,
-        height=768,
-        num_frames=124,
-        baseline_allocated_bytes=2 * GIB_BYTES,
-        peak_allocated_bytes=10 * GIB_BYTES,
-        peak_reserved_bytes=10 * GIB_BYTES,
-        succeeded=True,
-        phase_peak_allocated_bytes={"denoise": 10 * GIB_BYTES, "decode": 6 * GIB_BYTES},
-        phase_active_components=phases,
-        phase_used_components=phases,
-        layerwise_layer_uses={
-            "transformer": {"layers": (50,) * 50},
-            "video_vae": {"layers": (16,) * 8},
-        },
-        num_inference_steps=50,
-        total_duration_ms=250_000.0,
-        stage_duration_ms={"denoise": 200_000.0, "decode": 40_000.0},
-    )
+    ):
+        workload = DefaultWorkload(
+            width=1344, height=768, num_frames=124, num_inference_steps=50
+        )
+        phases = {"denoise": ("transformer",), "decode": ("video_vae",)}
+        record = WarmupMemoryRecord(
+            width=1344,
+            height=768,
+            num_frames=124,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=10 * GIB_BYTES,
+            peak_reserved_bytes=10 * GIB_BYTES,
+            succeeded=True,
+            phase_peak_allocated_bytes={
+                "denoise": 10 * GIB_BYTES,
+                "decode": 6 * GIB_BYTES,
+            },
+            phase_active_components=phases,
+            phase_used_components=phases,
+            layerwise_layer_uses={
+                "transformer": {"layers": (50,) * 50},
+                "video_vae": {"layers": (16,) * 8},
+            },
+            num_inference_steps=50,
+            total_duration_ms=250_000.0,
+            stage_duration_ms={"denoise": 200_000.0, "decode": 40_000.0},
+        )
 
-    # Active O_DIRECT on the 50 GiB DiT, cache-backed on the 4 GiB VAE.
-    direct_modules = {
-        "transformer": _PoolModule(
-            {i: GIB_BYTES for i in range(50)}, 50 * GIB_BYTES, direct_read=True
-        ),
-        "video_vae": _PoolModule(
-            {i: GIB_BYTES // 2 for i in range(8)}, 4 * GIB_BYTES, direct_read=False
-        ),
-    }
-    direct_report = _shared_pool_worker(direct_modules)._build_auto_residency_report(
-        workload=workload, records=[record]
-    )
-    # Only the 4 GiB cache-backed VAE is reserved; 50 GiB O_DIRECT DiT is NOT reserved.
-    assert direct_report.budget_bytes == (93 - 4) * GIB_BYTES
-    direct_dit = next(
-        c
-        for c in direct_report.candidates
-        if c.component_name == "transformer" and c.permanent_residency
-    )
-    assert direct_dit.released_cache_bytes == 0
-    assert (
-        direct_dit.h2d_bytes_per_request
-        == 50 * DISK_MISS_COST_MULTIPLIER * 50 * GIB_BYTES
-    )
-    direct_plan = plan_auto_residency(
-        reports=[
-            msgspec.structs.replace(
-                direct_report,
-                peak_allocation_limit_bytes=None,
-                phase_allocation_limit_bytes={},
-            )
-        ]
-    )
-    assert any(
-        c.component_name == "transformer" and c.target_mode() == RESIDENT
-        for c in direct_plan.changes
-    )
+        # Active O_DIRECT on the 50 GiB DiT, cache-backed on the 4 GiB VAE.
+        direct_modules = {
+            "transformer": _PoolModule(
+                {i: GIB_BYTES for i in range(50)}, 50 * GIB_BYTES, direct_read=True
+            ),
+            "video_vae": _PoolModule(
+                {i: GIB_BYTES // 2 for i in range(8)},
+                4 * GIB_BYTES,
+                direct_read=False,
+            ),
+        }
+        direct_report = _shared_pool_worker(
+            direct_modules
+        )._build_auto_residency_report(workload=workload, records=[record])
+        # Only the 4 GiB cache-backed VAE is reserved; 50 GiB O_DIRECT DiT is NOT reserved.
+        assert direct_report.budget_bytes == (93 - 4) * GIB_BYTES
+        direct_dit = next(
+            c
+            for c in direct_report.candidates
+            if c.component_name == "transformer" and c.permanent_residency
+        )
+        assert direct_dit.released_cache_bytes == 0
+        assert (
+            direct_dit.h2d_bytes_per_request
+            == 50 * DISK_MISS_COST_MULTIPLIER * 50 * GIB_BYTES
+        )
+        direct_plan = plan_auto_residency(
+            reports=[
+                msgspec.structs.replace(
+                    direct_report,
+                    peak_allocation_limit_bytes=None,
+                    phase_allocation_limit_bytes={},
+                )
+            ]
+        )
+        assert any(
+            c.component_name == "transformer" and c.target_mode() == RESIDENT
+            for c in direct_plan.changes
+        )
 
-    # Fallback to page-cache mode: 54 GiB fits in 85 GiB cache capacity -> 0x hit,
-    # both 50 GiB DiT and 4 GiB VAE reserved and credited identically.
-    fallback_modules = {
-        "transformer": _PoolModule(
-            {i: GIB_BYTES for i in range(50)}, 50 * GIB_BYTES, direct_read=False
-        ),
-        "video_vae": _PoolModule(
-            {i: GIB_BYTES // 2 for i in range(8)}, 4 * GIB_BYTES, direct_read=False
-        ),
-    }
-    fallback_report = _shared_pool_worker(
-        fallback_modules
-    )._build_auto_residency_report(workload=workload, records=[record])
-    assert fallback_report.budget_bytes == (93 - 54) * GIB_BYTES
-    fallback_dit = next(
-        c
-        for c in fallback_report.candidates
-        if c.component_name == "transformer" and c.permanent_residency
-    )
-    assert fallback_dit.released_cache_bytes == 50 * GIB_BYTES
-    # Page-cache hit: streamed mapped cost is 0 (coarse offload is 1x full weights).
-    assert fallback_dit.h2d_bytes_per_request == 50 * GIB_BYTES
+        # Fallback to page-cache mode: 54 GiB fits in 85 GiB cache capacity -> 0x hit,
+        # both 50 GiB DiT and 4 GiB VAE reserved and credited identically.
+        fallback_modules = {
+            "transformer": _PoolModule(
+                {i: GIB_BYTES for i in range(50)}, 50 * GIB_BYTES, direct_read=False
+            ),
+            "video_vae": _PoolModule(
+                {i: GIB_BYTES // 2 for i in range(8)},
+                4 * GIB_BYTES,
+                direct_read=False,
+            ),
+        }
+        fallback_report = _shared_pool_worker(
+            fallback_modules
+        )._build_auto_residency_report(workload=workload, records=[record])
+        assert fallback_report.budget_bytes == (93 - 54) * GIB_BYTES
+        fallback_dit = next(
+            c
+            for c in fallback_report.candidates
+            if c.component_name == "transformer" and c.permanent_residency
+        )
+        assert fallback_dit.released_cache_bytes == 50 * GIB_BYTES
+        # Page-cache hit: streamed mapped cost is 0 (coarse offload is 1x full weights).
+        assert fallback_dit.h2d_bytes_per_request == 50 * GIB_BYTES
 
 
 def test_shared_pool_oversized_mapping_recovery_keeps_disk_streaming_feasible(
@@ -766,176 +808,185 @@ def test_shared_pool_oversized_mapping_recovery_keeps_disk_streaming_feasible(
     on a 44 GiB shared pool), the worker keeps the physical allocation budget
     non-zero, caps released_cache_bytes at actual reservation (0), and leaves
     disk-backed streaming placements feasible during OOM recovery."""
-    _patch_shared_pool_worker_env(
+    with _patch_shared_pool_worker_env(
         monkeypatch,
         available_host_bytes=44 * GIB_BYTES,
         reserved_device_bytes=0,
         allocated_device_bytes=2 * GIB_BYTES,
-    )
-    workload = DefaultWorkload(
-        width=1344, height=768, num_frames=124, num_inference_steps=50
-    )
-    phases = {"denoise": ("transformer",)}
+    ):
+        workload = DefaultWorkload(
+            width=1344, height=768, num_frames=124, num_inference_steps=50
+        )
+        phases = {"denoise": ("transformer",)}
 
-    # 1. Pure disk-backed streaming (50 GiB mapped DiT > 44 GiB physical pool).
-    streamed_modules = {
-        "transformer": _PoolModule(
-            {i: GIB_BYTES for i in range(50)},
-            50 * GIB_BYTES,
-            direct_read=False,
-            resident_layers=0,
+        # 1. Pure disk-backed streaming (50 GiB mapped DiT > 44 GiB physical pool).
+        streamed_modules = {
+            "transformer": _PoolModule(
+                {i: GIB_BYTES for i in range(50)},
+                50 * GIB_BYTES,
+                direct_read=False,
+                resident_layers=0,
+            )
+        }
+        streamed_record = WarmupMemoryRecord(
+            width=1344,
+            height=768,
+            num_frames=124,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=12 * GIB_BYTES,
+            peak_reserved_bytes=12 * GIB_BYTES,
+            succeeded=True,
+            phase_peak_allocated_bytes={"denoise": 12 * GIB_BYTES},
+            phase_active_components=phases,
+            phase_used_components=phases,
+            layerwise_layer_uses={"transformer": {"layers": (50,) * 50}},
+            num_inference_steps=50,
         )
-    }
-    streamed_record = WarmupMemoryRecord(
-        width=1344,
-        height=768,
-        num_frames=124,
-        baseline_allocated_bytes=2 * GIB_BYTES,
-        peak_allocated_bytes=12 * GIB_BYTES,
-        peak_reserved_bytes=12 * GIB_BYTES,
-        succeeded=True,
-        phase_peak_allocated_bytes={"denoise": 12 * GIB_BYTES},
-        phase_active_components=phases,
-        phase_used_components=phases,
-        layerwise_layer_uses={"transformer": {"layers": (50,) * 50}},
-        num_inference_steps=50,
-    )
-    report = _shared_pool_worker(streamed_modules)._build_auto_residency_report(
-        workload=workload, records=[streamed_record]
-    )
-    assert report.budget_bytes == 44 * GIB_BYTES
-    perm_dit = next(
-        c
-        for c in report.candidates
-        if c.component_name == "transformer" and c.permanent_residency
-    )
-    assert perm_dit.released_cache_bytes == 0
-    assert (
-        perm_dit.h2d_bytes_per_request
-        == 50 * DISK_MISS_COST_MULTIPLIER * 50 * GIB_BYTES
-    )
-    plan = plan_auto_residency(reports=[report])
-    assert plan.skip_reason is None
-    assert plan.changes == []
+        report = _shared_pool_worker(streamed_modules)._build_auto_residency_report(
+            workload=workload, records=[streamed_record]
+        )
+        assert report.budget_bytes == 44 * GIB_BYTES
+        perm_dit = next(
+            c
+            for c in report.candidates
+            if c.component_name == "transformer" and c.permanent_residency
+        )
+        assert perm_dit.released_cache_bytes == 0
+        assert (
+            perm_dit.h2d_bytes_per_request
+            == 50 * DISK_MISS_COST_MULTIPLIER * 50 * GIB_BYTES
+        )
+        plan = plan_auto_residency(reports=[report])
+        assert plan.skip_reason is None
+        assert plan.changes == []
 
-    # 2. Recovery from OOM when 20 layers were held resident (peak 36 GiB, OOM at
-    #    45 GiB on 44 GiB pool): demoting to 0 resident layers (disk-backed
-    #    streaming) remains feasible and frees 20 GiB.
-    partial_modules = {
-        "transformer": _PoolModule(
-            {i: GIB_BYTES for i in range(50)},
-            50 * GIB_BYTES,
-            direct_read=False,
-            resident_layers=20,
+        # 2. Recovery from OOM when 20 layers were held resident (peak 36 GiB, OOM at
+        #    45 GiB on 44 GiB pool): demoting to 0 resident layers (disk-backed
+        #    streaming) remains feasible and frees 20 GiB.
+        partial_modules = {
+            "transformer": _PoolModule(
+                {i: GIB_BYTES for i in range(50)},
+                50 * GIB_BYTES,
+                direct_read=False,
+                resident_layers=20,
+            )
+        }
+        partial_record = WarmupMemoryRecord(
+            width=1344,
+            height=768,
+            num_frames=124,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=32 * GIB_BYTES,
+            peak_reserved_bytes=32 * GIB_BYTES,
+            succeeded=True,
+            phase_peak_allocated_bytes={"denoise": 32 * GIB_BYTES},
+            phase_active_components=phases,
+            phase_used_components=phases,
+            layerwise_layer_uses={"transformer": {"layers": (50,) * 50}},
+            num_inference_steps=50,
         )
-    }
-    partial_record = WarmupMemoryRecord(
-        width=1344,
-        height=768,
-        num_frames=124,
-        baseline_allocated_bytes=2 * GIB_BYTES,
-        peak_allocated_bytes=32 * GIB_BYTES,
-        peak_reserved_bytes=32 * GIB_BYTES,
-        succeeded=True,
-        phase_peak_allocated_bytes={"denoise": 32 * GIB_BYTES},
-        phase_active_components=phases,
-        phase_used_components=phases,
-        layerwise_layer_uses={"transformer": {"layers": (50,) * 50}},
-        num_inference_steps=50,
-    )
-    raw_recovery = _shared_pool_worker(partial_modules)._build_auto_residency_report(
-        workload=workload,
-        records=[partial_record],
-        minimum_device_need_bytes=45 * GIB_BYTES,
-    )
-    assert raw_recovery.budget_bytes == 44 * GIB_BYTES
-    recovery_report = prepare_runtime_report(
-        raw_recovery,
-        calibrated_residents=frozenset(),
-        measured_need_bytes=45 * GIB_BYTES,
-        required_savings_bytes=6 * GIB_BYTES,
-        constrained_phases=frozenset({"denoise"}),
-    )
-    recovery_plan = plan_auto_residency(reports=[recovery_report])
-    assert recovery_plan.skip_reason is None
-    assert len(recovery_plan.changes) == 1
-    assert recovery_plan.changes[0].target_mode() == LAYERWISE_OFFLOAD
-    assert recovery_plan.changes[0].target_layerwise_resident_layers == (0,)
-    assert (
-        plan_peak_vram_savings_bytes(
-            recovery_report, recovery_plan, constrained_phases=frozenset({"denoise"})
+        raw_recovery = _shared_pool_worker(
+            partial_modules
+        )._build_auto_residency_report(
+            workload=workload,
+            records=[partial_record],
+            minimum_device_need_bytes=45 * GIB_BYTES,
         )
-        >= 6 * GIB_BYTES
-    )
+        assert raw_recovery.budget_bytes == 44 * GIB_BYTES
+        recovery_report = prepare_runtime_report(
+            raw_recovery,
+            calibrated_residents=frozenset(),
+            measured_need_bytes=45 * GIB_BYTES,
+            required_savings_bytes=6 * GIB_BYTES,
+            constrained_phases=frozenset({"denoise"}),
+        )
+        recovery_plan = plan_auto_residency(reports=[recovery_report])
+        assert recovery_plan.skip_reason is None
+        assert len(recovery_plan.changes) == 1
+        assert recovery_plan.changes[0].target_mode() == LAYERWISE_OFFLOAD
+        assert recovery_plan.changes[0].target_layerwise_resident_layers == (0,)
+        assert (
+            plan_peak_vram_savings_bytes(
+                recovery_report,
+                recovery_plan,
+                constrained_phases=frozenset({"denoise"}),
+            )
+            >= 6 * GIB_BYTES
+        )
 
-    # 3. Optional cache reservation must also protect measured allocator
-    #    headroom (peak_reserved - peak_allocated = 5 GiB). With 44 GiB pool,
-    #    36 GiB measured need, 4 GiB VRAM reserve, and 5 GiB allocator overhead,
-    #    a 4 GiB VAE cache fits only before the allocator correction; reserving
-    #    it would shrink budget to 40 GiB and reject a feasible 2 GiB demotion.
-    alloc_modules = {
-        "transformer": _PoolModule(
-            {i: GIB_BYTES for i in range(10)},
-            10 * GIB_BYTES,
-            direct_read=True,
-            resident_layers=2,
-        ),
-        "video_vae": _PoolModule(
-            {i: GIB_BYTES // 2 for i in range(8)},
-            4 * GIB_BYTES,
-            direct_read=False,
-            resident_layers=0,
-        ),
-    }
-    alloc_phases = {"denoise": ("transformer",), "decode": ("video_vae",)}
-    alloc_record = WarmupMemoryRecord(
-        width=1344,
-        height=768,
-        num_frames=124,
-        baseline_allocated_bytes=2 * GIB_BYTES,
-        peak_allocated_bytes=30 * GIB_BYTES,
-        peak_reserved_bytes=35 * GIB_BYTES,
-        succeeded=True,
-        phase_peak_allocated_bytes={"denoise": 30 * GIB_BYTES, "decode": 6 * GIB_BYTES},
-        phase_active_components=alloc_phases,
-        phase_used_components=alloc_phases,
-        layerwise_layer_uses={
-            "transformer": {"layers": (50,) * 10},
-            "video_vae": {"layers": (16,) * 8},
-        },
-        num_inference_steps=50,
-    )
-    raw_alloc = _shared_pool_worker(alloc_modules)._build_auto_residency_report(
-        workload=workload,
-        records=[alloc_record],
-        minimum_device_need_bytes=36 * GIB_BYTES,
-    )
-    assert raw_alloc.planning_headroom_correction_bytes == 5 * GIB_BYTES
-    assert raw_alloc.budget_bytes == 44 * GIB_BYTES
-    vae_perm = next(
-        c
-        for c in raw_alloc.candidates
-        if c.component_name == "video_vae" and c.permanent_residency
-    )
-    assert vae_perm.released_cache_bytes == 0
-    alloc_recovery = prepare_runtime_report(
-        raw_alloc,
-        calibrated_residents=frozenset(),
-        measured_need_bytes=36 * GIB_BYTES,
-        required_savings_bytes=1 * GIB_BYTES,
-        constrained_phases=frozenset({"denoise"}),
-    )
-    alloc_plan = plan_auto_residency(reports=[alloc_recovery])
-    assert alloc_plan.skip_reason is None
-    assert len(alloc_plan.changes) == 1
-    assert alloc_plan.changes[0].component_name == "transformer"
-    assert alloc_plan.changes[0].target_layerwise_resident_layers == (0,)
-    assert (
-        plan_peak_vram_savings_bytes(
-            alloc_recovery, alloc_plan, constrained_phases=frozenset({"denoise"})
+        # 3. Optional cache reservation must also protect measured allocator
+        #    headroom (peak_reserved - peak_allocated = 5 GiB). With 44 GiB pool,
+        #    36 GiB measured need, 4 GiB VRAM reserve, and 5 GiB allocator overhead,
+        #    a 4 GiB VAE cache fits only before the allocator correction; reserving
+        #    it would shrink budget to 40 GiB and reject a feasible 2 GiB demotion.
+        alloc_modules = {
+            "transformer": _PoolModule(
+                {i: GIB_BYTES for i in range(10)},
+                10 * GIB_BYTES,
+                direct_read=True,
+                resident_layers=2,
+            ),
+            "video_vae": _PoolModule(
+                {i: GIB_BYTES // 2 for i in range(8)},
+                4 * GIB_BYTES,
+                direct_read=False,
+                resident_layers=0,
+            ),
+        }
+        alloc_phases = {"denoise": ("transformer",), "decode": ("video_vae",)}
+        alloc_record = WarmupMemoryRecord(
+            width=1344,
+            height=768,
+            num_frames=124,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=30 * GIB_BYTES,
+            peak_reserved_bytes=35 * GIB_BYTES,
+            succeeded=True,
+            phase_peak_allocated_bytes={
+                "denoise": 30 * GIB_BYTES,
+                "decode": 6 * GIB_BYTES,
+            },
+            phase_active_components=alloc_phases,
+            phase_used_components=alloc_phases,
+            layerwise_layer_uses={
+                "transformer": {"layers": (50,) * 10},
+                "video_vae": {"layers": (16,) * 8},
+            },
+            num_inference_steps=50,
         )
-        >= 1 * GIB_BYTES
-    )
+        raw_alloc = _shared_pool_worker(alloc_modules)._build_auto_residency_report(
+            workload=workload,
+            records=[alloc_record],
+            minimum_device_need_bytes=36 * GIB_BYTES,
+        )
+        assert raw_alloc.planning_headroom_correction_bytes == 5 * GIB_BYTES
+        assert raw_alloc.budget_bytes == 44 * GIB_BYTES
+        vae_perm = next(
+            c
+            for c in raw_alloc.candidates
+            if c.component_name == "video_vae" and c.permanent_residency
+        )
+        assert vae_perm.released_cache_bytes == 0
+        alloc_recovery = prepare_runtime_report(
+            raw_alloc,
+            calibrated_residents=frozenset(),
+            measured_need_bytes=36 * GIB_BYTES,
+            required_savings_bytes=1 * GIB_BYTES,
+            constrained_phases=frozenset({"denoise"}),
+        )
+        alloc_plan = plan_auto_residency(reports=[alloc_recovery])
+        assert alloc_plan.skip_reason is None
+        assert len(alloc_plan.changes) == 1
+        assert alloc_plan.changes[0].component_name == "transformer"
+        assert alloc_plan.changes[0].target_layerwise_resident_layers == (0,)
+        assert (
+            plan_peak_vram_savings_bytes(
+                alloc_recovery,
+                alloc_plan,
+                constrained_phases=frozenset({"denoise"}),
+            )
+            >= 1 * GIB_BYTES
+        )
 
 
 def test_shared_pool_demoting_resident_without_managers_reports_no_fake_savings(
@@ -1048,24 +1099,31 @@ def test_shared_pool_demoting_resident_without_managers_reports_no_fake_savings(
 
 
 def test_refitting_mapped_weights_drops_file_backed_accounting(monkeypatch):
-    """Refitting mapped weights removes anonymous/owned replacements from
-    mapped_layer_bytes(), preserves asynchronous courier streaming after the
-    last mapping is replaced, prevents stale VMA positive hits on VA reuse, and
-    avoids reparsing /proc/self/maps per parameter during streaming refits."""
+    """Refitting mapped weights defers /proc/self/maps classification to lazy
+    query time: zero map reads during update_cpu_weights, one shared snapshot
+    across managers at query time, accurate cross-manager and anonymous->GPU->disk
+    VA reuse, and preserved async courier streaming after full anonymous refit."""
     mgr, block_bytes, vma_rows, read_count = _make_mapped_offload_manager(
         monkeypatch, num_layers=2
     )
+    reads_after_init = read_count[0]
     assert mgr.mapped_layer_bytes() == {0: block_bytes, 1: block_bytes}
+    assert read_count[0] == reads_after_init
 
-    # Anonymous CPU replacement drops layer 0 from file-backed accounting.
+    # Anonymous CPU replacement performs zero /proc/self/maps reads during the
+    # update and resolves lazily once at query time.
     anon = torch.full((8, 8), 2.0)
     anon_ptr = anon.untyped_storage().data_ptr()
-    vma_rows.append((anon_ptr, anon_ptr + block_bytes, False))
+    _set_vma(vma_rows, anon_ptr, anon_ptr + block_bytes, False)
     assert mgr.update_cpu_weights({"blocks.0.weight": anon}) == {"blocks.0.weight"}
+    assert read_count[0] == reads_after_init
     assert mgr.mapped_layer_bytes() == {1: block_bytes}
+    assert read_count[0] == reads_after_init + 1
+    assert mgr.mapped_layer_bytes() == {1: block_bytes}
+    assert read_count[0] == reads_after_init + 1
 
     # Non-CPU update allocates a manager-owned host buffer and drops layer 1
-    # without reparsing /proc/self/maps.
+    # with zero /proc/self/maps reads.
     class _FakeGpuWeight:
         def __init__(self, data: torch.Tensor) -> None:
             self._data = data
@@ -1085,9 +1143,9 @@ def test_refitting_mapped_weights_drops_file_backed_accounting(monkeypatch):
     assert mgr.update_cpu_weights({"blocks.1.weight": _FakeGpuWeight(gpu_src)}) == {
         "blocks.1.weight"
     }
-    assert read_count[0] == reads_before_gpu
     assert mgr.cpu_weight_is_writable("blocks.1.weight")
     assert mgr.mapped_layer_bytes() == {}
+    assert read_count[0] == reads_before_gpu
     assert mgr._file_backed_mapped_bytes == 0
     assert mgr.cache_backed_mapped_layer_bytes() == {}
     assert mgr.direct_read_mapped_layer_bytes() == {}
@@ -1108,64 +1166,91 @@ def test_refitting_mapped_weights_drops_file_backed_accounting(monkeypatch):
             mgr._mapped_courier.close()
             mgr._mapped_courier = None
 
-    # Stale VMA reuse: simulate the kernel unmapping a released checkpoint VMA
-    # and handing that exact address range to an anonymous CPU allocation while
-    # _mapped_store_dirty is already True (no prefetch between refits).
-    fresh_mgr, fresh_bytes, fresh_vmas, fresh_reads = _make_mapped_offload_manager(
-        monkeypatch, num_layers=1
+    # Cross-manager VA reuse (e.g., FLUX transformer_blocks + single_transformer_blocks):
+    # mgr_a releases a file-backed VMA via GPU refit; kernel hands that exact VA
+    # to an anonymous CPU tensor updated into mgr_b without an intervening prefetch.
+    shared_vmas: list[tuple[int, int, bool]] = []
+    shared_reads = [0]
+    mgr_a, fresh_bytes, _, _ = _make_mapped_offload_manager(
+        monkeypatch, num_layers=1, vma_rows=shared_vmas, read_count=shared_reads
     )
-    old_start, old_end, _ = fresh_vmas[0]
-    shared_vma = (old_start, old_end)
-    # Keep a view into the exact same address before the GPU refit releases the
-    # manager's reference; after flipping the VMA to anonymous this models VA
-    # reuse without spanning unrelated heap allocations.
-    reused_anon = fresh_mgr._mapped_cpu_weights[0]["blocks.0.weight"].view(8, 8)
+    mgr_b, _, _, _ = _make_mapped_offload_manager(
+        monkeypatch, num_layers=1, vma_rows=shared_vmas, read_count=shared_reads
+    )
+    old_start, old_end, _ = shared_vmas[0]
+    reused_anon = mgr_a._mapped_cpu_weights[0]["blocks.0.weight"].view(8, 8)
     monkeypatch.setattr(
-        fresh_mgr, "_issue_host_copy", lambda dst, src: dst.copy_(src._data)
+        mgr_a, "_issue_host_copy", lambda dst, src: dst.copy_(src._data)
     )
-    # GPU refit drops the file-backed mapping and marks its VMA range stale.
-    assert fresh_mgr.update_cpu_weights(
+    reads_before_cross = shared_reads[0]
+    assert mgr_a.update_cpu_weights(
         {"blocks.0.weight": _FakeGpuWeight(torch.full((8, 8), 4.0))}
     ) == {"blocks.0.weight"}
-    assert fresh_mgr._mapped_store_dirty is True
-    assert shared_vma in fresh_mgr._stale_mapped_ranges
-    # Kernel unmaps the shard VMA and reuses its range for an anonymous tensor.
-    fresh_vmas[0] = (shared_vma[0], shared_vma[1], False)
-    reads_before_reuse = fresh_reads[0]
-    assert fresh_mgr.update_cpu_weights({"blocks.0.weight": reused_anon}) == {
+    # Kernel unmaps mgr_a's released shard VMA and reuses that VA for an
+    # anonymous CPU allocation passed to mgr_b (no prefetch on either manager).
+    _set_vma(shared_vmas, old_start, old_end, False)
+    assert mgr_b.update_cpu_weights({"blocks.0.weight": reused_anon}) == {
         "blocks.0.weight"
     }
-    assert fresh_reads[0] == reads_before_reuse + 1
-    assert fresh_mgr.mapped_layer_bytes() == {}
-    assert fresh_mgr._file_backed_mapped_bytes == 0
+    assert shared_reads[0] == reads_before_cross
 
-    # Streaming anonymous single-parameter updates inside a known anonymous VMA
-    # must not reparse /proc/self/maps on every parameter.
-    arena = torch.full((20, 8, 8), 6.0)
-    arena_ptr = arena.untyped_storage().data_ptr()
-    fresh_vmas.append((arena_ptr, arena_ptr + arena.numel() * 4, False))
-    assert fresh_mgr.update_cpu_weights({"blocks.0.weight": arena[0]}) == {
+    class _MultiManagerModule(LayerwiseOffloadableModuleMixin, torch.nn.Module):
+        def __init__(self, managers) -> None:
+            torch.nn.Module.__init__(self)
+            self.layerwise_offload_managers = list(managers)
+
+    resolve_pending_layerwise_mapped_weights(
+        {"transformer": _MultiManagerModule([mgr_a, mgr_b])}
+    )
+    assert shared_reads[0] == reads_before_cross + 1
+    assert mgr_a.mapped_layer_bytes() == {}
+    assert mgr_b.mapped_layer_bytes() == {}
+    assert mgr_b._file_backed_mapped_bytes == 0
+    assert shared_reads[0] == reads_before_cross + 1
+
+    # Anonymous -> GPU -> disk VA reuse WITHOUT an intervening prefetch:
+    # 1) Anonymous CPU refit resolves as anonymous at VA [arena_start, arena_end).
+    # 2) GPU refit replaces and frees it (_mapped_store_dirty remains True).
+    # 3) Disk refit maps a new file-backed shard at that EXACT SAME VA.
+    # Lazy query-time resolution must classify the new shard as file-backed!
+    monkeypatch.setattr(
+        mgr_b, "_issue_host_copy", lambda dst, src: dst.copy_(src._data)
+    )
+    reusable_buf = torch.full((8, 8), 5.0)
+    reusable_ptr = reusable_buf.untyped_storage().data_ptr()
+    _set_vma(shared_vmas, reusable_ptr, reusable_ptr + fresh_bytes, False)
+    assert mgr_b.update_cpu_weights({"blocks.0.weight": reusable_buf}) == {
         "blocks.0.weight"
     }
-    reads_after_arena = fresh_reads[0]
-    for i in range(1, 20):
-        assert fresh_mgr.update_cpu_weights({"blocks.0.weight": arena[i]}) == {
+    assert mgr_b.mapped_layer_bytes() == {}
+    assert mgr_b.update_cpu_weights(
+        {"blocks.0.weight": _FakeGpuWeight(torch.full((8, 8), 6.0))}
+    ) == {"blocks.0.weight"}
+    assert mgr_b._mapped_store_dirty is True
+    # Kernel maps a new checkpoint shard into the freed VA with no prefetch.
+    _set_vma(shared_vmas, reusable_ptr, reusable_ptr + fresh_bytes, True)
+    reads_before_disk = shared_reads[0]
+    assert mgr_b.update_cpu_weights({"blocks.0.weight": reusable_buf}) == {
+        "blocks.0.weight"
+    }
+    assert shared_reads[0] == reads_before_disk
+    assert mgr_b.mapped_layer_bytes() == {0: fresh_bytes}
+    assert shared_reads[0] == reads_before_disk + 1
+    assert mgr_b._file_backed_mapped_bytes == fresh_bytes
+
+    # Streaming 20-parameter CPU refit performs zero /proc/self/maps reads
+    # during updates and at most one fresh read at query time.
+    arena = torch.full((20, 8, 8), 7.0)
+    arena_ptr = arena.untyped_storage().data_ptr()
+    _set_vma(shared_vmas, arena_ptr, arena_ptr + arena.numel() * 4, False)
+    reads_before_stream = shared_reads[0]
+    for i in range(20):
+        assert mgr_b.update_cpu_weights({"blocks.0.weight": arena[i]}) == {
             "blocks.0.weight"
         }
-    assert fresh_reads[0] == reads_after_arena
-    assert fresh_mgr.mapped_layer_bytes() == {}
-
-    # A brand-new checkpoint shard mmapped at an unseen VMA refreshes once and
-    # restores file-backed accounting.
-    new_shard = torch.full((8, 8), 7.0)
-    shard_ptr = new_shard.untyped_storage().data_ptr()
-    fresh_vmas.append((shard_ptr, shard_ptr + fresh_bytes, True))
-    assert fresh_mgr.update_cpu_weights({"blocks.0.weight": new_shard}) == {
-        "blocks.0.weight"
-    }
-    assert fresh_reads[0] == reads_after_arena + 1
-    assert fresh_mgr.mapped_layer_bytes() == {0: fresh_bytes}
-    assert fresh_mgr._file_backed_mapped_bytes == fresh_bytes
+    assert shared_reads[0] == reads_before_stream
+    assert mgr_b.mapped_layer_bytes() == {}
+    assert shared_reads[0] == reads_before_stream + 1
 
 
 def test_shared_pool_stage_resident_cap_and_discrete_invariance(monkeypatch):
@@ -1226,45 +1311,37 @@ def test_shared_pool_host_pins_zero_budget_and_charged_to_device_phases(
     """HostPinBudget and ServerArgs.host_pin_budget() grant zero bytes on a
     shared pool, and host pins count against device phases when
     host_shares_device_pool is True."""
-    monkeypatch.setattr(
-        type(current_platform),
-        "device_shares_host_memory",
-        classmethod(lambda cls: True),
-    )
-    shared_budget = HostPinBudget(node_local_ranks=2)
-    assert shared_budget.spendable_bytes == 0
-    assert shared_budget.planning_capacity_bytes == 0
-    shared_args = ServerArgs(
-        model_path=str(tmp_path / "dummy"),
-        pipeline_config=MiniMaxH3PipelineConfig(),
-        performance_mode="manual",
-        log_level="error",
-        output_path=str(tmp_path / "outputs"),
-        input_save_path=str(tmp_path / "inputs"),
-    )
-    assert shared_args.host_pin_budget().spendable_bytes == 0
-    assert shared_args.host_pin_budget().planning_capacity_bytes == 0
+    with _shared_memory_pool_platform(True):
+        shared_budget = HostPinBudget(node_local_ranks=2)
+        assert shared_budget.spendable_bytes == 0
+        assert shared_budget.planning_capacity_bytes == 0
+        shared_args = ServerArgs(
+            model_path=str(tmp_path / "dummy"),
+            pipeline_config=MiniMaxH3PipelineConfig(),
+            performance_mode="manual",
+            log_level="error",
+            output_path=str(tmp_path / "outputs"),
+            input_save_path=str(tmp_path / "inputs"),
+        )
+        assert shared_args.host_pin_budget().spendable_bytes == 0
+        assert shared_args.host_pin_budget().planning_capacity_bytes == 0
 
-    monkeypatch.setattr(
-        type(current_platform),
-        "device_shares_host_memory",
-        classmethod(lambda cls: False),
-    )
-    monkeypatch.setattr(
-        host_memory_budget, "host_memory_available_bytes", lambda: 64 * GIB_BYTES
-    )
-    discrete_budget = HostPinBudget(node_local_ranks=2)
-    assert discrete_budget.spendable_bytes > 0
-    assert discrete_budget.planning_capacity_bytes > 0
-    discrete_args = ServerArgs(
-        model_path=str(tmp_path / "dummy"),
-        pipeline_config=MiniMaxH3PipelineConfig(),
-        performance_mode="manual",
-        log_level="error",
-        output_path=str(tmp_path / "outputs"),
-        input_save_path=str(tmp_path / "inputs"),
-    )
-    assert discrete_args.host_pin_budget().spendable_bytes > 0
+    with _shared_memory_pool_platform(False):
+        monkeypatch.setattr(
+            host_memory_budget, "host_memory_available_bytes", lambda: 64 * GIB_BYTES
+        )
+        discrete_budget = HostPinBudget(node_local_ranks=2)
+        assert discrete_budget.spendable_bytes > 0
+        assert discrete_budget.planning_capacity_bytes > 0
+        discrete_args = ServerArgs(
+            model_path=str(tmp_path / "dummy"),
+            pipeline_config=MiniMaxH3PipelineConfig(),
+            performance_mode="manual",
+            log_level="error",
+            output_path=str(tmp_path / "outputs"),
+            input_save_path=str(tmp_path / "inputs"),
+        )
+        assert discrete_args.host_pin_budget().spendable_bytes > 0
 
     pageable = ResidencyTarget(
         component_name="transformer",
