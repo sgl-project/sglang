@@ -318,6 +318,7 @@ def _ensure_model_padders_registered() -> None:
     from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders import (  # noqa: F401
         exact_shape,
         ideogram,
+        llada_image,
         minimax_h3,
         qwen_image,
         qwen_image21,

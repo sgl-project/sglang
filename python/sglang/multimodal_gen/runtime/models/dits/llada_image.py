@@ -26,6 +26,27 @@ from diffusers.models.normalization import RMSNorm
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
+from sglang.kernels.ops.diffusion import (
+    LLADA_IMAGE_SM120,
+    LLADA_SM90_SWIGLU,
+    can_use_fused_inplace_qknorm_rope,
+    can_use_llada_gated_resnorm,
+    can_use_llada_sm90_swiglu,
+    can_use_llada_sm120_block_ops,
+    can_use_llada_sm120_cudnn_attn,
+    can_use_llada_sm120_swiglu,
+    fused_qknorm_rope_out_of_place_qkv,
+    llada_gated_resnorm_chain,
+    llada_gated_resnorm_final,
+    llada_norm_scale,
+    llada_sm90_swiglu,
+    llada_sm120_cudnn_attn,
+    llada_sm120_fused_qkv_qknorm_rope_v,
+    llada_sm120_linear_swiglu,
+    llada_sm120_rmsnorm_scale,
+    llada_sm120_rmsnorm_tanh_add,
+    llada_sm120_rmsnorm_tanh_add_rmsnorm_scale,
+)
 from sglang.multimodal_gen.configs.models.dits.llada_image import (
     SEQUENCE_MULTIPLE,
     LLaDAImageDitConfig,
@@ -47,6 +68,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
@@ -56,6 +78,9 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
 )
 
 _is_npu = current_platform.is_npu()
@@ -180,6 +205,34 @@ class LLaDAImageRopeEmbedder(nn.Module):
         return torch.cat(frequencies, dim=-1)
 
 
+_QKV_FUSED_WARMED: set[tuple[int, torch.dtype, torch.dtype]] = set()
+
+
+def _build_cos_sin_and_positions(
+    freqs_cis: torch.Tensor, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos_sin_cache = (
+        torch.cat([freqs_cis.real.float(), freqs_cis.imag.float()], dim=-1)
+        .reshape(-1, head_dim)
+        .contiguous()
+    )
+    positions = torch.arange(
+        cos_sin_cache.shape[0], device=freqs_cis.device, dtype=torch.long
+    )
+    return cos_sin_cache, positions
+
+
+def _tensor_version(t: torch.Tensor) -> int:
+    return -1 if t.is_inference() else int(t._version)
+
+
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        getattr(module, "_forward_hooks", None)
+        or getattr(module, "_forward_pre_hooks", None)
+    )
+
+
 class LLaDAImageAttention(nn.Module):
     def __init__(
         self,
@@ -216,6 +269,7 @@ class LLaDAImageAttention(nn.Module):
             supported_attention_backends=LLADA_IMAGE_ATTENTION_BACKENDS,
             prefix="llada_image",
         )
+        self.sgl_attention.capture_dense_attention = True
         self.norm_q = (
             LLaDAImageRMSNorm(self.head_dim, eps=norm_eps) if qk_norm else None
         )
@@ -235,47 +289,141 @@ class LLaDAImageAttention(nn.Module):
             ]
         )
 
+    def _can_use_fused_qkv_epilogue(
+        self,
+        qkv: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
+    ) -> bool:
+        if (
+            self.norm_q is None
+            or self.norm_k is None
+            or not qkv.is_cuda
+            or qkv.ndim != 3
+            or not qkv.is_contiguous()
+            or qkv.dtype not in (torch.bfloat16, torch.float16)
+            or self.norm_q.weight.dtype != qkv.dtype
+            or self.norm_k.weight.dtype != qkv.dtype
+            or not self.norm_q.weight.is_contiguous()
+            or not self.norm_k.weight.is_contiguous()
+            or self.norm_q.variance_epsilon != self.norm_k.variance_epsilon
+            or not cos_sin_cache.is_contiguous()
+        ):
+            return False
+        key = (self.head_dim, qkv.dtype, cos_sin_cache.dtype)
+        if torch.cuda.is_current_stream_capturing() and key not in _QKV_FUSED_WARMED:
+            return False
+        return can_use_fused_inplace_qknorm_rope(
+            self.head_dim,
+            self.head_dim,
+            False,
+            qkv.dtype,
+            cos_sin_cache.dtype,
+            round_norm_before_rope=False,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
         freqs_cis: torch.Tensor,
+        *,
+        cos_sin_cache: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        output_slice_len: int | None = None,
+        sm120_lossless: bool = False,
     ) -> torch.Tensor:
         qkv, _ = self.to_qkv(hidden_states)
-        query, key, value = (
-            tensor.unflatten(-1, (self.local_heads, self.head_dim)).contiguous()
-            for tensor in qkv.split([self.inner_dim] * 3, dim=-1)
-        )
-        cos_sin_cache = torch.cat(
-            [freqs_cis.real.float(), freqs_cis.imag.float()], dim=-1
-        ).reshape(-1, self.head_dim)
-        positions = torch.arange(
-            cos_sin_cache.shape[0], device=query.device, dtype=torch.long
-        )
-        if self.norm_q is not None:
-            query, key = apply_qk_norm_with_optional_rope(
-                q=query,
-                k=key,
-                q_norm=self.norm_q,
-                k_norm=self.norm_k,
-                head_dim=self.head_dim,
-                cos_sin_cache=cos_sin_cache.contiguous(),
-                positions=positions,
-                is_neox=False,
-                allow_inplace=True,
+
+        if (
+            sm120_lossless
+            and can_use_llada_sm120_block_ops(hidden_states)
+            and self.head_dim == 128
+            and (self.norm_q is None or self.norm_k is not None)
+        ):
+            query, key, value = llada_sm120_fused_qkv_qknorm_rope_v(
+                qkv,
+                self.norm_q,
+                self.norm_k,
+                freqs_cis,
+                self.local_heads,
+                self.head_dim,
             )
         else:
-            query, key = apply_flashinfer_rope_qk_inplace(
-                query,
-                key,
-                cos_sin_cache.contiguous(),
-                head_size=self.head_dim,
-                positions=positions,
-                is_neox=False,
+            if cos_sin_cache is None or positions is None:
+                cos_sin_cache, positions = _build_cos_sin_and_positions(
+                    freqs_cis, self.head_dim
+                )
+            if self._can_use_fused_qkv_epilogue(qkv, cos_sin_cache):
+                batch_size, seq_len = qkv.shape[0], qkv.shape[1]
+                q_view, k_view, v_view = (
+                    tensor.unflatten(-1, (self.local_heads, self.head_dim))
+                    for tensor in qkv.reshape(-1, 3 * self.inner_dim).split(
+                        [self.inner_dim] * 3, dim=-1
+                    )
+                )
+                flat_shape = (batch_size * seq_len, self.local_heads, self.head_dim)
+                query = torch.empty(flat_shape, device=qkv.device, dtype=qkv.dtype)
+                key = torch.empty_like(query)
+                value = torch.empty_like(query)
+                fused_qknorm_rope_out_of_place_qkv(
+                    q_view,
+                    k_view,
+                    v_view,
+                    query,
+                    key,
+                    value,
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    cos_sin_cache,
+                    positions,
+                    is_neox=False,
+                    eps=self.norm_q.variance_epsilon,
+                    head_dim=self.head_dim,
+                    round_norm_before_rope=False,
+                )
+                _QKV_FUSED_WARMED.add((self.head_dim, qkv.dtype, cos_sin_cache.dtype))
+                query = query.view(batch_size, seq_len, self.local_heads, self.head_dim)
+                key = key.view(batch_size, seq_len, self.local_heads, self.head_dim)
+                value = value.view(batch_size, seq_len, self.local_heads, self.head_dim)
+            else:
+                query, key, value = (
+                    tensor.unflatten(-1, (self.local_heads, self.head_dim)).contiguous()
+                    for tensor in qkv.split([self.inner_dim] * 3, dim=-1)
+                )
+                if self.norm_q is not None:
+                    query, key = apply_qk_norm_with_optional_rope(
+                        q=query,
+                        k=key,
+                        q_norm=self.norm_q,
+                        k_norm=self.norm_k,
+                        head_dim=self.head_dim,
+                        cos_sin_cache=cos_sin_cache,
+                        positions=positions,
+                        is_neox=False,
+                        allow_inplace=True,
+                    )
+                else:
+                    query, key = apply_flashinfer_rope_qk_inplace(
+                        query,
+                        key,
+                        cos_sin_cache,
+                        head_size=self.head_dim,
+                        positions=positions,
+                        is_neox=False,
+                    )
+
+        if sm120_lossless and can_use_llada_sm120_cudnn_attn(
+            query, key, value, attention_mask
+        ):
+            hidden_states = llada_sm120_cudnn_attn(query, key, value)
+        else:
+            if attention_mask is not None:
+                attention_mask = attention_mask[:, None, None, :]
+            hidden_states = self.sgl_attention(
+                query, key, value, attn_mask=attention_mask
             )
-        if attention_mask is not None:
-            attention_mask = attention_mask[:, None, None, :]
-        hidden_states = self.sgl_attention(query, key, value, attn_mask=attention_mask)
+        if output_slice_len is not None:
+            hidden_states = hidden_states[:, :output_slice_len]
         hidden_states, _ = self.to_out[0](hidden_states.flatten(2, 3))
         return hidden_states
 
@@ -306,10 +454,25 @@ class LLaDAImageFeedForward(nn.Module):
             prefix=f"{prefix}.w2",
         )
         self.act = SiluAndMul()
+        LLADA_SM90_SWIGLU.mark(self, "w13")
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states, _ = self.w13(hidden_states)
-        hidden_states = self.act(hidden_states)
+    def forward(
+        self, hidden_states: torch.Tensor, *, sm120_lossless: bool = False
+    ) -> torch.Tensor:
+        if sm120_lossless and can_use_llada_sm120_swiglu(self.w13, hidden_states):
+            hidden_states = llada_sm120_linear_swiglu(self.w13, hidden_states)
+        elif LLADA_SM90_SWIGLU.is_enabled(self) and can_use_llada_sm90_swiglu(
+            self.w13, hidden_states
+        ):
+            w13_base = (
+                self.w13.base_layer
+                if isinstance(self.w13, BaseLayerWithLoRA)
+                else self.w13
+            )
+            hidden_states = llada_sm90_swiglu(hidden_states, w13_base.weight)
+        else:
+            hidden_states, _ = self.w13(hidden_states)
+            hidden_states = self.act(hidden_states)
         hidden_states, _ = self.w2(hidden_states)
         return hidden_states
 
@@ -375,6 +538,43 @@ class LLaDAImageTransformerBlock(nn.Module):
                 nn.Linear(min(dim, ADALN_EMBED_DIM), 4 * dim, bias=True)
             )
 
+    def _can_use_fused_resnorm(self, hidden_states: torch.Tensor) -> bool:
+        if torch.is_grad_enabled():
+            return False
+        eps = self.attention_norm1.variance_epsilon
+        if not (
+            self.attention_norm2.variance_epsilon == eps
+            and self.ffn_norm1.variance_epsilon == eps
+            and self.ffn_norm2.variance_epsilon == eps
+        ):
+            return False
+        return (
+            can_use_llada_gated_resnorm(
+                hidden_states,
+                self.attention_norm1.weight,
+                kind="norm_scale",
+                apply_tanh=False,
+            )
+            and can_use_llada_gated_resnorm(
+                hidden_states,
+                self.attention_norm2.weight,
+                kind="chain",
+                apply_tanh=False,
+            )
+            and can_use_llada_gated_resnorm(
+                hidden_states,
+                self.ffn_norm1.weight,
+                kind="chain",
+                apply_tanh=False,
+            )
+            and can_use_llada_gated_resnorm(
+                hidden_states,
+                self.ffn_norm2.weight,
+                kind="final",
+                apply_tanh=False,
+            )
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -384,45 +584,107 @@ class LLaDAImageTransformerBlock(nn.Module):
         noise_mask: torch.Tensor | None = None,
         adaln_noisy: torch.Tensor | None = None,
         adaln_clean: torch.Tensor | None = None,
+        *,
+        cos_sin_cache: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+        sm120_lossless: bool = False,
     ) -> torch.Tensor:
         if self.modulation:
             if noise_mask is None:
                 modulation = (
                     self.adaLN_modulation(adaln_input).unsqueeze(1).chunk(4, dim=2)
                 )
+                scale_msa, gate_msa, scale_mlp, gate_mlp = modulation
+                tgate_msa = torch.tanh(gate_msa)
+                tgate_mlp = torch.tanh(gate_mlp)
             else:
-                modulation = [
-                    _select_per_token(noisy, clean, noise_mask, hidden_states.shape[1])
-                    for noisy, clean in zip(
-                        self.adaLN_modulation(adaln_noisy).chunk(4, dim=1),
-                        self.adaLN_modulation(adaln_clean).chunk(4, dim=1),
-                    )
-                ]
-            scale_msa, gate_msa, scale_mlp, gate_mlp = modulation
+                noisy_chunks = self.adaLN_modulation(adaln_noisy).chunk(4, dim=1)
+                clean_chunks = self.adaLN_modulation(adaln_clean).chunk(4, dim=1)
+                seq_len = hidden_states.shape[1]
+                scale_msa = _select_per_token(
+                    noisy_chunks[0], clean_chunks[0], noise_mask, seq_len
+                )
+                tgate_msa = _select_per_token(
+                    torch.tanh(noisy_chunks[1]),
+                    torch.tanh(clean_chunks[1]),
+                    noise_mask,
+                    seq_len,
+                )
+                scale_mlp = _select_per_token(
+                    noisy_chunks[2], clean_chunks[2], noise_mask, seq_len
+                )
+                tgate_mlp = _select_per_token(
+                    torch.tanh(noisy_chunks[3]),
+                    torch.tanh(clean_chunks[3]),
+                    noise_mask,
+                    seq_len,
+                )
 
-            attention_output = self.attention(
-                self.attention_norm1(hidden_states) * (1.0 + scale_msa),
-                attention_mask,
-                freqs_cis,
-            )
-            hidden_states = apply_rmsnorm_tanh_mul_add(
-                attention_output, gate_msa, hidden_states, self.attention_norm2
-            )
-            ffn_input = self.ffn_norm1(hidden_states) * (1.0 + scale_mlp)
+            if not sm120_lossless and self._can_use_fused_resnorm(hidden_states):
+                eps = self.attention_norm1.variance_epsilon
+                attn_in = llada_norm_scale(
+                    hidden_states,
+                    self.attention_norm1.weight,
+                    scale_msa.contiguous(),
+                    eps,
+                )
+                attention_output = self.attention(
+                    attn_in,
+                    attention_mask,
+                    freqs_cis,
+                    cos_sin_cache=cos_sin_cache,
+                    positions=positions,
+                    sm120_lossless=False,
+                )
+                hidden_states, ffn_input = llada_gated_resnorm_chain(
+                    attention_output,
+                    hidden_states,
+                    self.attention_norm2.weight,
+                    tgate_msa.contiguous(),
+                    self.ffn_norm1.weight,
+                    scale_mlp.contiguous(),
+                    eps,
+                    False,
+                )
+                ffn_output = self.feed_forward(ffn_input, sm120_lossless=False)
+                hidden_states = llada_gated_resnorm_final(
+                    ffn_output,
+                    hidden_states,
+                    self.ffn_norm2.weight,
+                    tgate_mlp.contiguous(),
+                    eps,
+                    False,
+                )
+            else:
+                attention_output = self.attention(
+                    self.attention_norm1(hidden_states) * (1.0 + scale_msa),
+                    attention_mask,
+                    freqs_cis,
+                    cos_sin_cache=cos_sin_cache,
+                    positions=positions,
+                    sm120_lossless=sm120_lossless,
+                )
+                hidden_states = hidden_states + tgate_msa * self.attention_norm2(
+                    attention_output
+                )
+                ffn_input = self.ffn_norm1(hidden_states) * (1.0 + scale_mlp)
 
-            ffn_output = self.feed_forward(ffn_input)
-            hidden_states = apply_rmsnorm_tanh_mul_add(
-                ffn_output, gate_mlp, hidden_states, self.ffn_norm2
-            )
+                ffn_output = self.feed_forward(ffn_input, sm120_lossless=sm120_lossless)
+                hidden_states = hidden_states + tgate_mlp * self.ffn_norm2(ffn_output)
         else:
             attention_output = self.attention(
                 self.attention_norm1(hidden_states),
                 attention_mask,
                 freqs_cis,
+                cos_sin_cache=cos_sin_cache,
+                positions=positions,
+                sm120_lossless=sm120_lossless,
             )
             hidden_states = hidden_states + self.attention_norm2(attention_output)
             hidden_states = hidden_states + self.ffn_norm2(
-                self.feed_forward(self.ffn_norm1(hidden_states))
+                self.feed_forward(
+                    self.ffn_norm1(hidden_states), sm120_lossless=sm120_lossless
+                )
             )
         return hidden_states
 
@@ -531,6 +793,10 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
         self.sigvq_pad_token = nn.Parameter(torch.zeros(1, dim))
 
         self.rope_embedder = LLaDAImageRopeEmbedder(rope_theta, axes_dims, axes_lens)
+        self._merged_adaln_cache: dict[
+            str, tuple[tuple, torch.Tensor, torch.Tensor]
+        ] = {}
+        self._eager_cap_cache: list[tuple[tuple, tuple]] = []
 
     @staticmethod
     def _create_coordinate_grid(
@@ -696,17 +962,32 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
         cap_feats: list[torch.Tensor],
         patch_size: int,
         f_patch_size: int,
+        cap_masks: list[torch.Tensor] | None = None,
     ) -> tuple[_LLaDAImageSequence, _LLaDAImageSequence, list[tuple[int, int, int]]]:
         image_sequence = _LLaDAImageSequence([], [], [])
         cap_sequence = _LLaDAImageSequence([], [], [])
         image_sizes = []
 
-        for latent, batch_cap_feats in zip(x, cap_feats):
-            padded_features, position_ids, padding_mask, cap_length, _ = (
-                self._pad_with_ids(
-                    batch_cap_feats, (len(batch_cap_feats), 1, 1), (1, 0, 0)
+        for idx, (latent, batch_cap_feats) in enumerate(zip(x, cap_feats)):
+            if cap_masks is not None:
+                padded_length = len(batch_cap_feats)
+                device = batch_cap_feats.device
+                padding_mask = ~cap_masks[idx].to(device=device, dtype=torch.bool)
+                position_ids = torch.zeros(
+                    (padded_length, 3), dtype=torch.int32, device=device
                 )
-            )
+                valid_pos = torch.arange(
+                    1, padded_length + 1, dtype=torch.int32, device=device
+                )
+                position_ids[:, 0] = torch.where(padding_mask, 0, valid_pos)
+                padded_features = batch_cap_feats
+                cap_length = padded_length
+            else:
+                padded_features, position_ids, padding_mask, cap_length, _ = (
+                    self._pad_with_ids(
+                        batch_cap_feats, (len(batch_cap_feats), 1, 1), (1, 0, 0)
+                    )
+                )
             cap_sequence.features.append(padded_features)
             cap_sequence.position_ids.append(position_ids)
             cap_sequence.padding_masks.append(padding_mask)
@@ -900,6 +1181,362 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
             sequence.noise_masks,
         )
 
+    def _get_batched_adaln_weights(
+        self, cache_key: str, blocks: nn.ModuleList, adaln_tensor: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if torch.is_grad_enabled() or len(blocks) < 2:
+            return None
+        linears = []
+        for block in blocks:
+            if not block.modulation:
+                return None
+            mod_seq = block.adaLN_modulation
+            if len(mod_seq) != 1 or type(mod_seq[0]) is not nn.Linear:
+                return None
+            lin = mod_seq[0]
+            if (
+                lin.bias is None
+                or lin.weight.dtype != adaln_tensor.dtype
+                or lin.bias.dtype != adaln_tensor.dtype
+                or lin.weight.device != adaln_tensor.device
+                or _has_module_hooks(mod_seq)
+                or _has_module_hooks(lin)
+            ):
+                return None
+            linears.append(lin)
+
+        sig = tuple(
+            (
+                id(lin.weight),
+                _tensor_version(lin.weight),
+                id(lin.bias),
+                _tensor_version(lin.bias),
+            )
+            for lin in linears
+        )
+        cached = self._merged_adaln_cache.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+
+        # Do not allocate/rebind parameter storage during CUDA graph capture.
+        if torch.cuda.is_current_stream_capturing():
+            return None
+
+        rows_per = linears[0].weight.shape[0]
+        merged_w = torch.cat([lin.weight.data for lin in linears], dim=0).contiguous()
+        merged_b = torch.cat([lin.bias.data for lin in linears], dim=0).contiguous()
+        # Rebind each linear parameter to a zero-copy view of the contiguous buffer.
+        for idx, lin in enumerate(linears):
+            start = idx * rows_per
+            end = start + rows_per
+            lin.weight.data = merged_w[start:end]
+            lin.bias.data = merged_b[start:end]
+        new_sig = tuple(
+            (
+                id(lin.weight),
+                _tensor_version(lin.weight),
+                id(lin.bias),
+                _tensor_version(lin.bias),
+            )
+            for lin in linears
+        )
+        self._merged_adaln_cache[cache_key] = (new_sig, merged_w, merged_b)
+        return merged_w, merged_b
+
+    def _run_modulated_blocks(
+        self,
+        cache_key: str,
+        blocks: nn.ModuleList,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        freqs_cis: torch.Tensor,
+        *,
+        cos_sin_cache: torch.Tensor,
+        positions: torch.Tensor,
+        noise_mask: torch.Tensor | None = None,
+        adaln_input: torch.Tensor | None = None,
+        adaln_noisy: torch.Tensor | None = None,
+        adaln_clean: torch.Tensor | None = None,
+        output_slice_len: int | None = None,
+    ) -> torch.Tensor:
+        num_blocks = len(blocks)
+        if num_blocks == 0:
+            return hidden_states
+
+        can_chain = (
+            not torch.is_grad_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and all(
+                block.modulation
+                and not _has_module_hooks(block)
+                and block._can_use_fused_resnorm(hidden_states)
+                for block in blocks
+            )
+        )
+        if not can_chain:
+            for layer in blocks:
+                hidden_states = layer(
+                    hidden_states,
+                    attention_mask,
+                    freqs_cis,
+                    adaln_input=adaln_input,
+                    noise_mask=noise_mask,
+                    adaln_noisy=adaln_noisy,
+                    adaln_clean=adaln_clean,
+                    cos_sin_cache=cos_sin_cache,
+                    positions=positions,
+                )
+            if output_slice_len is not None:
+                hidden_states = hidden_states[:, :output_slice_len]
+            return hidden_states
+
+        batch_size, seq_len, dim = hidden_states.shape
+        eps = blocks[0].attention_norm1.variance_epsilon
+
+        if noise_mask is None:
+            merged = self._get_batched_adaln_weights(cache_key, blocks, adaln_input)
+            if merged is not None:
+                merged_w, merged_b = merged
+                all_mods = F.linear(adaln_input, merged_w, merged_b).view(
+                    batch_size, num_blocks, 4, dim
+                )
+            else:
+                all_mods = torch.stack(
+                    [block.adaLN_modulation(adaln_input) for block in blocks], dim=1
+                ).view(batch_size, num_blocks, 4, dim)
+            all_tgates = torch.tanh(all_mods[:, :, 1::2, :])
+            if batch_size == 1:
+                scales_msa = [all_mods[:, i, 0:1, :] for i in range(num_blocks)]
+                tgates_msa = [all_tgates[:, i, 0:1, :] for i in range(num_blocks)]
+                scales_mlp = [all_mods[:, i, 2:3, :] for i in range(num_blocks)]
+                tgates_mlp = [all_tgates[:, i, 1:2, :] for i in range(num_blocks)]
+            else:
+                mods_t = all_mods.permute(1, 2, 0, 3).unsqueeze(3).contiguous()
+                tgates_t = all_tgates.permute(1, 2, 0, 3).unsqueeze(3).contiguous()
+                scales_msa = [mods_t[i, 0] for i in range(num_blocks)]
+                tgates_msa = [tgates_t[i, 0] for i in range(num_blocks)]
+                scales_mlp = [mods_t[i, 2] for i in range(num_blocks)]
+                tgates_mlp = [tgates_t[i, 1] for i in range(num_blocks)]
+        else:
+            merged = self._get_batched_adaln_weights(cache_key, blocks, adaln_noisy)
+            if merged is not None:
+                merged_w, merged_b = merged
+                dual_in = torch.cat([adaln_noisy, adaln_clean], dim=0)
+                dual_out = F.linear(dual_in, merged_w, merged_b).view(
+                    2 * batch_size, num_blocks, 4, dim
+                )
+                noisy_all = dual_out[:batch_size]
+                clean_all = dual_out[batch_size:]
+            else:
+                noisy_all = torch.stack(
+                    [block.adaLN_modulation(adaln_noisy) for block in blocks], dim=1
+                ).view(batch_size, num_blocks, 4, dim)
+                clean_all = torch.stack(
+                    [block.adaLN_modulation(adaln_clean) for block in blocks], dim=1
+                ).view(batch_size, num_blocks, 4, dim)
+            noisy_tgates = torch.tanh(noisy_all[:, :, 1::2, :])
+            clean_tgates = torch.tanh(clean_all[:, :, 1::2, :])
+            scales_msa, tgates_msa, scales_mlp, tgates_mlp = [], [], [], []
+            for i in range(num_blocks):
+                scales_msa.append(
+                    _select_per_token(
+                        noisy_all[:, i, 0], clean_all[:, i, 0], noise_mask, seq_len
+                    ).contiguous()
+                )
+                tgates_msa.append(
+                    _select_per_token(
+                        noisy_tgates[:, i, 0],
+                        clean_tgates[:, i, 0],
+                        noise_mask,
+                        seq_len,
+                    ).contiguous()
+                )
+                scales_mlp.append(
+                    _select_per_token(
+                        noisy_all[:, i, 2], clean_all[:, i, 2], noise_mask, seq_len
+                    ).contiguous()
+                )
+                tgates_mlp.append(
+                    _select_per_token(
+                        noisy_tgates[:, i, 1],
+                        clean_tgates[:, i, 1],
+                        noise_mask,
+                        seq_len,
+                    ).contiguous()
+                )
+
+        attn_in = llada_norm_scale(
+            hidden_states, blocks[0].attention_norm1.weight, scales_msa[0], eps
+        )
+        for i in range(num_blocks):
+            block = blocks[i]
+            is_last = i == num_blocks - 1
+            slice_len = output_slice_len if is_last else None
+            attn_out = block.attention(
+                attn_in,
+                attention_mask,
+                freqs_cis,
+                cos_sin_cache=cos_sin_cache,
+                positions=positions,
+                output_slice_len=slice_len,
+            )
+            if slice_len is not None:
+                hidden_states = hidden_states[:, :slice_len].contiguous()
+            hidden_states, ffn_in = llada_gated_resnorm_chain(
+                attn_out,
+                hidden_states,
+                block.attention_norm2.weight,
+                tgates_msa[i],
+                block.ffn_norm1.weight,
+                scales_mlp[i],
+                eps,
+                False,
+            )
+            ffn_out = block.feed_forward(ffn_in)
+            if not is_last:
+                hidden_states, attn_in = llada_gated_resnorm_chain(
+                    ffn_out,
+                    hidden_states,
+                    block.ffn_norm2.weight,
+                    tgates_mlp[i],
+                    blocks[i + 1].attention_norm1.weight,
+                    scales_msa[i + 1],
+                    eps,
+                    False,
+                )
+            else:
+                hidden_states = llada_gated_resnorm_final(
+                    ffn_out,
+                    hidden_states,
+                    block.ffn_norm2.weight,
+                    tgates_mlp[i],
+                    eps,
+                    False,
+                )
+        return hidden_states
+
+    @staticmethod
+    def _run_modulated_blocks_sm120(
+        blocks: nn.ModuleList,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        freqs_cis: torch.Tensor,
+        *,
+        adaln_input: torch.Tensor | None = None,
+        noise_mask: torch.Tensor | None = None,
+        adaln_noisy: torch.Tensor | None = None,
+        adaln_clean: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if len(blocks) == 0:
+            return hidden_states
+        seq_len = hidden_states.shape[1]
+
+        def _mod_for(layer: LLaDAImageTransformerBlock):
+            if noise_mask is None:
+                return layer.adaLN_modulation(adaln_input).unsqueeze(1).chunk(4, dim=2)
+            return tuple(
+                _select_per_token(noisy, clean, noise_mask, seq_len)
+                for noisy, clean in zip(
+                    layer.adaLN_modulation(adaln_noisy).chunk(4, dim=1),
+                    layer.adaLN_modulation(adaln_clean).chunk(4, dim=1),
+                )
+            )
+
+        mods = [_mod_for(layer) for layer in blocks]
+        attn_in = llada_sm120_rmsnorm_scale(
+            hidden_states, blocks[0].attention_norm1, mods[0][0]
+        )
+        num_blocks = len(blocks)
+        for idx, layer in enumerate(blocks):
+            _, gate_msa, scale_mlp, gate_mlp = mods[idx]
+            attn_out = layer.attention(
+                attn_in, attention_mask, freqs_cis, sm120_lossless=True
+            )
+            hidden_states, ffn_in = llada_sm120_rmsnorm_tanh_add_rmsnorm_scale(
+                attn_out,
+                gate_msa,
+                hidden_states,
+                layer.attention_norm2,
+                layer.ffn_norm1,
+                scale_mlp,
+            )
+            ffn_out = layer.feed_forward(ffn_in, sm120_lossless=True)
+            if idx + 1 < num_blocks:
+                hidden_states, attn_in = llada_sm120_rmsnorm_tanh_add_rmsnorm_scale(
+                    ffn_out,
+                    gate_mlp,
+                    hidden_states,
+                    layer.ffn_norm2,
+                    blocks[idx + 1].attention_norm1,
+                    mods[idx + 1][0],
+                )
+            else:
+                hidden_states = llada_sm120_rmsnorm_tanh_add(
+                    ffn_out, gate_mlp, hidden_states, layer.ffn_norm2
+                )
+        return hidden_states
+
+    def _run_context_refiner_maybe_cached(
+        self,
+        cap_feats: list[torch.Tensor],
+        cap_sequence: _LLaDAImageSequence,
+        *,
+        allow_cache: bool,
+        sm120_lossless: bool = False,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | None, list[int], torch.Tensor | None
+    ]:
+        sm90_swiglu_enabled = bool(
+            self.context_refiner
+            and LLADA_SM90_SWIGLU.is_enabled(self.context_refiner[0].feed_forward)
+        )
+        mode_tag = (sm120_lossless, sm90_swiglu_enabled)
+        if allow_cache:
+            for cached_key, cached_val in self._eager_cap_cache:
+                orig_caps, orig_vers, orig_mode = cached_key
+                if (
+                    orig_mode == mode_tag
+                    and len(orig_caps) == len(cap_feats)
+                    and all(
+                        a is b and _tensor_version(a) == v
+                        for a, b, v in zip(cap_feats, orig_caps, orig_vers)
+                    )
+                ):
+                    return cached_val
+
+        cap_features, cap_frequencies, cap_mask, cap_lengths, cap_noise = (
+            self._embed_sequence(cap_sequence, self.cap_embedder, self.cap_pad_token)
+        )
+        if sm120_lossless:
+            cap_cos_sin = cap_positions = None
+        else:
+            head_dim = self.config.dim // self.config.n_heads
+            cap_cos_sin, cap_positions = _build_cos_sin_and_positions(
+                cap_frequencies, head_dim
+            )
+        for layer in self.context_refiner:
+            cap_features = layer(
+                cap_features,
+                cap_mask,
+                cap_frequencies,
+                cos_sin_cache=cap_cos_sin,
+                positions=cap_positions,
+                sm120_lossless=sm120_lossless,
+            )
+        result = (cap_features, cap_frequencies, cap_mask, cap_lengths, cap_noise)
+        if allow_cache:
+            key = (
+                tuple(cap_feats),
+                tuple(_tensor_version(t) for t in cap_feats),
+                mode_tag,
+            )
+            self._eager_cap_cache.append((key, result))
+            if len(self._eager_cap_cache) > 2:
+                self._eager_cap_cache.pop(0)
+        return result
+
     def forward(
         self,
         x: list[torch.Tensor],
@@ -909,11 +1546,13 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
         source_latents: list[torch.Tensor] | None = None,
         patch_size: int = 1,
         f_patch_size: int = 1,
+        cap_masks: list[torch.Tensor] | None = None,
     ) -> list[torch.Tensor]:
         patch_key = f"{patch_size}-{f_patch_size}"
         batch_size = len(x)
         is_editing = source_latents is not None
         image_offsets = None
+        head_dim = self.config.dim // self.config.n_heads
         if is_editing:
             if t.shape[0] == 1:
                 t = t.repeat(batch_size)
@@ -938,7 +1577,7 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
         else:
             adaln = {"adaln_input": self.t_embedder(t * self.t_scale, x[0].dtype)}
             image_sequence, cap_sequence, image_sizes = self._prepare_t2i_sequences(
-                x, cap_feats, patch_size, f_patch_size
+                x, cap_feats, patch_size, f_patch_size, cap_masks=cap_masks
             )
 
         image_features, image_frequencies, image_mask, image_lengths, image_noise = (
@@ -946,20 +1585,47 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
                 image_sequence, self.all_x_embedder[patch_key], self.x_pad_token
             )
         )
-        for layer in self.noise_refiner:
-            image_features = layer(
+        sm120_lossless = LLADA_IMAGE_SM120.is_enabled(self)
+        if sm120_lossless and can_use_llada_sm120_block_ops(image_features):
+            image_features = self._run_modulated_blocks_sm120(
+                self.noise_refiner,
                 image_features,
                 image_mask,
                 image_frequencies,
                 noise_mask=image_noise,
                 **adaln,
             )
+        else:
+            img_cos_sin, img_positions = _build_cos_sin_and_positions(
+                image_frequencies, head_dim
+            )
+            image_features = self._run_modulated_blocks(
+                "noise_refiner",
+                self.noise_refiner,
+                image_features,
+                image_mask,
+                image_frequencies,
+                cos_sin_cache=img_cos_sin,
+                positions=img_positions,
+                noise_mask=image_noise,
+                **adaln,
+            )
 
-        cap_features, cap_frequencies, cap_mask, cap_lengths, cap_noise = (
-            self._embed_sequence(cap_sequence, self.cap_embedder, self.cap_pad_token)
+        allow_cap_cache = (
+            not is_editing
+            and cap_masks is None
+            and not torch.is_grad_enabled()
+            and not is_in_breakable_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
         )
-        for layer in self.context_refiner:
-            cap_features = layer(cap_features, cap_mask, cap_frequencies)
+        cap_features, cap_frequencies, cap_mask, cap_lengths, cap_noise = (
+            self._run_context_refiner_maybe_cached(
+                cap_feats,
+                cap_sequence,
+                allow_cache=allow_cap_cache,
+                sm120_lossless=sm120_lossless,
+            )
+        )
 
         if is_editing:
             (
@@ -972,9 +1638,20 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
                 sigvq_sequence, self.sigvq_embedder, self.sigvq_pad_token
             )
             if any(sigvq_lengths):
+                if sm120_lossless:
+                    sigvq_cos_sin = sigvq_positions = None
+                else:
+                    sigvq_cos_sin, sigvq_positions = _build_cos_sin_and_positions(
+                        sigvq_frequencies, head_dim
+                    )
                 for layer in self.sigvq_refiner:
                     sigvq_features = layer(
-                        sigvq_features, sigvq_mask, sigvq_frequencies
+                        sigvq_features,
+                        sigvq_mask,
+                        sigvq_frequencies,
+                        cos_sin_cache=sigvq_cos_sin,
+                        positions=sigvq_positions,
+                        sm120_lossless=sm120_lossless,
                     )
             unified_features, unified_frequencies, unified_mask, unified_noise = (
                 self._merge_padded_sequences(
@@ -984,6 +1661,7 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
                     (cap_noise, image_noise, sigvq_noise),
                 )
             )
+            output_slice_len = None
         else:
             unified_features, unified_frequencies, unified_mask, unified_noise = (
                 self._merge_padded_sequences(
@@ -992,13 +1670,46 @@ class _LLaDAImageTransformer2DModel(ModelMixin, ConfigMixin):
                     (image_lengths, cap_lengths),
                 )
             )
+            allow_last_slice = False
+            try:
+                from sglang.multimodal_gen.runtime.managers.forward_context import (
+                    get_forward_context,
+                )
 
-        for layer in self.layers:
-            unified_features = layer(
+                allow_last_slice = get_forward_context().quality != "exact"
+            except AssertionError:
+                allow_last_slice = False
+            output_slice_len = (
+                image_lengths[0]
+                if allow_last_slice
+                and batch_size == 1
+                and image_lengths[0] < unified_features.shape[1]
+                else None
+            )
+
+        if sm120_lossless and can_use_llada_sm120_block_ops(unified_features):
+            unified_features = self._run_modulated_blocks_sm120(
+                self.layers,
                 unified_features,
                 unified_mask,
                 unified_frequencies,
                 noise_mask=unified_noise,
+                **adaln,
+            )
+        else:
+            uni_cos_sin, uni_positions = _build_cos_sin_and_positions(
+                unified_frequencies, head_dim
+            )
+            unified_features = self._run_modulated_blocks(
+                "layers",
+                self.layers,
+                unified_features,
+                unified_mask,
+                unified_frequencies,
+                cos_sin_cache=uni_cos_sin,
+                positions=uni_positions,
+                noise_mask=unified_noise,
+                output_slice_len=output_slice_len,
                 **adaln,
             )
         unified_features = self.all_final_layer[patch_key](
@@ -1467,10 +2178,12 @@ class LLaDAImageTransformer2DModel(_LLaDAImageTransformer2DModel):
         self.hidden_size = int(self.config.dim)
         self.num_attention_heads = int(self.config.n_heads)
         self.num_channels_latents = int(self.config.in_channels)
+        LLADA_IMAGE_SM120.mark(self)
 
     def post_load_weights(self) -> None:
-        """Run model-specific post-load fixups (none are required)."""
-        return
+        """Reset cached parameter views after checkpoint load or reload."""
+        self._merged_adaln_cache.clear()
+        self._eager_cap_cache.clear()
 
     def forward(
         self,
@@ -1481,7 +2194,13 @@ class LLaDAImageTransformer2DModel(_LLaDAImageTransformer2DModel):
         source_latents: list[torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        del kwargs
+        cap_masks = None
+        if kwargs.get("_llada_bcg_padded_cap") and source_latents is None:
+            raw_masks = kwargs.get("encoder_hidden_states_mask")
+            if isinstance(raw_masks, list) and len(raw_masks) == len(
+                encoder_hidden_states
+            ):
+                cap_masks = raw_masks
         model_dtype = next(self.parameters()).dtype
         output = super().forward(
             x=[latent.unsqueeze(1).to(model_dtype) for latent in hidden_states],
@@ -1490,6 +2209,7 @@ class LLaDAImageTransformer2DModel(_LLaDAImageTransformer2DModel):
             # Text-to-image passes no SigVQ features.
             glm_cap_feats=encoder_hidden_states_image or None,
             source_latents=source_latents,
+            cap_masks=cap_masks,
         )
         return -torch.stack(output, dim=0).squeeze(2).float()
 

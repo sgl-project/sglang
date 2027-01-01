@@ -56,6 +56,10 @@ _EXPORTS: dict[str, str] = {
     "can_use_flux2_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "can_use_qwen21_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
+    "can_use_llada_gated_resnorm": "norm.llada_gated_resnorm_jit",
+    "llada_gated_resnorm_chain": "norm.llada_gated_resnorm_jit",
+    "llada_gated_resnorm_final": "norm.llada_gated_resnorm_jit",
+    "llada_norm_scale": "norm.llada_gated_resnorm_jit",
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
@@ -383,6 +387,21 @@ _EXPORTS: dict[str, str] = {
     "try_hunyuan_qknorm": "sites.hunyuan_qknorm_site",
     "LINGBOT_VIDEO_RMSNORM": "sites.lingbot_video_rmsnorm_site",
     "try_lingbot_video_rmsnorm": "sites.lingbot_video_rmsnorm_site",
+    "LLADA_IMAGE_SM120": "sites.llada_image_sm120_site",
+    "can_use_llada_sm120_block_ops": "sites.llada_image_sm120_site",
+    "can_use_llada_sm120_cudnn_attn": "sites.llada_image_sm120_site",
+    "can_use_llada_sm120_swiglu": "sites.llada_image_sm120_site",
+    "is_llada_image_sm120_supported": "sites.llada_image_sm120_site",
+    "llada_sm120_cudnn_attn": "sites.llada_image_sm120_site",
+    "llada_sm120_fused_qkv_qknorm_rope_v": "sites.llada_image_sm120_site",
+    "llada_sm120_linear_swiglu": "sites.llada_image_sm120_site",
+    "llada_sm120_ops": "sites.llada_image_sm120_site",
+    "llada_sm120_rmsnorm_scale": "sites.llada_image_sm120_site",
+    "llada_sm120_rmsnorm_tanh_add": "sites.llada_image_sm120_site",
+    "llada_sm120_rmsnorm_tanh_add_rmsnorm_scale": "sites.llada_image_sm120_site",
+    "LLADA_SM90_SWIGLU": "sites.llada_sm90_swiglu_site",
+    "can_use_llada_sm90_swiglu": "sites.llada_sm90_swiglu_site",
+    "llada_sm90_swiglu": "sites.llada_sm90_swiglu_site",
     "LTX2_QKNORM_SPLIT_ROPE": "sites.ltx2_qknorm_split_rope_site",
     "LTX2_RMS_NORM_MODULATE": "sites.ltx2_rmsnorm_modulate_site",
     "fused_ltx2_rms_norm_modulate": "sites.ltx2_rmsnorm_modulate_site",
@@ -780,6 +799,23 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+for _symbol in (
+    "llada_norm_scale",
+    "llada_gated_resnorm_chain",
+    "llada_gated_resnorm_final",
+):
+    _register(
+        _symbol,
+        KernelBackend.JIT,
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+_register("llada_sm90_swiglu", KernelBackend.CUTE_DSL, spec.CUDA_SM90_ONLY)
+_CUDA_SM120_ONLY = frozenset(
+    {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}
+)
+_register("llada_sm120_ops", KernelBackend.JIT, _CUDA_SM120_ONLY)
+_register("llada_sm120_linear_swiglu", KernelBackend.CUTE_DSL, _CUDA_SM120_ONLY)
+_register("llada_sm120_cudnn_attn", KernelBackend.FLASHINFER, _CUDA_SM120_ONLY)
 
 
 def __getattr__(name: str) -> Any:
