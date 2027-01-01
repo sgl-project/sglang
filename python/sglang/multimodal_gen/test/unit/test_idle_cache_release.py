@@ -161,3 +161,23 @@ def test_idle_scheduler_wait_policy(worker, cli_args, tp_size, should_sleep):
     expected = [gpu_worker_module._IDLE_CACHE_RELEASE_S * 500.0, 1000]
     assert timeouts == (expected if should_sleep else [])
     assert releases == [due]
+
+
+def test_npu_uses_longer_idle_cache_release_delay(worker, monkeypatch):
+    worker, releases, clock = worker
+    worker.defer_cache_release = True
+    monkeypatch.setattr(
+        type(gpu_worker_module.current_platform), "is_npu", lambda self: True
+    )
+
+    _finish_request(worker)
+    clock.now += gpu_worker_module._IDLE_CACHE_RELEASE_S * 10
+    assert worker.release_cache_if_idle() == pytest.approx(
+        gpu_worker_module._NPU_IDLE_CACHE_RELEASE_S
+        - gpu_worker_module._IDLE_CACHE_RELEASE_S * 10
+    )
+    assert releases == []
+
+    clock.now += gpu_worker_module._NPU_IDLE_CACHE_RELEASE_S
+    assert worker.release_cache_if_idle() is None
+    assert releases == [clock.now]
