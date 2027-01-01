@@ -92,7 +92,7 @@
             "expected_load_ms": 71333.99,
             "stages_ms": {
                 "InputValidationStage": 0.1,
-                "TextEncodingStage": 701.31,
+                "TextEncodingStage": 35.0,
                 "ImageVAEEncodingStage": 0.01,
                 "LatentPreparationStage": 0.82,
                 "TimestepPreparationStage": 4.35,
@@ -113,7 +113,7 @@
                 "10": 99.03,
                 "11": 106.87
             },
-            "expected_e2e_ms": 1990.84,
+            "expected_e2e_ms": 1400.0,
             "expected_avg_denoise_ms": 94.85,
             "expected_median_denoise_ms": 104.22,
             "estimated_full_test_time_s": 592.3,
@@ -126,7 +126,7 @@
             "expected_load_ms": 46619.98,
             "stages_ms": {
                 "InputValidationStage": 0.07,
-                "TextEncodingStage": 247.17,
+                "TextEncodingStage": 35.0,
                 "LatentPreparationStage": 0.3,
                 "TimestepPreparationStage": 3.09,
                 "DenoisingStage": 18934.88,
@@ -197,7 +197,7 @@
             "expected_load_ms": 79653.94,
             "stages_ms": {
                 "InputValidationStage": 0.04,
-                "TextEncodingStage": 346.51,
+                "TextEncodingStage": 25.0,
                 "LatentPreparationStage": 0.11,
                 "TimestepPreparationStage": 2.35,
                 "DenoisingStage": 5788.41,
@@ -217,7 +217,7 @@
                 "10": 406.77,
                 "11": 591.1
             },
-            "expected_e2e_ms": 3414.0,
+            "expected_e2e_ms": 2750.0,
             "expected_avg_denoise_ms": 208.76,
             "expected_median_denoise_ms": 212.46,
             "estimated_full_test_time_s": 181.8,

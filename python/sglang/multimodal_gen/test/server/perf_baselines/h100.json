@@ -192,7 +192,7 @@
                 },
                 "stages_ms": {
                     "DecodingStage": 60.04,
-                    "ImageEncodingStage": 724.42
+                    "ImageEncodingStage": 200.0
                 }
             },
             "qwen_image_edit_2511_ti2i": {
@@ -605,7 +605,7 @@
         "qwen_image_t2i": {
             "expected_load_ms": 40799.72,
             "stages_ms": {
-                "TextEncodingStage": 232.03,
+                "TextEncodingStage": 50.0,
                 "DenoisingStage": 12402.12,
                 "InputValidationStage": 0.04,
                 "LatentPreparationStage": 0.18,
@@ -677,7 +677,7 @@
             "expected_load_ms": 41606.84,
             "stages_ms": {
                 "InputValidationStage": 0.04,
-                "TextEncodingStage": 457.66,
+                "TextEncodingStage": 35.0,
                 "LatentPreparationStage": 0.15,
                 "TimestepPreparationStage": 20.44,
                 "DenoisingStage": 9648.39,
@@ -735,7 +735,7 @@
                 "48": 190.14,
                 "49": 189.25
             },
-            "expected_e2e_ms": 10192.48,
+            "expected_e2e_ms": 8800.0,
             "expected_avg_denoise_ms": 192.9,
             "expected_median_denoise_ms": 190.02,
             "load_peak_vram_mb": 41840.0,
@@ -759,7 +759,7 @@
             "notes": "H100 CI run 34695613376, job 103558583416, head 5ae9847fc7092a7c75a275556d672f7507a1f933; request 1 after server warmup. E2E also agrees with runs 34693958419 and 34687251777. Existing tolerances are unchanged.",
             "stages_ms": {
                 "InputValidationStage": 0.04,
-                "TextEncodingStage": 455.77,
+                "TextEncodingStage": 35.0,
                 "LatentPreparationStage": 0.16,
                 "TimestepPreparationStage": 18.03,
                 "DenoisingStage": 9335.7,
@@ -817,7 +817,7 @@
                 "48": 181.89,
                 "49": 183.58
             },
-            "expected_e2e_ms": 9878.54,
+            "expected_e2e_ms": 8650.0,
             "expected_avg_denoise_ms": 185.67,
             "expected_median_denoise_ms": 184.09,
             "load_peak_vram_mb": 42026.0,
@@ -1292,7 +1292,7 @@
             "expected_load_ms": 39090.52,
             "stages_ms": {
                 "InputValidationStage": 24.78,
-                "ImageEncodingStage": 714.55,
+                "ImageEncodingStage": 240.0,
                 "ImageVAEEncodingStage": 51.33,
                 "LatentPreparationStage": 0.14,
                 "TimestepPreparationStage": 11.8,
@@ -1364,7 +1364,7 @@
             "expected_load_ms": 34589.89,
             "stages_ms": {
                 "InputValidationStage": 16.43,
-                "ImageEncodingStage": 418.63,
+                "ImageEncodingStage": 190.0,
                 "ImageVAEEncodingStage": 287.34,
                 "LatentPreparationStage": 0.17,
                 "TimestepPreparationStage": 9.53,
@@ -1950,7 +1950,7 @@
         "qwen_image_edit_2509_ti2i": {
             "expected_load_ms": 38811.53,
             "stages_ms": {
-                "ImageEncodingStage": 587.89,
+                "ImageEncodingStage": 150.0,
                 "DenoisingStage": 37539.33,
                 "InputValidationStage": 98.87,
                 "LatentPreparationStage": 0.15,
@@ -2344,10 +2344,10 @@
             "expected_load_ms": 65355.85,
             "stages_ms": {
                 "InputValidationStage": 0.03,
-                "TextEncodingStage": 314.11,
+                "TextEncodingStage": 230.0,
                 "LatentPreparationStage": 0.14,
                 "TimestepPreparationStage": 1.36,
-                "DenoisingStage": 81747.14,
+                "DenoisingStage": 62000.0,
                 "DecodingStage": 784.99
             },
             "denoise_step_ms": {
@@ -2392,9 +2392,9 @@
                 "38": 2020.56,
                 "39": 2014.28
             },
-            "expected_e2e_ms": 83297.78,
-            "expected_avg_denoise_ms": 2029.88,
-            "expected_median_denoise_ms": 2020.71,
+            "expected_e2e_ms": 64000.0,
+            "expected_avg_denoise_ms": 1560.0,
+            "expected_median_denoise_ms": 1580.0,
             "load_peak_vram_mb": 6440.0,
             "runtime_peak_vram_mb": 72914.0,
             "warmup_peak_vram_mb": 26902.0,
@@ -2477,7 +2477,7 @@
             "expected_load_ms": 61440.19,
             "stages_ms": {
                 "InputValidationStage": 0.03,
-                "TextEncodingStage": 325.03,
+                "TextEncodingStage": 230.0,
                 "LatentPreparationStage": 0.12,
                 "TimestepPreparationStage": 1.16,
                 "DenoisingStage": 57638.76,
@@ -2715,7 +2715,7 @@
             "expected_load_ms": 53086.36,
             "stages_ms": {
                 "InputValidationStage": 0.04,
-                "TextEncodingStage": 372.55,
+                "TextEncodingStage": 45.0,
                 "ImageVAEEncodingStage": 0.01,
                 "LatentPreparationStage": 0.35,
                 "TimestepPreparationStage": 19.51,
@@ -2789,7 +2789,7 @@
                 "DecodingStage": 18.69,
                 "InputValidationStage": 48.98,
                 "DenoisingStage": 22080.78,
-                "ImageEncodingStage": 562.02,
+                "ImageEncodingStage": 140.0,
                 "LatentPreparationStage": 0.13,
                 "TimestepPreparationStage": 12.36,
                 "ImageVAEEncodingStage": 47.89
@@ -2882,7 +2882,7 @@
                 "Hunyuan3DShapeDenoisingStage": 1698.03,
                 "Hunyuan3DShapeExportStage": 6011.97,
                 "Hunyuan3DShapeSaveStage": 684.0,
-                "Hunyuan3DPaintPreprocessStage": 218114.22,
+                "Hunyuan3DPaintPreprocessStage": 35000.0,
                 "Hunyuan3DPaintTexGenStage": 3086.62,
                 "Hunyuan3DPaintPostprocessStage": 11500.0
             },
@@ -2938,7 +2938,7 @@
                 "48": 30.26,
                 "49": 30.3
             },
-            "expected_e2e_ms": 237254.68,
+            "expected_e2e_ms": 60000.0,
             "expected_avg_denoise_ms": 32.68,
             "expected_median_denoise_ms": 30.2,
             "load_peak_vram_mb": 876.0,

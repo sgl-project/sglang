@@ -136,7 +136,7 @@
                 "DenoisingStage": 2178.8,
                 "InputValidationStage": 0.04,
                 "LatentPreparationStage": 0.17,
-                "TextEncodingStage": 252.2,
+                "TextEncodingStage": 80.0,
                 "TimestepPreparationStage": 36.04
             },
             "denoise_step_ms": {
@@ -147,7 +147,7 @@
                 "6": 265.1,
                 "8": 265.56
             },
-            "expected_e2e_ms": 2492.09,
+            "expected_e2e_ms": 2120.0,
             "expected_avg_denoise_ms": 241.53,
             "expected_median_denoise_ms": 265.1,
             "load_peak_vram_mb": 13120.0,
