@@ -49,7 +49,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_decode_splitk_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
-    sparse_gqa_packed_decode_triton,
+    sparse_gqa_paged_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout, qsa_all_to_all
@@ -90,6 +90,14 @@ _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
 # works: FA3 only needs a contiguous last dim.
 _FA3_PAGE_TABLE_ALIGN = 64
+
+
+def _use_triton_packed_decode(device: torch.device) -> bool:
+    # ROCm has no FlashAttention varlen path here. The vendored FA4 CuTe kernels
+    # used on CUDA require SM90+, so pre-Hopper GPUs use the Triton path.
+    return is_hip() or (
+        device.type == "cuda" and torch.cuda.get_device_capability(device)[0] < 9
+    )
 
 
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
@@ -301,43 +309,6 @@ def _resolve_flash_attn_varlen_func():
 
         return sm121_varlen_func
     return _resolve_default_flash_attn_varlen_func()
-
-
-# FA4 CuTe's FlashAttentionForwardSm80 tiles for head_dim=256 require 128 KiB
-# of shared memory, which exceeds the ~99 KiB opt-in limit on SM86/SM89 GPUs
-# (e.g. L20, L40S, RTX 4090, A10/A40). Route them to QSA's Triton kernel when
-# no external FA2 wheel is installed and decode would fall back to FA4 CuTe.
-_FA4_SM80_MIN_SMEM_BYTES = 128 * 1024
-
-
-@lru_cache(maxsize=1)
-def _has_external_flash_attn() -> bool:
-    """Whether an external flash_attn (FA2) varlen kernel is available."""
-    return _import_external_flash_attn_varlen_func() is not None
-
-
-@lru_cache(maxsize=8)
-def _has_insufficient_smem_for_fa4_sm80(device_index: Optional[int]) -> bool:
-    """Whether a CUDA device's opt-in shared memory is below FA4 SM80's budget."""
-    if torch.cuda.get_device_capability(device_index) >= (9, 0):
-        return False
-    shared_mem = getattr(
-        torch.cuda.get_device_properties(device_index),
-        "shared_memory_per_block_optin",
-        0,
-    )
-    return 0 < shared_mem < _FA4_SM80_MIN_SMEM_BYTES
-
-
-def _use_triton_packed_decode(device: torch.device) -> bool:
-    """Use Triton packed decode on HIP and SM < 9.0 CuTe fallbacks under 128 KiB."""
-    if is_hip():
-        return True
-    if device.type != "cuda":
-        return False
-    if not _has_insufficient_smem_for_fa4_sm80(device.index):
-        return False
-    return not _has_external_flash_attn()
 
 
 def _gather_cp_kv(
@@ -2953,17 +2924,41 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
-        logger.info_once("QSA sparse decode runs on the packed K/V fallback")
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
         if metadata.is_cuda_graph:
             valid_counts = metadata.topk_valid_counts
+        else:
+            valid_counts = torch.empty(batch, dtype=torch.int32, device=q.device)
+        # FA2 is not published for every torch/CUDA wheel, and the vendored FA4
+        # CuTe kernels need SM90+. The paged Triton kernel below only needs plain
+        # Triton, and it reads the selected rows out of the KV pool through their
+        # slots, so the packed copy the varlen path needs is never built.
+        if _use_triton_packed_decode(q.device):
+            if valid_counts is None:
+                raise RuntimeError("QSA CUDA graph decode metadata is incomplete")
+            qwen_sparse_valid_counts_triton(
+                sequence_lens, topk_indices, valid_counts, batch, topk
+            )
+            output = sparse_gqa_paged_decode_triton(
+                q,
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                valid_counts,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
+
+        logger.info_once("QSA sparse decode runs on the packed K/V fallback")
+        if metadata.is_cuda_graph:
             cu_seqlens_k = metadata.fa2_cu_seqlens_k
             cu_seqlens_q = metadata.fa2_cu_seqlens_q
             if valid_counts is None or cu_seqlens_k is None or cu_seqlens_q is None:
                 raise RuntimeError("QSA CUDA graph FA2 metadata is incomplete")
         else:
-            valid_counts = torch.empty(batch, dtype=torch.int32, device=q.device)
             cu_seqlens_k = torch.empty(batch + 1, dtype=torch.int32, device=q.device)
             cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
         qwen_sparse_fa2_cu_seqlens_triton(
@@ -3002,25 +2997,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
-        if _use_triton_packed_decode(q.device):
-            relative_indices = torch.arange(
-                topk, dtype=torch.int32, device=q.device
-            ).expand(batch, -1)
-            relative_indices = relative_indices.masked_fill(
-                relative_indices >= valid_counts[:, None], -1
-            ).contiguous()
-            output = sparse_gqa_packed_decode_triton(
-                q.contiguous(),
-                packed_k,
-                packed_v,
-                relative_indices,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                valid_counts,
-                layer.scaling,
-            )
-            return output.reshape(q.shape[0], -1)
-
         flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
         output = flash_attn_varlen_func(
             q=q,
