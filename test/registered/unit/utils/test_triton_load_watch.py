@@ -11,8 +11,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Tests for the load retry in triton_load_watch: a CUDA OOM on a kernel's
-device load releases the allocator's unused cache and retries the load once."""
+"""Tests for the load retry in triton_load_watch: an out-of-memory error on a
+kernel's device load releases the allocator's unused cache and retries the load
+once."""
 
 import unittest
 from unittest.mock import patch

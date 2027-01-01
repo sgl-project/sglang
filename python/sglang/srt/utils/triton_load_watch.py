@@ -142,8 +142,8 @@ def install_load_retry(compiled_kernel_cls: type) -> None:
     """Retry a kernel's device load once after emptying the allocator's unused
     cache when the first load runs out of memory.
 
-    Only a CUDA OOM retries, never during a graph capture (freeing is not
-    allowed there). Any other failure re-raises.
+    Only an out-of-memory error retries, never during a graph capture (freeing
+    is not allowed there). Any other failure re-raises.
     """
     global _load_retry_installed
     if _load_retry_installed:
@@ -164,7 +164,7 @@ def install_load_retry(compiled_kernel_cls: type) -> None:
             )
 
             if not is_cuda_out_of_memory(e) or is_device_stream_capturing(
-                torch.device("cuda")
+                torch.device(current_platform.device_type)
             ):
                 raise
             logger.warning(
