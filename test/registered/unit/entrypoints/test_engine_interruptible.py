@@ -33,6 +33,8 @@ class TestEngineInterruptible(CustomTestCase):
 
         handle = loop.create_task(handle_loop())
         engine = SimpleNamespace(loop=loop)
+        previous = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
             with self.assertRaises(KeyboardInterrupt):
                 Engine._run_interruptible(engine, long_call())
@@ -40,6 +42,7 @@ class TestEngineInterruptible(CustomTestCase):
             self.assertEqual(Engine._run_interruptible(engine, next_call()), "ok")
             self.assertFalse(handle.done())
         finally:
+            signal.signal(signal.SIGINT, previous)
             handle.cancel()
             loop.run_until_complete(asyncio.gather(handle, return_exceptions=True))
             loop.close()

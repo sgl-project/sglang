@@ -22,7 +22,14 @@ def _run_http_launcher(monkeypatch, record):
 def _run_ray_launcher(monkeypatch, record):
     # The real module imports ray, which the CPU suite does not install.
     ray_engine = ModuleType("sglang.srt.ray.engine")
-    ray_engine.RayEngine = type("RayEngine", (), {"_launch_subprocesses": record})
+    ray_engine.RayEngine = type(
+        "RayEngine",
+        (),
+        {
+            "_launch_subprocesses": record,
+            "_stop_subprocesses": staticmethod(lambda *args: None),
+        },
+    )
     monkeypatch.setitem(sys.modules, "sglang.srt.ray.engine", ray_engine)
     from sglang.srt.ray.http_server import launch_server
 

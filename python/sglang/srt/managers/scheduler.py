@@ -8965,8 +8965,6 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
-    # Ctrl-C reaches the whole process group; the parent owns shutdown.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
@@ -9012,6 +9010,7 @@ def run_scheduler_process(
     try:
         install_megakernel_hooks(server_args, gpu_id=gpu_id)
         scheduler = Scheduler(server_args, port_args)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # after Scheduler() handlers
         get_foundry_adapter().log_init_summary()
 
         # Send initialization info back to the parent process

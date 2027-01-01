@@ -100,7 +100,7 @@ class TestEngineSigint(CustomTestCase):
                 os.killpg(proc.pid, signal.SIGINT)
                 out += read_until(proc, "SHORT", 180)[0]
                 self.assertNotIn("NOT_INTERRUPTED", out)
-                self.assertIn("INTERRUPTED", out)
+                self.assertIn("INTERRUPTED", out.splitlines())
                 self.assertIn("KEEP 42", out)
                 self.assertIn("Paris", out)
                 self.assertEqual(proc.wait(timeout=60), 0, out)

@@ -3605,6 +3605,7 @@ def launch_server(
     """
     reserved_socket = _reserve_http_socket(server_args)
     reserved_metrics_socket = None
+    scheduler_init_result = subprocess_watchdog = _weight_cache_daemon_procs = None
     _limit_tokenizer_intra_op_threads()
     try:
         # Launch subprocesses
@@ -3625,6 +3626,7 @@ def launch_server(
 
         if get_parallel().node_rank >= 1:
             # _launch_subprocesses already blocked until the schedulers exited.
+            scheduler_init_result = _weight_cache_daemon_procs = None
             return
 
         if envs.SGLANG_RUST_SERVER.get():
@@ -3687,3 +3689,6 @@ def launch_server(
             reserved_socket.close()
         if reserved_metrics_socket is not None:
             reserved_metrics_socket.close()
+        Engine._stop_subprocesses(
+            scheduler_init_result, subprocess_watchdog, _weight_cache_daemon_procs
+        )
