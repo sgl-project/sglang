@@ -1131,7 +1131,11 @@ class ExecMoe(msgspec.Struct):
         Optional[Literal["static", "dynamic", "fake", "lp"]],
         "The algorithm to choose ranks for redundant experts in expert parallel.",
     ] = None
-    init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
+    init_expert_location: A[
+        str,
+        "Initial EP placement accepts trivial, covariance, inline JSON, or a .json/.pt file. "
+        "Covariance uses local safetensors router weights with or without online EPLB.",
+    ] = "trivial"
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[
