@@ -483,14 +483,10 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
                 if parent_qualified_name in DSV41_MAIN_ATTN_LORA_NAMES:
                     raw_names.add(parent_qualified_name)
                 continue
-            if parent_qualified_name in (
-                DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES
-            ):
+            if parent_qualified_name in PRESERVED_LORA_TARGET_NAMES:
                 raw_names.add(parent_qualified_name)
             elif leaf_name in dsa_indexer_leaf_names:
-                # Bare DSA indexer leaf names are ambiguous across model
-                # families. Only auto-detect them when the actual module path
-                # proves they are under an `indexer` parent.
+                # DSA indexer projections are opt-in only.
                 continue
             else:
                 raw_names.add(leaf_name)

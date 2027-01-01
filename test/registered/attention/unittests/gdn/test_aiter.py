@@ -12,7 +12,7 @@ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kits.attention_unittest.attention_methods.gdn_attention import (
     GDNAttentionCase,
@@ -45,6 +45,9 @@ def _verify_case(name, prefix_lens, extend_lens, num_v_heads):
 
 
 @unittest.skipIf(not _has_aiter_flydsl, "ROCm with aiter FlyDSL kernels is required")
+@unittest.skipIf(
+    is_gfx1250_supported(), "aiter builds these kernels for gfx942 and gfx950 only"
+)
 class TestAiterGDNVerifyCorrectness(CustomTestCase):
     CHAIN = _verify_case("aiter_verify_gdn_chain", (4, 7, 9), (6, 6, 6), 4)
     TREE = _verify_case("aiter_verify_gdn_tree", (5, 6), (3, 3), 2)

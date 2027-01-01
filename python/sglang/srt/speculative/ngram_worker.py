@@ -146,11 +146,6 @@ class NGRAMWorker(BaseSpecWorker):
                 loaded,
             )
 
-    @property
-    def draft_worker(self) -> None:
-        # NGRAM has no draft model; drafts come from the CPU-side corpus.
-        return None
-
     def clear_cache_pool(self):
         # Drain queued inserts first, or they land after the reset.
         self.ngram_corpus.synchronize()

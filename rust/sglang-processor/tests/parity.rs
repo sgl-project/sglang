@@ -8,15 +8,17 @@ mod common;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
-use sglang_processor::dynamo_renderer::RenderedPrompt;
-use sglang_processor::dynamo_tokenizers::Tokenizer;
+use sglang_processor::dynamo_tokenizers::DecodeResult;
 use sglang_processor::{
-    ChatFormatter, ChatFormatterOptions, TemplateArgs, extract_images, extract_videos,
-    load_tokenizer, resolve_tokenizer_file, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, DynamoTokenizer, PreparedChat, TemplateError,
+    extract_images, extract_videos, resolve_tokenizer_file, select_chat_formatter,
 };
 
+// Keep this binary single-test so clearing process env vars runs with no
+// concurrent threads calling `std::env::var*`.
 #[test]
 fn fixtures_match_sglang() {
     // The generator pins these; SGLang's defaults apply, not this machine's.
@@ -26,27 +28,57 @@ fn fixtures_match_sglang() {
         std::env::remove_var("SGLANG_DSV41_REASONING_EFFORT");
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parity");
+    let mut failures = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let fixture: Value =
             serde_json::from_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap()).unwrap();
-        check(&fixture);
+        failures.extend(check(&fixture));
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn check(fixture: &Value) {
+fn check(fixture: &Value) -> Vec<String> {
     let model = fixture["model"].as_str().unwrap();
-    let revision = fixture["revision"].as_str().unwrap();
-    let default_formatter = formatter(model, fixture);
-    let tokenizers = cached_tokenizers(model, revision);
-    // Formatters that encode their own prompts (DeepSeek) need the checkpoint's tokenizer.
-    let encoder = tokenizers.as_ref().and_then(|_| {
-        select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: model.into(),
-            revision: Some(revision.into()),
-            ..Default::default()
-        })
-        .0
+    let revision = fixture["revision"].as_str();
+    let local = fixture["tokenizer_fixture"].as_str().map(|source| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(source)
     });
+    let source = local
+        .as_ref()
+        .and_then(|path| path.to_str())
+        .unwrap_or(model);
+    let default_formatter = local.as_ref().map_or_else(
+        || formatter(model, fixture, None),
+        |_| {
+            select_chat_formatter(&formatter_options(fixture, source, None))
+                .0
+                .unwrap()
+        },
+    );
+    let tokenizers = if resolve_tokenizer_file(source, revision).is_some() {
+        Some(DynamoTokenizer::load(source, revision).unwrap())
+    } else {
+        let requires_cached_tokenizer = fixture["tokenizer_files"].is_array()
+            || matches!(
+                default_formatter,
+                ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_)
+            );
+        assert!(
+            local.is_none()
+                && !(requires_cached_tokenizer
+                    && std::env::var_os("SGLANG_TEST_REQUIRE_TOKENIZERS").is_some()),
+            "required tokenizer missing for {source}@{revision:?}"
+        );
+        eprintln!("{model}@{revision:?} is not in the HF cache: token ids not checked");
+        None
+    };
+    // Native recipe encoders own the checkpoint tokenizer; the offline
+    // formatter has enough data to compare their rendered text.
+    let encoder = tokenizers
+        .as_ref()
+        .and_then(|_| select_chat_formatter(&formatter_options(fixture, source, None)).0);
     let fast_encoder = match encoder.as_ref() {
         Some(encoder @ (ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_))) => {
             let mut fast_encoder = encoder.clone();
@@ -55,80 +87,184 @@ fn check(fixture: &Value) {
         }
         _ => None,
     };
+    let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
         let name = format!("{model} {}", case["name"]);
-        let override_formatter = case.get("chat_template").map(|template| {
-            let mut config = fixture.clone();
-            config["chat_template"] = template.clone();
-            formatter(model, &config)
-        });
+        let override_formatter =
+            if case.get("chat_template").is_some() || case.get("model_type").is_some() {
+                let mut config = fixture.clone();
+                if let Some(template) = case.get("chat_template") {
+                    config["chat_template"] = template.clone();
+                }
+                if let Some(model_type) = case.get("model_type") {
+                    config["config"]["model_type"] = model_type.clone();
+                }
+                Some(formatter(model, &config, case["reasoning_parser"].as_str()))
+            } else {
+                case["reasoning_parser"].as_str().map(|parser| {
+                    if local.is_some() {
+                        select_chat_formatter(&formatter_options(fixture, source, Some(parser)))
+                            .0
+                            .unwrap()
+                    } else {
+                        formatter(model, fixture, Some(parser))
+                    }
+                })
+            };
         let outcome = check_case(
             override_formatter.as_ref().unwrap_or(&default_formatter),
             tokenizers.as_ref(),
             encoder.as_ref(),
+            fixture["multimodal"] == true,
             fast_encoder.as_ref(),
-            &fixture["bos_token_id"],
             case,
         );
-        // `known_gap` marks a divergence the processor cannot fix itself, such as one
-        // inside Dynamo; the test fails once it matches so the marker gets dropped.
-        match (outcome, case["known_gap"].as_str()) {
-            (Ok(()), None) => {}
-            (Err(error), None) => panic!("{name}: {error}"),
-            (Err(_), Some(gap)) => eprintln!("{name}: known gap: {gap}"),
-            (Ok(()), Some(_)) => panic!("{name} now matches SGLang; drop its known_gap"),
+        if let Err(error) = outcome {
+            failures.push(format!("{name}: {error}"));
         }
     }
+    failures
 }
 
 fn check_case(
     formatter: &ChatFormatter,
-    tokenizers: Option<&Tokenizers>,
+    tokenizer: Option<&DynamoTokenizer>,
     encoder: Option<&ChatFormatter>,
+    multimodal: bool,
     fast_encoder: Option<&ChatFormatter>,
-    bos: &Value,
     case: &Value,
 ) -> Result<(), String> {
     let defaults: HashMap<String, Value> = (case["default_chat_template_kwargs"].as_object())
         .map(|defaults| defaults.clone().into_iter().collect())
         .unwrap_or_default();
-    let request = &case["request"];
-    // A plain Jinja template has no SGLang request path; the server's `render_chat`
-    // renders it through the template.
-    let rendered = if case["with_images"] == true {
-        (formatter.render_request_with_media(request.clone(), &defaults))
-            .map(|rendered| (rendered.prompt, rendered.prefix, Some(rendered.media)))
-            .map_err(|error| error.to_string())
-    } else if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
-        serde_json::from_value(request.clone())
-            .map_err(|error| error.to_string())
-            .and_then(|typed| {
-                (formatter.render_template(&typed, &TemplateArgs::new(request, &defaults)))
-                    .map(|(prompt, prefix)| (prompt, prefix, None))
-                    .map_err(|error| error.to_string())
+    let body = case["request"].clone();
+    let tokenize = case["tokenize"].is_object();
+    let format = case["tokenize"]["add_generation_prompt"]
+        .as_bool()
+        .map(|generation| (generation, case["tokenize"]["add_special_tokens"] == true));
+    let encoder = encoder
+        .filter(|_| case.get("chat_template").is_none())
+        .filter(|_| {
+            matches!(
+                formatter,
+                ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_)
+            )
+        })
+        .unwrap_or(formatter);
+    let mut rendered_images: Option<Vec<sglang_processor::MediaRef>> = None;
+    let with_images = case["with_images"] == true;
+    let prepared = if with_images {
+        formatter
+            .render_request_with_media(body.clone(), &defaults)
+            .map(|rendered| {
+                rendered_images = Some(rendered.media);
+                PreparedChat::new(rendered.prompt, rendered.prefix)
             })
+    } else if tokenize {
+        if let Some((generation, specials)) = format {
+            encoder.prepare_chat_format(&body, &defaults, generation, specials, Default::default())
+        } else {
+            sglang_processor::ValidatedTokenizeChat::new(
+                body.clone(),
+                &defaults,
+                Default::default(),
+            )
+            .and_then(|chat| chat.prepare(encoder, &defaults, multimodal))
+        }
     } else {
-        (formatter.render_request(request.clone(), &defaults))
-            .map(|(prompt, prefix)| (prompt, prefix, None))
-            .map_err(|error| error.to_string())
+        let strict = encoder.prepare_chat(&body, &defaults);
+        // Multimodal fixtures carry media content parts that the text-only
+        // strict path declines; exercise the host's typed compat path on
+        // those requests (as `sglang-server` does).
+        if multimodal
+            && case["known_gap"].is_null()
+            && case["render_fallback"].is_null()
+            && case["error"].is_null()
+            && matches!(strict, Err(TemplateError::NeedsRenderFallback { .. }))
+        {
+            serde_json::from_value(body.clone())
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                })
+                .and_then(|typed| encoder.prepare_chat_compat(&typed, &body, &defaults))
+        } else {
+            strict
+        }
     };
-    if !case["error"].is_null() {
-        return match rendered {
-            Ok(_) => Err("SGLang rejects this request".into()),
-            Err(_) => Ok(()),
+    // Native recipe fixtures also check the text view offline, when the
+    // checkpoint required by their encoder is unavailable.
+    let recipe_without_assets = tokenizer.is_none()
+        && matches!(
+            encoder,
+            ChatFormatter::DeepSeekV4(None) | ChatFormatter::DeepSeekV41(None)
+        );
+    let prepared = if recipe_without_assets
+        && matches!(
+            prepared,
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message.contains("DeepSeek prompts without the checkpoint tokenizer")
+        ) {
+        formatter
+            .render_request(body.clone(), &defaults)
+            .map(|(prompt, prefix)| PreparedChat::new(prompt, prefix))
+    } else {
+        prepared
+    };
+    if let Some(gap) = case["known_gap"].as_str() {
+        return match prepared {
+            Err(TemplateError::NeedsRenderFallback { .. }) => Ok(()),
+            Err(error) => Err(format!("expected an explicit fallback for {gap}: {error}")),
+            Ok(_) => Err(format!("unexpectedly accepted a known gap: {gap}")),
         };
     }
-    let (prompt, prefix, images) = rendered?;
-    let text = prompt.as_str().to_owned() + &prefix;
-    if text != case["prompt"] {
-        return Err(format!("prompt differs: {text}"));
+    if let Some(expected) = case["render_fallback"].as_str() {
+        return match prepared {
+            Err(TemplateError::NeedsRenderFallback { message }) if message.contains(expected) => {
+                Ok(())
+            }
+            Err(error) => Err(format!("expected decline for {expected}, got {error}")),
+            Ok(_) => Err(format!("unexpected prepared prompt for {expected}")),
+        };
+    }
+    if !case["error"].is_null() {
+        let text_only_media_error = case["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("only supports text input"))
+            && sglang_processor::has_media_parts(&body["messages"]);
+        return match prepared {
+            Err(TemplateError::Renderer { message }) if !message.is_empty() => Ok(()),
+            Err(TemplateError::Renderer { message }) => {
+                Err(format!("empty renderer error: {message:?}"))
+            }
+            // The fixture generator serves checkpoints text-only (so media is
+            // recorded as an error), while the parity renderer declines media
+            // so multimodal hosts can route to their MM pipeline.
+            Err(TemplateError::NeedsRenderFallback { message })
+                if text_only_media_error
+                    && (message.contains("media") || message.contains("non-text")) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(format!("wrong rejection: {error}")),
+            Ok(_) => Err("SGLang rejects this request".into()),
+        };
+    }
+    let prepared = prepared.map_err(|e| e.to_string())?;
+    if case["prompt_source"] != "decoded_ids" && case["encode_only"] != true {
+        let text = prepared.prompt.as_str().to_owned() + &prepared.continuation;
+        if text != case["prompt"] {
+            return Err(format!(
+                "prompt differs: {text:?}, expected {}",
+                case["prompt"]
+            ));
+        }
     }
     // Multimodal fixtures also record each modality's URLs in the order the processor gets them.
-    let messages = &request["messages"];
+    let messages = &body["messages"];
     for (key, urls) in [
         (
             "image_data",
-            images.map_or_else(
+            rendered_images.map_or_else(
                 || extract_images(messages),
                 |media| {
                     Ok(media
@@ -147,25 +283,48 @@ fn check_case(
             return Err(format!("{key} differs"));
         }
     }
-    let Some(tokenizers) = tokenizers else {
+    let Some(tokenizer) = tokenizer else {
         return Ok(());
     };
-    let ids = match encoder
-        .and_then(|encoder| encoder.encode_request(case["request"].clone(), &defaults))
-    {
-        Some(ids) => ids.map_err(|error| error.to_string())?,
-        None => encode(tokenizers, &prompt, &prefix, bos),
-    };
-    if ids.len() as u64 != case["token_count"] || common::token_digest(&ids) != case["token_sha256"]
+    let ids = prepared.encode(tokenizer).map_err(|e| e.to_string())?;
+    if case["prompt_source"] == "decoded_ids" {
+        let tokens: Vec<_> = ids.iter().map(|&id| id as u32).collect();
+        let text = match tokenizer
+            .tokenizer()
+            .decode(&tokens, false)
+            .map_err(|error| error.to_string())?
+        {
+            DecodeResult::Complete(text) | DecodeResult::Partial(text) => text,
+        };
+        if text != case["prompt"] {
+            return Err("decoded view of recipe IDs differs".into());
+        }
+    }
+    if let Some(expected) = case["token_ids"].as_array() {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|id| id.as_i64().unwrap() as i32)
+            .collect();
+        if expected != ids {
+            return Err(format!("token ids differ: {ids:?}, expected {expected:?}"));
+        }
+    }
+    let u32_ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+    if ids.len() as u64 != case["token_count"]
+        || common::token_digest(&u32_ids) != case["token_sha256"]
     {
         return Err(format!("token ids differ ({} tokens)", ids.len()));
     }
-    if let Some(fast_encoder) = fast_encoder {
+    if let Some(fast_encoder) = fast_encoder
+        && !tokenize
+        && !with_images
+        && case.get("chat_template").is_none()
+    {
         let fast_ids = fast_encoder
-            .encode_request(request.clone(), &defaults)
+            .encode_request(body.clone(), &defaults)
             .ok_or("fastokens did not provide a DeepSeek encoder")?
             .map_err(|error| error.to_string())?;
-        if fast_ids != ids {
+        if fast_ids != u32_ids {
             return Err(format!(
                 "fastokens token ids differ ({} tokens)",
                 fast_ids.len()
@@ -176,78 +335,55 @@ fn check_case(
 }
 
 /// What `select_chat_formatter` picks for the fixture's `config.json` and Jinja template.
-fn formatter(model: &str, fixture: &Value) -> ChatFormatter {
+fn formatter(model: &str, fixture: &Value, reasoning_parser: Option<&str>) -> ChatFormatter {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "sglang-processor-parity-{}-{}",
+        "sglang-processor-parity-{}-{seq}-{}",
         std::process::id(),
         model.replace('/', "--")
     ));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), fixture["config"].to_string()).unwrap();
-    if let Some(template) = fixture["chat_template"].as_str() {
-        std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
+    if let Some(template) = fixture
+        .get("chat_template")
+        .filter(|value| !value.is_null())
+    {
         // The special tokens the template context carries.
-        let config = fixture
+        let mut config = fixture
             .get("special_tokens")
             .cloned()
             .unwrap_or(Value::Object(Default::default()));
+        if let Some(template) = template.as_str() {
+            std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
+        } else {
+            config["chat_template"] = template.clone();
+        }
         std::fs::write(dir.join("tokenizer_config.json"), config.to_string()).unwrap();
     }
-    let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-        tokenizer_path: dir.to_string_lossy().into_owned(),
-        ..Default::default()
-    });
+    let (formatter, error) = select_chat_formatter(&formatter_options(
+        fixture,
+        dir.to_str().unwrap(),
+        reasoning_parser,
+    ));
     std::fs::remove_dir_all(&dir).unwrap();
     formatter.unwrap_or_else(|| panic!("{model}: {error:?}"))
 }
 
-/// The pinned tokenizer without and with the special tokens it adds.
-struct Tokenizers {
-    plain: Tokenizer,
-    specials: Tokenizer,
-}
-
-/// The pinned tokenizer when it is in the HF cache; otherwise say token ids are skipped.
-fn cached_tokenizers(model: &str, revision: &str) -> Option<Tokenizers> {
-    let Some(file) = resolve_tokenizer_file(model, Some(revision)) else {
-        eprintln!("{model}@{revision} is not in the HF cache: token ids not checked");
-        return None;
-    };
-    let load = |specials| load_tokenizer(Some(&file), None, specials).unwrap();
-    Some(Tokenizers {
-        plain: load(false),
-        specials: load(true),
-    })
-}
-
-/// `serving_chat._render_and_encode_chat_template` encodes the prompt without the
-/// tokenizer's own special tokens; `_append_assistant_prefix_to_prompt_ids` encodes
-/// the continuation on its own, with them, minus a leading BOS. Segmented prompts
-/// (Kimi K3) allow special tokens only where the checkpoint's encoder does.
-fn encode(tokenizers: &Tokenizers, prompt: &RenderedPrompt, prefix: &str, bos: &Value) -> Vec<u32> {
-    let mut out = match prompt.encode_segments() {
-        Some(segments) => tokenizers
-            .plain
-            .encode_segments(&segments)
-            .unwrap()
-            .token_ids()
-            .to_vec(),
-        None => tokenizers
-            .plain
-            .encode(prompt.as_str())
-            .unwrap()
-            .token_ids()
-            .to_vec(),
-    };
-    if !prefix.is_empty() {
-        let suffix = tokenizers
-            .specials
-            .encode(prefix)
-            .unwrap()
-            .token_ids()
-            .to_vec();
-        let skip = usize::from(suffix.first().is_some_and(|&id| *bos == id));
-        out.extend(&suffix[skip..]);
+fn formatter_options(
+    fixture: &Value,
+    source: &str,
+    reasoning_parser: Option<&str>,
+) -> ChatFormatterOptions {
+    ChatFormatterOptions {
+        tokenizer_path: source.into(),
+        revision: fixture["revision"].as_str().map(str::to_owned),
+        tool_call_parser: fixture["tool_call_parser"].as_str().map(str::to_owned),
+        chat_template: fixture["chat_template_name"].as_str().map(str::to_owned),
+        reasoning_parser: reasoning_parser
+            .or_else(|| fixture["reasoning_parser"].as_str())
+            .map(str::to_owned),
+        ..Default::default()
     }
-    out
 }
