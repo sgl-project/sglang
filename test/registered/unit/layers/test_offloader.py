@@ -209,5 +209,90 @@ class TestLiveOffloaderRestrictions(CustomTestCase):
         self.assertFalse(offloader.forbid_copy_engine_usage())
 
 
+class Qwen2DecoderLayer(torch.nn.Module):
+    """Stands in for a decoder layer whose model passes no offloader_kwargs."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(2))
+
+
+class TestOffloaderV2MissingHooks(CustomTestCase):
+    def _make_offloader(self, group_size=2, num_in_group=1):
+        parallel = SimpleNamespace(dp_rank=0, num_dp_ranks=1, tp_size=1)
+        with (
+            patch.dict("os.environ", {"SGLANG_RUN_ID": "test-offloader-v2"}),
+            patch.object(offloader, "get_parallel", return_value=parallel),
+        ):
+            return offloader.OffloaderV2(
+                group_size=group_size,
+                num_in_group=num_in_group,
+                prefetch_step=1,
+                mode="cpu",
+            )
+
+    def _wrap(self, instance, modules, **kwargs):
+        # The offload stream is only handed to _ModuleOffloader.
+        with patch.object(offloader, "get_stream", return_value=object()):
+            return instance.wrap_modules(iter(modules), **kwargs)
+
+    def _assert_missing_hooks_error(self, **kwargs):
+        instance = self._make_offloader()
+        modules = [Qwen2DecoderLayer() for _ in range(4)]
+        with self.assertRaises(ValueError) as cm:
+            self._wrap(instance, modules, **kwargs)
+        message = str(cm.exception)
+        self.assertIn("--offload-group-size", message)
+        self.assertIn("Qwen2DecoderLayer", message)
+        self.assertIn("--cpu-offload-gb", message)
+
+    def test_missing_both_hooks_raises_clear_error(self):
+        self._assert_missing_hooks_error()
+
+    def test_missing_whitelist_creator_raises_clear_error(self):
+        self._assert_missing_hooks_error(submodule_accessor=lambda module: module)
+
+    def test_missing_submodule_accessor_raises_clear_error(self):
+        self._assert_missing_hooks_error(
+            whitelist_param_names_creator=lambda submodule: []
+        )
+
+    def test_no_layer_selected_needs_no_hooks(self):
+        instance = self._make_offloader(num_in_group=0)
+        modules = [Qwen2DecoderLayer() for _ in range(4)]
+        self.assertEqual(self._wrap(instance, modules), modules)
+        self.assertEqual(instance.offloaders, [])
+
+    def test_declared_hooks_offload_selected_submodules(self):
+        instance = self._make_offloader()
+        modules = [Qwen2DecoderLayer() for _ in range(4)]
+        accessed = []
+
+        def accessor(module):
+            accessed.append(module)
+            return module
+
+        with (
+            patch.object(offloader, "_ModuleOffloader") as module_offloader,
+            patch.object(offloader, "_hook_module_forward_for_offloader") as hook,
+        ):
+            result = self._wrap(
+                instance,
+                modules,
+                submodule_accessor=accessor,
+                whitelist_param_names_creator=lambda submodule: ["weight"],
+            )
+
+        self.assertEqual(result, modules)
+        # group_size=2, num_in_group=1 selects the odd layer indices.
+        self.assertEqual(accessed, [modules[1], modules[3]])
+        self.assertEqual(module_offloader.call_count, 2)
+        for call, module in zip(module_offloader.call_args_list, accessed):
+            self.assertIs(call.kwargs["module"], module)
+            self.assertEqual(call.kwargs["whitelist_param_names"], ["weight"])
+        self.assertEqual(len(instance.offloaders), 2)
+        self.assertEqual(hook.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
