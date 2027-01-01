@@ -96,6 +96,9 @@ def _bailing_moe_v3_vl_nextn_overrides(server_args: Any, hf_config: Any) -> dict
 
 
 def _ling_csa_overrides(cfg, dtype, sparse):
+    if get_platform().is_hip:
+        return _ling_csa_hip_overrides(cfg, dtype, sparse)
+
     if cfg.device != "cuda" or not (get_platform().is_sm90 or get_platform().is_sm100):
         raise ValueError("CSA requires FlashMLA on CUDA SM90 or SM10x")
     if set(attention_backends_of(cfg)) - {None, "dsa"}:
@@ -126,4 +129,54 @@ def _ling_csa_overrides(cfg, dtype, sparse):
         "attention_backend": "dsa",
         "dsa_prefill_backend": "flashmla_sparse",
         "dsa_decode_backend": "flashmla_sparse",
+    }
+
+
+def _ling_csa_hip_overrides(cfg, dtype, sparse):
+    if set(attention_backends_of(cfg)) - {None, "dsa"}:
+        raise ValueError("ROCm CSA requires DSA for both prefill and decode")
+    if dtype != bfloat16 or cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+        raise ValueError("ROCm CSA requires BF16 activations and latent KV")
+    if cfg.page_size not in (None, 64) or sparse.compress_ratio != 4:
+        raise ValueError("ROCm CSA requires 16 index keys per 64-token page")
+    cp = (
+        cfg.enable_prefill_cp
+        or cfg.dcp_size != 1
+        or cfg.attn_cp_size != 1
+        or cfg.dp_size != 1
+        or cfg.attn_dp_size != 1
+    )
+    if cfg.enable_mixed_chunk or cp:
+        raise ValueError("ROCm CSA requires replicated index keys and unmixed chunks")
+    if cfg.linear_attn_backend != "triton":
+        raise ValueError("ROCm CSA requires --linear-attn-backend triton")
+    if cfg.cuda_graph_backend_prefill != "disabled":
+        raise ValueError(
+            "ROCm CSA currently requires --cuda-graph-backend-prefill disabled"
+        )
+    if cfg.enable_deterministic_inference:
+        raise ValueError("ROCm CSA does not yet support deterministic inference")
+    if cfg.speculative_algorithm not in (None, "DSPARK"):
+        raise ValueError("ROCm CSA supports only DSpark for speculative verification")
+    require_static_dspark_ragged_verify(cfg, "ROCm CSA")
+    if cfg.enable_lmcache or cfg.enable_unified_memory or cfg.enable_kv_cache_sharding:
+        raise ValueError("ROCm CSA requires local paged KV with request-owned tails")
+    if cfg.disaggregation_mode != "null":
+        raise ValueError("ROCm CSA does not yet support disaggregated serving")
+    from sglang.srt.layers.attention.dsa.utils import (
+        aiter_can_use_preshuffle_paged_mqa,
+    )
+
+    if not aiter_can_use_preshuffle_paged_mqa():
+        raise ValueError("ROCm CSA requires AITER preshuffled paged MQA support")
+    logger.info(
+        "Ling CSA on ROCm: AITER index storage/MQA, Triton sparse MLA and KDA; "
+        "eager execution and request-tail indexed caching."
+    )
+    return {
+        "page_size": 64,
+        "kv_cache_dtype": "bf16",
+        "attention_backend": "dsa",
+        "dsa_prefill_backend": "triton",
+        "dsa_decode_backend": "triton",
     }
