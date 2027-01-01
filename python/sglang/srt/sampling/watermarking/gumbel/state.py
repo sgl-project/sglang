@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
+from sglang.srt.utils.device import async_h2d
+
 from ..config import MAX_WATERMARKED_CONTEXTS_PER_REQUEST, parse_watermark_key
 from .algorithm import force_watermark_tokens, hash_contexts
 
@@ -80,7 +82,7 @@ class WatermarkState:
         self.partial_token_ids_buffer = torch.empty(0, dtype=torch.int32, device=device)
         self.output_token_ids_buffer = torch.empty(0, dtype=torch.int32, device=device)
         self.chain_masks: dict[int, torch.Tensor] = {}
-        if vocab_size > 0 and self.token_ids.is_cuda:
+        if vocab_size > 0 and self.token_ids.device.type == "cuda":
             self._ensure_selection_buffers(max_num_reqs, vocab_size)
 
     def init_from_prompt(
@@ -102,15 +104,13 @@ class WatermarkState:
             return
 
         device = self.token_ids.device
-        batch_positions = torch.tensor(
-            valid_positions, dtype=torch.int64, device=device
-        )
+        batch_positions = async_h2d(valid_positions, dtype=torch.int64, device=device)
         pool_indices = req_pool_indices[batch_positions].to(torch.int64)
         tails = [list(prompt_tail_ids[index]) for index in valid_positions]
-        lengths = torch.tensor(
+        lengths = async_h2d(
             [len(token_ids) for token_ids in tails], dtype=torch.int32, device=device
         )
-        padded = torch.tensor(
+        padded = async_h2d(
             [
                 token_ids + [0] * (self.context_window - len(token_ids))
                 for token_ids in tails
@@ -123,22 +123,24 @@ class WatermarkState:
         self.write_positions[pool_indices] = (
             lengths.to(torch.int64) % self.context_window
         )
-        self.num_watermarked_contexts[pool_indices] = 0
+        self.num_watermarked_contexts.index_fill_(0, pool_indices, 0)
         if context_hash_history is None:
             return
         assert len(context_hash_history) == req_pool_indices.shape[0]
-        for batch_position, pool_index in zip(
-            valid_positions, pool_indices.tolist(), strict=True
-        ):
-            history = context_hash_history[batch_position]
-            if history is None:
-                continue
-            history = list(history)[: self.watermarked_context_hashes.shape[1]]
-            if history:
-                self.watermarked_context_hashes[pool_index, : len(history)] = (
-                    torch.tensor(history, dtype=torch.int32, device=device)
-                )
-            self.num_watermarked_contexts[pool_index] = len(history)
+        capacity = self.watermarked_context_hashes.shape[1]
+        histories = [
+            list(context_hash_history[i] or ())[:capacity] for i in valid_positions
+        ]
+        counts = [len(h) for h in histories]
+        width = max(counts)
+        if width:
+            padded = [h + [0] * (width - len(h)) for h in histories]
+            self.watermarked_context_hashes[pool_indices, :width] = async_h2d(
+                padded, dtype=torch.int32, device=device
+            )
+            self.num_watermarked_contexts[pool_indices] = async_h2d(
+                counts, dtype=torch.int32, device=device
+            )
 
     def contexts_tail(
         self,
@@ -173,7 +175,10 @@ class WatermarkState:
 
     def _ensure_selection_buffers(
         self, batch_size: int, vocab_size: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if self.token_ids.device.type != "cuda":
+            return None, None, None
+
         from sglang.kernels.ops.sampling.textseal_selector import (
             watermark_selector_num_splits,
         )
@@ -546,7 +551,7 @@ class WatermarkState:
         accept_index: torch.Tensor,
         accept_lens: torch.Tensor,
     ) -> None:
-        if self.token_ids.is_cuda:
+        if self.token_ids.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 record_speculative_watermark_contexts_triton,
             )
@@ -576,7 +581,7 @@ class WatermarkState:
         accept_tokens: torch.Tensor,
         accept_lens: torch.Tensor,
     ) -> None:
-        if self.token_ids.is_cuda:
+        if self.token_ids.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 append_speculative_watermark_tokens_triton,
             )
@@ -626,7 +631,7 @@ class WatermarkState:
             self._ensure_selection_buffers(logits.shape[0], logits.shape[1])
         )
         keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
-        if logits.is_cuda:
+        if logits.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 can_use_finite_topk_watermark,
                 force_watermark_tokens_with_state_triton,
@@ -711,7 +716,7 @@ class WatermarkState:
         req_pool_indices: torch.Tensor,
         token_ids: torch.Tensor,
     ) -> None:
-        if self.token_ids.is_cuda:
+        if self.token_ids.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 append_watermark_tokens_triton,
             )

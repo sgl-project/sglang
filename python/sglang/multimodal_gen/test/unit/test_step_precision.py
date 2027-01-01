@@ -12,10 +12,12 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     StepPrecision,
     resolve_step_precision,
 )
-from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
+from sglang.multimodal_gen.runtime.layers.attention.parallel import (
+    ulysses_fp8_exchange,
+)
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
 from sglang.multimodal_gen.runtime.layers.quantization import step_precision
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
     ModelOptFp8Config,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (

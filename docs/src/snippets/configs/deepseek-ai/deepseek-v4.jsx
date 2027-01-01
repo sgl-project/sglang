@@ -229,7 +229,7 @@ export const config = {
   // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.server_traffic \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -356,10 +356,10 @@ sgl-eval run mmmu_pro \\
     // NVFP4 checkpoints crash at weight load on v0.5.18 (the MXFP4-packed MTP
     // layer's FP8 delegate needs the #36275 guard, merged 2026-08-26) — route
     // every NVFP4 cell to the nightly until a release contains that fix.
-    "b200|nvfp4":  "lmsysorg/sglang:dev",
-    "b300|nvfp4":  "lmsysorg/sglang:dev",
-    "gb200|nvfp4": "lmsysorg/sglang:dev",
-    "gb300|nvfp4": "lmsysorg/sglang:dev",
+    "b200|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "b300|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "gb200|nvfp4": "lmsysorg/sglang-nightly:dev",
+    "gb300|nvfp4": "lmsysorg/sglang-nightly:dev",
     h100:  "lmsysorg/sglang:latest",
     h200:  "lmsysorg/sglang:latest",
     b200:  "lmsysorg/sglang:latest",
@@ -370,10 +370,10 @@ sgl-eval run mmmu_pro \\
     // re-verify on a newer build.
     mi300x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261028",
     mi355x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi35x-20261028",
-    // Ascend NPUs: CANN 9.2.0 B060 builds for V4 Flash (A3/A5) and V4 Pro (A3).
+    // Ascend NPUs: CANN 9.2.0 B091 builds for V4 Flash (A3/A5) and V4 Pro (A3).
     // Bump when re-verifying on a newer build.
-    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060",
-    a5: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060",
+    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091",
+    a5: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091",
   },
 
   // Pre-selects the issue template's `model` dropdown on "Submit verified cell".
@@ -398,6 +398,9 @@ sgl-eval run mmmu_pro \\
     // with a warning (combined support is planned upstream). No `cpStrategy`
     // knob: DeepSeek-V4 supports only interleave (the runtime rejects zigzag).
     attention: {
+      // Non-NPU DeepSeek-V4 asserts attn_dp_size == 1 for interleave prefill CP
+      // (see python/sglang/srt/arg_groups/deepseek_v4_hook.py).
+      interleaveCpRequiresDp1: (s) => !["a3", "a5"].includes(s.hw),
       knobs: [
         { id: "tp", label: "TP", values: [
           null,
@@ -657,7 +660,7 @@ sgl-eval run mmmu_pro \\
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
@@ -1087,6 +1090,7 @@ sgl-eval run mmmu_pro \\
           (base.variant === "flash-official" || base.variant === "pro-official") &&
           base.specAlgorithm === "DSPARK",
         control: "slider",
+        resolvedDefault: 5,
         stripPrefixes: ["--speculative-dspark-block-size"],
         options: [
           { id: "auto", label: "Checkpoint default" },
@@ -3681,7 +3685,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3711,7 +3714,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3742,7 +3744,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -4079,7 +4080,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization modelslim",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--cuda-graph-bs-decode 1 2 4 8 10",
         "--host {{HOST_IP}}",
@@ -4156,7 +4156,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization modelslim",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -4211,7 +4210,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization fp8",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

@@ -8,7 +8,12 @@ from sglang.test.kv_canary.consts import SWA_POOL_SERVER_ARGS
 from sglang.test.kv_canary.e2e_base import CanaryE2EBase
 
 register_cuda_ci(est_time=138, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=236, stage="extra-a", runner_config="1-gpu-small-amd")
+register_amd_ci(
+    est_time=236,
+    stage="extra-a",
+    runner_config="1-gpu-small-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class _BaselineBase(CanaryE2EBase):
@@ -39,6 +44,13 @@ class TestBaselineMha(_BaselineBase):
 class TestBaselineSwa(_BaselineBase):
     model_mode = "swa"
     extra_server_args = SWA_POOL_SERVER_ARGS
+
+
+class TestBaselineEagle3(_BaselineBase):
+    """An EAGLE3 draft runs bracketed like an EAGLE draft: its rows hold the
+    next token, which the token check compares with the request's tokens."""
+
+    model_mode = "eagle3"
 
 
 if __name__ == "__main__":

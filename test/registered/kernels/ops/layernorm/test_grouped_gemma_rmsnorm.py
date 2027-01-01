@@ -24,11 +24,10 @@ def _reference_grouped_gemma_rmsnorm(
     return x_norm * (1.0 + weight.to(compute_dtype))
 
 
-# Tolerances are at the output-dtype quantization floor, measured against the
-# fp64 reference on 4xB300 (sm103): bf16 max rel err 3.9e-3 (1 ulp), fp16
-# 4.9e-4 (0.5 ulp). The kernel computes in fp32 like the eager reference.
+# The FP32 kernel and FP64 reference can round to adjacent BF16 values.
+# Use BF16 epsilon for the relative tolerance.
 _TOLERANCES = {
-    torch.bfloat16: dict(rtol=5e-3, atol=5e-3),
+    torch.bfloat16: dict(rtol=torch.finfo(torch.bfloat16).eps, atol=5e-3),
     torch.float16: dict(rtol=1e-3, atol=1e-3),
 }
 

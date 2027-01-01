@@ -866,6 +866,21 @@ class TestHiSparseUnit(unittest.TestCase):
             hisparse_coordinator=self.coordinator,
         )
 
+        from sglang.srt.mem_cache.decode_prealloc import (
+            DecodePreallocator,
+            binds_window_tails,
+        )
+
+        queue.preallocator = DecodePreallocator(
+            self.req_to_token_pool,
+            self.allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            hisparse=self.coordinator,
+            bind_window_tails=binds_window_tails(
+                queue.token_to_kv_pool, self.allocator
+            ),
+        )
         host_indices = queue._pre_alloc(req)
         self.assertEqual(host_indices.numel(), fill_len)
         self.assertTrue(torch.all(host_indices >= 0))
