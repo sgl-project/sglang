@@ -950,6 +950,12 @@ def _alias_off_effort(effort: Any) -> Any:
     return "none" if effort == "off" else effort
 
 
+def _validate_reasoning_effort_input(effort: Any) -> Any:
+    if isinstance(effort, bool):
+        raise ValueError("reasoning_effort must not be a boolean")
+    return _alias_off_effort(effort)
+
+
 # Chat Completions and /v1/tokenize additionally accept a fine-grained float in
 # [0.0, 0.99] as an sglang extension (not part of the OpenAI schema, so the
 # /v1/responses surface deliberately keeps the string tiers only). Single-sourced
@@ -961,7 +967,7 @@ ReasoningEffortType = Annotated[
             Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
         ]
     ],
-    BeforeValidator(_alias_off_effort),
+    BeforeValidator(_validate_reasoning_effort_input),
 ]
 
 
@@ -1237,13 +1243,6 @@ class ChatCompletionRequest(PDRoutingFields):
         request._tool_choice_explicit = explicit
         request._message_tools_indices = message_tools_indices
         return request
-
-    @field_validator("reasoning_effort", mode="before")
-    @classmethod
-    def validate_reasoning_effort_type(cls, value):
-        if isinstance(value, bool):
-            raise ValueError("reasoning_effort must not be a boolean")
-        return value
 
     @field_validator("max_tokens", "max_completion_tokens", mode="before")
     @classmethod
@@ -2302,6 +2301,14 @@ class ResponsesRequest(PDRoutingFields):
         "min_p": 0.0,
         "repetition_penalty": 1.0,
     }
+
+    @field_validator("max_output_tokens", mode="before")
+    @classmethod
+    def validate_max_output_tokens_type(cls, value):
+        # Lax int parsing would read a boolean as a 0- or 1-token limit.
+        if isinstance(value, bool):
+            raise ValueError("max_output_tokens must not be a boolean")
+        return value
 
     @model_validator(mode="wrap")
     @classmethod
