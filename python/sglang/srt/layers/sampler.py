@@ -938,6 +938,26 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
         probs_sort[probs_sort < min_p_thresholds.view(-1, 1)] = 0.0
 
 
+def _sanitize_multinomial_probs(
+    probs: torch.Tensor, *, inplace: bool
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Replace invalid rows (non-finite, negative, or sum <= 0) with a one-hot
+    row at index 0 so ``torch.multinomial`` cannot trigger a sticky CUDA
+    device-side assert and take down the scheduler."""
+    if probs.ndim != 2 or probs.shape[0] == 0 or probs.shape[1] == 0:
+        return probs, None
+    row_sum = probs.sum(dim=-1)
+    invalid_row = ~(torch.isfinite(row_sum) & (row_sum > 0) & (probs >= 0).all(dim=-1))
+    row_mask = invalid_row.unsqueeze(-1)
+    if inplace:
+        probs.masked_fill_(row_mask, 0.0)
+        probs[:, 0].masked_fill_(invalid_row, 1.0)
+        return probs, invalid_row
+    safe_probs = probs.masked_fill(row_mask, 0.0)
+    safe_probs[:, 0].masked_fill_(invalid_row, 1.0)
+    return safe_probs, invalid_row
+
+
 def top_k_top_p_min_p_sampling_from_probs_torch(
     probs: torch.Tensor,
     top_ks: torch.Tensor,
@@ -973,8 +993,13 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         probs_sort, top_ks, top_ps, min_ps, need_min_p_sampling
     )
 
+    invalid_row = None
     if sampling_seeds is None:
-        sampled_index = torch.multinomial(probs_sort, num_samples=1)
+        # Mutate probs_sort only when the caller does not inspect the weights.
+        safe_probs, invalid_row = _sanitize_multinomial_probs(
+            probs_sort, inplace=not return_filtered_probs
+        )
+        sampled_index = torch.multinomial(safe_probs, num_samples=1)
     else:
         # NOTE: when using top-k/top-p/min-p sampling, we need to modify probs before we
         # apply log to get logprobs. Therefore, we cannot use log_softmax directly.
@@ -995,10 +1020,17 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
         batch_next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index).view(
             -1
         )
+        if invalid_row is not None:
+            batch_next_token_ids.masked_fill_(invalid_row, 0)
         return batch_next_token_ids, probs_sort, probs_idx, selected_weight
     # Gather first: converting the whole [B, V] permutation to int32 only to read
     # one column per row would allocate a full vocabulary for nothing.
-    return torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
+    batch_next_token_ids = (
+        torch.gather(probs_idx, dim=1, index=sampled_index).view(-1).to(torch.int32)
+    )
+    if invalid_row is not None:
+        batch_next_token_ids.masked_fill_(invalid_row, 0)
+    return batch_next_token_ids
 
 
 def top_k_top_p_min_p_sampling_from_logits_ascend(
@@ -1157,7 +1189,8 @@ def sampling_from_probs_torch(
             q.clamp_min_(torch.finfo(torch.float32).tiny)
             sampled_index = (probs.float() / q).argmax(dim=-1, keepdim=True)
         else:
-            sampled_index = torch.multinomial(probs, num_samples=1)
+            safe_probs, _ = _sanitize_multinomial_probs(probs, inplace=False)
+            sampled_index = torch.multinomial(safe_probs, num_samples=1)
     else:
         # Deterministic sampling: convert probs to logprobs and use gumbel trick
         if probs.device.type == "mlu":
