@@ -508,6 +508,7 @@ class LoRAMemoryPool:
         module_name: str,
         total_output_dim: int,
         effective_tp_size: int,
+        layer_idx: Optional[int] = None,
     ) -> int:
         """Per-rank LoRA B output dim for column-parallel modules.
 
@@ -524,14 +525,31 @@ class LoRAMemoryPool:
             return divide(total_output_dim, effective_tp_size)
 
         cfg = self.base_hf_config
-        if hasattr(cfg, "get_text_config"):
-            cfg = cfg.get_text_config()
-        num_kv_heads = getattr(cfg, "num_key_value_heads", None)
+        cfg = (
+            cfg.get_text_config()
+            if hasattr(cfg, "get_text_config")
+            else (getattr(cfg, "text_config", None) or cfg)
+        )
+        layer_types = getattr(cfg, "layer_types", None)
+        is_sliding = (
+            layer_idx is not None
+            and layer_types is not None
+            and 0 <= layer_idx < len(layer_types)
+            and layer_types[layer_idx] == "sliding_attention"
+        )
+        num_kv_heads = (
+            getattr(cfg, "swa_num_key_value_heads", None) if is_sliding else None
+        ) or getattr(cfg, "num_key_value_heads", None)
         if num_kv_heads is None or num_kv_heads >= effective_tp_size:
             return divide(total_output_dim, effective_tp_size)
 
-        head_dim = getattr(cfg, "head_dim", None) or (
-            cfg.hidden_size // cfg.num_attention_heads
+        num_heads = (
+            getattr(cfg, "swa_num_attention_heads", None) if is_sliding else None
+        ) or cfg.num_attention_heads
+        head_dim = (
+            (getattr(cfg, "swa_head_dim", None) if is_sliding else None)
+            or getattr(cfg, "head_dim", None)
+            or (cfg.hidden_size // num_heads)
         )
         kv_dim_total = 2 * num_kv_heads * head_dim
         q_dim_total = total_output_dim - kv_dim_total
@@ -568,7 +586,7 @@ class LoRAMemoryPool:
                 output_dim = local_dim
             elif effective_tp_size > 1:
                 output_dim = self._column_parallel_lora_b_per_rank_dim(
-                    module_name, output_dim, effective_tp_size
+                    module_name, output_dim, effective_tp_size, layer_idx=layer_idx
                 )
 
         if self.is_moe_module(module_name):
@@ -900,6 +918,51 @@ class LoRAMemoryPool:
         self.eviction_policy.remove(uid)
         return buffer_id
 
+    def _drop_colliding_weights(
+        self,
+        layer_weights: Dict[str, torch.Tensor],
+        cur_layer_modules: Dict[str, torch.nn.Module],
+        dropped_weight_names: List[str],
+    ) -> Dict[str, torch.Tensor]:
+        """Resolve adapter tensors that compete for the same buffer slot.
+
+        Adapter tensors are bucketed by layer index, so a multimodal adapter
+        that also carries tower weights (e.g.
+        ``vision_tower.encoder.layers.N.self_attn.o_proj``) lands in the same
+        bucket as ``language_model.layers.N.self_attn.o_proj``. When multiple
+        standard tensors target one slot, keep the ones whose module path
+        matches a LoRA-wrapped module on this layer and drop the rest.
+        """
+        slots: Dict[Tuple[str, str], List[str]] = {}
+        for name in layer_weights:
+            if "experts" in name:
+                continue  # MoE tensors legitimately share a slot per expert.
+            try:
+                target_module = get_target_module_name(name, self.target_modules)
+            except ValueError:
+                continue
+            kind = "lora_A" if "lora_A" in name else "lora_B"
+            slots.setdefault((target_module, kind), []).append(name)
+
+        dropped = set()
+        for names in slots.values():
+            if len(names) < 2:
+                continue
+            kept = [
+                name
+                for name in names
+                if any(
+                    name.rsplit(".lora_", 1)[0].endswith(module_name)
+                    for module_name in cur_layer_modules
+                )
+            ]
+            if kept and len(kept) < len(names):
+                dropped.update(name for name in names if name not in kept)
+        if not dropped:
+            return layer_weights
+        dropped_weight_names.extend(sorted(dropped))
+        return {k: v for k, v in layer_weights.items() if k not in dropped}
+
     def load_lora_weight_to_buffer(
         self,
         uid: str,
@@ -982,11 +1045,14 @@ class LoRAMemoryPool:
             # Skipped embedding and lm_head weights leave no copy to clear their slot.
             self._clear_embedding_slot(buffer_id)
 
+        dropped_weight_names: List[str] = []
         for layer_id in range(self.num_layer):
             layer = lora_adapter.layers[layer_id]
-            layer_weights = layer.weights
             pinned_layer_weights = layer.pinned_weights
             cur_layer_modules = lora_modules[layer_id]
+            layer_weights = self._drop_colliding_weights(
+                layer.weights, cur_layer_modules, dropped_weight_names
+            )
             has_shared_moe_module = any(
                 getattr(
                     getattr(module, "base_layer", module), "is_shared_fused_moe", False
@@ -1382,6 +1448,17 @@ class LoRAMemoryPool:
                         # Zero beyond loaded rank: the experimental dense LoRA-B kernel
                         # contracts over the full padded max_rank, so the tail must be clean.
                         target_buffer[buffer_id, :, lora_rank:].zero_()
+
+        if dropped_weight_names:
+            logger.warning(
+                "LoRA adapter '%s': ignored %d weight(s) that target modules "
+                "outside the LoRA-enabled language layers (e.g. vision/audio "
+                "towers); SGLang applies LoRA to the language model only. "
+                "First few: %s",
+                uid,
+                len(dropped_weight_names),
+                dropped_weight_names[:3],
+            )
 
         if lora_adapter.embedding_layers:
             org_vocab_size = self.base_hf_config.vocab_size
