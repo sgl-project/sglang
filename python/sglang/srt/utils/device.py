@@ -1514,13 +1514,12 @@ def is_gfx95_supported(device_index: int = 0):
         return False
 
 
-@lru_cache(maxsize=1)
-def is_gfx942_supported():
-    """
-    Returns whether the current platform is AMD CDNA3 (gfx942 — MI300X / MI325X).
-    """
+@lru_cache(maxsize=None)
+def is_gfx942_supported(device_index: int = 0):
+    """Whether GPU ``device_index`` is AMD CDNA3 (gfx942, MI300X / MI325X). As with
+    ``is_gfx95_supported``, code that runs on a worker's GPU passes its index."""
     if is_hip():
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = torch.cuda.get_device_properties(device_index).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx942"])
     else:
         return False
@@ -1538,13 +1537,12 @@ def is_gfx115_supported():
         return False
 
 
-@lru_cache(maxsize=1)
-def is_gfx1250_supported():
-    """
-    Returns whether the current platform is AMD RDNA4 (gfx1250).
-    """
+@lru_cache(maxsize=None)
+def is_gfx1250_supported(device_index: int = 0):
+    """Whether GPU ``device_index`` is AMD RDNA4 (gfx1250). As with
+    ``is_gfx95_supported``, code that runs on a worker's GPU passes its index."""
     if is_hip():
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = torch.cuda.get_device_properties(device_index).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx1250"])
     else:
         return False

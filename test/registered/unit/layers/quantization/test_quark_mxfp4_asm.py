@@ -92,6 +92,10 @@ class TestQuarkMxfp4AsmNarrowLayer(CustomTestCase):
         scheme = quark_w4a4_mxfp4.QuarkW4A4MXFP4({}, {})
 
         with (
+            # A gfx942 runner would dequantize this layer before the ASM selection.
+            mock.patch.object(
+                quark_w4a4_mxfp4, "_dequantizes_linear", return_value=False
+            ),
             mock.patch.object(quark_w4a4_mxfp4, "_use_aiter_asm_fp4_gemm", True),
             mock.patch.object(
                 quark_w4a4_mxfp4, "is_gfx95_supported", return_value=True
