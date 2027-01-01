@@ -553,6 +553,11 @@ async def process_sample(
                     "right": t.get("right"),
                     "top_heading": t.get("top_heading"),
                     "left_heading": t.get("left_heading"),
+                    **{
+                        key: t[key]
+                        for key in ("cell_text", "relationship", "neighbor_text")
+                        if t.get("type") == "table_accuracy" and key in t
+                    },
                 }
                 for t in tests
             ],
