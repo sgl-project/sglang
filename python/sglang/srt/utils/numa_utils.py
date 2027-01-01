@@ -476,21 +476,21 @@ def gpu_numa_node_for_host_memory(
     a GPU that reports several nodes gets none, since a wrong node is worse for
     memory that can never move than no placement at all.
     """
-    if server_args.numa_node is not None:
+    from sglang.srt.arg_groups.model_override_base import resolved_view
+
+    numa_nodes = resolved_view(server_args).numa_node
+    if numa_nodes is not None:
         # --numa-node is indexed by the launcher's GPU index. With one visible
         # device per process every worker sees gpu_id 0, so its entry is
         # unknown here unless there is only one.
-        if (
-            envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get()
-            and len(server_args.numa_node) > 1
-        ):
+        if envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get() and len(numa_nodes) > 1:
             logger.warning(
                 "--numa-node cannot be matched to this worker's GPU with "
                 "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1; HiCache host memory is "
                 "placed by first touch."
             )
             return None
-        return server_args.numa_node[gpu_id]
+        return numa_nodes[gpu_id]
     if not envs.SGLANG_AUTO_NUMA_BIND.get() or not _is_cuda:
         return None
     if not os.path.isdir("/sys/devices/system/node/node1"):

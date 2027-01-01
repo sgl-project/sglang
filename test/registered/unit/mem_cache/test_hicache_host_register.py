@@ -1,5 +1,4 @@
 import ctypes
-import os
 import unittest
 from contextlib import contextmanager
 from unittest import mock

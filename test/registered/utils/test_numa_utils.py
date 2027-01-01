@@ -10,6 +10,7 @@ import unittest
 import unittest.mock
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.utils.numa_utils import (
@@ -584,7 +585,13 @@ class TestAllocateOnNode(unittest.TestCase):
 
 class TestGpuNumaNodeForHostMemory(unittest.TestCase):
     def _args(self, numa_node=None):
-        return MagicMock(numa_node=numa_node)
+        return SimpleNamespace(numa_node=numa_node)
+
+    def test_resolved_numa_node_is_used(self):
+        # The same node the worker's process binding uses, not the raw flag.
+        args = self._args([0, 1])
+        args._resolved_overrides = [("platform", {"numa_node": [4, 3]})]
+        self.assertEqual(gpu_numa_node_for_host_memory(args, 1), 3)
 
     def test_explicit_numa_node_wins(self):
         self.assertEqual(gpu_numa_node_for_host_memory(self._args([0, 0, 1, 1]), 2), 1)
