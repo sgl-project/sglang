@@ -57,11 +57,23 @@ def _sub_pool_views(pool) -> list:
     return [] if len(views) == 1 and views[0] is pool else views
 
 
+def _index_key_bytes(pool) -> int:
+    # Index-key sidecars a hybrid pool owns beside its KV (SDSA, QSA) mirror
+    # one host slot per KV slot, and the KV views do not count them.
+    if not isinstance(pool, HybridLinearKVPool):
+        return 0
+    return sum(
+        buffer.nbytes
+        for info in pool.get_device_pool_infos()
+        if isinstance(info.buffer_info, IndexKeyBufferInfo)
+        for buffer in info.buffer_info.buffers
+    )
+
+
 def _pool_bytes(pool) -> int:
     views = _sub_pool_views(pool)
-    if views:
-        return sum(_pool_bytes(view) for view in views)
-    return _leaf_bytes(pool)
+    total = sum(_pool_bytes(view) for view in views) if views else _leaf_bytes(pool)
+    return total + _index_key_bytes(pool)
 
 
 def _leaf_bytes(pool) -> int:
@@ -128,15 +140,6 @@ def _estimate_hicache_bytes(
             "set --hicache-ratio or --hicache-size explicitly."
         )
     total = _pool_bytes(pool)
-    # Index-key sidecars the hybrid pool owns beside its KV (SDSA, QSA) mirror
-    # one host slot per KV slot, and the views above do not count them.
-    if isinstance(pool, HybridLinearKVPool):
-        total += sum(
-            buffer.nbytes
-            for info in pool.get_device_pool_infos()
-            if isinstance(info.buffer_info, IndexKeyBufferInfo)
-            for buffer in info.buffer_info.buffers
-        )
     if include_state and params.req_to_token_pool.holds_state_slots:
         total += _state_pool_bytes(
             params.token_to_kv_pool_allocator.state.pool,

@@ -15,12 +15,14 @@ from sglang.srt.mem_cache.device_pool_info import (
     MambaStateBufferInfo,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hybrid_cache.host_pool_config import _prepare_sidecar
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.server_args import ServerArgs
@@ -125,41 +127,120 @@ class TestHiCacheAutoSize(CustomTestCase):
                 )
 
     def test_index_key_sidecar_bytes_are_added_to_the_hybrid_pool(self):
-        """The hybrid pool's index keys (SDSA, QSA) mirror one host slot per KV
-        slot, and the KV views do not count them: dropping the term would leave
-        the host budget without room for them."""
-        keys = tuple(torch.zeros(192, 1, 4, dtype=torch.bfloat16) for _ in range(2))
-        info = DevicePoolInfo(
-            pool_name=PoolName.INDEXER,
-            indices_from_pool=PoolName.KV,
-            layer_ids=(0, 1),
-            buffer_info=IndexKeyBufferInfo(
-                page_size=64,
-                compress_ratio=1,
-                key_layout=IndexKeyLayout.KEY_ROWS,
-                buffers=keys,
-            ),
-        )
-        pool = Mock(
-            spec=HybridLinearKVPool,
-            get_device_pool_infos=Mock(return_value=(info,)),
-        )
-        params = CacheInitParams(
-            disable=False,
-            req_to_token_pool=SimpleNamespace(holds_state_slots=False),
-            token_to_kv_pool_allocator=Mock(get_kvcache=Mock(return_value=pool)),
-            page_size=64,
-        )
-        key_bytes = sum(key.nbytes for key in keys)
-        with (
-            patch.object(sizing, "_sub_pool_views", return_value=[object()]),
-            patch.object(sizing, "_pool_bytes", return_value=4096),
-        ):
-            self.assertEqual(
-                sizing._estimate_hicache_bytes(params, None), 4096 + key_bytes
+        """Target and packed/sidecar MTP draft hybrid pools own index keys
+        (SDSA, QSA) that mirror one host slot per target KV slot; dropping the
+        term from _pool_bytes omits draft indexer sidecars from auto-sizing."""
+        page_size = 64
+        compress_ratio = 4
+
+        def _make_qsa_pool(*, size: int, kv_pair: tuple[int, int], num_layers: int):
+            # QSA allocates (size + page_size) // compress_ratio compressed rows
+            # (including the reserved padding page) and requires target/draft
+            # index buffers to share page_size, compress_ratio, and row width.
+            num_rows = (size + page_size) // compress_ratio
+            keys = tuple(
+                torch.zeros(num_rows, 1, 128, dtype=torch.bfloat16)
+                for _ in range(num_layers)
             )
-            pool.get_device_pool_infos.return_value = ()
-            self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096)
+            info = DevicePoolInfo(
+                pool_name=PoolName.INDEXER,
+                indices_from_pool=PoolName.KV,
+                layer_ids=tuple(range(num_layers)),
+                buffer_info=IndexKeyBufferInfo(
+                    page_size=page_size,
+                    compress_ratio=compress_ratio,
+                    key_layout=IndexKeyLayout.KEY_ROWS,
+                    buffers=keys,
+                ),
+            )
+            full_kv = _leaf(
+                Mock(
+                    size=size,
+                    host_capacity_bytes=None,
+                    get_kv_size_bytes=Mock(return_value=kv_pair),
+                )
+            )
+            pool = Mock(
+                spec=QSATokenToKVPool,
+                size=size,
+                full_kv_pool=full_kv,
+                get_device_pool_infos=Mock(return_value=(info,)),
+            )
+            pool.layer_router = KVLayerRouter.from_layer_maps(
+                pool,
+                [(IdSpaceKind.FULL, full_kv, {i: i for i in range(num_layers)})],
+            )
+            return pool, info, sum(key.nbytes for key in keys)
+
+        # Cover both divisible (2 pages / 1 page) and non-divisible
+        # (4 pages / 3 pages) target.size / draft.size ratios.
+        for target_size, target_kv, draft_size, draft_kv in (
+            (128, (2048, 2048), 64, (1024, 1024)),
+            (256, (4096, 4096), 192, (1536, 1536)),
+        ):
+            with self.subTest(target_size=target_size, draft_size=draft_size):
+                target, target_info, target_key_bytes = _make_qsa_pool(
+                    size=target_size, kv_pair=target_kv, num_layers=2
+                )
+                draft, draft_info, draft_key_bytes = _make_qsa_pool(
+                    size=draft_size, kv_pair=draft_kv, num_layers=1
+                )
+                _prepare_sidecar(
+                    target_info,
+                    (draft_info,),
+                    model_layer_ids=(0, 1),
+                    owned_layer_range=(0, 2),
+                    layer_mapping={0: 0, 1: 1, 2: 2},
+                )
+                target_kv_bytes = sum(target_kv)
+                draft_kv_bytes = sum(draft_kv)
+                base_params = CacheInitParams(
+                    disable=False,
+                    req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+                    token_to_kv_pool_allocator=Mock(
+                        get_kvcache=Mock(return_value=target), storage=None
+                    ),
+                    page_size=page_size,
+                )
+                self.assertEqual(
+                    sizing._estimate_hicache_bytes(base_params, None),
+                    target_kv_bytes + target_key_bytes,
+                )
+
+                expected_draft = (
+                    (draft_kv_bytes + draft_key_bytes) * target_size // draft_size
+                )
+                self.assertEqual(sizing._sidecar_bytes(target, draft), expected_draft)
+                if target_size % draft_size:
+                    self.assertNotEqual(
+                        expected_draft,
+                        (draft_kv_bytes + draft_key_bytes)
+                        * (target_size // draft_size),
+                    )
+
+                packed_params = CacheInitParams(
+                    disable=False,
+                    req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+                    token_to_kv_pool_allocator=Mock(
+                        get_kvcache=Mock(return_value=target), storage=None
+                    ),
+                    page_size=page_size,
+                    mtp_draft_device_pools=(draft,),
+                )
+                self.assertEqual(
+                    sizing._estimate_hicache_bytes(packed_params, None),
+                    target_kv_bytes + target_key_bytes + expected_draft,
+                )
+                sidecar_plan = Mock(mode="sidecar", device_pools=(draft,))
+                self.assertEqual(
+                    sizing._estimate_hicache_bytes(base_params, sidecar_plan),
+                    target_kv_bytes + target_key_bytes + expected_draft,
+                )
+
+                target.get_device_pool_infos.return_value = ()
+                self.assertEqual(
+                    sizing._estimate_hicache_bytes(base_params, None), target_kv_bytes
+                )
 
     def test_unified_views_are_sized_from_host_capacity(self):
         """Unified sub-pools answer get_kv_size_bytes with zero (UnifiedKVPool
