@@ -653,6 +653,33 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             )
         return lora_output
 
+    @property
+    def supports_multi_source_lora(self) -> bool:
+        return self.lora_backend.name == "triton_v2"
+
+    def apply_multi_source_lora(
+        self,
+        xs: torch.Tensor,
+        base_fn: Callable[[], torch.Tensor],
+        slice_sources: tuple[int, ...],
+    ) -> torch.Tensor:
+        """Apply multi-source LoRA delta to a custom base projection.
+
+        ``xs`` has shape ``[num_sources, num_tokens, input_size]`` and
+        ``slice_sources[i]`` selects the source for logical partition ``i``.
+        """
+        return self.lora_backend.forward_with_base(
+            self,
+            xs,
+            base_fn,
+            self.lora_a,
+            self.lora_b,
+            self.output_offset,
+            self.lora_offsets,
+            kind=DenseLoraKind.MULTI_SOURCE,
+            slice_sources=slice_sources,
+        )
+
     def start_lora_a_overlap(self, x: torch.Tensor) -> None:
         if self.lora_backend.supports_lora_a_overlap:
             self.lora_backend.start_lora_a_overlap(

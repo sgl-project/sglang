@@ -32,6 +32,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -599,7 +600,7 @@ class Inkling2Attention(nn.Module):
             and not torch.is_autocast_enabled("cuda")
         )
 
-    def _project_qkvr_3src_sliced(self, *, sources, weight, v_lo, q_lo):
+    def _project_qkvr_3src_sliced(self, *, sources, weight, v_lo, q_lo, bias=None):
         n = weight.shape[0]
         projected = sources.q.new_empty((sources.q.shape[0], n))
         for src, lo, hi in (
@@ -607,18 +608,44 @@ class Inkling2Attention(nn.Module):
             (sources.v, v_lo, q_lo),
             (sources.q, q_lo, n),
         ):
-            torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
+            out = torch.mm(src, weight[lo:hi].t(), out=projected[:, lo:hi])
+            if bias is not None:
+                out.add_(bias[lo:hi])
         return projected
+
+    def _project_qkvr_3src_lora(self, sources):
+        kvqr = self.kvqr
+        bl = kvqr.base_layer
+        v_lo = self.split_sizes[QKVR_SHARD_K]
+        q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
+        tokens = sources.q.shape[0]
+        return kvqr.apply_multi_source_lora(
+            _stacked(sources).view(3, tokens, -1),
+            lambda: self._project_qkvr_3src_sliced(
+                sources=sources,
+                weight=bl.weight,
+                bias=bl.bias,
+                v_lo=v_lo,
+                q_lo=q_lo,
+            ),
+            slice_sources=(1, 2, 0, 0, 0, 0),
+        )
 
     def _project_sources(self, sources, forward_mode=None):
         kvqr = self.kvqr
-        if (
-            hasattr(kvqr, "lora_active")
-            and not kvqr.lora_active
-            and not kvqr._forward_hooks
-            and not kvqr._forward_pre_hooks
-        ):
-            kvqr = kvqr.base_layer
+        if isinstance(kvqr, BaseLayerWithLoRA):
+            if kvqr.lora_active:
+                if (
+                    sources.q.shape[0] > 0
+                    and not (sources.q is sources.k is sources.v)
+                    and getattr(kvqr, "supports_multi_source_lora", False)
+                    and not kvqr._forward_hooks
+                    and not kvqr._forward_pre_hooks
+                    and self._can_use_qkvr_fast_path(kvqr.base_layer)
+                ):
+                    return self._split_qkvr(self._project_qkvr_3src_lora(sources))
+            elif not kvqr._forward_hooks and not kvqr._forward_pre_hooks:
+                kvqr = kvqr.base_layer
         if (
             sources.q.shape[0] > 0
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3

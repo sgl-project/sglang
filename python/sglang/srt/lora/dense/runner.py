@@ -219,14 +219,16 @@ class DenseLoraRunner:
         lora_ranks: torch.Tensor | None = None,
         windowed: bool = False,
         consumer: torch.cuda.Stream | None = None,
+        slice_sources: tuple[int, ...] | None = None,
     ) -> Bridge:
         """Shrink into a bridge of width ``stack * rank_max`` (see ``Bridge``).
 
         A rank-r slot packs slice s at [s*r, (s+1)*r). With ``windowed``,
         block s reads input columns [s*K, (s+1)*K) at full rank width,
-        ignoring per-slot ranks.
+        ignoring per-slot ranks. A 3-D ``x`` [sources, rows, K] with
+        ``slice_sources`` routes slice s from ``x[slice_sources[s]]``.
         """
-        num_tokens = x.shape[0]
+        num_tokens = x.shape[-2]
         slots, n_max, k = a.shape
         # A side stream can also run inline projections. Keep its bridge
         # separate until the caller's expand has consumed it.
@@ -236,7 +238,12 @@ class DenseLoraRunner:
         # A caller with max-rank-spaced, zero-filled slots (the MoE-layout
         # pool buffers) passes constant ranks; the batch's ranks otherwise.
         ranks = lora_ranks if lora_ranks is not None else self.lora_ranks
-        match plan.a_family:
+        a_family = plan.a_family
+        if a_family is AFamily.ALL_SLOTS and slice_sources is not None:
+            # ALL_SLOTS cannot partition columns across multiple inputs per live rank;
+            # fall back to grouped shrink rather than unsplit per-row GEMV.
+            a_family = AFamily.GROUPED
+        match a_family:
             case AFamily.GROUPED:
                 split_k = int(plan.a_tiles.get("SPLIT_K", 1))
                 mode = str(plan.a_tiles.get("SPLIT_MODE", "serial"))
@@ -263,6 +270,7 @@ class DenseLoraRunner:
                                 n_max,
                                 stack,
                                 windowed,
+                                slice_sources,
                             )[1]
                         )
                         # Zero at rest; the last-arriving program resets its tile.
@@ -285,6 +293,7 @@ class DenseLoraRunner:
                     partial=partial,
                     counters=counters,
                     windowed=windowed,
+                    slice_sources=slice_sources,
                 )
                 if split_k > 1 and mode == "planes":
                     return Bridge(partial, planes=split_k)
@@ -302,8 +311,10 @@ class DenseLoraRunner:
                     bridge,
                     self.raw_route(),
                     config=plan.a_tiles,
+                    lora_ranks=ranks,
                     stack=stack,
                     windowed=windowed,
+                    slice_sources=slice_sources,
                 )
                 return Bridge(bridge)
             case AFamily.ALL_SLOTS:
@@ -404,6 +415,7 @@ class DenseLoraRunner:
         a_windowed: bool = False,
         a_fn: Callable[[], torch.Tensor] | None = None,
         delta_dtype: torch.dtype | None = None,
+        slice_sources: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """Add LoRA to ``base_fn()`` with the plan's overlap strategy.
 
@@ -412,7 +424,8 @@ class DenseLoraRunner:
         follow ``run_a``/``run_b``. ``all_reduce`` reduces base + LoRA once
         with B replicated across TP ranks.
         """
-        self.set_num_tokens(x.shape[0])
+        num_tokens = x.shape[-2] if slice_sources is not None else x.shape[0]
+        self.set_num_tokens(num_tokens)
         stack = len(offsets) - 1 if a_blocks is None else a_blocks
 
         def run_a(consumer=None) -> Bridge:
@@ -426,6 +439,7 @@ class DenseLoraRunner:
                 lora_ranks=lora_ranks,
                 windowed=a_windowed,
                 consumer=consumer,
+                slice_sources=slice_sources,
             )
 
         def run_b(bridge: Bridge, out: torch.Tensor, add_inplace: bool) -> None:
@@ -446,7 +460,7 @@ class DenseLoraRunner:
             out_end = offsets[-1]
             delta = self.workspace.tensor(
                 "dense:delta",
-                (x.shape[0], out_end),
+                (num_tokens, out_end),
                 # Embedding inputs are integer token IDs, not activations.
                 dtype=delta_dtype or (b.dtype if a_fn is not None else x.dtype),
                 device=x.device,

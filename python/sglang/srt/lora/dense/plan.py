@@ -39,6 +39,7 @@ class DenseLoraKind(str, Enum):
     LM_HEAD = "lm_head"
     SINK_GATE_UP = "sink_gate_up"  # Inkling sink gate/up
     SINK_DOWN = "sink_down"  # Inkling per-expert sink down: the windowed shrink
+    MULTI_SOURCE = "multi_source"  # merged linear with per-slice input sources
 
 
 class Overlap(str, Enum):
@@ -164,12 +165,15 @@ class _PlanRowModel(pydantic.BaseModel):
     def _kinds_can_run_the_plan(self) -> _PlanRowModel:
         if (
             self.kinds
-            and DenseLoraKind.SINK_DOWN in self.kinds
             and self.spec.a_family is AFamily.ALL_SLOTS
+            and (
+                DenseLoraKind.SINK_DOWN in self.kinds
+                or DenseLoraKind.MULTI_SOURCE in self.kinds
+            )
         ):
             raise ValueError(
                 f"row {self.name!r}: an all_slots shrink cannot serve sink_down "
-                "(the windowed shrink is not one dense matmul)"
+                "or multi_source (not a single dense matmul)"
             )
         return self
 
@@ -257,9 +261,9 @@ class DensePlanTable:
                 continue
             if row.kinds is not None and kind not in row.kinds:
                 continue
-            # Windowed shrink cannot use an all-slots GEMM.
+            # Windowed and multi-source shrinks cannot use an all-slots GEMM.
             if (
-                kind is DenseLoraKind.SINK_DOWN
+                kind in (DenseLoraKind.SINK_DOWN, DenseLoraKind.MULTI_SOURCE)
                 and row.spec.a_family is AFamily.ALL_SLOTS
             ):
                 continue
