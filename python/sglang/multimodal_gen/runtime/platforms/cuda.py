@@ -434,25 +434,38 @@ class _SparseVideoGen2AttentionBackendResolver(_CudaAttentionBackendResolver):
 class _SolAttnBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.SOL_ATTN
 
+    @staticmethod
+    def _is_available() -> bool:
+        from sglang.kernels.ops.diffusion import can_use_sol_attn2_sm100
+
+        if can_use_sol_attn2_sm100():
+            return True
+        for mod in ("sol_attn", "sol_attn2"):
+            try:
+                __import__(mod)
+                return True
+            except ImportError:
+                pass
+        return False
+
     @classmethod
     def resolve(cls, platform) -> str:
-        try:
-            from sol_attn import sol_attn  # noqa: F401
-
-            from sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn import (  # noqa: F401
-                SolAttnBackend,
-            )
-
-            return (
-                "sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn."
-                "SolAttnBackend"
-            )
-        except ImportError as e:
-            logger.error("Failed to import Sol-Attn backend: %s", str(e))
+        if not cls._is_available():
+            logger.error("Failed to import Sol-Attn backend")
             raise ImportError(
-                "Sol-Attn backend is not installed. Install it with "
+                "Sol-Attn backend is not installed. On B200 (SM100), "
+                "Sol-Attn2 is built in via attention_backend_config={'version': 2}; "
+                "for Sol-Attn v1, B300 (SM103), or SM120, install "
                 "`pip install git+https://github.com/NVlabs/Sana.git@sol-engine#subdirectory=techniques/sparse_backends`."
-            ) from e
+            )
+        from sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn import (  # noqa: F401
+            SolAttnBackend,
+        )
+
+        return (
+            "sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn."
+            "SolAttnBackend"
+        )
 
 
 class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):

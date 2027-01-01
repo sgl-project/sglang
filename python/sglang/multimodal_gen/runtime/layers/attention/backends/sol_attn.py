@@ -62,6 +62,33 @@ def _resolve_kv_splits(q: torch.Tensor, kv_splits: int | str | None) -> int:
     return 1
 
 
+def is_sol_attn2_supported(device: torch.device) -> bool:
+    if current_platform.is_rocm():
+        return False
+    from sglang.kernels.ops.diffusion import can_use_sol_attn2_sm100
+
+    return can_use_sol_attn2_sm100() or tuple(
+        torch.cuda.get_device_capability(device)
+    ) in ((10, 3), (12, 0))
+
+
+def resolve_sol_attn2_fn(device: torch.device):
+    from sglang.kernels.ops.diffusion import can_use_sol_attn2_sm100, sol_attn2_sm100
+
+    if can_use_sol_attn2_sm100():
+        return sol_attn2_sm100
+    if not current_platform.is_rocm() and tuple(
+        torch.cuda.get_device_capability(device)
+    ) in ((10, 3), (12, 0)):
+        from sol_attn2 import attention
+
+        return attention
+    arch = tuple(torch.cuda.get_device_capability(device))
+    raise NotImplementedError(
+        f"Sol-Attn2 requires NVIDIA SM100, SM103, or SM120; got SM{arch[0]}{arch[1]}"
+    )
+
+
 def _get_sol_attn_runtime_config() -> dict:
     server_args = get_global_server_args()
     cfg = getattr(server_args, "attention_backend_config", None) or {}
@@ -298,12 +325,12 @@ class SolAttnImpl(AttentionImpl):
         used: int,
         metadata: SolAttn2Metadata,
     ) -> torch.Tensor:
-        from sol_attn2 import attention
+        attention = resolve_sol_attn2_fn(query.device)
 
         q, k, v = (x[:used].unsqueeze(0).contiguous() for x in (query, key, value))
         prefix = metadata.prefix_tokens
         out = attention(q, k, v, beta=metadata.beta, prefix=prefix)
-        # SM103 keeps prefix queries dense in-core. On SM120 only prefix
+        # SM100/SM103 keep prefix queries dense in-core. On SM120 only prefix
         # keys are protected, so recompute prefix queries against all keys.
         if prefix and current_platform.is_sm120():
             dense = flash_attn_varlen_func(
@@ -345,8 +372,7 @@ class SolAttnImpl(AttentionImpl):
                 or cu_seqlens_host != metadata.bounds
                 or metadata.bounds != (0, max_seqlen, query.size(0))
                 or not 0 <= metadata.prefix_tokens < max_seqlen
-                or torch.cuda.get_device_capability(query.device)
-                not in ((10, 3), (12, 0))
+                or not is_sol_attn2_supported(query.device)
             ):
                 return self._dense_fa(
                     query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen

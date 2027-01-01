@@ -16,6 +16,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
 from sglang.multimodal_gen.runtime.layers.attention.backends.sol_attn import (
     _parse_layer_ranges,
     _resolve_kv_splits,
+    is_sol_attn2_supported,
+    resolve_sol_attn2_fn,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
@@ -210,7 +212,7 @@ def _log_fallback_once(reason: str, detail: str) -> None:
 
 def _sol2_video(q, k, v, beta, chunk_spec="auto"):
     """Preserve native Q/K positions for Sol-Attn2's diagonal routing."""
-    from sol_attn2 import attention
+    attention = resolve_sol_attn2_fn(q.device)
 
     _, length, heads, dim = q.shape
     kv_heads = k.size(2)
@@ -408,10 +410,10 @@ def try_magi2_cuda_sol_attend(
         return _fallback("unsupported_gqa", f"h_q={h_q}, h_kv={h_kv}")
     if cfg["version"] == 2:
         arch = torch.cuda.get_device_capability(q_valid.device)
-        if arch not in ((10, 3), (12, 0)):
+        if not is_sol_attn2_supported(q_valid.device):
             return _fallback(
                 "unsupported_sol2_arch",
-                f"Sol-Attn2 requires SM103 or SM120, got {arch}",
+                f"Sol-Attn2 requires SM100, SM103, or SM120, got {arch}",
             )
         if not math.isclose(softmax_scale, _SOL_HEAD_DIM**-0.5, rel_tol=1e-6):
             return _fallback("unsupported_sol2_scale")

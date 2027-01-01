@@ -277,6 +277,9 @@ _EXPORTS: dict[str, str] = {
     "prepare_rope_tables": "attention.sana_wm_gdn_triton",
     "_attn_fwd": "attention.sparse_linear_attn_triton",
     "get_block_map": "attention.sparse_linear_attn_triton",
+    "SolAttn2State": "attention.sol_attn2_sm100_jit",
+    "can_use_sol_attn2_sm100": "attention.sol_attn2_sm100_jit",
+    "sol_attn2_sm100": "attention.sol_attn2_sm100_jit",
     "can_use_vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
     "vsa_block_sparse_sm100": "attention.vsa_block_sparse_sm100_jit",
     # MoE routing
@@ -588,6 +591,11 @@ _register(
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM90_PLUS,
     op="fused_rmsnorm_interleaved_rope",
+)
+_register(
+    "sol_attn2_sm100",
+    KernelBackend.JIT,
+    frozenset({spec.CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))}),
 )
 _register(
     "vsa_block_sparse_sm100",
