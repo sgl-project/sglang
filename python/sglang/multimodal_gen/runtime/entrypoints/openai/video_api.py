@@ -55,10 +55,11 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     flatten_extra_params,
     get_declared_request_extra_fields,
     parse_form_extra_value,
+    parse_multipart_list_values,
     process_generation_batch,
     reject_unknown_form_fields,
     reject_unknown_request_fields,
-    request_extra_value,
+    request_extra_values,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
@@ -172,7 +173,9 @@ def _merge_multipart_extra_form_fields(
         elif key in model_fields and f"{key}[]" in raw_form:
             # The OpenAI SDK encodes list extras as repeated name[] form fields.
             if list_values := scalar_form_values(raw_form, f"{key}[]"):
-                extra_from_form[key] = list_values
+                extra_from_form[key] = parse_multipart_list_values(
+                    sampling_params_cls, key, list_values
+                )
 
 
 def _multipart_video_extras(
@@ -292,19 +295,37 @@ async def _save_multipart_media_uploads(
         )
         if saved is None:
             continue
-        register_request_upload(str(index), saved, staged=True)
+        register_request_upload(str(index), saved)
         basename = os.path.basename((upload.filename or "").replace("\\", "/"))
         if basename and basename not in {".", ".."}:
-            register_request_upload(basename, saved, allow_ambiguous=True, staged=True)
+            register_request_upload(basename, saved, allow_ambiguous=True)
 
     for extra_index, (field_name, item) in enumerate(named_uploads):
         saved = await save_first_input_image(
             item, f"{request_id}_slot_{extra_index}", staged_dir
         )
         if saved is not None:
-            register_request_upload(
-                field_name, saved, allow_ambiguous=True, staged=True
-            )
+            register_request_upload(field_name, saved, allow_ambiguous=True)
+
+
+_VIDEO_EXTRA_FIELDS = (
+    "enable_cache_dit",
+    "vae_decoder",
+    "preview_interval",
+    "cache_dit_params",
+    "cfg_gate_step",
+    "attention_backend_override",
+    "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
+    "quality",
+)
+
+
+def _video_extra_values(request: Any) -> dict[str, Any]:
+    values = {field: None for field in _VIDEO_EXTRA_FIELDS}
+    values.update(request_extra_values(request, _VIDEO_EXTRA_FIELDS))
+    return values
 
 
 def _build_video_sampling_params(request_id: str, request: VideoGenerationsRequest):
@@ -349,20 +370,8 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "max_sequence_length": request.max_sequence_length,
         "flow_shift": request.flow_shift,
         "enable_teacache": request.enable_teacache,
-        "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
-        "vae_decoder": request_extra_value(request, "vae_decoder"),
-        "preview_interval": request_extra_value(request, "preview_interval"),
-        "cache_dit_params": request_extra_value(request, "cache_dit_params"),
-        "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
-        "attention_backend_override": request_extra_value(
-            request, "attention_backend_override"
-        ),
-        "skip_softmax_params": request_extra_value(request, "skip_softmax_params"),
+        **_video_extra_values(request),
         "lora": request_field_value(request, "lora"),
-        "step_precision": request_extra_value(request, "step_precision"),
-        "ulysses_comm_quantization": request_extra_value(
-            request, "ulysses_comm_quantization"
-        ),
         "enable_frame_interpolation": request.enable_frame_interpolation,
         "frame_interpolation_exp": request.frame_interpolation_exp,
         "frame_interpolation_scale": request.frame_interpolation_scale,
@@ -371,7 +380,6 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "upscaling_model_path": request.upscaling_model_path,
         "upscaling_scale": request.upscaling_scale,
         "output_path": request.output_path,
-        "quality": request_extra_value(request, "quality"),
         "output_compression": request.output_compression,
         "x264_preset": request.x264_preset,
         "output_quality": request.output_quality,

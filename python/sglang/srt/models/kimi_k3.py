@@ -644,6 +644,14 @@ def _replicates_shared_experts() -> bool:
     return _uses_ep_a2a() and get_parallel().shared_experts_tp_size in (None, 1)
 
 
+def _get_kimi_k3_moe_cls():
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.kimi_k3 import SailKimiK3MoE
+
+        return SailKimiK3MoE
+    return KimiK3MoE
+
+
 class KimiK3MoE(nn.Module):
     """K3 MoE with Latent MoE (experts run in moe_hidden_size space)."""
 
@@ -3538,7 +3546,7 @@ class KimiK3DecoderLayer(nn.Module):
 
         # MLP / MoE
         if self._is_moe_layer:
-            self.mlp = KimiK3MoE(
+            self.mlp = _get_kimi_k3_moe_cls()(
                 config=config,
                 quant_config=quant_config,
                 layer_idx=layer_idx,

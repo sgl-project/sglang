@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import collections
 import logging
-import threading
 import time
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional, Sequence
@@ -14,6 +13,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm.sm120_pdl_gemv import MAX_M as _SM120_PDL_GEMV_MAX_ROWS
 from sglang.kernels.ops.gemm.sm120_pdl_gemv import sm120_pdl_gemv, use_sm120_pdl_gemv
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -237,7 +237,8 @@ _sm12x_bf16_gemv = None
 _use_sm12x_bf16_gemv = None
 _b12x_bf16_gemv = None
 # One request's rows while a Qwen model is served on SM120 (0 otherwise): the
-# SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
+# SM120 NVFP4 MoE, routed BF16 MoE and QSA decode kernels, and the PDL GEMV on wide
+# inputs, take up to this many rows.
 _sm120_qwen_request_rows = 0
 _splitk_tactic = None
 _run_splitk_dense = None
@@ -646,6 +647,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     if (
         backend.is_auto()
         and get_platform().is_sm120
+        and get_platform().device_sm == 120
         and not get_exec().deterministic.enable_deterministic_inference
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
@@ -932,9 +934,13 @@ def _sm120_pdl_gemv_eligible(
         return False
     if rows is None:
         rows = x.numel() // x.shape[-1]
+    # RTX 5090: with 4096 inputs, 12 and 16 rows take 1.02-1.08x the generic path's time.
+    max_rows = (
+        _SM120_PDL_GEMV_MAX_ROWS if x.shape[-1] <= 2048 else _sm120_qwen_request_rows
+    )
     # MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
     return (
-        rows <= _sm120_qwen_request_rows
+        rows <= max_rows
         and not getattr(layer, "is_moe_router", False)
         and not torch.compiler.is_compiling()
         and not is_batch_invariant_mode_enabled()
@@ -1460,9 +1466,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # interleave gate/up for the fused swiglu up-GEMM epilogue.
         self.w13_swiglu_interleaved = False
         self.use_flashinfer_batch_invariant = False
-        self._w13_bi_interleaved = False
-        self._w13_bi_pending_post_load = False
-        self._w13_bi_lock = threading.Lock()
+        self._bi_state = None
 
     def create_weights(
         self,
@@ -1658,16 +1662,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w13_kernel.process_weights_after_loading(layer, "w13")
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
 
-        if self.use_flashinfer_batch_invariant and layer.moe_runner_config.is_gated:
-            with self._w13_bi_lock:
-                if not self._w13_bi_interleaved:
-                    from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
-                        interleave_w13_gate_up_inplace,
-                    )
-
-                    interleave_w13_gate_up_inplace(layer.w13_weight.data)
-                    self._w13_bi_interleaved = True
-                self._w13_bi_pending_post_load = False
+        if self._bi_state is not None:
+            self._bi_state.prepare_after_loading(layer, layer.moe_runner_config)
 
         self._maybe_interleave_w13_for_fused_swiglu(layer)
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
@@ -1854,16 +1850,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         """Restore canonical destinations for loader-free P2P/RDMA refits."""
-        if self.use_flashinfer_batch_invariant and layer.moe_runner_config.is_gated:
-            with self._w13_bi_lock:
-                if self._w13_bi_interleaved:
-                    from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
-                        restore_w13_gate_up_inplace,
-                    )
-
-                    restore_w13_gate_up_inplace(layer.w13_weight.data)
-                    self._w13_bi_interleaved = False
-                self._w13_bi_pending_post_load = True
+        if self._bi_state is not None:
+            self._bi_state.restore_before_loading(layer, layer.moe_runner_config)
 
         if not self.use_flashinfer_trtllm_moe:
             return
@@ -1877,28 +1865,6 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 layer, name
             ):
                 self._restore_trtllm_bf16_canonical_layout(layer, param, name)
-
-    def maybe_restore_flashinfer_bi_w13_for_load(
-        self,
-        layer: torch.nn.Module,
-        param: torch.nn.Parameter,
-    ) -> None:
-        """Restore ``[gate; up]`` row order before a weight load writes ``w13_weight``."""
-        if (
-            not self.use_flashinfer_batch_invariant
-            or not layer.moe_runner_config.is_gated
-            or param is not layer.w13_weight
-        ):
-            return
-        with self._w13_bi_lock:
-            if self._w13_bi_interleaved:
-                from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
-                    restore_w13_gate_up_inplace,
-                )
-
-                restore_w13_gate_up_inplace(layer.w13_weight.data)
-                self._w13_bi_interleaved = False
-            self._w13_bi_pending_post_load = True
 
     def maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
         self,
@@ -2000,16 +1966,19 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         elif get_moe_runner_backend().is_flashinfer_batch_invariant():
             from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
                 DIRECT_WEIGHT_UPDATE_ERROR,
-                flashinfer_bi_bf16_layer_unsupported_reason,
+                FlashInferBiLayerState,
+                flashinfer_bi_layer_unsupported_reason,
             )
 
-            reason = flashinfer_bi_bf16_layer_unsupported_reason(
+            reason = flashinfer_bi_layer_unsupported_reason(
                 moe_runner_config=moe_runner_config,
+                mode="bf16",
                 with_bias=self.with_bias,
                 device=layer.w13_weight.device,
             )
             if reason is None:
                 self.use_flashinfer_batch_invariant = True
+                self._bi_state = FlashInferBiLayerState("bf16")
                 if moe_runner_config.is_gated:
                     layer._direct_weight_update_error = DIRECT_WEIGHT_UPDATE_ERROR
                 backend = MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
@@ -2166,22 +2135,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 ),
             )
             return self.runner.run(dispatch_output, quant_info)
-        elif self.use_flashinfer_batch_invariant:
-            if self._w13_bi_pending_post_load:
-                raise RuntimeError(
-                    "flashinfer_batch_invariant gated W13 weights are in canonical "
-                    "[gate; up] order after a weight write; call end_weight_update() "
-                    "or process_weights_after_loading() before running forward."
-                )
-            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
-                FlashInferBatchInvariantMoeQuantInfo,
+        elif self._bi_state is not None:
+            return self.runner.run(
+                dispatch_output, self._bi_state.build_quant_info(layer)
             )
-
-            quant_info = FlashInferBatchInvariantMoeQuantInfo(
-                w13_weight=layer.w13_weight,
-                w2_weight=layer.w2_weight,
-            )
-            return self.runner.run(dispatch_output, quant_info)
         else:
             if self._aiter_runner is not None:
                 from sglang.srt.layers.moe.moe_runner.aiter import (

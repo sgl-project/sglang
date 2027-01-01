@@ -1,4 +1,5 @@
 import dataclasses
+import math
 from dataclasses import field
 from typing import Any
 
@@ -45,7 +46,14 @@ class LTX2SamplingParams(SamplingParams):
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
-        return frozenset({"generate_audio", "use_diffusion_decoder"})
+        return frozenset({"use_diffusion_decoder"})
+
+    def _validate(self) -> None:
+        super()._validate()
+        if not isinstance(self.generate_audio, bool):
+            raise ValueError("generate_audio must be a boolean")
+        if not self.generate_audio:
+            raise ValueError("LTX-2 always generates synchronized audio")
 
     def prepare_synthetic_warmup_request_for_queue(
         self, req: Any, server_args: Any
@@ -121,6 +129,28 @@ class LTX23SamplingParams(LTX2SamplingParams):
             extra["ltx2_skip_v2a_cross_attn_for_video_gt"] = True
         return extra
 
+    def _validate(self) -> None:
+        super()._validate()
+        for field_name, value in (
+            ("video_skip_step", self.video_skip_step),
+            ("audio_skip_step", self.audio_skip_step),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(
+                    f"{field_name} must be a non-negative int, got {value!r}"
+                )
+        for field_name, blocks in (
+            ("video_stg_blocks", self.video_stg_blocks),
+            ("audio_stg_blocks", self.audio_stg_blocks),
+        ):
+            if not isinstance(blocks, (list, tuple)) or any(
+                isinstance(idx, bool) or not isinstance(idx, int) or idx < 0
+                for idx in blocks
+            ):
+                raise ValueError(
+                    f"{field_name} must be a list of non-negative ints, got {blocks!r}"
+                )
+
 
 @dataclasses.dataclass
 class LTX23HQSamplingParams(LTX23SamplingParams):
@@ -154,6 +184,19 @@ class LTX23HQSamplingParams(LTX23SamplingParams):
                 "distilled_lora_strength_stage_2",
             }
         )
+
+    def _validate(self) -> None:
+        super()._validate()
+        for field_name, value in (
+            ("distilled_lora_strength_stage_1", self.distilled_lora_strength_stage_1),
+            ("distilled_lora_strength_stage_2", self.distilled_lora_strength_stage_2),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"{field_name} must be a finite number, got {value!r}")
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()

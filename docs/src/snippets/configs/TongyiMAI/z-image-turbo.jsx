@@ -2,9 +2,7 @@ export const config = (() => {
   const modelOf = () => "Tongyi-MAI/Z-Image-Turbo";
   const plan = (s) => {
     const flags = ["--model-path " + modelOf(s)];
-    if (s.hw === "a2") flags.push("--num-gpus 1");
-    else if (s.hw === "a3") flags.push("--tp-size 2", "--sp-degree 1", "--num-gpus 2");
-    else if (s.hw !== "arc_b" && s.hw !== "xeon") flags.push("--ulysses-degree=1", "--ring-degree=1");
+    if (s.hw === "a3") flags.push("--tp-size 2", "--num-gpus 2");
     return {
       flags,
       gpus: s.hw === "a3" ? 2 : 1,
