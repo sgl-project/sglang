@@ -34,12 +34,22 @@ def _layer():
     )
 
 
+class _DcpMlaDispatch:
+    """Run the real dispatch methods without allocating AITER's GPU buffers."""
+
+    forward = aiter_backend.AiterAttnBackend.forward
+    forward_decode = aiter_backend.AiterAttnBackend.forward_decode
+    forward_extend = aiter_backend.AiterAttnBackend.forward_extend
+    _forward_decode_dcp = aiter_backend.AiterAttnBackend._forward_decode_dcp
+    _forward_verify_dcp = aiter_backend.AiterAttnBackend._forward_verify_dcp
+
+
 def _dcp_mla_backend():
-    """An AiterAttnBackend holding only what the DCP MLA dispatch reads."""
-    backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+    backend = _DcpMlaDispatch()
     backend.use_mla = True
     backend.dcp_world_size = 2
     backend.kv_cache_dtype = torch.bfloat16
+    backend.gfx1250_mla_asm_decode = False
     backend.muse_extend_fly_gfx1250 = False
     backend.forward_metadata = SimpleNamespace(
         max_q_len=_TOKENS,
@@ -51,9 +61,7 @@ def _dcp_mla_backend():
     k_buffer = torch.zeros(16, 1, _QK_HEAD_DIM)
     v_buffer = torch.zeros(16, 1, _KV_LORA_RANK)
     layer_kv = SimpleNamespace(key=lambda: k_buffer, value=lambda: v_buffer)
-    backend.token_to_kv_pool = SimpleNamespace(
-        layer_router=SimpleNamespace(read=lambda _layer_id: layer_kv)
-    )
+    backend.kv_layers = SimpleNamespace(read=lambda _layer_id: layer_kv)
     return backend
 
 
