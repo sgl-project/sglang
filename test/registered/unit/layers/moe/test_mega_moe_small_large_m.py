@@ -5,6 +5,7 @@ fake AITER operator that records which path each call takes. GPU collectives
 and the kernels themselves are out of scope.
 """
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -147,7 +148,9 @@ def test_small_m_uses_the_dp_global_max_on_every_rank(runtime):
     # One rank above the small-input capacity moves the whole step to main.
     # MegaMoEV2 enters the collective with zero rows on an idle rank.
     counts = [7, 513, 0, 0, 0, 0, 0, 0]
-    assert [runtime.run(rows, counts) for rows in counts] == [("main", r) for r in counts]
+    assert [runtime.run(rows, counts) for rows in counts] == [
+        ("main", r) for r in counts
+    ]
     # Extend steps never take the small-input path.
     assert runtime.run(7, [7], extend=True) == ("main", 7)
 
@@ -174,3 +177,7 @@ def test_switch_without_the_aiter_path_fails_at_first_use(runtime):
     runtime.small_m_mtpr = 0
     with pytest.raises(RuntimeError, match="AITER_MEGA_SMALL_M=1"):
         runtime.run(7, [7])
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
