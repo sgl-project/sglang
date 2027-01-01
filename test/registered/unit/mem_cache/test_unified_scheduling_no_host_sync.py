@@ -11,7 +11,7 @@ import torch
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, cuda_sync_error
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
     build_unified_bundle,
@@ -28,20 +28,6 @@ CHAINS = {
         chain="tri", full_layer_ids=(0,), swa_layer_ids=(1,), state_layer_ids=(2,)
     ),
 }
-
-
-def _sync_error(fn):
-    """The RuntimeError torch raises if `fn` synchronizes, or None."""
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        fn()
-    except RuntimeError as exc:
-        return exc
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-        torch.cuda.synchronize()
-    return None
 
 
 def _cuda(values):
@@ -154,7 +140,7 @@ class TestUnifiedSchedulingNoHostSync(CustomTestCase):
         runs with every kernel loaded and the allocator's memory cached."""
         errors = {}
         for checked in (False, True):
-            check = _sync_error if checked else (lambda fn: fn())
+            check = cuda_sync_error if checked else (lambda fn: fn())
             errors["extend"] = check(step.extend)
             decode = step.decode_step()
             decoded = []
@@ -205,7 +191,7 @@ class TestUnifiedSchedulingNoHostSync(CustomTestCase):
         pool = allocator.state.pool
         with envs.SGLANG_INVARIANT_CHECK.override(int(InvariantCheckLevel.WARN)):
             pool.copy_from(src, dst)
-            self.assertIsNone(_sync_error(lambda: pool.copy_from(src, dst)))
+            self.assertIsNone(cuda_sync_error(lambda: pool.copy_from(src, dst)))
 
 
 class TestNoHostReadAfterAStreamWait(CustomTestCase):
@@ -425,7 +411,7 @@ class TestAReliefReadsNothing(CustomTestCase):
                 device="cuda",
             )
         ).token_to_kv_pool_allocator
-        owner, state = allocator.full_attn_allocator, allocator.mamba_allocator
+        owner = allocator.full_attn_allocator
         rows = allocator.alloc(owner.available_size())
         self.assertIsNotNone(rows)
         self.assertFalse(allocator.state_slots_fit(1))
@@ -445,9 +431,9 @@ class TestAReliefReadsNothing(CustomTestCase):
         packed = []
         real = band_module.Band.pack_on_device
 
-        def counting(band):
+        def counting(band, *args):
             packed.append(band.sub_pool_name)
-            real(band)
+            real(band, *args)
 
         error = None
         if armed:

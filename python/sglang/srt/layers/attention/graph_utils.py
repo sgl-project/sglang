@@ -71,10 +71,13 @@ def attention_input_scope(
     for name in (
         "q_rope",
         "topk_indices",
+        "output_gate",
         "rel_bias",
         "q_descale",
         "idx_q",
         "sdsa_index_q",
+        "mqa_index_q",
+        "mqa_index_weights",
         "mxfp8_norm_rope_positions",
         "mxfp8_norm_rope_temp_scale",
     ):
@@ -150,6 +153,7 @@ def _new_attention_output(
 # Per-row attention inputs beside Q, K and V that the tc-piecewise op schema
 # cannot carry. The padded paths narrow them with the rows they belong to.
 _PER_ROW_EXTRA_KWARGS = (
+    "output_gate",
     "rel_bias",
     "q_descale",
     "k_descale",
@@ -158,10 +162,21 @@ _PER_ROW_EXTRA_KWARGS = (
     "mxfp8_norm_rope_temp_scale",
     "sdsa_index_q",
     "sdsa_index_k",
+    "mqa_index_q",
+    "mqa_index_k",
+    "mqa_index_weights",
 )
 # The per-row inputs that follow K and V rather than the queries.
 _KEY_ROW_KWARGS = frozenset(
-    {"k_rope", "k_descale", "v_descale", "idx_k", "idx_v", "sdsa_index_k"}
+    {
+        "k_rope",
+        "k_descale",
+        "v_descale",
+        "idx_k",
+        "idx_v",
+        "sdsa_index_k",
+        "mqa_index_k",
+    }
 )
 
 

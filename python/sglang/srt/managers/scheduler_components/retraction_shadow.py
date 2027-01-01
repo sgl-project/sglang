@@ -3,14 +3,14 @@
 import argparse
 import json
 import logging
-from dataclasses import asdict, dataclass
+
+import msgspec
 
 logger = logging.getLogger(__name__)
 TRACE_MARKER = "decode_retraction_shadow "
 
 
-@dataclass(frozen=True)
-class Candidate:
+class Candidate(msgspec.Struct, frozen=True):
     index: int
     private_tokens: int
     avoided_tokens: int
@@ -34,8 +34,7 @@ def choose_candidate(candidates, deficit):
     )
 
 
-@dataclass(frozen=True)
-class PressureSnapshot:
+class PressureSnapshot(msgspec.Struct, frozen=True):
     free_tokens: int
     deficit: int
     candidates: list[Candidate]
@@ -44,7 +43,7 @@ class PressureSnapshot:
         proposed = choose_candidate(self.candidates, self.deficit)
         survivors = set(survivor_indices)
         actual = [c.index for c in self.candidates if c.index not in survivors]
-        record = asdict(self)
+        record = msgspec.to_builtins(self)
         record.update(
             proposed=proposed.index,
             actual=actual,
@@ -56,6 +55,7 @@ class PressureSnapshot:
 
 def capture_pressure(batch, keep_order):
     from sglang.srt.layers.cp.base import is_cp_sharded_padded
+    from sglang.srt.managers.req import RetractionAction
     from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
     from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
     from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -98,7 +98,7 @@ def capture_pressure(batch, keep_order):
             not kv.holds_kv
             or req.beam_group is not None
             or req.session is not None
-            or not req.resumable_by_reprefill
+            or req.reprefill_action() is not RetractionAction.KEEP_OUTPUT
             or protected % page_size
             or not 0 <= protected <= committed <= allocated
         ):

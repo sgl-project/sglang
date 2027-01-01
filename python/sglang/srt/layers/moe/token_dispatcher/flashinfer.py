@@ -73,6 +73,11 @@ class _WorkspaceNamespace(enum.IntEnum):
     SP_PREFILL = 2
 
 
+# On 4xB300 NVLink, the BF16 round trip saved time at 128 tokens per rank
+# but regressed at 256 with top-k 8.
+_SENTINEL_CAST_MAX_TOKENS = 128
+
+
 def _max_tokens_per_scattered_source(
     dp_global_num_tokens: list[int], attn_tp_size: int
 ) -> int:
@@ -185,11 +190,11 @@ class FlashinferDispatcher(BaseDispatcher):
             )
             else self.num_experts
         )
-        # TODO: Can other moe runners use payload_in_workspace too?
-        self.payload_in_workspace = (
-            self.runner_backend is not None
-            and self.runner_backend.is_flashinfer_cutlass()
+        is_cutlass = (
+            runner_backend is not None and runner_backend.is_flashinfer_cutlass()
         )
+        # TODO: Can other moe runners use payload_in_workspace too?
+        self.payload_in_workspace = is_cutlass
         self.dispatch_type = get_flashinfer_a2a_dispatch_type()
         if moe_runner_config is None:
             from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -201,6 +206,10 @@ class FlashinferDispatcher(BaseDispatcher):
                 hidden_size=hidden_size,
                 top_k=router_topk,
             )
+        # CUTLASS consumes FP32 weights directly unless it prescales the input.
+        self._keep_fp32_topk_weights = (
+            is_cutlass and not moe_runner_config.apply_router_weight_on_input
+        )
         self.prefill_dispatcher = StandardDispatcher(moe_runner_config)
 
         # FlashInfer sizes the workspace from the maximum dispatched tokens per
@@ -387,6 +396,7 @@ class FlashinferDispatcher(BaseDispatcher):
         # FlashInfer NVLinkOneSidedAlltoAll's expert-ID ABI is int32. This
         # dispatcher is only selected for moe_a2a_backend="flashinfer_nvlink_one_sided".
         topk_ids = topk_output.topk_ids.to(torch.int32)
+        orig_weights_dtype = topk_output.topk_weights.dtype
         topk_weights = topk_output.topk_weights
 
         if dispatch_type == FlashinferA2ADispatchType.NVFP4:
@@ -484,6 +494,15 @@ class FlashinferDispatcher(BaseDispatcher):
             f"x.shape[0]={x.shape[0]}: A2A recv buffer would overflow."
         )
 
+        # FlashInfer's sentinel path requires four-byte routing weights.
+        if (
+            orig_weights_dtype in (torch.bfloat16, torch.float16)
+            and x.dtype == torch.bfloat16
+            and x_sf is None
+            and 0 < runtime_max_tokens_per_rank <= _SENTINEL_CAST_MAX_TOKENS
+        ):
+            topk_weights = topk_weights.to(torch.float32)
+
         # The recv buffer has shape [ep_size * runtime_max_tokens_per_rank, ...],
         # so any rank below max leaves padding slots; FlashInfer sanitizes their
         # expert ids to MoEEpCommParams.invalid_expert_id so that downstream MoE
@@ -511,11 +530,18 @@ class FlashinferDispatcher(BaseDispatcher):
             moe_output = None
             if self.payload_in_workspace:
                 moe_output = self.active_moe_a2a.get_combine_input_buffer(output_dtype)
+            recv_weights = received.topk_weights
+            if (
+                not self._keep_fp32_topk_weights
+                and recv_weights is not None
+                and recv_weights.dtype != orig_weights_dtype
+            ):
+                recv_weights = recv_weights.to(orig_weights_dtype)
             return FlashinferDispatchOutput(
                 x,
                 x_sf,
                 StandardTopKOutput(
-                    received.topk_weights, received.topk_ids, topk_output.router_logits
+                    recv_weights, received.topk_ids, topk_output.router_logits
                 ),
                 moe_output,
                 output_dtype,

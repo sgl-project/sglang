@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.layers.attention.dsv4.hip_attn_block import attn_block_scope
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
 from sglang.srt.models import deepseek_v4_mhc as mhc
+from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as _hip_moe
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     _gfx95_dense_post_attention_norm,
     apply_attention_mhc,
@@ -130,6 +132,11 @@ class NonCudaDecoderMixin:
         super().refresh_mhc_norm_weight_cache()
         self.local_boundary = None
         self.next_boundary = None
+        self.__dict__.pop("_mega_closed_seam", None)
+
+    @cached_property
+    def _mega_closed_seam(self) -> bool:
+        return mhc.can_use_mega_closed_seam(self.attn_hc)
 
     @cached_property
     def _can_fuse_attn_mhc(self):
@@ -162,6 +169,10 @@ class NonCudaDecoderMixin:
 
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
+            if self._mega_closed_seam:
+                state = mhc.mega_closed_seam(
+                    hc=self.attn_hc, state=state, extend=local_boundary.extend
+                )
             residual = state.residual
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
@@ -317,7 +328,10 @@ class NonCudaDecoderMixin:
         else:
             x_quant = None
 
-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+        with (
+            self.self_attn.maybe_use_decode_attn_tp(forward_batch),
+            attn_block_scope(self.self_attn, hidden_states, forward_batch),
+        ):
             hidden_states = self.self_attn(
                 x=hidden_states,
                 positions=positions,
@@ -370,14 +384,17 @@ class NonCudaDecoderMixin:
                 and not prepared._use_tp_moe_gather
                 and not prepared._use_tp_attn_a2a_scatter
             )
-            hidden_states = self.mlp(
-                prepared.input,
-                forward_batch,
-                input_ids=prepared.input_ids,
-                input_ids_global=prepared.input_ids_global,
-                skip_shared_experts=prepared.do_shared_local,
-                return_moe_output=return_moe_output,
-            )
+            with _hip_moe.tp_router_sort_scope(
+                self.mlp, forward_batch, prepared.input.shape[0]
+            ):
+                hidden_states = self.mlp(
+                    prepared.input,
+                    forward_batch,
+                    input_ids=prepared.input_ids,
+                    input_ids_global=prepared.input_ids_global,
+                    skip_shared_experts=prepared.do_shared_local,
+                    return_moe_output=return_moe_output,
+                )
         prepared.input = None
         return prepared.return_output(hidden_states)
 

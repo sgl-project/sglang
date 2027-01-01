@@ -1,5 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Optional, Tuple, Union
 
 import torch
@@ -26,10 +28,10 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     SpatialParallelConv2d,
     SpatialParallelZeroPad2d,
     causal_conv3d_cat_pad,
-    chunk_height_for_parallel_decode,
     disable_spatial_parallel_decode,
     gather_and_trim_height,
-    gather_height_for_global_op,
+    gather_variable_height,
+    spatial_parallel_decode_disabled,
     split_for_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (
@@ -37,6 +39,9 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     can_install_spatial_shard_parallel_decode,
     has_decode_parallel_world,
     should_run_spatial_shard_parallel_decode,
+)
+from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
+    remap_official_wan_vae_state_key,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -433,35 +438,75 @@ class QwenImageAttentionBlock(nn.Module):
         self.to_qkv = nn.Conv2d(dim, dim * 3, 1)
         self.proj = nn.Conv2d(dim, dim, 1)
 
-    def forward(self, x):
-        if self.spatial_parallel:
-            x = gather_height_for_global_op(x).contiguous()
+    def forward(self, x, rows: tuple[int, int] | None = None):
+        spatial_parallel = (
+            self.spatial_parallel
+            and rows is None
+            and not spatial_parallel_decode_disabled()
+            and get_decode_parallel_world_size() > 1
+        )
+        if spatial_parallel:
+            x, heights = gather_variable_height(x)
+            x = x.contiguous()
+            rank = get_decode_parallel_rank()
+            rows = (sum(heights[:rank]), heights[rank])
+
         identity = x
         batch_size, channels, time, height, width = x.size()
+        if rows is not None:
+            first, out_height = rows
+            if out_height == 0:
+                mem_fmt = (
+                    torch.channels_last_3d
+                    if identity.stride(1) == 1
+                    else torch.contiguous_format
+                )
+                return identity[..., first:first, :].contiguous(memory_format=mem_fmt)
+        else:
+            first, out_height = 0, height
 
         x = x.permute(0, 2, 1, 3, 4).reshape(batch_size * time, channels, height, width)
         x = self.norm(x)
 
-        # compute query, key, value
-        qkv = self.to_qkv(x)
-        qkv = qkv.reshape(batch_size * time, 1, channels * 3, -1)
-        qkv = qkv.permute(0, 1, 3, 2).contiguous()
-        q, k, v = qkv.chunk(3, dim=-1)
-
-        # apply attention
-        x = F.scaled_dot_product_attention(q, k, v)
+        # compute query, key, value (global K/V; only local-height rows for Q)
+        if rows is not None:
+            identity = identity[..., first : first + out_height, :]
+            qkv = self.to_qkv(x)
+            del x
+            q = (
+                qkv[:, :channels, first : first + out_height, :]
+                .reshape(batch_size * time, 1, channels, -1)
+                .permute(0, 1, 3, 2)
+                .contiguous()
+            )
+            kv = (
+                qkv[:, channels:, :, :]
+                .reshape(batch_size * time, 1, channels * 2, -1)
+                .permute(0, 1, 3, 2)
+                .contiguous()
+            )
+            del qkv
+            k, v = kv.chunk(2, dim=-1)
+            x = F.scaled_dot_product_attention(q, k, v)
+            del q, kv, k, v
+        else:
+            qkv = self.to_qkv(x)
+            qkv = qkv.reshape(batch_size * time, 1, channels * 3, -1)
+            qkv = qkv.permute(0, 1, 3, 2).contiguous()
+            q, k, v = qkv.chunk(3, dim=-1)
+            x = F.scaled_dot_product_attention(q, k, v)
 
         x = (
             x.squeeze(1)
             .permute(0, 2, 1)
-            .reshape(batch_size * time, channels, height, width)
+            .reshape(batch_size * time, channels, out_height, width)
         )
 
         # output projection
         x = self.proj(x)
 
         # Reshape back: [(b*t), c, h, w] -> [b, c, t, h, w]
-        x = x.view(batch_size, time, channels, height, width)
+        x = x.view(batch_size, time, channels, out_height, width)
         x = x.permute(0, 2, 1, 3, 4)
 
         gate = getattr(self, "_sgl_gate", None)
@@ -474,8 +519,13 @@ class QwenImageAttentionBlock(nn.Module):
             x = identity + x
         else:
             x = x + identity
-        if self.spatial_parallel:
-            x = chunk_height_for_parallel_decode(x)
+        if spatial_parallel:
+            mem_fmt = (
+                torch.channels_last_3d
+                if identity.stride(1) == 1
+                else torch.contiguous_format
+            )
+            x = x.contiguous(memory_format=mem_fmt)
         return x
 
 
@@ -876,6 +926,9 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
     for all models (such as downloading or saving).
     """
 
+    # Single-file checkpoints (e.g. ComfyUI VAEs) keep the original Wan key layout.
+    checkpoint_key_mapper = staticmethod(remap_official_wan_vae_state_key)
+
     # fmt: off
     def __init__(
         self,
@@ -1009,28 +1062,36 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         self._enc_conv_idx = [0]
         self._enc_feat_map = [None] * self._enc_conv_num
 
+    @contextmanager
+    def _fresh_feature_cache(self) -> Iterator[None]:
+        """Run on empty causal caches and empty them again, also on error."""
+        self.clear_cache()
+        try:
+            yield
+        finally:
+            self.clear_cache()
+
     def _encode(self, x: torch.Tensor):
         _, _, num_frame, height, width = x.shape
 
         if self.use_tiling and (width > self.tile_sample_min_width or height > self.tile_sample_min_height):
             return self.tiled_encode(x)
 
-        self.clear_cache()
         iter_ = 1 + (num_frame - 1) // 4
-        for i in range(iter_):
-            self._enc_conv_idx = [0]
-            if i == 0:
-                out = self.encoder(x[:, :, :1, :, :], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-            else:
-                out_ = self.encoder(
-                    x[:, :, 1 + 4 * (i - 1): 1 + 4 * i, :, :],
-                    feat_cache=self._enc_feat_map,
-                    feat_idx=self._enc_conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
+        with self._fresh_feature_cache():
+            for i in range(iter_):
+                self._enc_conv_idx = [0]
+                if i == 0:
+                    out = self.encoder(x[:, :, :1, :, :], feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+                else:
+                    out_ = self.encoder(
+                        x[:, :, 1 + 4 * (i - 1): 1 + 4 * i, :, :],
+                        feat_cache=self._enc_feat_map,
+                        feat_idx=self._enc_conv_idx,
+                    )
+                    out = torch.cat([out, out_], 2)
 
-        enc = self.quant_conv(out)
-        self.clear_cache()
+            enc = self.quant_conv(out)
         return enc
 
     @cached_vae_encode
@@ -1093,25 +1154,24 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
         if self.use_tiling and (width > tile_latent_min_width or height > tile_latent_min_height):
             return self.tiled_decode(z).sample
 
-        self.clear_cache()
-        x = self.post_quant_conv(z)
-        for i in range(num_frame):
-            self._conv_idx = [0]
-            if i == 0:
-                out = self.decoder(
-                    x[:, :, i : i + 1, :, :],
-                    feat_cache=self._feat_map,
-                    feat_idx=self._conv_idx,
-                )
-            else:
-                out_ = self.decoder(
-                    x[:, :, i : i + 1, :, :],
-                    feat_cache=self._feat_map,
-                    feat_idx=self._conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
-        out = torch.clamp(out, min=-1.0, max=1.0)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            x = self.post_quant_conv(z)
+            for i in range(num_frame):
+                self._conv_idx = [0]
+                if i == 0:
+                    out = self.decoder(
+                        x[:, :, i : i + 1, :, :],
+                        feat_cache=self._feat_map,
+                        feat_idx=self._conv_idx,
+                    )
+                else:
+                    out_ = self.decoder(
+                        x[:, :, i : i + 1, :, :],
+                        feat_cache=self._feat_map,
+                        feat_idx=self._conv_idx,
+                    )
+                    out = torch.cat([out, out_], 2)
+            out = torch.clamp(out, min=-1.0, max=1.0)
         return out
 
     def decode(self, z: torch.Tensor, return_dict: bool = True) -> Union[DecoderOutput, torch.Tensor]:
@@ -1193,31 +1253,31 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
 
         # Split x into overlapping tiles and encode them separately.
         # The tiles have an overlap to avoid seams between tiles.
-        rows = []
-        for i in range(0, height, self.tile_sample_stride_height):
-            row = []
-            for j in range(0, width, self.tile_sample_stride_width):
-                self.clear_cache()
-                time = []
-                frame_range = 1 + (num_frames - 1) // 4
-                for k in range(frame_range):
-                    self._enc_conv_idx = [0]
-                    if k == 0:
-                        tile = x[:, :, :1, i: i + self.tile_sample_min_height, j: j + self.tile_sample_min_width]
-                    else:
-                        tile = x[
-                            :,
-                            :,
-                            1 + 4 * (k - 1): 1 + 4 * k,
-                            i: i + self.tile_sample_min_height,
-                            j: j + self.tile_sample_min_width,
-                        ]
-                    tile = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-                    tile = self.quant_conv(tile)
-                    time.append(tile)
-                row.append(torch.cat(time, dim=2))
-            rows.append(row)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            rows = []
+            for i in range(0, height, self.tile_sample_stride_height):
+                row = []
+                for j in range(0, width, self.tile_sample_stride_width):
+                    self.clear_cache()
+                    time = []
+                    frame_range = 1 + (num_frames - 1) // 4
+                    for k in range(frame_range):
+                        self._enc_conv_idx = [0]
+                        if k == 0:
+                            tile = x[:, :, :1, i: i + self.tile_sample_min_height, j: j + self.tile_sample_min_width]
+                        else:
+                            tile = x[
+                                :,
+                                :,
+                                1 + 4 * (k - 1): 1 + 4 * k,
+                                i: i + self.tile_sample_min_height,
+                                j: j + self.tile_sample_min_width,
+                            ]
+                        tile = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+                        tile = self.quant_conv(tile)
+                        time.append(tile)
+                    row.append(torch.cat(time, dim=2))
+                rows.append(row)
 
         result_rows = []
         for i, row in enumerate(rows):
@@ -1263,21 +1323,21 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
 
         # Split z into overlapping tiles and decode them separately.
         # The tiles have an overlap to avoid seams between tiles.
-        rows = []
-        for i in range(0, height, tile_latent_stride_height):
-            row = []
-            for j in range(0, width, tile_latent_stride_width):
-                self.clear_cache()
-                time = []
-                for k in range(num_frames):
-                    self._conv_idx = [0]
-                    tile = z[:, :, k: k + 1, i: i + tile_latent_min_height, j: j + tile_latent_min_width]
-                    tile = self.post_quant_conv(tile)
-                    decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
-                    time.append(decoded)
-                row.append(torch.cat(time, dim=2))
-            rows.append(row)
-        self.clear_cache()
+        with self._fresh_feature_cache():
+            rows = []
+            for i in range(0, height, tile_latent_stride_height):
+                row = []
+                for j in range(0, width, tile_latent_stride_width):
+                    self.clear_cache()
+                    time = []
+                    for k in range(num_frames):
+                        self._conv_idx = [0]
+                        tile = z[:, :, k: k + 1, i: i + tile_latent_min_height, j: j + tile_latent_min_width]
+                        tile = self.post_quant_conv(tile)
+                        decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
+                        time.append(decoded)
+                    row.append(torch.cat(time, dim=2))
+                rows.append(row)
 
         result_rows = []
         for i, row in enumerate(rows):
