@@ -44,6 +44,7 @@ PIPELINES_BY_MODULE = {
     "motubrain2": ["Motubrain2Pipeline"],
     "mova_pipeline": ["MOVA", "MOVAPipeline"],
     "nomas_pipeline": ["NomasPipeline"],
+    "ovis_image": ["OvisImagePipeline"],
     "pi05": ["Pi05Pipeline"],
     "praxis": ["PraxisPipeline"],
     "qwen_image": ["QwenImagePipeline", "QwenImageEditPipeline", "QwenImageEditPlusPipeline", "QwenImageLayeredPipeline"],
