@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_utils,
 )
@@ -20,7 +21,6 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     _map_tensors,
     _signature_kwargs,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.layers.attention import (
     DynamicVarlenMaskMeta,
     build_varlen_mask_meta,
@@ -1529,6 +1529,8 @@ class TestBCGWeightChangeAfterCapture(unittest.TestCase):
         self.worker.metrics = None
         self.worker.pipeline = MagicMock(spec=LoRAPipeline)
         self.worker.pipeline.stages = [stage]
+        # this stub has no server args to build a residency manager from
+        self.worker._ensure_host_pin_budget = lambda: None
 
     def _assert_runs_eager(self):
         self.assertEqual(self.runner.entries, {})

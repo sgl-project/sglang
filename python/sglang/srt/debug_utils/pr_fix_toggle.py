@@ -9,7 +9,7 @@ from sglang.srt.environ import envs
 
 _PR_REVERT_YAML_25015 = """
 patches:
-  - target: sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker.draft_forward
+  - target: sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.draft_forward
     edits:
       - match: |
           forward_batch.out_cache_loc = out_cache_loc[i]
@@ -32,6 +32,13 @@ patches:
           forward_batch.positions.add_(1)
         replacement: |
           draft_probs_list.append(probs)
+      - match: |
+          topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+          forward_batch.positions.add_(1)
+          if draft_tokens_topk1 is not None:
+        replacement: |
+          topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+          if draft_tokens_topk1 is not None:
       - match: |
           topk_p = torch.ones_like(topk_index, dtype=torch.float32)
           forward_batch.positions.add_(1)

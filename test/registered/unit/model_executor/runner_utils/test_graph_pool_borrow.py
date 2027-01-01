@@ -265,7 +265,6 @@ class TestGraphPoolBorrow(CustomTestCase):
 
         processor = InputLogprobProcessor(vocab_size=4096)
         processor.enable_fast_input_logprobs = False
-        processor.enable_logprobs_chunk = True
         with (
             envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(True),
             patch.object(pool, "get_global_graph_memory_pool", return_value=handle),
@@ -383,7 +382,6 @@ class TestGraphPoolBorrow(CustomTestCase):
         )
         processor = InputLogprobProcessor(vocab_size=vocab)
         processor.enable_fast_input_logprobs = False
-        processor.enable_logprobs_chunk = True
         processor.logprobs_chunk_size = rows
 
         def run_with_pool_run_of(nbytes, disabled, lm_head=None):
@@ -849,6 +847,7 @@ class TestGraphPoolBorrow(CustomTestCase):
                 max_running_requests=2,
                 max_decode_logits_rows=lambda: 8,
                 sampling_prewarm_result=None,
+                graph_shared_output=None,
             ),
             model_config=SimpleNamespace(vocab_size=32),
         )

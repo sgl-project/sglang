@@ -239,7 +239,7 @@ export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=0
 export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=4096
 export DEEPEP_NORMAL_LONG_SEQ_ROUND=10
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -292,7 +292,7 @@ export DEEPEP_NORMAL_LONG_SEQ_ROUND=10
 export GLOO_SOCKET_IFNAME=<network-interface>
 export HCCL_SOCKET_IFNAME=<network-interface>
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --disaggregation-mode prefill \
     --host <prefill-node-ip> \
@@ -339,7 +339,7 @@ export HCCL_SOCKET_IFNAME=<network-interface>
 export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path "$MODEL_PATH" \
     --disaggregation-mode decode \
     --host <decode-node-ip> \
