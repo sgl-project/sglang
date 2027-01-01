@@ -10,7 +10,14 @@ from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
 from sglang.srt.runtime_context import get_schedule
 
 
-def pack_decision_prompts(prompts, max_tokens, shared_prefix):
+def pack_decision_prompts(
+    prompts,
+    max_tokens,
+    shared_prefix,
+    *,
+    candidate_counts=None,
+    max_candidates_per_read=0,
+):
     if not prompts:
         raise ValueError("At least one question prompt is required")
     if any(not prompt for prompt in prompts):
@@ -27,11 +34,21 @@ def pack_decision_prompts(prompts, max_tokens, shared_prefix):
             "packed Decision prompts must share the exact state-end boundary"
         )
     groups, ids, indices, lengths = [], list(prompts[0][:shared]), [], []
-    for i, prompt in enumerate(prompts):
+    if candidate_counts is None:
+        candidate_counts = [0] * len(prompts)
+    candidates = 0
+    for i, (prompt, count) in enumerate(zip(prompts, candidate_counts, strict=True)):
+        if count > max_candidates_per_read:
+            raise ValueError("A question exceeds max_candidates_per_read")
         tail = prompt[shared:]
-        if indices and len(ids) + len(tail) > max_tokens:
+        if indices and (
+            len(ids) + len(tail) > max_tokens
+            or candidates + count > max_candidates_per_read
+        ):
             groups.append((ids, [shared, *lengths], indices))
             ids, indices, lengths = list(prompt[:shared]), [], []
+            candidates = 0
+        candidates += count
         ids.extend(tail)
         lengths.append(len(tail))
         indices.append(i)
@@ -50,7 +67,14 @@ async def score_packed_decisions(
         ),
     )
     scores, logprobs, prompt_tokens = [None] * len(prompts), [None] * len(prompts), 0
-    for ids, layout, indices in pack_decision_prompts(prompts, limit, shared_prefix):
+    # The checkpoint counts options per question, even when label IDs repeat.
+    for ids, layout, indices in pack_decision_prompts(
+        prompts,
+        limit,
+        shared_prefix,
+        candidate_counts=map(len, label_ids),
+        max_candidates_per_read=encoder.metadata["max_candidates_per_read"],
+    ):
         labels = sorted({token for i in indices for token in label_ids[i]})
         end, slots = layout[0], []
         for length in layout[1:]:

@@ -32,6 +32,42 @@ FIGURE_ONE = "<Figure 1>"
 _REFERENCE_HINT = f"The first frame refers to {FIGURE_ONE}"
 
 
+def make_rank_error_payload(
+    exc: BaseException, *, rank: int | None = None
+) -> dict[str, object]:
+    """Serialize a rank-local failure with OOM classification for cross-rank abort."""
+    from sglang.multimodal_gen.runtime.utils.device_errors import (
+        is_out_of_memory_error,
+    )
+
+    prefix = f"rank {rank}: " if rank is not None else ""
+    return {"error": f"{prefix}{exc}", "oom": is_out_of_memory_error(exc)}
+
+
+def raise_rank_error_payload(payload: dict[str, object], *, context: str) -> None:
+    """Re-raise a broadcast rank failure preserving OOM fatality."""
+    message = f"{context}: {payload['error']}"
+    if payload.get("oom"):
+        raise torch.OutOfMemoryError(message)
+    raise RuntimeError(message)
+
+
+def broadcast_rank0_tensor_dict(group, compute, *, context: str):
+    """Run ``compute`` on rank 0, broadcast the result, and propagate errors/OOMs."""
+    payload = None
+    if group.rank_in_group == 0:
+        try:
+            payload = compute()
+        except Exception as exc:
+            if group.world_size > 1:
+                group.broadcast_tensor_dict(make_rank_error_payload(exc))
+            raise
+    payload = group.broadcast_tensor_dict(payload)
+    if isinstance(payload, dict) and "error" in payload:
+        raise_rank_error_payload(payload, context=context)
+    return payload
+
+
 def resize_pad(image: Image.Image, *, height: int, width: int) -> Image.Image:
     """Letterbox, never crop: the image conditions the whole clip rather than becoming a frame of it."""
     source_w, source_h = image.size
@@ -180,16 +216,33 @@ class Magi2TextEncodingStage(PipelineStage):
         device = get_local_torch_device()
 
         embeds: list[torch.Tensor] | None = None
+        err_payload: dict[str, object] | None = None
         if is_src:
-            embeds = self._encode(prompts, device=device)
+            try:
+                embeds = self._encode(prompts, device=device)
+            except Exception as exc:
+                if sp_group.world_size == 1:
+                    raise
+                err_payload = make_rank_error_payload(exc)
 
         if sp_group.world_size == 1:
+            assert embeds is not None
             return embeds
 
         # Shapes travel first: branches are trimmed, so ranks cannot infer them.
         meta = sp_group.broadcast_object(
-            [(tuple(e.shape), e.dtype) for e in embeds] if is_src else None
+            err_payload
+            if err_payload is not None
+            else (
+                [(tuple(e.shape), e.dtype) for e in embeds]
+                if is_src and embeds is not None
+                else None
+            )
         )
+        if isinstance(meta, dict) and "error" in meta:
+            raise_rank_error_payload(
+                meta, context="MAGI-2 text encoding failed on rank 0"
+            )
         if not is_src:
             embeds = [
                 torch.empty(shape, dtype=dtype, device=device) for shape, dtype in meta
@@ -343,7 +396,8 @@ def _condition_images(batch: Req) -> list[Image.Image]:
         if isinstance(candidate, Image.Image):
             images.append(candidate)
         elif isinstance(candidate, str):
-            images.append(Image.open(candidate))
+            with Image.open(candidate) as img:
+                images.append(img.convert("RGB"))
         else:
             raise TypeError(
                 "MAGI-2 needs conditioning images as paths or PIL images, not "

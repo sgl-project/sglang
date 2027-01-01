@@ -33,12 +33,19 @@ def _jit_k_indexer_norm_rope_module(
 
 @cache_once
 def _jit_k_indexer_norm_rope_store_module(
-    dtype: torch.dtype, page_size: int, hadamard: bool, neox_style: bool
+    dtype: torch.dtype,
+    page_size: int,
+    hadamard: bool,
+    neox_style: bool,
+    pow2_scale: bool,
 ):
-    args = make_cpp_args(dtype, is_arch_support_pdl(), page_size, hadamard, neox_style)
+    args = make_cpp_args(
+        dtype, is_arch_support_pdl(), page_size, hadamard, neox_style, False, pow2_scale
+    )
     return load_jit(
         f"dpsk_v32_k_indexer_norm_rope_store_p{page_size}"
-        + _rope_suffix(hadamard, neox_style),
+        + _rope_suffix(hadamard, neox_style)
+        + ("_pow2" if pow2_scale else ""),
         *args,
         cuda_files=[_CUDA_FILE],
         cuda_wrappers=[
@@ -88,16 +95,18 @@ def fused_k_indexer_norm_rope_store(
     *,
     hadamard: bool = False,
     neox_style: bool = False,
+    pow2_scale: bool = False,
 ) -> None:
     """Indexer K + fused store: LayerNorm + RoPE on leading dims (+ Hadamard) +
     fp8 act-quant + paged index-k cache write, in one launch. CUDA only.
 
     ``cache`` is (num_pages, 132 * page_size) uint8 with one row per page; its
-    rows may be strided, and the kernel follows ``cache.stride(0)``."""
+    rows may be strided, and the kernel follows ``cache.stride(0)``. With
+    ``pow2_scale`` the fp32 scale is rounded up to a power of two."""
     if not out_cache_loc.is_contiguous():
         out_cache_loc = out_cache_loc.contiguous()
     module = _jit_k_indexer_norm_rope_store_module(
-        k_input.dtype, page_size, hadamard, neox_style
+        k_input.dtype, page_size, hadamard, neox_style, pow2_scale
     )
     module.forward(
         k_input,
@@ -107,5 +116,50 @@ def fused_k_indexer_norm_rope_store(
         bias,
         cos_sin_cache,
         positions,
+        float(eps),
+    )
+
+
+@cache_once
+def _jit_k_indexer_norm_store_module(
+    dtype: torch.dtype, page_size: int, hadamard: bool
+):
+    neox_style, skip_rope = False, True
+    args = make_cpp_args(
+        dtype, is_arch_support_pdl(), page_size, hadamard, neox_style, skip_rope
+    )
+    return load_jit(
+        f"dpsk_v32_k_indexer_norm_store_p{page_size}"
+        + ("_hadamard" if hadamard else ""),
+        *args,
+        cuda_files=[_CUDA_FILE],
+        cuda_wrappers=[
+            ("forward", f"FusedKIndexerNormRopeStoreKernel<{args}>::forward_nope"),
+        ],
+    )
+
+
+def fused_k_indexer_norm_store(
+    k_input: torch.Tensor,
+    cache: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float,
+    page_size: int,
+    *,
+    hadamard: bool = False,
+) -> None:
+    """NoPE Indexer K + fused store: LayerNorm (+ Hadamard) + fp8 act-quant +
+    paged index-k cache write, in one launch. CUDA only."""
+    if not out_cache_loc.is_contiguous():
+        out_cache_loc = out_cache_loc.contiguous()
+    module = _jit_k_indexer_norm_store_module(k_input.dtype, page_size, hadamard)
+    module.forward(
+        k_input,
+        cache,
+        out_cache_loc,
+        weight,
+        bias,
         float(eps),
     )

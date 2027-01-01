@@ -27,10 +27,16 @@ class _PackedFA4Call(msgspec.Struct):
     query_start: int
     query_end: int
     query_ptr: torch.Tensor
-    key_ptr: torch.Tensor
+    key_ptr: torch.Tensor | None
     key_rows: torch.Tensor
     max_query_length: int
     max_key_length: int
+    page_table: torch.Tensor | None = None
+    seqused_k: torch.Tensor | None = None
+
+
+# Match the FA4 KV tile so paged reads can use TMA.
+_FA4_PAGE_SIZE = 128
 
 
 def _expand_ranges(ranges, size, *, dtype, device):
@@ -166,6 +172,59 @@ class PackedDecisionAttention:
             return padded
         return out
 
+    def _shared_fa4_call(self, query_ptr, key_ptr, max_rows, layer):
+        # Each state is followed by its questions. Only complete state pages
+        # can be shared: a partial page must end with that question's own KV.
+        page = _FA4_PAGE_SIZE
+        # Keep the dense kernel for deterministic reads and other head sizes
+        # (in particular, SM100 HD256 does not support seqused_k).
+        if self.deterministic or layer.head_dim != 128 or layer.v_head_dim != 128:
+            return None
+        # Only switch when staging, including padding, is at least halved.
+        row_limit = min(max_rows, key_ptr[-1] // 2)
+        if query_ptr[-1] > row_limit:
+            return None
+        q_lens = [b - a for a, b in zip(query_ptr, query_ptr[1:])]
+        k_lens = [b - a for a, b in zip(key_ptr, key_ptr[1:])]
+        width = (max(k_lens) + page - 1) // page
+        # Avoid a large rectangular table for very skewed batches.
+        if width * len(k_lens) > key_ptr[-1]:
+            return None
+
+        rows = []
+        table = []
+        state_page = next_page = 0
+        for start, q_len, k_len in zip(key_ptr, q_lens, k_lens):
+            shared = k_len - q_len
+            if shared == 0:
+                state_page = next_page
+            reuse = shared // page
+            count = (k_len + page - 1) // page
+            end_page = next_page + count - reuse
+            if end_page * page > row_limit:
+                return None
+            pages = list(range(state_page, state_page + reuse))
+            pages.extend(range(next_page, end_page))
+            table.append(pages + [0] * (width - count))
+            next_page = end_page
+            rows.append(self.kv_indices[start + reuse * page : start + k_len])
+            if padding := -k_len % page:
+                # seqused_k masks padding. Keep every gather index in bounds.
+                rows.append(self.kv_indices[:1].expand(padding))
+
+        device = self.kv_indices.device
+        return _PackedFA4Call(
+            query_start=0,
+            query_end=query_ptr[-1],
+            query_ptr=self.query_ptr_cpu.to(device),
+            key_ptr=None,
+            key_rows=torch.cat(rows),
+            max_query_length=max(q_lens),
+            max_key_length=max(k_lens),
+            page_table=torch.tensor(table, dtype=torch.int32, device=device),
+            seqused_k=torch.tensor(k_lens, dtype=torch.int32, device=device),
+        )
+
     def _plan_fa4(self, k, v, layer):
         query_ptr = self.query_ptr_cpu.tolist()
         key_ptr = self.key_ptr_cpu.tolist()
@@ -176,34 +235,11 @@ class PackedDecisionAttention:
         # Limit state duplication when a request has many questions.
         # One sequence must keep all its keys together.
         max_rows = max(1, envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get() // row_bytes)
-        groups = []
-        first = 0
-        for end in range(1, len(key_ptr)):
-            if end > first + 1 and key_ptr[end] - key_ptr[first] > max_rows:
-                groups.append((first, end - 1))
-                first = end - 1
-        groups.append((first, len(key_ptr) - 1))
-        self.fa4_calls = []
-        for first, end in groups:
-            self.fa4_calls.append(
-                _PackedFA4Call(
-                    query_start=query_ptr[first],
-                    query_end=query_ptr[end],
-                    query_ptr=(
-                        self.query_ptr_cpu[first : end + 1] - query_ptr[first]
-                    ).to(k.device),
-                    key_ptr=(self.key_ptr_cpu[first : end + 1] - key_ptr[first]).to(
-                        k.device
-                    ),
-                    key_rows=self.kv_indices[key_ptr[first] : key_ptr[end]],
-                    max_query_length=max(
-                        query_ptr[i + 1] - query_ptr[i] for i in range(first, end)
-                    ),
-                    max_key_length=max(
-                        key_ptr[i + 1] - key_ptr[i] for i in range(first, end)
-                    ),
-                )
-            )
+        shared = self._shared_fa4_call(query_ptr, key_ptr, max_rows, layer)
+        if shared is not None:
+            self.fa4_calls = [shared]
+        else:
+            self.fa4_calls = self._group_fa4_calls(query_ptr, key_ptr, max_rows)
         rows = max(call.key_rows.numel() for call in self.fa4_calls)
         if self.fa4_keys is None or self.fa4_keys.shape[0] < rows:
             self.fa4_keys = torch.empty(
@@ -221,6 +257,38 @@ class PackedDecisionAttention:
                 device=v.device,
             )
         self.needs_plan = False
+
+    def _group_fa4_calls(self, query_ptr, key_ptr, max_rows):
+        device = self.kv_indices.device
+        groups = []
+        first = 0
+        for end in range(1, len(key_ptr)):
+            if end > first + 1 and key_ptr[end] - key_ptr[first] > max_rows:
+                groups.append((first, end - 1))
+                first = end - 1
+        groups.append((first, len(key_ptr) - 1))
+        calls = []
+        for first, end in groups:
+            calls.append(
+                _PackedFA4Call(
+                    query_start=query_ptr[first],
+                    query_end=query_ptr[end],
+                    query_ptr=(
+                        self.query_ptr_cpu[first : end + 1] - query_ptr[first]
+                    ).to(device),
+                    key_ptr=(self.key_ptr_cpu[first : end + 1] - key_ptr[first]).to(
+                        device
+                    ),
+                    key_rows=self.kv_indices[key_ptr[first] : key_ptr[end]],
+                    max_query_length=max(
+                        query_ptr[i + 1] - query_ptr[i] for i in range(first, end)
+                    ),
+                    max_key_length=max(
+                        key_ptr[i + 1] - key_ptr[i] for i in range(first, end)
+                    ),
+                )
+            )
+        return calls
 
     def _run_fa4(self, q, k, v, layer):
         if self.fa4_kernel is None:
@@ -247,6 +315,9 @@ class PackedDecisionAttention:
             kk, vv = self.fa4_keys[:rows], self.fa4_values[:rows]
             torch.index_select(keys, 0, call.key_rows, out=kk)
             torch.index_select(values, 0, call.key_rows, out=vv)
+            if call.page_table is not None:
+                kk = kk.unflatten(0, (-1, _FA4_PAGE_SIZE))
+                vv = vv.unflatten(0, (-1, _FA4_PAGE_SIZE))
             self.fa4_kernel(
                 q=query[call.query_start : call.query_end],
                 k=kk,
@@ -254,6 +325,8 @@ class PackedDecisionAttention:
                 out=output[call.query_start : call.query_end],
                 cu_seqlens_q=call.query_ptr,
                 cu_seqlens_k=call.key_ptr,
+                page_table=call.page_table,
+                seqused_k=call.seqused_k,
                 max_seqlen_q=call.max_query_length,
                 max_seqlen_k=call.max_key_length,
                 softmax_scale=layer.scaling,

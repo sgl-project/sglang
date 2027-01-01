@@ -229,7 +229,7 @@ fi
 if [[ -z "${ENABLE_CACHE_HOST:-}" ]]; then
   RUNNER_NAME_LOWER="${RUNNER_NAME:-}"
   RUNNER_NAME_LOWER="${RUNNER_NAME_LOWER,,}"
-  if [[ "${RUNNER_NAME_LOWER}" == *300* || "${RUNNER_NAME_LOWER}" == *35x* ]]; then
+  if [[ "${RUNNER_NAME_LOWER}" == *300* || "${RUNNER_NAME_LOWER}" == *325* || "${RUNNER_NAME_LOWER}" == *35x* ]]; then
     ENABLE_CACHE_HOST="1"
   else
     ENABLE_CACHE_HOST="0"
