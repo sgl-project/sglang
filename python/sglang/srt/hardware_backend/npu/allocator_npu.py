@@ -8,6 +8,7 @@ from sglang.srt.mem_cache.allocator import (
     PagedTokenToKVPoolAllocator,
     alloc_extend_naive,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.utils.triton_utils import next_power_of_2
 
@@ -32,6 +33,15 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     ):
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.roundup = page_size - 1
+        # Only fused target pools receive a budget during KV pool construction.
+        plan = getattr(kvcache, "sparse_kv_budget_plan", None)
+        self._shared_decode_pool = plan is not None and plan.shared_decode_pool
+
+    def prealloc_ceiling_fits(self, demand: KVDemand) -> bool | None:
+        if not self._shared_decode_pool:
+            return super().prealloc_ceiling_fits(demand)
+        # The Indexer K backing store includes a dummy page outside the allocator.
+        return demand.full_tokens <= self.num_pages * self.page_size
 
     def alloc_extend(
         self,

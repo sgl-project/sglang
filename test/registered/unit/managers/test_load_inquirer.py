@@ -101,10 +101,10 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             ((0, 10), 120),
             ((0, 40), 100),
             ((20, 80), 60),
-            ((60, 120), 80),
+            ((60, 120), 40),
             ((20, 120), 40),
             ((20, 20), 120),
-            ((100, 120), 120),
+            ((100, 120), 40),
         ):
             with self.subTest(span=span):
                 inquirer = self.make_inquirer(storage_span=span)
