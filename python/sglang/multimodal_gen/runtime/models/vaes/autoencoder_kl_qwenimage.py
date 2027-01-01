@@ -1328,13 +1328,17 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
             for i in range(0, height, tile_latent_stride_height):
                 row = []
                 for j in range(0, width, tile_latent_stride_width):
+                    tile = z[..., i: i + tile_latent_min_height, j: j + tile_latent_min_width]
+                    if num_frames == 1:
+                        row.append(self.decoder(self.post_quant_conv(tile)))
+                        continue
+
                     self.clear_cache()
                     time = []
                     for k in range(num_frames):
                         self._conv_idx = [0]
-                        tile = z[:, :, k: k + 1, i: i + tile_latent_min_height, j: j + tile_latent_min_width]
-                        tile = self.post_quant_conv(tile)
-                        decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
+                        frame = self.post_quant_conv(tile[:, :, k: k + 1])
+                        decoded = self.decoder(frame, feat_cache=self._feat_map, feat_idx=self._conv_idx)
                         time.append(decoded)
                     row.append(torch.cat(time, dim=2))
                 rows.append(row)

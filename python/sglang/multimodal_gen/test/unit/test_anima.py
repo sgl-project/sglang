@@ -143,7 +143,6 @@ def test_rope_matches_cosmos(height, width):
 
 def test_latents_and_conditioning_preserve_sample_batch():
     config = AnimaPipelineConfig()
-    assert not config.vae_tiling
     config.vae_config.post_init()
     batch = SimpleNamespace(
         height=512,

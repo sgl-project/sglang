@@ -14,7 +14,6 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.anima import AnimaPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
@@ -185,7 +184,7 @@ def _should_use_channels_last_3d(
         return False
 
     pipeline_config = server_args.pipeline_config
-    if isinstance(pipeline_config, (QwenImagePipelineConfig, AnimaPipelineConfig)):
+    if isinstance(pipeline_config, QwenImagePipelineConfig):
         return True
     # Wan's spatial-parallel decode exchanges halos in either layout
     if isinstance(pipeline_config, (WanT2V480PConfig, Cosmos3Config)):

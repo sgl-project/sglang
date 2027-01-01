@@ -28,8 +28,6 @@ class AnimaPipelineConfig(ImagePipelineConfig):
     should_use_guidance: bool = False
     enable_autocast: bool = False
     vae_precision: str = "bf16"
-    # Keep spatial attention global unless the decoder needs to tile for memory.
-    vae_tiling: bool = False
 
     def tokenize_prompt(self, prompt, tokenizer, tok_kwargs):
         if not 1 <= tok_kwargs.get("max_length", 512) <= 4096:
