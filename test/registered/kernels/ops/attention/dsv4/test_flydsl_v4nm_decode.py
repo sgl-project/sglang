@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -529,8 +530,7 @@ def _aiter_v4_decode():
 
 
 def test_runtime_source_selection():
-    """runtime prefers aiter's copy, falls back to the in-tree one; the env knobs
-    force one copy or turn FlyDSL off."""
+    """Prefer AITER, honor an explicit source, and fall back to ASM without FlyDSL."""
     from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import runtime
     from sglang.srt.environ import envs
 
@@ -546,8 +546,7 @@ def test_runtime_source_selection():
             with envs.SGLANG_DSV4_FLYDSL_DECODE_SOURCE.override(source):
                 assert runtime._flydsl_v4_decode() is fly, source
         runtime._flydsl_v4_decode.cache_clear()
-        with envs.SGLANG_DSV4_FLYDSL_DECODE.override(False):
-            assert runtime._flydsl_v4_decode() is None
+        with patch.object(runtime, "_flydsl_v4_decode", return_value=None):
             assert not runtime.flydsl_decode_supported(16)
     finally:
         runtime._flydsl_v4_decode.cache_clear()

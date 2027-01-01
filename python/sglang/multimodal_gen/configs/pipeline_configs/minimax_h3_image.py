@@ -62,7 +62,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     # The image decoder runs with BF16 weights under BF16 autocast.
     vae_decode_precision: str = "bf16"
     vae_sp: bool = False
-    supports_auto_residency: bool = False
+    supports_auto_residency: bool = True
     output_audio_sample_rate: int | None = None
     output_audio_channels: int | None = None
     output_av_drift_tolerance_s: float | None = None
@@ -91,6 +91,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         # nothing for CFG parallelism, so with no other
         # parallel flag `--num-gpus N` runs Ulysses N over the packed sequence.
         return ModelDeploymentConfig(
+            dit_layerwise_fallback_on_overflow=True,
             auto_auxiliary_layerwise_offload=False,
             # H200 keeps headroom even with AdaLN weights resident. GB10 uses
             # online AdaLN to fit native 4K in its shared pool; validation below
@@ -129,11 +130,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         cached = self.__dict__.get("_release_metadata_cache")
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model_index,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
             MiniMaxH3ReleaseMetadata,
-        )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-            maybe_download_model_index,
         )
 
         metadata = MiniMaxH3ReleaseMetadata.from_model_index(
@@ -160,11 +161,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         if cached is not None and cached[0] == self.model_path:
             return cached[1]
         from sglang.multimodal_gen import envs
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
+            maybe_download_model,
+        )
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
             minimax_h3_image_pdd_grid,
-        )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-            maybe_download_model,
         )
 
         if envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS:
@@ -230,15 +231,18 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         supported_backends = (None, dense_backend)
         if dense_backend is AttentionBackendEnum.FA:
             supported_backends += (AttentionBackendEnum.FP8_FA_SM120,)
+        if current_platform.is_npu():
+            supported_backends += (AttentionBackendEnum.LASER_ATTN,)
         if selected_backend not in supported_backends:
             raise ValueError(
                 "MiniMax H3 image requires dense FlashAttention "
-                f"(--attention-backend {dense_backend.name.lower()} on this platform); "
-                "CUDA also supports explicit fp8_fa_sm120 attention"
+                f"(--attention-backend {dense_backend.name.lower()} on this platform)"
+                + (" or laser_attn on NPU" if current_platform.is_npu() else "")
+                + "; CUDA also supports explicit fp8_fa_sm120 attention"
             )
-        if (
-            server_args.ring_degree > 1
-            and selected_backend is AttentionBackendEnum.FP8_FA_SM120
+        if server_args.ring_degree > 1 and selected_backend in (
+            AttentionBackendEnum.FP8_FA_SM120,
+            AttentionBackendEnum.LASER_ATTN,
         ):
             raise ValueError(
                 "MiniMax H3 image Ring parallelism requires FlashAttention"
@@ -255,10 +259,13 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
                 raise ValueError(f"MiniMax H3 image requires {name}=1")
         # tp_size and ulysses_degree * ring_degree stay with the DiT's own
         # head/alignment admission checks; Ring's FA requirement is checked above.
-        if server_args.kv_gather_degree > 1 and not server_args.sp_split_auto:
+        if server_args.kv_gather_degree > 1 and not (
+            server_args.sp_split_auto
+            and server_args.ulysses_degree == server_args.sp_degree
+        ):
             # The auto-assigned sp_degree=2 alias is fine: the H3 DiT exchanges
             # sequence shards with its own Ulysses all-to-all and never takes
-            # the K/V-gather path, so an explicit request for it cannot be met.
+            # the K/V-gather path, so an explicit or 2D request cannot be met.
             raise ValueError(
                 "MiniMax H3 image does not implement K/V-gather sequence "
                 "parallelism; use --ulysses-degree (or --ring-degree) instead"
@@ -320,33 +327,49 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
             server_args.component_attention_backends["transformer"] = backend
             server_args._requested_component_attention_backends["transformer"] = backend
 
+    def _matches_auto_online_adaln_devices(self, server_args) -> bool:
+        if (
+            server_args.performance_mode not in ("auto", "speed")
+            or server_args.admin_api_key is not None
+            or server_args.transformer_weights_path is not None
+            or server_args.component_paths.get("transformer")
+            or server_args.component_weights_paths.get("transformer")
+            or envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32
+            or not current_platform.is_cuda()
+        ):
+            return False
+        gpu_ids = server_args.gpu_ids or range(
+            server_args.base_gpu_id, server_args.base_gpu_id + server_args.num_gpus
+        )
+        device_names = [torch.cuda.get_device_name(i) for i in gpu_ids]
+        return any(
+            all(name.startswith(family) for name in device_names)
+            for family in (
+                "NVIDIA B300",
+                "NVIDIA H200",
+                "NVIDIA GB10",
+                "NVIDIA RTX PRO 6000 Blackwell",
+            )
+        )
+
+    def _default_online_adaln_plan_width(self) -> int:
+        return 2
+
+    def _is_auto_online_adaln_eligible(
+        self, server_args, *, check_residency: bool = True
+    ) -> bool:
+        del check_residency
+        return self._matches_auto_online_adaln_devices(server_args)
+
     def _configure_online_adaln(self, server_args) -> None:
         # Measured H200/B300, GB10 and RTX PRO 6000 Blackwell recipes avoid keeping
         # 24.2 GiB of constant AdaLN projections resident. Explicit choices and
         # custom weights win.
         if (
             server_args.minimax_h3_adaln_online is None
-            and server_args.performance_mode == "auto"
-            and server_args.transformer_weights_path is None
-            and not server_args.component_paths.get("transformer")
-            and not server_args.component_weights_paths.get("transformer")
-            and not envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32
-            and current_platform.is_cuda()
+            and self._matches_auto_online_adaln_devices(server_args)
         ):
-            gpu_ids = server_args.gpu_ids or range(
-                server_args.base_gpu_id, server_args.base_gpu_id + server_args.num_gpus
-            )
-            device_names = [torch.cuda.get_device_name(i) for i in gpu_ids]
-            if any(
-                all(name.startswith(family) for name in device_names)
-                for family in (
-                    "NVIDIA B300",
-                    "NVIDIA H200",
-                    "NVIDIA GB10",
-                    "NVIDIA RTX PRO 6000 Blackwell",
-                )
-            ):
-                server_args.minimax_h3_adaln_online = True
+            server_args.minimax_h3_adaln_online = True
         if server_args.minimax_h3_adaln_online is None:
             server_args.minimax_h3_adaln_online = False
         if not server_args.minimax_h3_adaln_online:
@@ -363,7 +386,9 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32:
             raise ValueError("MiniMax H3 image online AdaLN requires match precision")
         if server_args.minimax_h3_adaln_plan_width is None:
-            server_args.minimax_h3_adaln_plan_width = 2
+            server_args.minimax_h3_adaln_plan_width = (
+                self._default_online_adaln_plan_width()
+            )
         if (
             server_args.minimax_h3_adaln_plan_width < 2
             and ModelTaskType.I2I in self.get_supported_task_types()

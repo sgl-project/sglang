@@ -246,7 +246,6 @@ class TestHiSparseHiCacheBuffer(CustomTestCase):
         backend.dsa_prefill_impl = "fa3"
         backend.dsa_shards_index_k = False
         backend.dsa_topk_backend = DSATopKBackend.SGL_KERNEL
-        backend.dsa_packed_extend_topk = False
         backend.attn_dcp_size = 1
         return backend
 

@@ -16,6 +16,38 @@ register_cuda_ci(est_time=28, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_cuda_ci(est_time=50, stage="nightly", runner_config="1-gpu-small")
 
 
+@pytest.mark.parametrize("num_experts,num_routes", [(8, 17), (128, 1025), (1025, 41)])
+@pytest.mark.parametrize("drop_negative", [False, True])
+@pytest.mark.parametrize("all_invalid", [False, True])
+def test_alignment_negative_routes(num_experts, num_routes, drop_negative, all_invalid):
+    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+        moe_align_block_size as align,
+    )
+
+    block = 8
+    routes = [(i % 3) * ((num_experts - 1) // 2) for i in range(num_routes)]
+    for i in range(0, num_routes, 1 if all_invalid else 4):
+        routes[i] = -7 if drop_negative and i % 2 == 0 else -1
+    ids = torch.tensor(routes, device="cuda", dtype=torch.int32).view(-1, 1)
+    sorted_ids, expert_ids, padded = align(ids, block, num_experts, drop_negative)
+    count = padded.item()
+    expected = {}
+    for i, expert in enumerate(routes):
+        if expert >= 0 or not drop_negative:
+            expected.setdefault(expert, []).append(i)
+    assert count == sum(
+        ceil_div(len(tokens), block) * block for tokens in expected.values()
+    )
+    # Scatter order within an expert is unspecified. Check every real and padding slot.
+    observed = {}
+    tokens = sorted_ids[:count].cpu().view(-1, block).tolist()
+    for expert, slots in zip(
+        expert_ids[: count // block].tolist(), tokens, strict=True
+    ):
+        observed.setdefault(expert, []).extend(i for i in slots if i != num_routes)
+    assert {expert: sorted(tokens) for expert, tokens in observed.items()} == expected
+
+
 MOE_ALIGN_CASES = get_ci_test_range(
     list(
         itertools.product(

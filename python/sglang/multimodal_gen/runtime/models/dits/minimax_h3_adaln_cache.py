@@ -66,6 +66,35 @@ _NATIVE_ADALN_TORCH_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32
 MINIMAX_H3_ADALN_MAX_PLAN_WIDTH = 4
 
 
+def online_adaln_weight_bytes(arch: MiniMaxH3DiTArchConfig) -> int:
+    """Resident BF16 ``adaln_proj`` parameter bytes omitted by online AdaLN."""
+    block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * arch.hidden_size
+    final_width = 2 * arch.hidden_size
+    num_params = (arch.num_layers * block_width + final_width) * (
+        arch.time_embed_dim + 1
+    )
+    return num_params * _BF16_DTYPE.itemsize
+
+
+def online_adaln_slab_bytes(
+    arch: MiniMaxH3DiTArchConfig,
+    *,
+    max_plans: int,
+    max_plan_width: int,
+) -> int:
+    """Exact GPU slab bytes allocated by ``MiniMaxH3AdalnCache._allocate``."""
+    plans = max(0, max_plans)
+    width = max(0, max_plan_width)
+    block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * arch.hidden_size
+    final_width = 2 * arch.hidden_size
+    return (
+        plans * width * _FP32_DTYPE.itemsize
+        + plans * torch.int64.itemsize
+        + plans * width * arch.num_layers * block_width * _BF16_DTYPE.itemsize
+        + plans * width * final_width * _BF16_DTYPE.itemsize
+    )
+
+
 def _plan_key(timesteps: torch.Tensor) -> tuple[int, ...]:
     """One denoise step's unique timesteps as their exact fp32 bit patterns."""
     return tuple(

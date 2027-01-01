@@ -17,10 +17,14 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
-def protect_prefill_windows(reqs, *, prefill_aware: bool) -> None:
+def protect_prefill_windows(
+    reqs, *, prefill_aware: bool, use_prompt_len: bool = False
+) -> None:
     if prefill_aware:
         for req in reqs:
-            req.kv.shield_window_prefill(req.extend_end)
+            req.kv.shield_window_prefill(
+                len(req.origin_input_ids) if use_prompt_len else req.extend_end
+            )
 
 
 def _window_eviction_trigger(
@@ -48,7 +52,15 @@ def retire_batch_windows(batch: ScheduleBatch) -> None:
     if not tree_cache.supports_swa():
         return
     allocator = batch.token_to_kv_pool_allocator
-    allocator.free_group_begin()
+    from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+    if (
+        getattr(type(allocator), "free_group_begin", None)
+        is SWATokenToKVPoolAllocator.free_group_begin
+    ):
+        allocator.free_group_begin(defer_swa_mapping=True)
+    else:
+        allocator.free_group_begin()
     try:
         if batch.forward_mode.is_decode():
             _retire_decode_windows(batch)

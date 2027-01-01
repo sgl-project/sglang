@@ -81,7 +81,7 @@ The interactive command generator above covers AMD deployments. For NVIDIA GPUs 
 **4-GPU deployment (up to 400K context):**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
     --model-path MiniMaxAI/MiniMax-M2 \
     --tp-size 4 \
     --tool-call-parser minimax-m2 \
@@ -95,7 +95,7 @@ python -m sglang.launch_server \
 **8-GPU deployment (up to 3M context):**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
     --model-path MiniMaxAI/MiniMax-M2 \
     --tp-size 8 \
     --ep-size 8 \
