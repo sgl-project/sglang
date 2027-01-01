@@ -1,12 +1,12 @@
 """DSV4-Pro 1.6T MTP performance tests on B200 TP=8.
 
 1. TestDSV4ProMTPSimulatedAcc — `SGLANG_SIMULATE_ACC_LEN=3` pins EAGLE accept
-   length so latency comparisons are apples-to-apples. Runs `bench_one_batch_server`
+   length so latency comparisons are apples-to-apples. Runs `server_batch`
    at bs=1 for isl=4096 and isl=900000 (osl=1024).
 
 2. TestDSV4ProMTPHongloumeng — real EAGLE accept (no SIMULATE) on Chinese
    long-context input (`hongloumeng.txt`, ~627k DSV4 tokens). Builds a one-line
-   custom JSONL dataset on the fly and drives `bench_serving --dataset-name custom`
+   custom JSONL dataset on the fly and drives `server_traffic --dataset-name custom`
    with one short slice (30k tokens) and the full long prompt.
 
 Manual test (8× B200, 1.6T weights). Not registered in CI.
@@ -16,13 +16,13 @@ import json
 import os
 import tempfile
 import unittest
-from types import SimpleNamespace
 
 import requests
 
-from sglang.benchmark.one_batch_server import BenchArgs as OneBatchBenchArgs
-from sglang.benchmark.one_batch_server import run_benchmark as run_one_batch_benchmark
-from sglang.benchmark.serving import run_benchmark as run_serving_benchmark
+from sglang.benchmark.server_batch import ServerBatchArgs
+from sglang.benchmark.server_batch import run_benchmark as run_server_batch_benchmark
+from sglang.benchmark.server_traffic import run_benchmark as run_serving_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
@@ -100,10 +100,10 @@ class TestDSV4ProMTPSimulatedAcc(CustomTestCase):
         if hasattr(cls, "process") and cls.process:
             kill_process_tree(cls.process.pid)
 
-    def _run_one_batch(self, input_len):
+    def _run_server_batch(self, input_len):
         requests.get(self.base_url + "/flush_cache")
         server_args = ServerArgs(model_path=DSV4_PRO_MODEL_PATH)
-        bench_args = OneBatchBenchArgs(
+        bench_args = ServerBatchArgs(
             run_name=f"dsv4_pro_simacc_isl{input_len}",
             batch_size=(1,),
             input_len=(input_len,),
@@ -115,12 +115,12 @@ class TestDSV4ProMTPSimulatedAcc(CustomTestCase):
             ),
             append_to_github_summary=False,
         )
-        results, _ = run_one_batch_benchmark(server_args, bench_args)
-        self.assertTrue(results, "bench_one_batch_server returned no results")
+        results, _ = run_server_batch_benchmark(server_args, bench_args)
+        self.assertTrue(results, "server_batch returned no results")
         return results[0]
 
     def test_isl_4096(self):
-        r = self._run_one_batch(4096)
+        r = self._run_server_batch(4096)
         print(
             f"[pro simacc isl=4096] output_throughput={r.output_throughput:.2f} tok/s "
             f"latency={r.latency:.2f}s last_ttft={r.last_ttft:.2f}s "
@@ -132,7 +132,7 @@ class TestDSV4ProMTPSimulatedAcc(CustomTestCase):
         self.assertGreater(r.acc_length, 2.85)
 
     def test_isl_900k(self):
-        r = self._run_one_batch(900_000)
+        r = self._run_server_batch(900_000)
         print(
             f"[pro simacc isl=900k] output_throughput={r.output_throughput:.2f} tok/s "
             f"latency={r.latency:.2f}s last_ttft={r.last_ttft:.2f}s "
@@ -207,42 +207,19 @@ class TestDSV4ProMTPHongloumeng(CustomTestCase):
 
     def _run_custom_bench(self, dataset_path):
         requests.get(self.base_url + "/flush_cache")
-        args = SimpleNamespace(
+        args = TrafficArgs(
             backend="sglang",
             base_url=self.base_url,
-            host=None,
-            port=None,
             dataset_name="custom",
             dataset_path=dataset_path,
-            model=None,
-            tokenizer=None,
             num_prompts=1,
             sharegpt_output_len=self.OUTPUT_TOKENS,
-            sharegpt_context_len=None,
             random_input_len=4096,
             random_output_len=2048,
-            random_range_ratio=0.0,
-            request_rate=float("inf"),
             max_concurrency=1,
             warmup_requests=0,
             flush_cache=True,
-            multi=None,
-            output_file=None,
-            disable_tqdm=False,
-            disable_stream=False,
-            return_logprob=False,
-            return_routed_experts=False,
             seed=0,
-            disable_ignore_eos=False,
-            extra_request_body=None,
-            apply_chat_template=False,
-            profile=None,
-            lora_name=None,
-            lora_request_distribution="uniform",
-            lora_zipf_alpha=1.5,
-            prompt_suffix="",
-            device="cuda",
-            pd_separated=False,
             ready_check_timeout_sec=0,
         )
         return run_serving_benchmark(args)

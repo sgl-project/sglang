@@ -34,110 +34,123 @@ def _qk_rms_norm_fwd_kernel(
     K_OUT,  # [T, NUM_KV_HEADS * D]
     POS,  # [T] positions; only read when HAS_ROPE
     COS_SIN,  # [max_pos, D] fp32, cos then sin halves; only read when HAS_ROPE
-    K_CACHE,  # [N, NUM_KV_HEADS * D] BF16/FP8 pool; written when HAS_KV_STORE
-    V_CACHE,  # [N, NUM_KV_HEADS * D]
+    K_CACHE,  # [N, NUM_KV_HEADS * D] BF16/FP8 pool, or HND pages; written when HAS_KV_STORE
+    V_CACHE,  # same layout as K_CACHE
     CACHE_LOC,  # [T] pool row per token
     eps,
     stride_qkv,  # row stride of QKV, in elements
-    n_rows,  # T * (NUM_Q_HEADS + NUM_KV_HEADS [+ NUM_KV_HEADS for V])
-    kv_capacity,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     D: tl.constexpr,
     BD: tl.constexpr,
-    BLOCK_M: tl.constexpr,
+    HALF_BD: tl.constexpr,
+    Q_CHUNK: tl.constexpr,
+    KV_BLOCK: tl.constexpr,
     HAS_ROPE: tl.constexpr,
     HAS_KV_STORE: tl.constexpr,
     FP8_KV_STORE: tl.constexpr,
+    PAGE: tl.constexpr = 1,  # HND page size; 1 = slot rows
     USE_PDL: tl.constexpr = False,
+    INDICES_READY: tl.constexpr = False,
     FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
 ):
-    # One (token, head) row per lane of the block; fp32 RMS reduction over D.
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        # ---- PDL: Trigger next kernel here to increase overlap
-        tl.extra.cuda.gdc_launch_dependents()
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    row_mask = rows < n_rows
+    # One CTA per token: loads POS, COS_SIN, and CACHE_LOC once across all heads
+    # and computes interleaved RoPE in registers via tl.split/tl.join (no 2nd QKV load).
+    tok = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BD)
     col_mask = cols < D
-    mask = row_mask[:, None] & col_mask[None, :]
 
-    # Q, K (and V when storing the cache) are adjacent in the projection, so
-    # one combined head index addresses all of them with one offset.
-    if HAS_KV_STORE:
-        HEADS: tl.constexpr = NUM_Q_HEADS + 2 * NUM_KV_HEADS
-    else:
-        HEADS: tl.constexpr = NUM_Q_HEADS + NUM_KV_HEADS
-    token = rows // HEADS
-    head = rows % HEADS
-    is_q = head < NUM_Q_HEADS
-    is_k = (head >= NUM_Q_HEADS) & (head < NUM_Q_HEADS + NUM_KV_HEADS)
-    is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
-
-    src = token * stride_qkv + head * D
-    raw = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0)
-    x = raw.to(tl.float32)
-    var = tl.sum(tl.where(mask, x * x, 0.0), axis=1) / D
-    rstd = tl.rsqrt(var + eps)
-    x = x * rstd[:, None]
-
+    if USE_PDL and not INDICES_READY:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    # When INDICES_READY is True, caller confirmed POS/CACHE_LOC were produced >=2 kernels back.
     if HAS_ROPE:
-        # Rope reads the bf16-rounded row, as the separate rope kernel did.
-        x = x.to(QKV.dtype.element_ty).to(tl.float32)
-        partner_cols = cols ^ 1
-        xp = tl.load(
-            QKV + src[:, None] + partner_cols[None, :], mask=mask, other=0.0
-        ).to(tl.float32)
-        xp = (xp * rstd[:, None]).to(QKV.dtype.element_ty).to(tl.float32)
-        pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-        freq = cols // 2
-        cs_mask = row_mask[:, None] & (cols < D)[None, :]
-        cos = tl.load(
-            COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
-        )
-        sin = tl.load(
-            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :], mask=cs_mask, other=0.0
-        )
-        is_even = (cols % 2 == 0)[None, :]
-        x = tl.where(is_even, x * cos - xp * sin, xp * sin + x * cos)
-    if FP8_KV_STORE:
-        x = x.to(QKV.dtype.element_ty).to(tl.float32)
+        pos = tl.load(POS + tok).to(tl.int64)
+        hcols = tl.arange(0, HALF_BD)
+        hmask = hcols < (D // 2)
+        cos = tl.load(COS_SIN + pos * D + hcols, mask=hmask, other=1.0)[None, :]
+        sin = tl.load(COS_SIN + pos * D + D // 2 + hcols, mask=hmask, other=0.0)[
+            None, :
+        ]
     if HAS_KV_STORE:
-        x = tl.where(is_v[:, None], raw.to(tl.float32), x)
+        loc = tl.load(CACHE_LOC + tok).to(tl.int64)
+    if USE_PDL and INDICES_READY:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    qkv_base = QKV + tok * stride_qkv
+
+    for h0 in tl.static_range(0, NUM_Q_HEADS, Q_CHUNK):
+        qh = h0 + tl.arange(0, Q_CHUNK)
+        q_mask = (qh < NUM_Q_HEADS)[:, None] & col_mask[None, :]
+        x = tl.load(
+            qkv_base + qh[:, None] * D + cols[None, :], mask=q_mask, other=0.0
+        ).to(tl.float32)
+        x *= tl.rsqrt(tl.sum(tl.where(q_mask, x * x, 0.0), axis=1) / D + eps)[:, None]
+        if HAS_ROPE:
+            x = x.to(QKV.dtype.element_ty).to(tl.float32)
+            x0, x1 = tl.split(tl.reshape(x, (Q_CHUNK, HALF_BD, 2)))
+            x = tl.reshape(
+                tl.join(x0 * cos - x1 * sin, x1 * cos + x0 * sin), (Q_CHUNK, BD)
+            )
         if FP8_KV_STORE:
+            x = x.to(QKV.dtype.element_ty).to(tl.float32)
             x = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
-        loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+        tl.store(
+            Q_OUT + (tok * NUM_Q_HEADS + qh[:, None]) * D + cols[None, :],
+            x,
+            mask=q_mask,
+        )
+
+    kh = tl.arange(0, KV_BLOCK)
+    k_mask = (kh < NUM_KV_HEADS)[:, None] & col_mask[None, :]
+    kx = tl.load(
+        qkv_base + (NUM_Q_HEADS + kh[:, None]) * D + cols[None, :],
+        mask=k_mask,
+        other=0.0,
+    ).to(tl.float32)
+    kx *= tl.rsqrt(tl.sum(tl.where(k_mask, kx * kx, 0.0), axis=1) / D + eps)[:, None]
+    if HAS_ROPE:
+        kx = kx.to(QKV.dtype.element_ty).to(tl.float32)
+        kx0, kx1 = tl.split(tl.reshape(kx, (KV_BLOCK, HALF_BD, 2)))
+        kx = tl.reshape(
+            tl.join(kx0 * cos - kx1 * sin, kx1 * cos + kx0 * sin), (KV_BLOCK, BD)
+        )
+    if FP8_KV_STORE:
+        kx = kx.to(QKV.dtype.element_ty).to(tl.float32)
+    tl.store(
+        K_OUT + (tok * NUM_KV_HEADS + kh[:, None]) * D + cols[None, :],
+        kx,
+        mask=k_mask,
+    )
+
+    if HAS_KV_STORE:
         # Slot zero is reserved for CUDA-graph padding.
-        kv_mask = mask & (loc != 0)[:, None]
-        kv_head = tl.where(is_v, head - NUM_Q_HEADS - NUM_KV_HEADS, head - NUM_Q_HEADS)
-        kv_dst = loc * (NUM_KV_HEADS * D) + kv_head * D
-        tl.store(
-            K_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_k[:, None]
-        )
-        tl.store(
-            V_CACHE + kv_dst[:, None] + cols[None, :], x, mask=kv_mask & is_v[:, None]
-        )
+        if loc != 0:
+            kv_dst = (
+                (loc // PAGE) * (NUM_KV_HEADS * PAGE * D)
+                + kh[:, None] * (PAGE * D)
+                + (loc % PAGE) * D
+                + cols[None, :]
+            )
+            if FP8_KV_STORE:
+                kx = tl.minimum(tl.maximum(kx, -FP8_MAX), FP8_MAX)
+            tl.store(K_CACHE + kv_dst, kx, mask=k_mask)
+            vx = tl.load(
+                qkv_base
+                + (NUM_Q_HEADS + NUM_KV_HEADS + kh[:, None]) * D
+                + cols[None, :],
+                mask=k_mask,
+                other=0.0,
+            ).to(tl.float32)
+            if FP8_KV_STORE:
+                vx = tl.minimum(tl.maximum(vx, -FP8_MAX), FP8_MAX)
+            tl.store(V_CACHE + kv_dst, vx, mask=k_mask)
 
-    q_dst = tl.where(is_q, (token * NUM_Q_HEADS + head) * D, 0)
-    k_dst = tl.where(is_k, (token * NUM_KV_HEADS + head - NUM_Q_HEADS) * D, 0)
-    tl.store(Q_OUT + q_dst[:, None] + cols[None, :], x, mask=mask & is_q[:, None])
-    tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
-
-def _triton_config(n_rows: int) -> tuple[int, int]:
-    """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
-
-    num_warps was flat at 4 across the sweep.
-    """
-    if n_rows < 1024:
-        return 4, 4
-    if n_rows < 8192:
-        return 8, 4
-    if n_rows < 65536:
-        return 16, 4
-    return 32, 4
+def _triton_config(num_q_heads: int) -> tuple[int, int]:
+    """``(q_chunk, num_warps)`` for ``_qk_rms_norm_fwd_kernel``."""
+    return min(triton.next_power_of_2(num_q_heads), 16), 2
 
 
 class FusedQKNorm(BaseFusedOp):
@@ -178,6 +191,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        indices_ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-head norm of q and k, optionally with interleaved rope and a
         KV-cache store of the final k and the raw v at ``cache_loc``.
@@ -206,8 +220,9 @@ class FusedQKNorm(BaseFusedOp):
         Rewrites ``normed[0]`` to FP8 for an FP8 pool, as the kernel does.
         """
         k_cache, v_cache, cache_loc = kv_store
+        page = k_cache.shape[2] if k_cache.dim() == 4 else 1
         slots = cache_loc[: qkv.shape[0]].long()
-        if torch.any((slots < 0) | (slots >= k_cache.shape[0])):
+        if torch.any((slots < 0) | (slots >= k_cache.shape[0] * page)):
             raise ValueError("KV cache slot out of bounds")
         # Slot zero is reserved for CUDA-graph padding.
         live = slots != 0
@@ -218,8 +233,12 @@ class FusedQKNorm(BaseFusedOp):
                 value = value.float().clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
             return value.to(k_cache.dtype)
 
-        k_cache[slots[live]] = cast(normed[1][live])
-        v_cache[slots[live]] = cast(self._v_slice(qkv)[live])
+        # HND pages [pages, heads, page, D]; slot rows are pages of one slot.
+        pages = (-1, self._num_kv_heads, page, self._head_dim)
+        heads = (-1, self._num_kv_heads, self._head_dim)
+        p, o = slots[live] // page, slots[live] % page
+        k_cache.view(pages)[p, :, o] = cast(normed[1][live]).view(heads)
+        v_cache.view(pages)[p, :, o] = cast(self._v_slice(qkv)[live]).view(heads)
         if fp8:
             normed[0] = cast(normed[0])
 
@@ -234,6 +253,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        indices_ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``forward_native`` with the per-head norm on sgl-kernel.
 
@@ -277,6 +297,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        indices_ready: bool = False,
     ) -> bool:
         if not super().backend_eligible(backend, qkv):
             return False
@@ -286,15 +307,21 @@ class FusedQKNorm(BaseFusedOp):
             return True
         if not (qkv.dim() == 2 and qkv.numel() > 0 and qkv.stride(-1) == 1):
             return False
-        if kv_store is not None and not (
-            kv_store[0].dtype in (qkv.dtype, torch.float8_e4m3fn)
-            and kv_store[0].dim() == 2
-            and kv_store[0].shape[1] == self._num_kv_heads * self._head_dim
-            and kv_store[1].shape == kv_store[0].shape
-            and kv_store[1].dtype == kv_store[0].dtype
-            and kv_store[2].shape[0] >= tokens_of(qkv)
-        ):
-            return False
+        if kv_store is not None:
+            # This store takes slot rows or HND pages [pages, heads, page, D].
+            cache, heads, dim = kv_store[0], self._num_kv_heads, self._head_dim
+            is_slot_rows = cache.dim() == 2 and cache.shape[1] == heads * dim
+            is_hnd = (
+                cache.dim() == 4 and cache.shape[1] == heads and cache.shape[3] == dim
+            )
+            if not (
+                cache.dtype in (qkv.dtype, torch.float8_e4m3fn)
+                and (is_slot_rows or is_hnd)
+                and kv_store[1].shape == cache.shape
+                and kv_store[1].dtype == cache.dtype
+                and kv_store[2].shape[0] >= tokens_of(qkv)
+            ):
+                return False
         return positions is None or (
             cos_sin_cache.dtype == torch.float32
             and cos_sin_cache.shape[-1] == self._head_dim
@@ -307,8 +334,15 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        indices_ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_triton(qkv, positions, cos_sin_cache, kv_store)
+        return self._forward_triton(
+            qkv,
+            positions,
+            cos_sin_cache,
+            kv_store,
+            indices_ready=indices_ready,
+        )
 
     def _forward_triton(
         self,
@@ -316,6 +350,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        indices_ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the Triton implementation without model-specific dispatch."""
 
@@ -332,9 +367,6 @@ class FusedQKNorm(BaseFusedOp):
             tokens, self._num_kv_heads * d, dtype=qkv.dtype, device=qkv.device
         )
         has_kv = kv_store is not None
-        heads = self._num_q_heads + self._num_kv_heads * (2 if has_kv else 1)
-        n_rows = tokens * heads
-        block_m, num_warps = _triton_config(n_rows)
         has_rope = positions is not None
         pdl = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
         if has_rope:
@@ -342,8 +374,15 @@ class FusedQKNorm(BaseFusedOp):
         if has_kv:
             k_cache, v_cache, cache_loc = kv_store
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
-            cache_loc = cache_loc.contiguous()
-        _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
+            if not cache_loc.is_contiguous():
+                # A contiguity copy launches immediately before this kernel, so
+                # CACHE_LOC cannot be read ahead of gdc_wait().
+                cache_loc = cache_loc.contiguous()
+                indices_ready = False
+            page = k_cache.shape[2] if k_cache.dim() == 4 else 1
+        bd = triton.next_power_of_2(d)
+        q_chunk, num_warps = _triton_config(self._num_q_heads)
+        _qk_rms_norm_fwd_kernel[(tokens,)](
             qkv,
             q_out,
             k_out,
@@ -354,16 +393,18 @@ class FusedQKNorm(BaseFusedOp):
             cache_loc if has_kv else qkv,
             self._eps,
             qkv.stride(0),
-            n_rows,
-            k_cache.shape[0] if has_kv else 0,
             self._num_q_heads,
             self._num_kv_heads,
             d,
-            triton.next_power_of_2(d),
-            block_m,
+            bd,
+            max(1, bd // 2),
+            q_chunk,
+            triton.next_power_of_2(self._num_kv_heads),
             HAS_ROPE=has_rope,
             HAS_KV_STORE=has_kv,
             FP8_KV_STORE=fp8_kv,
+            PAGE=page if has_kv else 1,
+            INDICES_READY=indices_ready,
             num_warps=num_warps,
             **pdl,
         )
@@ -380,7 +421,10 @@ class FusedQKNorm(BaseFusedOp):
 
         return (
             helion_supported(qkv)
-            and (kv_store is None or kv_store[0].dtype == qkv.dtype)
+            and (
+                kv_store is None
+                or (kv_store[0].dtype == qkv.dtype and kv_store[0].dim() == 2)
+            )
             and qkv.shape[0] > 0
             and qkv.dtype == torch.bfloat16
             and qkv.dim() == 2
@@ -403,6 +447,7 @@ class FusedQKNorm(BaseFusedOp):
         positions: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         kv_store: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+        indices_ready: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run Helion behind the existing fused operation boundary."""
 

@@ -19,7 +19,6 @@ export const config = (() => {
     modelName: "Qwen-Image-Edit",
     supportedHardware: ["b200", "b300", "h200", "h100", "mi300x", "mi325x", "mi355x", "xeon"],
     hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" }],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [],
     commandBuilder: {
