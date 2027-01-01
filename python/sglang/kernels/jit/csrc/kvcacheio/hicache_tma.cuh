@@ -608,6 +608,7 @@ struct HiCacheTmaKernel {
       verify_cache(v_cache_dst, D, M, cache_dtype);
     }
     verify_indices(indices_src, indices_dst, L, indices_dtype, indices_device);
+    if (L.unwrap() == 0) return;
 
     const auto dtype_size = dtype_bytes(cache_dtype.unwrap());
     const auto row_bytes = static_cast<uint32_t>(D.unwrap() * dtype_size);

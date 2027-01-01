@@ -228,15 +228,24 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 max_deferred_experts_per_token=layer_max_deferred,
             )
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+    def process_weights_after_loading(
+        self, layer: torch.nn.Module, *, dummy_weights: bool = False
+    ) -> None:
         """Process weights after loading from checkpoint.
 
         Args:
             layer: The MoE layer module
+            dummy_weights: No checkpoint shard was loaded; forwarded only to a
+                GPU method that takes it.
         """
         # 1. Process GPU weights
         if hasattr(self.gpu_method, "process_weights_after_loading"):
-            self.gpu_method.process_weights_after_loading(layer)
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+            if dummy_weights and isinstance(self.gpu_method, Mxfp4MoEMethod):
+                self.gpu_method.process_weights_after_loading(layer, dummy_weights=True)
+            else:
+                self.gpu_method.process_weights_after_loading(layer)
 
         # 2. Load CPU weights using KT wrapper
         if self.tp_rank == 0 and self.wrapper is not None:
@@ -373,11 +382,17 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # This runs in parallel with CPU computation
         gpu_combine_input = self.gpu_method.apply(layer, masked_dispatch_output)
 
-        # Step 4: Synchronize CPU results and merge with GPU results
+        # Step 4: Synchronize CPU results and merge with GPU results.
+        # The GPU runner applies routed_scaling_factor unless top-k already folded
+        # it into the weights; the CPU experts never do, so scale their sum here
+        # and the model sees the same output as without KT.
         output = gpu_combine_input.hidden_states
+        scale = self.moe_runner_config.routed_scaling_factor
+        if scale is None or layer.should_fuse_routed_scaling_factor_in_topk:
+            scale = 1.0
         if self.tp_rank == 0:
             cpu_output = self.sync(x)
-            output = output + cpu_output
+            output = output.add(cpu_output, alpha=scale)
 
         return StandardCombineInput(hidden_states=output)
 
