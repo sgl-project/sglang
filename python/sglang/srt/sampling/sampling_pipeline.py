@@ -94,8 +94,13 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
-        observer_state = _adjust_before_watermark(
-            logits_output.next_token_logits, sampling_info, observer=observer
+        edits_logits = sampling_info.facts.edits_logits
+        observer_state = (
+            _adjust_before_watermark(
+                logits_output.next_token_logits, sampling_info, observer=observer
+            )
+            if edits_logits or observer is not None
+            else None
         )
 
         watermark = (
@@ -120,13 +125,14 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                     sampling_info, watermark.request_filtered_rows
                 )
         if next_token_ids is None:
-            _adjust_after_watermark(
-                logits_output.next_token_logits,
-                sampler_info,
-                logprob_logits=logprob_logits,
-                uncommitted_output_ids=uncommitted_output_ids,
-            )
-            next_token_ids = self.sampler(
+            if edits_logits or watermark is not None:
+                _adjust_after_watermark(
+                    logits_output.next_token_logits,
+                    sampler_info,
+                    logprob_logits=logprob_logits,
+                    uncommitted_output_ids=uncommitted_output_ids,
+                )
+            next_token_ids = self.sampler.forward(
                 logits_output,
                 sampler_info,
                 forward_batch.return_logprob,

@@ -569,6 +569,15 @@ def write_prefill(
     inputs.out_raw_indices[chunk.tok, :k] = torch.where(reach, idx, -1).to(torch.int32)
 
 
+class CandidateRows(msgspec.Struct, frozen=True):
+    """Index-K pool slots of each row's candidate positions as of publication, in
+    position order. Only the first valid_lens slots of a row are valid."""
+
+    req: torch.Tensor
+    slots: torch.Tensor
+    valid_lens: torch.Tensor
+
+
 class PagedDecodeScores(msgspec.Struct, frozen=True):
     """Paged decode scores with graph-stable capacity ``lmax``.
 
@@ -594,7 +603,7 @@ def decode_scores(
     inputs: DecodeInputs,
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
-    candidate_mask: Optional[torch.Tensor] = None,
+    candidates: Optional[torch.Tensor | CandidateRows] = None,
     workspace: Optional[VerifyWorkspace] = None,
     compute_topk_plan: bool = True,
     row_shard: Optional[RowShard] = None,
@@ -612,7 +621,6 @@ def decode_scores(
     if bs == 0:
         inputs.reset_outputs()
         return None
-    lens = (pos + 1) // ratio
     metadata = inputs.paged_metadata
     # V4 reserves the replay bound in metadata; visibility stays on device.
     # A capture-time length read would both synchronize and truncate replay.
@@ -620,6 +628,14 @@ def decode_scores(
     if lmax == 0:
         inputs.reset_outputs()
         return None
+    candidate_mask = None
+    if isinstance(candidates, CandidateRows):
+        req, lens = candidates.req, candidates.valid_lens
+        req_to_token, ratio = candidates.slots, 1
+        lmax = min(lmax, req_to_token.shape[1])
+    else:
+        lens = (pos + 1) // ratio
+        candidate_mask = candidates
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
