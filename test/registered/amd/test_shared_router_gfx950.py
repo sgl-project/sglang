@@ -23,12 +23,20 @@ from sglang.kernels.ops.moe.shared_router_gfx950 import (
     unpack_shared_down,
 )
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.amd.shared_router import try_shared_router
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, stage="stage-b", runner_config="1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
+
+
+def verify_batch():
+    return NS(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        moe_num_token_non_padded=lambda: None,
+    )
 
 
 def operands(m, seed=0):
@@ -84,17 +92,22 @@ class TestSharedRouter(CustomTestCase):
         # Kernel correctness alone did not catch the removed _all_reduce_output
         # helper after the upstream port. Exercise the actual model forward hook
         # with only the expensive projection/expert computation replaced.
+        from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
         from sglang.srt.models import deepseek_v2 as model
+
+        class SharedRouterMoE(torch.nn.Module):
+            forward = model.DeepseekV2MoE.forward
+            _finalize_normal_output = model.DeepseekV2MoE._finalize_normal_output
+            moe_runner_backend = MoeRunnerBackend.AITER
+            moe_a2a_backend = MoeA2ABackend.NONE
+            _shared_expert_tp1 = False
+            routed_scaling_factor = 1.5
 
         x = torch.zeros((6, 5120), device="cuda", dtype=torch.bfloat16)
         shared = torch.ones_like(x)
         topk = object()
-        batch = NS(moe_num_token_non_padded=lambda: None)
-        moe = model.DeepseekV2MoE.__new__(model.DeepseekV2MoE)
-        torch.nn.Module.__init__(moe)
-        moe.moe_runner_backend = NS(is_gluon=lambda: False)
-        moe._shared_expert_tp1 = False
-        moe.routed_scaling_factor = 1.5
+        batch = verify_batch()
+        moe = SharedRouterMoE()
         for reduce_results, return_pieces, leave_sum in (
             (True, False, False),
             (False, False, False),
@@ -104,10 +117,6 @@ class TestSharedRouter(CustomTestCase):
             moe.reduce_results = reduce_results
             moe.experts = Mock(return_value=x)
             with (
-                patch(
-                    "sglang.srt.layers.moe.mega_moe.should_use_mega_moe",
-                    return_value=False,
-                ),
                 patch.object(model, "_is_hip", True),
                 patch.object(model, "_use_aiter", True),
                 patch.object(
@@ -120,7 +129,9 @@ class TestSharedRouter(CustomTestCase):
                 patch.object(
                     model, "maybe_fuse_routed_scale_and_shared_add", return_value=x
                 ) as merge,
-                patch.object(model, "post_experts_all_reduce", return_value=x) as reduce,
+                patch.object(
+                    model, "post_experts_all_reduce", return_value=x
+                ) as reduce,
             ):
                 result = moe(
                     x,
@@ -185,10 +196,7 @@ class TestSharedRouter(CustomTestCase):
                 self.assertTrue(bool((actual_weights[n:] == 0).all()))
 
     def test_model_dispatch_and_weight_reload(self):
-        batch = NS(
-            forward_mode=NS(is_target_verify=lambda: True),
-            moe_num_token_non_padded=lambda: None,
-        )
+        batch = verify_batch()
         with envs.SGLANG_DSV41_SHARED_ROUTER_FUSION.override(False):
             self.assertIsNone(try_shared_router(None, None, None, False))
         with (
