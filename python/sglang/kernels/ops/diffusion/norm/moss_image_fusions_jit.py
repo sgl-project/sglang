@@ -18,13 +18,27 @@ _HEAD_DIM = 128
 _ALIGN = 16
 
 
+def _aligned_contiguous(
+    tensor: torch.Tensor, shape: tuple[int, ...], device: torch.device
+) -> bool:
+    return (
+        tensor.device == device
+        and tensor.dtype == torch.bfloat16
+        and tensor.shape == shape
+        and tensor.is_contiguous()
+        and tensor.data_ptr() % _ALIGN == 0
+    )
+
+
+def _aligned_1d(tensor: torch.Tensor, width: int, device: torch.device) -> bool:
+    return _aligned_contiguous(tensor, (width,), device)
+
+
 def _aligned_2d(
     tensor: torch.Tensor, batch: int, hidden: int, device: torch.device
 ) -> bool:
     return (
-        isinstance(tensor, torch.Tensor)
-        and tensor.is_cuda
-        and tensor.device == device
+        tensor.device == device
         and tensor.dtype == torch.bfloat16
         and tensor.shape == (batch, hidden)
         and tensor.stride(-1) == 1
@@ -41,8 +55,6 @@ def can_defer_moss_gated_residual(
     return (
         is_cuda()
         and not torch.compiler.is_compiling()
-        and isinstance(residual, torch.Tensor)
-        and isinstance(update, torch.Tensor)
         and residual.is_cuda
         and residual.dtype == torch.bfloat16
         and residual.ndim == 3
@@ -50,11 +62,7 @@ def can_defer_moss_gated_residual(
         and residual.numel() > 0
         and residual.is_contiguous()
         and residual.data_ptr() % _ALIGN == 0
-        and update.dtype == residual.dtype
-        and update.device == residual.device
-        and update.shape == residual.shape
-        and update.is_contiguous()
-        and update.data_ptr() % _ALIGN == 0
+        and _aligned_contiguous(update, residual.shape, residual.device)
         and _aligned_2d(gate, residual.shape[0], _HIDDEN, residual.device)
     )
 
@@ -69,13 +77,7 @@ def can_use_moss_gated_resnorm(
 ) -> bool:
     return (
         can_defer_moss_gated_residual(residual, update, gate)
-        and isinstance(weight, torch.Tensor)
-        and weight.is_cuda
-        and weight.device == residual.device
-        and weight.dtype == torch.bfloat16
-        and weight.shape == (_HIDDEN,)
-        and weight.is_contiguous()
-        and weight.data_ptr() % _ALIGN == 0
+        and _aligned_1d(weight, _HIDDEN, residual.device)
         and _aligned_2d(scale, residual.shape[0], _HIDDEN, residual.device)
         and _aligned_2d(shift, residual.shape[0], _HIDDEN, residual.device)
     )
@@ -90,7 +92,6 @@ def can_use_moss_norm_modulate(
     return (
         is_cuda()
         and not torch.compiler.is_compiling()
-        and isinstance(x, torch.Tensor)
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.ndim == 3
@@ -98,13 +99,7 @@ def can_use_moss_norm_modulate(
         and x.numel() > 0
         and x.is_contiguous()
         and x.data_ptr() % _ALIGN == 0
-        and isinstance(weight, torch.Tensor)
-        and weight.is_cuda
-        and weight.device == x.device
-        and weight.dtype == torch.bfloat16
-        and weight.shape == (_HIDDEN,)
-        and weight.is_contiguous()
-        and weight.data_ptr() % _ALIGN == 0
+        and _aligned_1d(weight, _HIDDEN, x.device)
         and _aligned_2d(scale, x.shape[0], _HIDDEN, x.device)
         and _aligned_2d(shift, x.shape[0], _HIDDEN, x.device)
     )
@@ -122,36 +117,20 @@ def can_use_moss_qk_rmsnorm_rope(
         is_cuda()
         and not torch.compiler.is_compiling()
         and q.is_cuda
-        and k.is_cuda
-        and q.device
-        == k.device
-        == q_weight.device
-        == k_weight.device
-        == cos.device
-        == sin.device
-        and q.dtype
-        == k.dtype
-        == q_weight.dtype
-        == k_weight.dtype
-        == cos.dtype
-        == sin.dtype
-        == torch.bfloat16
+        and k.device == q.device
+        and q.dtype == k.dtype == torch.bfloat16
         and q.ndim == 4
-        and k.ndim == 4
         and q.shape == k.shape
         and q.shape[-1] == _HEAD_DIM
         and q.numel() > 0
-        and q_weight.shape == (_HEAD_DIM,)
-        and k_weight.shape == (_HEAD_DIM,)
-        and q_weight.is_contiguous()
-        and k_weight.is_contiguous()
-        and q_weight.data_ptr() % _ALIGN == 0
-        and k_weight.data_ptr() % _ALIGN == 0
-        and cos.shape == sin.shape == (q.shape[0] * q.shape[1], _HEAD_DIM)
-        and cos.is_contiguous()
-        and sin.is_contiguous()
-        and cos.data_ptr() % _ALIGN == 0
-        and sin.data_ptr() % _ALIGN == 0
+        and _aligned_1d(q_weight, _HEAD_DIM, q.device)
+        and _aligned_1d(k_weight, _HEAD_DIM, q.device)
+    ):
+        return False
+    cos_shape = (q.shape[0] * q.shape[1], _HEAD_DIM)
+    if not (
+        _aligned_contiguous(cos, cos_shape, q.device)
+        and _aligned_contiguous(sin, cos_shape, q.device)
     ):
         return False
     for tensor in (q, k):

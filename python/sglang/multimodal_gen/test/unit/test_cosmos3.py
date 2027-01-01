@@ -288,7 +288,21 @@ class TestCosmos3T1FusedQKNormRoPE(CustomTestCase):
         self.assertFalse(self._can_enable())
 
 
-class TestCosmos3ParamNamesMapping(unittest.TestCase):
+class _Cosmos3ParamMappingMixin:
+    def _assert_mapped(self, source: str, expected=..., *, idx=..., total=...) -> str:
+        key, actual_idx, actual_total = _apply(self.fn, source)
+        if expected is not ...:
+            self.assertEqual(key, expected)
+        if idx is None:
+            self.assertIsNone(actual_idx)
+        elif idx is not ...:
+            self.assertEqual(actual_idx, idx)
+        if total is not ...:
+            self.assertEqual(actual_total, total)
+        return key
+
+
+class TestCosmos3ParamNamesMapping(_Cosmos3ParamMappingMixin, unittest.TestCase):
     """Verify diffusers → sglang weight key translations."""
 
     @classmethod
@@ -300,139 +314,145 @@ class TestCosmos3ParamNamesMapping(unittest.TestCase):
     # --- skipped / dropped weights ---
 
     def test_lm_head_dropped(self):
-        key, idx, total = _apply(self.fn, "lm_head.weight")
-        self.assertEqual(key, "")
+        self._assert_mapped("lm_head.weight", "")
 
     def test_norm_dropped(self):
-        key, idx, total = _apply(self.fn, "norm.weight")
-        self.assertEqual(key, "")
+        self._assert_mapped("norm.weight", "")
 
     # --- top-level pass-through ---
 
     def test_audio_proj_in_passthrough(self):
-        key, *_ = _apply(self.fn, "audio_proj_in.weight")
-        self.assertEqual(key, "audio_proj_in.weight")
+        self._assert_mapped("audio_proj_in.weight", "audio_proj_in.weight")
 
     def test_action_proj_in_passthrough(self):
-        key, *_ = _apply(self.fn, "action_proj_in.fc.weight")
-        self.assertEqual(key, "action_proj_in.fc.weight")
+        self._assert_mapped("action_proj_in.fc.weight", "action_proj_in.fc.weight")
 
     def test_embed_tokens(self):
-        key, *_ = _apply(self.fn, "embed_tokens.weight")
-        self.assertEqual(key, "language_model.embed_tokens.weight")
+        self._assert_mapped("embed_tokens.weight", "language_model.embed_tokens.weight")
 
     def test_norm_moe_gen(self):
-        key, *_ = _apply(self.fn, "norm_moe_gen.weight")
-        self.assertEqual(key, "norm_moe_gen.weight")
+        self._assert_mapped("norm_moe_gen.weight", "norm_moe_gen.weight")
 
     # --- time embedder (pass-through: checkpoint already uses linear_1/2) ---
 
     def test_time_embedder_linear_1_passthrough(self):
-        key, *_ = _apply(self.fn, "time_embedder.linear_1.weight")
-        self.assertEqual(key, "time_embedder.linear_1.weight")
+        self._assert_mapped(
+            "time_embedder.linear_1.weight", "time_embedder.linear_1.weight"
+        )
 
     def test_time_embedder_linear_2_passthrough(self):
-        key, *_ = _apply(self.fn, "time_embedder.linear_2.bias")
-        self.assertEqual(key, "time_embedder.linear_2.bias")
+        self._assert_mapped(
+            "time_embedder.linear_2.bias", "time_embedder.linear_2.bias"
+        )
 
     # --- GEN pathway: Q/K/V merge (must not be claimed by UND catch-all) ---
 
     def test_gen_q_proj_key_and_merge_index(self):
-        key, idx, total = _apply(self.fn, "layers.3.self_attn.add_q_proj.weight")
-        self.assertEqual(key, "gen_layers.3.cross_attention.to_qkv.weight")
-        self.assertEqual(idx, 0)
-        self.assertEqual(total, 3)
+        self._assert_mapped(
+            "layers.3.self_attn.add_q_proj.weight",
+            "gen_layers.3.cross_attention.to_qkv.weight",
+            idx=0,
+            total=3,
+        )
 
     def test_gen_k_proj_merge_index(self):
-        _, idx, total = _apply(self.fn, "layers.0.self_attn.add_k_proj.weight")
-        self.assertEqual(idx, 1)
-        self.assertEqual(total, 3)
+        self._assert_mapped("layers.0.self_attn.add_k_proj.weight", idx=1, total=3)
 
     def test_gen_v_proj_merge_index(self):
-        _, idx, total = _apply(self.fn, "layers.0.self_attn.add_v_proj.weight")
-        self.assertEqual(idx, 2)
-        self.assertEqual(total, 3)
+        self._assert_mapped("layers.0.self_attn.add_v_proj.weight", idx=2, total=3)
 
     def test_gen_o_proj(self):
-        key, idx, total = _apply(self.fn, "layers.5.self_attn.to_add_out.weight")
-        self.assertEqual(key, "gen_layers.5.cross_attention.to_out.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.5.self_attn.to_add_out.weight",
+            "gen_layers.5.cross_attention.to_out.weight",
+            idx=None,
+        )
 
     def test_gen_norm_added_q(self):
-        key, idx, _ = _apply(self.fn, "layers.2.self_attn.norm_added_q.weight")
-        self.assertEqual(key, "gen_layers.2.cross_attention.norm_q.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.2.self_attn.norm_added_q.weight",
+            "gen_layers.2.cross_attention.norm_q.weight",
+            idx=None,
+        )
 
     def test_gen_norm_added_k(self):
-        key, idx, _ = _apply(self.fn, "layers.2.self_attn.norm_added_k.weight")
-        self.assertEqual(key, "gen_layers.2.cross_attention.norm_k.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.2.self_attn.norm_added_k.weight",
+            "gen_layers.2.cross_attention.norm_k.weight",
+            idx=None,
+        )
 
     def test_gen_mlp_gate_proj(self):
-        key, idx, total = _apply(self.fn, "layers.2.mlp_moe_gen.gate_proj.weight")
-        self.assertEqual(key, "gen_layers.2.mlp.gate_up_proj.weight")
-        self.assertEqual(idx, 0)
-        self.assertEqual(total, 2)
+        self._assert_mapped(
+            "layers.2.mlp_moe_gen.gate_proj.weight",
+            "gen_layers.2.mlp.gate_up_proj.weight",
+            idx=0,
+            total=2,
+        )
 
     def test_gen_mlp_up_proj(self):
-        key, idx, total = _apply(self.fn, "layers.2.mlp_moe_gen.up_proj.weight")
-        self.assertEqual(key, "gen_layers.2.mlp.gate_up_proj.weight")
-        self.assertEqual(idx, 1)
-        self.assertEqual(total, 2)
+        self._assert_mapped(
+            "layers.2.mlp_moe_gen.up_proj.weight",
+            "gen_layers.2.mlp.gate_up_proj.weight",
+            idx=1,
+            total=2,
+        )
 
     def test_gen_mlp_down_proj_passthrough(self):
-        key, idx, _ = _apply(self.fn, "layers.2.mlp_moe_gen.down_proj.weight")
-        self.assertEqual(key, "gen_layers.2.mlp.down_proj.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.2.mlp_moe_gen.down_proj.weight",
+            "gen_layers.2.mlp.down_proj.weight",
+            idx=None,
+        )
 
     # --- UND pathway: Q/K/V merge ---
 
     def test_und_q_proj_key_and_merge_index(self):
-        key, idx, total = _apply(self.fn, "layers.7.self_attn.to_q.weight")
-        self.assertEqual(key, "language_model.layers.7.self_attn.to_qkv.weight")
-        self.assertEqual(idx, 0)
-        self.assertEqual(total, 3)
+        self._assert_mapped(
+            "layers.7.self_attn.to_q.weight",
+            "language_model.layers.7.self_attn.to_qkv.weight",
+            idx=0,
+            total=3,
+        )
 
     def test_und_k_proj_merge_index(self):
-        _, idx, total = _apply(self.fn, "layers.0.self_attn.to_k.weight")
-        self.assertEqual(idx, 1)
-        self.assertEqual(total, 3)
+        self._assert_mapped("layers.0.self_attn.to_k.weight", idx=1, total=3)
 
     def test_und_v_proj_merge_index(self):
-        _, idx, total = _apply(self.fn, "layers.0.self_attn.to_v.weight")
-        self.assertEqual(idx, 2)
-        self.assertEqual(total, 3)
+        self._assert_mapped("layers.0.self_attn.to_v.weight", idx=2, total=3)
 
     def test_und_mlp_gate_proj(self):
-        key, idx, total = _apply(self.fn, "layers.1.mlp.gate_proj.weight")
-        self.assertEqual(key, "language_model.layers.1.mlp.gate_up_proj.weight")
-        self.assertEqual(idx, 0)
-        self.assertEqual(total, 2)
+        self._assert_mapped(
+            "layers.1.mlp.gate_proj.weight",
+            "language_model.layers.1.mlp.gate_up_proj.weight",
+            idx=0,
+            total=2,
+        )
 
     def test_und_mlp_up_proj(self):
-        _, idx, total = _apply(self.fn, "layers.1.mlp.up_proj.weight")
-        self.assertEqual(idx, 1)
-        self.assertEqual(total, 2)
+        self._assert_mapped("layers.1.mlp.up_proj.weight", idx=1, total=2)
 
     def test_und_layernorm_catch_all(self):
-        key, idx, _ = _apply(self.fn, "layers.0.input_layernorm.weight")
-        self.assertEqual(key, "language_model.layers.0.input_layernorm.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.0.input_layernorm.weight",
+            "language_model.layers.0.input_layernorm.weight",
+            idx=None,
+        )
 
     # --- ordering: GEN patterns must not be swallowed by UND catch-all ---
 
     def test_gen_layernorm_not_mapped_to_und(self):
-        key, *_ = _apply(self.fn, "layers.0.input_layernorm_moe_gen.weight")
+        key = self._assert_mapped("layers.0.input_layernorm_moe_gen.weight")
         self.assertIn("gen_layers", key)
         self.assertNotIn("language_model", key)
 
     def test_gen_post_attention_layernorm_not_mapped_to_und(self):
-        key, *_ = _apply(self.fn, "layers.4.post_attention_layernorm_moe_gen.weight")
+        key = self._assert_mapped("layers.4.post_attention_layernorm_moe_gen.weight")
         self.assertIn("gen_layers", key)
         self.assertNotIn("language_model", key)
 
 
-class TestCosmos3DenseParamNamesMapping(unittest.TestCase):
+class TestCosmos3DenseParamNamesMapping(_Cosmos3ParamMappingMixin, unittest.TestCase):
     """Dense (squared-ReLU) checkpoints ship no gate_proj; up/down_proj must
     pass through unmerged."""
 
@@ -443,29 +463,40 @@ class TestCosmos3DenseParamNamesMapping(unittest.TestCase):
         )
 
     def test_und_mlp_up_proj_unmerged(self):
-        key, idx, _ = _apply(self.fn, "layers.1.mlp.up_proj.weight")
-        self.assertEqual(key, "language_model.layers.1.mlp.up_proj.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.1.mlp.up_proj.weight",
+            "language_model.layers.1.mlp.up_proj.weight",
+            idx=None,
+        )
 
     def test_und_mlp_down_proj_unmerged(self):
-        key, idx, _ = _apply(self.fn, "layers.1.mlp.down_proj.weight")
-        self.assertEqual(key, "language_model.layers.1.mlp.down_proj.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.1.mlp.down_proj.weight",
+            "language_model.layers.1.mlp.down_proj.weight",
+            idx=None,
+        )
 
     def test_gen_mlp_up_proj_unmerged(self):
-        key, idx, _ = _apply(self.fn, "layers.2.mlp_moe_gen.up_proj.weight")
-        self.assertEqual(key, "gen_layers.2.mlp.up_proj.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.2.mlp_moe_gen.up_proj.weight",
+            "gen_layers.2.mlp.up_proj.weight",
+            idx=None,
+        )
 
     def test_gen_mlp_down_proj_unmerged(self):
-        key, idx, _ = _apply(self.fn, "layers.2.mlp_moe_gen.down_proj.weight")
-        self.assertEqual(key, "gen_layers.2.mlp.down_proj.weight")
-        self.assertIsNone(idx)
+        self._assert_mapped(
+            "layers.2.mlp_moe_gen.down_proj.weight",
+            "gen_layers.2.mlp.down_proj.weight",
+            idx=None,
+        )
 
     def test_qkv_merge_still_applies(self):
-        key, idx, total = _apply(self.fn, "layers.0.self_attn.to_q.weight")
-        self.assertEqual(key, "language_model.layers.0.self_attn.to_qkv.weight")
-        self.assertEqual((idx, total), (0, 3))
+        self._assert_mapped(
+            "layers.0.self_attn.to_q.weight",
+            "language_model.layers.0.self_attn.to_qkv.weight",
+            idx=0,
+            total=3,
+        )
 
 
 class TestCosmos3AdjustNumFrames(unittest.TestCase):

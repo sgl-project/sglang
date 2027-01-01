@@ -6,13 +6,20 @@ already-aligned fast paths, and `_pad_w13_tensor` shape validation.
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
+
+from sglang.kernels.arch.base import DeviceArch
+from sglang.kernels.ops.moe import mxfp4_decode_moe, mxfp4_prefill_moe
+from sglang.srt.environ import envs
 
 # Import quantization before flashinfer_trtllm; the reverse hits a pre-existing
 # circular import through compressed_tensors. Keep the isort guard.
 # isort: off
 from sglang.srt.layers.quantization import fp8  # noqa: F401
+from sglang.srt.layers.moe.moe_runner import cuda_moe_sm100
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     _align_fp8_moe_weights,
     _align_mxfp8_moe_weights,
@@ -246,6 +253,124 @@ class TestAlignFp8AndMxfp8MoeWeights(CustomTestCase):
             _pad_w13_tensor(
                 torch.ones((2, 176, 32)), 88, 96, is_gated=True, padded_k=16
             )
+
+
+class _FakeSM103Arch(DeviceArch):
+    def __init__(self) -> None:
+        self.__dict__["num_sms"] = 148
+        self.__dict__["name"] = "FakeB300"
+
+    def is_sm(self, major: int, minor: int | None = None) -> bool:
+        return major == 10 and (minor is None or minor == 3)
+
+    def is_sm_at_least(self, major: int, minor: int = 0) -> bool:
+        return (10, 3) >= (major, minor)
+
+
+class TestCudaMxfp4MoeDispatch(CustomTestCase):
+    def test_wide_ep_and_token_count_routing(self):
+        # Wide EP (< 32 local experts) is rejected by decode's E >= 32 constraint
+        # and must route T <= 512 through mxfp4_prefill_moe.
+        for local_experts in (4, 16, 28):
+            self.assertFalse(
+                mxfp4_decode_moe.is_supported_shape(local_experts, 6, 4096, 512)
+            )
+            self.assertTrue(
+                mxfp4_prefill_moe.is_supported_shape(local_experts, 6, 4096, 512)
+            )
+        for shape in ((32, 6, 4096, 512), (448, 16, 3584, 768), (896, 16, 3584, 384)):
+            self.assertTrue(mxfp4_decode_moe.is_supported_shape(*shape))
+            self.assertTrue(mxfp4_prefill_moe.is_supported_shape(*shape))
+
+        def make_layer(num_local_experts: int):
+            return SimpleNamespace(
+                moe_runner_config=SimpleNamespace(
+                    activation="silu",
+                    swiglu_limit=10.0,
+                    gemm1_alpha=None,
+                    gemm1_beta=None,
+                    gemm1_clamp_limit=None,
+                    top_k=6,
+                ),
+                num_local_experts=num_local_experts,
+                num_experts=256,
+            )
+
+        with (
+            envs.SGLANG_USE_CUDA_MXFP4_DECODE_MOE.override(True),
+            envs.SGLANG_USE_CUDA_MXFP4_PREFILL_MOE.override(True),
+            patch.object(cuda_moe_sm100, "current_arch", return_value=_FakeSM103Arch()),
+        ):
+            self.assertFalse(
+                cuda_moe_sm100.cuda_mxfp4_decode_moe_supported(
+                    make_layer(16), "swiglu", 512, 4096, False, "default"
+                )
+            )
+            self.assertTrue(
+                cuda_moe_sm100.cuda_mxfp4_prefill_moe_supported(
+                    make_layer(16), "swiglu", 512, 4096, False, "default"
+                )
+            )
+            self.assertTrue(
+                cuda_moe_sm100.cuda_mxfp4_decode_moe_supported(
+                    make_layer(128), "swiglu", 512, 4096, False, "default"
+                )
+            )
+
+        for num_tokens, num_experts, expected_fill in (
+            (1, 64, 1.0),
+            (320, 64, 1.0),
+            (512, 64, 1.0),
+            (513, 64, 2.0),
+            (1, 16, 2.0),
+            (512, 28, 2.0),
+        ):
+            with self.subTest(num_tokens=num_tokens, num_experts=num_experts):
+                x_q = torch.zeros((num_tokens, 512), dtype=torch.float8_e4m3fn)
+                x_s = torch.zeros((num_tokens, 16), dtype=torch.uint8)
+                ids = torch.zeros((num_tokens, 6), dtype=torch.int32)
+                weights = torch.ones((num_tokens, 6), dtype=torch.bfloat16)
+                w13 = torch.zeros((num_experts, 256, 256), dtype=torch.uint8)
+                w13_s = torch.zeros((num_experts, 256, 16), dtype=torch.uint8)
+                w2 = torch.zeros((num_experts, 512, 64), dtype=torch.uint8)
+                w2_s = torch.zeros((num_experts, 512, 4), dtype=torch.uint8)
+                rows = num_tokens * 6
+                with (
+                    patch.object(
+                        mxfp4_decode_moe,
+                        "mxfp4_decode_moe",
+                        side_effect=lambda *a, **k: (
+                            torch.full((rows, 512), 1.0, dtype=torch.bfloat16),
+                            torch.arange(rows, dtype=torch.int32),
+                            None,
+                        ),
+                    ),
+                    patch.object(
+                        mxfp4_prefill_moe,
+                        "mxfp4_prefill_moe",
+                        side_effect=lambda *a, **k: (
+                            torch.full((rows, 512), 2.0, dtype=torch.bfloat16),
+                            torch.arange(rows, dtype=torch.int32),
+                            None,
+                        ),
+                    ),
+                ):
+                    out = cuda_moe_sm100.run_cuda_mxfp4_moe(
+                        x_q,
+                        x_s,
+                        ids,
+                        weights,
+                        w13,
+                        w13_s,
+                        w2,
+                        w2_s,
+                        activation="swiglu",
+                        activation_constants=(10.0,),
+                        expert_offset=0,
+                        out=None,
+                    )
+                self.assertIsNotNone(out)
+                self.assertTrue(torch.all(out.gemm2_out == expected_fill))
 
 
 if __name__ == "__main__":
