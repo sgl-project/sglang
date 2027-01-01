@@ -635,11 +635,12 @@ def build_decode_registry(
 
       - ``seq_lens`` / ``seq_lens_cpu`` -> FILL_SENTINEL(seq_len_fill_value)
       - ``req_pool_indices`` / ``out_cache_loc`` / ``mamba_track_*`` -> ZERO
+      - ``input_ids`` -> ZERO: captured graphs run embedding lookup on every
+        padded row, and buffer sharing can leave out-of-vocab multimodal pad
+        hashes from a prior prefill in the tail.
       - ``positions`` / ``mrope_positions`` -> ZERO: the flashinfer verify-path
         plan reads the padded tail, so leaving stale out-of-range values there
         triggers an illegal memory access (issue #24361).
-      - ``input_ids`` -> FOREACH_COPY: head ``[:raw_n]`` is overwritten by the
-        copy and the padded tail is not read.
 
     ``custom_mask`` / ``next_token_logits_buffer`` / ``input_embeds`` are not
     registered here — they are not per-replay FB copies (allocated and written
@@ -664,7 +665,13 @@ def build_decode_registry(
         return (bs,)
 
     slots = [
-        GraphSlot("input_ids", _tokens, torch.int64, axis="tokens"),
+        GraphSlot(
+            "input_ids",
+            _tokens,
+            torch.int64,
+            axis="tokens",
+            padding_policy=PaddingPolicy.ZERO,
+        ),
         GraphSlot(
             "positions",
             _tokens,

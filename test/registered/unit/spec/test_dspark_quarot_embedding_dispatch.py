@@ -1,7 +1,6 @@
 """Exercise the real proposer and both embedding-to-forward paths.
 
-This checks module selection and preserves the existing V4-style selection;
-it does not execute draft attention, graph replay, or acceptance.
+This does not execute draft attention, graph replay, or acceptance.
 """
 
 import unittest
@@ -51,48 +50,6 @@ def _dspark_model():
 
 
 class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
-    def _check_selection(self, *, config_state, sample_from_anchor, own_vocab):
-        draft_embedding = nn.Embedding(4, 2)
-        target_embedding = nn.Embedding(4, 2)
-        draft_model = SimpleNamespace(
-            embed_tokens=draft_embedding,
-            uses_own_vocab_modules=own_vocab,
-        )
-        if config_state != "absent":
-            draft_model._glm_dspark_quarot_config = (
-                object() if config_state == "active" else None
-            )
-        target_model = SimpleNamespace(
-            get_input_embeddings=Mock(return_value=target_embedding)
-        )
-        proposer = DraftBlockProposer.__new__(DraftBlockProposer)
-        proposer.draft_model = draft_model
-        proposer.sample_from_anchor = sample_from_anchor
-        proposer._draft_sampler = None
-        proposer._run_forward = Mock(side_effect=_ForwardBoundaryReached)
-
-        with self.assertRaises(_ForwardBoundaryReached):
-            proposer.propose(
-                batch=None,
-                draft_input=None,
-                verify_window=None,
-                bs=1,
-                device="cpu",
-                target_model=target_model,
-                sampling_info=SamplingBatchInfo.greedy(1, vocab_size=8, device="cpu"),
-            )
-
-        proposer._run_forward.assert_called_once()
-        use_draft = config_state == "active" or not sample_from_anchor
-        self.assertIs(
-            proposer._run_forward.call_args.kwargs["embed_module"],
-            draft_embedding if use_draft else target_embedding,
-        )
-        if use_draft:
-            target_model.get_input_embeddings.assert_not_called()
-        else:
-            target_model.get_input_embeddings.assert_called_once_with()
-
     def test_external_and_in_model_embedding_reach_the_same_layer_input(self):
         for embed_in_graph in (False, True):
             with (
@@ -141,6 +98,7 @@ class TestDSparkQuaRotEmbeddingDispatch(CustomTestCase):
                 proposer._draft_sampler = None
                 proposer._dp_moe_sync = False
                 proposer._num_token_non_padded = None
+                proposer.draft_kv_ring = None
                 target = SimpleNamespace(
                     get_input_embeddings=Mock(
                         side_effect=AssertionError("target embedding must not be used")

@@ -85,7 +85,7 @@ def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
 
 
 def _apply_token_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-    if logits.device.type in {"cuda", "xpu", "musa"}:
+    if logits.device.type in {"cuda", "xpu", "musa", "mlu"}:
         if _is_hip:
             apply_token_bitmask_inplace_cuda(logits, vocab_mask)
         else:
@@ -105,6 +105,8 @@ def _apply_token_bitmask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None
 
 
 class XGrammarGrammar(BaseGrammarObject):
+    copy_is_independent = True
+
     def __init__(
         self,
         matcher: GrammarMatcher,
