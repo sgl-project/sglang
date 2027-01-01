@@ -13,6 +13,10 @@ import torch.nn as nn
 from einops import rearrange
 from torch.distributed.tensor import DTensor
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    fused_interleaved_rope_fp64,
+)
 from sglang.multimodal_gen.configs.models.dits.mova_video import MOVAVideoConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
@@ -45,6 +49,10 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+_is_cuda = current_platform.is_cuda()
+
+_MOVA_ROPE = BitExactFusionGate("MOVA fused fp64 interleaved RoPE", per_signature=True)
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -79,6 +87,65 @@ def precompute_freqs_cis(
     freqs = torch.outer(pos, freqs)
     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)  # complex64
     return freqs_cis
+
+
+def _mova_fused_rope_applies(query, key, freqs, rotary_emb) -> bool:
+    return (
+        _is_cuda
+        and query.is_cuda
+        and not torch.is_grad_enabled()
+        and query.dtype is torch.bfloat16
+        and key.dtype is torch.bfloat16
+        and query.device == key.device
+        and query.ndim == 4
+        and query.shape == key.shape
+        and query.shape[-1] % 2 == 0
+        and query.numel() > 0
+        and query.is_contiguous()
+        and key.is_contiguous()
+        and query.storage_offset() % 2 == 0
+        and key.storage_offset() % 2 == 0
+        and freqs.is_cuda
+        and freqs.device == query.device
+        and freqs.dtype is torch.complex128
+        and freqs.is_contiguous()
+        and freqs.shape == (query.shape[1], 1, query.shape[-1] // 2)
+        and not rotary_emb.is_neox_style
+        and not rotary_emb.use_precomputed_cache
+        and rotary_emb.rotary_dim == rotary_emb.head_size == query.shape[-1]
+        and rotary_emb._complex_dtype is torch.float64
+    )
+
+
+def apply_mova_rope(query, key, complex_freqs, rotary_emb):
+    """Apply MOVA's interleaved complex RoPE with a bit-exact fused CUDA path.
+
+    The fused kernel reads ``cos[token * D + 2 * pair]`` and
+    ``sin[token * D + 2 * pair + 1]``, which is the real/imag interleaving of
+    the ``[S, 1, D // 2]`` complex128 ``complex_freqs`` buffer, so one
+    zero-copy ``[1, S, 1, D]`` float64 view serves as both tables. The kernel
+    replicates the fp64 multiply/add and double->float->bf16 rounding of
+    ``_apply_rotary_emb_complex(..., dtype=torch.float64)``.
+    """
+
+    def reference():
+        return rotary_emb(query=query, key=key, complex_freqs=complex_freqs)
+
+    if not _mova_fused_rope_applies(query, key, complex_freqs, rotary_emb):
+        return reference()
+    table = torch.view_as_real(complex_freqs).view(
+        1, query.shape[1], 1, query.shape[-1]
+    )
+    return _MOVA_ROPE.run(
+        lambda: fused_interleaved_rope_fp64(query, key, table, table),
+        reference,
+        sig=(query.device, query.dtype, query.shape),
+        equal=lambda a, b: all(
+            torch.equal(x.view(torch.int16), y.view(torch.int16))
+            for x, y in zip(a, b, strict=True)
+        ),
+        logger=logger,
+    )
 
 
 class _MOVAAttention(nn.Module):
@@ -189,11 +256,7 @@ class SelfAttention(_MOVAAttention):
         v = v.view(b, s, self.num_heads_per_rank, self.head_dim)
 
         # Apply RoPE
-        q, k = self.rotary_emb(
-            query=q,
-            key=k,
-            complex_freqs=freqs,
-        )
+        q, k = apply_mova_rope(q, k, freqs, self.rotary_emb)
 
         # USPAttention expects [B, S_local, H, D] format
         # USPAttention handles SP communication internally; the tail meta keeps
