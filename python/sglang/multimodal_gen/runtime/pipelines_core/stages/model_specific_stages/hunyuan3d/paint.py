@@ -24,6 +24,7 @@ from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan3d import (
     Hunyuan3D2PipelineConfig,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -508,26 +509,6 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             return np.ascontiguousarray(pixels)
         return np.ascontiguousarray(pixels.astype(np.float32) / 255.0)
 
-    @classmethod
-    def _pil_views_to_tensor(
-        cls,
-        images: list[Image.Image],
-        size: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        if len(images) > 1:
-            from concurrent.futures import ThreadPoolExecutor
-
-            max_workers = min(len(images), os.cpu_count() or 4, 16)
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                arrays = list(
-                    executor.map(lambda img: cls._pil_image_to_array(img, size), images)
-                )
-        else:
-            arrays = [cls._pil_image_to_array(image, size) for image in images]
-        return cls._arrays_to_view_tensor(arrays, device, dtype)
-
     @staticmethod
     def _arrays_to_view_tensor(
         arrays: list[np.ndarray],
@@ -540,7 +521,9 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             )
             return stacked.permute(0, 3, 1, 2).to(dtype=dtype).div_(255.0).unsqueeze(0)
         tensors = [
-            torch.from_numpy(arr.astype(np.float32, copy=False))
+            torch.from_numpy(
+                arr.astype(np.float32) / 255.0 if arr.dtype == np.uint8 else arr
+            )
             .permute(2, 0, 1)
             .contiguous()
             for arr in arrays
@@ -734,6 +717,7 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
                     [torch.zeros_like(prompt_embeds), prompt_embeds]
                 )
 
+            request_cache = {}
             for step_index, timestep in enumerate(inputs.timesteps):
                 latents = rearrange(
                     latents, "(b n) c h w -> b n c h w", n=inputs.num_views
@@ -758,6 +742,7 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
                         timestep,
                         encoder_hidden_states=prompt_embeds,
                         return_dict=False,
+                        request_cache=request_cache,
                         **inputs.model_kwargs,
                     )[0]
                 latents = rearrange(latents, "b n c h w -> (b n) c h w")
@@ -776,7 +761,7 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
         return latents
 
     @torch.no_grad()
-    def _decode(self, latents: torch.Tensor) -> list[Image.Image]:
+    def _decode(self, latents: torch.Tensor, *, quality: str) -> list[Image.Image]:
         with self.use_declared_component(
             component_name="paint_vae", module=self.vae, phase="decode"
         ) as vae:
@@ -784,7 +769,12 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             self.vae = vae
             scaling_factor = vae.config.arch_config.scaling_factor
             decoded = vae.decode(latents / scaling_factor)
-        if decoded.is_cuda and decoded.ndim == 4 and decoded.shape[1] == 3:
+        if (
+            decoded.is_cuda
+            and decoded.ndim == 4
+            and decoded.shape[1] == 3
+            and quality_allows(quality, "lossless")
+        ):
             imgs_u8 = (
                 decoded.float()
                 .mul(0.5)
@@ -806,7 +796,10 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
             batch.extra["multiview_textures"] = []
             return batch
         inputs = self._prepare_denoising_inputs(batch)
-        batch.extra["multiview_textures"] = self._decode(self._denoise(inputs, batch))
+        batch.extra["multiview_textures"] = self._decode(
+            self._denoise(inputs, batch),
+            quality=batch.sampling_params.quality if batch.sampling_params else "exact",
+        )
         return batch
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:

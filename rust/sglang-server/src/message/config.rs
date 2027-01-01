@@ -125,7 +125,7 @@ impl Default for RuntimeConfig {
 #[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
 #[derive(Clone, Debug)]
 pub struct ServerArgs {
-    /// HF repo id / local dir of the model, reported by `/get_model_info`.
+    /// HF repo id / local dir of the model, reported by `/model_info`.
     pub model_path: String,
     /// Model name reported by `/v1/models` and `/server_info`.
     pub served_model_name: String,
@@ -135,12 +135,12 @@ pub struct ServerArgs {
     /// [`Self::public_tokenizer_path`] instead. Empty only in standalone (test)
     /// configs — then boot requires `skip_tokenizer_init`.
     pub tokenizer_path: String,
-    /// `--tokenizer-path` as launched, reported by `/get_model_info` and
+    /// `--tokenizer-path` as launched, reported by `/model_info` and
     /// `/server_info`.
     pub public_tokenizer_path: String,
     /// HF revision, used only when `tokenizer_path` is a repo id. `None` → main.
     pub revision: Option<String>,
-    /// Weight format selected by `--load-format`, reported by `/get_model_info`.
+    /// Weight format selected by `--load-format`, reported by `/model_info`.
     /// The blob carries the post-`__post_init__` value (`auto` is already
     /// narrowed to `gguf` / `mistral` / `runai_streamer` / `remote` where the
     /// checkpoint demands it). Not consumed for loading -- the scheduler owns
@@ -260,7 +260,7 @@ pub struct ServerArgs {
     /// The resolved Python `ModelConfig`, attached at handoff time.
     pub model_config: ModelConfig,
     /// Launch-time sampling defaults merged beneath per-request values and
-    /// advertised by `/get_model_info`.
+    /// advertised by `/model_info`.
     pub preferred_sampling_params: Option<PreferredSamplingParams>,
     /// What a `/generate` request that sends no `max_new_tokens` (and gets
     /// none from `preferred_sampling_params`) asks for: Python's
@@ -324,6 +324,9 @@ pub struct ServerArgs {
     pub metrics: Option<MetricsConfig>,
     /// Request logging (`--log-requests`); `None` logs no requests.
     pub request_log: Option<RequestLogConfig>,
+    /// What `/configure_logging` changes the request log and turns on the
+    /// request dumps from; `None` refuses those changes.
+    pub runtime_logging: Option<RuntimeLoggingConfig>,
     /// `--crash-dump-folder` is set: keep the requests a crash dump writes
     /// (Python owns the folder and the file; see `Server::crash_dump_snapshot`).
     pub crash_dump: bool,
@@ -409,6 +412,7 @@ impl ServerArgs {
         num_accelerators,
         metrics,
         request_log,
+        runtime_logging,
         crash_dump,
         server_added_custom_params,
     ))]
@@ -492,6 +496,7 @@ impl ServerArgs {
         num_accelerators: u32,
         metrics: Option<MetricsConfig>,
         request_log: Option<RequestLogConfig>,
+        runtime_logging: Option<RuntimeLoggingConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
     ) -> Self {
@@ -575,6 +580,7 @@ impl ServerArgs {
             num_accelerators,
             metrics,
             request_log,
+            runtime_logging,
             crash_dump,
             server_added_custom_params,
         }
@@ -662,6 +668,7 @@ impl Default for ServerArgs {
             num_accelerators: 0,
             metrics: None,
             request_log: None,
+            runtime_logging: None,
             crash_dump: false,
             server_added_custom_params: Vec::new(),
         }
@@ -761,6 +768,7 @@ pub struct DeploymentInfo {
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
+    pub disaggregation_decode_allocation_policy: Option<String>,
 }
 
 impl DeploymentInfo {
@@ -1171,7 +1179,47 @@ impl RequestLogConfig {
     }
 }
 
-/// `--preferred-sampling-params`, carried verbatim: `/get_model_info` echoes
+/// What the request log and dump settings `/configure_logging` changes are
+/// built from. Python renders all of it at launch, so a change needs neither
+/// Python nor a scheduler that still answers.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct RuntimeLoggingConfig {
+    /// `--log-requests-level` and `--log-requests-format json`, which a change
+    /// that names neither keeps.
+    pub log_requests_level: i64,
+    pub json: bool,
+    /// Each `--log-requests-level`'s settings, in both formats.
+    pub modes: Vec<(i64, RequestLogConfig)>,
+    /// The module of the request class a dump holds, and the attributes of its
+    /// instances, each with its value as JSON in a normalized request that
+    /// sets none of them. The modes carry the rest of the class.
+    pub request_module: String,
+    pub request_defaults: Vec<(String, String)>,
+}
+
+#[pyo3::pymethods]
+impl RuntimeLoggingConfig {
+    #[new]
+    #[pyo3(signature = (*, log_requests_level, json, modes, request_module, request_defaults))]
+    fn py_new(
+        log_requests_level: i64,
+        json: bool,
+        modes: Vec<(i64, RequestLogConfig)>,
+        request_module: String,
+        request_defaults: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            log_requests_level,
+            json,
+            modes,
+            request_module,
+            request_defaults,
+        }
+    }
+}
+
+/// `--preferred-sampling-params`, carried verbatim: `/model_info` echoes
 /// whatever Python advertises, and the keys are whatever `SamplingParams`
 /// accepts, so there is no fixed field list to model as a `#[pyclass]`.
 #[derive(Clone, Debug, Serialize)]

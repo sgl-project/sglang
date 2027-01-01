@@ -14,7 +14,6 @@ from diffusers.image_processor import VaeImageProcessor
 from PIL import Image
 
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
-from sglang.multimodal_gen.runtime.models.dits import hunyuan3d_paint as hp
 from sglang.multimodal_gen.runtime.models.dits.hunyuan3d_paint import (
     Hunyuan3DPaintUNet,
     _ChannelsLastTransformer2DModel,
@@ -109,26 +108,16 @@ def test_channels_last_transformer2d_preserves_layout_and_state_dict():
     torch.testing.assert_close(out_nchw, out_ref, rtol=1e-5, atol=1e-5)
 
 
-def test_quality_exact_disables_fast_paint_attn():
-    exact_req = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
-    lossless_req = SimpleNamespace(sampling_params=SimpleNamespace(quality="lossless"))
-    assert hp._allow_fast_paint_attn() is True
-    with set_forward_context(0, None, forward_batch=exact_req):
-        assert hp._allow_fast_paint_attn() is False
-    with set_forward_context(0, None, forward_batch=lossless_req):
-        assert hp._allow_fast_paint_attn() is True
-    with set_forward_context(0, None):
-        assert hp._allow_fast_paint_attn() is True
-
-
-@pytest.mark.parametrize("mode", ["RGB", "RGBA", "L"])
+@pytest.mark.parametrize("mode", ["RGB", "RGBA", "L", "mixed"])
 def test_pil_views_to_tensor_matches_reference_exact(mode: str):
     rng = np.random.default_rng(123)
-    if mode == "RGB":
+    if mode in ("RGB", "mixed"):
         imgs = [
             Image.fromarray(rng.integers(0, 256, (128, 128, 3), dtype=np.uint8), "RGB")
             for _ in range(6)
         ]
+        if mode == "mixed":
+            imgs[-1] = imgs[-1].convert("RGBA")
     elif mode == "RGBA":
         imgs = [
             Image.fromarray(rng.integers(0, 256, (128, 128, 4), dtype=np.uint8), "RGBA")
@@ -142,7 +131,8 @@ def test_pil_views_to_tensor_matches_reference_exact(mode: str):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     expected = _reference_pil_views_to_tensor(imgs, 64, device, dtype)
-    actual = Hunyuan3DPaintTexGenStage._pil_views_to_tensor(imgs, 64, device, dtype)
+    arrays = [Hunyuan3DPaintTexGenStage._pil_image_to_array(img, 64) for img in imgs]
+    actual = Hunyuan3DPaintTexGenStage._arrays_to_view_tensor(arrays, device, dtype)
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
 
@@ -193,9 +183,7 @@ def test_paint_unet_cfg_fast_path_kv_cache_and_offload_reload_parity():
         )
         cond_dict: dict[str, torch.Tensor] = {}
         outs = []
-        model.layerwise_offload_managers = (
-            [] if use_fast else [SimpleNamespace(enabled=True)]
-        )
+        request_cache = {}
         quality = "lossless" if use_fast else "exact"
         batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
         with torch.no_grad(), set_forward_context(0, None, forward_batch=batch):
@@ -207,6 +195,7 @@ def test_paint_unet_cfg_fast_path_kv_cache_and_offload_reload_parity():
                     ref_latents=ref_lat,
                     num_in_batch=3,
                     condition_embed_dict=cond_dict,
+                    request_cache=request_cache,
                     normal_imgs=norm_lat,
                     position_imgs=pos_lat,
                     camera_info_gen=cam_gen,
@@ -216,6 +205,7 @@ def test_paint_unet_cfg_fast_path_kv_cache_and_offload_reload_parity():
                 )[0]
                 outs.append(out)
                 sample = sample + 0.05
+        assert bool(request_cache) == use_fast
         return outs, set(cond_dict.keys())
 
     for seed in (42, 99):
@@ -247,7 +237,9 @@ def test_gpu_decode_postprocess_matches_vae_image_processor():
         config=None, transformer=None, scheduler=None, vae=vae
     )
     with patch.object(stage, "use_declared_component", return_value=nullcontext(vae)):
-        actual_pils = stage._decode(torch.zeros(4, 4, 8, 8, device="cuda"))
+        actual_pils = stage._decode(
+            torch.zeros(4, 4, 8, 8, device="cuda"), quality="lossless"
+        )
     for act, exp in zip(actual_pils, expected_pils, strict=True):
         diff = np.abs(np.asarray(act, dtype=np.int16) - np.asarray(exp, dtype=np.int16))
         assert int(diff.max()) <= 1

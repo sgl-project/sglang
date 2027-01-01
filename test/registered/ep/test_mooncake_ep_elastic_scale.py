@@ -297,9 +297,9 @@ class TestMooncakeElasticEpScale(CustomTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         result = response.json()
         meta_info = result["meta_info"]
-        # Scale joiners report the cohort-local DP rank. The routed request
-        # selects the global rank; the metric cohort label identifies its owner.
-        self.assertEqual(meta_info.get("dp_rank"), 0)
+        # Response metadata reports the global dp_rank used for routing;
+        # the metric cohort label identifies the owning cohort.
+        self.assertEqual(meta_info.get("dp_rank"), routed_dp_rank)
         self.assertGreater(meta_info.get("completion_tokens", 0), 1)
 
         if return_logprob:
@@ -441,7 +441,7 @@ class TestMooncakeElasticEpScale(CustomTestCase):
                 old_cohort_result,
                 context=f"EP{new_ep_size} old cohort 0",
             )
-            # The routed rank reports cohort-local dp_rank=0; the extra metric
+            # The joiner reports the global routed dp_rank; the extra metric
             # label proves this request and graph replay ran in its new cohort.
             new_cohort_result = self._assert_graph_replay(
                 routed_dp_rank=new_ep_size - 1,

@@ -187,7 +187,7 @@ class Mm(msgspec.Struct):
                 "packed uint8 patches and unpacked on the encoder device. On "
                 "single-node single-tokenizer-worker colocated Linux deployments "
                 "using CPU shared-memory transport, admitted CPU features are also "
-                "promoted once into read-only /dev/shm segments (capped at 25% of "
+                "promoted once into read-only /dev/shm segments (capped at 25 percent of "
                 "/dev/shm and shared 1x across all TP scheduler ranks) so subsequent "
                 "hits transfer only a tiny key reference with zero per-request copy. "
                 "Only processors that support "

@@ -13,8 +13,8 @@ from einops import rearrange
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from sglang.kernels.arch import current_arch
 from sglang.multimodal_gen.runtime.managers.forward_context import (
-    get_forward_context_or_none,
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
@@ -36,11 +36,6 @@ from sglang.multimodal_gen.runtime.models.dits.stable_diffusion import (
 _FA3_MIN_SEQ_LEN = 4096
 
 
-def _allow_fast_paint_attn() -> bool:
-    ctx = get_forward_context_or_none()
-    return ctx is None or ctx.forward_batch is None or request_allows_lossless()
-
-
 @lru_cache(maxsize=1)
 def _get_sm90_fa3_fn():
     try:
@@ -49,14 +44,6 @@ def _get_sm90_fa3_fn():
         return sgl_fa3.flash_attn_with_kvcache
     except (ImportError, OSError, AttributeError):
         return None
-
-
-@lru_cache(maxsize=8)
-def _is_sm90_device(device_index: int) -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability(device_index)
-    return major == 9
 
 
 def _paint_sdpa(
@@ -75,14 +62,14 @@ def _paint_sdpa(
     use_fast = (
         query.is_cuda
         and query.dtype in (torch.float16, torch.bfloat16)
-        and _allow_fast_paint_attn()
+        and request_allows_lossless()
     )
     if (
         use_fast
         and attention_mask is None
         and query.shape[1] >= _FA3_MIN_SEQ_LEN
         and key.shape[1] >= _FA3_MIN_SEQ_LEN
-        and _is_sm90_device(query.device.index or 0)
+        and current_arch().is_sm(9, 0)
     ):
         fa3_fn = _get_sm90_fa3_fn()
         if fa3_fn is not None:
@@ -186,8 +173,6 @@ class Hunyuan3DPaintTransformerBlock(nn.Module):
             if use_reference_attention
             else None
         )
-        self._fused_a1_mv_cache: tuple[tuple[Any, ...], torch.Tensor] | None = None
-        self._fused_a1_cache: tuple[tuple[Any, ...], torch.Tensor] | None = None
         if is_turbo:
             self._initialize_added_attention()
 
@@ -213,56 +198,29 @@ class Hunyuan3DPaintTransformerBlock(nn.Module):
             scale = scale.unsqueeze(-1)
         return scale
 
-    def _get_fused_a1_mv_weight(self) -> torch.Tensor | None:
-        if torch.is_grad_enabled() or self.attn_multiview is None:
-            return None
+    def _fused_qkv(self, cache, multiview: bool) -> torch.Tensor | None:
+        # A weight update may copy into an inference tensor without changing
+        # its address. Keep projections only for this denoising loop.
+        if self.layer_name in cache:
+            return cache[self.layer_name]
         a1 = self.transformer.attn1
-        am = self.attn_multiview
+        attentions = (a1, self.attn_multiview) if multiview else (a1,)
+        projections = [
+            proj for attn in attentions for proj in (attn.to_q, attn.to_k, attn.to_v)
+        ]
         if (
-            not a1.to_q.weight.is_cuda
-            or a1.to_q.bias is not None
-            or a1.to_k.bias is not None
-            or a1.to_v.bias is not None
-            or am.to_q.bias is not None
-            or am.to_k.bias is not None
-            or am.to_v.bias is not None
+            nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or any(proj.bias is not None for proj in projections)
+            or any(
+                m._forward_hooks or m._forward_pre_hooks
+                for m in (*attentions, *projections)
+            )
         ):
             return None
-        weights = (
-            a1.to_q.weight,
-            a1.to_k.weight,
-            a1.to_v.weight,
-            am.to_q.weight,
-            am.to_k.weight,
-            am.to_v.weight,
-        )
-        key = tuple((w.data_ptr(), w.device, w.dtype, w.shape) for w in weights)
-        cached = self._fused_a1_mv_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        fused = torch.cat(weights, dim=0).contiguous()
-        self._fused_a1_mv_cache = (key, fused)
-        return fused
-
-    def _get_fused_a1_weight(self) -> torch.Tensor | None:
-        if torch.is_grad_enabled():
-            return None
-        a1 = self.transformer.attn1
-        if (
-            not a1.to_q.weight.is_cuda
-            or a1.to_q.bias is not None
-            or a1.to_k.bias is not None
-            or a1.to_v.bias is not None
-        ):
-            return None
-        weights = (a1.to_q.weight, a1.to_k.weight, a1.to_v.weight)
-        key = tuple((w.data_ptr(), w.device, w.dtype, w.shape) for w in weights)
-        cached = self._fused_a1_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        fused = torch.cat(weights, dim=0).contiguous()
-        self._fused_a1_cache = (key, fused)
-        return fused
+        weight = torch.cat([proj.weight for proj in projections])
+        cache[self.layer_name] = weight
+        return weight
 
     def _project_kv(
         self,
@@ -302,50 +260,23 @@ class Hunyuan3DPaintTransformerBlock(nn.Module):
         bn, seq_len, dim = normalized.shape
         batch_size = bn // num_views
 
-        qkv_mv: torch.Tensor | None = None
-        if (
-            mode is not None
-            and "r" in mode
-            and num_views > 1
-            and self.use_multiview_attention
-            and attention_mask is None
-            and not torch.is_grad_enabled()
-            and normalized.is_cuda
-        ):
-            fused_both = self._get_fused_a1_mv_weight()
-            if fused_both is not None:
-                both = F.linear(normalized, fused_both)
-                qkv1, qkv_mv = both.chunk(2, dim=-1)
-                q1, k1, v1 = qkv1.view(bn, seq_len, 3, a1.heads, a1.head_dim).unbind(
-                    dim=2
-                )
-                out1 = _paint_sdpa(q1, k1, v1).reshape(bn, seq_len, dim)
-                hidden_states = hidden_states + a1.to_out[1](a1.to_out[0](out1))
-            else:
-                hidden_states = hidden_states + a1(
-                    normalized, attention_mask=attention_mask
-                )
-        elif (
-            attention_mask is None
-            and not torch.is_grad_enabled()
-            and normalized.is_cuda
-        ):
-            fused_a1 = self._get_fused_a1_weight()
-            if fused_a1 is not None:
-                qkv1 = F.linear(normalized, fused_a1)
-                q1, k1, v1 = qkv1.view(bn, seq_len, 3, a1.heads, a1.head_dim).unbind(
-                    dim=2
-                )
-                out1 = _paint_sdpa(q1, k1, v1).reshape(bn, seq_len, dim)
-                hidden_states = hidden_states + a1.to_out[1](a1.to_out[0](out1))
-            else:
-                hidden_states = hidden_states + a1(
-                    normalized, attention_mask=attention_mask
-                )
-        else:
+        qkv_mv = None
+        fused = None
+        qkv_cache = options.get("_qkv_cache")
+        if qkv_cache is not None and attention_mask is None:
+            multiview = num_views > 1 and self.use_multiview_attention
+            fused = self._fused_qkv(qkv_cache, multiview)
+        if fused is None:
             hidden_states = hidden_states + a1(
                 normalized, attention_mask=attention_mask
             )
+        else:
+            qkv1 = F.linear(normalized, fused)
+            if multiview:
+                qkv1, qkv_mv = qkv1.chunk(2, dim=-1)
+            q1, k1, v1 = qkv1.view(bn, seq_len, 3, a1.heads, a1.head_dim).unbind(dim=2)
+            out1 = _paint_sdpa(q1, k1, v1).reshape(bn, seq_len, dim)
+            hidden_states = hidden_states + a1.to_out[1](a1.to_out[0](out1))
 
         if mode is not None and "w" in mode:
             condition_embeddings[self.layer_name] = rearrange(
@@ -356,16 +287,15 @@ class Hunyuan3DPaintTransformerBlock(nn.Module):
             if self.attn_refview is None:
                 raise RuntimeError("Reference attention was not initialized.")
             ar = self.attn_refview
-            use_fast_ref = not torch.is_grad_enabled() and normalized.is_cuda
-            if use_fast_ref and ref_skip_uncond and batch_size == 2:
+            if kv_cache is not None:
                 cache_key = ("ref", self.layer_name)
-                if kv_cache is not None and cache_key in kv_cache:
-                    k_ref, v_ref = kv_cache[cache_key]
-                else:
-                    ref_src = condition_embeddings[self.layer_name][1:]
-                    k_ref, v_ref = self._project_kv(ar, ref_src)
-                    if kv_cache is not None:
-                        kv_cache[cache_key] = (k_ref, v_ref)
+                if cache_key not in kv_cache:
+                    ref_src = condition_embeddings[self.layer_name]
+                    if ref_skip_uncond:
+                        ref_src = ref_src[1:]
+                    kv_cache[cache_key] = self._project_kv(ar, ref_src)
+                k_ref, v_ref = kv_cache[cache_key]
+            if ref_skip_uncond:
                 q_cond = ar.to_q(normalized[num_views:]).view(
                     num_views, seq_len, ar.heads, ar.head_dim
                 )
@@ -377,15 +307,7 @@ class Hunyuan3DPaintTransformerBlock(nn.Module):
                 out_ref = ar.to_out[1](ar.to_out[0](out_ref))
                 hidden_states = hidden_states.clone()
                 hidden_states[num_views:].add_(out_ref)
-            elif use_fast_ref:
-                cache_key = ("ref", self.layer_name)
-                if kv_cache is not None and cache_key in kv_cache:
-                    k_ref, v_ref = kv_cache[cache_key]
-                else:
-                    ref_src = condition_embeddings[self.layer_name]
-                    k_ref, v_ref = self._project_kv(ar, ref_src)
-                    if kv_cache is not None:
-                        kv_cache[cache_key] = (k_ref, v_ref)
+            elif kv_cache is not None:
                 q_ref = ar.to_q(normalized).view(bn, seq_len, ar.heads, ar.head_dim)
                 k_exp = (
                     k_ref.unsqueeze(1)
@@ -455,22 +377,17 @@ class Hunyuan3DPaintTransformerBlock(nn.Module):
         norm2_states = self.transformer.norm2(hidden_states)
         a2 = self.transformer.attn2
         if (
-            not torch.is_grad_enabled()
-            and hidden_states.is_cuda
+            enc_skip_uncond
             and encoder_attention_mask is None
             and a2.to_k.bias is None
             and a2.to_v.bias is None
-            and enc_skip_uncond
-            and batch_size == 2
         ):
             enc_key = ("enc", self.layer_name)
-            if kv_cache is not None and enc_key in kv_cache:
-                k_enc, v_enc = kv_cache[enc_key]
-            else:
-                enc_src = encoder_hidden_states[num_views : num_views + 1]
-                k_enc, v_enc = self._project_kv(a2, enc_src)
-                if kv_cache is not None:
-                    kv_cache[enc_key] = (k_enc, v_enc)
+            if enc_key not in kv_cache:
+                kv_cache[enc_key] = self._project_kv(
+                    a2, encoder_hidden_states[num_views : num_views + 1]
+                )
+            k_enc, v_enc = kv_cache[enc_key]
             q_enc = a2.to_q(norm2_states[num_views:]).view(
                 num_views, seq_len, a2.heads, a2.head_dim
             )
@@ -630,8 +547,6 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
             time_embedding_dim,
         )
         self._is_turbo = is_turbo
-        self._channels_last_ptrs: tuple[int, int] | None = None
-        self._request_state: dict[int, dict[str, Any]] = {}
 
     @property
     def config(self) -> StableDiffusionUNetConfig:
@@ -645,60 +560,9 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
     def learned_text_clip_gen(self) -> torch.Tensor:
         return self.unet.learned_text_clip_gen
 
-    def _ensure_channels_last(self, device: torch.device) -> None:
-        ptrs = (
-            self.unet.conv_in.weight.data_ptr(),
-            self.unet_dual.conv_in.weight.data_ptr(),
-        )
-        if self._channels_last_ptrs == ptrs:
-            return
-        if self.unet.conv_in.weight.device == device:
-            self.unet.to(memory_format=torch.channels_last)
-        if self.unet_dual.conv_in.weight.device == device:
-            self.unet_dual.to(memory_format=torch.channels_last)
-        self._channels_last_ptrs = (
-            self.unet.conv_in.weight.data_ptr(),
-            self.unet_dual.conv_in.weight.data_ptr(),
-        )
-
-    def _paint_blocks(self) -> list[Hunyuan3DPaintTransformerBlock]:
-        blocks: list[Hunyuan3DPaintTransformerBlock] = []
-        for module in self.unet.modules():
-            if isinstance(module, Hunyuan3DPaintTransformerBlock):
-                blocks.append(module)
-        return blocks
-
-    def _compute_kv_dict(
-        self,
-        *,
-        condition_embed_dict: dict[str, torch.Tensor],
-        encoder_hidden_states: torch.Tensor,
-        ref_skip_uncond: bool,
-        enc_skip_uncond: bool,
-    ) -> dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]]:
-        kv_dict: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
-        for block in self._paint_blocks():
-            if block.use_reference_attention and block.attn_refview is not None:
-                ref_src = condition_embed_dict[block.layer_name]
-                if ref_skip_uncond:
-                    ref_src = ref_src[1:]
-                kv_dict[("ref", block.layer_name)] = block._project_kv(
-                    block.attn_refview, ref_src
-                )
-            if (
-                enc_skip_uncond
-                and block.transformer.attn2.to_k.bias is None
-                and block.transformer.attn2.to_v.bias is None
-            ):
-                kv_dict[("enc", block.layer_name)] = block._project_kv(
-                    block.transformer.attn2, encoder_hidden_states[1:2]
-                )
-        return kv_dict
-
     def _prepare_request_state(
         self,
         *,
-        condition_embed_dict: dict[str, torch.Tensor],
         batch_size: int,
         num_generated: int,
         encoder_hidden_states: torch.Tensor,
@@ -708,15 +572,6 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
         ref_scale: float | torch.Tensor,
         use_fast_cuda: bool,
     ) -> dict[str, Any]:
-        req_id = id(condition_embed_dict)
-        state = self._request_state.get(req_id)
-        if state is not None and state.get("embed_len") == len(condition_embed_dict):
-            return state
-
-        # Bound cache size so old request tensors are released promptly.
-        if len(self._request_state) >= 2:
-            self._request_state.clear()
-
         ref_skip_uncond = False
         enc_skip_uncond = False
         if use_fast_cuda and batch_size == 2:
@@ -749,28 +604,15 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
                 torch.cat(cond_parts, dim=2), "b n c h w -> (b n) c h w"
             )
 
-        kv_cache: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
-        if use_fast_cuda:
-            kv_cache = self._compute_kv_dict(
-                condition_embed_dict=condition_embed_dict,
-                encoder_hidden_states=encoder_hidden_states,
-                ref_skip_uncond=ref_skip_uncond,
-                enc_skip_uncond=enc_skip_uncond,
-            )
-
-        state = {
-            "req_id": req_id,
-            "embed_len": len(condition_embed_dict),
+        return {
+            "kv_cache": {},
+            "qkv_cache": {},
             "ref_skip_uncond": ref_skip_uncond,
             "enc_skip_uncond": enc_skip_uncond,
             "camera_gen": camera_gen,
             "encoder_gen": encoder_gen,
             "cond_flat": cond_flat,
-            "kv_cache": kv_cache,
-            "ref_scale": ref_scale,
         }
-        self._request_state[req_id] = state
-        return state
 
     def forward(
         self,
@@ -781,6 +623,7 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
         ref_latents: torch.Tensor,
         num_in_batch: int,
         condition_embed_dict: dict[str, torch.Tensor],
+        request_cache: dict[str, Any] | None = None,
         normal_imgs: torch.Tensor | None = None,
         position_imgs: torch.Tensor | None = None,
         camera_info_gen: torch.Tensor,
@@ -803,16 +646,22 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
                 "Hunyuan3D Paint expects square latents and a matching view count."
             )
 
-        use_fast_cuda = (
+        resident = (
             sample.is_cuda
             and not torch.is_grad_enabled()
             and not is_layerwise_offloaded_module(self)
         )
-        if use_fast_cuda:
-            self._ensure_channels_last(sample.device)
-
+        use_fast_cuda = resident and request_allows_lossless()
         if not condition_embed_dict:
-            self._request_state.pop(id(condition_embed_dict), None)
+            if request_cache is not None:
+                request_cache.clear()
+            if resident:
+                layout = (
+                    torch.channels_last if use_fast_cuda else torch.contiguous_format
+                )
+                for unet in (self.unet, self.unet_dual):
+                    if not unet.conv_in.weight.is_contiguous(memory_format=layout):
+                        unet.to(memory_format=layout)
             num_reference = ref_latents.shape[1]
             camera_ref = rearrange(camera_info_ref, "b n -> (b n)")
             reference = rearrange(ref_latents, "b n c h w -> (b n) c h w")
@@ -835,17 +684,20 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
                 },
             )
 
-        state = self._prepare_request_state(
-            condition_embed_dict=condition_embed_dict,
-            batch_size=batch_size,
-            num_generated=num_generated,
-            encoder_hidden_states=encoder_hidden_states,
-            camera_info_gen=camera_info_gen,
-            normal_imgs=normal_imgs,
-            position_imgs=position_imgs,
-            ref_scale=ref_scale,
-            use_fast_cuda=use_fast_cuda,
-        )
+        state = request_cache if use_fast_cuda and request_cache is not None else {}
+        if not state:
+            state.update(
+                self._prepare_request_state(
+                    batch_size=batch_size,
+                    num_generated=num_generated,
+                    encoder_hidden_states=encoder_hidden_states,
+                    camera_info_gen=camera_info_gen,
+                    normal_imgs=normal_imgs,
+                    position_imgs=position_imgs,
+                    ref_scale=ref_scale,
+                    use_fast_cuda=use_fast_cuda,
+                )
+            )
 
         sample_flat = rearrange(sample, "b n c h w -> (b n) c h w")
         if state["cond_flat"] is not None:
@@ -863,6 +715,7 @@ class Hunyuan3DPaintUNet(nn.Module, LayerwiseOffloadableModuleMixin):
             "ref_scale": ref_scale,
         }
         if use_fast_cuda:
+            options["_qkv_cache"] = state["qkv_cache"]
             options["_kv_cache"] = state["kv_cache"]
             options["_ref_skip_uncond"] = state["ref_skip_uncond"]
             options["_enc_skip_uncond"] = state["enc_skip_uncond"]
