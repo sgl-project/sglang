@@ -21,7 +21,10 @@ from sglang.kernels.ops.gemm.bf16_fp32 import (
     linear_bf16_fp32,
     mark_hpc_bf16xfp32_gemm_enabled,
 )
-from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16, tiny_router_gemm_max_tokens
+from sglang.kernels.ops.gemm.tiny_gemm import (
+    tiny_gemm_bf16,
+    tiny_router_gemm_max_tokens,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.utils.common import set_weight_attrs

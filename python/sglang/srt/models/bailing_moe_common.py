@@ -83,7 +83,9 @@ def init_bailing_gate(layer, config, prefix, gate_cls) -> None:
         hidden_size=config.hidden_size,
         num_experts=config.num_experts,
         params_dtype=layer.router_dtype,
-        has_correction_bias=bool(getattr(config, "moe_router_enable_expert_bias", False)),
+        has_correction_bias=bool(
+            getattr(config, "moe_router_enable_expert_bias", False)
+        ),
         correction_bias_name="expert_bias",
         prefix=add_prefix("gate", prefix),
     )

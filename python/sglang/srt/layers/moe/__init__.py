@@ -1,8 +1,8 @@
+from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.router_gate import (
     ROUTER_HPC_GEMM_MIN_M,
     RouterGate,
-    tiny_router_gemm_max_tokens,
 )
 from sglang.srt.layers.moe.utils import (
     AscendOpsConfig,
