@@ -28,7 +28,6 @@ BATCH_SIZES = get_ci_test_range(
 def _ref(k_nope, k_pe, v, k_scale_inv, v_scale_inv, fp8_dtype):
     s, h, qk_nope = k_nope.shape
     qk_rope = k_pe.shape[-1]
-    v_head = v.shape[-1]
     if k_pe.dim() == 3:
         k_pe = k_pe.squeeze(1)
 

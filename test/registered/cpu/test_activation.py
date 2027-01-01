@@ -13,7 +13,7 @@ register_cpu_ci(est_time=10, suite="extra-test-cpu-arm64")
 
 torch.manual_seed(1234)
 
-M = [128, 129, 257]
+M = [1, 3, 128, 129, 257]
 N = [22016, 22018]
 DTYPES = [torch.float16, torch.bfloat16]
 

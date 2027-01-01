@@ -44,13 +44,6 @@ _WINO_FILTER_CACHES: WeakKeyDictionary[nn.Module, dict] = WeakKeyDictionary()
 _COMPUTE_WEIGHT_CACHES: WeakKeyDictionary[nn.Module, tuple] = WeakKeyDictionary()
 
 
-def _tensor_version(t: torch.Tensor) -> Optional[int]:
-    try:
-        return None if t.is_inference() else t._version
-    except RuntimeError:
-        return None
-
-
 if _HAS_TRITON:
 
     @triton.jit
@@ -391,19 +384,21 @@ def _get_compute_cl3d_weight_bias(
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     w = conv.weight
     b = conv.bias
-    sig = (
-        id(w),
-        w.data_ptr(),
-        _tensor_version(w),
-        None if b is None else (id(b), b.data_ptr(), _tensor_version(b)),
-        compute_dtype,
-    )
-    entry = _COMPUTE_WEIGHT_CACHES.get(conv)
-    if entry is not None and entry[0] == sig:
-        return entry[1], entry[2]
+    cacheable = not w.is_inference() and (b is None or not b.is_inference())
+    if cacheable:
+        sig = (
+            id(w),
+            w.data_ptr(),
+            w._version,
+            None if b is None else (id(b), b.data_ptr(), b._version),
+            compute_dtype,
+        )
+        entry = _COMPUTE_WEIGHT_CACHES.get(conv)
+        if entry is not None and entry[0] == sig:
+            return entry[1], entry[2]
     w_cl = w.to(dtype=compute_dtype, memory_format=torch.channels_last_3d)
     b_dt = None if b is None else b.to(dtype=compute_dtype)
-    if w_cl.nbytes <= _MAX_CACHED_WEIGHT_BYTES:
+    if cacheable and w_cl.nbytes <= _MAX_CACHED_WEIGHT_BYTES:
         _COMPUTE_WEIGHT_CACHES[conv] = (sig, w_cl, b_dt)
     return w_cl, b_dt
 
@@ -562,19 +557,17 @@ def winograd_conv3d_sympad(
     )
 
     weight = conv.weight
-    sig = (id(weight), weight.data_ptr(), _tensor_version(weight), tile, wino_dtype)
-    cache = _WINO_FILTER_CACHES.get(conv)
-    filt = None
-    if cache is not None:
-        entry = cache.get(tile)
-        if entry is not None and entry[0] == sig:
-            filt = entry[1]
-    if filt is None:
+    if weight.is_inference():
         filt = _pack_winograd_weight_fast(weight, tile, wino_dtype=wino_dtype)
-        if cache is None:
-            cache = {}
-            _WINO_FILTER_CACHES[conv] = cache
-        cache[tile] = (sig, filt)
+    else:
+        sig = (id(weight), weight.data_ptr(), weight._version, wino_dtype)
+        cache = _WINO_FILTER_CACHES.setdefault(conv, {})
+        entry = cache.get(tile)
+        if entry is None or entry[0] != sig:
+            filt = _pack_winograd_weight_fast(weight, tile, wino_dtype=wino_dtype)
+            cache[tile] = (sig, filt)
+        else:
+            filt = entry[1]
 
     out = x.new_empty((1, d, h, w, cout))
     has_bias = conv.bias is not None
