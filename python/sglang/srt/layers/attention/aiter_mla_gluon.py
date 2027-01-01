@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -29,10 +28,7 @@ logger = logging.getLogger(__name__)
 
 @functools.lru_cache(maxsize=1)
 def _gluon_fn():
-    """aiter mla gluon entry point return None if disabled"""
-    if not envs.SGLANG_AITER_MLA_GLUON.get():
-        logger.info("aiter mla gluon is disabled manually.")
-        return None
+    """Resolve the Gluon entry point when AITER and Triton both support it."""
     try:
         import triton
         import triton.experimental.gluon.language as gl

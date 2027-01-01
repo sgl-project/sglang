@@ -9,6 +9,7 @@ import unittest
 import torch
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.ascend.visible_device_utils import parse_visible_device_index
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -19,14 +20,19 @@ from sglang.test.test_utils import (
 
 register_npu_ci(
     est_time=400,
-    suite="full-2-npu-a3",
+    suite="full-test-2-npu-a3",
     nightly=True,
 )
 
 if "ASCEND_RT_VISIBLE_DEVICES" not in os.environ:
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = "0,1"
 DEFAULT_PORT_FOR_SRT_TEST_RUNNER = (
-    8000 + int(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0")[0]) * 100
+    8000
+    + parse_visible_device_index(
+        os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0"),
+        first_char_for_numeric=True,
+    )
+    * 100
 )
 DEFAULT_URL_FOR_TEST = f"http://127.0.0.1:{DEFAULT_PORT_FOR_SRT_TEST_RUNNER + 1000}"
 
@@ -60,7 +66,8 @@ class TestMemoryConsumptionAscend(CustomTestCase):
                 "--max-total-tokens",
                 "1024",
                 "--disable-radix-cache",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
             ],
             env={
                 "TRANSFORMERS_VERBOSITY": "error",

@@ -5,6 +5,7 @@ import logging
 from sglang.kernels.ops.kv_canary.consts import FailReason
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.endpoint import is_sweep_tag
 from sglang.srt.kv_canary.state import CanaryDeviceState
 
 logger = logging.getLogger(__name__)
@@ -33,32 +34,41 @@ class ViolationReporter:
     def is_raised(self) -> bool:
         return self._raised
 
-    def log_or_raise_violation(self, *, outer_step_counter: int) -> None:
-        violation_log = self._device_state.violation_log
-        write_index = int(violation_log.violation_write_index.cpu().item())
-        if write_index == 0:
+    def log_or_raise_violation(
+        self, *, write_index: int, outer_step_counter: int
+    ) -> None:
+        start = self._last_logged_write_index
+        if write_index <= start or self._raised:
             return
-        ring = violation_log.violation_ring.cpu()
+        ring = self._device_state.violation_log.violation_ring
         ring_capacity = int(ring.shape[0])
+        if start > ring_capacity:
+            return
+        if start == ring_capacity:
+            # The previous sample filled the ring exactly. No new row can carry
+            # the first overflow warning, so report it once without a device copy.
+            logger.warning(
+                "kv-canary: violation buffer full, dropping further details "
+                "total_violations=%d ring_overflow=True step_when_pumped=%d",
+                write_index,
+                outer_step_counter,
+            )
+            self._last_logged_write_index = write_index
+            return
+
         valid_count = min(write_index, ring_capacity)
         ring_overflow = write_index > ring_capacity
-
-        start = min(self._last_logged_write_index, valid_count)
-        if start >= valid_count:
-            return
-
         messages: list[str] = [
             _format_violation(
-                row=ring[i].tolist(),
+                row=row.tolist(),
                 total=write_index,
                 ring_overflow=ring_overflow,
                 step_when_pumped=outer_step_counter,
             )
-            for i in range(start, valid_count)
+            for row in ring[start:valid_count].cpu()
         ]
-        self._last_logged_write_index = valid_count
+        self._last_logged_write_index = write_index
 
-        # log mode: always surface every violation as WARNING.
         if self._config.mode is CanaryMode.LOG:
             for message in messages:
                 logger.warning(message)
@@ -69,12 +79,7 @@ class ViolationReporter:
 
 def _canary_kind_label(tag: CanaryLaunchTag) -> str:
     name_lower = tag.name.lower()
-    if tag in (
-        CanaryLaunchTag.SWEEP_K_FULL,
-        CanaryLaunchTag.SWEEP_V_FULL,
-        CanaryLaunchTag.SWEEP_K_SWA,
-        CanaryLaunchTag.SWEEP_V_SWA,
-    ):
+    if is_sweep_tag(tag):
         return name_lower
     return f"per_forward_{name_lower}"
 
@@ -103,6 +108,9 @@ def _format_violation(
         tag_label = f"unknown({int(kernel_kind)})"
         canary_kind = tag_label
     bits_int = int(fail_reason_bits)
+    if bits_int & FailReason.VERIFY_PAGE_MISMATCH:
+        tag_label = "MLA_PAGE_GATHER"
+        canary_kind = "per_forward_mla_page_gather"
     reasons = [_reason_label(bit) for bit in FailReason if bits_int & int(bit)]
     is_write = bool(bits_int & int(_WRITE_BITS))
     u64_mask = (1 << 64) - 1
@@ -135,7 +143,14 @@ def _format_violation(
     )
 
     has_token_check = bool(bits_int & int(_TOKEN_BITS))
-    if is_write:
+    # Address failures use the auxiliary word for slot IDs, never a chain hash.
+    if bits_int & FailReason.VERIFY_PAGE_MISMATCH:
+        body = [f"  address: token slot={slot_idx} page-derived slot={expected_aux}"]
+    elif bits_int & FailReason.VERIFY_ROW_UNBOUND:
+        body = [f"  address: current slot={slot_idx} predecessor slot={expected_aux}"]
+    elif bits_int & FailReason.WRITE_ROW_UNBOUND:
+        body = ["  address: write destination or predecessor unavailable"]
+    elif is_write:
         running_prev_hash = int(stored_chain_hash) & u64_mask
         body = [
             (

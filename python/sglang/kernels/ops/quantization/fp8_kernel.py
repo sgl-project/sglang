@@ -26,6 +26,7 @@ from sglang.kernels.ops.quantization.fp8_utils import fp8_dtype_to_triton
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     ceil_align,
+    is_cpu,
     is_cuda,
     is_hip,
     is_musa,
@@ -37,25 +38,57 @@ _is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_xpu = is_xpu()
+_is_cpu = is_cpu()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 if _is_cuda:
-    from sglang.kernels.ops.quantization import sgl_per_token_quant_fp8
     from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
         per_tensor_quant_fp8 as sgl_per_tensor_quant_fp8,
     )
     from sglang.kernels.ops.quantization.per_token_group_quant import (
         per_token_group_quant,
     )
+    from sglang.kernels.ops.quantization.per_token_quant_fp8 import per_token_quant_fp8
 elif _is_xpu:
-    from sgl_kernel import sgl_per_tensor_quant_fp8, sgl_per_token_quant_fp8
-
-if _is_musa:
-    from sgl_kernel import sgl_per_token_quant_fp8
+    from sgl_kernel import sgl_per_tensor_quant_fp8
+    from sgl_kernel import sgl_per_token_quant_fp8 as per_token_quant_fp8
+elif _is_musa:
+    import sgl_kernel  # noqa: F401 - load the MUSA operator registrations.
 
     from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
         per_tensor_quant_fp8 as sgl_per_tensor_quant_fp8,
     )
+
+    per_token_quant_fp8 = torch.ops.sgl_kernel._musa_per_token_quant_fp8.default
+else:
+    # define default functions
+    def sgl_per_tensor_quant_fp8(
+        input: torch.Tensor,
+        output_q: torch.Tensor,
+        output_s: torch.Tensor,
+        is_static: bool = False,
+    ) -> None:
+        """Per-tensor FP8 quantization using native PyTorch operations."""
+        x = input.float()
+        if not is_static:
+            scale = x.abs().amax().clamp(min=1e-12) / fp8_max
+            output_s.copy_(scale.reshape_as(output_s))
+        quantized = (x / output_s.reshape(())).clamp(fp8_min, fp8_max).to(fp8_dtype)
+        output_q[: input.shape[0]].copy_(quantized)
+
+    def per_token_quant_fp8(
+        input: torch.Tensor,
+        output_q: torch.Tensor,
+        output_s: torch.Tensor,
+    ) -> None:
+        """Per-token FP8 quantization using native PyTorch operations."""
+        x = input.float()
+        num_tokens = input.shape[0]
+        scale = x.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / fp8_max
+        output_s[:num_tokens].view(num_tokens, 1).copy_(scale)
+        quantized = (x / scale).clamp(fp8_min, fp8_max).to(fp8_dtype)
+        output_q[:num_tokens].copy_(quantized)
+
 
 if _is_musa:
     # per_token_group_quant is CUDA-only JIT; MUSA keeps the AOT v2 group-quant op.
@@ -600,7 +633,7 @@ def _run_per_token_group_quant_8bit_kernel(
         and not (
             x.dtype == torch.bfloat16
             and x.ndim == 2
-            and x_s.is_contiguous()
+            and (x_s.is_contiguous() or x_s.stride(0) == 1)
             and x_q.dtype == fp8_dtype
             and group_size == 32
             and eps == 1e-10
@@ -794,13 +827,35 @@ def sglang_per_token_quant_fp8(
         )
     )
 
-    sgl_per_token_quant_fp8(x, x_q, x_s)
+    per_token_quant_fp8(x, x_q, x_s)
 
     return x_q, x_s
 
 
 if _is_cuda:
     per_token_group_quant_fp8 = sglang_per_token_group_quant_fp8
+elif _is_cpu:
+
+    def per_token_group_quant_fp8(
+        x: torch.Tensor,
+        group_size: int,
+        eps: float = 1e-10,
+        dtype: torch.dtype = fp8_dtype,
+        column_major_scales: bool = False,
+        scale_tma_aligned: bool = False,
+        scale_ue8m0: bool = False,
+        fuse_silu_and_mul: bool = False,
+        masked_m: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        assert dtype == torch.float8_e4m3fn
+        assert not column_major_scales
+        assert not scale_tma_aligned
+        assert not scale_ue8m0
+        assert not fuse_silu_and_mul
+        assert masked_m is None
+        return torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_cpu(
+            x, group_size, eps
+        )
 else:
     per_token_group_quant_fp8 = _per_token_group_quant_8bit_raw
 
@@ -879,6 +934,15 @@ def static_quant_fp8(
     """
     assert x.is_contiguous(), "`x` is not contiguous"
     assert x_s.numel() == 1, "only supports per-tensor scale"
+
+    if _is_cpu:
+        x_q_2d, _ = torch.ops.sgl_kernel.sgl_per_tensor_quant_fp8_cpu(
+            x.reshape(-1, x.shape[-1]), x_s
+        )
+        x_q = x_q_2d.reshape(x.shape)
+        if repeat_scale:
+            return x_q, x_s.repeat(x.numel() // x.shape[-1]).view(-1, 1)
+        return x_q, x_s
 
     x_q = torch.empty_like(x, device=x.device, dtype=fp8_dtype)
     M = x.numel() // x.shape[-1]
@@ -1151,7 +1215,7 @@ if _is_hip:
         M, N = input.shape
         eps = 1e-12
         # Compute per-token scale
-        absmax = input.abs().max(dim=1, keepdim=True).values
+        absmax = input.abs().amax(dim=1, keepdim=True)
         absmax = torch.clamp(absmax, min=eps)
         scale_val = absmax / fp8_max
         scale.copy_(scale_val)
@@ -1217,6 +1281,36 @@ if _is_hip:
 
         return output, scale
 
+elif _is_cpu:
+
+    def scaled_fp8_quant(
+        input: torch.Tensor,
+        scale: Optional[torch.Tensor] = None,
+        num_token_padding: Optional[int] = None,
+        use_per_token_if_dynamic: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert input.ndim == 2, f"Expected 2D input tensor, got {input.ndim}D"
+        per_token = scale is None and use_per_token_if_dynamic
+        if per_token:
+            output, scale = torch.ops.sgl_kernel.sgl_per_token_quant_fp8_cpu(input)
+        else:
+            output, computed_scale = torch.ops.sgl_kernel.sgl_per_tensor_quant_fp8_cpu(
+                input, scale
+            )
+            if scale is None:
+                scale = computed_scale
+
+        num_rows = input.shape[0]
+        if num_token_padding and num_token_padding > num_rows:
+            padded = output.new_zeros((num_token_padding, input.shape[1]))
+            padded[:num_rows] = output
+            output = padded
+            if per_token:
+                padded_scale = scale.new_zeros((num_token_padding, 1))
+                padded_scale[:num_rows] = scale
+                scale = padded_scale
+        return output, scale
+
 else:
 
     def scaled_fp8_quant(
@@ -1237,7 +1331,7 @@ else:
                 scale = torch.empty(
                     (shape[0], 1), device=input.device, dtype=torch.float32
                 )
-                sgl_per_token_quant_fp8(input, output, scale)
+                per_token_quant_fp8(input, output, scale)
             else:
                 scale = torch.zeros(1, device=input.device, dtype=torch.float32)
                 sgl_per_tensor_quant_fp8(

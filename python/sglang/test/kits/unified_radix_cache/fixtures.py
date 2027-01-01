@@ -65,7 +65,7 @@ def drop_hicache_atexit_pin(cache):
     atexit.unregister(cache.shutdown)
 
 
-def write_backup(cache, node, write_back: bool = False) -> int:
+def write_backup(cache, node, write_back: bool = False) -> int | None:
     """Back up one node's KV D->H via the tree's build+execute primitives."""
     return cache._execute_and_commit_kv_backup(
         BackupKV(node_ids=cache.tree_core.build_backup_node_ids(node, write_back)),
@@ -121,6 +121,7 @@ def build_fixture(
     ] = None,
     tree_core_backend: Optional[str] = None,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
+    enable_media_prefix: bool = False,
 ):
     """Create (tree, allocator, req_to_token_pool) from a CacheConfig.
 
@@ -133,6 +134,7 @@ def build_fixture(
         page_size=cfg.page_size,
         enable_int8_mamba_checkpoint=cfg.enable_int8_mamba_checkpoint,
         hybrid_cache_checkpoints_level=cfg.hybrid_cache_checkpoints_level,
+        hybrid_cache_checkpoint_policy=cfg.hybrid_cache_checkpoint_policy,
     )
     # The dummy HF config cannot supply mamba_cache_chunk_size, so preset
     # FLA_CHUNK_SIZE.
@@ -163,7 +165,7 @@ def build_fixture(
             size=cfg.max_num_reqs,
             mamba_size=cfg.mamba_cache_size,
             mamba_spec_state_size=cfg.max_num_reqs,
-            max_context_len=cfg.max_context_len,
+            row_width=cfg.max_context_len,
             device=device,
             enable_memory_saver=False,
             cache_params=mamba2_cache_params,
@@ -176,7 +178,7 @@ def build_fixture(
     else:
         req_to_token_pool = ReqToTokenPool(
             size=cfg.max_num_reqs,
-            max_context_len=cfg.max_context_len,
+            row_width=cfg.max_context_len,
             device=device,
             enable_memory_saver=False,
         )
@@ -273,6 +275,7 @@ def build_fixture(
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names or KvEventLoraNames(),
         enable_session_radix_cache=enable_session_radix_cache,
+        enable_media_prefix=enable_media_prefix,
         eviction_policy=cfg.eviction_policy,
         is_eagle=cfg.is_eagle,
         component_registry_override=component_registry_override,

@@ -1,29 +1,17 @@
 from __future__ import annotations
 
 import sys
-from typing import Tuple, Union
+from typing import Tuple
 
 import pytest
 import torch
 import triton
 
-from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kernels.deepseek_v4.common import (
-    LegacyContext,
-    PagedContext,
-    make_legacy_context,
-    make_paged_context,
-    make_state_pool,
-    run_compress_decode,
-    run_compress_prefill,
-    to_seq_extend,
-)
+from sglang.test.kernels.deepseek_v4.compress import CompressChecks
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_amd_ci(est_time=30, suite="nightly-amd-kernel-1-gpu", nightly=True)
-
-Context = Union[LegacyContext, PagedContext]
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # c128 input row layout: | kv | score |  each [head_dim]
 HEAD_DIM = 512
@@ -56,6 +44,16 @@ def _make_inputs(
     return kv_score_input_cpu, ape_cpu
 
 
+_CHECKS = CompressChecks(
+    ratio=RATIO,
+    head_dim=HEAD_DIM,
+    make_inputs=_make_inputs,
+    reference=_gt_compress,
+    atol=ATOL,
+    rtol=RTOL,
+)
+
+
 # -----------------------------------------------------------------------------
 # Tests
 # -----------------------------------------------------------------------------
@@ -65,29 +63,9 @@ def _make_inputs(
 @pytest.mark.parametrize("seq_len", [128, 256, 512])
 def test_prefill_no_context(mode: str, seq_len: int) -> None:
     """Single-shot prefill, no prefix. Every compress event must match fp64 GT."""
-    if mode == "legacy":
-        ctx: Context = make_legacy_context(
-            bs=1, compress_ratio=RATIO, head_dim=HEAD_DIM
-        )
-    else:
-        ctx = make_paged_context(bs=1, compress_ratio=RATIO, head_dim=HEAD_DIM)
-
-    seq_lens_cpu, extend_lens_cpu, num_q = to_seq_extend([(seq_len, seq_len)])
-    kv_in_cpu, ape_cpu = _make_inputs(num_q, ctx.head_dim, seed=seq_len)
-
-    pool = make_state_pool(ctx.num_pages, RATIO, ctx.head_dim)
-    out = run_compress_prefill(
-        ctx,
-        pool,
-        kv_in_cpu.to(get_device()),
-        ape_cpu.to(get_device()),
-        seq_lens_cpu,
-        extend_lens_cpu,
-    )
-
-    # Compact prefill output: row per compress plan, in CPU-planner order.
+    kv_in_cpu, ape_cpu, out = _CHECKS.prefill(mode, [(seq_len, seq_len)], seed=seq_len)
     for plan_id, P in enumerate(range(RATIO - 1, seq_len, RATIO)):
-        gt = _gt_compress(kv_in_cpu, ape_cpu, P=P, head_dim=ctx.head_dim)
+        gt = _gt_compress(kv_in_cpu, ape_cpu, P=P, head_dim=HEAD_DIM)
         triton.testing.assert_close(out[plan_id].cpu(), gt, atol=ATOL, rtol=RTOL)
 
 
@@ -95,46 +73,7 @@ def test_prefill_no_context(mode: str, seq_len: int) -> None:
 @pytest.mark.parametrize("prefix_len", [0, 128, 256])
 def test_prefill_then_decode(mode: str, prefix_len: int) -> None:
     """Prefill ``prefix_len`` tokens, then decode through to the next 128 boundary."""
-    seq_len = prefix_len + RATIO  # one full compress chunk after prefix
-
-    if mode == "legacy":
-        ctx: Context = make_legacy_context(
-            bs=1, compress_ratio=RATIO, head_dim=HEAD_DIM
-        )
-    else:
-        ctx = make_paged_context(bs=1, compress_ratio=RATIO, head_dim=HEAD_DIM)
-
-    kv_full_cpu, ape_cpu = _make_inputs(
-        seq_len, ctx.head_dim, seed=seq_len + prefix_len
-    )
-    pool = make_state_pool(ctx.num_pages, RATIO, ctx.head_dim)
-
-    if prefix_len > 0:
-        seq_lens_cpu, extend_lens_cpu, _ = to_seq_extend([(prefix_len, prefix_len)])
-        run_compress_prefill(
-            ctx,
-            pool,
-            kv_full_cpu[:prefix_len].to(get_device()),
-            ape_cpu.to(get_device()),
-            seq_lens_cpu,
-            extend_lens_cpu,
-        )
-
-    final_out = None
-    for k in range(RATIO):
-        cur_seq_len = prefix_len + k + 1
-        seq_lens_gpu = torch.tensor(
-            [cur_seq_len], dtype=torch.int64, device=get_device()
-        )
-        kv_step = kv_full_cpu[prefix_len + k : prefix_len + k + 1].to(get_device())
-        out = run_compress_decode(
-            ctx, pool, kv_step, ape_cpu.to(get_device()), seq_lens_gpu
-        )
-        if cur_seq_len % RATIO == 0:
-            final_out = out
-
-    P = seq_len - 1
-    gt = _gt_compress(kv_full_cpu, ape_cpu, P=P, head_dim=ctx.head_dim)
+    final_out, gt = _CHECKS.decode(mode, prefix_len)
     assert final_out is not None
     triton.testing.assert_close(final_out[0].cpu(), gt, atol=ATOL, rtol=RTOL)
 
@@ -150,94 +89,14 @@ def test_prefill_then_extend(mode: str, prefix_len: int, extend_len: int) -> Non
     nonzero (window_size - min(j+1, window_size)) and the overlap must be read
     out of the state buffer. Every compress event in the extend is checked.
     """
-    seq_len = prefix_len + extend_len
-
-    if mode == "legacy":
-        ctx: Context = make_legacy_context(
-            bs=1, compress_ratio=RATIO, head_dim=HEAD_DIM
-        )
-    else:
-        ctx = make_paged_context(bs=1, compress_ratio=RATIO, head_dim=HEAD_DIM)
-
-    kv_full_cpu, ape_cpu = _make_inputs(seq_len, ctx.head_dim, seed=prefix_len)
-    pool = make_state_pool(ctx.num_pages, RATIO, ctx.head_dim)
-
-    seq_lens_cpu, extend_lens_cpu, _ = to_seq_extend([(prefix_len, prefix_len)])
-    run_compress_prefill(
-        ctx,
-        pool,
-        kv_full_cpu[:prefix_len].to(get_device()),
-        ape_cpu.to(get_device()),
-        seq_lens_cpu,
-        extend_lens_cpu,
-    )
-
-    seq_lens_cpu, extend_lens_cpu, _ = to_seq_extend([(seq_len, extend_len)])
-    out = run_compress_prefill(
-        ctx,
-        pool,
-        kv_full_cpu[prefix_len:].to(get_device()),
-        ape_cpu.to(get_device()),
-        seq_lens_cpu,
-        extend_lens_cpu,
-    )
-
-    # One compact output row per compress event in the extend, position-ascending.
-    first_event = ((prefix_len // RATIO) + 1) * RATIO - 1
-    for plan_id, P in enumerate(range(first_event, seq_len, RATIO)):
-        gt = _gt_compress(kv_full_cpu, ape_cpu, P=P, head_dim=ctx.head_dim)
-        triton.testing.assert_close(
-            out[plan_id].cpu(), gt, atol=ATOL, rtol=RTOL, err_msg=f"{plan_id=}, {P=}"
-        )
+    _CHECKS.check_extend(mode, prefix_len, extend_len)
 
 
 @pytest.mark.parametrize("mode", ["legacy", "paged"])
 def test_prefill_multibatch(mode: str) -> None:
     """Multi-batch prefill, each batch ending at a different chunk count."""
     seq_extend = [(128, 128), (256, 256), (384, 384)]
-    bs = len(seq_extend)
-    if mode == "legacy":
-        ctx: Context = make_legacy_context(
-            bs=bs, compress_ratio=RATIO, head_dim=HEAD_DIM
-        )
-    else:
-        ctx = make_paged_context(bs=bs, compress_ratio=RATIO, head_dim=HEAD_DIM)
-
-    seq_lens_cpu, extend_lens_cpu, num_q = to_seq_extend(seq_extend)
-    kv_in_cpu, ape_cpu = _make_inputs(num_q, ctx.head_dim, seed=99)
-    pool = make_state_pool(ctx.num_pages, RATIO, ctx.head_dim)
-    out = run_compress_prefill(
-        ctx,
-        pool,
-        kv_in_cpu.to(get_device()),
-        ape_cpu.to(get_device()),
-        seq_lens_cpu,
-        extend_lens_cpu,
-    )
-
-    # Compact: walk batches in order, then positions in order; matches the
-    # CPU planner's emit order for plan_c.
-    base = 0
-    plan_id = 0
-    for b, (seq, ext) in enumerate(seq_extend):
-        for j in range(ext):
-            P = j  # prefix=0
-            if (P + 1) % RATIO != 0:
-                continue
-            gt = _gt_compress(
-                kv_in_cpu[base : base + ext],
-                ape_cpu,
-                P=P,
-                head_dim=ctx.head_dim,
-            )
-            triton.testing.assert_close(
-                out[plan_id].cpu(),
-                gt,
-                atol=ATOL,
-                rtol=RTOL,
-            )
-            plan_id += 1
-        base += ext
+    _CHECKS.check_multibatch(mode, seq_extend)
 
 
 if __name__ == "__main__":

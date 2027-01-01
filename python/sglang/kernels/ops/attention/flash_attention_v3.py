@@ -138,7 +138,8 @@ def flash_attn_with_kvcache(
 ):
     if not _is_fa3_supported():
         raise NotImplementedError(
-            "flash_attn at sgl-kernel is only supported on sm90 and above"
+            "FlashAttention v3 is only supported on SM8x / SM9x with CUDA >= 12.3, "
+            "and on MUSA"
         )
 
     # When only_qv=True the caller may pass k_cache=None (synthetic K is
@@ -217,8 +218,8 @@ def flash_attn_varlen_func(
 ):
 
     if not _is_fa3_supported():
-        # Fall back to flash_attn package (FA2) on platforms without sgl-kernel FA3
-        # (e.g. ROCm, or CUDA < sm90)
+        # Fall back to flash_attn package (FA2) on platforms without FA3
+        # (e.g. ROCm, or CUDA outside SM8x / SM9x)
         if cu_seqlens_q is not None:
             from flash_attn import flash_attn_varlen_func as fa2_flash_attn_varlen_func
 
@@ -250,6 +251,37 @@ def flash_attn_varlen_func(
                 softcap=softcap,
                 return_attn_probs=return_softmax_lse,
             )
+
+    if is_musa() and q.dtype == torch.float32:
+        # TODO: Remove this cast boundary when MATE FA3 supports float32 inputs.
+        from sglang.kernels.ops.attention.flash_attention_v3_musa import (
+            flash_attn_varlen_func_musa_fp32,
+        )
+
+        return flash_attn_varlen_func_musa_fp32(
+            q,
+            k,
+            v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            page_table=page_table,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            qv=qv,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            window_size=window_size,
+            attention_chunk=attention_chunk,
+            softcap=softcap,
+            pack_gqa=pack_gqa,
+            only_qv=only_qv,
+            return_softmax_lse=return_softmax_lse,
+            sinks=sinks,
+            out=out,
+        )
 
     return _call_fa3_kernel(
         _load_fa3_kernels()["flash_attn_varlen_func"],

@@ -7,6 +7,7 @@ import triton.language as tl
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import _gdn_gating_values
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
@@ -540,6 +541,31 @@ def can_use_fused_qkvzba_causal_conv1d_update_contiguous(
     return True, "eligible"
 
 
+def _fused_qkvzba_causal_conv1d_update_contiguous_fake(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    conv_state_indices: torch.Tensor,
+    *,
+    qkv_dim: int,
+    v_dim: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    activation: str | None,
+    pad_slot_id: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch = mixed_qkvz.shape[0]
+    b = mixed_ba.new_empty((batch, num_v_heads))
+    return (
+        mixed_qkvz.new_empty((batch, qkv_dim)),
+        mixed_qkvz.new_empty((batch, num_v_heads, head_v_dim)),
+        b,
+        torch.empty_like(b),
+    )
+
+
 def fused_qkvzba_causal_conv1d_update_contiguous(
     mixed_qkvz: torch.Tensor,
     mixed_ba: torch.Tensor,
@@ -557,33 +583,6 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Decode-only fused Qwen3.5 projection unpack and Conv1D state update."""
     batch = mixed_qkvz.shape[0]
-    assert qkv_dim > 0 and v_dim > 0 and num_v_heads > 0
-    assert v_dim == num_v_heads * head_v_dim
-    assert mixed_qkvz.shape == (batch, qkv_dim + v_dim)
-    assert mixed_ba.shape == (batch, 2 * num_v_heads)
-    assert conv_state.ndim == 3 and conv_state.shape[1] == qkv_dim
-    assert conv_weight.ndim == 2 and conv_weight.shape[0] == qkv_dim
-    assert conv_state.shape[2] >= conv_weight.shape[1] - 1
-    assert conv_state_indices.shape == (batch,)
-    assert conv_state_indices.dtype in (torch.int32, torch.int64)
-    assert all(
-        t.device == mixed_qkvz.device
-        for t in (mixed_ba, conv_state, conv_weight, conv_state_indices)
-    )
-    if conv_bias is not None:
-        assert conv_bias.shape == (qkv_dim,)
-        assert conv_bias.device == mixed_qkvz.device
-
-    eligible, reason = can_use_fused_qkvzba_causal_conv1d_update_contiguous(
-        mixed_qkvz,
-        mixed_ba,
-        conv_state,
-        conv_weight,
-        conv_bias,
-        activation=activation,
-    )
-    if not eligible:
-        raise ValueError(f"Ineligible fused GDN decode projection/Conv1D: {reason}")
     mixed_qkv = torch.empty(
         (batch, qkv_dim), dtype=mixed_qkvz.dtype, device=mixed_qkvz.device
     )
@@ -636,6 +635,15 @@ def fused_qkvzba_causal_conv1d_update_contiguous(
         num_stages=2,
     )
     return mixed_qkv, z, b, a
+
+
+# Custom op for torch.compile, which then mutates conv_state in place, no pool
+# clone. Eager callers use the function above directly.
+fused_qkvzba_causal_conv1d_update_contiguous_op = register_custom_op(
+    fused_qkvzba_causal_conv1d_update_contiguous,
+    mutates_args=["conv_state"],
+    fake_impl=_fused_qkvzba_causal_conv1d_update_contiguous_fake,
+)
 
 
 @triton.jit
@@ -956,3 +964,35 @@ def _prepare_gdn_prefill(
         num_stages=3,
     )
     return q, k, v, g, beta_output
+
+
+def fused_gdn_prefill_prepare(
+    mixed_qkv: torch.Tensor,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    num_qk_heads: int,
+    num_v_heads: int,
+    head_qk: int,
+    head_v: int,
+):
+    """HIP extend helper: split/normalize QKV and gates with identity row map.
+
+    Thin wrapper over `_prepare_gdn_prefill` for the equal-QK-head extend path.
+    """
+    token_indices = torch.arange(
+        mixed_qkv.shape[0], device=mixed_qkv.device, dtype=torch.int32
+    )
+    return _prepare_gdn_prefill(
+        mixed_qkv,
+        num_qk_heads,
+        num_qk_heads,
+        num_v_heads,
+        head_qk,
+        head_qk,
+        head_v,
+        normalize_qk=True,
+        gating=(A_log, a, b, dt_bias),
+        token_indices=token_indices,
+    )
