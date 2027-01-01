@@ -93,7 +93,18 @@ class TestFusedAbsorbGate(CustomTestCase):
 
         cache = torch.empty(8, 1, 576)
         resident = _pool(cache)
-        hisparse = HiSparseDSATokenToKVPool.__new__(HiSparseDSATokenToKVPool)
+        hisparse = HiSparseDSATokenToKVPool(
+            size=64,
+            page_size=64,
+            kv_lora_rank=512,
+            dtype=torch.bfloat16,
+            qk_rope_head_dim=64,
+            layer_num=1,
+            device="cpu",
+            index_head_dim=128,
+            enable_memory_saver=False,
+            kv_cache_dim=576,
+        )
         mapping = torch.zeros(65, dtype=torch.int64)
         mapping[17], mapping[18], mapping[-1] = 3, 5, -1
         hisparse.register_mapping(mapping)
@@ -117,7 +128,9 @@ class TestFusedAbsorbGate(CustomTestCase):
                     forward_mla_rocm, "get_token_to_kv_pool", return_value=pool
                 ),
                 mock.patch.object(
-                    forward_mla_rocm, "get_kv_layers", return_value=resident.layer_router
+                    forward_mla_rocm,
+                    "get_kv_layers",
+                    return_value=resident.layer_router,
                 ),
                 mock.patch.object(
                     forward_mla_rocm,
