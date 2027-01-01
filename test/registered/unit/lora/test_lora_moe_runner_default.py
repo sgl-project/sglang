@@ -1,10 +1,11 @@
-"""The MoE runner --lora-backend triton_v2 picks when --moe-runner-backend is auto."""
+"""The MoE runner LoRA on the experts picks when --moe-runner-backend is auto."""
 
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from transformers import PretrainedConfig
 
@@ -14,6 +15,7 @@ from sglang.srt.arg_groups.lora_hook import (
 )
 from sglang.srt.arg_groups.model_override_base import ResolvedView
 from sglang.srt.configs.nemotron_h import NemotronHConfig
+from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.moe.families import family_of_config
 from sglang.srt.server_args import ServerArgs
@@ -235,6 +237,30 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         for index, (kwargs, expected) in enumerate(cases):
             with self.subTest(case=index):
                 self.assert_runner(expected, **kwargs)
+
+    def test_legacy_lora_on_experts_keeps_them_off_aiter(self):
+        moe, attention = [self.moe_adapter], [self.attention_adapter]
+        legacy = dict(lora_backend="csgmv")
+        self.enterContext(
+            patch(
+                "sglang.srt.utils.aiter.get_platform",
+                return_value=SimpleNamespace(is_hip=True),
+            )
+        )
+        with envs.SGLANG_USE_AITER.override(True):
+            for quantization in (None, "fp8"):
+                with self.subTest(quantization=quantization):
+                    self.assert_runner(
+                        "triton", lora_paths=moe, quantization=quantization, **legacy
+                    )
+            self.assert_runner(None, lora_paths=attention, **legacy)
+            self.assert_runner(None, lora_paths=moe, experts=0, **legacy)
+            self.assert_runner("lora_cutedsl", lora_paths=moe)
+            _check("aiter", lora_paths=attention, **legacy)
+            with self.assertRaisesRegex(ValueError, "use --moe-runner-backend triton"):
+                _check("aiter", lora_paths=moe, **legacy)
+        with envs.SGLANG_USE_AITER.override(False):
+            self.assert_runner(None, lora_paths=moe, **legacy)
 
     def test_adapter_without_a_target_list_does_not_decide_the_runner(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())

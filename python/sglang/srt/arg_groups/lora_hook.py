@@ -20,6 +20,7 @@ from sglang.srt.lora.moe.families import (
     family_of_config,
 )
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 
@@ -244,16 +245,22 @@ def _has_routed_experts(model_config: Any) -> bool:
 
 @register_post_process
 def resolve_lora_moe_runner_backend(view: Any) -> dict:
-    """Pick the family's default lora_* runner for expert-targeted v2 LoRA."""
+    """Pick the runner of the experts that LoRA targets: the family's default
+    lora_* runner on v2, Triton on AITER."""
+    is_v2 = view.lora_backend == "triton_v2"
     if (
         view.moe_runner_backend != "auto"
-        or view.lora_backend != "triton_v2"
+        or not (is_v2 or use_aiter())
         or not (view.enable_lora or (view.enable_lora is None and view.lora_paths))
     ):
         return {}
     model_config = model_config_of(view)
     if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
         return {}
+    if not is_v2:
+        # The LoRA runner is Triton and reads the weights AITER would shuffle.
+        logger.info("--moe-runner-backend auto -> triton: LoRA targets the experts")
+        return {"moe_runner_backend": "triton"}
     family = family_of_config(model_config)
     if family is None:
         logger.info(
@@ -287,6 +294,16 @@ def check_lora_moe_runner_args(server_args: Any):
             "target model"
         )
     backend = cfg.moe_runner_backend
+    if (
+        backend == "aiter"
+        and cfg.enable_lora
+        and _has_routed_experts(model_config_of(cfg))
+        and _targets_routed_experts(cfg)
+    ):
+        raise ValueError(
+            "--moe-runner-backend aiter cannot run LoRA on the MoE experts; "
+            "use --moe-runner-backend triton"
+        )
     if not backend.startswith("lora"):
         return
     if not cfg.enable_lora:
