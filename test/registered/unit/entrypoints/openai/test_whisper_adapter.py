@@ -171,6 +171,17 @@ class _FakeTokenizer:
         return " " + " ".join(f"tok{i}" for i in ids)
 
 
+class _FakeTokenizerWithVocab(_FakeTokenizer):
+    def __init__(self, ts_base_id, unk_token_id=50257):
+        self._ts_base_id = ts_base_id
+        self.unk_token_id = unk_token_id
+
+    def convert_tokens_to_ids(self, token):
+        if token == "<|0.00|>":
+            return self._ts_base_id
+        return self.unk_token_id
+
+
 class TestWhisperChunkedVerboseResponse(CustomTestCase):
     """build_verbose_response_chunked for audio split into >30 s chunks.
 
@@ -229,6 +240,26 @@ class TestWhisperChunkedVerboseResponse(CustomTestCase):
             [(s.id, s.start, s.end) for s in chunked.segments],
             [(s.id, s.start, s.end) for s in segments],
         )
+
+    def test_parse_segments_uses_tokenizer_timestamp_base_id(self):
+        # Whisper v1/v2 checkpoints place <|0.00|> at 50364 instead of v3's 50365.
+        v2_ts = 50364
+        tok = _FakeTokenizerWithVocab(v2_ts)
+        output_ids = [v2_ts, 100, v2_ts + 250, 200, v2_ts + 500]
+        text, segments = WhisperAdapter._parse_segments(output_ids, tok)
+
+        self.assertEqual(text, "tok100 tok200")
+        self.assertEqual(
+            [(s.id, s.start, s.end, s.text) for s in segments],
+            [(0, 0.0, 5.0, "tok100"), (1, 5.0, 10.0, "tok200")],
+        )
+
+    def test_parse_segments_falls_back_when_timestamp_token_unknown(self):
+        tok = _FakeTokenizerWithVocab(ts_base_id=50257, unk_token_id=50257)
+        output_ids = [100, self.TS + 50]
+        _, segments = WhisperAdapter._parse_segments(output_ids, tok)
+
+        self.assertEqual([(s.start, s.end) for s in segments], [(0.0, 1.0)])
 
 
 if __name__ == "__main__":
