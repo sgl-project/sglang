@@ -349,6 +349,15 @@ class ModelSlimConfig(QuantizationConfig):
                 has_layer_metadata = True
                 break
         quant_type = self.quant_description.get(f"{resolved_prefix}.quant_type")
+        # HiF8 FA scales are independent of ignored (BF16) projections, including MTP.
+        if self.requested_kv_cache_dtype == "hif8":
+            if quant_type != "QK_HIF8_PER_TENSOR":
+                raise ValueError(f"{resolved_prefix}: hif8 requires QK_HIF8_PER_TENSOR")
+            from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_hif8_per_tensor import (
+                ModelSlimQKHiF8PerTensorScheme,
+            )
+
+            return ModelSlimQKHiF8PerTensorScheme(resolved_prefix, "hif8")
         if quant_type == "FLOAT" or any(
             fnmatchcase(resolved_prefix, ignored)
             or resolved_prefix.startswith(ignored + ".")

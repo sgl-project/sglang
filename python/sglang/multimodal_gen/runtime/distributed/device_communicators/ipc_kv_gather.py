@@ -43,6 +43,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.distributed.rank_wire import broadcast_values
 from sglang.multimodal_gen.runtime.layers.utils import register_custom_op
 
 logger = logging.getLogger(__name__)
@@ -294,11 +295,11 @@ class _State:
         r0 = dist.get_global_rank(self.group, 0)
         r1 = dist.get_global_rank(self.group, 1)
         if self.rank == 0:
-            dist.broadcast_object_list(mine, src=r0, group=self.group)
-            dist.broadcast_object_list(theirs, src=r1, group=self.group)
+            broadcast_values(mine, src=r0, group=self.group)
+            broadcast_values(theirs, src=r1, group=self.group)
         else:
-            dist.broadcast_object_list(theirs, src=r0, group=self.group)
-            dist.broadcast_object_list(mine, src=r1, group=self.group)
+            broadcast_values(theirs, src=r0, group=self.group)
+            broadcast_values(mine, src=r1, group=self.group)
         peer_handle, peer_shape, peer_dtype = theirs[0]
         if tuple(peer_shape) != tuple(t.shape) or peer_dtype != t.dtype:
             raise RuntimeError(

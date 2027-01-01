@@ -6,13 +6,13 @@ import unittest
 from unittest import mock
 
 from sglang.srt.layers.attention.dsa import gfx950_fused_indexer as fd
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
 # GLM-5.2: 78 target layers + 1 draft layer, each with its own Indexer.
 NUM_LAYERS = 79
 
 
-register_cpu_ci(est_time=0, suite="base-a-test-cpu")
+register_amd_ci(est_time=0, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 class CountingWorkspace:

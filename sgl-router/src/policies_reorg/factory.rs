@@ -178,10 +178,6 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
             !affinity.stable_pair && affinity.session_affinity_mode == SessionAffinityMode::Bucket,
             "--stable-pair and the global-* session affinity modes require --chat-routing legacy"
         );
-        ensure!(
-            affinity.min_load_choices == 2,
-            "--min-load-choices other than 2 requires --chat-routing legacy"
-        );
     }
     Ok(())
 }
@@ -364,6 +360,7 @@ impl Groups<'_> {
             PolicyKind::CacheAware => {
                 let mut policy = CacheAwarePolicy::new(self.source(), load, affinity)?;
                 policy.admission = admission;
+                policy.peers = Some(self.state.peers());
                 Arc::new(policy)
             }
             other => bail!("reorg routing does not implement --policy {other:?}"),

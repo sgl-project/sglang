@@ -70,8 +70,10 @@ inline void build_tree_kernel_efficient(
   // buffer, uint8 for the triton backend's, uint{8,16,32} for a bit-packed one.
   // So constrain its BYTES, never its element type. The bound is a lower one --
   // a buffer preallocated for the captured max batch is larger than what this
-  // batch writes, and FULL_MASK spans each request's context length so it has
-  // no host-side bound at all.
+  // batch writes, and FULL_MASK additionally spans each request's context
+  // length, which is only known on device. The widths below are the structural
+  // minimum every mode must own, so a mode-sized buffer is never rejected while
+  // a truncated one still is.
   size_t num_bytes_per_item = 1;
   int64_t min_mask_bytes = 0;
   if (tree_mask_mode == speculative::QLEN_ONLY_BITPACKING) {
@@ -79,7 +81,10 @@ inline void build_tree_kernel_efficient(
     // Width comes from draft_token_num alone, exactly as the AOT launcher does.
     num_bytes_per_item = draft_token_num > 16 ? 4 : (draft_token_num > 8 ? 2 : 1);
     min_mask_bytes = bs * draft_token_num * static_cast<int64_t>(num_bytes_per_item);
-  } else if (tree_mask_mode == speculative::QLEN_ONLY) {
+  } else {
+    // QLEN_ONLY and FULL_MASK both own at least one draft_token_num x
+    // draft_token_num block per request; FULL_MASK's context-length prefix
+    // columns only add to that.
     min_mask_bytes = bs * draft_token_num * draft_token_num;
   }
   // -1 leaves the extent unconstrained; the byte bound below is the real guard.

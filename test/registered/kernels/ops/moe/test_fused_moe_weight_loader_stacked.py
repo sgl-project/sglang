@@ -12,6 +12,8 @@ import torch
 from sglang.srt import runtime_context
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
+from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
@@ -256,22 +258,49 @@ class TestFusedMoEWeightLoaderStacked(CustomTestCase):
                     layer.w13_weight, stack, "w13_weight", "w13", None
                 )
 
-    def test_qwen3_fused_expert_helper(self):
-        """What the Qwen3 MoE models call for a fused checkpoint tensor."""
-        from sglang.srt.models.qwen3_vl_moe import load_fused_expert_weights
-
-        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
+    def test_qwen3_expert_layout_is_per_weight(self):
+        checkpoint = {k: v.bfloat16() for k, v in _dense_checkpoint().items()}
+        gate = checkpoint["w13_weight", "w1"]
+        up = checkpoint["w13_weight", "w3"]
+        down = checkpoint["w2_weight", "w2"]
         with self._runtime(MoeRunnerBackend.TRITON):
-            looped, stacked = self._build(None), self._build(None)
-            self._load_per_expert(looped, checkpoint)
-            params_dict = dict(stacked.named_parameters())
-            with patch.object(
-                stacked, "_weight_loader_impl", wraps=stacked._weight_loader_impl
-            ) as per_expert:
-                for (name, shard_id), stack in checkpoint.items():
-                    load_fused_expert_weights(name, params_dict, stack, shard_id)
-            self.assertFalse(per_expert.called)
-            self._assert_same_weights(looped, stacked, checkpoint)
+            expected = self._build(None)
+            self._load_per_expert(expected, checkpoint)
+            for cls, prefix in (
+                (Qwen3VLMoeForConditionalGeneration, ""),
+                (Qwen3OmniMoeForConditionalGeneration, "thinker."),
+            ):
+                with self.subTest(model=cls.__name__):
+                    layer = self._build(None)
+                    layer.w2_weight.data.zero_()
+                    text = SimpleNamespace(
+                        num_experts=E, encoder_only=False, language_only=False
+                    )
+                    model = SimpleNamespace(
+                        config=text if not prefix else SimpleNamespace(),
+                        thinker=SimpleNamespace(config=text, visual=object()),
+                        visual=object(),
+                        vision_weight_prefixes=getattr(
+                            cls, "vision_weight_prefixes", ()
+                        ),
+                        model=SimpleNamespace(start_layer=0, end_layer=1),
+                        named_parameters=partial(
+                            layer.named_parameters,
+                            prefix=prefix + "model.layers.0.mlp.experts",
+                        ),
+                    )
+                    experts = prefix + "model.language_model.layers.0.mlp.experts."
+                    weights = [
+                        (
+                            experts + "gate_up_proj",
+                            torch.cat([gate, up], dim=1).transpose(1, 2).contiguous(),
+                        )
+                    ]
+                    weights.extend(
+                        (f"{experts}{i}.down_proj.weight", down[i]) for i in range(E)
+                    )
+                    cls.load_weights(model, iter(weights))
+                    self._assert_same_weights(expected, layer, checkpoint)
 
     def test_wrapped_loader_gets_one_expert_per_call(self):
         """A quant method's wrapper around the loader expects one expert per call
