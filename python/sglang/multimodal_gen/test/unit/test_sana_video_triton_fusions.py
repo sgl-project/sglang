@@ -225,7 +225,7 @@ def test_sana_video_block_quality_toggle_and_cfg_prefix(
 
     def set_quality(quality):
         toggle_quality_fusions([block], quality)
-        enabled = quality == "lossless" and torch.version.cuda is not None
+        enabled = quality == "high" and torch.version.cuda is not None
         for module in (block, block.attn1, block.ff):
             assert SANA_VIDEO_FUSED_OPS.is_enabled(module) == enabled
 
@@ -233,6 +233,7 @@ def test_sana_video_block_quality_toggle_and_cfg_prefix(
     set_quality("exact")
     exact = block(*inputs)
     set_quality("lossless")
+    set_quality("high")
     valid = enc[:, :10].contiguous()
     kv = block.attn2.project_kv(valid)
 
