@@ -3562,9 +3562,7 @@ def _write_magi2_index(
     )
 
 
-def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(
-    tmp_path, monkeypatch
-):
+def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(tmp_path):
     """Official HF repos and all three local layouts must resolve to Magi2BasePipeline."""
     from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
         Magi2BasePipelineConfig,
@@ -3576,6 +3574,7 @@ def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(
     )
     from sglang.multimodal_gen.runtime.platforms import current_platform
     from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
 
     get_model_info.cache_clear()
     for repo_id in (
@@ -3615,41 +3614,55 @@ def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(
     assert get_non_diffusers_pipeline_name(str(preview_like)) is None
 
     # CLI ServerArgs construction must work directly on all three official HF repo IDs.
-    monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
-        lambda *_a, **_kw: None,
-    )
-    for repo_id in (
-        "sand-ai/MAGI-2",
-        "RadixArk/MAGI-2-INT4",
-        "mesmertech/MAGI-2-NVFP4",
+    with (
+        mock_cuda_platform(memory_gb=80),
+        patch.object(
+            current_platform, "get_device_name", return_value="NVIDIA H100 80GB HBM3"
+        ),
+        patch.object(current_platform, "device_shares_host_memory", return_value=False),
+        patch(
+            "sglang.multimodal_gen.runtime.server_args.auto_tune._device_capacity_gb",
+            return_value=80.0,
+        ),
     ):
-        args = prepare_server_args(["--model-path", repo_id])
-        assert isinstance(args.pipeline_config, Magi2BasePipelineConfig)
-        assert args.model_path == repo_id
+        for repo_id in (
+            "sand-ai/MAGI-2",
+            "RadixArk/MAGI-2-INT4",
+            "mesmertech/MAGI-2-NVFP4",
+        ):
+            args = prepare_server_args(["--model-path", repo_id])
+            assert isinstance(args.pipeline_config, Magi2BasePipelineConfig)
+            assert args.model_path == repo_id
 
     # ROCm Ring > 1 without --attention-backend must default to aiter rather than fa.
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
-    monkeypatch.setattr(current_platform, "is_npu", lambda: False)
-    monkeypatch.setattr(current_platform, "is_mps", lambda: False)
-    monkeypatch.setattr(current_platform, "is_gfx1151", lambda: False)
-    rocm_ring = prepare_server_args(
-        [
-            "--model-path",
-            "sand-ai/MAGI-2",
-            "--num-gpus",
-            "16",
-            "--nnodes",
-            "2",
-            "--dist-init-addr",
-            "127.0.0.1:20000",
-            "--ulysses-degree",
-            "8",
-            "--ring-degree",
-            "2",
-        ]
-    )
+    with (
+        mock_cuda_platform(memory_gb=288),
+        patch.object(current_platform, "is_rocm", return_value=True),
+        patch.object(current_platform, "is_cuda", return_value=False),
+        patch.object(current_platform, "is_npu", return_value=False),
+        patch.object(current_platform, "is_gfx1151", return_value=False),
+        patch.object(current_platform, "device_shares_host_memory", return_value=False),
+        patch(
+            "sglang.multimodal_gen.runtime.server_args.auto_tune._device_capacity_gb",
+            return_value=288.0,
+        ),
+    ):
+        rocm_ring = prepare_server_args(
+            [
+                "--model-path",
+                "sand-ai/MAGI-2",
+                "--num-gpus",
+                "16",
+                "--nnodes",
+                "2",
+                "--dist-init-addr",
+                "127.0.0.1:20000",
+                "--ulysses-degree",
+                "8",
+                "--ring-degree",
+                "2",
+            ]
+        )
     assert rocm_ring.attention_backend == "aiter"
 
 
