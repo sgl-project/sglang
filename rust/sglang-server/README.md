@@ -2,6 +2,29 @@
 
 `sglang-server` is SGLang's Rust HTTP frontend and request-processing pipeline. It exchanges typed requests and responses with the Python scheduler while keeping latency-sensitive work outside Python.
 
+## Native server module providers
+
+An embedding package can supply its own PyO3 server module to the standard Rust
+frontend launcher without replacing the bundled `_server` module. Register the
+module in the package's `pyproject.toml`:
+
+```toml
+[project.entry-points."sglang.srt.rust_server"]
+custom_frontend = "custom_frontend._custom_server"
+```
+
+The module must expose the same Python boundary types and `Server` constructor
+as the bundled module. A Rust wrapper can call `register_boundary_types` and
+`Server::start_with_extensions` to attach an `HttpLayer`, while SGLang retains
+argument conversion, scheduler integration and server lifecycle. Build the
+module against the matching SGLang version; this is not a cross-version Rust ABI.
+
+With `SGLANG_RUST_SERVER=1`, the default `RustServer` loader uses the installed
+provider. Without a provider, it keeps the existing bundled/build-cache path.
+Multiple providers or a provider import failure stop startup; they never select
+the bundled module as a fallback. Subclasses that override `_load_extension`
+continue to control their own module selection.
+
 ## Code review principles
 
 1. **Use strongly typed boundaries.** Model every supported protocol shape with structs, enums, and validated newtypes; avoid opaque values such as `serde_json::Value` and `rmpv::Value` in production paths.
