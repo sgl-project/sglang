@@ -68,11 +68,16 @@ def gather_spec_extras(
     states) by a shared row index in a single fused Triton launch (one kernel
     for all buffers) instead of one advanced-index gather per buffer.
     `hidden_states_buf` is None when the build does not capture hidden states."""
+    if not topk_p_buf.is_cuda:
+        return (
+            topk_p_buf[indices],
+            topk_index_buf[indices],
+            output_tokens_buf[indices],
+            hidden_states_buf[indices] if hidden_states_buf is not None else None,
+        )
     # Source buffers are allocated once (torch.empty/full) and only ever mutated
-    # in place, so they are guaranteed row-contiguous. `indices` flows from
-    # several producers (req_pool_indices, filtered/merged future_indices); the
-    # kernel addresses it linearly, so normalize layout here (no-op when already
-    # contiguous) to avoid a silent wrong-result on a strided index tensor.
+    # in place, so they are guaranteed row-contiguous. `indices` is normalized
+    # to contiguous (no-op when already contiguous) for linear kernel addressing.
     indices = indices.contiguous()
     m = indices.shape[0]
     has_hidden = hidden_states_buf is not None

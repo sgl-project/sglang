@@ -74,12 +74,16 @@ class TestGemma4FusedRouting(CustomTestCase):
 
 # This is used by the Deepseek-V2 model
 class TestGroupedTopK(CustomTestCase):
-    def _run_single_test(self, M, E, G, topk, topk_group, renormalize, dtype):
+    def _run_single_test(
+        self, M, E, G, topk, topk_group, renormalize, dtype, gating_dtype=None
+    ):
         torch.manual_seed(12)
+        if gating_dtype is None:
+            gating_dtype = dtype
 
         # expand gating_output by M, otherwise bfloat16 fall into same value aftering truncating
         hidden_states = torch.randn(M, 100, dtype=dtype)
-        gating_output = torch.randn(M, E, dtype=dtype) * 2 * M
+        gating_output = torch.randn(M, E, dtype=gating_dtype) * 2 * M
 
         ref_topk_weights, ref_topk_ids = native_grouped_topk(
             hidden_states.float(),
@@ -118,6 +122,9 @@ class TestGroupedTopK(CustomTestCase):
             self._run_single_test(123, 64, 1, 6, 1, renormalize, torch.bfloat16)
             self._run_single_test(123, 256, 8, 4, 8, renormalize, torch.bfloat16)
             self._run_single_test(123, 160, 8, 6, 2, renormalize, torch.bfloat16)
+            self._run_single_test(
+                123, 160, 8, 6, 2, renormalize, torch.bfloat16, torch.float32
+            )
 
 
 # DeepSeek V2/V3/R1 uses biased_grouped_top

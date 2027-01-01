@@ -127,6 +127,40 @@ def _cache_payload(cache) -> torch.Tensor | None:
     return cache if isinstance(cache, torch.Tensor) else None
 
 
+def _split_native_spatial_padding(
+    conv: nn.Module,
+) -> tuple[tuple[int, ...], tuple[int, int, int]] | None:
+    """Split symmetric spatial zero-padding out of ``conv._padding`` for CUDA.
+
+    Returns ``(temporal_padding, (0, pad_h, pad_w))`` when the decoder's
+    quality gate is enabled and the spatial padding can be passed directly to
+    ``F.conv3d``. Keeping ``(H, W)`` unpadded preserves spatial alignment so
+    cuDNN selects shared-memory TF32 Conv3d engines instead of falling back to
+    ``wo_smem`` kernels on misaligned ``(H + 2, W + 2)`` inputs (3.5x faster
+    on Blackwell SM120), while ``quality="exact"`` keeps the gate off and stays
+    bitwise identical.
+    """
+    gate = getattr(conv, "_sgl_gate", None)
+    if (
+        gate is None
+        or not gate.enabled
+        or torch.version.hip is not None
+        or type(conv) is not WanCausalConv3d
+    ):
+        return None
+    p = conv._padding
+    if (
+        len(p) == 6
+        and p[0] == p[1]
+        and p[2] == p[3]
+        and (p[0] > 0 or p[2] > 0)
+        and conv.padding == (0, 0, 0)
+        and conv.padding_mode == "zeros"
+    ):
+        return (0, 0, 0, 0, p[4], p[5]), (0, p[2], p[0])
+    return None
+
+
 def _fused_conv_cache_supported(conv: nn.Module, x: torch.Tensor) -> bool:
     return (
         cat_pad_channels_last_3d is not None
@@ -185,13 +219,21 @@ def _run_cached_causal_conv(
                 if pair is not None:
                     out, cache_list[idx] = pair
                     return conv._apply_bias_residual(out, residual, skip_bias)
+        # When the quality gate is active on NVIDIA CUDA, delegate symmetric
+        # spatial zero-padding to cuDNN's native F.conv3d(padding=(0, ph, pw))
+        # so inputs keep aligned (H, W) dimensions and avoid unaligned wo_smem
+        # TF32 fallback engines while also skipping spatial border zero-fills.
+        split = _split_native_spatial_padding(conv)
+        pad_arg, spatial_padding = split if split is not None else (conv._padding, None)
         # The same kernel pass emits the conv input and the compact
         # next-chunk cache (so the conv-input buffer is freed after the conv
         # instead of being pinned until the next chunk).
-        pair = cat_pad_channels_last_3d(x, payload, conv._padding, keep_cache_t=CACHE_T)
+        pair = cat_pad_channels_last_3d(x, payload, pad_arg, keep_cache_t=CACHE_T)
         if pair is not None:
             inp, cache_list[idx] = pair
-            return conv._conv_with_epilogue(inp, residual, skip_bias)
+            return conv._conv_with_epilogue(
+                inp, residual, skip_bias, spatial_padding=spatial_padding
+            )
     # Original aten path (bit-identical bookkeeping).
     cache_x = x[:, :, -CACHE_T:, :, :].clone()
     if cache_x.shape[2] < 2 and payload is not None:
@@ -373,7 +415,23 @@ class WanCausalConv3d(nn.Conv3d):
             return weight._winograd_weights
         return None
 
-    def _conv_forward(self, x, weight, bias):
+    def _conv_forward(
+        self,
+        x,
+        weight,
+        bias,
+        spatial_padding: tuple[int, int, int] | None = None,
+    ):
+        if spatial_padding is not None:
+            return F.conv3d(
+                x,
+                weight,
+                bias,
+                self.stride,
+                spatial_padding,
+                self.dilation,
+                self.groups,
+            )
         if bias is None and not torch.compiler.is_compiling():
             cache = self._winograd_cache()
             if cache is not None:
@@ -392,7 +450,13 @@ class WanCausalConv3d(nn.Conv3d):
             out = out.add_(bias.to(out.dtype).view(1, -1, 1, 1, 1))
         return out if residual is None else out + residual
 
-    def _conv_with_epilogue(self, inp, residual=None, skip_bias=False):
+    def _conv_with_epilogue(
+        self,
+        inp,
+        residual=None,
+        skip_bias=False,
+        spatial_padding: tuple[int, int, int] | None = None,
+    ):
         """Convolution plus its bias epilogue.
 
         PyTorch's cuDNN conv adds the bias as a separate broadcast ``add_``
@@ -408,17 +472,26 @@ class WanCausalConv3d(nn.Conv3d):
         """
         bias = self.bias
         if skip_bias or bias is None:
-            out = self._conv_forward(inp, self.weight, None if skip_bias else bias)
+            out = self._conv_forward(
+                inp,
+                self.weight,
+                None if skip_bias else bias,
+                spatial_padding=spatial_padding,
+            )
             return out if residual is None else out + residual
         if (
             conv_bias_epilogue is not None
             and not torch.compiler.is_compiling()
             and inp.is_cuda
         ):
-            out = self._conv_forward(inp, self.weight, None)
+            out = self._conv_forward(
+                inp, self.weight, None, spatial_padding=spatial_padding
+            )
             return self._apply_bias_residual(out, residual, skip_bias)
         else:
-            out = self._conv_forward(inp, self.weight, bias)
+            out = self._conv_forward(
+                inp, self.weight, bias, spatial_padding=spatial_padding
+            )
         return out if residual is None else out + residual
 
     def forward(self, x, cache_x=None, *, residual=None, skip_bias=False):
@@ -431,6 +504,21 @@ class WanCausalConv3d(nn.Conv3d):
                 or (cache_x.device == x.device and cache_x.dtype == x.dtype)
             )
         ):
+            split = (
+                _split_native_spatial_padding(self)
+                if self._winograd_cache() is None
+                else None
+            )
+            if split is not None:
+                t_pad, spatial_padding = split
+                if any(t_pad) or cache_x is not None:
+                    inp = cat_pad_channels_last_3d(x, cache_x, t_pad)
+                else:
+                    inp = x.contiguous(memory_format=torch.channels_last_3d)
+                if inp is not None:
+                    return self._conv_with_epilogue(
+                        inp, residual, skip_bias, spatial_padding=spatial_padding
+                    )
             inp = cat_pad_channels_last_3d(x, cache_x, padding)
             if inp is not None:
                 return self._conv_with_epilogue(inp, residual, skip_bias)
@@ -1864,7 +1952,6 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return (lambda name: not name.startswith(skipped)) if skipped else None
 
     def clear_cache(self) -> None:
-
         def _count_conv3d(model) -> int:
             count = 0
             for m in model.modules():

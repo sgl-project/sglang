@@ -1519,6 +1519,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.arrivals = dict(arrivals)
         self.chunk_tokens = chunk_tokens
         self.read_done_fastpath = read_done_fastpath
+        self._canary_managers = ()
         # Iterations the engine is paused in, so that they launch nothing.
         self.paused = paused
         # Rid -> iteration its bootstrap completes in; the others arrive bootstrapped.
