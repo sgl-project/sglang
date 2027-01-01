@@ -222,26 +222,36 @@ def send_one_prompt(
         stream=args.stream,
     )
 
+    if response.status_code != 200:
+        print(response.text)
+        return 0, 0
+
     if args.stream:
+        ret = None
         last_len = 0
         for chunk in response.iter_lines(decode_unicode=False):
             chunk = chunk.decode("utf-8")
             if chunk and chunk.startswith("data:"):
                 if chunk == "data: [DONE]":
                     break
-                ret = json.loads(chunk[5:].strip("\n"))
+                event = json.loads(chunk[5:].strip("\n"))
+                if "error" in event:
+                    print(event)
+                    return 0, 0
+                # Batch metrics and displayed text refer to the first request.
+                if event.get("index", 0) != 0:
+                    continue
+                ret = event
                 chunk_str = ret["text"][last_len:]
                 last_len = len(ret["text"])
                 print(chunk_str, end="", flush=True)
+        if ret is None:
+            print("No streamed response for the first request.")
+            return 0, 0
     else:
         ret = response.json()
-
-    if args.batch_size > 1:
-        ret = ret[0]
-
-    if response.status_code != 200:
-        print(ret)
-        return 0, 0
+        if args.batch_size > 1:
+            ret = ret[0]
 
     # Print results
     if "spec_verify_ct" in ret["meta_info"] and ret["meta_info"]["spec_verify_ct"] > 0:
