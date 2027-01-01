@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -76,6 +77,43 @@ class TestRocmNormScaleShiftTriton(unittest.TestCase):
         )
         torch.testing.assert_close(residual_out, ref_res, atol=3e-2, rtol=3e-2)
         torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+
+    def test_wan_exact_restores_native_norm(self):
+        """Wan must return to native LayerNorm after a request used Triton."""
+        from sglang.multimodal_gen.runtime.layers import layernorm
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+            toggle_quality_fusions,
+        )
+
+        scale = self.scale.float().unsqueeze(1)
+        shift = self.shift.float().unsqueeze(1)
+        with (
+            patch.object(layernorm, "_use_rocm_flydsl", False),
+            patch.object(layernorm, "_use_rocm_triton_norm", True),
+            patch.object(layernorm, "rocm_norm_scale_shift", self.kernel, create=True),
+        ):
+            for cls, args, residual in (
+                (layernorm.LayerNormScaleShift, (self.x, shift, scale), None),
+                (
+                    layernorm.ScaleResidualLayerNormScaleShift,
+                    (self.residual, self.x, 1, shift, scale),
+                    self.residual,
+                ),
+            ):
+                layer = cls(HIDDEN, rocm_flydsl_high_only=True).cuda()
+                native = layer.forward_native(*args)
+                fused = self.kernel(
+                    self.x, None, None, scale, shift, EPS, residual=residual, gate=1
+                )
+                if residual is None:
+                    fused = fused[0]
+                for quality in ("exact", "lossless", "high", "exact"):
+                    with self.subTest(layer=cls.__name__, quality=quality):
+                        toggle_quality_fusions([layer], quality)
+                        expected = native if quality == "exact" else fused
+                        torch.testing.assert_close(
+                            layer.forward_hip(*args), expected, atol=0, rtol=0
+                        )
 
     def test_strided_affine_falls_back_to_none(self):
         """A strided weight or bias must fall back to native LayerNorm."""

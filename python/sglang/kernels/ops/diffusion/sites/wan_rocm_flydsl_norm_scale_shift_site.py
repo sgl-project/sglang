@@ -1,8 +1,8 @@
-"""Wan's BF16 FlyDSL normalization is approximate and requires quality=high.
+"""Request-scoped ROCm normalization for Wan.
 
-The reference preserves FP32 gate/modulation operands and residuals; FlyDSL
-converts them to BF16. Mount all eligible sites at the request batch boundary,
-and restore the reference path for exact/lossless requests.
+Triton computes in FP32 but changes rounding, so exact uses native LayerNorm.
+FlyDSL converts FP32 gate/modulation operands and residuals to BF16 and takes
+precedence at high quality when available. Both require an explicit opt-in.
 """
 
 from torch import nn
@@ -37,4 +37,10 @@ WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT = QualityGatedFusion(
     marker_attr="_sgl_wan_rocm_flydsl_norm_scale_shift_hidden_size",
     enabled_attr="_sgl_wan_rocm_flydsl_norm_scale_shift_enabled",
     reject_reason=_static_reject_reason,
+)
+
+WAN_ROCM_TRITON_NORM_SCALE_SHIFT = QualityGatedFusion(
+    name="Wan ROCm Triton norm + scale/shift",
+    marker_attr="_sgl_wan_rocm_triton_norm_scale_shift_site",
+    enabled_attr="_rocm_triton_norm_enabled",
 )

@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
+    WAN_ROCM_TRITON_NORM_SCALE_SHIFT,
     can_use_fused_inplace_qknorm_rope,
     can_use_fused_scale_residual_norm_scale_shift_triton,
     fuse_scale_shift_kernel,
@@ -689,6 +690,17 @@ def _expand_npu_modulation(
     return shift, scale
 
 
+def _init_rocm_norm_fusions(layer, hidden_size: int, *, wan: bool) -> None:
+    layer._rocm_triton_norm_enabled = (
+        _use_rocm_triton_norm and layer.norm_type == "layer"
+    )
+    if wan:
+        WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.mark(layer, hidden_size)
+        # Only opted-in Wan sites switch from the process flag to request control.
+        if layer._rocm_triton_norm_enabled:
+            WAN_ROCM_TRITON_NORM_SCALE_SHIFT.mark(layer)
+
+
 class _ScaleResidualNormScaleShift(CustomOp):
     """
     Fused kernel that combines:
@@ -712,8 +724,7 @@ class _ScaleResidualNormScaleShift(CustomOp):
         super().__init__()
         self.eps = eps
         self.dtype = dtype
-        if rocm_flydsl_high_only:
-            WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.mark(self, hidden_size)
+        _init_rocm_norm_fusions(self, hidden_size, wan=rocm_flydsl_high_only)
         if self.norm_type == "rms":
             self.norm = RMSNorm(hidden_size, eps=eps, dtype=dtype)
         elif self.norm_type == "layer":
@@ -774,7 +785,7 @@ class _ScaleResidualNormScaleShift(CustomOp):
             WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.metadata(self) is not None
             and not WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.is_enabled(self)
         ):
-            if _use_rocm_triton_norm and self.norm_type == "layer":
+            if self._rocm_triton_norm_enabled:
                 fused = rocm_norm_scale_shift(
                     x,
                     getattr(self.norm, "weight", None),
@@ -1000,8 +1011,7 @@ class _NormScaleShift(CustomOp):
     ):
         super().__init__()
         self.eps = eps
-        if rocm_flydsl_high_only:
-            WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.mark(self, hidden_size)
+        _init_rocm_norm_fusions(self, hidden_size, wan=rocm_flydsl_high_only)
         if self.norm_type == "rms":
             self.norm = RMSNorm(hidden_size, eps=eps, dtype=dtype)
         elif self.norm_type == "layer":
@@ -1045,7 +1055,7 @@ class _NormScaleShift(CustomOp):
             WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.metadata(self) is not None
             and not WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT.is_enabled(self)
         ):
-            if _use_rocm_triton_norm and self.norm_type == "layer":
+            if self._rocm_triton_norm_enabled:
                 fused = rocm_norm_scale_shift(
                     x,
                     getattr(self.norm, "weight", None),
