@@ -188,6 +188,9 @@ class ReqKvInfo:
     # past cache_protected_len at the tree's slots, freeing its own (or could
     # not tell); False only once an insert reported that it did not.
     row_rebound: Optional[bool] = None
+    # IndexShare snapshot: first page, source, start in out_cache_loc (None
+    # for a compact copy), and number of full pages before radix insertion.
+    dsa_prefill_slots: Optional[tuple[int, torch.Tensor, Optional[int], int]] = None
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -308,6 +311,7 @@ class ReqKvInfo:
             f"releasing a row that still owns retained windows {self.retained_windows}"
         )
         self.kv_allocated_len = 0
+        self.dsa_prefill_slots = None
         self.window_evicted_seqlens.clear()
         self.retained_windows.clear()
 
@@ -997,6 +1001,7 @@ class Req(ReqDllmMixin):
 
     def detach_kv(self) -> ReqKvInfo:
         # Hand the KV record to a new holder; the req keeps a fresh empty one.
+        self.kv.dsa_prefill_slots = None
         kv, self.kv = self.kv, ReqKvInfo()
         return kv
 
