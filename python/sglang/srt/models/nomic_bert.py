@@ -5,9 +5,9 @@
 nomic_bert``) is a BERT-style bidirectional encoder with rotary position
 embeddings, a SwiGLU gated MLP and post-norm blocks, mean-pooled for embeddings.
 
-Attention is computed in-model with ``F.scaled_dot_product_attention`` (no KV
-cache, bidirectional), matching the approach used by ``modernbert.py`` and other
-SGLang encoders; RoPE reuses the shared ``get_rope`` factory. The stock server
+Attention is bidirectional and uses no KV cache. Complete CUDA batches can
+use PyTorch variable-length attention. Other inputs use per-request SDPA.
+RoPE reuses the shared ``get_rope`` factory. The stock server
 otherwise falls back to the generic Transformers wrapper, which raises
 ``NotImplementedError: get_input_embeddings not auto-handled for NomicBertModel``.
 """
@@ -19,12 +19,19 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+try:
+    from torch.nn.attention.varlen import varlen_attn
+except ImportError:
+    varlen_attn = None
 
 
 class NomicBertEmbeddings(nn.Module):
@@ -45,6 +52,33 @@ class NomicBertEmbeddings(nn.Module):
             torch.zeros_like(input_ids, dtype=torch.long)
         )
         return self.emb_ln(embeds + token_type)
+
+
+def _can_use_varlen(x: torch.Tensor, head_dim: int, batch: ForwardBatch) -> bool:
+    lengths = batch.extend_seq_lens_cpu
+    return (
+        len(lengths) > 1
+        and varlen_attn is not None
+        and x.is_cuda
+        and torch.version.hip is None
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and head_dim == 64
+        # Bound the activation peak when projecting the whole batch at once.
+        and x.shape[0] <= 4096
+        and min(lengths) > 0
+        and sum(lengths) == x.shape[0]
+        # The first chunk can have zero prefix and still omit the tail.
+        and batch.forward_mode == ForwardMode.EXTEND
+        and batch.extend_prefix_lens_cpu == [0] * len(lengths)
+        and batch.extend_is_final_cpu == [True] * len(lengths)
+        and batch.extend_seq_lens is not None
+        and batch.extend_seq_lens.device == x.device
+        and batch.extend_seq_lens.shape == (len(lengths),)
+        and torch.backends.cuda.flash_sdp_enabled()
+        and torch.backends.cuda.is_flash_attention_available()
+        and torch.cuda.get_device_capability(x.device) >= (8, 0)
+        and not is_batch_invariant_mode_enabled()
+    )
 
 
 class NomicBertGatedMLP(nn.Module):
@@ -77,14 +111,28 @@ class NomicBertAttention(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        varlen: Optional[Tuple[torch.Tensor, int]] = None,
     ) -> torch.Tensor:
-        # hidden_states: (seq, hidden) for a single sequence (bidirectional, no mask).
         seq_len = hidden_states.shape[0]
         qkv = self.Wqkv(hidden_states)
         q, k, v = qkv.chunk(3, dim=-1)  # each (seq, heads * head_dim)
 
         # get_rope applies RoPE in-place on the (seq, heads*head_dim) layout.
         q, k = rotary_emb(positions, q, k)
+
+        if varlen is not None:
+            offsets, max_len = varlen
+            shape = (seq_len, self.num_heads, self.head_dim)
+            out = varlen_attn(
+                q.view(shape),
+                k.view(shape),
+                v.view(shape),
+                offsets,
+                offsets,
+                max_len,
+                max_len,
+            )
+            return self.out_proj(out.reshape(seq_len, -1))
 
         q = q.view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)
         k = k.view(seq_len, self.num_heads, self.head_dim).transpose(0, 1)
@@ -115,9 +163,10 @@ class NomicBertLayer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         rotary_emb: nn.Module,
+        varlen: Optional[Tuple[torch.Tensor, int]] = None,
     ) -> torch.Tensor:
         hidden_states = self.norm1(
-            self.attn(hidden_states, positions, rotary_emb) + hidden_states
+            self.attn(hidden_states, positions, rotary_emb, varlen) + hidden_states
         )
         hidden_states = self.norm2(self.mlp(hidden_states) + hidden_states)
         return hidden_states
@@ -168,9 +217,20 @@ class NomicBertModel(nn.Module):
 
         hidden_states = self.embeddings(input_ids)
 
-        # Tokens for all requests are flattened into one stream; encode each
-        # request independently (bidirectional, per-request positions).
         seq_lens = forward_batch.extend_seq_lens_cpu
+        if positions.numel() == hidden_states.shape[0] and _can_use_varlen(
+            hidden_states, self.head_dim, forward_batch
+        ):
+            # Reuse device lengths for all layers without synchronizing the GPU.
+            offsets = F.pad(
+                forward_batch.extend_seq_lens.cumsum(0, dtype=torch.int32), (1, 0)
+            )
+            varlen = (offsets, max(seq_lens))
+            for layer in self.layers:
+                hidden_states = layer(hidden_states, positions, self.rotary_emb, varlen)
+            return self.pooler(hidden_states, forward_batch)
+
+        # Fall back to independent per-request attention.
         outputs = []
         start = 0
         for seq_len in seq_lens:
