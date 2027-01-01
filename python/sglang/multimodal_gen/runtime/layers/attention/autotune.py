@@ -12,6 +12,8 @@ worth deciding on.
 
 from __future__ import annotations
 
+from weakref import WeakSet
+
 import torch
 
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
@@ -29,6 +31,17 @@ logger = init_logger(__name__)
 _MIN_TUNE_NUMEL = 4 << 20
 
 _reported = False
+_PENDING_IMPLS: WeakSet[AttentionImpl] = WeakSet()
+
+
+def is_pending(impl: AttentionImpl) -> bool:
+    """Whether ``impl`` still carries an unfired one-shot autotune wrapper."""
+    if not _PENDING_IMPLS:
+        return False
+    try:
+        return impl in _PENDING_IMPLS
+    except TypeError:
+        return False
 
 
 def _candidates(layer) -> list[tuple[str, AttentionImpl, AttentionBackendEnum]]:
@@ -118,6 +131,7 @@ def install(layer) -> None:
         if not isinstance(query, torch.Tensor) or query.numel() < _MIN_TUNE_NUMEL:
             return default_forward(*args, **kwargs)
         impl.forward = default_forward
+        _PENDING_IMPLS.discard(impl)
         try:
             winner = _choose(layer, args, kwargs)
         except Exception as exc:
@@ -132,4 +146,5 @@ def install(layer) -> None:
         layer.backend = backend_choice
         return layer.attn_impl.forward(*args, **kwargs)
 
+    _PENDING_IMPLS.add(impl)
     impl.forward = tuning_forward

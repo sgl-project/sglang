@@ -443,8 +443,8 @@ class TestFeatureIdentity(CustomTestCase):
                 MultimodalDataItem, "_input_identity", side_effect=AssertionError
             ),
         ):
-            full = processor.compose_image_artifacts([1, 2, 3], artifacts[:1])
-            cached = processor.compose_image_artifacts(
+            full = processor.compose_media_artifacts([1, 2, 3], artifacts[:1])
+            cached = processor.compose_media_artifacts(
                 [1, 2, 3], [replace(artifacts[0], feature=None)]
             )
         self.assertEqual(full.mm_items[0].cache_key, cached.mm_items[0].cache_key)

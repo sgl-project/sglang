@@ -62,7 +62,7 @@ jobs:
           CUSTOM_BUILD_SGL_KERNEL: ${{ fromJson(inputs.check_changes).sgl_kernel }}
         run: bash scripts/ci/cuda/ci_install_dependency.sh
 
-      - name: Test baseline collection
+      - name: "Run test: simulator baseline collection"
         timeout-minutes: 10
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"

@@ -34,7 +34,11 @@ from sglang.srt.speculative.spec_utils import get_plan_stream
 from sglang.srt.speculative.uno_cuda_graph_runner import (
     UnoDecodeCudaGraphRunner,
 )
-from sglang.srt.speculative.uno_info import UnoDraftInput, UnoForwardInput
+from sglang.srt.speculative.uno_info import (
+    UnoDraftInput,
+    UnoForwardInput,
+    resolve_uno_forward_width,
+)
 from sglang.srt.speculative.uno_utils import (
     build_uno_draft_input,
     pack_uno_tree_result,
@@ -72,7 +76,6 @@ class UnoWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
 
         self._target_worker = target_worker
-        self._draft_worker = None
 
         self.model_runner = target_worker.model_runner
         self.lora_manager = self.model_runner.lora_manager
@@ -81,14 +84,7 @@ class UnoWorkerV2(BaseSpecWorker):
 
         configured_topk = int(get_spec().speculative_eagle_topk or 1)
         self.tree_mode = configured_topk > 1
-        # Linear UNO stores F in speculative_num_draft_tokens.  Tree UNO reuses
-        # EAGLE's native dimensions: F=steps+1, K=eagle_topk, Q=draft_tokens.
-        default_forward_width = (
-            int(get_spec().speculative_num_steps) + 1
-            if self.tree_mode
-            else int(get_spec().speculative_num_draft_tokens)
-        )
-        self.forward_width = default_forward_width
+        self.forward_width = resolve_uno_forward_width()
         self.verify_width = int(get_spec().speculative_num_draft_tokens)
         self.candidate_top_k = (
             int(get_spec().speculative_eagle_topk) if self.tree_mode else 1
@@ -183,11 +179,6 @@ class UnoWorkerV2(BaseSpecWorker):
 
     def cuda_graph_runners(self) -> list:
         return [self._uno_draft_cuda_graph_runner]
-
-    @property
-    def draft_worker(self):
-        # Both passes use the target runner and its KV pool.
-        return None
 
     @property
     def last_shared_read_runner(self):

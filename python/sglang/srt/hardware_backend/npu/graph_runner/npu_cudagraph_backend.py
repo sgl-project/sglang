@@ -35,7 +35,7 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -47,6 +47,18 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _DSparkReplayOrder:
+    """The worker submits both graphs serially, possibly on different streams."""
+
+    def __init__(self):
+        self.last_stream = None
+
+    def enter(self, stream):
+        if self.last_stream is not None and stream != self.last_stream:
+            stream.wait_stream(self.last_stream)
+        self.last_stream = stream
 
 
 class NPUCudaGraphBackend(BaseGraphBackend):
@@ -65,6 +77,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._replayed_graph_keys: set[ShapeKey] = set()
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
+        self._replay_order: _DSparkReplayOrder | None = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
         self._tp_group = get_parallel().tp_group
@@ -206,7 +219,28 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 seq_lens = forward_batch.seq_lens.cpu().tolist() + [0] * (
                     runner.bs - runner.raw_bs
                 )
-        return seq_lens
+        return self._clamp_ring_swa_lengths(seq_lens, forward_batch, runner)
+
+    def _clamp_ring_swa_lengths(self, seq_lens, forward_batch, runner):
+        """Ring layout: FIA must see prompt + one window, not the full history."""
+        attn = getattr(runner, "attn_backend", None)
+        if not getattr(attn, "ring_swa", False):
+            return seq_lens
+        if not forward_batch.forward_mode.is_decode_or_idle():
+            return seq_lens
+        references = attn.reference_lens
+        # Reuse the metadata pass's host rows when they came from this step.
+        indices = None
+        rows_ptr = getattr(attn, "_ring_rows_src", None)
+        if rows_ptr == forward_batch.req_pool_indices.data_ptr():
+            indices = getattr(attn, "ring_rows_host", None)
+        if indices is None:
+            indices = forward_batch.req_pool_indices.cpu().tolist()
+        window = attn.sliding_window_size
+        out = list(seq_lens)
+        for i in range(min(len(indices), len(out))):
+            out[i] = min(out[i], int(references[indices[i]]) + window)
+        return out
 
     def prepare_replay(self, forward_batch):
         runner = self._decode_runner
@@ -395,14 +429,62 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         )
         return profile_context
 
+    def _shared_draft_backend(self, stream):
+        pair = get_forward().npu_dspark_graph_pair
+        if pair is not None:
+            draft, target_runner = pair
+            draft_runner = draft.decode_cuda_graph_runner
+            backend = draft_runner.backend if draft_runner is not None else None
+            if (
+                self._decode_runner.model_runner is target_runner
+                and not target_runner.is_draft_worker
+                and draft.is_draft_worker
+                and self._decode_runner.capture_forward_mode.is_target_verify()
+                and isinstance(backend, NPUCudaGraphBackend)
+                and backend._pool is not None
+                and backend._device_id == self._device_id
+                and draft_runner.stream == stream
+                and draft_runner.capture_forward_mode.is_target_verify()
+                and not self._uses_memory_saver()
+                and not backend._uses_memory_saver()
+            ):
+                return backend
+            logger.warning("DSpark NPU graph pool incompatible, using a private pool.")
+        return None
+
+    def _uses_memory_saver(self) -> bool:
+        return (
+            self._memory_saver_adapter is not None
+            and self._memory_saver_adapter.enabled
+        )
+
     @contextmanager
     def capture_session(self, stream):
-        if self._pool is None:
-            self._pool = self._device_module.graph_pool_handle()
-        set_graph_pool_id(self._pool)
-        self._capture_stream = stream
+        # A failed session may have replaced some previously captured shapes.
+        graphs, outputs = self._graphs.copy(), self._outputs.copy()
+        pool = self._pool
+        draft = None
         try:
+            if pool is None:
+                draft = self._shared_draft_backend(stream)
+                self._pool = (
+                    draft._pool
+                    if draft is not None
+                    else self._device_module.graph_pool_handle()
+                )
+            set_graph_pool_id(self._pool)
+            self._capture_stream = stream
             yield
+        except BaseException:
+            self._graphs, self._outputs = graphs, outputs
+            self._pool = pool
+            raise
+        else:
+            if draft is not None:
+                if draft._replay_order is None:
+                    draft._replay_order = _DSparkReplayOrder()
+                self._replay_order = draft._replay_order
+                logger.info("DSpark target shares the draft NPU graph pool.")
         finally:
             self._capture_stream = None
 
@@ -444,10 +526,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         graph = torch.npu.NPUGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]
-        if (
-            self._memory_saver_adapter is not None
-            and self._memory_saver_adapter.enabled
-        ):
+        if self._uses_memory_saver():
             graph_ctx = partial(
                 self._memory_saver_adapter.cuda_graph,
                 tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
@@ -482,6 +561,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     @contextmanager
     def replay_session(self):
+        if self._replay_order is not None:
+            self._replay_order.enter(self._device_module.current_stream())
         yield
 
     def replay(
@@ -519,6 +600,10 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
             # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
             if getattr(full_attn_backend, "use_quant_flash_attn", False):
+                needs_cpu_seq_lens = False
+            # Backends whose graph has no FIA node can opt out of the
+            # host-side actual_seq_lengths_kv rebind.
+            if getattr(full_attn_backend, "npu_graph_skips_length_update", False):
                 needs_cpu_seq_lens = False
             # The old multi-layer runner always updated Host lengths. Preserve
             # that contract independently of the generic DSA/V4 opt-out.
@@ -636,4 +721,5 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._replayed_graph_keys.clear()
         self._outputs.clear()
         self._pool = None
+        self._replay_order = None
         self._decode_runner = None
