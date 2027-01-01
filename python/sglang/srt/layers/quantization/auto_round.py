@@ -548,9 +548,21 @@ class AutoRoundConfig(QuantizationConfig):
                 modules_to_not_convert=[],
             )
         else:
-            from sglang.srt.layers.quantization.awq import AWQConfig, AWQLinearMethod
+            from sglang.srt.layers.quantization.awq import (
+                AWQConfig,
+                AWQLinearMethod,
+                AWQXPUConfig,
+            )
 
-            quant_args = AWQConfig(
+            config_cls = AWQConfig
+            if _is_xpu:
+                from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
+                    SUPPORTED_GROUP_SIZES,
+                )
+
+                if group_size in SUPPORTED_GROUP_SIZES:
+                    config_cls = AWQXPUConfig
+            quant_args = config_cls(
                 weight_bits=weight_bits,
                 group_size=group_size,
                 zero_point=not sym,
@@ -686,9 +698,25 @@ class AutoRoundConfig(QuantizationConfig):
                 full_config={},
             )
         else:
-            from sglang.srt.layers.quantization.gptq import GPTQConfig, GPTQLinearMethod
+            from sglang.srt.layers.quantization.gptq import (
+                GPTQConfig,
+                GPTQLinearMethod,
+                GPTQXPUConfig,
+            )
 
-            quant_args = GPTQConfig(
+            if _is_xpu and is_linear:
+                from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
+                    SUPPORTED_GROUP_SIZES,
+                )
+
+                if weight_bits != 4 or group_size not in SUPPORTED_GROUP_SIZES:
+                    raise NotImplementedError(
+                        f"AutoRound GPTQ layer '{prefix}' uses bits={weight_bits}, "
+                        f"group_size={group_size}; XPU supports 4-bit GPTQ dense "
+                        f"layers with group_size in {SUPPORTED_GROUP_SIZES} only."
+                    )
+            config_cls = GPTQXPUConfig if _is_xpu else GPTQConfig
+            quant_args = config_cls(
                 **self.get_gptq_config_kwargs(weight_bits, group_size),
             )
             quant_args.sym = sym
