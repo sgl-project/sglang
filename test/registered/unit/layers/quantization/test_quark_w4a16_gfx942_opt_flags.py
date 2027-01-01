@@ -8,6 +8,8 @@ precedence, and on gfx942 compare tuned and default outputs across MiniMax's
 512 / 513 token cutoff, where the tile size changes, and on GLM-5.4's largest prefills.
 """
 
+from __future__ import annotations
+
 import sys
 import unittest
 from contextlib import contextmanager
