@@ -479,10 +479,16 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
 class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
 
-    # Hopper uses SGLang's SM90 CuTe-DSL block-sparse kernel. SM100 uses
-    # FlashInfer's architecture-specific sm_100a kernel; SM120 uses FlashInfer's
-    # CuTe-DSL SM120 blk64 kernel. Other capabilities still fail closed.
-    supported_capabilities = {(9, 0), (10, 0), (12, 0)}
+    dependencies = {
+        (9, 0): "SGLang's SM90 CuTe-DSL FlashAttention dependencies",
+        (10, 0): "FlashInfer with the SM100 blk64 block-sparse kernel "
+        "(flashinfer.cute_dsl.sparse.bsa_attn_blk64_fwd)",
+        (10, 3): "FlashInfer with the CuTe-DSL SM103 blk64 kernel "
+        "(flashinfer.cute_dsl.sparse.bsa_attn_sm100_blk64)",
+        (12, 0): "FlashInfer with the SM120 blk64 block-sparse kernel "
+        "(flashinfer.cute_dsl.sparse.bsa_attn_sm120)",
+    }
+    supported_capabilities = frozenset(dependencies)
 
     @classmethod
     def resolve(cls, platform) -> str:
@@ -493,7 +499,7 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
         if capability_tuple not in cls.supported_capabilities:
             found = capability.as_version_str() if capability else "unknown"
             raise ValueError(
-                "SubBlock sparse attention needs compute capability 9.0, 10.0, "
+                "SubBlock sparse attention needs compute capability 9.0, 10.0, 10.3, "
                 f"or 12.0; this device reports {found}."
             )
         try:
@@ -510,12 +516,12 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
                 from sglang.kernels.ops.attention.flash_attn.cute.interface import (  # noqa: F401
                     flash_attn_func,
                 )
-            elif capability_tuple == (10, 0):
-                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (  # noqa: F401
+            elif capability_tuple[0] == 10:
+                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
                     load_bsa_attn_blk64_fwd,
                 )
 
-                load_bsa_attn_blk64_fwd()
+                load_bsa_attn_blk64_fwd(require_sm103=capability_tuple == (10, 3))
             else:
                 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
                     load_bsa_attn_sm120_blk64_fwd,
@@ -525,17 +531,7 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
             return "sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn.SubBlockSparseAttentionBackend"
         except Exception as e:
             logger.error("Failed to import SubBlock sparse attention: %s", str(e))
-            dependency = (
-                "SGLang's SM90 CuTe-DSL FlashAttention dependencies"
-                if capability_tuple == (9, 0)
-                else (
-                    "FlashInfer with the SM100 blk64 block-sparse kernel "
-                    "(flashinfer.cute_dsl.sparse.bsa_attn_blk64_fwd)"
-                    if capability_tuple == (10, 0)
-                    else "FlashInfer with the SM120 blk64 block-sparse kernel "
-                    "(flashinfer.cute_dsl.sparse.bsa_attn_sm120)"
-                )
-            )
+            dependency = cls.dependencies[capability_tuple]
             raise ImportError(f"SubBlock sparse attention needs {dependency}.") from e
 
 
@@ -978,6 +974,9 @@ class CudaPlatformBase(Platform):
                 maybe_optimize_autoencoder_kl,
                 maybe_optimize_flux2_vae,
             )
+            from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae_opt import (
+                maybe_optimize_ltx2_vae,
+            )
             from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_cuda_opt import (
                 maybe_optimize_minimax_h3_vae,
             )
@@ -996,6 +995,7 @@ class CudaPlatformBase(Platform):
             vae = maybe_optimize_qwen_image_vae(vae)
             vae = maybe_optimize_qwen_image21_vae(vae)
             vae = maybe_optimize_minimax_h3_vae(vae)
+            vae = maybe_optimize_ltx2_vae(vae)
         except Exception:
             logger.warning(
                 "Failed to apply CUDA VAE optimizations; using the unmodified VAE.",
@@ -1154,7 +1154,7 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     def is_full_nvlink(cls, physical_device_ids: list[int]) -> bool:
-        logger.exception(
+        logger.warning(
             "NVLink detection not possible, as context support was"
             " not found. Assuming no NVLink available."
         )

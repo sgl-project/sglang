@@ -59,8 +59,8 @@ IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD = int(
     os.environ.get("IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", "32")
 )
 
-# Arbitrary; bounds per-round prefix work on the waiting queue.
-WAITING_QUEUE_PREFIX_MATCH_MAX = 128
+# Bounds per-round prefix work on the waiting queue.
+WAITING_QUEUE_PREFIX_MATCH_MAX = envs.SGLANG_WAITING_QUEUE_PREFIX_MATCH_MAX.get()
 
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32

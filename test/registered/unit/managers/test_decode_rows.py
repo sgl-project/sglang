@@ -124,7 +124,7 @@ class TestDecodeRows(CustomTestCase):
 
                 self.assertEqual(rows.temperatures.view(-1).tolist(), temperatures)
                 self.assertIsNot(batch.decode_rows, decode_rows)
-                self.assertEqual(batch.decode_rows.slots, slots)
+                self.assertEqual(batch.decode_rows.slots.tolist(), slots)
 
     def test_beam_tail_rows_are_outside_the_key(self):
         """Tail rows past the requests' rows take no params: a step with and
@@ -136,7 +136,7 @@ class TestDecodeRows(CustomTestCase):
         rows = self.launch(batch)
 
         self.assertIs(rows, first)
-        self.assertEqual(batch.decode_rows.slots, [1, 2, 3])
+        self.assertEqual(batch.decode_rows.slots.tolist(), [1, 2, 3])
 
     def test_non_decode_launches_leave_the_decode_rows(self):
         """A decode batch converted to extend for one step gathers its own rows

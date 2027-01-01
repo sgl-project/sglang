@@ -30,11 +30,11 @@ from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
 
-if (
+pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
-):
-    pytest.skip("gfx950 only", allow_module_level=True)
+    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName,
+    reason="gfx950 only",
+)
 
 
 _K = 8192
