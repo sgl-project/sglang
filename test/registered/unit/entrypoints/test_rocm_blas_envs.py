@@ -1,5 +1,6 @@
 """ROCm serving defaults hipBLASLt's workspace to 128 MiB unless the user sets one."""
 
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -38,3 +39,7 @@ def test_non_rocm_leaves_env_unset():
     with patch.object(engine, "is_hip", return_value=False):
         engine._set_rocm_blas_envs()
     assert not any(k in engine.os.environ for k in _KEYS)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
