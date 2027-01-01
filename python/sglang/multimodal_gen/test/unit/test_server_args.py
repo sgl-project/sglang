@@ -4737,21 +4737,42 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertFalse(args.sp_split_auto)
         self.assertEqual(args.ulysses_degree, 4)
 
-    def test_higher_sp_keeps_heads_whole_when_ulysses_cannot_split_them(self):
-        # Z-Image's 30 heads do not split over 4 or 8 Ulysses ranks
-        for num_gpus in (4, 8):
-            with self.subTest(num_gpus=num_gpus):
+    def test_higher_sp_auto_factors_non_divisible_heads_via_gcd(self):
+        # Non-divisible TP-local query heads auto-factor via u = gcd(local_q, sp):
+        # 2D U x K when u > 1, 1D K=sp when u == 1.
+        tp4_56h_cfg = PipelineConfig()
+        tp4_56h_cfg.dit_config.arch_config.num_attention_heads = 56
+        odd_cfg = PipelineConfig()
+        odd_cfg.dit_config.arch_config.num_attention_heads = 15
+        cases = (
+            # Z-Image 30H on 4 GPUs -> gcd(30, 4) = 2 -> U=2 x K=2
+            (ZImagePipelineConfig(), 4, 1, 4, 2, 2),
+            # Z-Image 30H on 8 GPUs -> gcd(30, 8) = 2 -> U=2 x K=4
+            (ZImagePipelineConfig(), 8, 1, 8, 2, 4),
+            # SANA-WM 20H on 8 GPUs -> gcd(20, 8) = 4 -> U=4 x K=2
+            (SanaWMPipelineConfig(), 8, 1, 8, 4, 2),
+            # 56H with tp=4 -> local_q=14, sp=4 -> gcd(14, 4)=2 -> U=2 x K=2
+            (tp4_56h_cfg, 16, 4, 4, 2, 2),
+            # Odd 15H on 4 GPUs -> gcd(15, 4) = 1 -> 1D U=1 x K=4
+            (odd_cfg, 4, 1, 4, 1, 4),
+        )
+        for cfg, num_gpus, tp_size, exp_sp, exp_u, exp_k in cases:
+            with self.subTest(
+                cfg=type(cfg).__name__, num_gpus=num_gpus, tp_size=tp_size
+            ):
                 args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
                         "num_gpus": num_gpus,
+                        "tp_size": tp_size,
                         "performance_mode": "manual",
                     },
-                    ZImagePipelineConfig(),
+                    cfg,
                 )
 
-                self.assertEqual(args.sp_degree, num_gpus)
-                self.assertEqual(args.kv_gather_degree, num_gpus)
+                self.assertEqual(args.sp_degree, exp_sp)
+                self.assertEqual(args.ulysses_degree, exp_u)
+                self.assertEqual(args.kv_gather_degree, exp_k)
                 self.assertTrue(args.sp_split_auto)
                 self.assertEqual(args.ring_degree, 1)
 
@@ -4821,49 +4842,163 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertTrue(args.use_fsdp_inference)
         self.assertEqual(args.kv_gather_degree, 2)
 
-    def test_kv_gather_does_not_compose_yet(self):
-        for extra in ({"ulysses_degree": 2}, {"ring_degree": 2}):
-            with self.assertRaisesRegex(ValueError, "does not compose"):
-                _from_dict_without_model_resolution(
+    def test_kv_gather_composes_with_ulysses_and_rejects_ring(self):
+        for num_gpus, ulysses, kv_gather in ((4, 2, 2), (8, 4, 2)):
+            with self.subTest(num_gpus=num_gpus, ulysses=ulysses, kv_gather=kv_gather):
+                args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
-                        "num_gpus": 4,
-                        "sp_degree": 4,
-                        "kv_gather_degree": 2,
+                        "num_gpus": num_gpus,
+                        "ulysses_degree": ulysses,
+                        "kv_gather_degree": kv_gather,
                         "performance_mode": "manual",
-                        **extra,
                     }
                 )
+                self.assertEqual(args.sp_degree, num_gpus)
+                self.assertEqual(args.ulysses_degree, ulysses)
+                self.assertEqual(args.kv_gather_degree, kv_gather)
+                self.assertEqual(args.ring_degree, 1)
+                self.assertFalse(args.sp_split_auto)
 
-    def test_tp_local_query_heads_non_divisible_selects_kv_gather(self):
-        """Auto-SP must check TP-local query heads rather than global heads."""
-        # MiniMax-H3 has 56 query heads: 56 % 4 == 0, but (56 // 4) = 14 % 4 != 0.
-        args = _from_dict_without_model_resolution(
-            {
-                "model_path": "/fake",
-                "num_gpus": 16,
-                "tp_size": 4,
-                "performance_mode": "manual",
-            },
-            MiniMaxH3PipelineConfig(),
+        with self.assertRaisesRegex(ValueError, "must equal"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 2,
+                    "ulysses_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "does not compose with ring_degree"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "sp_degree": 4,
+                    "ring_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
+
+    def test_custom_sp_pipelines_reject_partial_ulysses_and_explicit_kv_gather(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+            Magi2PipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.nomas import (
+            NomasPipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            Wan_Animate_2_14B_Config,
         )
 
-        self.assertEqual(args.sp_degree, 4)
-        self.assertEqual(args.kv_gather_degree, 4)
-        self.assertTrue(args.sp_split_auto)
+        # MiniMax-H3 video DiT rejects both auto-2D (TP=4, SP=4 -> U=2, K=2)
+        # and explicit K/V-gather.
+        h3_cfg = MiniMaxH3PipelineConfig()
+        for overrides in (
+            {"num_gpus": 16, "tp_size": 4},
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="MiniMaxH3PipelineConfig", overrides=overrides):
+                with self.assertRaisesRegex(ValueError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        h3_cfg,
+                    )
 
-    def test_gqa_kv_heads_divisibility_controls_auto_sp(self):
-        """Auto-SP must check TP-local KV heads (including TP KV replication)."""
+        # Wan-Animate-2 rejects explicit K/V-gather and 2D U x K, while allowing
+        # the sp=2 auto-alias (where ulysses_degree == sp_degree == 2).
+        wan_anim_cfg = Wan_Animate_2_14B_Config()
+        for overrides in (
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="Wan_Animate_2_14B_Config", overrides=overrides):
+                with self.assertRaisesRegex(NotImplementedError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        wan_anim_cfg,
+                    )
+        wan_anim_sp2 = _from_dict_without_model_resolution(
+            {"model_path": "/fake", "num_gpus": 2, "performance_mode": "manual"},
+            wan_anim_cfg,
+        )
+        self.assertEqual(wan_anim_sp2.ulysses_degree, 2)
+        self.assertEqual(wan_anim_sp2.kv_gather_degree, 2)
+
+        # MAGI-2 preview and Nomas require full-SP Ulysses (ulysses == sp);
+        # MAGI-2 base supports Ulysses x Ring (tp * ulysses * ring == num_gpus)
+        # and rejects K/V-gather compositions via that invariant.
+        for cfg, overrides, pattern in (
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                r"tp_size \* ulysses_degree \* ring_degree == num_gpus",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+        ):
+            with self.subTest(cfg=type(cfg).__name__, overrides=overrides):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        cfg,
+                    )
+
+    def test_gqa_kv_heads_keep_ulysses_and_reject_bad_tp_kv_divisibility(self):
+        """With Ulysses GQA KV-head replication, valid TP-local GQA keeps Ulysses;
+        only TP-incompatible KV head counts fall back to K/V gather."""
         # Cosmos3: 32Q / 8KV (num_key_value_heads); Krea2: 48Q / 12KV (kvheads).
-        non_divisible_cases = [
-            # local_q = 8 (divides 4), local_kv = 2 (does not divide 4)
+        gqa_ulysses_cases = [
+            # local_q = 16, local_kv = 4 (divides 4) -> Case A zero-copy Ulysses
+            (Cosmos3Config(), 8, 2, 4),
+            # local_q = 8 (divides 4), local_kv = 2 -> Case B replicated Ulysses
             (Cosmos3Config(), 16, 4, 4),
-            # local_q = 4 (divides 4), tp >= kv_heads -> local_kv = 1 (does not divide 4)
+            # local_q = 4 (divides 4), tp >= kv_heads -> local_kv = 1 -> Case B Ulysses
             (Cosmos3Config(), 32, 8, 4),
-            # local_q = 48 (divides 8), local_kv = 12 (does not divide 8)
+            # local_q = 48 (divides 8), local_kv = 12 -> Case C LCM-replicated Ulysses
             (Krea2PipelineConfig(), 8, 1, 8),
         ]
-        for cfg, num_gpus, tp_size, expected_sp in non_divisible_cases:
+        for cfg, num_gpus, tp_size, expected_sp in gqa_ulysses_cases:
             with self.subTest(cfg=type(cfg).__name__, num_gpus=num_gpus, tp=tp_size):
                 args = _from_dict_without_model_resolution(
                     {
@@ -4875,23 +5010,27 @@ class TestKVGatherDegree(unittest.TestCase):
                     cfg,
                 )
                 self.assertEqual(args.sp_degree, expected_sp)
-                self.assertEqual(args.kv_gather_degree, expected_sp)
-                self.assertTrue(args.sp_split_auto)
+                self.assertEqual(args.ulysses_degree, expected_sp)
+                self.assertEqual(args.kv_gather_degree, 1)
+                self.assertFalse(args.sp_split_auto)
 
-        # Positive control: local_q = 16 and local_kv = 4 both divide sp = 4.
+        # TP-incompatible KV heads (6 KV heads do not divide tp_size=4) fall back to K/V gather.
+        bad_tp_kv_cfg = PipelineConfig()
+        bad_tp_kv_cfg.dit_config.arch_config.num_attention_heads = 12
+        bad_tp_kv_cfg.dit_config.arch_config.num_kv_heads = 6
         args = _from_dict_without_model_resolution(
             {
                 "model_path": "/fake",
-                "num_gpus": 8,
-                "tp_size": 2,
+                "num_gpus": 16,
+                "tp_size": 4,
                 "performance_mode": "manual",
             },
-            Cosmos3Config(),
+            bad_tp_kv_cfg,
         )
         self.assertEqual(args.sp_degree, 4)
-        self.assertEqual(args.kv_gather_degree, 1)
-        self.assertEqual(args.ulysses_degree, 4)
-        self.assertFalse(args.sp_split_auto)
+        self.assertEqual(args.ulysses_degree, 1)
+        self.assertEqual(args.kv_gather_degree, 4)
+        self.assertTrue(args.sp_split_auto)
 
 
 class TestFSDPMeshSafety(unittest.TestCase):

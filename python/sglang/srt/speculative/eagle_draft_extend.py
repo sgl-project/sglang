@@ -8,7 +8,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.topk1 import draft_topk1_argmax_only
-from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
+from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_dsa
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
@@ -117,6 +117,13 @@ def init_dsa_index_share_state(
     enabled = bool(
         getattr(hf_config, "index_share_for_mtp_iteration", False) and topk == 1
     )
+    # Dense drafts can inherit DSA fields from the target.
+    # The slots from draft extend exclude KV written by later draft steps.
+    if _is_mlu and (
+        not is_deepseek_dsa(hf_config)
+        or getattr(hf_config, "dsa_draft_attends_to_own_chain", False)
+    ):
+        enabled = False
     # GLM-5.2 MTP IndexShare: seed reused indexer top-k from draft-extend
     # (last verified token), not draft-decode step 0.
     index_topk = getattr(hf_config, "index_topk", None)

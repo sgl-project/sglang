@@ -7935,7 +7935,13 @@ class UnlimitedOCRV2KVPool(MiniMaxSparseKVPool):
         for pool in (self.main_pool, self.index_kv_pool):
             if pool is None or pool.layer_num == 0:
                 continue
-            if pool.kv_cache_layout != "nhd":
+            # Paged NPU views flatten token rows across the page axis, so their
+            # per-pool mover owns the layout; keep the native fast path only
+            # for the token-major NHD layout it understands.
+            if (
+                pool.kv_cache_layout != "nhd"
+                or pool.get_key_buffer(pool.start_layer).dim() != 3
+            ):
                 pool.move_kv_cache(tgt_loc, src_loc)
                 continue
             # Sub-pools are built without enable_kv_cache_copy; move natively.
