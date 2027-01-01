@@ -514,17 +514,34 @@ pub fn result_json(
     result
 }
 
-/// `avg_spec_accept_length` out of a `/server_info` body, following the PD
-/// shape where the decode node's info is nested under `decode[0]`.
+/// `server_accept_length`: the mean `avg_spec_accept_length` over every state
+/// that reports one, across the DP ranks (`internal_states`) or, behind a PD
+/// router, every decode worker's states.
 pub fn accept_length_from_server_info(info: &serde_json::Value) -> Option<f64> {
-    let node = info
-        .get("decode")
-        .and_then(|decode| decode.get(0))
-        .unwrap_or(info);
-    node.get("internal_states")?
-        .get(0)?
-        .get("avg_spec_accept_length")?
-        .as_f64()
+    let workers = match info.get("decode") {
+        Some(serde_json::Value::Array(workers)) => workers.as_slice(),
+        Some(_) => return None,
+        None => std::slice::from_ref(info),
+    };
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for worker in workers {
+        for state in worker
+            .get("internal_states")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(value) = state
+                .get("avg_spec_accept_length")
+                .and_then(serde_json::Value::as_f64)
+            {
+                sum += value;
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then(|| sum / count as f64)
 }
 
 /// Whether this backend reports spec-decoding and cache stats on
@@ -668,6 +685,33 @@ mod tests {
             "decode": [{"internal_states": [{"avg_spec_accept_length": 3.5}]}]
         });
         assert_eq!(accept_length_from_server_info(&pd), Some(3.5));
+
+        // Ranks that report nothing are skipped, and the rest are averaged.
+        let dp = serde_json::json!({"internal_states": [
+            {"avg_spec_accept_length": 0.0},
+            {"step_time_dict": {}},
+            {"avg_spec_accept_length": null},
+            {"avg_spec_accept_length": 6.0},
+        ]});
+        assert_eq!(accept_length_from_server_info(&dp), Some(3.0));
+        // A PD body averages across every decode worker too, and an empty
+        // decode list reports none rather than reading the top level.
+        let pd_workers = serde_json::json!({
+            "decode": [
+                {"internal_states": [
+                    {"avg_spec_accept_length": 1.5},
+                    {"avg_spec_accept_length": 2.5},
+                ]},
+                {"internal_states": [{"avg_spec_accept_length": 4.0}]},
+                {"internal_states": []},
+            ],
+        });
+        assert_eq!(accept_length_from_server_info(&pd_workers), Some(8.0 / 3.0));
+        let empty_decode = serde_json::json!({
+            "decode": [],
+            "internal_states": [{"avg_spec_accept_length": 3.0}],
+        });
+        assert_eq!(accept_length_from_server_info(&empty_decode), None);
         assert_eq!(
             accept_length_from_server_info(&serde_json::json!({"internal_states": []})),
             None
