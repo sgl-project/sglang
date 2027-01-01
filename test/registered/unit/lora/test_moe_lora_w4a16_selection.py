@@ -41,6 +41,7 @@ def _layer(*, is_w4a16=False, w13_global=None, inter=_I, gated=True):
             )
         ),
         moe_runner_config=SimpleNamespace(top_k=_TOPK, is_gated=gated),
+        num_experts=8,
         num_local_experts=_E,
         intermediate_size_per_partition=inter,
         hidden_size=_H,
@@ -141,6 +142,7 @@ def test_model_overrides_accept_lora_runners_for_mixed_w4a16_checkpoints():
 def test_quant_info_takes_one_global_scale_per_expert_and_refuses_untied():
     info = MoeLoraNvFp4A16QuantInfo.from_layer(_layer())
     assert info.top_k == _TOPK
+    assert info.num_experts == 8
     assert torch.equal(info.w13_global_scale, torch.tensor([0.5, 2.0]))
     assert torch.equal(info.w2_global_scale, torch.tensor([1.0, 4.0]))
     relu2 = MoeLoraNvFp4A16QuantInfo.from_layer(

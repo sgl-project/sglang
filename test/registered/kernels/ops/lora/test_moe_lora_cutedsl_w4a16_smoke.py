@@ -47,6 +47,7 @@ def test_w4a16_provider_stage_smoke():
         w2_scale=s2,
         elements_per_byte=2,
         num_local_experts=_E,
+        num_experts=_E,
         intermediate_size=_I,
         hidden_size=_H,
         w13_global_scale=gs13,

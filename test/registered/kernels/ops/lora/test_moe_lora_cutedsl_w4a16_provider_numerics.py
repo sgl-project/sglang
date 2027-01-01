@@ -55,7 +55,7 @@ def _quantize(w13, w2):
     return fields, dequant
 
 
-def _quant_info(fields, *, top_k=_TOPK):
+def _quant_info(fields, *, top_k=_TOPK, num_experts=None):
     (w13, w13_scale, w13_gs), (w2, w2_scale, w2_gs) = fields["w13"], fields["w2"]
     return MoeLoraNvFp4A16QuantInfo(
         w13_weight=w13,
@@ -64,6 +64,7 @@ def _quant_info(fields, *, top_k=_TOPK):
         w2_scale=w2_scale,
         elements_per_byte=2,
         num_local_experts=w2.shape[0],
+        num_experts=w2.shape[0] if num_experts is None else num_experts,
         intermediate_size=w2.shape[2] * 2,
         hidden_size=w2.shape[1],
         w13_global_scale=w13_gs,
@@ -247,17 +248,21 @@ def test_w4a16_multi_wave_stages_run_warmed_dynamic_scheduler():
         _rand(gen, experts, 2 * inter, hidden_size),
         _rand(gen, experts, hidden_size, inter),
     )
-    provider = _provider(fields, top_k=top_k)
+    # Under EP4 (32 global / 8 local), T=4 and T=5 both land on rung 1 (8-row tile,
+    # up to 16 tokens), so _warm compiles rung-1 dynamic while T=4 stays static and
+    # T=5 runs dynamic without extra JIT; capacity still uses local experts.
+    provider = _provider(fields, top_k=top_k, num_experts=experts * 4)
     compiled = len(moe_w4a16._kernel_cache)
+    # 32 pairs over 8 local experts need at most 11 tiles of 8 rows.
+    assert provider.stage_rows(16, top_k) == (88,)
     hidden = _rand(gen, tokens, hidden_size, scale=0.5)
     topk_ids = _topk_ids(gen, tokens, experts=experts, top_k=top_k)
 
-    # T=4 lands on rung 1 (max 4 tokens -> _warm skips rung-1 dynamic), so down
-    # must stay static; T=5 switches to dynamic on rung 2 without compiling.
     for small_tokens, want_dynamic in ((4, False), (5, True)):
         small_state = provider.prepare(
             hidden[:small_tokens], topk_ids[:small_tokens], top_k
         )
+        assert small_state.tactic[0][1] == 8
         small_act = _rand(gen, *provider.act_out_shape(small_state), scale=0.3)
         small_down = torch.empty(
             provider.down_out_shape(small_state), dtype=torch.bfloat16, device="cuda"

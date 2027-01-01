@@ -390,6 +390,7 @@ class MoeLoraNvFp4A16QuantInfo(MoeLoraBlockScaledQuantInfo):
     w13_global_scale: torch.Tensor  # fp32 [E]
     w2_global_scale: torch.Tensor  # fp32 [E]
     top_k: int  # the input gather of the gate/up GEMM is compiled for it
+    num_experts: int  # global experts before EP sharding
 
     @classmethod
     def from_layer(cls, base_layer: FusedMoE) -> MoeLoraNvFp4A16QuantInfo:
@@ -415,6 +416,7 @@ class MoeLoraNvFp4A16QuantInfo(MoeLoraBlockScaledQuantInfo):
             w13_global_scale=w13_global[:, 0].contiguous(),
             w2_global_scale=base_layer.w2_weight_scale_2.float().reshape(-1),
             top_k=int(base_layer.moe_runner_config.top_k),
+            num_experts=int(base_layer.num_experts),
         )
 
 

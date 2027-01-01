@@ -220,20 +220,34 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
     ) -> bool:
         """Whether FlashInfer picks its dynamic scheduler for this stage at the largest
         batch the tactic serves; the choice only turns on as batches grow."""
-        experts, top_k = self.quant_info.num_local_experts, self.quant_info.top_k
+        local_experts, top_k = (
+            self.quant_info.num_local_experts,
+            self.quant_info.top_k,
+        )
         row_tile = tactic[0][1]
         max_rows = next(rung[0] for rung in _TILE_LADDER if rung[1] == row_tile)
-        # The most tokens whose expected rows per expert stay on this rung; the last
-        # rung takes any batch, which a large one stands for.
-        tokens = max_rows * experts // top_k if max_rows is not None else 1 << 20
-        tiles = self._get_max_num_tiles(tokens, top_k, experts, row_tile)
+        # The most global tokens whose expected rows per expert stay on this rung;
+        # capacity still bounds worst-case routing onto the local shard.
+        tokens = (
+            max_rows * self.quant_info.num_experts // top_k
+            if max_rows is not None
+            else 1 << 20
+        )
+        tiles = self._get_max_num_tiles(tokens, top_k, local_experts, row_tile)
         return self._use_dynamic_scheduler(weight, tiles * row_tile, tokens, tactic)
 
     def _tiling(self, num_tokens: int, top_k: int) -> tuple[GemmTactic, int]:
         """The tactic and its tile capacity for any routing of the pairs."""
-        experts = self.quant_info.num_local_experts
-        tactic = tactic_for(expected_rows_per_expert(num_tokens * top_k, experts))
-        return tactic, self._get_max_num_tiles(num_tokens, top_k, experts, tactic[0][1])
+        local_experts = self.quant_info.num_local_experts
+        # StandardDispatcher masks remote EP experts to -1 while keeping global
+        # num_tokens, so each local expert expects num_tokens * top_k / E_global rows.
+        # Capacity still uses local_experts for worst-case local routing.
+        tactic = tactic_for(
+            expected_rows_per_expert(num_tokens * top_k, self.quant_info.num_experts)
+        )
+        return tactic, self._get_max_num_tiles(
+            num_tokens, top_k, local_experts, tactic[0][1]
+        )
 
     def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
         tactic, tiles = self._tiling(num_tokens, top_k)
