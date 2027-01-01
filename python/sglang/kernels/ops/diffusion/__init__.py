@@ -238,6 +238,7 @@ _EXPORTS: dict[str, str] = {
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
+    "fused_sensenova_qknorm_3d_rope": "rope.sensenova_qknorm_3d_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
@@ -615,6 +616,12 @@ _register(
     op="nomas_qk_norm_mrope",
 )
 _register("fused_ltx25_decoder_rope", KernelBackend.JIT, op="ltx25_decoder_rope")
+_register(
+    "fused_sensenova_qknorm_3d_rope",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    op="sensenova_qknorm_3d_rope",
+)
 _register(
     "fused_rope_rotate_half_fp32", KernelBackend.TRITON, op="rope_rotate_half_fp32"
 )
