@@ -1688,6 +1688,8 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
             return current_platform.supports_speculative_draft_attention_backend(
                 "DFLASH", backend
             )
+        if (cfg.device or "").startswith("npu"):
+            return backend == "ascend"
         if backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
             # trtllm_mla has no bidirectional mask: taken only when named.
             if (
@@ -1719,6 +1721,8 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
+        if cfg.device.startswith("npu"):
+            return "ascend"
         # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
         return (
             "triton"

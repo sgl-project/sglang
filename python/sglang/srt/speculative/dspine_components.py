@@ -281,7 +281,7 @@ class DSpineCodeBridge(nn.Module):
             )
         if (
             self.implementation == "fused"
-            and hidden.is_cuda
+            and hidden.device.type == "cuda"
             and hidden.dtype == torch.bfloat16
         ):
             return self._forward_fused(hidden, residual, input_ids, layer, next_norm)
@@ -446,6 +446,27 @@ class DSpineCodeBridge(nn.Module):
         return normed, out, raw, rms, packed
 
 
+def _score_dspine_npu(x, scale, msg, write, norm, norm_eps, head, ids):
+    """Score directly in FP32 so near-cancellation needs no data-dependent repair."""
+    b, s, k = ids.shape
+    h = x.shape[-1]
+    # Tile request positions to bound each [rows, K, H] FP32 buffer to 16 MiB.
+    # Only tensor shapes determine the captured ops, even when the senders change.
+    rows = max(1, (1 << 22) // (k * h))
+    x = x.reshape(-1, 1, h)
+    scale = scale.reshape(-1, 1, 1)
+    msg = msg.flatten(0, 1)
+    ids = ids.reshape(-1, k)
+    scores = x.new_empty((b * s, k, k))
+    for start in range(0, b * s, rows):
+        tile = slice(start, start + rows)
+        refined = x[tile] + scale[tile] * F.linear(msg[tile], write)
+        inv_rms = torch.rsqrt(refined.square().mean(-1, keepdim=True) + norm_eps)
+        candidates = F.embedding(ids[tile], head).float()
+        scores[tile] = torch.bmm(refined * inv_rms * norm, candidates.transpose(1, 2))
+    return scores.view(b, s, k, k)
+
+
 @torch.no_grad()
 def score_dspine_transitions(
     candidate_ids: torch.Tensor,
@@ -499,10 +520,15 @@ def score_dspine_transitions(
     msg = gate * sender_value  # [B, S, K, R]
     x = raw.float()
     scale = rms.float()
-    # R-space algebra: keep the [B, S, K, H] refined states implicit.
     # Candidate IDs always remain global for the sender codebook.
     if lm_head_candidate_ids is None:
         lm_head_candidate_ids = candidate_ids
+    # transfer_to_npu can alias Tensor.is_cuda. Dispatch by actual placement.
+    if normalize and x.device.type == "npu":
+        return _score_dspine_npu(
+            x, scale, msg, write, norm, norm_eps, lm_head_weight, lm_head_candidate_ids
+        )
+    # R-space algebra: keep the [B, S, K, H] refined states implicit.
     lm_c = lm_head_weight[lm_head_candidate_ids].float()  # [B, S, K, H]
     base = torch.einsum("bsh,bsch->bsc", x * norm, lm_c)
     if normed_write is None:
@@ -530,7 +556,7 @@ def score_dspine_transitions(
         # A small residual relative to its two summands makes the expanded
         # norm ill-conditioned. Repair both norm and numerator in those rows.
         repair = (sq <= 1e-3 * (base_square + update_square)).contiguous()
-        if x.is_cuda:
+        if x.device.type == "cuda":
             import triton
 
             from sglang.kernels.ops.speculative.dspine import (
