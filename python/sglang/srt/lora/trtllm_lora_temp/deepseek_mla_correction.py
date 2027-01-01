@@ -162,6 +162,7 @@ def _kv_b_two_stream_state(attn_module, x):
     from sglang.srt.lora.trtllm_lora_temp import (
         get_lora_side_stream,
         is_two_stream_active,
+        lora_overlap_alloc_stream,
     )
 
     if not is_two_stream_active(x):
@@ -170,7 +171,11 @@ def _kv_b_two_stream_state(attn_module, x):
     if state is None:
         return None
     A_buf, B_buf, batch_info = state
-    return A_buf, B_buf, batch_info, get_lora_side_stream()
+    # Capture the MAIN (consumer) stream here, before forking to the side
+    # stream, so the step-A intermediate is allocated on it when
+    # SGLANG_OPT_LORA_OVERLAP_MAIN_ALLOC is enabled (None otherwise).
+    alloc_stream = lora_overlap_alloc_stream()
+    return A_buf, B_buf, batch_info, get_lora_side_stream(), alloc_stream
 
 
 def kv_b_lora_q_prepare(attn_module, q_nope):
@@ -180,11 +185,13 @@ def kv_b_lora_q_prepare(attn_module, q_nope):
     st = _kv_b_two_stream_state(attn_module, q_nope)
     if st is None:
         return None
-    A_buf, B_buf, batch_info, side_stream = st
+    A_buf, B_buf, batch_info, side_stream, alloc_stream = st
     full_K_per_head = attn_module.qk_nope_head_dim + attn_module.v_head_dim
     side_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side_stream):
-        q_lora_a = step_a_q_fwd(q_nope, B_buf, batch_info, full_K_per_head)
+        q_lora_a = step_a_q_fwd(
+            q_nope, B_buf, batch_info, full_K_per_head, out_alloc_stream=alloc_stream
+        )
     return q_lora_a, A_buf, batch_info, side_stream
 
 
@@ -208,10 +215,12 @@ def kv_b_lora_v_prepare(attn_module, attn_output):
     st = _kv_b_two_stream_state(attn_module, attn_output)
     if st is None:
         return None
-    A_buf, B_buf, batch_info, side_stream = st
+    A_buf, B_buf, batch_info, side_stream, alloc_stream = st
     side_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side_stream):
-        attn_lora_a = step_a_v_fwd(attn_output, A_buf, batch_info)
+        attn_lora_a = step_a_v_fwd(
+            attn_output, A_buf, batch_info, out_alloc_stream=alloc_stream
+        )
     return attn_lora_a, B_buf, batch_info, side_stream
 
 
