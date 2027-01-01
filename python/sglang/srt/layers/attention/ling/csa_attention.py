@@ -79,7 +79,7 @@ class LingCSABackend(base.AttentionBackend):
                 workspace, cache.pending[i], indexer.wk_gate_ape, table, *vectors
             )
             buffer = self.token_to_kv_pool.get_index_k_with_scale_buffer(i)
-            indexer.store_completed_blocks(blocks, buffer)
+            indexer.store_completed_blocks(blocks, buffer, pool=self.token_to_kv_pool)
 
     def shared_read_ends(self, fm):
         # Verify reads request state again after replay during acceptance.
@@ -106,6 +106,10 @@ class LingCSABackend(base.AttentionBackend):
             loc = KVWriteLoc.for_layer(forward_batch, layer)
             layers.layer(layer.layer_id).store_mla(layer, loc, k, k_rope)
         kv = layers.read(layer.layer_id).key()
+        if torch.version.hip is not None:
+            from sglang.srt.layers.attention.ling import csa_hip
+
+            return csa_hip.sparse_mla(q, q_rope, kv, topk_indices, layer.scaling)
         return _flash_sparse(q, q_rope, kv, topk_indices, layer.scaling)
 
     forward_decode = forward_extend

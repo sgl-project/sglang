@@ -140,10 +140,11 @@ def update_extend_pending(
 def prepare_verify_blocks(
     keys, gates, bias, positions, meta, tail, table, ratio, workspace
 ):
-    if not keys.is_cuda or torch.version.hip is not None:
-        raise RuntimeError("Ling CSA verify requires CUDA")
+    if not keys.is_cuda:
+        raise RuntimeError("Ling CSA verify requires CUDA or ROCm")
 
     coords = _token_positions(positions, tail, len(keys))
+    # These verify operators are Triton and run on both CUDA and ROCm.
     result = csa_verify_prepare.prepare_verify_members(
         keys, gates, bias, coords, meta, tail, workspace, table, ratio
     )
@@ -155,8 +156,8 @@ def prepare_verify_blocks(
 def update_verify_pending(
     workspace, tail, bias, table, slots, prefix, commits, active, generations
 ):
-    if not slots.is_cuda or torch.version.hip is not None:
-        raise RuntimeError("Ling CSA verify requires CUDA")
+    if not slots.is_cuda:
+        raise RuntimeError("Ling CSA verify requires CUDA or ROCm")
 
     vectors = slots, prefix, commits, active, generations
     if any(t.shape != slots.shape for t in vectors):
