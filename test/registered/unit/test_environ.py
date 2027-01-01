@@ -350,5 +350,159 @@ class TestFreezeEnvReads(unittest.TestCase):
             self.assertIs(field.get(), field.default)
 
 
+class TestDeprecatedEnvFallback(unittest.TestCase):
+    """Deprecated alias descriptors must participate consistently in is_set,
+    validation, export, clear, override, and frozen reads."""
+
+    def _get_with_warnings(self, field):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            value = field.get()
+        return value, caught
+
+    def test_alias_is_set_set_if_unset_precedence_and_empty_values(self):
+        int_field = envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL
+        bool_field = envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST
+        str_field = envs.SGLANG_CUSTOM_MEM_POOL
+
+        with patch.dict(os.environ, {int_field.deprecated_name: "64"}, clear=True):
+            self.assertTrue(int_field.is_set())
+            self.assertFalse(int_field.set_if_unset(128))
+            val, caught = self._get_with_warnings(int_field)
+            self.assertEqual(val, 64)
+            self.assertEqual(len(caught), 1)
+            self.assertIs(caught[0].category, FutureWarning)
+            val2, caught2 = self._get_with_warnings(int_field)
+            self.assertEqual(val2, 64)
+            self.assertEqual(caught2, [])
+
+        with patch.dict(
+            os.environ,
+            {int_field.name: "32", int_field.deprecated_name: "64"},
+            clear=True,
+        ):
+            val, caught = self._get_with_warnings(int_field)
+            self.assertEqual(val, 32)
+            self.assertEqual(caught, [])
+
+        # Empty canonical value is unset for non-string types, so fallback applies.
+        with patch.dict(
+            os.environ,
+            {int_field.name: "", int_field.deprecated_name: "64"},
+            clear=True,
+        ):
+            val, caught = self._get_with_warnings(int_field)
+            self.assertEqual(val, 64)
+            self.assertEqual(len(caught), 1)
+
+        # Empty deprecated value is unset for non-string types: no warning, no write.
+        for field in (int_field, bool_field):
+            with (
+                self.subTest(name=field.name),
+                patch.dict(os.environ, {field.deprecated_name: ""}, clear=True),
+            ):
+                self.assertFalse(field.is_set())
+                for _ in range(2):
+                    val, caught = self._get_with_warnings(field)
+                    self.assertEqual(val, field.default)
+                    self.assertEqual(caught, [])
+                self.assertNotIn(field.name, os.environ)
+
+        # Empty string is a real value for EnvStrWithAlias.
+        with patch.dict(os.environ, {str_field.deprecated_name: ""}, clear=True):
+            self.assertTrue(str_field.is_set())
+            self.assertFalse(str_field.set_if_unset("NVLINK"))
+            val, caught = self._get_with_warnings(str_field)
+            self.assertEqual(val, "")
+            self.assertEqual(len(caught), 1)
+            val2, caught2 = self._get_with_warnings(str_field)
+            self.assertEqual(val2, "")
+            self.assertEqual(caught2, [])
+
+        with patch.dict(
+            os.environ,
+            {str_field.name: "", str_field.deprecated_name: "NVLINK"},
+            clear=True,
+        ):
+            val, caught = self._get_with_warnings(str_field)
+            self.assertEqual(val, "")
+            self.assertEqual(caught, [])
+
+    def test_validate_and_export_deprecated_aliases(self):
+        int_field = envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL
+        bool_field = envs.SGLANG_OPT_USE_EARLY_PDL_MHC_POST
+        str_field = envs.SGLANG_CUSTOM_MEM_POOL
+
+        with patch.dict(
+            os.environ, {int_field.deprecated_name: "not-an-int"}, clear=True
+        ):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                with self.assertRaisesRegex(ValueError, int_field.name):
+                    validate_env_values()
+
+        with patch.dict(os.environ, {bool_field.deprecated_name: ""}, clear=True):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                validate_env_values()
+            self.assertEqual(caught, [])
+
+        with patch.dict(os.environ, {str_field.deprecated_name: "NVLINK"}, clear=True):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                exported = environ_module.exportable_env_vars()
+            self.assertEqual(exported, {str_field.deprecated_name: "NVLINK"})
+            self.assertEqual(caught, [])
+            self.assertNotIn(str_field.name, os.environ)
+
+    def test_clear_override_and_frozen_reads_with_deprecated_alias(self):
+        self.addCleanup(setattr, environ_module, "_frozen_reads", None)
+        field = envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL
+
+        with patch.dict(os.environ, {field.deprecated_name: "64"}, clear=True):
+            field.clear()
+            self.assertFalse(field.is_set())
+            self.assertEqual(field.get(), field.default)
+
+        with patch.dict(os.environ, {field.deprecated_name: "64"}, clear=True):
+            with field.override(128):
+                val, caught = self._get_with_warnings(field)
+                self.assertEqual(val, 128)
+                self.assertEqual(caught, [])
+                with field.override(256):
+                    self.assertEqual(field.get(), 256)
+                self.assertEqual(field.get(), 128)
+            self.assertNotIn(field.name, os.environ)
+            self.assertEqual(os.environ.get(field.deprecated_name), "64")
+
+            with field.override(""):
+                self.assertFalse(field.is_set())
+                val, caught = self._get_with_warnings(field)
+                self.assertEqual(val, field.default)
+                self.assertEqual(caught, [])
+            self.assertEqual(os.environ.get(field.deprecated_name), "64")
+
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with field.override(128):
+                    field.clear()
+                    raise RuntimeError("boom")
+            self.assertNotIn(field.name, os.environ)
+            self.assertEqual(os.environ.get(field.deprecated_name), "64")
+
+        with (
+            patch.dict(os.environ, {field.deprecated_name: "64"}, clear=True),
+            envs.SGLANG_OPT_FREEZE_ENV_READS.override(True),
+        ):
+            freeze_env_reads()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                self.assertEqual(field.get(), 64)
+            with field.override(128):
+                self.assertEqual(field.get(), 128)
+            self.assertEqual(field.get(), 64)
+            field.clear()
+            self.assertEqual(field.get(), field.default)
+
+
 if __name__ == "__main__":
     unittest.main()
