@@ -81,6 +81,53 @@ class TestDotsToolDetector(unittest.TestCase):
         self.assertEqual(malformed.normal_text, "garbage")
         self.assertEqual([call.name for call in valid.calls], ["search"])
 
+    def test_closing_markers_inside_parameter_value_are_text(self):
+        """Closing markers in a string argument must not end the call early."""
+        tools = [_tool("search", {"query": {"type": "string"}})]
+        for value in (
+            "a </invoke> b",
+            "a </dots_function_call> b",
+            "a </parameter> b",
+            "a </invoke> b </dots_function_call> c",
+        ):
+            with self.subTest(value=value):
+                text = (
+                    "<dots_function_call>"
+                    f'<invoke name="search"><parameter name="query">{value}'
+                    "</parameter></invoke>"
+                    '<invoke name="search"><parameter name="query">tables'
+                    "</parameter></invoke>"
+                    "</dots_function_call>"
+                )
+                result = DotsToolDetector().detect_and_parse(text, tools)
+                self.assertEqual(
+                    [json.loads(call.parameters) for call in result.calls],
+                    [{"query": value}, {"query": "tables"}],
+                )
+
+    def test_streaming_closing_marker_inside_value_split_across_chunks(self):
+        """An in-value end marker split across chunks emits nothing early."""
+        tools = [_tool("search", {"query": {"type": "string"}})]
+        detector = DotsToolDetector()
+        text = (
+            "<dots_function_call>"
+            '<invoke name="search"><parameter name="query">'
+            "a </dots_function_call> b</parameter></invoke>"
+            "</dots_function_call>"
+        )
+        cut = text.index("</dots") + 3
+
+        early = detector.parse_streaming_increment(text[:cut], tools)
+        rest = detector.parse_streaming_increment(text[cut:], tools)
+
+        self.assertEqual(early.calls, [])
+        self.assertEqual(early.normal_text, "")
+        self.assertEqual(rest.normal_text, "")
+        self.assertEqual(
+            [json.loads(call.parameters) for call in rest.calls],
+            [{"query": "a </dots_function_call> b"}],
+        )
+
     def test_streaming_emits_complete_json_body_before_end_marker_without_duplication(
         self,
     ):
