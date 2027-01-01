@@ -1467,11 +1467,14 @@ def _gdn_ring_flushes_every_commit(spec_state) -> bool:
 
 def gdn_ring_commit_leaves_history(spec_state) -> bool:
     """Whether the circular GDN ring commit can leave accepted tokens in the ring,
-    so a forward that reads `temporal` alone must fold them first. Only an fp32
-    ring commits lazily."""
-    return spec_state.temporal.dtype == torch.float32 and not (
-        _gdn_ring_flushes_every_commit(spec_state)
+    so a forward that reads `temporal` alone must fold them first. An fp32 ring
+    commits lazily, and so does a 16-bit one under
+    SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD (in large enough batches)."""
+    lazy = (
+        spec_state.temporal.dtype == torch.float32
+        or envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.get()
     )
+    return lazy and not _gdn_ring_flushes_every_commit(spec_state)
 
 
 def relayed_commit_state_slots(

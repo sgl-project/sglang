@@ -298,6 +298,32 @@ class TestGDNReplaySSMRingFlushRule(CustomTestCase):
         self.assertFalse(flushes(ring // 2, adaptive=True))
         self.assertFalse(flushes(None))
 
+    def test_history_left_in_the_ring_follows_the_commit_rule(self):
+        """An fp32 ring commits lazily, a 16-bit one only under the lazy-fold
+        opt-in; a ring that flushes on every commit leaves no history."""
+        from sglang.srt.speculative import spec_utils
+
+        ring = 16
+
+        def leaves_history(dtype, num_draft):
+            spec = SimpleNamespace(
+                speculative_num_draft_tokens=num_draft, speculative_adaptive=False
+            )
+            with patch.object(spec_utils, "get_spec", return_value=spec):
+                return spec_utils.gdn_ring_commit_leaves_history(
+                    _spec_state(temporal_dtype=dtype)
+                )
+
+        for lazy_fold in (False, True):
+            with (
+                self.subTest(lazy_fold=lazy_fold),
+                envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+            ):
+                self.assertTrue(leaves_history(torch.float32, ring // 4))
+                self.assertEqual(leaves_history(torch.bfloat16, ring // 4), lazy_fold)
+                self.assertFalse(leaves_history(torch.float32, ring // 2))
+                self.assertFalse(leaves_history(torch.bfloat16, ring // 2))
+
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
     @staticmethod

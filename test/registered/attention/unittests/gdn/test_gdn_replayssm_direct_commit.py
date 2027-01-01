@@ -1063,6 +1063,116 @@ class TestGDNReplaySSMPendingFold(CustomTestCase):
         for name, cursor in lazy_cursors.items():
             self.assertEqual(int(cursor[5]), int(before[name][5]), name)
 
+    def test_lazy_bf16_ring_folds_before_extend(self):
+        """Under SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD a bf16 checkpoint lags its
+        ring, so the extend that MLP-sync padding can label on a decode batch
+        must fold the history first. The fold leaves the checkpoint as close to
+        the float64 reference as folding after every commit does."""
+        torch.manual_seed(3)
+        triton = LinearAttnKernelBackend.TRITON
+        dispatcher = GDNKernelDispatcher(triton, triton, triton)
+        layers = _make_layers()
+        template = _template(torch.bfloat16)
+        req_rows, cache_indices = _rows_and_slots()
+        real_rows, real_slots = req_rows[:NUM_REAL], cache_indices[:NUM_REAL].long()
+        qsl = torch.arange(
+            0, NUM_SLOTS * WIDTH + 1, WIDTH, device="cuda", dtype=torch.int32
+        )
+        arms, backends = {}, {}
+        for name in ("lazy", "eager"):
+            arms[name] = _Arm(
+                template,
+                replayssm=True,
+                dispatcher=dispatcher,
+                ring_len=4 * WIDTH,
+                lazy=True,
+            )
+            backends[name] = arms[name].backend(qsl, cache_indices)
+        # The opt-in as GDNAttnBackend.__init__ reads it.
+        backends["lazy"]._replayssm_compensated_history = True
+        reference = {
+            "temporal": template["temporal"].double(),
+            "conv": template["conv"].double(),
+        }
+        batch = _batch(NUM_SLOTS * WIDTH, req_rows)
+        # Two commits keep 2 to 16 entries per row in the lazy ring.
+        for accept in ([1, 3, WIDTH, 5, 2, 7], [4, 2, 1, WIDTH, 3, 5]):
+            inputs = _dense_inputs()
+            for backend in backends.values():
+                _verify(backend, layers, batch, inputs)
+            for layer, (mixed_qkv, a, b) in zip(layers, inputs):
+                for i, n in enumerate(accept):
+                    slot = int(real_slots[i])
+                    rows = slice(i * WIDTH, (i + 1) * WIDTH)
+                    _, states, windows = _gdn_reference(
+                        layer,
+                        reference["conv"][layer.layer_id, slot],
+                        reference["temporal"][layer.layer_id, slot],
+                        mixed_qkv[rows],
+                        a[rows],
+                        b[rows],
+                    )
+                    reference["temporal"][layer.layer_id, slot] = states[n - 1]
+                    reference["conv"][layer.layer_id, slot] = windows[n - 1]
+            steps = torch.tensor(accept, device="cuda") - 1
+            arms["lazy"].commit(steps, real_rows)
+            arms["eager"].commit(steps, real_rows, fold_every_commit=True)
+
+        def error(name):
+            return _relative_error(
+                arms[name].state.temporal[:, real_slots],
+                reference["temporal"][:, real_slots],
+            )
+
+        pool, backend = arms["lazy"].pool, backends["lazy"]
+        self.assertGreater(int(pool.replayssm_spec_write_pos[real_rows].min()), 0)
+        stale = error("lazy")
+
+        # The attributes _fold_pending_spec_ring reads beyond the verify's.
+        slot_of_row = torch.full((NUM_ROWS,), -1, device="cuda", dtype=torch.int32)
+        slot_of_row[real_rows] = cache_indices[:NUM_REAL]
+        pool.mamba_cache = arms["lazy"].state
+        backend.is_draft_worker = False
+        backend._model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dflash_family=lambda: False)
+        )
+        backend.req_to_token_pool.get_mamba_indices = lambda rows: slot_of_row[rows]
+        backend._state_ids = backend._request_ids = SimpleNamespace(ids=lambda i: i)
+        extend = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=real_rows,
+            _original_batch_size=None,
+        )
+        gdn = "sglang.srt.layers.attention.linear.gdn_backend"
+        spec = SimpleNamespace(
+            speculative_num_draft_tokens=WIDTH - 1, speculative_adaptive=False
+        )
+        with (
+            envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True),
+            patch(
+                f"{gdn}.get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=False),
+            ),
+            patch(
+                f"{gdn}.get_serving",
+                return_value=SimpleNamespace(enable_streaming_session=False),
+            ),
+            patch(f"{gdn}.require_mlp_sync", return_value=True),
+            patch("sglang.srt.speculative.spec_utils.get_spec", return_value=spec),
+        ):
+            backend._fold_pending_spec_ring(extend)
+
+        self.assertEqual(
+            pool.replayssm_spec_write_pos[real_rows].tolist(), [0] * NUM_REAL
+        )
+        folded, every_commit = error("lazy"), error("eager")
+        print(
+            f"\nrelative error: stale {stale}, folded {folded}, "
+            f"every commit {every_commit}"
+        )
+        self.assertGreater(stale, 10 * folded)
+        self.assertLessEqual(folded, 1.25 * every_commit)
+
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestGDNReplaySSMSpecCursors(CustomTestCase):
