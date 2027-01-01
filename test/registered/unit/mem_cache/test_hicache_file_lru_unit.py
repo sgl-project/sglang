@@ -223,6 +223,128 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
         self.assertFalse(b.exists("a"))
 
 
+class TestDuplicateFileWriteReservation(HiCacheFileLRUTestBase):
+    def test_same_key_writers_cannot_unpin_an_unfinished_write(self):
+        import concurrent.futures
+        import threading
+
+        # Both committing and aborting a duplicate used to clear the original
+        # writer's reservation, allowing it to publish after eviction.
+        for fail_duplicate in (False, True):
+            with self.subTest(fail_duplicate=fail_duplicate):
+                b = self.make_backend(max_size="128", eviction_ratio=1.0)
+                ready = threading.Event()
+                release = threading.Event()
+                original_replace = os.replace
+                key_path = os.path.join(
+                    b.file_path, f"{b._get_suffixed_key('same')}.bin"
+                )
+
+                def controlled_replace(src, dst):
+                    if threading.current_thread().name.startswith("first-writer"):
+                        ready.set()
+                        if not release.wait(10):
+                            raise RuntimeError("first writer was not released")
+                    elif fail_duplicate and dst == key_path:
+                        raise OSError("duplicate publication failed")
+                    return original_replace(src, dst)
+
+                with (
+                    mock.patch(
+                        "sglang.srt.mem_cache.hicache_storage.os.replace",
+                        side_effect=controlled_replace,
+                    ),
+                    concurrent.futures.ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="first-writer"
+                    ) as executor,
+                ):
+                    first = executor.submit(b.set, "same", _t(64, fill=7))
+                    try:
+                        self.assertTrue(ready.wait(10))
+                        duplicate = b.set("same", _t(64, fill=7))
+                        competing = b.set("other", _t(128, fill=9))
+                    finally:
+                        release.set()
+                    self.assertTrue(first.result(timeout=10))
+
+                stored_bytes = sum(
+                    os.path.getsize(os.path.join(b.file_path, name))
+                    for name in os.listdir(b.file_path)
+                    if name.endswith(".bin")
+                )
+                self.assertLessEqual(stored_bytes, 128)
+                self.assertFalse(duplicate)
+                self.assertFalse(competing)
+                torch.testing.assert_close(b.get("same", _t(64)), _t(64, fill=7))
+                # A rejected writer must leave no temporary files or prevent a
+                # later retry from evicting the now-completed original.
+                self.assertFalse(
+                    any(n.endswith(".tmp") for n in os.listdir(b.file_path))
+                )
+                self.assertTrue(b.set("other", _t(128, fill=9)))
+                self.assertFalse(b.exists("same"))
+                torch.testing.assert_close(b.get("other", _t(128)), _t(128, fill=9))
+
+    def test_duplicate_inflight_write_preserves_free_space_watermark(self):
+        import concurrent.futures
+        import threading
+        import uuid
+        from pathlib import Path
+
+        backend = self.make_backend(max_size="0", min_free="100")
+        value = _t(40, fill=3)
+        paused = threading.Event()
+        release = threading.Event()
+        original_uuid = uuid.uuid4
+        original_replace = os.replace
+        free_samples = []
+
+        def free_bytes():
+            used = sum(
+                entry.stat().st_size
+                for entry in Path(backend.file_path).iterdir()
+                if entry.is_file()
+            )
+            return 200 - used
+
+        def allocate_temporary_name():
+            if threading.current_thread().name.startswith("first-writer"):
+                paused.set()
+                if not release.wait(5):
+                    raise TimeoutError("first writer was not released")
+            return original_uuid()
+
+        def sample_before_replace(source, target):
+            # The tempfile is on disk while the old destination may still exist.
+            free_samples.append(free_bytes())
+            return original_replace(source, target)
+
+        with (
+            mock.patch.object(
+                backend._evictor, "_fs_stats", side_effect=lambda: (200, free_bytes())
+            ),
+            mock.patch("uuid.uuid4", side_effect=allocate_temporary_name),
+            mock.patch("os.replace", side_effect=sample_before_replace),
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="first-writer"
+            ) as executor,
+        ):
+            first = executor.submit(backend.set, "same", value)
+            try:
+                self.assertTrue(paused.wait(5))
+                duplicate = backend.set("same", value)
+                distinct = backend.set("other", value)
+            finally:
+                release.set()
+            self.assertTrue(first.result(timeout=5))
+
+        self.assertGreaterEqual(min(free_samples), 100)
+        self.assertFalse(duplicate)
+        self.assertTrue(distinct)
+        for key in ("same", "other"):
+            torch.testing.assert_close(backend.get(key, _t(40)), value)
+
+
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
     def test_scan_seeds_lru_in_mtime_order(self):
         # Pre-create files, then check older mtimes land at the LRU front.
