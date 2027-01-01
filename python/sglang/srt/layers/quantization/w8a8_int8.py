@@ -103,6 +103,32 @@ class W8A8Int8Config(QuantizationConfig):
     def from_config(cls, config: Dict[str, Any]) -> W8A8Int8Config:
         return cls(config)
 
+    def can_fuse_shared_expert(self) -> bool:
+        if not _is_sail or not self.ignore:
+            return True
+        from sglang.srt.runtime_context import process_model_config
+
+        # NextN can have its own exclusions beyond the last target layer.
+        config = process_model_config().hf_text_config
+        depth = config.num_hidden_layers + (
+            getattr(config, "num_nextn_predict_layers", None) or 0
+        )
+        return not any(
+            should_ignore_layer(
+                f"model.layers.{i}.mlp.shared_experts{suffix}", ignore=self.ignore
+            )
+            for i in range(depth)
+            for suffix in ("", ".gate_proj", ".up_proj", ".gate_up_proj", ".down_proj")
+        )
+
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper):
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                remap_exclusions,
+            )
+
+            remap_exclusions(self, hf_to_sglang_mapper)
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
@@ -118,6 +144,12 @@ class W8A8Int8Config(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return W8A8Int8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
+            if _is_sail:
+                from sglang.srt.hardware_backend.sail.quantization.moe import (
+                    make_int8_moe_method,
+                )
+
+                return make_int8_moe_method(self)
             return W8A8Int8MoEMethod(self)
         return None
 

@@ -7,7 +7,7 @@ on transformer modules in SGLang's modular pipeline architecture.
 """
 
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 import torch
@@ -580,7 +580,9 @@ class CacheDitConfig:
     #   https://arxiv.org/pdf/2503.06923
     # - FoCa: Forecast then Calibrate: Feature Caching as ODE for Efficient
     #   Diffusion Transformers, https://arxiv.org/pdf/2508.16211
-    enable_adaptive_rdt: bool = False
+    enable_adaptive_rdt: bool = field(
+        default_factory=envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get
+    )
     enable_taylorseer: bool = False
     taylorseer_order: int = 1
     # DMD calibrator (mutually exclusive with TaylorSeer). DMD forecasts the Bn
@@ -855,10 +857,7 @@ def enable_cache_on_transformer(
     custom_adapter = _build_custom_block_adapter(
         transformer, has_separate_cfg=has_separate_cfg
     )
-    # TODO: Remove the temporary Adaptive RDT flag once threshold tuning is stable.
-    adaptive_rdt = config.enable_taylorseer and (
-        config.enable_adaptive_rdt or envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
-    )
+    adaptive_rdt = config.enable_taylorseer and config.enable_adaptive_rdt
     if adaptive_rdt:
         blocks = getattr(transformer, "blocks", None)
         if (
@@ -1007,18 +1006,22 @@ def enable_cache_on_transformer(
         )
 
         def patched_set_Bn_buffer(buffer, prefix="Bn"):
-            calibrator, _ = manager.get_calibrator()
-            state = calibrator.states.get(prefix) if calibrator is not None else None
-            derivatives = state.state.get("dY_current", ()) if state is not None else ()
-            r_hat = (
-                manager.get_Bn_buffer(prefix=prefix)
-                if derivatives
-                and derivatives[0] is not None
+            if (
+                buffer is not None
                 and torch.is_tensor(controller.last_B)
-                else None
-            )
-            if not manager.is_in_warmup():
-                controller.observe_prediction(r_hat, buffer)
+                and not manager.is_in_warmup()
+            ):
+                calibrator, _ = manager.get_calibrator()
+                state = (
+                    calibrator.states.get(prefix) if calibrator is not None else None
+                )
+                derivatives = (
+                    state.state.get("dY_current", ()) if state is not None else ()
+                )
+                if derivatives and derivatives[0] is not None:
+                    controller.observe_prediction(
+                        manager.get_Bn_buffer(prefix=prefix), buffer
+                    )
             return original_set_buffer(buffer, prefix=prefix)
 
         manager.set_Bn_buffer = patched_set_Bn_buffer

@@ -78,7 +78,8 @@ pub struct ServerInfo {
     pub grpc_port: Option<u16>,
     /// Whether a prefill engine computes a request before its decode peer
     /// bootstraps: `--optimistic-prefill-attempts` above 0 or
-    /// `--disaggregation-decode-allocation-policy` set to `prefill_complete` or `prefill_start`.
+    /// `--disaggregation-decode-allocation-policy` set to `prefill_complete`,
+    /// `prefill_start` or `just_in_time`.
     /// `--decode-dispatch-limit` holds decode back until earlier KV has
     /// arrived, so a prefill without either never starts. `None` when
     /// `/server_info` predates the field or did not answer.
@@ -233,7 +234,7 @@ impl WorkerIntrospector {
                 attempts > 0
                     || matches!(
                         parsed.disaggregation_decode_allocation_policy.as_deref(),
-                        Some("prefill_complete" | "prefill_start")
+                        Some("prefill_complete" | "prefill_start" | "just_in_time")
                     )
             }),
             supports_inline_system: parsed.supports_inline_system,
@@ -1370,6 +1371,13 @@ mod tests {
                 json!({
                     "optimistic_prefill_attempts": 0,
                     "disaggregation_decode_allocation_policy": "prefill_start",
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "optimistic_prefill_attempts": 0,
+                    "disaggregation_decode_allocation_policy": "just_in_time",
                 }),
                 Some(true),
             ),

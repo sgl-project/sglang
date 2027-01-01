@@ -47,11 +47,11 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ENVS = {
     # "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
-    # The prefill ranks finish Mooncake store setup minutes apart; the HiCache
-    # sync groups are built over a world HCCL domain right after, so the
-    # default 120s connect timeout would expire on the early ranks.
-    "HCCL_CONNECT_TIMEOUT": "1800",
-    "HCCL_EXEC_TIMEOUT": "1800",
+    # Prefill ranks finish Mooncake store setup minutes apart and the HiCache sync
+    # groups are then built over a world HCCL domain: measured 2415s, over 3600s on
+    # a bad run, so the default 120s connect timeout expires on the early ranks.
+    "HCCL_CONNECT_TIMEOUT": "3600",
+    "HCCL_EXEC_TIMEOUT": "3600",
     # L3 store client: MemFabric TENT transport over the NPU device path. The
     # store endpoint travels in the extra-config JSON and MC_TENT_CONF, both
     # built in setUpClass.

@@ -1,11 +1,14 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 import dataclasses
 import json
+import math
 import os
 import sys
 import tempfile
 import time
-from collections.abc import Collection, Mapping
+import types
+import typing
+from collections.abc import Collection, Iterable, Mapping, MutableSequence, Sequence
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Generator, Literal, Optional
@@ -220,6 +223,35 @@ def _parse_request_extra_container(value: Any) -> dict[str, Any]:
     return flatten_extra_params(dict(value))
 
 
+def _request_direct_extra(request: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return flattened direct extras plus the raw extra containers."""
+    extra = dict(getattr(request, "model_extra", None) or {})
+    direct = {
+        key: value
+        for key, value in extra.items()
+        if key not in _REQUEST_EXTRA_CONTAINERS
+    }
+    return flatten_extra_params(direct), extra
+
+
+def _request_extra_sources(extra: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse the request's extra containers once, in precedence order."""
+    sources = []
+    for container_name in _REQUEST_EXTRA_CONTAINERS:
+        nested = _parse_request_extra_container(extra.get(container_name))
+        if nested:
+            sources.append(nested)
+    return sources
+
+
+def _extra_value_from_sources(sources: list[dict[str, Any]], field_name: str) -> Any:
+    for source in sources:
+        value = source.get(field_name)
+        if value is not None:
+            return value
+    return None
+
+
 def request_extra_value(request: Any, field_name: str) -> Any:
     """Read an extension field while preserving top-level precedence.
 
@@ -227,22 +259,31 @@ def request_extra_value(request: Any, field_name: str) -> Any:
     the active SamplingParams subclass to decide which model-owned fields are
     valid; transport helpers must not introduce per-model allowlists.
     """
+    direct, extra = _request_direct_extra(request)
+    value = direct.get(field_name)
+    if value is not None:
+        return value
+    return _extra_value_from_sources(_request_extra_sources(extra), field_name)
 
-    extra = dict(getattr(request, "model_extra", None) or {})
-    direct = {
-        key: value
-        for key, value in extra.items()
-        if key not in _REQUEST_EXTRA_CONTAINERS
-    }
-    direct = flatten_extra_params(direct)
-    if field_name in direct and direct[field_name] is not None:
-        return direct[field_name]
 
-    for container_name in _REQUEST_EXTRA_CONTAINERS:
-        nested = _parse_request_extra_container(extra.get(container_name))
-        if field_name in nested and nested[field_name] is not None:
-            return nested[field_name]
-    return None
+def request_extra_values(request: Any, field_names: Iterable[str]) -> dict[str, Any]:
+    """Resolve multiple extension fields with a single parse of the request."""
+    direct, extra = _request_direct_extra(request)
+    resolved = {}
+    missing = []
+    for field_name in field_names:
+        value = direct.get(field_name)
+        if value is not None:
+            resolved[field_name] = value
+        else:
+            missing.append(field_name)
+    if missing:
+        sources = _request_extra_sources(extra)
+        for field_name in missing:
+            value = _extra_value_from_sources(sources, field_name)
+            if value is not None:
+                resolved[field_name] = value
+    return resolved
 
 
 def request_field_value(request: BaseModel, field_name: str) -> Any:
@@ -290,12 +331,9 @@ def request_model_kwargs(
     api: Literal["image", "video"],
 ) -> dict[str, Any]:
     """Extract only constructor fields declared by the active model contract."""
-    kwargs = {}
-    for field_name in get_sampling_request_extra_fields(sampling_params_cls, api):
-        value = request_extra_value(request, field_name)
-        if value is not None:
-            kwargs[field_name] = value
-    return kwargs
+    return request_extra_values(
+        request, get_sampling_request_extra_fields(sampling_params_cls, api)
+    )
 
 
 def _raise_if_unknown_fields(unknown: set[str], allowed: set[str]) -> None:
@@ -387,6 +425,133 @@ def parse_form_extra_value(value: Any) -> Any:
         return json.loads(value)
     except Exception:
         return value
+
+
+_SEQUENCE_ORIGINS = (list, tuple, Sequence, MutableSequence)
+
+
+def _unwrap_scalar_element_types(annotation: Any) -> set[type]:
+    origin = typing.get_origin(annotation)
+    if origin in (typing.Union, types.UnionType):
+        result: set[type] = set()
+        for arg in typing.get_args(annotation):
+            if arg is type(None):
+                continue
+            result.update(_unwrap_scalar_element_types(arg))
+        return result
+    if isinstance(annotation, type):
+        return {annotation}
+    if isinstance(origin, type):
+        return {origin}
+    return set()
+
+
+def _extract_sequence_element_types(annotation: Any) -> frozenset[type]:
+    origin = typing.get_origin(annotation)
+    if origin in (typing.Union, types.UnionType):
+        result: set[type] = set()
+        for arg in typing.get_args(annotation):
+            if arg is type(None):
+                continue
+            result.update(_extract_sequence_element_types(arg))
+        return frozenset(result)
+    if origin in _SEQUENCE_ORIGINS:
+        result = set()
+        for arg in typing.get_args(annotation):
+            if arg is Ellipsis:
+                continue
+            result.update(_unwrap_scalar_element_types(arg))
+        return frozenset(result)
+    return frozenset()
+
+
+@cache
+def _declared_sequence_element_types_by_field(
+    sampling_params_cls: type[SamplingParams],
+) -> dict[str, frozenset[type]]:
+    if not dataclasses.is_dataclass(sampling_params_cls):
+        return {}
+    try:
+        hints = typing.get_type_hints(sampling_params_cls)
+    except Exception:
+        hints = {
+            field.name: field.type for field in dataclasses.fields(sampling_params_cls)
+        }
+    return {
+        name: _extract_sequence_element_types(annotation)
+        for name, annotation in hints.items()
+    }
+
+
+def _declared_sequence_element_types(
+    sampling_params_cls: type[SamplingParams],
+    field_name: str,
+) -> frozenset[type]:
+    if not isinstance(sampling_params_cls, type):
+        return frozenset()
+    return _declared_sequence_element_types_by_field(sampling_params_cls).get(
+        field_name, frozenset()
+    )
+
+
+def _parse_typed_multipart_items(
+    field_name: str,
+    raw_values: list[Any],
+    *,
+    expected_label: str,
+    coerce: Any,
+) -> list[Any]:
+    parsed: list[Any] = []
+    for item in raw_values:
+        result = coerce(parse_form_extra_value(item))
+        if result is None:
+            raise _bad_request(
+                f"{field_name} elements must be {expected_label}, got {item!r}"
+            )
+        parsed.append(result)
+    return parsed
+
+
+def parse_multipart_list_values(
+    sampling_params_cls: type[SamplingParams],
+    field_name: str,
+    raw_values: list[Any],
+) -> list[Any]:
+    """Parse repeated ``name[]`` multipart values by declared element type.
+
+    String sequences keep raw form text untouched so prompts containing JSON
+    or digits are never decoded; numeric and structured sequences decode each
+    element and reject malformed entries with HTTP 400.
+    """
+    element_types = _declared_sequence_element_types(sampling_params_cls, field_name)
+    if not element_types or str in element_types:
+        return list(raw_values)
+    if element_types == {int}:
+        return _parse_typed_multipart_items(
+            field_name,
+            raw_values,
+            expected_label="integers",
+            coerce=lambda v: (
+                v if isinstance(v, int) and not isinstance(v, bool) else None
+            ),
+        )
+    if element_types <= {int, float}:
+        as_float = element_types == {float}
+        return _parse_typed_multipart_items(
+            field_name,
+            raw_values,
+            expected_label="finite numbers",
+            coerce=lambda v: (
+                (float(v) if as_float else v)
+                if isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                else None
+            ),
+        )
+    if element_types <= {dict, list}:
+        return [parse_form_extra_value(item) for item in raw_values]
+    return list(raw_values)
 
 
 def scalar_form_values(form: Any, field_name: str) -> list[Any]:
