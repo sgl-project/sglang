@@ -27,10 +27,13 @@ def fold_text_encoder(server_args) -> bool:
 
 
 def _auto_place_unfolded_encoder(server_args) -> bool:
+    # GPU and CPU BF16 embeddings can produce different Avatar frames.
     return (
-        not fold_text_encoder(server_args)
+        server_args.model_variant == "editing-mini"
+        and server_args.num_gpus == 1
+        and not server_args.enable_breakable_cuda_graph
         and server_args.performance_mode != "memory"
-        and server_args.encoder_parallel != "none"
+        and server_args.encoder_parallel == "auto"
         and server_args.text_encoder_cpu_offload is not True
         and server_args.explicit_residency_mode("text_encoder") is None
         and not server_args.should_configure_layerwise_offload_for_lazy_component(
@@ -58,15 +61,7 @@ def keep_unfolded_text_encoder_on_gpu(server_args, device) -> bool:
             * (deployment.dit_weight_gb or 0.0)
             / (server_args.tp_size or 1)
         )
-    # Editing with BCG captures rolling-window graphs across all window depths
-    # (~38 GiB extra reserved on 720p clips), so require extra headroom there.
-    bcg_extra_gb = (
-        38.0
-        if server_args.enable_breakable_cuda_graph
-        and server_args.pipeline_config.task_type == ModelTaskType.V2V
-        else 0.0
-    )
-    required_gb = pipeline_gb + _T5GEMMA_TOTAL_GB + bcg_extra_gb
+    required_gb = pipeline_gb + _T5GEMMA_TOTAL_GB
     free_bytes, _ = torch.cuda.mem_get_info(device)
     available_gb = (free_bytes + torch.cuda.memory_reserved(device)) / (1024**3)
     return available_gb >= required_gb
@@ -189,28 +184,29 @@ class ViduS3PipelineConfig(PipelineConfig):
             dit_weight_gb=16,
             # One active DiT and the VAE peaked at 26.5 GiB on a single 5090.
             keep_resident_min_available_gb=28,
+            dit_layerwise_fallback_on_overflow=True,
             auto_auxiliary_layerwise_offload=False,
             auto_enable_cfg_parallel=False,
             supports_cfg_parallel=False,
         )
 
+    def serves_realtime(self) -> bool:
+        return self.task_type == ModelTaskType.S2V
+
     def extra_dit_components(self, server_args):
         return ("transformer_2",)
 
     def resident_component_gb(self, server_args):
-        if not fold_text_encoder(server_args):
-            # Budget the full encoder before the loader checks live free memory.
-            return {
-                "text_encoder": _T5GEMMA_TOTAL_GB
-                if _auto_place_unfolded_encoder(server_args)
-                else 0.0
-            }
-        # bf16 T5Gemma-9B encoder: folding splits its 15.5 GiB of projections,
-        # and every GPU keeps the 1.71 GiB embedding whole
-        return {
-            "text_encoder": _T5GEMMA_EMBEDDING_GB
-            + _T5GEMMA_PROJECTIONS_GB / server_args.num_gpus
-        }
+        if fold_text_encoder(server_args):
+            # Every GPU keeps the embedding and a shard of the projections.
+            size = (
+                _T5GEMMA_EMBEDDING_GB + _T5GEMMA_PROJECTIONS_GB / server_args.num_gpus
+            )
+        elif _auto_place_unfolded_encoder(server_args):
+            size = _T5GEMMA_TOTAL_GB
+        else:
+            size = 0.0
+        return {"text_encoder": size}
 
     def supports_disaggregation(self):
         return False

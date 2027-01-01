@@ -564,7 +564,7 @@ class VerifySplitKV:
             BLOCK_DMODEL=triton.next_power_of_2(self.head_dim),
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             HAS_SINK=sinks is not None,
-            num_warps=1,
+            num_warps=8,
             num_stages=1,
         )
 

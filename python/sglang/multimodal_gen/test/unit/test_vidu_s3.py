@@ -737,16 +737,9 @@ def test_adapter_events_become_half_second_chunks():
             False,
         ),
         (78.8, 15.6, {"num_gpus": 2}, "cuda:0", False),
-        # Editing reserves more graph memory than the avatar pipeline.
-        (78.8, 15.6, {"enable_breakable_cuda_graph": True}, "cuda:0", False),
-        (120.0, 15.6, {"enable_breakable_cuda_graph": True}, "cuda:0", True),
-        (
-            78.8,
-            15.6,
-            {"model_variant": "avatar-mini", "enable_breakable_cuda_graph": True},
-            "cuda:0",
-            True,
-        ),
+        (120.0, 15.6, {"enable_breakable_cuda_graph": True}, "cuda:0", False),
+        (78.8, 15.6, {"model_variant": "avatar-mini"}, "cuda:0", False),
+        (120.0, 15.6, {"model_variant": "editing-pro"}, "cuda:0", False),
         (78.8, 15.6, {}, "cpu", False),
     ],
 )
@@ -785,10 +778,11 @@ def test_unfolded_text_encoder_placement(
         lambda _dev=None: int(reserved_gb * gib),
     )
     assert keep_unfolded_text_encoder_on_gpu(args, device) is expected
+    budget = args.pipeline_config.resident_component_gb(args)["text_encoder"]
     if expected:
-        assert args.pipeline_config.resident_component_gb(args)[
-            "text_encoder"
-        ] == pytest.approx(17.21)
+        assert budget == pytest.approx(17.21)
+    elif args.model_variant != "editing-mini" or args.enable_breakable_cuda_graph:
+        assert budget == 0
 
 
 def test_vidu_s3_vae_uint8_gpu_normalization_accuracy():

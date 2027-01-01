@@ -125,7 +125,7 @@ def test_peer_cuda_device_uses_the_ulysses_group_mapping():
     with (
         patch(f"{_IPC}.socket.gethostname", return_value="node-a"),
         patch(f"{_IPC}.dist.get_world_size", return_value=2),
-        patch(f"{_IPC}.dist.all_gather_object", side_effect=gather),
+        patch(f"{_IPC}.gather_values", side_effect=gather),
     ):
         assert _peer_cuda_device(group, rank=1, device=3) == 2
 
@@ -184,6 +184,50 @@ def test_ipc_buffers_are_allocated_outside_expandable_segments(expandable):
         ipc_shareable_zeros(2, 8, dtype=None)
     expected = ["expandable_segments:False", "alloc", "expandable_segments:True"]
     assert calls == (expected if expandable else ["alloc"])
+
+
+def test_ipc_staging_reuses_capacity_without_overlapping_slots():
+    state = IpcA2AMultiState()
+    state.world, state.max_buffers = 4, 2
+    with (
+        patch(f"{_MULTI}.ipc_shareable_zeros", side_effect=torch.zeros),
+        patch(
+            f"{_MULTI}.torch.cuda.is_current_stream_capturing", return_value=False
+        ) as capturing,
+        patch(f"{_MULTI}.torch.cuda.synchronize"),
+        patch.object(state, "_share", side_effect=lambda x, group: [x]),
+        patch.object(state, "_release_shared") as release,
+    ):
+        for n in (16, 7, 24, 9):
+            buf = state.get_staging(n, torch.bfloat16)[0]
+            assert len(state.staging) == 1
+            base = next(iter(state.staging.values()))[0]
+            for i in range(2):
+                assert buf[i].shape == (4, n) and buf[i].is_contiguous()
+                assert buf[i].data_ptr() == base[i].data_ptr()
+        release.assert_called_once()
+
+        capturing.return_value = True
+        assert (
+            state.get_staging(9, torch.bfloat16)[0][1].data_ptr() == base[1].data_ptr()
+        )
+        assert state.get_staging(25, torch.bfloat16) is None
+        assert state.get_staging(8, torch.float16) is None
+
+        capturing.return_value = False
+        state.get_staging(32, torch.bfloat16)
+        assert state.staging[24, torch.bfloat16][0] is base
+        state.get_staging(8, torch.float16)
+        assert list(state.staging) == [(24, torch.bfloat16), (8, torch.float16)]
+
+        capturing.return_value = True
+        state.get_staging(8, torch.float16)
+        capturing.return_value = False
+        assert state.get_staging(32, torch.bfloat16) is None
+        state.drop_staging()
+        assert state.get_staging(24, torch.bfloat16)[0] is base
+        state.reset()
+        assert not state.staging and not state._captured_staging
 
 
 def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
@@ -381,6 +425,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             _StreamMemOps=MagicMock(),
             load_ipc_a2a_sync=MagicMock(),
             _sm_count=MagicMock(return_value=local_sms),
+            gather_values=MagicMock(side_effect=gather_profiles),
         ),
         patch.multiple(
             f"{_MULTI}.torch",
@@ -399,7 +444,6 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
             f"{_MULTI}.dist",
             get_rank=MagicMock(return_value=0),
             get_world_size=MagicMock(return_value=world),
-            all_gather_object=MagicMock(side_effect=gather_profiles),
             all_reduce=MagicMock(side_effect=reduce_min),
         ),
         patch("ctypes.CDLL"),
@@ -470,7 +514,6 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         patch(f"{_TP}._member_devices", return_value=[0, 1]),
         patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
         patch(f"{_TP}._StreamMemOps"),
-        patch(f"{_TP}.torch.tensor", side_effect=lambda v, **_: torch.as_tensor(v)),
         patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
         patch.object(
@@ -503,10 +546,34 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
     assert nvml_shutdown.call_count == int(queried)
     assert (
         reduces
-        == [(device_group, 1), (device_group, int(want_push))] + [(cpu_group, 1)] * push
+        == [(cpu_group, 1), (cpu_group, int(want_push))] + [(cpu_group, 1)] * push
     )
     assert state.copy_stream is (stream_cls.return_value if push else None)
     assert (peer_recv is not None) is push and stream_cls.call_count == int(push)
+
+
+def test_tp_peer_partials_rank_failing_setup_joins_every_vote():
+    """A rank out of CUDA memory votes as often as its peer, which would otherwise hang."""
+    tp_group, votes = SimpleNamespace(device_group=object(), cpu_group=object()), []
+
+    def all_reduce(tensor, op=None, group=None):
+        assert tensor.device.type == "cpu" and group is tp_group.cpu_group
+        votes.append(tensor.item())
+
+    with (
+        patch(f"{_TP}.current_platform.is_cuda", return_value=True),
+        patch(f"{_TP}.torch.cuda.is_current_stream_capturing", return_value=False),
+        patch(f"{_TP}.dist.get_world_size", return_value=2),
+        patch(f"{_TP}.dist.get_rank", return_value=0),
+        patch(f"{_TP}.dist.all_reduce", side_effect=all_reduce),
+        patch(f"{_TP}.torch.cuda.current_device", return_value=0),
+        patch(f"{_TP}._member_devices", return_value=[0, 1]),
+        patch(f"{_TP}.torch.cuda.can_device_access_peer", return_value=True),
+        patch(f"{_TP}._StreamMemOps"),
+        patch(f"{_TP}.ipc_shareable_zeros", side_effect=torch.OutOfMemoryError),
+    ):
+        assert not TpPeerPartials().ready(tp_group)
+    assert votes == [0, 0]
 
 
 def test_device_id_to_physical_device_id_resolves_uuid_masks(monkeypatch):
