@@ -16,6 +16,7 @@ from transformers import PretrainedConfig
 from sglang.multimodal_gen.configs.models.dits.hunyuan_image3 import (
     HunyuanImage3DitConfig,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
@@ -24,6 +25,9 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -455,6 +459,15 @@ def _get_layer_value(config: PretrainedConfig, field: str, layer_id: int, defaul
     return value
 
 
+def _allow_hopper_fusions() -> bool:
+    context = get_forward_context_or_none()
+    return (
+        context is not None
+        and quality_allows(context.quality, "high")
+        and current_platform.is_hopper()
+    )
+
+
 class HunYuanSparseMoeBlock(nn.Module):
     """Sparse MoE block: TopK does softmax + top-k routing, FusedMoE the experts.
 
@@ -494,13 +507,10 @@ class HunYuanSparseMoeBlock(nn.Module):
             layer_id=layer_id,
         )
 
-        # Fuse shared_mlp + routed experts TP all-reduce into one collective on
-        # CUDA/ROCm when both branches are active (all_reduce(A) + all_reduce(B)
-        # == all_reduce(A + B)). NPU keeps per-branch reduction because Ascend
-        # MoE finalize handles its own all-gather internally.
+        # Keep the original BF16 reduction order outside the high tier.
         use_shared = getattr(config, "use_mixed_mlp_moe", 0) > 0
         self._fuse_tp_allreduce = (
-            use_shared and self.tp_size > 1 and not current_platform.is_npu()
+            use_shared and self.tp_size > 1 and current_platform.is_hopper()
         )
         branch_reduce = not self._fuse_tp_allreduce
 
@@ -536,18 +546,23 @@ class HunYuanSparseMoeBlock(nn.Module):
 
         # Must run before the experts: the CUDA FusedMoE kernel runs in place
         # and overwrites hidden_states with the expert output.
+        separate = self._fuse_tp_allreduce and not _allow_hopper_fusions()
         shared_out = None
         if self.shared_mlp is not None:
             shared_out = self.shared_mlp(hidden_states)
+            if separate:
+                shared_out = tensor_model_parallel_all_reduce(shared_out)
 
         router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
         final_hidden_states = self.experts(hidden_states, topk_output)
 
+        if separate:
+            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
         if shared_out is not None:
             final_hidden_states = final_hidden_states + shared_out
 
-        if self._fuse_tp_allreduce:
+        if self._fuse_tp_allreduce and not separate:
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
 
         # NPU: the Ascend MoE finalize all-gathers the FusedMoE output
@@ -693,6 +708,7 @@ class HunYuanAttention(nn.Module):
             if (
                 custom_pos_emb is not None
                 and not self.use_cla
+                and _allow_hopper_fusions()
                 and can_fuse_qkv_rope2d_qk_rmsnorm(qkv, custom_pos_emb, self.head_dim)
             ):
                 q, k = fused_qkv_rope2d_qk_rmsnorm(
@@ -843,12 +859,16 @@ class HunyuanImage3DecoderLayer(nn.Module):
                 attention_mask=attention_mask,
                 custom_pos_emb=custom_pos_emb,
             )
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
-            )
-            hidden_states = self.mlp(hidden_states)
-            if not defer_mlp_residual:
+            if defer_mlp_residual:
+                hidden_states, residual = self.post_attention_layernorm(
+                    hidden_states, residual
+                )
+                hidden_states = self.mlp(hidden_states)
+            else:
                 hidden_states = residual + hidden_states
+                hidden_states = hidden_states + self.mlp(
+                    self.post_attention_layernorm(hidden_states)
+                )
                 residual = None
         else:
             if residual is None:
@@ -1005,6 +1025,7 @@ class HunyuanImage3Model(nn.Module):
         residual = None
         cla_factor = _get_cla_factor(self.config)
         prev_kv_states = None
+        defer_mlp_residual = _allow_hopper_fusions()
         for i, layer in enumerate(self.layers):
             hidden_states, residual, kv_states = layer(
                 None,
@@ -1015,7 +1036,7 @@ class HunyuanImage3Model(nn.Module):
                 attn_meta,
                 attention_mask,
                 custom_pos_emb,
-                defer_mlp_residual=True,
+                defer_mlp_residual=defer_mlp_residual,
             )
             if getattr(self.config, "use_cla", False) and i % cla_factor == 0:
                 prev_kv_states = kv_states

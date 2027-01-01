@@ -8,7 +8,7 @@ import torch
 from PIL import Image as PILImage
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen.configs.sample.sampling_params import QUALITY_LEVELS
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
     enable_cache_on_transformer,
@@ -1273,11 +1273,17 @@ class HunyuanImage3AR(PipelineStage):
         prefix_len = _step_invariant_prefix_len(
             image_mask, timestep_index, tokenizer_output
         )
+        quality = min(
+            (
+                req.sampling_params.quality
+                if req.sampling_params is not None
+                else "exact"
+                for req in reqs
+            ),
+            key=QUALITY_LEVELS.index,
+        )
         use_flash_segments = self._use_flash_segments or (
-            self._auto_flash_segments
-            and all(
-                quality_allows(req.sampling_params.quality, "lossless") for req in reqs
-            )
+            self._auto_flash_segments and quality == "high"
         )
         attn_segments = (
             _attention_segments(tokenizer_output, tok["seq_len"])
@@ -1368,6 +1374,7 @@ class HunyuanImage3AR(PipelineStage):
                         current_timestep=step_idx,
                         attn_metadata=None,
                         forward_batch=head,
+                        quality=quality,
                     ),
                 ):
                     # Re-embed the full input_ids every step; shortening produces garbage.

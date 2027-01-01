@@ -33,7 +33,10 @@ def build_ngram_disagg_draft_input(
         accept_lens=torch.zeros(batch_size, dtype=torch.int32, device=batch.device),
     )
     if get_schedule().launches_before_result:
-        spec_info.future_indices = batch.req_pool_indices
-        future_map.publish(spec_info.future_indices, batch.seq_lens)
-        future_map.stash(spec_info.future_indices, RelayPayload.from_ngram(spec_info))
+        future_map.publish(batch.req_pool_indices, batch.seq_lens)
+    future_map.stash(
+        batch.req_pool_indices,
+        RelayPayload.from_ngram(spec_info),
+        indices_cpu=batch.req_pool_indices_cpu,
+    )
     return spec_info

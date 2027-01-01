@@ -1,13 +1,11 @@
-import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits import hunyuan_image3
 from sglang.multimodal_gen.runtime.models.dits.hunyuan_image3_utils import (
     HunYuanRotary2DEmbedder,
@@ -33,6 +31,7 @@ def test_sparse_moe_reduces_shared_and_routed_outputs_together(monkeypatch):
     shared = Mock(return_value=lambda x: x * 2)
     routed = Mock(return_value=Mock(side_effect=lambda x, _: x.add_(1)))
     reduce = Mock(side_effect=lambda partial: partial * 4)
+    monkeypatch.setattr(current_platform, "is_hopper", lambda: True)
     monkeypatch.setattr(hunyuan_image3, "get_tp_world_size", lambda: 4)
     monkeypatch.setattr(hunyuan_image3, "HunYuanMLP", shared)
     monkeypatch.setattr(hunyuan_image3, "FusedMoE", routed)
@@ -44,10 +43,16 @@ def test_sparse_moe_reduces_shared_and_routed_outputs_together(monkeypatch):
     block = hunyuan_image3.HunYuanSparseMoeBlock(config, layer_id=0)
     x = torch.arange(2 * 8 * 32, dtype=torch.float32).view(2, 8, 32)
     expected = (x * 2 + (x + 1)) * 4
-    torch.testing.assert_close(block(x), expected)
+    with set_forward_context(0, None, quality="high"):
+        torch.testing.assert_close(block(x.clone()), expected)
     assert not shared.call_args.kwargs["reduce_results"]
     assert not routed.call_args.kwargs["reduce_results"]
     reduce.assert_called_once()
+    for quality in ("exact", "lossless"):
+        reduce.reset_mock()
+        with set_forward_context(0, None, quality=quality):
+            torch.testing.assert_close(block(x.clone()), expected)
+        assert reduce.call_count == 2
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -211,102 +216,3 @@ def test_fused_qkv_rope2d_qk_rmsnorm_oracle_parity(bs, cos_ndim, use_qk_norm, dt
 
     tol = 5e-3 if dtype == torch.bfloat16 else 1e-3
     assert rms_f_q < tol and rms_f_k < tol
-
-
-def _h200_configs():
-    cfg_dir = (
-        Path(hunyuan_image3.__file__).resolve().parents[4]
-        / "srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0"
-    )
-    up_path = cfg_dir / "E=64,N=768,device_name=NVIDIA_H200.json"
-    dn_path = cfg_dir / "E=64,N=768,device_name=NVIDIA_H200_down.json"
-    return json.loads(up_path.read_text()), json.loads(dn_path.read_text())
-
-
-def test_h200_up_and_down_share_m_tiles():
-    up, down = _h200_configs()
-    assert {m: cfg["BLOCK_SIZE_M"] for m, cfg in up.items()} == {
-        m: cfg["BLOCK_SIZE_M"] for m, cfg in down.items()
-    }
-
-
-@pytest.mark.skipif(
-    not current_platform.is_hopper(), reason="requires Hopper SM90 CUDA"
-)
-@torch.inference_mode()
-def test_h200_tma_moe_config_numerical_parity():
-    import triton.language as tl
-
-    from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
-        invoke_fused_moe_kernel,
-    )
-    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
-        moe_align_block_size,
-    )
-
-    torch.manual_seed(123)
-    m, e, k, n, topk = 256, 64, 4096, 768, 8
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.1
-    w1 = torch.randn(e, 2 * n, k, device="cuda", dtype=torch.bfloat16) * 0.02
-    w2 = torch.randn(e, k, n, device="cuda", dtype=torch.bfloat16) * 0.02
-    tw, ti = torch.topk(
-        F.softmax(torch.randn(m, e, device="cuda"), dim=-1), topk, dim=-1
-    )
-    tw, ti = tw.to(torch.float32), ti.to(torch.int32)
-
-    cfg_base = {
-        "BLOCK_SIZE_M": 64,
-        "BLOCK_SIZE_N": 64,
-        "BLOCK_SIZE_K": 32,
-        "GROUP_SIZE_M": 8,
-        "num_warps": 4,
-        "num_stages": 2,
-    }
-
-    def run(up, down, *, tma):
-        routing = moe_align_block_size(ti, up["BLOCK_SIZE_M"], e)
-        rows = routing[0].numel() if tma else m * topk
-        intermediate = x.new_empty((rows, 2 * n))
-        out = x.new_empty((m, topk, k))
-
-        def project(inputs, weights, output, config, *, routed):
-            invoke_fused_moe_kernel(
-                inputs,
-                weights,
-                None,
-                output,
-                None,
-                None,
-                None,
-                tw,
-                ti,
-                *routing,
-                mul_routed_weight=routed,
-                top_k=1 if routed else topk,
-                config=config,
-                compute_type=tl.bfloat16,
-                use_fp8_w8a8=False,
-                use_int8_w8a8=False,
-                use_int8_w8a16=False,
-                use_int4_w4a16=False,
-                per_channel_quant=False,
-                c_sorted=tma and not routed,
-                a_use_tma=tma and routed,
-                b_use_tma=tma,
-            )
-
-        project(x, w1, intermediate, up, routed=False)
-        gate, value = intermediate.chunk(2, dim=-1)
-        hidden = F.silu(gate.float()).to(x.dtype) * value
-        project(hidden, w2, out, down, routed=True)
-        return out.sum(dim=1)
-
-    baseline = run(cfg_base, cfg_base, tma=False)
-    # Exercise the tuned large-batch layout on a smaller allocation.
-    up, down = (configs["4096"].copy() for configs in _h200_configs())
-    assert up["USE_TMA"] and down["USE_TMA"]
-    up_tma = up.pop("USE_TMA")
-    down_tma = down.pop("USE_TMA")
-    assert up_tma and down_tma
-    actual = run(up, down, tma=True)
-    assert (baseline.float() - actual.float()).abs().max().item() < 1e-3

@@ -5,13 +5,6 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
-from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
-from sglang.srt.layers.quantization.base_config import LinearMethodBase
-from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
-
-if TYPE_CHECKING:
-    from sglang.srt.layers.quantization.base_config import QuantizationConfig
-
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float4_e2m1fn_x2_dtype,
@@ -23,7 +16,17 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     get_linear_bias_fp32,
     prepare_w8a8_int8_linear_weights,
 )
+from sglang.srt.hardware_backend.npu.utils import (
+    NPUACLFormat,
+    npu_format_cast,
+)
+from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
+from sglang.srt.platforms import current_platform
 from sglang.srt.utils.device import is_npu
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 if is_npu():
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
@@ -183,6 +186,111 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
         return out
 
 
+class NPUW8A8Int8OnlineDynamicLinearMethod(NPUW8A8Int8DynamicLinearMethod):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation linear method for Ascend NPU arch22 (A2/A3)."""
+
+    # FRACTAL_NZ requires n % 32 == 0 for int8 weights (_is_nz_aligned).
+    _NPU_INT8_NZ_N_ALIGN = 32
+    _QUANT_ROW_CHUNK = 1024
+    _SUPPORTED_ACT_DTYPES = (torch.bfloat16, torch.half)
+
+    def __init__(
+        self,
+        quant_config: Optional["QuantizationConfig"] = None,
+    ) -> None:
+        super().__init__(quant_config)
+        self._quantized = False
+        self._unpadded_out_dim = 0
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        if params_dtype not in self._SUPPORTED_ACT_DTYPES:
+            raise ValueError(
+                "Online W8A8 INT8 quantization on Ascend NPU supports only "
+                f"{list(self._SUPPORTED_ACT_DTYPES)}, got {params_dtype}"
+            )
+
+        self._quantized = False
+        self._unpadded_out_dim = sum(output_partition_sizes)
+        create_unquantized_linear_weight(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self._quantized:
+            return
+        w = layer.weight.data
+        orig_dtype = w.dtype
+        out_dim, in_dim = w.shape
+        self._unpadded_out_dim = out_dim
+        pad = -out_dim % self._NPU_INT8_NZ_N_ALIGN
+        padded_out_dim = out_dim + pad
+        scale_dtype = torch.float32 if orig_dtype == torch.float16 else orig_dtype
+
+        # Quantize in bounded row chunks to avoid materializing full-matrix FP32 temporaries.
+        q_weight = torch.empty(
+            (padded_out_dim, in_dim), dtype=torch.int8, device=w.device
+        )
+        scale = torch.empty((padded_out_dim,), dtype=scale_dtype, device=w.device)
+        for start in range(0, out_dim, self._QUANT_ROW_CHUNK):
+            end = min(start + self._QUANT_ROW_CHUNK, out_dim)
+            chunk_f32 = w[start:end].float()
+            chunk_scale = (
+                chunk_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+            )
+            q_weight[start:end] = torch.clamp(
+                torch.round(chunk_f32 / chunk_scale), -128, 127
+            ).to(torch.int8)
+            scale[start:end] = chunk_scale.squeeze(-1).to(scale_dtype)
+            del chunk_f32, chunk_scale
+        del w
+
+        if pad:
+            q_weight[out_dim:].zero_()
+            scale[out_dim:].fill_(1.0)
+
+        layer.weight = Parameter(q_weight, requires_grad=False)
+        layer.weight_scale = Parameter(scale, requires_grad=False)
+        del q_weight, scale
+
+        super().process_weights_after_loading(layer)
+        current_platform.empty_cache()
+
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported for projections quantized at load."
+        )
+        layer._weight_export_error = (
+            "Weight export is not supported for projections quantized at load."
+        )
+        self._quantized = True
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        needs_slice = 0 < self._unpadded_out_dim < layer.weight.shape[1]
+        out = super().apply(layer, x, None if needs_slice else bias)
+        if needs_slice:
+            out = out[..., : self._unpadded_out_dim]
+            if bias is not None:
+                out = out + bias
+        return out
+
+
 def _npu_w8a8_mxfp8_quant_matmul(
     quantized_x: torch.Tensor,
     weight: torch.Tensor,
@@ -225,8 +333,32 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         input_size: int,
         output_size: int,
         params_dtype: torch.dtype,
+        skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
+        if (
+            self.quant_config is not None
+            and self.quant_config.is_checkpoint_fp8_serialized
+        ):
+            from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+            Fp8LinearMethod.create_fp8_weight_(
+                layer=layer,
+                block_quant=True,
+                quant_config=self.quant_config,
+                use_mxfp8=True,
+                output_size_per_partition=sum(output_partition_sizes),
+                input_size_per_partition=input_size_per_partition,
+                output_partition_sizes=output_partition_sizes,
+                input_size=input_size,
+                output_size=output_size,
+                params_dtype=params_dtype,
+                weight_loader=extra_weight_attrs.get("weight_loader"),
+                is_checkpoint_fp8_serialized=True,
+                skip_block_quant_check=skip_block_quant_check,
+            )
+            return
+
         create_unquantized_linear_weight(
             layer,
             input_size_per_partition,
@@ -238,24 +370,17 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data
         if weight.dtype == torch.float8_e4m3fn:
-            # Offline (ModelSlim) path: weight is already MXFP8-quantised and
-            # layer.weight_scale holds one uint8 scale per 32 input elements.
-            # Pair the scales for the NPU kernel, padding an odd final count
-            # (e.g. K=4304 -> 135 scales -> 136 -> 68 pairs).
-            n_dim, k_dim = layer.weight_scale.data.shape
-            scale_data = layer.weight_scale.data
+            # ModelSlim names the same E8M0 blocks weight_scale.
+            if self.quant_config is None:
+                scale_data = layer.weight_scale.data
+                del layer.weight_scale
+            else:
+                scale_data = layer.weight_scale_inv.data
+            n_dim, k_dim = scale_data.shape
             if k_dim % 2 != 0:
                 scale_data = F.pad(scale_data, (0, 1), mode="constant", value=0)
                 k_dim += 1
             scale = scale_data.reshape(n_dim, k_dim // 2, 2)
-            layer.weight = Parameter(weight.transpose(0, 1), requires_grad=False)
-            layer.weight_scale_inv = Parameter(
-                scale.transpose(0, 1), requires_grad=False
-            )
-            # weight_scale is now folded into weight_scale_inv (which keeps the
-            # underlying storage alive via its view); drop the stale parameter so
-            # it doesn't linger in named_parameters() / state_dict().
-            del layer.weight_scale
         else:
             # Online path: quantise FP16/BF16 weights to MXFP8 at load time.
             if weight.dtype not in (torch.float16, torch.bfloat16):
@@ -270,13 +395,12 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
                 weight = weight.to(f"npu:{torch.npu.current_device()}")
             # Online MXFP8 quantisation of weights (block_size=32).
             # qw: [out, in] float8_e4m3fn, w_scale: [out, in//64, 2] uint8.
-            qw, w_scale = npu_quant_ops.dynamic_mx_quant(
+            weight, scale = npu_quant_ops.dynamic_mx_quant(
                 weight, dst_type=torch.float8_e4m3fn
             )
-            layer.weight = Parameter(qw.transpose(0, 1), requires_grad=False)
-            layer.weight_scale_inv = Parameter(
-                w_scale.transpose(0, 1), requires_grad=False
-            )
+
+        layer.weight = Parameter(weight.transpose(0, 1), requires_grad=False)
+        layer.weight_scale_inv = Parameter(scale.transpose(0, 1), requires_grad=False)
 
         # Both paths produce weight [in, out] and weight_scale_inv [in//64, out,
         # 2] as strided transpose views — DO NOT call .contiguous(). The matmul

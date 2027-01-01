@@ -45,7 +45,7 @@ pub fn config() -> Config {
         model: ModelConfig {
             aliases: Vec::new(),
             id: MODEL.into(),
-            tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+            tokenizer_path: Some("tests/fixtures/deepseek_v41_mini/tokenizer.json".into()),
             disable_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::CacheAware,
@@ -114,7 +114,7 @@ fn registry_of(
 /// A cache-aware router over `workers` whose KV prefixes come from the local `tree`.
 #[allow(dead_code)] // Only some test files route by a local radix tree.
 pub fn radix_router(workers: &[(&MockWorker, WorkerMode)], tree: HashTree) -> axum::Router {
-    radix_router_with(workers, tree, None, false)
+    radix_router_with(workers, tree, super::chat_worker_profile().openai, false)
 }
 
 /// [`radix_router`] whose workers reported default OpenAI settings, so
@@ -161,7 +161,7 @@ pub fn reorg_radix_router(
         cfg.clone(),
         Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
         Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
-        Arc::new(registry_of(workers, None)),
+        Arc::new(registry_of(workers, super::chat_worker_profile().openai)),
         Arc::new(PolicyRegistry::default()),
     );
     ctx.chat_routing = ChatRouting::Reorg([(ModelId(MODEL.into()), resolver)].into());

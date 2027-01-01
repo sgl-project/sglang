@@ -237,6 +237,12 @@ class MoeRunner:
             # Import here (not at module top, to avoid a circular import) to
             # register the hpc_ops fused func before the pool lookup.
             from sglang.srt.layers.moe.moe_runner import hpc_ops  # noqa: F401
+        elif runner_backend.is_mlu():
+            # MLU adapters reach TopK, which needs the MoE package exports.
+            # Defer until package initialization is complete.
+            from sglang.srt.layers.moe.moe_runner.mlu import MLURunnerCore
+
+            self.runner_core = MLURunnerCore(config)
         else:
             raise NotImplementedError(f"Unsupported runner backend: {runner_backend}")
 

@@ -36,6 +36,19 @@ class LongLive2SamplingParams(Wan2_2_TI2V_5B_SamplingParam):
         ]
     )
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | frozenset(
+            {
+                "chunks_per_shot",
+                "multi_shot_rope_offset",
+                "multi_shot_sink",
+                "scene_cut_prefix",
+                "shot_durations",
+                "shot_prompts",
+            }
+        )
+
     def _validate(self):
         super()._validate()
 
