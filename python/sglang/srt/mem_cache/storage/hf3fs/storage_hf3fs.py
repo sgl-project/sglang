@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.storage.hf3fs.hf3fs_client import Hf3fsClient
 from sglang.srt.observability.metrics_collector import StorageMetrics
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +269,22 @@ class HiCacheHF3FS(HiCacheStorage):
         self.backup_bandwidth = []
 
     @staticmethod
+    def _local_file_prefix(
+        prefix: str, storage_config: Optional[HiCacheStorageConfig]
+    ) -> str:
+        """File prefix to use with the in-memory metadata map.
+
+        The map only knows the pages its own process wrote, so data-parallel
+        replicas, whose TP ranks are the same, must not share a file. Replica 0
+        keeps the plain name.
+        """
+        if storage_config is None:
+            return prefix
+        # Not HiCacheStorageConfig.dp_rank: it stays 0 for --dp-size replicas.
+        dp_rank = get_parallel().dp_rank
+        return f"{prefix}.dp{dp_rank}" if dp_rank else prefix
+
+    @staticmethod
     def from_env_config(
         bytes_per_page: int,
         dtype: torch.dtype,
@@ -313,9 +330,12 @@ class HiCacheHF3FS(HiCacheStorage):
             if is_mla_model:
                 raise ValueError(mla_unsupported_msg)
 
+            file_path_prefix = HiCacheHF3FS._local_file_prefix(
+                "/data/hicache", storage_config
+            )
             return HiCacheHF3FS(
                 rank=rank,
-                file_path=f"/data/hicache.{rank}.bin",
+                file_path=f"{file_path_prefix}.{rank}.bin",
                 file_size=1 << 40,
                 numjobs=16,
                 bytes_per_page=bytes_per_page,
@@ -344,6 +364,7 @@ class HiCacheHF3FS(HiCacheStorage):
         if missing_keys:
             raise ValueError(f"Missing required keys in config: {missing_keys}")
 
+        file_path_prefix = config["file_path_prefix"]
         # Choose metadata client based on configuration
         if config.get("metadata_server_url"):
             # Use global metadata client to connect to metadata server
@@ -360,12 +381,15 @@ class HiCacheHF3FS(HiCacheStorage):
 
             # Use local metadata client for single-machine deployment
             metadata_client = Hf3fsLocalMetadataClient()
+            file_path_prefix = HiCacheHF3FS._local_file_prefix(
+                file_path_prefix, storage_config
+            )
 
         rank_for_path = 0 if is_mla_model else rank
         return HiCacheHF3FS(
             rank=rank,
             # Let all ranks use the same file path for MLA model
-            file_path=f"{config['file_path_prefix']}.{rank_for_path}.bin",
+            file_path=f"{file_path_prefix}.{rank_for_path}.bin",
             file_size=int(config["file_size"]),
             numjobs=int(config["numjobs"]),
             bytes_per_page=bytes_per_page,
