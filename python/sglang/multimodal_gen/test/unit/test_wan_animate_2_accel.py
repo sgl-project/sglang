@@ -56,16 +56,6 @@ def model(single_process_model_parallel):
         return WanAnimate2Transformer3DModel(config)
 
 
-def test_rope_cache_evicts_least_recently_used(model):
-    tables = [(torch.randn(8, 16), torch.randn(8, 16)) for _ in range(5)]
-    cached = [model._rope_cos_sin_cache(*pair) for pair in tables[:4]]
-    assert torch.equal(cached[0], torch.cat(tables[0], dim=-1))
-    assert model._rope_cos_sin_cache(*tables[0]) is cached[0]
-    model._rope_cos_sin_cache(*tables[4])
-    assert model._rope_cos_sin_cache(*tables[0]) is cached[0]
-    assert model._rope_cos_sin_cache(*tables[1]) is not cached[1]
-
-
 def test_run_generation_blocks_chains_ffn_residual_and_skips_block_9(model):
     calls = []
 
@@ -100,7 +90,7 @@ def test_run_generation_blocks_chains_ffn_residual_and_skips_block_9(model):
         patch.object(
             model,
             "_generation_video_rope",
-            return_value=(torch.ones(8, 4), torch.zeros(8, 4)),
+            return_value=(torch.ones(8, 4), torch.zeros(8, 4), torch.ones(8, 8)),
         ),
         patch.object(model, "_get_block_mask_from_layout") as build_mask,
         patch(

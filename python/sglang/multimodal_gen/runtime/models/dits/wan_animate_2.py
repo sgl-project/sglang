@@ -74,17 +74,13 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         self.refer_stride = config.refer_stride
         # Prompt embeddings are padded/truncated to this many tokens.
         self.max_text_len = config.text_len
-        self._rope_cos_sin_caches: OrderedDict[tuple[int, int], torch.Tensor] = (
-            OrderedDict()
-        )
-
         self._block_masks: OrderedDict[tuple[int, int, int, str], BlockMask] = (
             OrderedDict()
         )
         # RoPE tables keyed by the (f, h, w) position ranges and device; see _rope_tables.
-        self._rope_cache: OrderedDict[tuple, tuple[torch.Tensor, torch.Tensor]] = (
-            OrderedDict()
-        )
+        self._rope_cache: OrderedDict[
+            tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
 
     def _make_block(
         self,
@@ -126,8 +122,8 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         f_range: tuple[int, int, int],  # (start, length, stride)
         h_range: tuple[int, int],  # (start, length)
         w_range: tuple[int, int],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """RoPE ``(cos, sin)``, each ``[f*h*w, D//2]`` fp32, for the full grid.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """RoPE cos, sin and packed [cos | sin] for the full grid.
 
         Row i holds the position of token i, flattened in (f, h, w) row-major order
         like the patch embedding output.
@@ -151,31 +147,19 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         cos, sin = self.rotary_emb.forward_uncached(positions.long())
         cos_f = cos.float().contiguous()
         sin_f = sin.float().contiguous()
-        tables = (cos_f, sin_f)
+        tables = (cos_f, sin_f, torch.cat((cos_f, sin_f), dim=-1))
         self._rope_cache[key] = tables
         return tables
 
-    def _rope_cos_sin_cache(self, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        key = (cos.data_ptr(), sin.data_ptr())
-        cached = self._rope_cos_sin_caches.get(key)
-        if cached is not None:
-            self._rope_cos_sin_caches.move_to_end(key)
-            return cached
-        if len(self._rope_cos_sin_caches) >= 4:
-            self._rope_cos_sin_caches.popitem(last=False)
-        cache = torch.cat([cos, sin], dim=-1).contiguous()
-        self._rope_cos_sin_caches[key] = cache
-        return cache
-
     def _generation_video_rope(
         self, f: int, h: int, w: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """RoPE tables for the generated video's ``f x h x w`` token grid; positions start at 0."""
         return self._rope_tables((0, f, 1), (0, h), (0, w))
 
     def _reference_video_rope(
         self, f: int, h: int, w: int, generation_video_w: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """RoPE tables for the reference video's ``f x h x w`` token grid, shifted by the
         ``refer_*`` offsets. When ``refer_offset_w`` is -1, the reference-video grid is placed
         directly to the right of the generated grid (width offset = ``generation_video_w``)."""
@@ -303,7 +287,11 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
             clip_cond.prompt_ref_embeddings, reference_video_frame_0_image_embeddings
         )
 
-        reference_video_rope_cos, reference_video_rope_sin = self._reference_video_rope(
+        (
+            reference_video_rope_cos,
+            reference_video_rope_sin,
+            reference_video_rope_cos_sin,
+        ) = self._reference_video_rope(
             reference_video_f,
             reference_video_h,
             reference_video_w,
@@ -351,9 +339,6 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         k_scale_by_block: dict[int, torch.Tensor] | None = {} if use_fp8 else None
         v_scale_by_block: dict[int, torch.Tensor] | None = {} if use_fp8 else None
         # Call via __call__ (not forward_ref) so the layerwise-offload hooks fire.
-        reference_video_rope_cos_sin = self._rope_cos_sin_cache(
-            reference_video_rope_cos, reference_video_rope_sin
-        )
         can_chain = len(self.blocks) > 1 and all(
             b.chains_ffn_residual for b in self.blocks
         )
@@ -479,15 +464,12 @@ class WanAnimate2Transformer3DModel(WanTransformer3DModel):
         is_unconditional: bool,
     ) -> torch.Tensor:
         """forward_gen through every block with the in-context RoPE tables and block mask."""
-        generation_video_rope_cos, generation_video_rope_sin = (
+        generation_video_rope_cos, generation_video_rope_sin, gen_rope_cos_sin = (
             self._generation_video_rope(
                 layout.generation_video_f,
                 layout.generation_video_h,
                 layout.generation_video_w,
             )
-        )
-        gen_rope_cos_sin = self._rope_cos_sin_cache(
-            generation_video_rope_cos, generation_video_rope_sin
         )
         block_mask = (
             None

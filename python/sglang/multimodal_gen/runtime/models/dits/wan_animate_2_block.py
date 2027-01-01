@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _usp_output_all_to_all,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import WanTransformerBlock
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -42,7 +45,6 @@ def _apply_rope_interleaved(
     x: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-    cos_sin_cache: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Interleaved (GPT-J style) RoPE, identical to ``_apply_rotary_emb(is_neox_style=False)``;
     ``x`` is ``[B, S, H, D]``, ``cos`` / ``sin`` are ``[S, D//2]`` fp32."""
@@ -71,11 +73,15 @@ def _apply_qk_rope_fast(
         and query.dtype in (torch.bfloat16, torch.float16)
         and cos.dtype == torch.float32
         and sin.dtype == torch.float32
+        and current_platform.is_cuda()
+        and request_allows_lossless()
         and not torch.compiler.is_compiling()
     ):
         try:
-            import flashinfer
-
+            from flashinfer import apply_rope_with_cos_sin_cache_inplace
+        except (ImportError, OSError):
+            pass
+        else:
             bs, seq_len, num_heads, head_dim = query.shape
             cache = (
                 cos_sin_cache
@@ -87,14 +93,12 @@ def _apply_qk_rope_fast(
             pos = torch.arange(seq_len, device=query.device, dtype=torch.long)
             if bs > 1:
                 pos = pos.repeat(bs)
-            flashinfer.apply_rope_with_cos_sin_cache_inplace(
+            apply_rope_with_cos_sin_cache_inplace(
                 pos, q_flat, k_flat, head_dim, cache, is_neox=False
             )
             return q_flat.view(bs, seq_len, num_heads, head_dim), k_flat.view(
                 bs, seq_len, num_heads, head_dim
             )
-        except Exception:
-            pass
     return (
         _apply_rope_interleaved(query, cos, sin),
         _apply_rope_interleaved(key, cos, sin),

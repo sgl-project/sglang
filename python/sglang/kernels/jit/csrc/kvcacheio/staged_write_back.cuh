@@ -348,6 +348,7 @@ struct HiCacheStagedWriteBackKernel {
         kElementSize == D.unwrap() * dtype_bytes(cache_dtype.unwrap()),
         "HiCache staged relayout: element size mismatch");
     RuntimeCheck(kElementSize % 16 == 0, "HiCache staged relayout: element size must be 16-byte aligned");
+    if (P.unwrap() == 0 || N.unwrap() == 0) return;
 
     const auto params = HicacheRelayoutParams{
         .k_cache_dst = staging_k.data_ptr(),

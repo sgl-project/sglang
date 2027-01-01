@@ -518,13 +518,15 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
             "packed_modules_mapping": {},
         }
         mq = "sglang.srt.layers.quantization.modelopt_quant"
-        for blackwell in (False, True):
+        for blackwell, sm100 in ((False, False), (True, False), (True, True)):
             with (
-                self.subTest(blackwell=blackwell),
+                self.subTest(blackwell=blackwell, sm100=sm100),
                 patch(f"{mq}.is_cuda", return_value=True),
                 patch(
                     f"{mq}.get_platform",
-                    return_value=SimpleNamespace(is_blackwell=blackwell),
+                    return_value=SimpleNamespace(
+                        is_blackwell=blackwell, is_sm100=sm100
+                    ),
                 ),
             ):
                 quant_config = ModelOptMixedPrecisionConfig.from_config(config)
@@ -534,8 +536,8 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
                 )
                 self.assertIsInstance(method, Fp8LinearMethod)
                 self.assertEqual(method.convert_mxfp8_to_block, not blackwell)
-                # The MoE methods keep the unconverted MXFP8 config.
-                self.assertIsNone(quant_config.mxfp8_config.convert_mxfp8_to_block_fp8)
+                moe_config = quant_config.mxfp8_config
+                self.assertEqual(bool(moe_config.convert_mxfp8_to_block_fp8), not sm100)
 
     def _block_fp8_moe_method(self, algo, group_size=128):
         quant_config = ModelOptMixedPrecisionConfig.from_config(

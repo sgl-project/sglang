@@ -147,17 +147,15 @@ def test_batch_invariant_mode_skips_the_sm120_hc_kernels(monkeypatch):
 @pytest.mark.parametrize(
     "request_rows, rows, used",
     [
-        (8, 1, True),
-        (8, 8, True),
-        (8, 9, False),
-        (4, 5, False),
-        (32, 16, True),
-        (32, 17, False),
+        (1, 1, True),
+        (1, 16, True),
+        (4, 16, True),
+        (4, 17, False),
         (0, 1, False),
     ],
 )
-def test_sm120_hc_kernels_serve_one_qwen_request(monkeypatch, request_rows, rows, used):
-    """Only up to one request's rows (0 off SM120 or for non-Qwen models), capped at 16."""
+def test_sm120_hc_kernels_serve_16_qwen_rows(monkeypatch, request_rows, rows, used):
+    """Up to 16 rows of any number of requests; request_rows is 0 for non-Qwen models."""
     hc, calls = _spied_gated_residual(monkeypatch, request_rows)
     hc.mix(torch.randn(rows, 4 * 2048, device="cuda", dtype=torch.bfloat16))
     assert bool(calls) == used
