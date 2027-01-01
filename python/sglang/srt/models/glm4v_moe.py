@@ -19,8 +19,11 @@ from sglang.srt.layers.quantization.vision import (
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
-from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING, WeightsMapper
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    resolve_expert_param_name,
+)
 from sglang.srt.models.glm4_moe import Glm4MoeModel
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration, Glm4vVisionModel
 from sglang.srt.runtime_context import (
@@ -37,6 +40,17 @@ logger = logging.getLogger(__name__)
 
 
 class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
+    # As in Glm4vForConditionalGeneration, but the text model is built under
+    # `language_model`.
+    hf_to_sglang_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.language_model.": "language_model.",
+            "model.visual.": "visual.",
+            "model.": "language_model.",
+        },
+        orig_to_new_suffix={"attn.qkv": "attn.qkv_proj"},
+    )
+
     def __init__(
         self,
         config: Glm4vMoeConfig,
@@ -105,6 +119,12 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
         the loader before any layer is built."""
         if not getattr(hf_config, "n_shared_experts", None):
             return "No shared experts are defined in the config."
+        if quant_config is not None and not quant_config.can_fuse_shared_expert():
+            return (
+                "Quantization keeps shared experts at a higher precision than the "
+                "routed experts, so they cannot be fused into the quantized "
+                "routed-expert path."
+            )
         if not _is_cuda:
             return "Shared experts fusion currently requires CUDA devices."
         if _is_cuda and (_device_sm is not None) and (_device_sm < 80):
@@ -196,10 +216,13 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
                     # Mark as expert weight regardless of whether we can process it
                     is_expert_weight = True
 
-                    name = name.replace(weight_name, param_name)
-                    if name not in params_dict:
+                    resolved_name = resolve_expert_param_name(
+                        name.replace(weight_name, param_name), params_dict
+                    )
+                    if resolved_name is None:
                         # Expert weight not on this rank, will be skipped below
                         continue
+                    name = resolved_name
 
                     param = params_dict[name]
                     weight_loader = param.weight_loader

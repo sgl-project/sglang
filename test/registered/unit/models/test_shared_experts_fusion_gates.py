@@ -174,6 +174,121 @@ class TestGlmMoeLiteGate(_FusionGateCase):
             )
 
 
+class TestQuantVetoReachesGlmAndMiniCPM5(_FusionGateCase):
+    """These gates used to ignore the quant config. Checkpoints that keep the
+    shared expert in BF16 beside int4 routed experts (cyankiwi/GLM-4.5-Air-AWQ-4bit,
+    cyankiwi/GLM-4.6V-AWQ-4bit, IteraCompute/MiniCPM5-15B-A2.5B-NVFP4) were fused:
+    the loader dropped the BF16 weights and the fused slot was never written."""
+
+    _SHARED = [
+        f"model.layers.1.mlp.shared_experts.{proj}"
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    ]
+
+    def _models(self):
+        import sglang.srt.models.glm4_moe as glm4_moe
+        import sglang.srt.models.glm4v_moe as glm4v_moe
+        import sglang.srt.models.minicpm5 as minicpm5
+
+        hf_config = SimpleNamespace(n_shared_experts=1)
+        return (
+            (glm4_moe, glm4_moe.Glm4MoeForCausalLM, hf_config),
+            (glm4v_moe, glm4v_moe.Glm4vMoeForConditionalGeneration, hf_config),
+            (minicpm5, minicpm5.MiniCPM5ForCausalLM, hf_config),
+        )
+
+    def _check(self, quant_config, *, fuses):
+        self._seed()
+        for module, model_class, hf_config in self._models():
+            with (
+                self.subTest(model=model_class.__name__),
+                self._on_cuda(module),
+                unittest.mock.patch.object(module, "_device_sm", 90, create=True),
+            ):
+                reason = self._reason(model_class, hf_config, quant_config)
+                if fuses:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn("higher precision", reason or "")
+
+    def _compressed_tensors(self, ignore):
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsConfig,
+        )
+
+        return CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "ignore": ignore,
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "num_bits": 4,
+                            "type": "int",
+                            "symmetric": True,
+                            "strategy": "group",
+                            "group_size": 32,
+                        },
+                    }
+                },
+            }
+        )
+
+    def _gptq(self, dynamic, tensor_names=None):
+        from sglang.srt.layers.quantization.gptq.gptq import GPTQMarlinConfig
+
+        config = GPTQMarlinConfig.from_config(
+            {
+                "quant_method": "gptq",
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "desc_act": False,
+                "dynamic": dynamic,
+            }
+        )
+        config.set_checkpoint_tensor_names(tensor_names)
+        return config
+
+    def test_compressed_tensors(self):
+        self._check(self._compressed_tensors([*self._SHARED, "lm_head"]), fuses=False)
+        self._check(self._compressed_tensors(["lm_head"]), fuses=True)
+
+    def test_gptq_dynamic_rules(self):
+        self._check(self._gptq({"-:.*shared_experts": {}}), fuses=False)
+        self._check(self._gptq({"-:lm_head": {}}), fuses=True)
+        self._check(self._gptq({"-:.*experts": {}}), fuses=True)
+
+    def test_gptq_tensor_names_decide(self):
+        experts = [
+            f"model.layers.1.mlp.experts.0.{proj}.qweight"
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        ]
+        dense = [f"{name}.weight" for name in self._SHARED]
+        packed = [f"{name}.qweight" for name in self._SHARED]
+        self._check(self._gptq({}, experts + dense), fuses=False)
+        self._check(self._gptq({}, experts + packed), fuses=True)
+        self._check(self._gptq({}, experts), fuses=True)
+
+    def test_moe_wna16_asks_its_gptq_config(self):
+        from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+
+        for dynamic, fuses in (({"-:.*shared_experts": {}}, False), ({}, True)):
+            config = MoeWNA16Config.from_config(
+                {
+                    "quant_method": "gptq",
+                    "bits": 4,
+                    "group_size": 128,
+                    "sym": True,
+                    "desc_act": False,
+                    "dynamic": dynamic,
+                }
+            )
+            self.assertEqual(config.can_fuse_shared_expert(), fuses)
+
+
 class TestGlm5NextGate(_FusionGateCase):
     def _config(self, **kw):
         base = dict(

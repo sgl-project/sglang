@@ -205,6 +205,10 @@ class MoeWNA16Config(QuantizationConfig):
         if self._gptq_config is not None:
             self._gptq_config.packed_modules_mapping = mapping
 
+    def can_fuse_shared_expert(self) -> bool:
+        gptq_config = self._get_gptq_config()
+        return gptq_config is None or gptq_config.can_fuse_shared_expert()
+
     def is_linear_unquantized(self, prefix: str) -> bool:
         gptq_config = self._get_gptq_config()
         if gptq_config is not None:
