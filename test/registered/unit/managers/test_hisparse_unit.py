@@ -976,20 +976,37 @@ class TestHiSparseUnit(unittest.TestCase):
         initial = self._get_initial_sizes()
         self.assertFalse(self.coordinator.spec_swap.enabled)
 
-        req = _make_req("spec-disabled", list(range(self.page_size)))
+        fill_len = max(self.page_size, 64)
+        req = _make_req("spec-disabled", list(range(fill_len)))
         self._alloc_req_slot(req)
-        kv_loc = self._alloc_kv(req, self.page_size)
+        kv_loc = self._alloc_kv(req, fill_len)
         self.coordinator.alloc_device_buffer(req)
 
+        verify_len = max(self.page_size, 4)
+        verify_loc = self.allocator.alloc_extend(
+            prefix_lens=torch.tensor([fill_len], dtype=torch.int64, device=DEVICE),
+            prefix_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
+            seq_lens=torch.tensor(
+                [fill_len + verify_len], dtype=torch.int64, device=DEVICE
+            ),
+            seq_lens_cpu=torch.tensor([fill_len + verify_len], dtype=torch.int64),
+            last_loc=kv_loc[-1:],
+            extend_num_tokens=verify_len,
+        )
+        self.assertIsNotNone(verify_loc)
+
         mapping = self.allocator.full_to_hisparse_device_index_mapping
-        expected_mapping = mapping[kv_loc].clone()
-        self.assertTrue(torch.all(expected_mapping > 0))
+        expected_verify = mapping[verify_loc].clone()
+        expected_buf = self.coordinator.req_to_device_buffer[
+            req.kv.req_pool_idx
+        ].clone()
+        self.assertTrue(torch.all(expected_verify > 0))
 
         batch = SimpleNamespace(
             reqs=[req],
             req_pool_indices=torch.tensor([req.kv.req_pool_idx], device=DEVICE),
-            out_cache_loc=kv_loc[:4],
-            seq_lens=torch.tensor([self.page_size - 4], device=DEVICE),
+            out_cache_loc=verify_loc[:4],
+            seq_lens=torch.tensor([fill_len], device=DEVICE),
             forward_mode=ForwardMode.TARGET_VERIFY,
         )
         self.coordinator.prepare_spec_verify(batch)
@@ -999,8 +1016,15 @@ class TestHiSparseUnit(unittest.TestCase):
         self.coordinator.commit_spec_accept_lens(
             batch, torch.tensor([2], device=DEVICE)
         )
-        self.assertTrue(torch.equal(mapping[kv_loc], expected_mapping))
+        self.assertTrue(torch.equal(mapping[verify_loc], expected_verify))
+        self.assertTrue(
+            torch.equal(
+                self.coordinator.req_to_device_buffer[req.kv.req_pool_idx],
+                expected_buf,
+            )
+        )
 
+        self.allocator.free(verify_loc)
         self._cleanup_req(req, kv_loc)
         self._assert_sizes_restored(initial, "spec_hooks_disabled")
 
