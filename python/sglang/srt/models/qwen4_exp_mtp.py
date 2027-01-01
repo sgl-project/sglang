@@ -6,6 +6,8 @@ from contextlib import ExitStack
 from typing import Optional
 
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -16,15 +18,329 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+from sglang.srt.layers.quantization.unquant_hip import a16w16_is_tuned
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_gfx1250_supported, is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.async_probe import maybe_detect_oob
 
 logger = logging.getLogger(__name__)
+# The fused MTP input projection and the embedding row gather were validated on gfx1250.
+_is_gfx1250 = is_hip() and is_gfx1250_supported()
+
+
+@triton.jit
+def _embed_rows_kernel(
+    ids_ptr,
+    weight_ptr,
+    out_ptr,
+    num_rows,
+    stride_w,
+    stride_out,
+    H: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Row ids[t] of the table; an id outside [0, num_rows) reads nothing and gives zeros.
+    t = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(ids_ptr + t).to(tl.int64)
+    in_range = (row >= 0) & (row < num_rows)
+    vals = tl.load(
+        weight_ptr + row * stride_w + cols,
+        mask=tl.where(in_range, cols < H, False),
+        other=0.0,
+    )
+    tl.store(out_ptr + t.to(tl.int64) * stride_out + cols, vals, mask=cols < H)
+
+
+def _linear(layer: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """``layer(x)``; on gfx1250 through aiter's BF16 GEMM table where it has the shape
+    (nn.Linear runs hipBLASLt)."""
+    weight = layer.weight
+    if (
+        _is_gfx1250
+        and use_aiter()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.numel() > 0
+    ):
+        rows = x.view(-1, x.shape[-1])
+        if a16w16_is_tuned(rows.shape[0], *weight.shape, False):
+            from aiter.tuned_gemm import tgemm
+
+            out = tgemm.mm(rows, weight.detach(), otype=x.dtype)
+            return out.view(*x.shape[:-1], weight.shape[0])
+    return layer(x)
+
+
+def _embed_rows(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """weight[ids] as one program per row (index_select on a large table loops over the
+    ids inside each thread). Rows are copied unchanged."""
+    assert ids.dim() == 1 and ids.is_contiguous() and weight.stride(1) == 1
+    num, hidden = ids.numel(), weight.shape[1]
+    out = torch.empty((num, hidden), dtype=weight.dtype, device=weight.device)
+    if num:
+        block = 1024
+        _embed_rows_kernel[(num, triton.cdiv(hidden, block))](
+            ids,
+            weight,
+            out,
+            weight.shape[0],
+            weight.stride(0),
+            out.stride(0),
+            H=hidden,
+            BLOCK=block,
+        )
+    return out
+
+
+@triton.jit
+def _mtp_fused_norm_linear_kernel(
+    xe_ptr,
+    xh_ptr,
+    ge_ptr,
+    gh_ptr,
+    we_ptr,
+    wh_ptr,
+    out_ptr,
+    ws_ptr,
+    counter_ptr,
+    num_rows,
+    stride_xe,
+    stride_xh,
+    stride_out,
+    eps,
+    H: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    # Row r of the output is (token r // HC, stream r % HC):
+    #   out[r] = rms(xe[t]) (1 + ge) We^T + rms(xh[t])[stream] (1 + gh[stream]) Wh^T
+    # The per-token rstd is a row scale, so it is applied after the dot products;
+    # a block holds whole tokens (BLOCK_M % HC == 0), so the hidden rstd over all
+    # HC streams is summed inside the block.
+    # SPLIT_K > 1: each program covers H / SPLIT_K of K and stores fp32 partials
+    # (two accumulators and two sums of squares) to ws; the last program of an
+    # output tile, found by an acq_rel counter, reduces them, writes the output
+    # and resets the counter for the next launch.
+    tl.static_assert(BLOCK_M % HC == 0, "a block holds whole tokens")
+    tl.static_assert(H % BLOCK_N == 0, "unmasked weight rows")
+    tl.static_assert(H % (SPLIT_K * BLOCK_K) == 0, "unmasked K tiles")
+    pid_n = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    pid_m = tl.program_id(2)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    tok = rows // HC
+    stream = rows % HC
+    row_mask = rows < num_rows
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    K_CHUNK: tl.constexpr = H // SPLIT_K
+
+    xh_rows = xh_ptr + tok[:, None] * stride_xh + stream[:, None] * H
+    xe_rows = xe_ptr + tok[:, None] * stride_xe
+    gh_rows = gh_ptr + stream[:, None] * H
+    acc_h = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    acc_e = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    ss_h = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    ss_e = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    for k0 in range(pid_s * K_CHUNK, (pid_s + 1) * K_CHUNK, BLOCK_K):
+        k = k0 + offs_k
+        wh = tl.load(wh_ptr + offs_n[None, :] * H + k[:, None])
+        we = tl.load(we_ptr + offs_n[None, :] * H + k[:, None])
+        xh = tl.load(xh_rows + k[None, :], mask=row_mask[:, None], other=0.0)
+        xe = tl.load(xe_rows + k[None, :], mask=row_mask[:, None], other=0.0)
+        xh = xh.to(tl.float32)
+        xe = xe.to(tl.float32)
+        ss_h += tl.sum(xh * xh, axis=1)
+        ss_e += tl.sum(xe * xe, axis=1)
+        gh = tl.load(gh_rows + k[None, :]).to(tl.float32)
+        ge = tl.load(ge_ptr + k).to(tl.float32)
+        xh = (xh * (1.0 + gh)).to(wh.dtype)
+        xe = (xe * (1.0 + ge[None, :])).to(we.dtype)
+        acc_h = tl.dot(xh, wh, acc_h)
+        acc_e = tl.dot(xe, we, acc_e)
+
+    is_last = True
+    if SPLIT_K > 1:
+        tile = pid_m * tl.num_programs(0) + pid_n
+        ACC: tl.constexpr = BLOCK_M * BLOCK_N
+        PART: tl.constexpr = 2 * ACC + 2 * BLOCK_M
+        acc_offs = (
+            tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+        )
+        row_offs = tl.arange(0, BLOCK_M)
+        part = ws_ptr + (tile * SPLIT_K + pid_s).to(tl.int64) * PART
+        tl.store(part + acc_offs, acc_h)
+        tl.store(part + ACC + acc_offs, acc_e)
+        tl.store(part + 2 * ACC + row_offs, ss_h)
+        tl.store(part + 2 * ACC + BLOCK_M + row_offs, ss_e)
+        # The atomic below is issued by one thread: the barrier orders every warp's
+        # partial stores before it, so the last program reads complete partials.
+        tl.debug_barrier()
+        arrived = tl.atomic_add(counter_ptr + tile, 1, sem="acq_rel", scope="gpu")
+        is_last = arrived == SPLIT_K - 1
+        if is_last:
+            acc_h = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            acc_e = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            ss_h = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            ss_e = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            tile_ws = ws_ptr + (tile * SPLIT_K).to(tl.int64) * PART
+            for s in range(SPLIT_K):
+                p = tile_ws + s * PART
+                acc_h += tl.load(p + acc_offs, volatile=True)
+                acc_e += tl.load(p + ACC + acc_offs, volatile=True)
+                ss_h += tl.load(p + 2 * ACC + row_offs, volatile=True)
+                ss_e += tl.load(p + 2 * ACC + BLOCK_M + row_offs, volatile=True)
+            tl.atomic_xchg(counter_ptr + tile, 0, sem="relaxed", scope="gpu")
+
+    if is_last:
+        ss_tok = tl.sum(tl.reshape(ss_h, (BLOCK_M // HC, HC)), axis=1)
+        ss_h = tl.reshape(
+            tl.broadcast_to(ss_tok[:, None], (BLOCK_M // HC, HC)), (BLOCK_M,)
+        )
+        rstd_h = tl.rsqrt(ss_h / (H * HC) + eps)
+        rstd_e = tl.rsqrt(ss_e / H + eps)
+        out = acc_h * rstd_h[:, None] + acc_e * rstd_e[:, None]
+        out_ptrs = out_ptr + tok[:, None] * stride_out + stream[:, None] * H
+        tl.store(
+            out_ptrs + offs_n[None, :],
+            out.to(out_ptr.dtype.element_ty),
+            mask=row_mask[:, None],
+        )
+
+
+# Tile counters of the split-K path. Every launch leaves them at zero, so launches that
+# share them must not overlap: one set per (device, stream), as launches on one stream are
+# ordered. The warmup forwards in front of a capture run on the capture stream and allocate
+# its set. A capture on a stream without one gets a set of its own, not kept: the zero fill
+# inside the capture runs at each of its replays, ahead of the kernel. Not allocated at
+# model init: the memory saver would release them with the weights, and nothing would zero
+# them again on resume.
+_MTP_FUSED_COUNTERS: dict = {}
+_MTP_FUSED_MAX_TILES = 4096
+
+
+def _mtp_fused_counters(device: torch.device) -> torch.Tensor:
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    counters = _MTP_FUSED_COUNTERS.get(key)
+    if counters is None:
+        counters = torch.zeros(_MTP_FUSED_MAX_TILES, dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _MTP_FUSED_COUNTERS[key] = counters
+    return counters
+
+
+# Above this many rows (tokens x hc) the unfused sequence (hipBLASLt GEMMs) is faster.
+_MTP_FUSED_MAX_ROWS = 384
+
+
+def mtp_fused_norm_linear_supported(
+    hidden: int, hc: int, num_tokens: int, dtype: torch.dtype
+) -> bool:
+    """Shapes and dtypes mtp_fused_norm_linear serves: every config's BLOCK_N (64) and
+    SPLIT_K * BLOCK_K (512) divide hidden, hc divides the smallest BLOCK_M (16)."""
+    return (
+        dtype in (torch.bfloat16, torch.float16)
+        and hidden % 512 == 0
+        and 16 % hc == 0
+        and num_tokens * hc <= _MTP_FUSED_MAX_ROWS
+    )
+
+
+def _mtp_fused_norm_linear_config(num_rows: int):
+    # (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages), tuned on MI455X with
+    # weights read cold.
+    if num_rows <= 16:
+        return 16, 64, 128, 4, 4, 2
+    if num_rows <= 32:
+        return 32, 64, 128, 4, 8, 3
+    if num_rows <= 96:
+        return 32, 64, 128, 4, 4, 2
+    if num_rows <= 192:
+        return 64, 64, 128, 4, 4, 2
+    return 64, 64, 128, 2, 4, 2
+
+
+def mtp_fused_norm_linear(
+    xe: torch.Tensor,
+    xh: torch.Tensor,
+    ge: torch.Tensor,
+    gh: torch.Tensor,
+    we: torch.Tensor,
+    wh: torch.Tensor,
+    eps_e: float,
+    eps_h: float,
+    hc: int,
+) -> torch.Tensor:
+    """fc_embedding(gemma_rms(xe)) broadcast-added to fc_hidden(gemma_rms(xh))
+    viewed as [T, hc, H], in one launch. xe [T, H], xh [T, hc * H] (the hidden norm
+    spans all hc streams), ge [H], gh [hc * H], we / wh [H, H]. Returns [T, hc * H]."""
+    assert eps_e == eps_h
+    num_tokens, hidden = xe.shape
+    assert xh.shape == (num_tokens, hc * hidden)
+    assert xe.stride(-1) == 1 and xh.stride(-1) == 1
+    # The kernel reads these without masks: shapes must be exact.
+    assert ge.shape == (hidden,) and gh.shape == (hc * hidden,)
+    assert ge.is_contiguous() and gh.is_contiguous()
+    assert we.shape == (hidden, hidden) and wh.shape == (hidden, hidden)
+    assert we.is_contiguous() and wh.is_contiguous()
+    assert mtp_fused_norm_linear_supported(hidden, hc, num_tokens, xh.dtype)
+    out = torch.empty((num_tokens, hc * hidden), dtype=xh.dtype, device=xh.device)
+    num_rows = num_tokens * hc
+    if num_rows == 0:
+        return out
+    block_m, block_n, block_k, split_k, num_warps, num_stages = (
+        _mtp_fused_norm_linear_config(num_rows)
+    )
+    grid = (hidden // block_n, split_k, triton.cdiv(num_rows, block_m))
+    if split_k > 1:
+        num_tiles = grid[0] * grid[2]
+        assert num_tiles <= _MTP_FUSED_MAX_TILES
+        ws = torch.empty(
+            num_tiles * split_k * (2 * block_m * block_n + 2 * block_m),
+            dtype=torch.float32,
+            device=xh.device,
+        )
+        counters = _mtp_fused_counters(xh.device)
+    else:
+        ws = counters = out
+    _mtp_fused_norm_linear_kernel[grid](
+        xe,
+        xh,
+        ge,
+        gh,
+        we,
+        wh,
+        out,
+        ws,
+        counters,
+        num_rows,
+        xe.stride(0),
+        xh.stride(0),
+        out.stride(0),
+        eps_e,
+        H=hidden,
+        HC=hc,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        SPLIT_K=split_k,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return out
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
@@ -113,13 +429,51 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        if (
+            _is_gfx1250
+            and not torch.compiler.is_compiling()
+            and input_embeds.is_cuda
+            and input_embeds.dim() == 2
+            and hidden_states.dim() == 2
+            and hidden_states.shape
+            == (input_embeds.shape[0], self.hc_count * input_embeds.shape[1])
+            and input_embeds.stride(-1) == 1
+            and hidden_states.stride(-1) == 1
+            and self.fc_embedding.weight.dtype == input_embeds.dtype
+            and self.fc_hidden.weight.dtype == input_embeds.dtype
+            and self.fc_embedding.weight.is_contiguous()
+            and self.fc_hidden.weight.is_contiguous()
+            and self.pre_fc_norm_embedding.weight.shape == (input_embeds.shape[1],)
+            and self.pre_fc_norm_hidden.weight.shape == (hidden_states.shape[1],)
+            and self.pre_fc_norm_embedding.variance_epsilon
+            == self.pre_fc_norm_hidden.variance_epsilon
+            and mtp_fused_norm_linear_supported(
+                input_embeds.shape[1],
+                self.hc_count,
+                input_embeds.shape[0],
+                input_embeds.dtype,
+            )
+        ):
+            return mtp_fused_norm_linear(
+                input_embeds,
+                hidden_states,
+                self.pre_fc_norm_embedding.weight,
+                self.pre_fc_norm_hidden.weight,
+                self.fc_embedding.weight,
+                self.fc_hidden.weight,
+                self.pre_fc_norm_embedding.variance_epsilon,
+                self.pre_fc_norm_hidden.variance_epsilon,
+                self.hc_count,
+            )
+        input_embeds = _linear(
+            self.fc_embedding, self.pre_fc_norm_embedding(input_embeds)
+        )
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
         decoder_view = hidden_states.view(
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
-        encoder_inputs = self.fc_hidden(decoder_view)
+        encoder_inputs = _linear(self.fc_hidden, decoder_view)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
 
     def _fuse_standard(
@@ -163,7 +517,30 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 input_ids[last_indices]
             )
         if input_embeds is None:
-            input_embeds = self.model.embed_tokens(input_ids)
+            embed = self.model.embed_tokens
+            # What embed() computes at TP1 unquantized: F.embedding with no output cast.
+            if (
+                _is_gfx1250
+                and not torch.compiler.is_compiling()
+                and getattr(embed, "tp_size", 1) == 1
+                and isinstance(
+                    getattr(embed, "quant_method", None), UnquantizedEmbeddingMethod
+                )
+                and getattr(embed, "output_dtype", None) is None
+                and input_ids.dim() == 1
+                and input_ids.is_contiguous()
+                and embed.weight.is_cuda
+                and embed.weight.stride(1) == 1
+            ):
+                maybe_detect_oob(
+                    input_ids,
+                    0,
+                    embed.num_embeddings,
+                    "VocabParallelEmbedding input id",
+                )
+                input_embeds = _embed_rows(embed.weight, input_ids)
+            else:
+                input_embeds = embed(input_ids)
         return input_embeds
 
     def _set_hc_logits_hidden_states(
