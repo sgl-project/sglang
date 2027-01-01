@@ -641,6 +641,36 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
+    def test_waiter_at_chunk_limit_with_an_unfinished_request(self):
+        """An exact fit and a refused second chunk both stop the scan."""
+        self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+
+        for length, ignore_eos in itertools.product((128, 129), (False, True)):
+            with self.subTest(length=length, ignore_eos=ignore_eos):
+                adder = self.create_adder(page_size=64, rem_chunk_tokens=256)
+                held = self._create_delayer_req(384, rid="held")
+                held.origin_input_ids = held.full_untruncated_fill_ids
+                held.prefix_len = 128
+                self.assertIs(adder.add_chunked_req(held, 128), held)
+
+                req = self._create_delayer_req(length, rid="waiting")
+                req.origin_input_ids = req.full_untruncated_fill_ids
+                req.sampling_params.ignore_eos = ignore_eos
+                outcome = adder.add_one_req(
+                    req, has_chunked_req=True, truncation_align_size=None
+                )
+
+                fits = length == 128
+                self.assertIs(outcome.scan_verdict, AddReqResult.OTHER)
+                self.assertEqual(outcome.admitted, fits)
+                self.assertEqual(adder.can_run_list, [held, req] if fits else [held])
+                self.assertIsNone(adder.new_chunked_req)
+                self.assertEqual(req.extend_end, length if fits else None)
+                self.assertEqual(adder.rem_chunk_tokens, 0 if fits else 128)
+
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
         while one is unfinished is refused and leaves the budget unchanged,
