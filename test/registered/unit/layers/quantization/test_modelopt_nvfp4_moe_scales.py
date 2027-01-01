@@ -48,6 +48,8 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
+    ensure_cutedsl_wrapper,
+    refresh_cutedsl_standard_scales_for_weight_update,
     resolve_cutedsl_standard_scales,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
@@ -840,13 +842,14 @@ class TestG1ScaleC(CustomTestCase):
 
 
 def _generate_fp4_moe_weights(
-    num_experts: int, hidden: int, inter: int, is_gated: bool
+    num_experts: int, hidden: int, inter: int, is_gated: bool, seed: int = 0
 ):
     """Packed FP4 weights + E4M3 block scales in checkpoint layout, no zeros."""
     gate_up = (2 if is_gated else 1) * inter
+    gen = torch.Generator().manual_seed(seed)
 
     def u8(*shape):
-        return torch.randint(1, 255, shape, dtype=torch.uint8)
+        return torch.randint(1, 255, shape, dtype=torch.uint8, generator=gen)
 
     w13 = u8(num_experts, gate_up, hidden // 2)
     w13_scale = u8(num_experts, gate_up, hidden // 16).view(torch.float8_e4m3fn)
@@ -857,6 +860,43 @@ def _generate_fp4_moe_weights(
 
 def _byte_sum(t: torch.Tensor) -> int:
     return t.view(torch.uint8).to(torch.int64).sum().item()
+
+
+def _assert_w13_halves_padded(
+    test_case: unittest.TestCase,
+    padded: torch.Tensor,
+    original: torch.Tensor,
+    inter: int,
+    padded_inter: int,
+    orig_k: int,
+) -> None:
+    """Assert gated W13 (or its row-aligned scale) keeps both halves intact."""
+    # Compare raw uint8 bytes so FP8 NaN bit patterns (0x7f) check bit-exact.
+    padded_u8 = padded.view(torch.uint8)
+    original_u8 = original.view(torch.uint8)
+    torch.testing.assert_close(
+        padded_u8[:, :inter, :orig_k], original_u8[:, :inter, :], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        padded_u8[:, padded_inter : padded_inter + inter, :orig_k],
+        original_u8[:, inter:, :],
+        rtol=0,
+        atol=0,
+    )
+    test_case.assertEqual(
+        torch.count_nonzero(padded_u8[:, inter:padded_inter, :]).item(),
+        0,
+    )
+    test_case.assertEqual(
+        torch.count_nonzero(padded_u8[:, padded_inter + inter :, :]).item(),
+        0,
+    )
+    if padded.shape[2] > orig_k:
+        test_case.assertEqual(
+            torch.count_nonzero(padded_u8[:, :, orig_k:]).item(),
+            0,
+        )
+    test_case.assertEqual(_byte_sum(padded), _byte_sum(original))
 
 
 class TestAlignFp4MoeWeights(CustomTestCase):
@@ -908,13 +948,123 @@ class TestAlignFp4MoeWeights(CustomTestCase):
             num_experts, hidden, inter, is_gated=True
         )
 
-        p_w13, _, p_w2, _, out_inter, out_hidden = _align_fp4_moe_weights(
-            w13, w13_scale, w2, w2_scale, is_gated=True, intermediate_alignment=16
+        p_w13, p_w13_scale, p_w2, p_w2_scale, out_inter, out_hidden = (
+            _align_fp4_moe_weights(
+                w13, w13_scale, w2, w2_scale, is_gated=True, intermediate_alignment=16
+            )
         )
 
         self.assertEqual((out_inter, out_hidden), (1008, hidden))
         self.assertEqual(p_w13.shape, (num_experts, 2 * 1008, hidden // 2))
+        self.assertEqual(p_w13_scale.shape, (num_experts, 2 * 1008, hidden // 16))
         self.assertEqual(p_w2.shape, (num_experts, hidden, 1008 // 2))
+        self.assertEqual(p_w2_scale.shape, (num_experts, hidden, 1008 // 16))
+        _assert_w13_halves_padded(self, p_w13, w13, inter, 1008, hidden // 2)
+        _assert_w13_halves_padded(
+            self, p_w13_scale, w13_scale, inter, 1008, hidden // 16
+        )
+        torch.testing.assert_close(p_w2[:, :, : inter // 2], w2, rtol=0, atol=0)
+        self.assertEqual(_byte_sum(p_w2), _byte_sum(w2))
+        self.assertEqual(_byte_sum(p_w2_scale), _byte_sum(w2_scale))
+
+    def test_gated_pads_intermediate_and_hidden_preserving_halves(self):
+        # Covers combined intermediate+hidden padding and hidden-only padding
+        # (padded_intermediate == intermediate) with 16-aligned NVFP4 blocks.
+        for hidden, inter, inter_align, hidden_align, exp_h, exp_i in (
+            (256, 112, 128, 512, 512, 128),
+            (2688, 240, 128, 256, 2816, 256),
+            (2688, 256, 16, 256, 2816, 256),
+        ):
+            with self.subTest(hidden=hidden, inter=inter, inter_align=inter_align):
+                w13, w13_scale, w2, w2_scale = _generate_fp4_moe_weights(
+                    2, hidden, inter, is_gated=True
+                )
+                p_w13, p_w13_scale, p_w2, p_w2_scale, out_inter, out_hidden = (
+                    _align_fp4_moe_weights(
+                        w13,
+                        w13_scale,
+                        w2,
+                        w2_scale,
+                        is_gated=True,
+                        intermediate_alignment=inter_align,
+                        hidden_alignment=hidden_align,
+                    )
+                )
+                self.assertEqual((out_inter, out_hidden), (exp_i, exp_h))
+                self.assertEqual(p_w13.shape, (2, 2 * exp_i, exp_h // 2))
+                self.assertEqual(p_w13_scale.shape, (2, 2 * exp_i, exp_h // 16))
+                self.assertEqual(p_w2.shape, (2, exp_h, exp_i // 2))
+                self.assertEqual(p_w2_scale.shape, (2, exp_h, exp_i // 16))
+                self.assertEqual(p_w13_scale.dtype, w13_scale.dtype)
+                self.assertEqual(p_w2_scale.dtype, w2_scale.dtype)
+                _assert_w13_halves_padded(self, p_w13, w13, inter, exp_i, hidden // 2)
+                _assert_w13_halves_padded(
+                    self, p_w13_scale, w13_scale, inter, exp_i, hidden // 16
+                )
+                torch.testing.assert_close(
+                    p_w2[:, :hidden, : inter // 2], w2, rtol=0, atol=0
+                )
+                self.assertEqual(_byte_sum(p_w2), _byte_sum(w2))
+                self.assertEqual(_byte_sum(p_w2_scale), _byte_sum(w2_scale))
+
+
+class TestCuteDslPerTokenFc2Scale(CustomTestCase):
+    """Per-token CuTe-DSL W4A4 must convert fc2_input_scale alongside a1 scale."""
+
+    def test_per_token_w4a4_converts_fc2_input_scale_on_init_and_reload(self):
+        import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl as fic
+
+        expected = torch.tensor([1.0 / (448.0 * 6.0)], dtype=torch.float32)
+        w1_ws2 = torch.tensor([0.05], dtype=torch.float32)
+        w2_ws2 = torch.tensor([0.04], dtype=torch.float32)
+        layer = SimpleNamespace(
+            _cutedsl_wrapper=None,
+            quant_config=SimpleNamespace(use_per_token_activation=True),
+            moe_runner_config=MoeRunnerConfig(
+                is_gated=True, activation="silu", top_k=1, params_dtype=torch.bfloat16
+            ),
+            intermediate_size_per_partition=64,
+            hidden_size=128,
+            num_experts=1,
+            num_local_experts=1,
+            moe_ep_rank=0,
+            top_k=1,
+            dispatcher=SimpleNamespace(max_num_tokens=16, ep_size=1),
+            w13_weight=torch.zeros((1, 128, 64), dtype=torch.uint8),
+            w13_weight_scale_2=w1_ws2,
+            w2_weight_scale_2=w2_ws2,
+            w13_input_scale_quant=torch.ones(1),
+            w2_input_scale_quant=torch.ones(1),
+            g1_alphas=w1_ws2.clone(),
+            g2_alphas=w2_ws2.clone(),
+        )
+        fake_fi = SimpleNamespace(
+            ActivationType=SimpleNamespace(Swiglu="Swiglu"),
+            CuteDslMoEWrapper=lambda **kw: SimpleNamespace(quant_mode=kw["quant_mode"]),
+        )
+        with (
+            mock.patch.dict("sys.modules", {"flashinfer": fake_fi}),
+            mock.patch.object(
+                fic, "_make_per_token_global_scale", return_value=expected
+            ),
+            mock.patch.object(fic, "cuda_graph_fully_disabled", return_value=True),
+            mock.patch.object(
+                fic,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    deterministic=SimpleNamespace(enable_deterministic_inference=False)
+                ),
+            ),
+        ):
+            ensure_cutedsl_wrapper(layer)
+            torch.testing.assert_close(layer._cutedsl_input_scale, expected)
+            torch.testing.assert_close(layer._cutedsl_scales[1], expected)
+            torch.testing.assert_close(layer._cutedsl_scales[2], w2_ws2)
+
+            fc2_ptr = layer._cutedsl_scales[1].data_ptr()
+            refresh_cutedsl_standard_scales_for_weight_update(layer)
+            self.assertEqual(layer._cutedsl_scales[1].data_ptr(), fc2_ptr)
+            torch.testing.assert_close(layer._cutedsl_scales[1], expected)
 
 
 if __name__ == "__main__":

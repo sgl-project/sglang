@@ -71,9 +71,21 @@ def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
     )
 
 
-def init_modelslim_mla_kv(m: "DeepseekV2AttentionMLA", prefix: str):
-    quant_config = m.quant_config
-    if quant_config is None or quant_config.get_name() != "modelslim" or m.use_dsa:
+def init_hif8_nextn_kv(attn, config, quant_config):
+    # A BF16 draft block may still have independently calibrated FA scales.
+    if attn.quant_config is None:
+        init_modelslim_mla_kv(
+            attn,
+            f"model.layers.{config.num_hidden_layers}.self_attn",
+            kv_config=quant_config,
+        )
+
+
+def init_modelslim_mla_kv(m: "DeepseekV2AttentionMLA", prefix: str, *, kv_config=None):
+    quant_config = m.quant_config if kv_config is None else kv_config
+    if quant_config is None or quant_config.get_name() != "modelslim":
+        return
+    if m.use_dsa and getattr(quant_config, "requested_kv_cache_dtype", None) != "hif8":
         return
     scheme = quant_config.init_kv_cache(
         m.attn_mqa,
@@ -83,6 +95,9 @@ def init_modelslim_mla_kv(m: "DeepseekV2AttentionMLA", prefix: str):
     )
     if scheme is not None:
         m.attn_mha.scheme = scheme
+        if m.use_dsa and m.attn_mqa_for_dsa_token_shard is not None:
+            # Token-sharded prefill uses the same layer scales as decode.
+            m.attn_mqa_for_dsa_token_shard.scheme = scheme
 
 
 # region MHA
@@ -453,7 +468,11 @@ def forward_dsa_prepare_npu(
             _dcp_gather_prefetcher_get().prime(m, metadata, metadata.extend_gather_plan)
     mla_preprocess_used = (
         is_mla_preprocess_enabled()
+        and getattr(m.attn_mqa, "scheme", None) is None
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        and not get_mla_dcp_backend(
+            forward_context.get_attn_backend()
+        ).kv_cache_is_mxfp4
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
     if mla_preprocess_used:

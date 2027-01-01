@@ -63,6 +63,7 @@ class TestPDSplitKVPool(CustomTestCase):
                 qk_rope_head_dim=64,
             )
             configurator.kv_cache_dtype = torch.bfloat16
+            configurator.kv_cache_dtype_str = "bf16"
             configurator.device = "cpu"
             configurator.server_args = SimpleNamespace(indexer_kv_cache_dtype=None)
             configurator.spec_algorithm = SimpleNamespace(is_dspark=lambda: False)

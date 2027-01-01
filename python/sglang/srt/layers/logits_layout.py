@@ -24,7 +24,7 @@ class LogitsLayout(msgspec.Struct, frozen=True):
     softcap: Optional[float] = None
     valid_vocab_size: Optional[int] = None
 
-    # Set for rank-major VP logits containing a padded row block for each peer.
+    # Set for rank-major logits containing a padded row block for each peer.
     local_rows: Optional[int] = None
 
     def for_replay(self, rows: int) -> LogitsLayout:
