@@ -34,12 +34,18 @@ def x264_auto_thread_count(height: int) -> int:
     return min(cpu_limit, row_limit, 128)
 
 
+def x264_output_size(width: int, height: int) -> tuple[int, int]:
+    # x264 pads the final macroblock internally for standard 1080p.
+    if (width, height) == (1920, 1080):
+        return width, height
+    return (width + 15) // 16 * 16, (height + 15) // 16 * 16
+
+
 def _x264_scale_args(width: int, height: int) -> list[str]:
-    # x264 pads coded macroblocks internally. Keep the visible 1080p frame
-    # intact instead of stretching it to 1088 rows in the RGB input.
-    if (width, height) == (1920, 1080) or (width % 16 == 0 and height % 16 == 0):
+    out_width, out_height = x264_output_size(width, height)
+    if (out_width, out_height) == (width, height):
         return []
-    return ["-vf", f"scale={(width + 15) // 16 * 16}:{(height + 15) // 16 * 16}"]
+    return ["-vf", f"scale={out_width}:{out_height}"]
 
 
 def cuda_video_ffmpeg_command(
