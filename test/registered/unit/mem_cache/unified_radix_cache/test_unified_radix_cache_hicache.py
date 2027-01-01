@@ -317,7 +317,6 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
                     linker=None,
                     buffer_pipeline=pipeline,
                     is_write_back=write_back,
-                    _defer_backups=False,
                     _l1_only_end=None,
                     _keep_window_end=None,
                 )

@@ -30,7 +30,6 @@ import msgspec
 import torch
 
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv.decl import (
     FullLifetime,
     MHAGeometry,
@@ -45,6 +44,7 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.layout.state import draft_state_entry_layout
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.srt.mem_cache.layout.fused_draft import (
     LAYER_FULL,
     LAYER_STATE,
@@ -643,13 +643,6 @@ class _MinusOneWindowDraft:
         return self.sliding_layer_window_size(self.config)
 
 
-class _InstanceOnlyDraft:
-    """A draft architecture whose window rule reads the built model."""
-
-    def get_attention_sliding_window_size(self):
-        return self.config.sliding_window - 1
-
-
 class TestFusedDraftDecision(CustomTestCase):
     """The target's boot decision over a host whose full sub-pool fuses."""
 
@@ -675,7 +668,6 @@ class TestFusedDraftDecision(CustomTestCase):
         draft_window=None,
         draft_cls=None,
         draft_quant_config=_LIKE_HOST,
-        quant_config_reads=None,
         draft_window_size=None,
         platform=None,
         draft_overrides=None,
@@ -683,9 +675,9 @@ class TestFusedDraftDecision(CustomTestCase):
     ):
         """``draft_quant_config`` is the quant config the draft model keeps
         once built; by default one declaring an FP8 KV cache exactly when the
-        host's dtype is FP8. ``quant_config_reads`` collects every read of it."""
+        host's dtype is FP8."""
         from sglang.srt.configs.model_config import AttentionArch
-        from sglang.srt.mem_cache import kv_cache_configurator as kvc
+        from sglang.srt.mem_cache.kv_cache_configurator import configurator as kvc
         from sglang.srt.speculative import draft_worker_common
 
         cfg = kvc.KVCacheConfigurator.__new__(kvc.KVCacheConfigurator)
@@ -719,36 +711,31 @@ class TestFusedDraftDecision(CustomTestCase):
         )
         cfg.kv_cache_dtype = host_kv_dtype
         cfg.kv_cache_dtype_str = kv_cache_dtype_flag
-        cfg.spec_aux_config = SimpleNamespace(
-            eagle_draft_num_layers=1,
-            draft_kv_num_layers=1,
-            dflash_draft_num_layers=1,
-            draft_model_config=SimpleNamespace(
-                model_path="draft-model",
-                revision="test-revision",
-                is_hybrid_swa=draft_window is not None,
-                swa_attention_layer_ids=[0],
-                sliding_window_size=draft_window,
-                attention_chunk_size=None,
-                get_swa_num_kv_heads=lambda tp: max(1, 4 // tp),
-                swa_head_dim=64,
-                swa_v_head_dim=64,
-                is_compressed_kv_arch=False,
-                num_nextn_predict_layers=None,
-                get_num_kv_heads=lambda tp: max(1, 4 // tp),
-                head_dim=64,
-                v_head_dim=64,
-                dtype=torch.bfloat16,
-                attention_arch=AttentionArch.MLA if draft_mla else AttentionArch.MHA,
-                kv_lora_rank=8,
-                qk_rope_head_dim=4,
-                num_hidden_layers=1,
-                disable_hybrid_swa_memory=False,
-                hf_config=draft_hf_config
-                or SimpleNamespace(
-                    architectures=["BailingMoeForCausalLMNextN"],
-                    sliding_window=draft_window,
-                ),
+        draft_model_config = SimpleNamespace(
+            model_path="draft-model",
+            revision="test-revision",
+            is_hybrid_swa=draft_window is not None,
+            swa_attention_layer_ids=[0],
+            sliding_window_size=draft_window,
+            attention_chunk_size=None,
+            get_swa_num_kv_heads=lambda tp: max(1, 4 // tp),
+            swa_head_dim=64,
+            swa_v_head_dim=64,
+            is_compressed_kv_arch=False,
+            num_nextn_predict_layers=None,
+            get_num_kv_heads=lambda tp: max(1, 4 // tp),
+            head_dim=64,
+            v_head_dim=64,
+            dtype=torch.bfloat16,
+            attention_arch=AttentionArch.MLA if draft_mla else AttentionArch.MHA,
+            kv_lora_rank=8,
+            qk_rope_head_dim=4,
+            num_hidden_layers=1,
+            disable_hybrid_swa_memory=False,
+            hf_config=draft_hf_config
+            or SimpleNamespace(
+                architectures=["BailingMoeForCausalLMNextN"],
+                sliding_window=draft_window,
             ),
         )
         memory = SimpleNamespace(
@@ -761,7 +748,7 @@ class TestFusedDraftDecision(CustomTestCase):
             speculative_draft_window_size=draft_window_size,
         )
         for name, value in (draft_overrides or {}).items():
-            setattr(cfg.spec_aux_config.draft_model_config, name, value)
+            setattr(draft_model_config, name, value)
         if draft_quant_config is _LIKE_HOST:
             draft_quant_config = (
                 SimpleNamespace(kv_cache_quant_algo="FP8")
@@ -769,11 +756,10 @@ class TestFusedDraftDecision(CustomTestCase):
                 else None
             )
 
-        def read_draft_quant_config(draft_model_config):
-            self.assertIs(draft_model_config, cfg.spec_aux_config.draft_model_config)
-            if quant_config_reads is not None:
-                quant_config_reads.append(draft_model_config)
-            return draft_quant_config
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            resolve_sliding_window_size,
+        )
 
         with (
             published_topology(
@@ -782,8 +768,7 @@ class TestFusedDraftDecision(CustomTestCase):
                 attn_dp_size=attn_dp_size,
             ),
             patch.object(kvc, "get_memory", return_value=memory),
-            patch.object(kvc, "_draft_quant_config", read_draft_quant_config),
-            patch.object(kvc, "_is_hip", False),
+            patch.object(kvc.sizing_helpers, "_is_hip", False),
             patch.object(
                 kvc,
                 "get_disagg",
@@ -806,11 +791,44 @@ class TestFusedDraftDecision(CustomTestCase):
             patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None),
             get_parallel().override(attn_dcp_size=dcp_size),
             override_platform(is_xpu=False, is_hip=False, **(platform or {})),
-            patch(
-                "sglang.srt.model_loader.utils.get_model_architecture",
-                return_value=(draft_cls or _RawWindowDraft, "Draft"),
-            ),
         ):
+            # Resolve the live draft runner's own backend, KV dtype, and window
+            # exactly as ModelRunner.__init__ does before pool allocation.
+            resolved_draft_backend = (
+                draft_worker_common.resolve_draft_worker_attention_backend(
+                    algo_label="DFLASH" if cfg.spec_algorithm.is_dflash() else None
+                )
+                if cfg.spec_algorithm.is_dflash_family()
+                else draft_backend
+            )
+            draft_kv_label, draft_resolved_dtype = configure_kv_cache_dtype(
+                server_args_kv_cache_dtype=kv_cache_dtype_flag,
+                quant_config=draft_quant_config,
+                model_dtype=draft_model_config.dtype,
+                is_draft_worker=True,
+                is_dflash=cfg.spec_algorithm.is_dflash_family(),
+                speculative_draft_attention_backend=resolved_draft_backend,
+                speculative_draft_kv_cache_dtype=draft_kv_dtype,
+                model_config=draft_model_config,
+            )
+            draft_model = (draft_cls or _RawWindowDraft)()
+            draft_model.config = draft_model_config.hf_config
+            draft_resolved_window = resolve_sliding_window_size(
+                draft_model, draft_model_config
+            )
+            cfg.draft_runners = (
+                SimpleNamespace(
+                    model_config=draft_model_config,
+                    layer_info=SimpleNamespace(num_effective_layers=1),
+                    kv_cache_dtype=draft_resolved_dtype,
+                    kv_cache_dtype_str=draft_kv_label,
+                    draft_attention_backend=resolved_draft_backend,
+                    sliding_window_size=draft_resolved_window,
+                    use_mla_backend=draft_mla,
+                    is_hybrid_swa=draft_model_config.is_hybrid_swa,
+                    spec_algorithm=cfg.spec_algorithm,
+                ),
+            )
             return cfg._fused_draft_decision()
 
     def test_a_draft_window_is_placed_by_the_drafts_own_rule(self):
@@ -1052,12 +1070,6 @@ class TestFusedDraftDecision(CustomTestCase):
                 )
                 self.assertEqual("Use an all-sliding-window" in refusal, hint)
 
-    def test_a_draft_window_known_only_once_built_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "sliding_layer_window_size"):
-            self._decide(
-                resolved_window=127, draft_window=128, draft_cls=_InstanceOnlyDraft
-            )
-
     def test_fused_placement_uses_resolved_width_for_every_protocol(self):
         from sglang.srt.configs.draft_parallel import DraftParallelLayout
 
@@ -1170,13 +1182,11 @@ class TestFusedDraftDecision(CustomTestCase):
             ("auto", torch.float8_e4m3fn, "bf16", fp8_kv, torch.bfloat16),
         ):
             with self.subTest(flag=flag, draft_flag=draft_flag, kept=kept):
-                reads = []
                 decision = self._decide(
                     kv_cache_dtype_flag=flag,
                     host_kv_dtype=host,
                     draft_kv_dtype=draft_flag,
                     draft_quant_config=kept,
-                    quant_config_reads=reads,
                 )
                 self.assertIsNotNone(decision.placement, decision.declined)
                 # What the draft worker resolves once its model has loaded.
@@ -1193,7 +1203,6 @@ class TestFusedDraftDecision(CustomTestCase):
                 self.assertEqual(
                     decision.placement.parts["full"].geometry.kv_cache_dtype, region
                 )
-                self.assertEqual(len(reads), int((draft_flag or flag) == "auto"))
 
     def test_no_draft_backend_keeps_the_private_pool(self):
         """A fused draft reads its rows through the target's views and id

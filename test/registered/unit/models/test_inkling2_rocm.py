@@ -248,7 +248,7 @@ def _model_around(monkeypatch, experts, quant):
     layer.mlp.experts = experts
     llm.layers = nn.ModuleList([layer])
     config = SimpleNamespace(
-        text_config=SimpleNamespace(num_layer_visits=1), vision_config=None
+        text_config=SimpleNamespace(num_layer_steps=1), vision_config=None
     )
     with monkeypatch.context() as patch:
         patch.setattr(

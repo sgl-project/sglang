@@ -245,9 +245,9 @@ class Learnable2DInterpPosEmbDivided_fixed(nn.Module):
         self.weight = nn.Parameter(torch.empty(height, width, dim))
         self.register_buffer(
             "time_weight",
-            torch.from_numpy(get_1d_sincos_pos_embed(self.dim, self.num_frames))
-            .float()
-            .unsqueeze(1),
+            torch.tensor(
+                get_1d_sincos_pos_embed(self.dim, self.num_frames), dtype=torch.float32
+            ).unsqueeze(1),
             persistent=False,
         )
 
@@ -607,13 +607,13 @@ class K2VLMultiModalProjector(nn.Module):
             self.hidden_size,
             self.hidden_size,
             bias=True,
-            prefix=add_prefix(prefix, "linear_1"),
+            prefix=add_prefix("linear_1", prefix),
         )
         self.linear_2 = ReplicatedLinear(
             self.hidden_size,
             config.text_hidden_size,
             bias=True,
-            prefix=add_prefix(prefix, "linear_2"),
+            prefix=add_prefix("linear_2", prefix),
         )
         self.act = nn.GELU()
 

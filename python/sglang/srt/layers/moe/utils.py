@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     model_execution_configs_installed,
@@ -928,6 +929,12 @@ def resolve_shared_experts_config(
     Class hooks decide fusion, layer-appended columns and per-layer exceptions;
     ``quant_config`` is read only by a fusion gate that needs it."""
     disabled = get_exec().moe.disable_shared_experts_fusion
+    if get_platform().is_sail and not disabled:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+            requires_separate_shared_experts,
+        )
+
+        disabled = requires_separate_shared_experts(quant_config)
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
         reason = gate(hf_config, quant_config) if gate is not None else None
@@ -950,9 +957,17 @@ def resolve_shared_experts_config(
         if num_fused > 0 and unfused_layers_of is not None
         else frozenset()
     )
+    striped_of = getattr(model_class, "shared_experts_striped_ep_slots", None)
+    striped = bool(
+        num_fused > 0
+        and get_parallel().moe_ep_size > 1
+        and striped_of is not None
+        and striped_of(hf_config)
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
+        striped_ep_slots=striped,
         use_waterfill=(
             num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
         ),
@@ -1037,6 +1052,16 @@ def uses_per_rank_fused_shared_slots() -> bool:
     """
     b = get_moe_a2a_backend()
     return is_deepep_class_backend() or b.is_megamoe() or b.is_ascend_ops()
+
+
+def uses_striped_fused_shared_slots(num_shared: int) -> bool:
+    """Whether the fused shared experts are striped over the EP ranks (see
+    SharedExpertsConfig.striped_ep_slots): ids num_routed + ep_rank, one replica per rank."""
+    return (
+        num_shared > 0
+        and current_shared_experts().striped_ep_slots
+        and get_parallel().moe_ep_size > 1
+    )
 
 
 def has_per_rank_fused_shared_slots(num_shared: int) -> bool:

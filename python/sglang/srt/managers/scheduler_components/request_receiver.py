@@ -104,57 +104,13 @@ class SchedulerRequestReceiver:
         local_reqs are aborts the caller decided on this rank; they ride the
         same broadcast as the pulled requests.
         """
-        return self._recv_requests(local_reqs)
-
-    def send_pp_reqs(self, reqs: List) -> List[P2PWork]:
-        """Relay a stage's requests and frame header to the next PP stage."""
-        parallel = get_parallel()
-        if not is_shard_leader(parallel):
-            return []
-        header = self.last_header
-        assert header is not None, (
-            "last_header must be set by recv_requests before PP relay"
-        )
-        return pp_send_req_frame(
-            reqs,
-            header,
-            dst=pp_peer_rank(parallel, stage_delta=1),
-            group=parallel.world_group.cpu_group,
-            # PP relay re-encodes decoded requests, so it cannot use PreparedRequestBatchWire.
-            codec=RequestBatchWire if self.use_multimodal_ipc else pickle,
-        )
-
-    def recv_limit_reached(self, num_recv_reqs: int) -> bool:
-        return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
-
-    def has_pending(self) -> bool:
-        return False
-
-    def wait_for_progress(self) -> None:
-        pass
-
-    def close(self) -> None:
-        pass
-
-    def _advance_poll_gate(self) -> bool:
         if self.scripted_scheduler_hook is not None:
             self.scripted_scheduler_hook.step()
-        return self.recv_skipper is None or self.recv_skipper.handle(
+        if self.recv_skipper is not None and not self.recv_skipper.handle(
             self.get_last_batch()
-        )
-
-    def _recv_requests(self, local_reqs: Optional[List[AbortReq]]) -> List:
-        if not self._advance_poll_gate():
+        ):
             return []
 
-        recv_reqs = self._recv_and_broadcast(local_reqs)
-
-        if self.mm_request_processor is not None:
-            self.mm_request_processor.prepare_features(recv_reqs)
-
-        return recv_reqs
-
-    def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
         recv_reqs, header = self._pull_raw_reqs()
         if recv_reqs:
             if not self.rust_server_mode:
@@ -184,7 +140,30 @@ class SchedulerRequestReceiver:
 
         if self.mm_request_processor is not None:
             recv_reqs = self.mm_request_processor.process_epd_requests(recv_reqs)
+            self.mm_request_processor.prepare_features(recv_reqs)
+
         return recv_reqs
+
+    def send_pp_reqs(self, reqs: List) -> List[P2PWork]:
+        """Relay a stage's requests and frame header to the next PP stage."""
+        parallel = get_parallel()
+        if not is_shard_leader(parallel):
+            return []
+        header = self.last_header
+        assert header is not None, (
+            "last_header must be set by recv_requests before PP relay"
+        )
+        return pp_send_req_frame(
+            reqs,
+            header,
+            dst=pp_peer_rank(parallel, stage_delta=1),
+            group=parallel.world_group.cpu_group,
+            # PP relay re-encodes decoded requests, so it cannot use PreparedRequestBatchWire.
+            codec=RequestBatchWire if self.use_multimodal_ipc else pickle,
+        )
+
+    def recv_limit_reached(self, num_recv_reqs: int) -> bool:
+        return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
 
     def _pull_raw_reqs(self) -> tuple[Optional[List], RequestHeader]:
         parallel = get_parallel()

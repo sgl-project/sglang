@@ -119,7 +119,9 @@ class TestMLUSpecGraphMetadata(CustomTestCase):
         pool = SimpleNamespace(
             req_to_token=backend.req_to_token, row_width=backend.req_to_token.shape[1]
         )
-        runner = SimpleNamespace(page_size=backend.page_size, req_to_token_pool=pool)
+        runner = SimpleNamespace(
+            page_size=backend.page_size, req_to_token_pool=pool, use_mla_backend=False
+        )
         with patch(
             "sglang.srt.hardware_backend.mlu.attention.multi_step_backend.create_mlu_backend",
             side_effect=lambda _: make_backend(),
