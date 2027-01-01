@@ -85,6 +85,34 @@ class TestGetNewExpandedMMItems(CustomTestCase):
         self.assertTrue(torch.equal(out[0].feature, item.feature[0:6]))
         self.assertTrue(torch.equal(out[1].feature, item.feature[6:10]))
 
+    def test_merged_image_embeddings_split_by_placeholder_rows(self):
+        embeddings = torch.arange(6 * 8).reshape(6, 8)
+        grid = torch.tensor([[1, 2, 4], [1, 4, 4]])
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            offsets=[(1, 2), (3, 6)],
+            precomputed_embeddings=embeddings,
+            model_specific_data={"image_grid_thw": grid},
+        )
+        item.set_pad_value()
+        first, second = get_new_expanded_mm_items([item])
+        for i, (child, rows) in enumerate(
+            ((first, embeddings[:2]), (second, embeddings[2:]))
+        ):
+            self.assertEqual(child.offsets, [item.offsets[i]])
+            self.assertTrue(
+                torch.equal(
+                    child.model_specific_data["image_grid_thw"], grid[i : i + 1]
+                )
+            )
+            self.assertTrue(torch.equal(child.precomputed_embeddings, rows))
+            self.assertEqual(child.precomputed_embeddings.data_ptr(), rows.data_ptr())
+            self.assertIsNone(child.hash)
+
+        for offsets in ([(1, 2), (4, 6)], [(1, 2), (2, 5)]):
+            item.offsets = offsets
+            self.assertIs(get_new_expanded_mm_items([item])[0], item)
+
     def test_missing_grid_falls_back_to_simple_split(self):
         # No grid, but feature dim-0 == num offsets -> simple per-row split.
         item = _bundled_item(grid_key=None, feature_len=2, num_images=2)
