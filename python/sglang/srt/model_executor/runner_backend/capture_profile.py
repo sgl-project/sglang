@@ -16,7 +16,9 @@ from torch.profiler import ProfilerActivity, profile
 
 from sglang.srt.observability.profile_utils import (
     export_cuda_graph_capture_trace,
+    export_torch_profiler_trace,
     graph_capture_profile_dir,
+    resolve_trace_format,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -53,10 +55,13 @@ def create_cuda_capture_profile(options: CaptureProfileOptions):
                     runner_name,
                 )
                 return
-            trace_file = os.path.join(
-                trace_dir, f"{runner_name}_{tag}_rank{rank}.json.gz"
+            trace_file = export_torch_profiler_trace(
+                prof,
+                trace_dir,
+                f"{runner_name}_{tag}_rank{rank}",
+                resolve_trace_format(),
+                chrome_ext=".json.gz",
             )
-            prof.export_chrome_trace(trace_file)
             logger.info(f"Saved trace for {tag} to {trace_file}")
 
         profile_context = profile(

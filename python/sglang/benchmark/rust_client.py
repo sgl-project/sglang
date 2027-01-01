@@ -110,6 +110,7 @@ _UNSUPPORTED_OPTIONS = {
     "profile_steps": None,
     "profile_num_steps": None,
     "profile_by_stage": False,
+    "profile_format": None,
 }
 
 

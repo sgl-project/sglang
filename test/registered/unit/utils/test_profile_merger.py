@@ -10,10 +10,11 @@ import gzip
 import json
 import os
 import shutil
+import tarfile
 import tempfile
 import unittest
 
-from sglang.srt.utils.profile_merger import ProfileMerger
+from sglang.srt.utils.profile_merger import ProfileMerger, validate_pftrace_file
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -261,6 +262,144 @@ class TestProfileMergerEdgeCases(CustomTestCase):
         self.assertIn("[TP00] 83", pids)
         self.assertIn("[TP01-DP00] 84", pids)
         self.assertIn("[TP00-DP01-PP00] 85", pids)
+
+    @staticmethod
+    def _encode_varint(value: int) -> bytes:
+        out = bytearray()
+        while value > 0x7F:
+            out.append((value & 0x7F) | 0x80)
+            value >>= 7
+        out.append(value & 0x7F)
+        return bytes(out)
+
+    @classmethod
+    def _build_pftrace_bytes(
+        cls,
+        *,
+        include_clock_snapshot: bool = True,
+        machine_id: int | None = 0x12345678,
+    ) -> bytes:
+        pkt = bytearray()
+        if machine_id is not None:
+            pkt.extend(cls._encode_varint((98 << 3) | 0))
+            pkt.extend(cls._encode_varint(machine_id))
+        if include_clock_snapshot:
+            # Minimal ClockSnapshot submessage: primary_trace_clock = BOOTTIME (6)
+            clock_snap = cls._encode_varint((2 << 3) | 0) + cls._encode_varint(6)
+            pkt.extend(cls._encode_varint((6 << 3) | 2))
+            pkt.extend(cls._encode_varint(len(clock_snap)))
+            pkt.extend(clock_snap)
+        # Wrap as Trace.packet (field 1, wire type 2)
+        return (
+            cls._encode_varint((1 << 3) | 2) + cls._encode_varint(len(pkt)) + bytes(pkt)
+        )
+
+    def test_validate_pftrace_file(self):
+        valid_path = os.path.join(self.temp_dir, "valid.pftrace")
+        with open(valid_path, "wb") as f:
+            f.write(self._build_pftrace_bytes(machine_id=0xCAFEBABE))
+        self.assertEqual(validate_pftrace_file(valid_path), 0xCAFEBABE)
+
+        no_clock_path = os.path.join(self.temp_dir, "no_clock.pftrace")
+        with open(no_clock_path, "wb") as f:
+            f.write(self._build_pftrace_bytes(include_clock_snapshot=False))
+        with self.assertRaisesRegex(ValueError, "ClockSnapshot"):
+            validate_pftrace_file(no_clock_path)
+
+        no_machine_path = os.path.join(self.temp_dir, "no_machine.pftrace")
+        with open(no_machine_path, "wb") as f:
+            f.write(self._build_pftrace_bytes(machine_id=None))
+        with self.assertRaisesRegex(ValueError, "machine_id"):
+            validate_pftrace_file(no_machine_path)
+
+        zero_machine_path = os.path.join(self.temp_dir, "zero_machine.pftrace")
+        with open(zero_machine_path, "wb") as f:
+            f.write(self._build_pftrace_bytes(machine_id=0))
+        with self.assertRaisesRegex(ValueError, "machine_id"):
+            validate_pftrace_file(zero_machine_path)
+
+    def test_validate_compressed_packets_and_unknown_groups_pftrace(self):
+        import zlib
+
+        inner_trace = self._build_pftrace_bytes(machine_id=0x55AA55AA)
+        cases = [(50, zlib.compress(inner_trace))]
+        try:
+            from compression import zstd as stdlib_zstd  # Python 3.14+
+
+            # TracePacket.zstd_compressed_packets = 133 in trace_packet.proto
+            cases.append((133, stdlib_zstd.compress(inner_trace)))
+        except ImportError:
+            pass
+
+        unknown_group = (
+            self._encode_varint((200 << 3) | 3)
+            + self._encode_varint((1 << 3) | 0)
+            + self._encode_varint(42)
+            + self._encode_varint((200 << 3) | 4)
+        )
+        for field_num, compressed in cases:
+            outer_pkt = (
+                unknown_group
+                + self._encode_varint((field_num << 3) | 2)
+                + self._encode_varint(len(compressed))
+                + compressed
+            )
+            outer_trace = (
+                unknown_group
+                + self._encode_varint((1 << 3) | 2)
+                + self._encode_varint(len(outer_pkt))
+                + outer_pkt
+            )
+            compressed_path = os.path.join(
+                self.temp_dir, f"compressed_{field_num}.pftrace"
+            )
+            with open(compressed_path, "wb") as f:
+                f.write(outer_trace)
+            self.assertEqual(validate_pftrace_file(compressed_path), 0x55AA55AA)
+
+    def test_merge_perfetto_traces_creates_rank_ordered_tar_without_substring_contamination(
+        self,
+    ):
+        prefixed_merger = ProfileMerger(
+            self.temp_dir, self.profile_id, profile_prefix="pref"
+        )
+        files = [
+            (f"pref-{self.profile_id}-TP-1-DP-1.pftrace", 0x2002),
+            (f"pref-{self.profile_id}-TP-0.pftrace", 0x1001),
+            (f"pref-{self.profile_id}-TP-0-DP-1.pftrace", 0x2001),
+            # Substring-overlapping IDs and prefixes that must NOT be ingested:
+            (f"pref-1{self.profile_id}-TP-0.pftrace", 0x9001),
+            (f"pref-{self.profile_id}0-TP-0.pftrace", 0x9002),
+            (f"{self.profile_id}-TP-0.pftrace", 0x9003),
+        ]
+        for filename, machine_id in files:
+            filepath = os.path.join(self.temp_dir, filename)
+            with open(filepath, "wb") as f:
+                f.write(self._build_pftrace_bytes(machine_id=machine_id))
+
+        # Pre-existing Chrome merged file must not shadow get_merge_summary()
+        with gzip.open(prefixed_merger.merged_trace_path, "wt") as f:
+            json.dump({"traceEvents": []}, f)
+
+        merged_tar = prefixed_merger.merge_perfetto_traces()
+        self.assertTrue(merged_tar.endswith(".pftrace.tar"))
+        self.assertTrue(os.path.exists(merged_tar))
+
+        with tarfile.open(merged_tar, "r") as archive:
+            names = [m.name for m in archive.getmembers() if m.isfile()]
+        self.assertEqual(
+            names,
+            [
+                f"pref-{self.profile_id}-TP-0.pftrace",
+                f"pref-{self.profile_id}-TP-0-DP-1.pftrace",
+                f"pref-{self.profile_id}-TP-1-DP-1.pftrace",
+            ],
+        )
+
+        summary = prefixed_merger.get_merge_summary()
+        self.assertEqual(summary["merged_file"], merged_tar)
+        self.assertEqual(summary["total_files"], 3)
+        self.assertEqual(summary["source_files"], names)
 
 
 if __name__ == "__main__":

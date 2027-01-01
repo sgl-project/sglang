@@ -4136,6 +4136,9 @@ impl ::serde::Serialize for StartProfileRequest {
             "detailed_annotations",
             &self.detailed_annotations,
         )?;
+        if let Some(v) = &self.trace_format {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "trace_format", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -4164,6 +4167,7 @@ impl<'de> ::serde::Deserialize<'de> for StartProfileRequest {
                 let mut f_profile_prefix = None;
                 let mut f_profile_stages = None;
                 let mut f_detailed_annotations = None;
+                let mut f_trace_format = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "output_dir" => {
@@ -4245,6 +4249,13 @@ impl<'de> ::serde::Deserialize<'de> for StartProfileRequest {
                             }
                             f_detailed_annotations = Some(map.next_value::<bool>()?);
                         }
+                        "trace_format" => {
+                            if f_trace_format.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("trace_format"));
+                            }
+                            f_trace_format =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -4263,6 +4274,7 @@ impl<'de> ::serde::Deserialize<'de> for StartProfileRequest {
                     profile_prefix: f_profile_prefix.flatten(),
                     profile_stages: f_profile_stages.flatten(),
                     detailed_annotations: f_detailed_annotations.unwrap_or_default(),
+                    trace_format: f_trace_format.flatten(),
                 })
             }
         }
