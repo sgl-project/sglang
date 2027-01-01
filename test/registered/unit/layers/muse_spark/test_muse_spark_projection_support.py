@@ -60,12 +60,21 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         )
         for capability in ((10, 0), (10, 7)):
             self.assertFalse(self.supported(9, capability=capability, pooler=True))
-        # The unpooler keeps SM103 up to MAX_TOKENS and B200 TP8 up to B200_PROJECTION_MAX_TOKENS.
+        # The unpooler covers SM103 (TP4/8/16), SM107 TP8 up to MAX_TOKENS, and B200 TP8 up to B200_PROJECTION_MAX_TOKENS.
         for tp in (4, 8, 16):
             self.comm.world_size = tp
             self.assertTrue(self.supported(gather.MAX_TOKENS, capability=(10, 3)))
             self.assertFalse(self.supported(gather.MAX_TOKENS + 1, capability=(10, 3)))
-            self.assertFalse(self.supported(9, capability=(10, 7)))
+            if tp == 8:
+                for n in (4096, 8192):
+                    self.assertTrue(
+                        self.supported(gather.MAX_TOKENS, n, capability=(10, 7))
+                    )
+                    self.assertFalse(
+                        self.supported(gather.MAX_TOKENS + 1, n, capability=(10, 7))
+                    )
+            else:
+                self.assertFalse(self.supported(9, capability=(10, 7)))
         for tp in (2, 4):
             self.comm.world_size = tp
             self.assertFalse(self.supported(9))
