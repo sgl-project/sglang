@@ -150,6 +150,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_npu,
+    is_sm120,
     logger,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -2788,6 +2789,43 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prewarm_fused_hc()
 
+    def finalize_sm120_fused_router_shared(self) -> int:
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if not (is_cuda() and is_sm120()) or is_batch_invariant_mode_enabled():
+            return 0
+        count = 0
+        sample_weight = None
+        sample_n0 = 0
+        for module in self.modules():
+            if isinstance(module, Qwen2MoeSparseMoeBlock):
+                if module.finalize_fused_router_shared_gate_up():
+                    count += 1
+                    if sample_weight is None:
+                        sample_weight = module._fused_router_shared_weight
+                        sample_n0 = module._fused_router_width
+        if sample_weight is not None:
+            from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
+                sm12x_bf16_gemv_dual,
+                use_sm12x_bf16_gemv_dual,
+            )
+
+            # Precompile the 3 Triton tile buckets outside CUDA graph capture.
+            with torch.inference_mode():
+                for m in (4, 24, 96):
+                    x = torch.zeros(
+                        (m, sample_weight.shape[1]),
+                        device=sample_weight.device,
+                        dtype=sample_weight.dtype,
+                    )
+                    if use_sm12x_bf16_gemv_dual(x, sample_weight, sample_n0):
+                        sm12x_bf16_gemv_dual(x, sample_weight, sample_n0)
+            logger.info(
+                "Enabled SM120 fused router+shared gate_up GEMV for %d MoE layers",
+                count,
+            )
+        return count
+
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
         super().prepare_before_cuda_graph_capture(model_runner)
         if get_disagg().disaggregation_mode == "decode":
@@ -3735,6 +3773,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if precompile_splitk_tactics():
             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
         self.model.prewarm_fused_hc()
+        self.model.finalize_sm120_fused_router_shared()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):

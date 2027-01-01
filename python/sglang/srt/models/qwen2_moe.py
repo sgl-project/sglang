@@ -309,6 +309,14 @@ class Qwen2MoeMLP(nn.Module):
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None
 
+    def forward_from_gate_up(self, gate_up: torch.Tensor) -> torch.Tensor:
+        if can_run_silu_fp4_quant_fusion(self, gate_up):
+            x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
+            return x
+        x = self.act_fn(gate_up)
+        x, _ = self.down_proj(x)
+        return x
+
     def forward(
         self,
         x,
@@ -319,12 +327,7 @@ class Qwen2MoeMLP(nn.Module):
             gate_up = torch.cat((gate, up), dim=-1)
         else:
             gate_up, _ = self.gate_up_proj(x)
-        if can_run_silu_fp4_quant_fusion(self, gate_up):
-            x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
-            return x
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
-        return x
+        return self.forward_from_gate_up(gate_up)
 
 
 def _smallm_router_topk_output(block, hidden_states):
@@ -520,6 +523,109 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
+        self._fused_router_shared_weight: Optional[torch.Tensor] = None
+        self._fused_router_width: int = 0
+
+    def finalize_fused_router_shared_gate_up(self) -> bool:
+        """Pack BF16 router gate and shared_expert.gate_up_proj into one weight.
+
+        Parameters alias the packed tensor so steady-state VRAM overhead is zero
+        and in-place weight updates stay coherent.
+        """
+        if (
+            not _is_cuda
+            or self._fused_router_shared_weight is not None
+            or self.shared_expert is None
+            or self.enable_shared_expert_fusion
+            or self.shared_expert.gate_up_proj is None
+        ):
+            return False
+
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.runtime_context import (
+            get_exec,
+            get_lora,
+            get_model,
+            get_spec,
+            remote_instance_transfer_engine_enabled,
+        )
+
+        model_cfg = get_model()
+        draft_load_format = get_spec().speculative_draft_load_format
+        # Rebinding parameter storage outside load_model_utils would invalidate
+        # R-Fork registered weight regions, zero-copy IPC weights, and
+        # TorchMemorySaver managed weight regions.
+        rebind_unsafe = (
+            get_exec().features.enable_memory_saver
+            or remote_instance_transfer_engine_enabled()
+            or remote_instance_transfer_engine_enabled(draft_load_format)
+            or model_cfg.load_format == "remote_instance"
+            or draft_load_format == "remote_instance"
+            or model_cfg.weight_cache_mode != "off"
+        )
+        if (
+            get_lora().enable_lora
+            or get_lora().lora_paths
+            or rebind_unsafe
+            or is_batch_invariant_mode_enabled()
+        ):
+            return False
+        gate = self.gate
+        gate_up = self.shared_expert.gate_up_proj
+        if not (
+            isinstance(gate.quant_method, UnquantizedLinearMethod)
+            and isinstance(gate_up.quant_method, UnquantizedLinearMethod)
+            and gate.bias is None
+            and gate_up.bias is None
+            and gate.weight.is_cuda
+            and gate_up.weight.is_cuda
+            and gate.weight.device == gate_up.weight.device
+            and gate.weight.ndim == 2
+            and gate_up.weight.ndim == 2
+            and gate.weight.dtype == torch.bfloat16
+            and gate_up.weight.dtype == torch.bfloat16
+            and gate.weight.shape[1] == gate_up.weight.shape[1]
+            and gate.weight.shape[0] > 0
+            and gate_up.weight.shape[0] > 0
+            and gate.weight.shape[0] % 32 == 0
+            and not gate.weight.requires_grad
+            and not gate_up.weight.requires_grad
+        ):
+            return False
+        n0 = gate.weight.shape[0]
+        fused = torch.cat([gate.weight.data, gate_up.weight.data], dim=0).contiguous()
+        gate.weight.data = fused[:n0]
+        gate_up.weight.data = fused[n0:]
+        self._fused_router_shared_weight = fused
+        self._fused_router_width = n0
+        return True
+
+    def _can_use_fused_router_shared_gate_up(self, hidden_states: torch.Tensor) -> bool:
+        fused = self._fused_router_shared_weight
+        if (
+            fused is None
+            or torch.compiler.is_compiling()
+            or self.shared_expert is None
+            or self.shared_expert.gate_up_proj is None
+        ):
+            return False
+        n0 = self._fused_router_width
+        # Guard against out-of-place parameter replacement (e.g. weight reload).
+        expected_shared_ptr = (
+            fused.data_ptr() + n0 * fused.stride(0) * fused.element_size()
+        )
+        if (
+            self.gate.weight.data_ptr() != fused.data_ptr()
+            or self.shared_expert.gate_up_proj.weight.data_ptr() != expected_shared_ptr
+        ):
+            return False
+        from sglang.kernels.ops.gemm.sm12x_bf16_gemv import use_sm12x_bf16_gemv_dual
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        return not is_batch_invariant_mode_enabled() and use_sm12x_bf16_gemv_dual(
+            hidden_states, fused, n0
+        )
 
     def get_moe_weights(self):
         return get_local_expert_weights(self)
@@ -619,40 +725,61 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             router_logits=topk_output.router_logits,
         )
 
+    def _apply_shared_expert_gate(
+        self,
+        hidden_states: torch.Tensor,
+        shared_output: torch.Tensor,
+        apply_gate: bool,
+    ) -> torch.Tensor:
+        if self.shared_expert_gate is not None and apply_gate:
+            if use_intel_amx_backend(self.shared_expert_gate):
+                shared_output = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
+                    hidden_states,
+                    self.shared_expert_gate.weight,
+                    self.shared_expert_gate.bias,
+                    True,
+                    shared_output,
+                )
+            elif _is_hip:
+                from sglang.kernels.ops.elementwise.elementwise import (
+                    sigmoid_gate_mul_broadcast,
+                )
+
+                gate = self.shared_expert_gate(hidden_states)
+                shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
+            elif _is_npu:
+                from sgl_kernel_npu.operators.activation import (
+                    fused_sigmoid_mul_broadcast,
+                )
+
+                gate = self.shared_expert_gate(hidden_states)
+                shared_output = fused_sigmoid_mul_broadcast(shared_output, gate)
+            else:
+                shared_output = (
+                    F.sigmoid(self.shared_expert_gate(hidden_states)) * shared_output
+                )
+        return shared_output
+
+    def _forward_shared_experts_from_gate_up(
+        self,
+        hidden_states: torch.Tensor,
+        shared_gate_up: torch.Tensor,
+        apply_gate: bool = True,
+    ):
+        if self.shared_expert is None:
+            return None
+        shared_output = self.shared_expert.forward_from_gate_up(shared_gate_up)
+        return self._apply_shared_expert_gate(hidden_states, shared_output, apply_gate)
+
     def _forward_shared_experts(
         self, hidden_states: torch.Tensor, apply_gate: bool = True
     ):
         shared_output = None
         if self.shared_expert is not None:
             shared_output = self.shared_expert(hidden_states)
-            if self.shared_expert_gate is not None and apply_gate:
-                if use_intel_amx_backend(self.shared_expert_gate):
-                    shared_output = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
-                        hidden_states,
-                        self.shared_expert_gate.weight,
-                        self.shared_expert_gate.bias,
-                        True,
-                        shared_output,
-                    )
-                elif _is_hip:
-                    from sglang.kernels.ops.elementwise.elementwise import (
-                        sigmoid_gate_mul_broadcast,
-                    )
-
-                    gate = self.shared_expert_gate(hidden_states)
-                    shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
-                elif _is_npu:
-                    from sgl_kernel_npu.operators.activation import (
-                        fused_sigmoid_mul_broadcast,
-                    )
-
-                    gate = self.shared_expert_gate(hidden_states)
-                    shared_output = fused_sigmoid_mul_broadcast(shared_output, gate)
-                else:
-                    shared_output = (
-                        F.sigmoid(self.shared_expert_gate(hidden_states))
-                        * shared_output
-                    )
+            shared_output = self._apply_shared_expert_gate(
+                hidden_states, shared_output, apply_gate
+            )
 
         return shared_output
 
@@ -788,13 +915,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         *,
         defer_finalize: bool = False,
+        router_logits: Optional[torch.Tensor] = None,
     ):
-        if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
+        if (
+            router_logits is None
+            and _use_aiter
+            and self.enable_shared_expert_fusion
+            and not defer_finalize
+        ):
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
-        # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
+        if router_logits is None:
+            # router_logits: (num_tokens, n_experts)
+            router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:
@@ -853,18 +987,41 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             current_stream.wait_stream(self.alt_stream)
             return router_output, shared_output
 
+        router_logits = None
+        shared_gate_up = None
+        if self._can_use_fused_router_shared_gate_up(hidden_states):
+            from sglang.kernels.ops.gemm.sm12x_bf16_gemv import sm12x_bf16_gemv_dual
+
+            router_logits, shared_gate_up = sm12x_bf16_gemv_dual(
+                hidden_states,
+                self._fused_router_shared_weight,
+                self._fused_router_width,
+            )
+
         self.alt_stream.wait_stream(current_stream)
+        if router_logits is not None:
+            router_logits.record_stream(self.alt_stream)
         if self.shared_expert is not None:
             shared_input = (
                 hidden_states.clone()
-                if getattr(
-                    getattr(self.experts, "moe_runner_config", None), "inplace", True
+                if (
+                    (shared_gate_up is None or not use_fused_gate)
+                    and getattr(
+                        getattr(self.experts, "moe_runner_config", None),
+                        "inplace",
+                        True,
+                    )
                 )
                 else hidden_states
             )
-            shared_output = self._forward_shared_experts(
-                shared_input, apply_gate=not use_fused_gate
-            )
+            if shared_gate_up is not None:
+                shared_output = self._forward_shared_experts_from_gate_up(
+                    shared_input, shared_gate_up, apply_gate=not use_fused_gate
+                )
+            else:
+                shared_output = self._forward_shared_experts(
+                    shared_input, apply_gate=not use_fused_gate
+                )
         else:
             shared_output = None
 
@@ -885,7 +1042,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # ===== END TO BE REFACTORED ====
 
         with torch.cuda.stream(self.alt_stream):
-            router_output = self._forward_router_experts(hidden_states)
+            router_output = self._forward_router_experts(
+                hidden_states, router_logits=router_logits
+            )
 
         current_stream.wait_stream(self.alt_stream)
 
@@ -959,16 +1118,39 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 fused_finalize_gate=fused_finalize_gate,
             )
         else:
-            shared_output = self._forward_shared_experts(
-                hidden_states, apply_gate=not use_fused_gate and not defer_finalize
-            )
-            if defer_finalize and shared_output is not None:
-                shared_output = self._gate_shared_output_out_of_place(
-                    hidden_states, shared_output
+            if (
+                not defer_finalize
+                and not fused_finalize_gate
+                and self._can_use_fused_router_shared_gate_up(hidden_states)
+            ):
+                from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
+                    sm12x_bf16_gemv_dual,
                 )
-            final_hidden_states = self._forward_router_experts(
-                hidden_states, defer_finalize=defer_finalize or fused_finalize_gate
-            )
+
+                router_logits, shared_gate_up = sm12x_bf16_gemv_dual(
+                    hidden_states,
+                    self._fused_router_shared_weight,
+                    self._fused_router_width,
+                )
+                shared_output = self._forward_shared_experts_from_gate_up(
+                    hidden_states,
+                    shared_gate_up,
+                    apply_gate=not use_fused_gate,
+                )
+                final_hidden_states = self._forward_router_experts(
+                    hidden_states, router_logits=router_logits
+                )
+            else:
+                shared_output = self._forward_shared_experts(
+                    hidden_states, apply_gate=not use_fused_gate and not defer_finalize
+                )
+                if defer_finalize and shared_output is not None:
+                    shared_output = self._gate_shared_output_out_of_place(
+                        hidden_states, shared_output
+                    )
+                final_hidden_states = self._forward_router_experts(
+                    hidden_states, defer_finalize=defer_finalize or fused_finalize_gate
+                )
 
         if fused_finalize_gate:
             deferred = final_hidden_states

@@ -549,6 +549,12 @@ register_op(
     spec.CUDA_SM12X,
     module="sm12x_bf16_gemv",
 )
+register_op(
+    "gemm.sm12x_bf16_gemv_dual",
+    KernelBackend.TRITON,
+    spec.CUDA_SM12X,
+    module="sm12x_bf16_gemv",
+)
 # gfx950 DeepSeek-V4 attention block-fp8 GEMM variants over aiter (bit-equal to its dispatch).
 for _fn in ("wqkv_a_split_k_partials", "prefill_tile_gemm"):
     register_op(
