@@ -17,6 +17,7 @@ PIPELINES_BY_MODULE = {
     "flux_2_klein": ["Flux2KleinPipeline"],
     "flux_2_nvfp4": ["Flux2NvfpPipeline"],
     "glm_image": ["GlmImagePipeline"],
+    "gr00t_n1d7": ["Gr00tN1d7Pipeline"],
     "helios_pipeline": ["HeliosPipeline", "HeliosPyramidPipeline"],
     "hidream_o1_image": ["HiDreamO1ImagePipeline"],
     "hunyuan3d_pipeline": ["Hunyuan3D2Pipeline"],
