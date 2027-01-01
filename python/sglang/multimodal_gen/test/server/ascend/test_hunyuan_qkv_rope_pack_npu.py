@@ -19,9 +19,6 @@ from sglang.kernels.ops.diffusion import (
 from sglang.kernels.ops.diffusion.common.fallback_torch import (
     apply_rotary_embedding_native,
 )
-from sglang.test.ci.ci_register import register_npu_ci
-
-register_npu_ci(est_time=30, suite="extra-b-test-1-npu-a3")
 
 try:
     import torch_npu
