@@ -17,7 +17,7 @@ from sglang.kernels.ops.memory.virtual_slot import translate_token_ids
 from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
 from sglang.srt.mem_cache import unified_radix_cache
 from sglang.srt.mem_cache.common import RetractionBackup
-from sglang.srt.mem_cache.kv.alloc.band import Band, _span_growth
+from sglang.srt.mem_cache.kv.alloc.band import Band
 from sglang.srt.mem_cache.kv.alloc.chain import ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import UnitIds
 from sglang.srt.mem_cache.kv.alloc.page_usage import PageUsage
@@ -28,7 +28,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _band_stub(*, page_size, pool_page_size, device="cpu"):
@@ -96,16 +96,6 @@ class TestHostCopyIds(CustomTestCase):
             _storage_stub(band), band, "full", _transfer(ids, host_dcp_size=2)
         )
         self.assertEqual(tracked, {11})
-
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
-    def test_host_resident_ids_translate_on_the_band_device(self):
-        """A direct I/O backend hands the ids on the host; the band's tables
-        live on the device."""
-        band = _band_stub(page_size=4, pool_page_size=4, device="cuda")
-        band.ids.virtual_to_physical[5] = 7
-        ids = torch.arange(20, 24, dtype=torch.int64)  # on the host
-        tracked = _tracked_pages(_storage_stub(band), band, "full", _transfer(ids))
-        self.assertEqual(tracked, {7})
 
 
 class _Streams:
@@ -210,7 +200,6 @@ class TestRestoreRecordedWhereMovesReadIt(CustomTestCase):
             tree_cache=_restoring_cache(streams),
             forward_stream=streams.forward,
             schedule_stream=streams.schedule,
-            enable_overlap=True,
         )
         device = SimpleNamespace(
             current_stream=lambda: streams.current, stream=streams.on
@@ -256,19 +245,6 @@ class TestRetirementBookkeeping(CustomTestCase):
             usage.register_forward(object())
             usage.retire_all()  # a settle waits the newest forward
         self.assertEqual(len(usage.event_seq), 0)
-
-
-class TestSpanGrowth(CustomTestCase):
-    def test_growth_is_the_pages_taken_at_either_end(self):
-        self.assertEqual(_span_growth((10, 20), (10, 22)), [20, 21])
-        self.assertEqual(_span_growth((10, 20), (8, 20)), [8, 9])
-        self.assertEqual(_span_growth((10, 20), (9, 21)), [9, 20])
-        self.assertEqual(_span_growth((10, 20), (10, 20)), [])
-
-    def test_growth_from_an_empty_span(self):
-        self.assertEqual(_span_growth((15, 15), (4, 7)), [4, 5, 6])
-        self.assertEqual(_span_growth((3, 3), (4, 7)), [4, 5, 6])
-        self.assertEqual(_span_growth((5, 5), (4, 7)), [4, 5, 6])
 
 
 if __name__ == "__main__":

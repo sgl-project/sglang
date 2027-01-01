@@ -17,6 +17,7 @@ from typing import Any
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.configs.radio import RadioConfig
 from sglang.srt.multimodal.internvl_utils import IMAGENET_MEAN, IMAGENET_STD
@@ -184,3 +185,11 @@ class NemotronH_Omni_Reasoning_V3_Config(NemotronH_Nano_Omni_Reasoning_V3_Config
         # Explicit __init__ prevents PretrainedConfig.__init_subclass__ from
         # replacing the parent's custom __init__ with a dataclass-generated one.
         super().__init__(*args, **kwargs)
+
+
+register_draft_model_arch(
+    "NemotronH_Omni_Reasoning_V3",
+    "NemotronHForCausalLMMTP",
+    single_nextn_layer=True,
+    promote_text_config=True,
+)

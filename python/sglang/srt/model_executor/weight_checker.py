@@ -16,8 +16,13 @@ from sglang.srt.model_executor.weight_checker_comparator import (
     compare_weights,
     select_comparable_weight,
 )
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    NCCL_PARAM_NAMES_DIGEST_KEY,
+    compute_nccl_param_names_digest,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +69,8 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "inv_freq",
     "freqs_cis",
     "expert_mask_gpu",
+    # MRotaryEmbedding's int64 rotary-lane -> position-axis map
+    "axis_map",
 )
 
 
@@ -122,6 +129,7 @@ class WeightChecker:
         )
         self._snapshot_tensors = None
         self._snapshot_arena = None
+        self._nccl_digest_cache: Optional[tuple[int, str]] = None
 
     def handle(
         self,
@@ -148,6 +156,8 @@ class WeightChecker:
             return self._compute_checksum(skip_tensor_list, role=role)
         elif action == "raw_checksum":
             return self._compute_raw_checksum(names, role=role)
+        elif action == NCCL_PARAM_NAMES_DIGEST_KEY:
+            return self._compute_nccl_param_names_digest(role=role)
         else:
             raise Exception(f"Unsupported {action=}")
 
@@ -179,6 +189,7 @@ class WeightChecker:
         }
 
     def _reset_tensors(self, skip_tensor_list: Optional[List[str]] = None):
+        assert_weight_cache_inactive("reset_tensors")
         for name, param in self._model_state():
             # reset must skip exactly what compare skips
             if _is_skip_weight_check(name, param, skip_tensor_list):
@@ -261,6 +272,22 @@ class WeightChecker:
         )
         return info.model_dump()
 
+    def _compute_nccl_param_names_digest(self, *, role: str) -> Dict:
+        model = self._get_model()
+        if not isinstance(model, torch.nn.Module):
+            raise RuntimeError(
+                f"Model on {role} runner does not support NCCL parameter digest."
+            )
+        if self._nccl_digest_cache is None or self._nccl_digest_cache[0] != id(model):
+            digest = compute_nccl_param_names_digest(model)
+            self._nccl_digest_cache = (id(model), digest)
+        checksums = {NCCL_PARAM_NAMES_DIGEST_KEY: self._nccl_digest_cache[1]}
+        return ChecksumInfo(
+            checksums=checksums,
+            per_gpu_checksum=overall_checksum(checksums),
+            parallelism_info=self._parallelism_info(role=role),
+        ).model_dump()
+
     def _parallelism_info(self, *, role: str) -> ParallelismInfo:
         # Read the current WORLD rank because elastic scale-up can change it.
         return ParallelismInfo(
@@ -273,7 +300,14 @@ class WeightChecker:
     def _model_state(self):
         model = self._get_model()
         yield from model.named_parameters()
-        yield from model.named_buffers()
+        ignored_buffers = {
+            module.get_buffer(name)
+            for module in model.modules()
+            for name in getattr(module, "_weight_checker_ignored_buffers", ())
+        }
+        for name, buffer in model.named_buffers():
+            if buffer not in ignored_buffers:
+                yield name, buffer
 
 
 def _hash_tensor(t: torch.Tensor) -> str:

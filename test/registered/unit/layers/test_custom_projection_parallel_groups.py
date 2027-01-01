@@ -260,13 +260,7 @@ class TestCustomProjectionParallelGroups(CustomTestCase):
             ranks=SpawnRanks(world_rank=3),
         )
         execution = Mock()
-        with (
-            parallel_scope(tp_group=execution),
-            patch(
-                "sglang.srt.models.inkling_common.moe.use_inkling_shared_fused_moe",
-                return_value=False,
-            ),
-        ):
+        with parallel_scope(tp_group=execution):
             module = _build_inkling_shared_experts(
                 n_shared_experts=2,
                 shared_expert_sink=True,

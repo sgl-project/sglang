@@ -15,9 +15,10 @@ must match the per-layer entry). GPU-only.
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=5, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 if not torch.cuda.is_available():
     pytest.skip(
@@ -25,6 +26,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 
+import sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode as kda_fold  # noqa: E402
 from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (  # noqa: E402
     commit_kda_replayssm_spec,
     commit_kda_replayssm_spec_all_layers,
@@ -132,6 +134,35 @@ def test_fold_batched_matches_per_layer(
         f"batched fold != per-layer loop; max abs diff "
         f"{(ref - bat).abs().max().item():.3e}"
     )
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="V-major fold is HIP-only")
+def test_hip_fold_matches_k_major_checkpoint_and_snapshot(monkeypatch):
+    """A partial tile must preserve both the intermediate and final state exactly."""
+    r = _rand_rings(num_layers=2, num_slots=3, HV=4, H=2, K=96, V=79, L=4)
+
+    def fold():
+        state = r["temporal"].clone()
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=state,
+            rawv_cache=r["rawv"],
+            rawk_cache=r["rawk"],
+            gk_cache=r["gk"],
+            beta_cache=r["beta"],
+            ssm_state_indices=torch.tensor([1], device=DEV, dtype=torch.int32),
+            accept_lens=torch.tensor([4], device=DEV, dtype=torch.int32),
+            max_cache_len=4,
+            num_k_heads=2,
+            mamba_track_indices=torch.tensor([2], device=DEV, dtype=torch.int32),
+            mamba_steps_to_track=torch.tensor([1], device=DEV, dtype=torch.int32),
+        )
+        return state
+
+    got = fold()
+    monkeypatch.setattr(kda_fold, "_fold_launch_config", lambda: (8, False, 3))
+    ref = fold()
+    assert not torch.equal(ref[:, 2], r["temporal"][:, 2])
+    assert torch.equal(got, ref)
 
 
 if __name__ == "__main__":

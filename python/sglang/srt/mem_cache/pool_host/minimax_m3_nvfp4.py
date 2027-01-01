@@ -15,10 +15,14 @@ import numpy as np
 import torch
 
 from sglang.srt.mem_cache.device_pool_info import PageRowBufferInfo
-from sglang.srt.mem_cache.pool_host.base import HostKVCache, host_memory_budget_bytes
+from sglang.srt.mem_cache.pool_host.base import (
+    HostKVCache,
+    host_memory_preflight,
+)
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
+    make_kernel_ptr_table,
 )
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -84,16 +88,17 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
         self.page_num = anchor_host.page_num
         self.size_per_token = self.get_size_per_token()
 
-        requested_bytes = self.page_num * self.layer_num * self.row_bytes
-        available_bytes = host_memory_budget_bytes(requested_bytes)
-        if requested_bytes > available_bytes:
+        allocation_bytes, available_bytes = host_memory_preflight(
+            self.get_mapping_lengths(), self.allocator, self._transfer_device
+        )
+        if allocation_bytes > available_bytes:
             raise ValueError(
                 "Not enough host memory for MiniMax NVFP4 index cache. "
-                f"Requesting {requested_bytes / 1e9:.2f} GB but only have "
+                f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
         logger.info(
-            f"Allocating {requested_bytes / 1e9:.2f} GB host memory for MiniMax "
+            f"Allocating {allocation_bytes / 1e9:.2f} GB host memory for MiniMax "
             f"NVFP4 index cache (layout={layout})."
         )
 
@@ -115,6 +120,9 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
         self.device_slab = buffer_info.slab
         self.device_num_pages = buffer_info.num_pages
         self.device_slots = buffer_info.num_pages * buffer_info.page_size
+        # The slab's device picks the ALLOC_MEMORY_FUNCS dispatch, so it is the
+        # device the host-memory budget and hugetlb credit key on.
+        self._transfer_device = self.device_slab.device
 
     @property
     def page_bytes(self) -> int:
@@ -164,14 +172,14 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
         device = self.device_rows[0].device
         if not (_is_cuda or _is_hip) or device.type != "cuda" or not self.pin_memory:
             return
-        from sglang.kernels.ops.kvcache.nvfp4_hicache import warmup_page_row_transfer
+        from sglang.kernels.ops.kvcache.page_row import warmup_page_row_transfer
 
         # The kernel IO backend has no fallback; fail at construction, not mid-serving.
         warmup_page_row_transfer()
-        host_table = torch.tensor(
-            [self._host_layer_pages(i).data_ptr() for i in range(self.layer_num)],
-            dtype=torch.uint64,
-            device=device,
+        host_table = make_kernel_ptr_table(
+            [self._host_layer_pages(i) for i in range(self.layer_num)],
+            device,
+            host_memory_registered=self.pin_memory,
         )
         device_table = torch.tensor(
             [rows.data_ptr() for rows in self.device_rows],
@@ -187,7 +195,7 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
         self._host_stride = self._host_layer_pages(0).stride(0)
 
     def _copy_page_rows(self, tables, host_pages, device_pages, *, load):
-        from sglang.kernels.ops.kvcache.nvfp4_hicache import transfer_page_rows
+        from sglang.kernels.ops.kvcache.page_row import transfer_page_rows
 
         transfer_page_rows(
             *tables,
@@ -206,10 +214,14 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
             and host_indices.is_cuda
             and host_indices.device == device_indices.device
         ):
-            from sglang.kernels.ops.kvcache.nvfp4_hicache import prepare_nvfp4_pages
+            from sglang.kernels.ops.kvcache.page_row import prepare_page_ids
 
-            return prepare_nvfp4_pages(
-                host_indices, device_indices, self.size, self.device_slots
+            return prepare_page_ids(
+                host_indices,
+                device_indices,
+                self.size,
+                self.device_slots,
+                page_size=self.page_size,
             )
         if (
             host_indices.ndim != 1

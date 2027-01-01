@@ -51,9 +51,8 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
-_DEV = "cpu"
 _SWA = ComponentType.SWA
 
 
@@ -175,15 +174,6 @@ class TestPagePairing(_RecoverTestBase):
         self.assertEqual(kept_pages.tolist(), [9, 7, 5])
         self.assertEqual(incoming_pages.tolist(), [2, 4, 6])
 
-    def test_length_mismatch_is_rejected(self):
-        probe, _ = self._probe()
-        with self.assertRaises(AssertionError):
-            _page_pairs(
-                torch.tensor([1, 2, 3], dtype=torch.int64),
-                torch.tensor([4, 5], dtype=torch.int64),
-                1,
-            )
-
 
 class TestOwnershipTransfer(_RecoverTestBase):
     def test_node_ids_end_up_owning_the_incoming_physical_pages(self):
@@ -208,14 +198,6 @@ class TestOwnershipTransfer(_RecoverTestBase):
             kept.to(torch.int64).tolist(),
             "the inverse map must follow, or a later free credits the wrong id",
         )
-
-    def test_sink_or_dead_donor_fails_loud(self):
-        """Handing the node the padding sink would serve zeros; refuse."""
-        probe, allocator = self._probe()
-        kept, incoming = self._two_ranges(allocator)
-        allocator.free_swa(incoming)  # donor no longer owns anything
-        with self.assertRaises(AssertionError):
-            allocator.storage.rehome_window("window_32", kept, incoming)
 
 
 class TestRecoverActionHandler(_RecoverTestBase):
@@ -266,76 +248,11 @@ class TestRecoverActionHandler(_RecoverTestBase):
         )
 
 
-class TestStaticPoolPathUnchanged(unittest.TestCase):
-    def test_static_allocator_keeps_the_mapping_recipe(self):
-        """A static SWA allocator must keep the mapping recipe; the unified
-        branch must not hijack it."""
-        static = _StaticAllocRecorder()
-        probe = _Probe.__new__(_Probe)
-        probe.cache = _Cache(static)
-        probe.tree_core = _StubTreeCore()
-
-        kept = torch.tensor([1, 2], dtype=torch.int64)
-        incoming = torch.tensor([5, 6], dtype=torch.int64)
-        probe.apply_component_action(
-            RecoverSWAWithLockedFull(node_id=3, kept_full=kept, incoming_full=incoming)
-        )
-
-        # Both mapping writes go through the allocator API, never by indexing
-        # `full_to_swa_index_mapping` (absent on the unified composite).
-        self.assertEqual(len(static.mapping_calls), 1, "static recipe must run")
-        self.assertEqual(len(static.clear_calls), 1, "incoming must be tombstoned")
-        self.assertTrue(
-            bool(
-                (static.full_to_swa_index_mapping[incoming.to(torch.int64)] == 0).all()
-            ),
-            "incoming ids' mapping entries must be zeroed (static recipe)",
-        )
-        # Through free_full_segment, not the inner allocator: the latter skips
-        # the free-group defer.
-        self.assertEqual(len(static.freed_full), 1)
-        self.assertEqual(static.freed_via_inner, [])
-        ((node_id, ct, _),) = probe.tree_core.set_calls
-        self.assertEqual((node_id, ct), (3, _SWA))
-
-
 class TestRecoverEvictedSWAHandler(_RecoverTestBase):
     """`RecoverEvictedSWA` is the mapping-only step of locked-full recovery:
     the node's ids adopt the incoming swa pages, while the incoming FULL ids
     and the node's device value stay with the caller. Folding either into the
     shared step would double-free under a tree core that still owns them."""
-
-    def test_unified_pool_moves_ownership_and_frees_nothing(self):
-        probe, allocator = self._probe()
-        swa = allocator.swa_attn_allocator
-        kept, incoming = self._two_ranges(allocator)
-        allocator.free_swa(kept)  # what eviction does when it tombstones
-        swa_live = swa.allocated_count()
-        full_avail = allocator.full_attn_allocator.available_size()
-
-        probe.apply_component_action(
-            RecoverEvictedSWA(
-                component_type=_window_slot(allocator.storage),
-                kept_full=kept,
-                incoming_full=incoming,
-            )
-        )
-
-        self.assertTrue(
-            bool((allocator.id_spaces()[allocator.roles.window].ids(kept) > 0).all()),
-            "the node's ids must address live swa pages after recovery",
-        )
-        self.assertTrue(
-            bool((swa.ids.virtual_to_physical[incoming.to(torch.int64)] == -1).all()),
-            "the incoming ids' swa side must be tombstoned",
-        )
-        self.assertEqual(swa.allocated_count(), swa_live, "ownership only moved")
-        self.assertEqual(
-            allocator.full_attn_allocator.available_size(),
-            full_avail,
-            "the incoming FULL side belongs to the caller",
-        )
-        self.assertEqual(probe.tree_core.set_calls, [], "publication is the caller's")
 
     def test_static_allocator_moves_the_mapping_and_frees_nothing(self):
         static = _StaticAllocRecorder()

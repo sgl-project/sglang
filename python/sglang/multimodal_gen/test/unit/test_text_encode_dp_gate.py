@@ -9,6 +9,8 @@ policies. Pure logic, no GPU / distributed init.
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from sglang.multimodal_gen.configs.models.encoders import TextEncoderConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     _get_encoder_data_parallel_group_ranks,
@@ -117,3 +119,9 @@ def test_encoder_dp_groups_are_tp_orthogonal_and_replica_local():
         RankGenerator(tp=2, sp=2, pp=1, cfg=1, dp=2, order="tp-sp-pp-cfg-dp")
     )
     assert ranks == [[0, 2], [1, 3], [4, 6], [5, 7]]
+
+
+def test_rank_generator_reports_incomplete_order():
+    """An incomplete parallel order reports RuntimeError with the partial order."""
+    with pytest.raises(RuntimeError, match=r"haven't specified the order \(tp\)"):
+        RankGenerator(tp=2, sp=2, pp=1, cfg=1, dp=1, order="tp")

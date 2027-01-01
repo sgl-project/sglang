@@ -11,7 +11,9 @@ def batch_scan_width(bs: int) -> int:
     return max(1 << max(bs - 1, 0).bit_length(), _MIN_BATCH_SCAN_WIDTH)
 
 
-@triton.jit(do_not_specialize=["num_pages", "full_page_representatives"])
+@triton.jit(
+    do_not_specialize=["num_pages", "full_page_representatives", "index_stride"]
+)
 def get_and_clear_swa_pages_kernel(
     full_page_representatives,
     mapping,
@@ -19,7 +21,7 @@ def get_and_clear_swa_pages_kernel(
     peers_mapped,
     page_mappings_valid,
     num_pages,
-    index_stride: tl.constexpr,
+    index_stride,
     page_size: tl.constexpr,
     CHECK_PAGE_MAPPINGS: tl.constexpr,
     BLOCK_PAGES: tl.constexpr,
@@ -215,14 +217,24 @@ def alloc_extend_kernel(
 
 
 # Same free_page_ptr alignment rationale as alloc_extend_kernel above.
-@triton.jit(do_not_specialize=["free_page_ptr"])
+@triton.jit(do_not_specialize=["free_page_ptr", "swa_free_page_ptr"])
 def alloc_decode_kernel(
     seq_lens_ptr,
     last_loc_ptr,
     free_page_ptr,
     out_indices,
     page_size: tl.constexpr,
+    swa_free_page_ptr=None,
+    full_to_swa_ptr=None,
+    req_pool_indices_ptr=None,
+    req_to_token_ptr=None,
+    req_to_token_stride=0,
+    FUSED: tl.constexpr = False,
+    HAS_SWA: tl.constexpr = False,
 ):
+    """FUSED: last_loc is read from req_to_token and the new slot is written
+    back to it. HAS_SWA (FUSED only): also allocate the SWA slot and set
+    full_to_swa[out]."""
     pid = tl.program_id(0)
 
     BLOCK_BS: tl.constexpr = 256
@@ -251,9 +263,72 @@ def alloc_decode_kernel(
     sum_num_new_pages = tl.sum(num_new_pages)
     new_page_start_loc = sum_num_new_pages - num_page_start_loc_self
 
-    if num_page_start_loc_self == 0:
-        last_loc = tl.load(last_loc_ptr + pid)
-        tl.store(out_indices + pid, last_loc + 1)
+    if not FUSED:
+        if num_page_start_loc_self == 0:
+            last_loc = tl.load(last_loc_ptr + pid)
+            tl.store(out_indices + pid, last_loc + 1)
+        else:
+            page = tl.load(free_page_ptr + new_page_start_loc)
+            tl.store(out_indices + pid, page * page_size)
     else:
-        page = tl.load(free_page_ptr + new_page_start_loc)
-        tl.store(out_indices + pid, page * page_size)
+        token_row = (
+            req_to_token_ptr
+            + tl.load(req_pool_indices_ptr + pid).to(tl.int64) * req_to_token_stride
+        )
+        if num_page_start_loc_self == 0:
+            last_loc = tl.load(token_row + pre_len - 1).to(tl.int64)
+            out = last_loc + 1
+            if HAS_SWA:
+                swa_out = tl.load(full_to_swa_ptr + last_loc) + 1
+        else:
+            out = tl.load(free_page_ptr + new_page_start_loc) * page_size
+            if HAS_SWA:
+                swa_out = tl.load(swa_free_page_ptr + new_page_start_loc) * page_size
+        tl.store(out_indices + pid, out)
+        tl.store(token_row + pre_len, out.to(tl.int32))
+        if HAS_SWA:
+            tl.store(full_to_swa_ptr + out, swa_out)
+
+
+@triton.jit(do_not_specialize=["bs"])
+def _append_in_page_kernel(
+    table,
+    rows,
+    lengths,
+    out,
+    bs,
+    row_stride,
+    rows_stride,
+    lengths_stride,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < bs
+    row = tl.load(rows + i * rows_stride, mask, 0).to(tl.int64)
+    pos = tl.load(lengths + i * lengths_stride, mask, 0)
+    dst = table + row * row_stride + pos
+    slot = tl.load(dst - 1, mask, 0) + 1
+    tl.store(dst, slot, mask)
+    tl.store(out + i, slot, mask)
+
+
+def append_in_page(
+    table: torch.Tensor, rows: torch.Tensor, lengths: torch.Tensor
+) -> torch.Tensor:
+    """Append one token per row when every old length ends in a partial page."""
+    bs = lengths.numel()
+    out = torch.empty(bs, dtype=torch.int64, device=lengths.device)
+    if bs:
+        block = 128
+        _append_in_page_kernel[(triton.cdiv(bs, block),)](
+            table,
+            rows,
+            lengths,
+            out,
+            bs,
+            table.stride(0),
+            rows.stride(0),
+            lengths.stride(0),
+            block,
+        )
+    return out
