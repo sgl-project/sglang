@@ -67,7 +67,7 @@ class TestRunningWindowPricing(CustomTestCase):
                     shares_prefixes=shares,
                 ).demand()
                 offsets = {"w": 0, "full": 0}
-                pricing.add_window_tokens(
+                pricing.adjust_window_tokens(
                     offsets, decode_estimate_tokens(estimate), {"w": held}
                 )
                 if offsets != dict(expected.window_tokens):

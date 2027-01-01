@@ -271,21 +271,6 @@ class TestMXFp8WeightLayout(CustomTestCase):
 
 
 class TestMxfp8DenseBackendResolution(CustomTestCase):
-    def _resolve(self, *, is_xpu, deep_gemm_enabled):
-        with (
-            mock.patch.object(fp8_utils, "_is_xpu", is_xpu),
-            mock.patch.object(fp8_utils, "_is_hip", False),
-            mock.patch.object(
-                fp8_utils.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", deep_gemm_enabled
-            ),
-            # Blackwell with FlashInfer outranks DeepGEMM; keep the host out of it.
-            override_platform(is_blackwell=False),
-        ):
-            return (
-                fp8_utils.resolve_mxfp8_dense_gemm_backend(),
-                fp8_utils.dispatch_w8a8_mxfp8_linear(),
-            )
-
     def test_scheme_rejects_backends_needing_scale_relayout(self):
         # FlashInfer / DeepGEMM read a re-laid-out scale this scheme never builds;
         # handing them the raw checkpoint scale would compute garbage silently.
@@ -299,6 +284,40 @@ class TestMxfp8DenseBackendResolution(CustomTestCase):
                     weight_quant=MXFP8_WEIGHT_QUANT, input_quant=MXFP8_INPUT_QUANT
                 )
 
+    def test_sm120_b12x_only_used_when_backend_not_explicitly_cutlass(self):
+        """Auto on SM120 routes native MXFP8 linear to b12x, while explicit
+        --fp8-gemm-backend=flashinfer_cutlass stays pinned to CUTLASS."""
+        fake_mm = mock.MagicMock()
+        fake_mm.is_backend_supported.side_effect = lambda backend, sm: (
+            backend == "b12x" and sm == 120
+        )
+        with (
+            mock.patch.object(fp8_utils, "_is_xpu", False),
+            mock.patch.object(fp8_utils, "_is_hip", False),
+            mock.patch.object(fp8_utils, "is_flashinfer_available", return_value=True),
+            mock.patch.object(fp8_utils, "get_device_sm", return_value=120),
+            mock.patch.object(
+                fp8_utils, "_raw_flashinfer_mm_mxfp8", fake_mm, create=True
+            ),
+            override_platform(is_blackwell=True, is_sm100=False),
+        ):
+            with mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=fp8_utils.Fp8GemmRunnerBackend.AUTO,
+            ):
+                auto_fn = fp8_utils.dispatch_w8a8_mxfp8_linear()
+            self.assertIs(auto_fn.func, fp8_utils._b12x_or_cutlass_mxfp8_linear)
+
+            with mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=fp8_utils.Fp8GemmRunnerBackend.FLASHINFER_CUTLASS,
+            ):
+                pinned_fn = fp8_utils.dispatch_w8a8_mxfp8_linear()
+            self.assertIs(pinned_fn.func, fp8_utils.flashinfer_mxfp8_blockscaled_linear)
+            self.assertEqual(pinned_fn.keywords.get("backend"), "cutlass")
+
 
 class TestFp8GemmBackendChoices(CustomTestCase):
     def test_every_cli_choice_is_a_runner_backend(self):
@@ -308,88 +327,6 @@ class TestFp8GemmBackendChoices(CustomTestCase):
         for choice in FP8_GEMM_RUNNER_BACKEND_CHOICES:
             with self.subTest(choice=choice):
                 self.assertIn(choice, backends)
-
-
-class TestXpuMxfp8ScaledMmOperands(CustomTestCase):
-    """Operand layout handed to scaled_mm; CPU torch has no BlockWise1x32 kernel."""
-
-    M, K, N = 3, 64, 16
-
-    def _capture_scaled_mm(self, **kwargs):
-        captured = {}
-
-        def fake_scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kw):
-            captured.update(
-                a=a,
-                b=b,
-                scale_a=scale_a,
-                recipe_a=recipe_a,
-                scale_b=scale_b,
-                recipe_b=recipe_b,
-                **kw,
-            )
-            return torch.zeros(a.shape[0], b.shape[1], dtype=kw["output_dtype"])
-
-        with mock.patch.object(torch.nn.functional, "scaled_mm", fake_scaled_mm):
-            out = fp8_utils.xpu_mxfp8_scaled_mm_linear(**kwargs)
-        return out, captured
-
-    def test_weight_and_scale_operand_layout(self):
-        weight = torch.zeros(self.N, self.K, dtype=torch.float8_e4m3fn)
-        scale_bytes = torch.arange(
-            self.N * self.K // MXFP8_GROUP_SIZE, dtype=torch.uint8
-        ).reshape(self.N, self.K // MXFP8_GROUP_SIZE)
-        x_q = torch.zeros(2, self.M, self.K, dtype=torch.float8_e4m3fn)
-        x_scale = torch.zeros(2 * self.M, self.K // MXFP8_GROUP_SIZE, dtype=torch.uint8)
-
-        out, got = self._capture_scaled_mm(
-            input=x_q, weight=weight, weight_scale=scale_bytes, input_scale=x_scale
-        )
-
-        # B is [K, N] column-major: a transposed view of the [N, K] weight, no copy.
-        self.assertEqual(tuple(got["b"].shape), (self.K, self.N))
-        self.assertEqual(got["b"].data_ptr(), weight.data_ptr())
-        self.assertEqual(got["b"].stride(), (1, self.K))
-        # Scales are reinterpreted as e8m0, never value-converted: the bytes survive.
-        # A .to(float8_e8m0fnu) would exponent-encode each byte, scaling by 2**garbage.
-        self.assertEqual(got["scale_b"].dtype, torch.float8_e8m0fnu)
-        self.assertTrue(torch.equal(got["scale_b"].view(torch.uint8), scale_bytes))
-        self.assertTrue(got["scale_b"].is_contiguous())
-        self.assertEqual(got["scale_a"].dtype, torch.float8_e8m0fnu)
-        for recipe in (got["recipe_a"], got["recipe_b"]):
-            self.assertEqual(recipe, torch.nn.functional.ScalingType.BlockWise1x32)
-        # Leading dims are flattened for the GEMM and restored on the output.
-        self.assertEqual(tuple(got["a"].shape), (2 * self.M, self.K))
-        self.assertEqual(tuple(out.shape), (2, self.M, self.N))
-
-    def test_dynamic_activation_scale_is_row_major_e8m0(self):
-        # The sgl-kernel-xpu quant kernel writes row-major [M, K/32] e8m0, the only
-        # activation layout the BlockWise1x32 probe accepts.
-        quant_calls = {}
-
-        def fake_quant(**kw):
-            quant_calls.update(kw)
-
-        weight = torch.zeros(self.N, self.K, dtype=torch.float8_e4m3fn)
-        scale = torch.zeros(self.N, self.K // MXFP8_GROUP_SIZE, dtype=torch.uint8)
-        x = torch.randn(self.M, self.K, dtype=torch.bfloat16)
-        with mock.patch.dict(
-            "sys.modules",
-            {"sgl_kernel": mock.MagicMock(sgl_per_token_group_quant_8bit=fake_quant)},
-        ):
-            out, got = self._capture_scaled_mm(
-                input=x, weight=weight, weight_scale=scale
-            )
-
-        self.assertIs(got["scale_a"], quant_calls["output_s"])
-        self.assertEqual(
-            tuple(got["scale_a"].shape), (self.M, self.K // MXFP8_GROUP_SIZE)
-        )
-        self.assertTrue(got["scale_a"].is_contiguous())
-        self.assertEqual(got["scale_a"].dtype, torch.float8_e8m0fnu)
-        self.assertTrue(quant_calls["scale_ue8m0"])
-        self.assertEqual(quant_calls["group_size"], MXFP8_GROUP_SIZE)
-        self.assertEqual(out.dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ def test_blocking_pd_with_sgl_router(tmp_path, monkeypatch):
         assert_decode_metrics,
     )
 
+    from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
     from sglang.srt.environ import envs
     from sglang.srt.utils.network import get_free_port
     from sglang.utils import wait_for_http_ready
@@ -42,6 +43,9 @@ def test_blocking_pd_with_sgl_router(tmp_path, monkeypatch):
             ("prefill", ("--tp-size", "2", "--attn-dp-size", "2")),
             ("decode", ()),
         ):
+            if role == "decode":
+                monkeypatch.setenv("SGLANG_TEST_RETRACT", "1")
+                monkeypatch.setenv("SGLANG_TEST_RETRACT_INTERVAL", "16")
             worker = SGLangServingRunner(
                 config_path,
                 tmp_path / role,
@@ -127,3 +131,20 @@ def test_blocking_pd_with_sgl_router(tmp_path, monkeypatch):
                 assert elapsed >= transfer["alpha_us"] * 1e-6 + shared_data_s
             finally:
                 router.terminate()
+
+        # Submit together so the Decode scheduler has a victim to retract
+        # even when the shared Prefill link would serialize their arrivals.
+        response = requests.post(
+            workers[1].base_url + "/generate",
+            json={
+                "input_ids": [[1000] * 64, [1001] * 64],
+                "bootstrap_host": FAKE_BOOTSTRAP_HOST,
+                "bootstrap_room": [100, 101],
+                "sampling_params": {"max_new_tokens": 48, "ignore_eos": True},
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        stats = [row["meta_info"] for row in response.json()]
+        assert [row["completion_tokens"] for row in stats] == [48, 48]
+        assert any(row["num_retractions"] > 0 for row in stats)
