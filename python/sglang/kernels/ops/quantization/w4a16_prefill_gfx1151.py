@@ -16,8 +16,10 @@ Per 128-wide K block (one quantization group):
 - The zero point and the group scale come out of the dot:
   ``acc += s[n] * (x . (128 + q) - 136 * sum_k x)``.
 
-From 256 rows this beats ``w4a16_skinny_gemm`` by 1.12-1.34x on every Qwen3.5/3.8
-projection on gfx1151.
+From 48 rows this beats ``w4a16_skinny_gemm`` on the gfx1151 shapes swept (2x the
+rows of the small-M GEMM, which covers at most 16); from 256 rows it beats the
+skinny GEMM by 1.12-1.34x on every Qwen3.5/3.8 projection on gfx1151. Rows below
+256 use the mid-M launch config picked in ``w4a16_prefill_gemm``.
 """
 
 import torch
@@ -114,7 +116,9 @@ def _w4a16_prefill_kernel(
     )
 
 
-MIN_ROWS = 256
+# Below this many rows the skinny GEMM is faster on the gfx1151 projections swept
+# (M = 17/32); the small-M Gluon GEMM already covers up to 16 rows.
+MIN_ROWS = 48
 
 
 def covered(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> bool:
@@ -127,21 +131,39 @@ def covered(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> bool:
         # the weight operand is built as bf16
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
+        and x.shape[1] % 128 == 0
+        and w.dtype == torch.int32
         and w.shape[1] * 8 == x.shape[1]
         and w.stride(1) == 1
+        and s.dtype == torch.bfloat16
+        and s.is_contiguous()
         and s.shape == (w.shape[0], x.shape[1] // 128)
     )
 
 
+def _mid_m_config(n: int, k: int) -> tuple[int, int, int]:
+    """``(bm, bn, num_warps)`` for ``MIN_ROWS <= m < 256``: the large-M default tiles are
+    too big to fill the CUs at these row counts. Wide projections (lm_head) and
+    down-projection shapes want the larger BN; qkv/o/gate_up want the 32x128 tile."""
+    if n >= 65536 or k >= 2 * n:
+        return 64, 256, 8
+    return 32, 128, 4
+
+
 def w4a16_prefill_gemm(
-    x, w, s, bm=64, bn=256, num_warps=8, num_stages=1, group_m=8, korder=True
+    x, w, s, bm=None, bn=None, num_warps=None, num_stages=1, group_m=8, korder=True
 ):
     """``x @ dequant(w).T`` for prefill rows; group size 128, symmetric. The defaults are
-    the gfx1151 tuning."""
+    the gfx1151 tuning: 64x256 with 8 warps from 256 rows, ``_mid_m_config`` below it."""
     m, k = x.shape
     n, k8 = w.shape
     assert k8 * 8 == k and s.shape == (n, k // 128) and x.is_contiguous()
     assert w.stride(1) == 1
+    if bm is None or bn is None or num_warps is None:
+        d_bm, d_bn, d_nw = (64, 256, 8) if m >= 256 else _mid_m_config(n, k)
+        bm = d_bm if bm is None else bm
+        bn = d_bn if bn is None else bn
+        num_warps = d_nw if num_warps is None else num_warps
     out = torch.empty((m, n), dtype=x.dtype, device=x.device)
     grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
     _w4a16_prefill_kernel[grid](
