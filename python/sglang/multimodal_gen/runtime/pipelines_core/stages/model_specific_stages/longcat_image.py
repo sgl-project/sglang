@@ -294,7 +294,16 @@ class LongCatPromptRewriteStage(PipelineStage):
                 prompt = batch.prompt
                 if isinstance(prompt, str):
                     prompt = [prompt]
-                batch.prompt = self._rewire_prompt(prompt, device)
+                prev_quality = getattr(
+                    self.text_encoder, "_active_request_quality", "lossless"
+                )
+                self.text_encoder._active_request_quality = (
+                    getattr(batch, "quality", None) or "lossless"
+                )
+                try:
+                    batch.prompt = self._rewire_prompt(prompt, device)
+                finally:
+                    self.text_encoder._active_request_quality = prev_quality
 
         # Always set: the CPU generator governs latent noise for seed
         # reproducibility (diffusers randn_tensor generates on CPU then moves
