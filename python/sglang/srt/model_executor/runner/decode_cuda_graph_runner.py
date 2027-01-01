@@ -75,6 +75,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -278,6 +279,20 @@ def _should_record_nolora_graph(model_runner, explicitly_requested=False) -> boo
         and manager.lora_backend.skip_inactive_dense_lora
         and envs.SGLANG_ENABLE_LORA_DUAL_GRAPH.get()
     )
+
+
+def _disable_decode_graph_buffers(attn_backend) -> None:
+    """Mark child Triton backends as non-decode before graph buffer allocation.
+
+    TARGET_VERIFY and DLLM_EXTEND graphs only execute forward_extend, so their
+    CUDA-graph state never reads split-KV or lean decode scratch buffers.
+    """
+    from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+    from sglang.srt.mem_cache.kv.alloc.runner_ids import _window_metadata_builders
+
+    for backend, _ in _window_metadata_builders(attn_backend):
+        if isinstance(backend, TritonAttnBackend):
+            backend.runs_decode = False
 
 
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
@@ -523,6 +538,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.capture_num_tokens is not None
             else self.max_bs * self.captured_req_width
         )
+        if self.capture_forward_mode != ForwardMode.DECODE:
+            _disable_decode_graph_buffers(self.attn_backend)
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
 
         self.seq_len_fill_value = (
@@ -1409,6 +1426,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             forward_batch.global_num_tokens_for_logprob_cpu = [num_tokens] * num_ranks
         return forward_batch, pp_proxy_tensors
 
+    @mark_stage(Stage.GRAPHS)
     def capture(self) -> None:
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (

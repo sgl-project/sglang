@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
+    from sglang.srt.speculative.pp_spec_relay import PPSpecRelayTable
 
 
 _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
@@ -222,6 +223,7 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_spec_relay_table: Optional[PPSpecRelayTable] = None
     _pp_layout_launch_seq: int = 0
     # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
     _pp_prefill_result_async_d2h: bool = False
@@ -1181,6 +1183,9 @@ class SchedulerPPMixin:
             and get_parallel().pp_size > 1
             and not self.spec_algorithm.is_none()
         )
+        self._pp_spec_relay_table = None
+        if self._pp_spec_relay:
+            self._get_pp_spec_relay_table()
         self._pp_prefill_result_async_d2h = (
             envs.SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H.get()
             and get_disagg().disaggregation_mode == "prefill"
@@ -1959,7 +1964,9 @@ class SchedulerPPMixin:
                         merged, dtype=batch.seq_lens_cpu.dtype
                     )
                     batch.seq_lens_sum = int(sum(merged))
-            self._pp_spec_adopt_relayed_tree(batch, fwd_rids, pp_outputs)
+            self._pp_spec_adopt_relayed_tree(
+                batch, fwd_batch, fwd_rids, live_rids, pp_outputs
+            )
             output_result = GenerationBatchResult(
                 logits_output=logits_output,
                 pp_hidden_states_proxy_tensors=None,
@@ -1979,8 +1986,8 @@ class SchedulerPPMixin:
 
         next_token_ids = pp_outputs["next_token_ids"].to(torch.int64)
 
-        # Rebind the last stage's ring proposal as batch.spec_info so the PD result
-        # processor sees the same object on every rank.
+        # Rebuild the last stage's ring proposal onto output_result.next_draft_input
+        # so the PD result processor sees it on every rank.
         next_draft_input = None
         if "draft_topk_p" in pp_outputs.tensors:
             from sglang.srt.speculative.eagle_info import EagleDraftInput
@@ -1994,7 +2001,6 @@ class SchedulerPPMixin:
                 num_tokens_for_logprob_per_req=1,
                 dsa_topk_indices=pp_outputs.tensors.get("draft_dsa_topk_indices"),
             )
-            batch.spec_info = next_draft_input
         elif batch.spec_algorithm.is_dspark():
             from sglang.srt.speculative.dspark_components.dspark_draft import (
                 make_next_draft_input,
@@ -2004,7 +2010,6 @@ class SchedulerPPMixin:
                 bonus_tokens=next_token_ids,
                 new_seq_lens=batch.seq_lens,
             )
-            batch.spec_info = next_draft_input
         elif batch.spec_algorithm.is_dflash():
             from sglang.srt.speculative.draft_worker_common import (
                 make_draft_input_v2,
@@ -2014,53 +2019,36 @@ class SchedulerPPMixin:
                 bonus_tokens=next_token_ids,
                 new_seq_lens=batch.seq_lens,
             )
-            batch.spec_info = next_draft_input
 
         if self._pp_spec_relay:
             # Gated single-instance PP+spec: the sampled first token roots
             # round 1's tree. Only the chunk that finishes the prompt samples
-            # a real token; a middle chunk's next_token_ids is a placeholder
-            # no consumer reads, and storing it would seed the next verify
-            # round with a token the model never emitted. The decode rounds
-            # relay their own state, so the future_map stash is skipped.
+            # a real token; a middle chunk's next_token_ids is a placeholder.
             if batch.contains_last_prefill_chunk:
-                from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
-
                 fwd_batch = (
                     mb_metadata.fwd_batch
                     if mb_metadata.fwd_batch is not None
                     else batch
                 )
-                self._pp_spec_set_relay(
-                    batch,
-                    PPSpecRelayInput.degenerate(
-                        rids=[req.rid for req in fwd_batch.reqs],
-                        bonus_tokens=next_token_ids,
-                        num_draft_tokens=get_spec().speculative_num_draft_tokens,
-                    ),
-                )
+                live_indices, keep = self._pp_spec_live_fwd_rows(batch, fwd_batch)
+                if live_indices is not None:
+                    bonus = next_token_ids if keep is None else next_token_ids[keep]
+                    self._get_pp_spec_relay_table().stash_degenerate(
+                        live_indices, bonus
+                    )
         else:
             # PP rank 0 also relays into output_tokens_buf so the next iter's
             # resolve_forward_inputs finds these tokens for the decode portion
             # of mixed-chunk batches (which gather via mix_running_indices).
+            payload = (
+                RelayPayload.from_draft_input(next_draft_input)
+                if next_draft_input is not None
+                else RelayPayload(bonus_tokens=next_token_ids)
+            )
             self.future_map.stash(
                 batch.req_pool_indices,
-                RelayPayload(
-                    bonus_tokens=next_token_ids,
-                    topk_p=(
-                        None if next_draft_input is None else next_draft_input.topk_p
-                    ),
-                    topk_index=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.topk_index
-                    ),
-                    hidden_states=(
-                        None
-                        if next_draft_input is None
-                        else next_draft_input.hidden_states
-                    ),
-                ),
+                payload,
+                indices_cpu=batch.req_pool_indices_cpu,
             )
         batch.input_ids = None
         output_result = GenerationBatchResult(
@@ -2153,93 +2141,92 @@ class SchedulerPPMixin:
                 self.token_to_kv_pool_allocator,
             )
 
+    def _get_pp_spec_relay_table(self: Scheduler):
+        if self._pp_spec_relay_table is None:
+            from sglang.srt.speculative.pp_spec_relay import PPSpecRelayTable
+
+            spec = get_spec()
+            self._pp_spec_relay_table = PPSpecRelayTable(
+                req_pool_size=self.req_to_token_pool.req_to_token.shape[0],
+                num_draft_tokens=spec.speculative_num_draft_tokens,
+                num_steps=spec.speculative_num_steps,
+                topk=spec.speculative_eagle_topk,
+                device=self.device,
+            )
+        return self._pp_spec_relay_table
+
+    @staticmethod
+    def _pp_spec_live_fwd_rows(
+        batch: ScheduleBatch,
+        fwd_batch: ScheduleBatch,
+        fwd_rids: Optional[List[str]] = None,
+        live_rids: Optional[List[str]] = None,
+    ) -> Tuple[Optional[torch.Tensor], Optional[List[int]]]:
+        # Match (slot, rid) so an in-flight return never overwrites a recycled slot.
+        if fwd_rids is None:
+            fwd_rids = [req.rid for req in fwd_batch.reqs]
+        if live_rids is None:
+            live_rids = [req.rid for req in batch.reqs]
+        if not fwd_rids or not live_rids:
+            return None, None
+        if live_rids == fwd_rids:
+            return fwd_batch.req_pool_indices, None
+        live_slot_rids = {
+            (int(slot), rid)
+            for slot, rid in zip(batch.req_pool_indices_cpu.tolist(), live_rids)
+        }
+        keep = [
+            i
+            for i, (slot, rid) in enumerate(
+                zip(fwd_batch.req_pool_indices_cpu.tolist(), fwd_rids)
+            )
+            if (int(slot), rid) in live_slot_rids
+        ]
+        if not keep:
+            return None, None
+        return fwd_batch.req_pool_indices[keep], keep
+
     def _pp_spec_adopt_relayed_tree(
         self: Scheduler,
         batch: ScheduleBatch,
+        fwd_batch: ScheduleBatch,
         fwd_rids: List[str],
+        live_rids: List[str],
         pp_outputs: PPProxyTensors,
     ) -> None:
-        """Fold the tree the last stage drafted into the live batch.
-
-        The relayed rows are labelled with the composition that ran the
-        forward; the live microbatch may have been recomposed since, so they
-        are folded in by rid rather than by position."""
-        from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
-
+        live_indices, keep = self._pp_spec_live_fwd_rows(
+            batch, fwd_batch, fwd_rids, live_rids
+        )
+        if live_indices is None:
+            return
+        table = self._get_pp_spec_relay_table()
         num_draft_tokens = get_spec().speculative_num_draft_tokens
         chain = pp_outputs.tensors.get("spec_next_chain")
         if chain is None:
-            # The last stage verified but skipped drafting (num_steps == 0
-            # keeps draft KV warm without proposing). The bonus token it
-            # sampled must still become the next round's root: keeping the
-            # old row would re-verify a token that was already accepted.
-            relayed = PPSpecRelayInput.degenerate(
-                rids=fwd_rids,
-                bonus_tokens=pp_outputs["spec_bonus_tokens"],
-                num_draft_tokens=num_draft_tokens,
-            )
-        else:
-            relayed = PPSpecRelayInput(
-                rids=fwd_rids,
-                tokens=chain.to(torch.int64).reshape(len(fwd_rids), num_draft_tokens),
-                parents=pp_outputs.tensors.get("spec_next_parents"),
-                top_scores=pp_outputs.tensors.get("spec_next_top_scores"),
-            )
-        self._pp_spec_set_relay(batch, relayed)
-
-    def _pp_spec_set_relay(self: Scheduler, batch: ScheduleBatch, relayed) -> None:
-        """Attach rows labelled with the forward-time composition to the live
-        batch: fold them into what the requests already carry, or relabel them
-        into the live order when the batch carries nothing yet."""
-        from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
-
-        if isinstance(batch.spec_info, PPSpecRelayInput):
-            batch.spec_info.adopt(relayed)
+            # num_steps == 0: verify ran without drafting; root next round on bonus.
+            bonus = pp_outputs["spec_bonus_tokens"]
+            if keep is not None:
+                bonus = bonus[keep]
+            table.stash_degenerate(live_indices, bonus)
             return
-        live_rids = [req.rid for req in batch.reqs]
-        batch.spec_info = (
-            relayed if live_rids == relayed.rids else relayed.reindex(live_rids)
-        )
-
-    def _pp_spec_chain_topology(
-        self: Scheduler, bs: int, device: str
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Build valid fallback topology using the tree kernel's row strides.
-
-        A not-yet-drafted row still uses the configured topk and token count.
-        Consecutive selected indices and earlier parents give an acyclic tree;
-        topk=1 reduces to a chain. Single-step drafts need no parent entries.
-        """
-        spec = get_spec()
-        num_steps = spec.speculative_num_steps
-        parent_width = (
-            spec.speculative_eagle_topk * (num_steps - 1) + 1 if num_steps > 1 else 0
-        )
-        parent_list = torch.arange(
-            -1, parent_width - 1, dtype=torch.long, device=device
-        ).repeat(bs, 1)
-        top_scores_index = torch.arange(
-            spec.speculative_num_draft_tokens - 1, dtype=torch.long, device=device
-        ).repeat(bs, 1)
-        return parent_list, top_scores_index
+        tokens = chain.to(torch.int64).reshape(len(fwd_rids), num_draft_tokens)
+        parents = pp_outputs.tensors.get("spec_next_parents")
+        top_scores = pp_outputs.tensors.get("spec_next_top_scores")
+        if keep is not None:
+            tokens = tokens[keep]
+            if parents is not None:
+                parents = parents[keep]
+            if top_scores is not None:
+                top_scores = top_scores[keep]
+        table.stash_tree(live_indices, tokens, parents, top_scores)
 
     def _pp_spec_rebuild_verify_input(self: Scheduler, batch: ScheduleBatch) -> None:
-        """Rebuild batch.spec_info (EagleVerifyInput) from relayed per-request
-        state, without a draft model.
-
-        Runs on every stage, including the last one, so all stages verify the
-        exact same tree. The tokens and the topology both come from the last
-        stage's tail draft; a request that has not been drafted for yet (its
-        first decode after prefill) carries a degenerate row -- bonus token
-        plus zero drafts over a chain topology -- whose drafts simply get
-        rejected, costing acceptance rate, not correctness."""
         from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
         from sglang.srt.speculative.eagle_info import EagleVerifyInput
         from sglang.srt.speculative.eagle_utils import (
             build_tree_kernel_efficient,
             default_tree_mask_mode,
         )
-        from sglang.srt.speculative.pp_spec_relay import PPSpecRelayInput
 
         spec = get_spec()
         steps = spec.speculative_num_steps
@@ -2256,27 +2243,9 @@ class SchedulerPPMixin:
             )
             return
 
-        relay: PPSpecRelayInput = batch.spec_info
-        # The rows track the batch through filter / merge, but a recomposition
-        # that bypasses those hooks would leave them labelled for a different
-        # order, and the rebuild reads them positionally. Relabel rather than
-        # hand the verify kernel another request's bonus token.
-        live_rids = [req.rid for req in batch.reqs]
-        if relay.rids != live_rids:
-            relay = relay.reindex(live_rids)
-            batch.spec_info = relay
-        tree_rows = relay.tokens.to(device=device, dtype=torch.int64)
-        bonus_tokens = tree_rows[:, 0].contiguous()
-        draft_tokens = tree_rows[:, 1:].contiguous()
-        # Topology as drafted on the last stage. It is data-dependent once
-        # topk > 1, so it rides the relay rather than being re-derived here;
-        # requests that have not been drafted for yet fall back to the chain
-        # constants, and their zero drafts get rejected either way.
-        parent_list, top_scores_index = relay.topology(
-            fallback=lambda: self._pp_spec_chain_topology(bs, device)
+        bonus_tokens, draft_tokens, parent_list, top_scores_index = (
+            self._get_pp_spec_relay_table().gather(batch.req_pool_indices)
         )
-        parent_list = parent_list.to(device=device, dtype=torch.long)
-        top_scores_index = top_scores_index.to(device=device, dtype=torch.long)
 
         # Mask selection mirrors the last stage's draft() tail
         # (build_eagle_verify_input) so every stage builds the same mask.

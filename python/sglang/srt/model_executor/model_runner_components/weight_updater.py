@@ -22,6 +22,7 @@ from typing import (
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ShardedStateLoader,
@@ -221,6 +222,7 @@ class WeightUpdater:
         return _unsupported_derived_weight_cache_error(self.get_model())
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
@@ -436,6 +438,7 @@ class WeightUpdater:
         return bucket.reconstruct_tensors()
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def begin_weight_update(self: WeightUpdater) -> None:
         model = self.get_model()
         DefaultModelLoader.restore_weights_before_loading(
@@ -446,6 +449,7 @@ class WeightUpdater:
         _discard_pending_weight_halves(model)
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
         model = self.get_model()
@@ -458,6 +462,7 @@ class WeightUpdater:
         return err
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
     ) -> Tuple[bool, str]:
@@ -479,6 +484,7 @@ class WeightUpdater:
         return True, "Succeeded to update parameter online."
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def update_weights_from_tensor(
         self: WeightUpdater,
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
@@ -568,6 +574,7 @@ class WeightUpdater:
         return True, "Success"
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
         assert_weight_cache_inactive("update_weights_from_ipc")

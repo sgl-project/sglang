@@ -762,6 +762,7 @@ class Envs:
     # ===================================================================
     # PD prefill: bootstrap-queued requests each refresh also touches; 0 skips them.
     SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX = EnvInt(512)
+    SGLANG_WAITING_QUEUE_PREFIX_MATCH_MAX = EnvInt(128)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
@@ -1273,6 +1274,9 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
+    # Run QSA sparse decode with an FP8 KV cache on the gfx950 Gluon kernel instead of
+    # FlyDSL. Output can differ from FlyDSL by bf16 rounding.
+    SGLANG_ROCM_GFX950_QSA_ATTN = EnvBool(False)
     SGLANG_USE_AITER_AG = EnvBool(True)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
@@ -1313,6 +1317,14 @@ class Envs:
     # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
     # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
     SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT = EnvBool(False)
+    # GLM-5.x (E=288, top-8, aiter MoE runner, gfx950): for 1..128 rows one launch runs the router
+    # GEMV, top-k, this EP rank's aiter MoE sort, the stage1 FP8 quant and the output zeroing
+    # (kernels/ops/moe/glm_moe_front_gfx950/), in place of 7 launches. Routing is bit-equal.
+    SGLANG_HIP_GLM5_MOE_FRONT = EnvBool(False)
+    # GLM-5.x under EP > 1 (aiter runner, no a2a): fuse the shared expert as one extra local expert
+    # per EP rank, each token's shared slot striped onto rank (row % ep_size) as id 288 + rank,
+    # instead of the TP-sharded shared MLP and its add (+1 expert of weights per rank).
+    SGLANG_HIP_GLM5_SHARED_EP_FUSION = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1410,6 +1422,9 @@ class Envs:
     SGLANG_ROCM_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_ROCM_SMALLM_MOE = EnvBool(True)
     SGLANG_ROCM_SMALLM_FP8_BS = EnvBool(True)
+    # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
+    # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)
+    SGLANG_ROCM_SPARSE_MLA_KV_WINDOW = EnvBool(True)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
@@ -1743,6 +1758,10 @@ class Envs:
     # gfx950 MLA decode stage-1: pick the launch geometry and split count per batch.
     # Reorders the fp32 accumulation, so off by default.
     SGLANG_MLA_DECODE_TUNE = EnvBool(False)
+    # gfx950 BF16 GQA decode with FP fusion, 64 Q / 4 KV heads, width 128,
+    # page size 1, 16 split slots and batch 1/2/3/4/8. Tuned for long prompts.
+    # Also applies to short contexts of this shape, where it can be slower.
+    SGLANG_TRITON_GQA_DECODE_TUNE = EnvBool(False)
     # Native FP8 prefill for exact gfx950 Kimi-K3 zero-prefix and absorbed
     # cached-prefix shapes. Validated at 98% GSM8K accuracy.
     SGLANG_TRITON_FP8_PREFILL_ATTN = EnvBool(True)
@@ -1787,6 +1806,10 @@ class Envs:
     # Consume MXFP4 weights and MMA scales directly; mutually exclusive with the
     # Marlin/VALU mode above.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
+    # Select FP8 activations for SAIL MegaMoE; mutually exclusive with W4A16.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # Overlap the shared expert with routed experts for eligible Qwen verification batches.
+    SGLANG_SAIL_QWEN_MEGAMOE_OVERLAP = EnvBool(True)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
@@ -2622,6 +2645,12 @@ class Envs:
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
+    # ROCm gfx95 AITER MoE with expert parallelism, 33 to 512 rows: the EP combine
+    # all-reduces the bf16 rows on the group's custom all-reduce (FP32 sums, one
+    # rounding) instead of casting to FP32 for an FP32 all-reduce. Where the group
+    # has no custom all-reduce that takes the rows it logs once and keeps the FP32
+    # all-reduce.
+    SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)

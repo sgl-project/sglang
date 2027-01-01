@@ -39,6 +39,7 @@ from sglang.srt.parser.deepseek_recipe_renderer import (
     loaded_tools,
     parse_effort_budget,
 )
+from sglang.srt.parser.jinja_template_utils import fold_thinking_parts
 from sglang.srt.runtime_context import get_serving
 
 if TYPE_CHECKING:
@@ -135,7 +136,7 @@ class DeepSeekRecipeChatEncodingAdapter:
     ) -> list[int]:
         # The wire request: the handler's message dumps carry None for unset fields.
         wire = request.model_dump(exclude_unset=True, by_alias=True, mode="json")
-        wire_messages = _null_content_as_empty(wire["messages"])
+        wire_messages = _normalize_messages(wire["messages"])
         continue_final = request.continue_final_message
         task_prefix = None
         last = _trailing_assistant_turn(wire_messages)
@@ -441,20 +442,17 @@ class DeepSeekRecipeChatEncodingAdapter:
     def _parse_start(self, request: ChatCompletionRequest, *, thinking: bool) -> Any:
         """recipe's ThinkingInitialStage for the output of `request`, None when the
         output is answer only."""
-        continued = (
-            _trailing_assistant_turn(
-                _null_content_as_empty(
-                    [
-                        message.model_dump(
-                            exclude_unset=True, by_alias=True, mode="json"
-                        )
-                        for message in request.messages[-1:]
-                    ]
-                )
+        continued = None
+        if request.continue_final_message and request.messages[-1].role == "assistant":
+            [last] = _normalize_messages(
+                [
+                    request.messages[-1].model_dump(
+                        exclude_unset=True, by_alias=True, mode="json"
+                    )
+                ]
             )
-            if request.continue_final_message
-            else None
-        )
+            # Any content type: recipe continues a list as it does a string.
+            continued = {key: last[key] for key in last if key != "tool_calls"}
         return self.deepseek_recipe.parse_start(
             thinking=thinking, task=request.task, continued=continued
         )
@@ -552,10 +550,15 @@ class DeepSeekRecipeResponsesStream:
         return delta.reasoning, delta.content, _tool_call_items(delta.tool_calls)
 
 
-def _null_content_as_empty(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """As `_process_messages` renders them: a null content is ""."""
+def _normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """As `_process_messages` renders them: a null content is "", and thinking parts,
+    which recipe rejects, are the turn's reasoning_content."""
     return [
-        message if message.get("content") is not None else {**message, "content": ""}
+        fold_thinking_parts(
+            message
+            if message.get("content") is not None
+            else {**message, "content": ""}
+        )
         for message in messages
     ]
 

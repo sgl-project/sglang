@@ -32,6 +32,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows,
 )
+from sglang.multimodal_gen.runtime.models.dits import magi2_npu
 from sglang.multimodal_gen.runtime.utils.device_errors import FatalDistributedForward
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -509,23 +510,38 @@ class Magi2MultiHeadRouter(nn.Module):
         num_tokens = tokens.shape[0]
         heads, experts = self.num_heads, self.num_experts
 
-        with torch.amp.autocast(tokens.device.type, enabled=False):
-            per_head = tokens.float().transpose(0, 1)
-            gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
-            logits = torch.bmm(per_head, gate.float())
+        routed = None
+        if (
+            magi2_npu.is_npu_tensor(tokens)
+            and (self.head_dim, experts, self.top_k) == (512, 256, 8)
+            and self.score_func == "sigmoid"
+            and request_allows("high")
+        ):
+            routed = magi2_npu.try_mhmoe_route(self, tokens)
+        if routed is not None:
+            topk_ids, topk_weights = routed
+        else:
+            with torch.amp.autocast(tokens.device.type, enabled=False):
+                per_head = tokens.float().transpose(0, 1)
+                gate = self.gate.view(heads, experts, self.head_dim).transpose(1, 2)
+                logits = torch.bmm(per_head, gate.float())
 
-        scores = (
-            F.softmax(logits, dim=-1)
-            if self.score_func == "softmax"
-            else logits.sigmoid()
-        )
+            scores = (
+                F.softmax(logits, dim=-1)
+                if self.score_func == "softmax"
+                else logits.sigmoid()
+            )
 
-        biased = scores + self.expert_bias.view(heads, 1, experts)
-        topk_ids = torch.topk(biased, k=self.top_k, dim=-1, sorted=self.sorted_topk)[1]
-        topk_weights = scores.gather(-1, topk_ids)
-        if self.route_norm and self.top_k > 1:
-            topk_weights = F.normalize(topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS)
-        topk_weights = topk_weights * self.route_scale
+            biased = scores + self.expert_bias.view(heads, 1, experts)
+            topk_ids = torch.topk(
+                biased, k=self.top_k, dim=-1, sorted=self.sorted_topk
+            )[1]
+            topk_weights = scores.gather(-1, topk_ids)
+            if self.route_norm and self.top_k > 1:
+                topk_weights = F.normalize(
+                    topk_weights, p=1, dim=-1, eps=ROUTE_NORM_EPS
+                )
+            topk_weights = topk_weights * self.route_scale
 
         head_offset = (
             torch.arange(heads, device=tokens.device, dtype=topk_ids.dtype) * experts
@@ -949,16 +965,13 @@ class Magi2MultiHeadExperts(nn.Module):
         w2: torch.Tensor,
         num_experts: int,
     ) -> torch.Tensor:
-        if tokens.device.type == "npu":
+        if magi2_npu.is_npu_tensor(tokens):
             from sglang.kernels.ops.diffusion import npu_grouped_experts
             from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
                 swiglu7_interleaved,
             )
-            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                try_mhmoe,
-            )
 
-            result = try_mhmoe(tokens, topk_ids, topk_weights, w13, w2)
+            result = magi2_npu.try_mhmoe(tokens, topk_ids, topk_weights, w13, w2)
             if result is not None:
                 return result
             logger.info_once("[magi2] BF16 grouped NPU experts active")
@@ -1081,11 +1094,12 @@ class Magi2MultiHeadExperts(nn.Module):
         # Explicit online MX conversion has already released the BF16 tables.
         if self._npu_srt_moe is not None:
             return self._npu_srt_moe(tokens, topk_ids, topk_weights)
+        on_npu = magi2_npu.is_npu_tensor(tokens)
         if self.fp32_combine and not (
-            (tokens.is_cuda or tokens.device.type == "npu") and request_allows("high")
+            (tokens.is_cuda or on_npu) and request_allows("high")
         ):
             return self._unfused(tokens, topk_ids, topk_weights)
-        heads_per_call = 1 if tokens.device.type == "npu" else self.heads_per_call
+        heads_per_call = 1 if on_npu else self.heads_per_call
         if self.num_heads <= heads_per_call:
             return self._run_heads(
                 tokens,
@@ -1632,7 +1646,7 @@ class Magi2MultiHeadMoE(nn.Module):
             )
 
         self.direct_ep8 = None
-        self.npu_shared_overlap = envs.SGLANG_MAGI2_SHARED_EXPERT_OVERLAP
+        self.npu_shared_overlap = False
         self.ep_group = ep_group
         self.ep_size = 1 if ep_group is None else dist.get_world_size(ep_group)
         self.ep_rank = 0 if ep_group is None else dist.get_rank(ep_group)
@@ -1789,7 +1803,8 @@ class Magi2MultiHeadMoE(nn.Module):
         """
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
-        if hidden_states.device.type == "npu":
+        on_npu = magi2_npu.is_npu_tensor(hidden_states)
+        if on_npu:
             # Each rank receives up to EP times this many rows.
             npu_chunk = max(1, _NPU_MAX_OWNED_ROWS // self.ep_size)
             chunk_size = npu_chunk if chunk_size is None else min(chunk_size, npu_chunk)
@@ -1884,7 +1899,7 @@ class Magi2MultiHeadMoE(nn.Module):
                     )
 
         if (
-            hidden_states.device.type == "npu"
+            on_npu
             and self.npu_shared_overlap
             and gather_beside is not None
             and scatter_beside is not None
