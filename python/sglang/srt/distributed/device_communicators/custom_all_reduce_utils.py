@@ -463,9 +463,15 @@ def gather_physical_device_ids(
     group: torch.distributed.ProcessGroup, device: torch.device
 ) -> List[int]:
     """Every rank's physical GPU index (before CUDA_VISIBLE_DEVICES), gathered
-    over a CPU group."""
+    over a CPU group; -1 marks a rank whose local resolution failed."""
     world_size = dist.get_world_size(group=group)
-    physical_device_id = resolve_physical_device_index(device)
+    # Resolve before the collective on every rank: a rank-local failure must
+    # not skip dist.all_gather and desync the group.
+    try:
+        physical_device_id = resolve_physical_device_index(device)
+    except Exception:
+        logger.exception("Failed to resolve physical GPU index for %s", device)
+        physical_device_id = -1
     tensor = torch.tensor([physical_device_id], dtype=torch.int, device="cpu")
     gather_list = [
         torch.tensor([0], dtype=torch.int, device="cpu") for _ in range(world_size)
@@ -483,7 +489,10 @@ def in_one_nvlink_domain(
     world_size = dist.get_world_size(group=group)
     if not all(in_the_same_node_as(group, source_rank=0)):
         return is_one_nvlink_clique(group, device)
-    return is_full_nvlink(gather_physical_device_ids(group, device), world_size)
+    phys_ids = gather_physical_device_ids(group, device)
+    if any(pid < 0 for pid in phys_ids):
+        return False
+    return is_full_nvlink(phys_ids, world_size)
 
 
 def can_use_custom_all_reduce_with_nvlink(
