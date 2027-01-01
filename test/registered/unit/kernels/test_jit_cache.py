@@ -548,6 +548,16 @@ def test_depfile_parsing_handles_continuations_and_escaped_spaces():
     ]
 
 
+def test_depfile_parsing_unescapes_hash_and_dollar():
+    """A depfile path containing # or $ must be recorded with its literal spelling."""
+    text = "x.o: /a/b\\#c.h /a/d$$e.h /ok.h\n"
+    assert ninja._parse_depfile(text) == [
+        "/a/b#c.h",
+        "/a/d$e.h",
+        "/ok.h",
+    ]
+
+
 # --------------------------------------------------------------------------
 # Layout
 # --------------------------------------------------------------------------

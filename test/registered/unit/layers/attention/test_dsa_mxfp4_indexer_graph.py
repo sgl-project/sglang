@@ -98,9 +98,7 @@ class TestDSAMXFP4IndexerGraph(CustomTestCase):
             mock.patch.object(
                 topk.DSATopKBackend, "should_use_topk_v2", return_value=False
             ),
-            mock.patch.object(
-                torch.ops.sgl_kernel, "fast_topk", create=True
-            ) as kernel,
+            mock.patch.object(torch.ops.sgl_kernel, "fast_topk", create=True) as kernel,
         ):
             result = topk.DSATopKBackend.SGL_KERNEL.topk_func(
                 logits, lengths, 2048, out=out

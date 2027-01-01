@@ -98,7 +98,9 @@ class TestGLM53MXFP4HipPlan(CustomTestCase):
                         *fixtures, out=out, softmax_scale=0.1, role=role
                     )
                 expected = hip.select_glm53_mxfp4_hip_plan(1000, 1024, role)
-                self.assertEqual(launches, [(expected, role)] * (2 if heads == 32 else 1))
+                self.assertEqual(
+                    launches, [(expected, role)] * (2 if heads == 32 else 1)
+                )
 
     def test_workspace_is_shared_per_device(self):
         self.assertIs(

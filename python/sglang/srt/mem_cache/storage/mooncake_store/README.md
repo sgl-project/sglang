@@ -65,6 +65,19 @@ until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
 
+### Grouping layer reads
+
+In `--unified-cache-external-linker-config`, `linker_load_layer_group` accepts
+a fixed width (default `8`) or a nonempty list of positive integers for
+layer-wise loads. The same schedule applies to memory and SSD reads. Smaller
+early groups can unblock the forward pass sooner. Larger later groups can
+reduce repeated file reads. Measure both layer waits and throughput on your
+workload.
+
+For example, `"linker_load_layer_group":[4,8,12]` on a 36-layer PP stage reads
+groups of 4, 8, 12 and 12 layers. Each stage repeats the last width as needed
+and clips the final group.
+
 ### Staged loads
 
 Each load reads every page object's layers as separate ranges, one transfer per
@@ -118,8 +131,15 @@ share the cache across attention-TP and PP splits when they set the same
 that every local shard tiles the shared chunk grid. The scheme pins
 `--hicache-mem-layout page_unified` and `--hicache-io-backend kernel`, and a
 page is a hit only when all of its chunks are present. It supports a single
-MHA or MLA KV pool; composite caches, speculative decoding, and DCP are not
-supported.
+MHA or MLA KV pool, and the sliding-window (SWA) sidecar of hybrid MHA models
+such as GPT-OSS without pipeline parallelism. The hybrid namespace includes
+the attention type (`full` or `swa`) because each pool numbers its layers from
+zero. Single-pool keys keep their original encoding.
+Other composite caches, speculative decoding, and DCP are not supported.
+
+When each rank stores one chunk per pool and page, combining K and V halves
+the object count compared with rank-suffix keys. Finer head or layer partitions
+create more objects. Each object costs the Mooncake master about 1.5 KB of metadata.
 
 ### One Mooncake object per TP page (PiecePut)
 

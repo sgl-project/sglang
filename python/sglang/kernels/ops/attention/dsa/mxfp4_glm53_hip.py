@@ -297,9 +297,7 @@ def glm53_mxfp4_sparse_mla(
     kernel, splits = (
         plan
         if plan is not None
-        else select_glm53_mxfp4_hip_plan(
-            q.shape[0], indices.shape[1], role
-        )
+        else select_glm53_mxfp4_hip_plan(q.shape[0], indices.shape[1], role)
     )
     if q.shape[1] == 16:
         return glm53_mxfp4_hip_attention(
