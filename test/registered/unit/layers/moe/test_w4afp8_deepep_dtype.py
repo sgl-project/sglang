@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPLLDispatchOutput
 from sglang.srt.layers.quantization import w4afp8
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -37,13 +38,13 @@ class TestW4AFP8DeepEPDispatcherDtype(CustomTestCase):
 
     def test_low_latency_requires_fp8_scales(self):
         method = w4afp8.W4AFp8MoEMethod(SimpleNamespace())
-        dispatch_output = (
-            torch.empty((1, 1, 128), dtype=torch.bfloat16),
-            None,
-            torch.empty((0, 1), dtype=torch.int64),
-            torch.empty((0, 1), dtype=torch.float32),
-            torch.zeros(1, dtype=torch.int32),
-            0,
+        dispatch_output = DeepEPLLDispatchOutput(
+            hidden_states=torch.empty((1, 1, 128), dtype=torch.bfloat16),
+            hidden_states_scale=None,
+            topk_ids=torch.empty((0, 1), dtype=torch.int64),
+            topk_weights=torch.empty((0, 1), dtype=torch.float32),
+            masked_m=torch.zeros(1, dtype=torch.int32),
+            expected_m=0,
         )
 
         with self.assertRaisesRegex(RuntimeError, "requires FP8"):

@@ -1,10 +1,14 @@
 import unittest
+from array import array
+from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.mem_cache.common import backup_kv_cache, restore_kv_cache
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -24,12 +28,18 @@ class _MambaPool:
 
 
 class _Allocator:
+    cpu_retraction_draft_pools = ()
+    cpu_retraction_draft_owns_state = ()
+
     def __init__(self, carries_mamba: bool, state):
         self.cpu_copy_carries_mamba = carries_mamba
         self.state = state
         self.loaded_kv = None
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_kvcache(self):
+        return None
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return "kv"
 
     def load_cpu_copy(
@@ -53,6 +63,35 @@ def _req_and_pool():
 
 
 class TestRetractionMambaBackup(unittest.TestCase):
+    def test_cpu_tensor_retraction_preserves_request_subclass_state(self):
+        class StatefulReq(Req):
+            def offload_kv_cache(self, pool, allocator):
+                super().offload_kv_cache(pool, allocator)
+                self.saved_state = self.extra_state
+
+            def load_kv_cache(self, pool, allocator):
+                super().load_kv_cache(pool, allocator)
+                self.extra_state = self.saved_state
+
+        req = StatefulReq(
+            rid="r",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2]),
+            sampling_params=SamplingParams(max_new_tokens=4),
+            vocab_size=128,
+        )
+        req.kv.req_pool_idx = 0
+        req.output_ids.append(3)
+        req.extra_state = 7
+        pool = SimpleNamespace(req_to_token=torch.zeros(1, 8, dtype=torch.int64))
+        allocator = _Allocator(carries_mamba=True, state=None)
+
+        self.assertTrue(backup_kv_cache(req, None, pool, allocator, "cpu_tensor"))
+        req.extra_state = None
+        restore_kv_cache(req, None, pool, allocator, "cpu_tensor")
+        self.assertEqual(allocator.loaded_kv, "kv")
+        self.assertEqual(req.extra_state, 7)
+
     def test_state_travels_when_kv_pool_leaves_it_behind(self):
         """A sliding-window KV pool accepts mamba_indices and ignores them, so a
         retracted request whose recurrent state is not backed up separately

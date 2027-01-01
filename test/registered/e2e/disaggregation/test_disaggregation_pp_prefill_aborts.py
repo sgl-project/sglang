@@ -118,6 +118,8 @@ class TestDisaggregationPPPrefillAborts(PDDisaggregationServerBase):
             "2",
             "--chunked-prefill-size",
             "1024",
+            "--pp-transport-backend",
+            "copy_engine",
         ]
         prefill_args += cls.transfer_backend + cls.rdma_devices_for(range(2))
         cls.process_prefill = popen_launch_pd_server(

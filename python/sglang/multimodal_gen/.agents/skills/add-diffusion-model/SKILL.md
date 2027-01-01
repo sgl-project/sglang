@@ -1,6 +1,6 @@
 ---
 name: add-diffusion-model
-description: Use when adding a new diffusion model or pipeline variant to SGLang Diffusion (sglang.multimodal_gen).
+description: Add a new diffusion model or pipeline variant to SGLang Diffusion (sglang.multimodal_gen).
 ---
 
 # Add a Diffusion Model to SGLang
@@ -32,8 +32,8 @@ before creating files.
 ## 2. Pick the smallest change
 
 Follow "Start With the Smallest Change" in the guide. Compare the model with
-the families in `docs/docs/sglang-diffusion/compatibility_matrix.mdx` and with
-`runtime/pipelines/` before adding anything:
+the existing registrations in `configs/pipeline_configs/` and implementations
+in `runtime/pipelines/` before adding anything:
 
 - a new checkpoint of an existing family is a config variant, not a new
   pipeline class; FireRed-Image-Edit, for example, is registered on the
@@ -90,6 +90,10 @@ made only of model-specific single-purpose stages.
   or the joint latent state needs it.
 - Offline `generate` and HTTP serving must build the same validated request
   object, and request-contract tests must cover it.
+- Keep HTTP serving declarative and remote-safe (see "Media input admission" in
+  the guide): declare custom/media fields on `SamplingParams`, support remote or
+  multipart inputs without shared server storage, and support multi-output video
+  requests.
 - The root checkpoint plus a variant flag must resolve the partition; users
   must not have to pick internal subdirectories.
 - Reject an invalid task, condition role or order, target canvas or duration,
@@ -185,10 +189,10 @@ validated checkpoints; a model outside it stays enabled and logs
    mapped to the lowercase repo names of its checkpoints, without the
    organization; a config selected only by `--pipeline-class-name` maps to
    `None`
-2. a prompt padder under `runtime/breakable_cuda_graph/model_padders/`, added
-   to the imports in `_ensure_model_padders_registered`
-   (`runtime/breakable_cuda_graph/prompt_padding.py`); a padder module that is
-   not imported there never registers
+2. a prompt padding policy. For models that only need their incoming shape
+   preserved, extend `runtime/breakable_cuda_graph/model_padders/exact_shape.py`.
+   For a custom padder or warmup hook, register it in a dedicated module and
+   import that module in `_ensure_model_padders_registered` in `prompt_padding.py`.
 
 The padder is model semantics, not a shape utility. Reuse
 `pad_masked_prompt_kwargs` only when the model already consumes a real mask and
@@ -264,7 +268,7 @@ branches through the DiT.
 - A site fails closed on an unsupported dtype, shape, layout, backend, BCG
   state, or compile state.
 - A fusion registered at `lossless` passes the admission checks in
-  `test/quality_tier_admission.py`.
+  `python/sglang/multimodal_gen/test/quality_tier_admission.py`.
 - Each family has site-level guard and parity tests and one model wiring test.
 
 ## 9. Tests and performance data
@@ -295,5 +299,6 @@ Go through "PR Checklist" in the guide, then confirm:
       SSIM and PSNR with the cause of the difference.
 - [ ] Every non-bit-exact fast path is registered at its `quality` level and
       `exact` still runs the reference chain.
-- [ ] For a coupled multimodal model, every output stream is checked and both
-      entry points share one request contract.
+- [ ] For a coupled multimodal model, every output stream is checked, HTTP
+      serving works without a shared filesystem, and both entry points share one
+      request contract.

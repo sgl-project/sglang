@@ -71,7 +71,7 @@ class TestMoELoraRegression(unittest.TestCase):
             torch_dtype=torch.bfloat16,
             model_type="generation",
             lora_paths=[MOE_LORA_PATH],
-            max_loras_per_batch=1,
+            max_device_loras=1,
             tp_size=1,
             trust_remote_code=True,
             disable_radix_cache=True,
