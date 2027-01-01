@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import pytest
 import torch
 
@@ -187,17 +188,19 @@ def _check_gemms(gateup, down, hidden, topk_ids, act_pairs, w13_eff, w2_eff):
 
 
 @pytest.mark.parametrize(
-    "family, tokens, block_size_m, only_on",
+    "family, tokens, block_size_m, ep, only_on",
     (
         # 6.5 pairs per expert: the lower bound of the SM90 block-16 rule.
-        ("fp8", 13, 16, (9, 0)),
+        ("fp8", 13, 16, 1, (9, 0)),
         # 32 pairs per expert: the shared rule's 48-row blocks on any GPU, with
         # 128-wide and 32-wide scale groups (the SM103 48-row rule's width).
-        ("fp8", 64, 48, None),
-        ("mxfp8", 64, 48, None),
+        ("fp8", 64, 48, 1, None),
+        ("mxfp8", 64, 48, 1, None),
+        # EP4: 8 pairs per global expert -> 16-row blocks (local would pick 48).
+        ("fp8", 64, 16, 4, None),
     ),
 )
-def test_fp8_marlin_block_sizes_replay(family, tokens, block_size_m, only_on):
+def test_fp8_marlin_block_sizes_replay(family, tokens, block_size_m, ep, only_on):
     _skip_unless_supported()
     if only_on is not None and torch.cuda.get_device_capability() != only_on:
         pytest.skip("the early block-16 rule is SM90-only")
@@ -208,6 +211,8 @@ def test_fp8_marlin_block_sizes_replay(family, tokens, block_size_m, only_on):
         _rand(g, _E, 2 * intermediate, hidden_size),
         _rand(g, _E, hidden_size, intermediate),
     )
+    if ep > 1:
+        quant_info = msgspec.structs.replace(quant_info, num_experts=ep * _E)
     assert quant_info.group_size == (32 if family == "mxfp8" else 128)
     provider = select_provider_cls("route_major", family, "marlin")(quant_info)
     hidden, topk_ids = _rand(g, tokens, hidden_size), _route(g, tokens)
