@@ -89,8 +89,10 @@ pub trait TreeComponent<K: ChildKeyType> {
         let component_type = self.component_type();
         let existing = match (self.family(), host) {
             (Family::Token, true) => tree_core.arena.node(node_id).full_host_uuid,
-            (Family::Window, true) => tree_core.arena.node(node_id).swa_host_uuid,
-            (Family::Window, false) => tree_core.arena.node(node_id).swa_uuid,
+            (Family::Window, host) => tree_core
+                .arena
+                .node(node_id)
+                .window_uuid(component_type, host),
             (Family::Token, false) => {
                 panic!("get_or_fill_uuid is unsupported for token device locks")
             }
@@ -106,8 +108,7 @@ pub trait TreeComponent<K: ChildKeyType> {
         let node = tree_core.arena.node_mut(node_id);
         match (self.family(), host) {
             (Family::Token, true) => node.full_host_uuid = Some(uuid),
-            (Family::Window, true) => node.swa_host_uuid = Some(uuid),
-            (Family::Window, false) => node.swa_uuid = Some(uuid),
+            (Family::Window, host) => *node.window_uuid_mut(component_type, host) = Some(uuid),
             (Family::Token, false) | (Family::State, _) => unreachable!(),
         }
         uuid
@@ -557,44 +558,57 @@ impl Family {
     }
 }
 
-/// The tree components; discriminants define the per-component array indexes.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
-pub enum ComponentType {
-    Full = 0,
-    Swa = 1,
-    Mamba = 2,
+/// Tree component slot identifier.
+///
+/// IDs 0..3 are the inline base slots (FULL, first window SWA, MAMBA);
+/// additional window sub-pools take IDs 3, 4, ... up to `MAX_COMPONENT_TYPES - 1`.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ComponentType(u8);
+
+impl std::fmt::Debug for ComponentType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("Full"),
+            1 => f.write_str("Swa"),
+            2 => f.write_str("Mamba"),
+            id => write!(f, "Window({id})"),
+        }
+    }
 }
 
-/// Short call-site aliases for the component types.
-pub const FULL: ComponentType = ComponentType::Full;
-pub const SWA: ComponentType = ComponentType::Swa;
-pub const MAMBA: ComponentType = ComponentType::Mamba;
+/// Short call-site aliases for the fixed inline component slots.
+pub const FULL: ComponentType = ComponentType(0);
+pub const SWA: ComponentType = ComponentType(1);
+pub const MAMBA: ComponentType = ComponentType(2);
 
 /// The base component every tree runs; the others are auxiliary.
-pub const BASE_COMPONENT_TYPE: ComponentType = ComponentType::Full;
+pub const BASE_COMPONENT_TYPE: ComponentType = FULL;
 
-/// Slots per tier — the arrays are sized to this, not the enabled subset.
-pub const NUM_COMPONENT_TYPES: usize = ComponentType::Mamba as usize + 1;
+/// Inline base slots per tier (FULL, first window, MAMBA).
+pub const NUM_BASE_COMPONENT_TYPES: usize = 3;
+
+/// Maximum distinct component slots supported by `ComponentSet`.
+pub const MAX_COMPONENT_TYPES: usize = 64;
 
 /// A set of component types (bitmask over `ComponentType::idx`), e.g. the
 /// components an `inc_lock_ref` left untaken.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
-pub struct ComponentSet(u8);
+pub struct ComponentSet(u64);
 
 impl ComponentSet {
     pub const EMPTY: ComponentSet = ComponentSet(0);
 
     /// The set holding exactly one component.
     pub const fn of(component_type: ComponentType) -> ComponentSet {
-        ComponentSet(1 << component_type.idx())
+        ComponentSet(1u64 << component_type.idx())
     }
 
     pub fn insert(&mut self, component_type: ComponentType) {
-        self.0 |= 1 << component_type.idx();
+        self.0 |= 1u64 << component_type.idx();
     }
 
     pub const fn contains(self, component_type: ComponentType) -> bool {
-        self.0 & (1 << component_type.idx()) != 0
+        self.0 & (1u64 << component_type.idx()) != 0
     }
 
     pub const fn is_empty(self) -> bool {
@@ -603,9 +617,15 @@ impl ComponentSet {
 
     /// The members, in component-index order.
     pub fn iter(self) -> impl Iterator<Item = ComponentType> {
-        (0..NUM_COMPONENT_TYPES)
-            .filter(move |idx| self.0 & (1 << idx) != 0)
-            .map(ComponentType::from_idx)
+        let mut bits = self.0;
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(ComponentType::from_idx(idx))
+        })
     }
 }
 
@@ -620,25 +640,38 @@ impl FromIterator<ComponentType> for ComponentSet {
 }
 
 impl ComponentType {
-    /// Index into a per-component array.
+    /// Construct from a raw slot id; panics if out of `ComponentSet` range.
+    pub const fn from_raw(raw: u8) -> ComponentType {
+        assert!(
+            (raw as usize) < MAX_COMPONENT_TYPES,
+            "ComponentType id out of range"
+        );
+        ComponentType(raw)
+    }
+
+    /// Raw u8 slot id for FFI boundaries.
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    /// Index into a per-component array or Vec.
     pub const fn idx(self) -> usize {
-        self as usize
+        self.0 as usize
     }
 
     /// Whether the component stores one state slot per node (Mamba) instead of
     /// one row per key atom.
     pub fn single_value_per_node(self) -> bool {
-        matches!(self, ComponentType::Mamba)
+        self == MAMBA
     }
 
-    /// The component at a per-component array index; panics out of range.
+    /// The component at a per-component index; panics out of range.
     pub fn from_idx(idx: usize) -> ComponentType {
-        match idx {
-            0 => ComponentType::Full,
-            1 => ComponentType::Swa,
-            2 => ComponentType::Mamba,
-            _ => panic!("from_idx: {idx} is not a component index"),
-        }
+        assert!(
+            idx < MAX_COMPONENT_TYPES,
+            "from_idx: {idx} is not a valid component index"
+        );
+        ComponentType(idx as u8)
     }
 }
 #[cfg(test)]

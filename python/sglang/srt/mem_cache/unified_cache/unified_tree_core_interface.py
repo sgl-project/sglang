@@ -465,7 +465,9 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
-    def finish_swa_state_eviction(self, node_id: NodeId) -> EvictDeviceNextNodeResult:
+    def finish_swa_state_eviction(
+        self, node_id: NodeId, component_type: Optional[ComponentType] = None
+    ) -> EvictDeviceNextNodeResult:
         """Resume the pending internal SWA eviction after its backup attempt.
 
         The controller must finish any submitted D->H transfer before calling.

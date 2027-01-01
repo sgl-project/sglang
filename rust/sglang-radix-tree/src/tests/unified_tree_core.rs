@@ -2202,6 +2202,7 @@ fn insert_params<'k>(key: &'k Vec<i64>, value: &[i64]) -> InsertParams<'k, Vec<i
         allow_missing_mamba: false,
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
+        window_evicted_seqlens: None,
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
@@ -4205,6 +4206,7 @@ fn bigram_insert_events_carry_pair_token_payloads() {
         allow_missing_mamba: false,
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
+        window_evicted_seqlens: None,
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
@@ -9188,6 +9190,7 @@ fn check_insert_query_snapshot<K: ChildKeyType>(with_media: bool) {
                 value: Tensor::arange(raw_len as i64, (Kind::Int64, Device::Cpu)),
                 prev_prefix_len: 0,
                 swa_evicted_seqlen: 0,
+                window_evicted_seqlens: None,
                 swa_branching_seqlen: None,
                 mamba_value: None,
                 mamba_host_value: None,
@@ -9285,6 +9288,7 @@ fn check_cold_insert_moves_key_allocation<K: ChildKeyType>(
                 value: Tensor::arange(raw_len as i64, (Kind::Int64, Device::Cpu)),
                 prev_prefix_len: 0,
                 swa_evicted_seqlen: 0,
+                window_evicted_seqlens: None,
                 swa_branching_seqlen: (component == SWA).then_some(aligned_len),
                 mamba_value: (component == MAMBA).then(|| Tensor::from_slice(&[97i64])),
                 mamba_host_value: None,
@@ -9944,6 +9948,7 @@ fn sequence_insert_params<'k>(
         allow_missing_mamba: false,
         prev_prefix_len,
         swa_evicted_seqlen: 0,
+        window_evicted_seqlens: None,
         swa_branching_seqlen: None,
         inserted_len: 0,
         priority: 0,
@@ -10399,6 +10404,7 @@ fn a_preserving_window_keeps_unlocked_full_ids_on_overlap() {
         node_id: actual_node_id,
         kept_full,
         incoming_full,
+        ..
     } = expect_action::<RecoverSwaWithLockedFull>(actions[0].as_ref());
     assert_eq!(*actual_node_id, node_id);
     assert!(kept_full.equal(&kept));

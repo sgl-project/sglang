@@ -257,13 +257,15 @@ fn detach_from_parent_panics_on_a_mismatched_child_id() {
 
 #[test]
 fn value_slot_idx_addresses_device_then_host() {
-    assert_eq!(ValueSlotIdx::device(FULL).idx(), 0);
-    assert_eq!(ValueSlotIdx::device(MAMBA).idx(), 2);
-    assert_eq!(ValueSlotIdx::host(FULL).idx(), 3);
-    assert_eq!(ValueSlotIdx::host(MAMBA).idx(), 5);
+    assert_eq!(ValueSlotIdx::device(FULL).component_type(), FULL);
+    assert_eq!(ValueSlotIdx::device(MAMBA).component_type(), MAMBA);
     assert!(!ValueSlotIdx::device(SWA).is_host());
     assert!(ValueSlotIdx::host(SWA).is_host());
     assert_eq!(ValueSlotIdx::host(SWA).component_type(), SWA);
+    let extra = ComponentType::from_raw(3);
+    assert!(!ValueSlotIdx::device(extra).is_host());
+    assert!(ValueSlotIdx::host(extra).is_host());
+    assert_eq!(ValueSlotIdx::host(extra).component_type(), extra);
 }
 
 #[test]
@@ -522,19 +524,22 @@ fn redistribute_child_value_panics_when_child_is_value_less() {
 // Node handles and per-slot value state.
 
 #[test]
-fn from_idx_round_trips_every_slot() {
-    assert_eq!(ValueSlotIdx::from_idx(0), ValueSlotIdx::device(FULL));
-    assert_eq!(ValueSlotIdx::from_idx(1), ValueSlotIdx::device(SWA));
-    assert_eq!(ValueSlotIdx::from_idx(2), ValueSlotIdx::device(MAMBA));
-    assert_eq!(ValueSlotIdx::from_idx(3), ValueSlotIdx::host(FULL));
-    assert_eq!(ValueSlotIdx::from_idx(4), ValueSlotIdx::host(SWA));
-    assert_eq!(ValueSlotIdx::from_idx(5), ValueSlotIdx::host(MAMBA));
-}
+fn extra_window_slots_allocate_only_when_configured() {
+    let single_window: Node<Vec<i64>> = Node::new_child(1, vec![7, 8], 0);
+    assert!(single_window.extra_windows.is_none());
 
-#[test]
-#[should_panic(expected = "from_idx: 6 is not a value-slot index")]
-fn from_idx_panics_out_of_range() {
-    ValueSlotIdx::from_idx(NUM_VALUE_SLOTS);
+    let extra_ct = ComponentType::from_raw(3);
+    let mut multi_window: Node<Vec<i64>> = Node::new_child_with_extra(2, vec![7, 8], 0, 1);
+    assert!(multi_window.extra_windows.is_some());
+    assert!(!multi_window.is_device_locked());
+    multi_window.inc_device_lock_ref(extra_ct);
+    assert!(multi_window.is_device_locked());
+    multi_window.dec_device_lock_ref(extra_ct);
+    assert!(!multi_window.is_device_locked());
+    multi_window.set_device_value(extra_ct, Tensor::from_slice(&[10i64, 11]));
+    assert_eq!(multi_window.device_value_len(extra_ct), 2);
+    *multi_window.window_uuid_mut(extra_ct, false) = Some(42);
+    assert_eq!(multi_window.window_uuid(extra_ct, false), Some(42));
 }
 
 // Unigram and bigram child keys.

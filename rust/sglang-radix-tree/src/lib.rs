@@ -33,7 +33,7 @@ mod unified_tree_core;
 pub use pyo3;
 
 pub use cache_action::{
-    BackupKV, CacheAction, CacheActions, FreeDeviceKV, RecoverSwaWithLockedFull,
+    BackupKV, CacheAction, CacheActions, FreeDeviceKV, RecoverEvictedSwa, RecoverSwaWithLockedFull,
 };
 pub use components::{
     ComponentSet, ComponentType, FULL, Family, FullComponent, SWA, SwaComponent, TreeComponent,
@@ -46,5 +46,5 @@ pub use unified_tree_core::{
     CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer, EvictionStepResult,
     IncLockRefResult, InsertCommitParams, InsertParams, InsertResult, InsertStepResult,
     LRURefreshPhase, MatchPrefixParams, MatchResult, PoolTransfer, PoolTransferResult,
-    UnifiedTreeCore,
+    TreeSlotSpec, UnifiedTreeCore,
 };

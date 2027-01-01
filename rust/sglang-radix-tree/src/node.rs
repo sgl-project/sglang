@@ -12,7 +12,7 @@ use hashbrown::{Equivalent, HashMap as HashBrownMap};
 use sha2::{Digest, Sha256};
 use tch::Tensor;
 
-use crate::components::{ComponentType, FULL, NUM_COMPONENT_TYPES};
+use crate::components::{ComponentType, FULL, NUM_BASE_COMPONENT_TYPES, SWA};
 
 const BIDIR_EXTRA_KEY_PREFIX: &str = "\x1fsglang_bidir:";
 const BIDIR_EXTRA_KEY_ESCAPE: &str = "\x1fsglang_bidir-";
@@ -249,14 +249,16 @@ pub struct Node<K: ChildKeyType> {
     /// The page key labelling the edge from the parent (also this node's key in the
     /// parent's `children`); empty for the root.
     pub key: K,
-    /// Per-(component × tier) value state, indexed by `ValueSlotIdx` (device
-    /// slots first, host after); device states also sit at plain component
-    /// indices.
-    pub values: [ValueState; NUM_VALUE_SLOTS],
-    /// SWA lock-window uuid; stamped where a device lock walk fills the window.
+    /// Inline per-(component × tier) value state for the 3 base slots (FULL,
+    /// first window SWA, MAMBA): device slots 0..3 first, host slots 3..6 after.
+    pub values: [ValueState; NUM_INLINE_VALUE_SLOTS],
+    /// First window (SWA) lock-window uuid; stamped where a device lock walk fills the window.
     pub swa_uuid: Option<i64>,
-    /// SWA lock-window uuid for host locks; stamped where a host lock walk fills the window.
+    /// First window (SWA) lock-window uuid for host locks.
     pub swa_host_uuid: Option<i64>,
+    /// Per-node storage for window slots beyond the first (`ComponentType >= 3`).
+    /// `None` whenever a tree has at most one window slot (zero per-node heap alloc).
+    pub extra_windows: Option<Box<[ExtraWindowSlot]>>,
     /// Full host-lock segment boundary uuid. A split migrates it to the new prefix.
     pub full_host_uuid: Option<i64>,
     /// Per-page hash chain; None when the node was never hashed.
@@ -500,16 +502,68 @@ impl<K: ChildKeyType> Node<K> {
 
     /// Whether any component holds a device lock on this node.
     pub fn is_device_locked(&self) -> bool {
-        self.values[..NUM_COMPONENT_TYPES]
+        self.values[..NUM_BASE_COMPONENT_TYPES]
             .iter()
             .any(|state| state.lock_ref > 0)
+            || self
+                .extra_windows
+                .as_deref()
+                .is_some_and(|extras| extras.iter().any(|slot| slot.device.lock_ref > 0))
     }
 
     /// Whether any component holds a host lock on this node.
     pub fn is_host_locked(&self) -> bool {
-        self.values[NUM_COMPONENT_TYPES..]
+        self.values[NUM_BASE_COMPONENT_TYPES..]
             .iter()
             .any(|state| state.lock_ref > 0)
+            || self
+                .extra_windows
+                .as_deref()
+                .is_some_and(|extras| extras.iter().any(|slot| slot.host.lock_ref > 0))
+    }
+
+    /// The lock-window boundary uuid for a window component (`SWA` or extra window).
+    pub fn window_uuid(&self, component_type: ComponentType, host: bool) -> Option<i64> {
+        if component_type == SWA {
+            if host {
+                self.swa_host_uuid
+            } else {
+                self.swa_uuid
+            }
+        } else {
+            let slot = &self
+                .extra_windows
+                .as_deref()
+                .expect("window_uuid: extra window slot missing on node")
+                [component_type.idx() - NUM_BASE_COMPONENT_TYPES];
+            if host { slot.host_uuid } else { slot.uuid }
+        }
+    }
+
+    /// Mutable access to the lock-window boundary uuid for a window component.
+    pub fn window_uuid_mut(
+        &mut self,
+        component_type: ComponentType,
+        host: bool,
+    ) -> &mut Option<i64> {
+        if component_type == SWA {
+            if host {
+                &mut self.swa_host_uuid
+            } else {
+                &mut self.swa_uuid
+            }
+        } else {
+            let slot = &mut self
+                .extra_windows
+                .as_deref_mut()
+                .expect("window_uuid_mut: extra window slot missing on node")
+                [component_type.idx() - NUM_BASE_COMPONENT_TYPES];
+            if host {
+                &mut slot.host_uuid
+            } else {
+                &mut slot.uuid
+            }
+        }
     }
 
     /// Whether an in-flight load-back currently pins this node's Full slots.
@@ -519,8 +573,22 @@ impl<K: ChildKeyType> Node<K> {
 
     // ==== Crate-internal tree wiring ====
 
+    fn make_extra_windows(num_extra_windows: usize) -> Option<Box<[ExtraWindowSlot]>> {
+        (num_extra_windows > 0).then(|| {
+            (0..num_extra_windows)
+                .map(|_| ExtraWindowSlot::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+    }
+
     /// A fresh root: no parent, no value, lowest eviction priority.
     pub(crate) fn new_root(id: NodeId) -> Self {
+        Self::new_root_with_extra(id, 0)
+    }
+
+    /// A fresh root with optional extra window slots beyond the first window.
+    pub(crate) fn new_root_with_extra(id: NodeId, num_extra_windows: usize) -> Self {
         Node {
             parent: None,
             namespace: KeyNamespace::default(),
@@ -529,6 +597,7 @@ impl<K: ChildKeyType> Node<K> {
             values: Default::default(),
             swa_uuid: None,
             swa_host_uuid: None,
+            extra_windows: Self::make_extra_windows(num_extra_windows),
             full_host_uuid: None,
             hash_value: Some(Vec::new()),
             external_cache_stored: false,
@@ -551,6 +620,16 @@ impl<K: ChildKeyType> Node<K> {
 
     /// A detached child reached by edge `key`; `attach_child` sets the parent link.
     pub(crate) fn new_child(id: NodeId, key: K, priority: i64) -> Self {
+        Self::new_child_with_extra(id, key, priority, 0)
+    }
+
+    /// A detached child with optional extra window slots beyond the first window.
+    pub(crate) fn new_child_with_extra(
+        id: NodeId,
+        key: K,
+        priority: i64,
+        num_extra_windows: usize,
+    ) -> Self {
         Node {
             parent: None,
             namespace: KeyNamespace::default(),
@@ -559,6 +638,7 @@ impl<K: ChildKeyType> Node<K> {
             values: Default::default(),
             swa_uuid: None,
             swa_host_uuid: None,
+            extra_windows: Self::make_extra_windows(num_extra_windows),
             full_host_uuid: None,
             hash_value: None,
             external_cache_stored: false,
@@ -630,12 +710,48 @@ impl<K: ChildKeyType> Node<K> {
 
     /// The slot's value state (internal slot-keyed lookup).
     pub(crate) fn state_(&self, slot: ValueSlotIdx) -> &ValueState {
-        &self.values[slot.idx()]
+        let idx = slot.component_type().idx();
+        if idx < NUM_BASE_COMPONENT_TYPES {
+            &self.values[if slot.is_host() {
+                NUM_BASE_COMPONENT_TYPES + idx
+            } else {
+                idx
+            }]
+        } else {
+            let extra = &self
+                .extra_windows
+                .as_deref()
+                .expect("state_: extra window slot missing on node")
+                [idx - NUM_BASE_COMPONENT_TYPES];
+            if slot.is_host() {
+                &extra.host
+            } else {
+                &extra.device
+            }
+        }
     }
 
     /// The slot's mutable value state (internal slot-keyed lookup).
     pub(crate) fn state_mut_(&mut self, slot: ValueSlotIdx) -> &mut ValueState {
-        &mut self.values[slot.idx()]
+        let idx = slot.component_type().idx();
+        if idx < NUM_BASE_COMPONENT_TYPES {
+            &mut self.values[if slot.is_host() {
+                NUM_BASE_COMPONENT_TYPES + idx
+            } else {
+                idx
+            }]
+        } else {
+            let extra = &mut self
+                .extra_windows
+                .as_deref_mut()
+                .expect("state_mut_: extra window slot missing on node")
+                [idx - NUM_BASE_COMPONENT_TYPES];
+            if slot.is_host() {
+                &mut extra.host
+            } else {
+                &mut extra.device
+            }
+        }
     }
 
     /// The slot's value, or None when unset (internal slot-keyed lookup).
@@ -783,53 +899,56 @@ impl std::fmt::Display for NodeIdx_ {
     }
 }
 
-/// Number of (component × tier) value slots on a node: device tier first, host after.
-pub const NUM_VALUE_SLOTS: usize = 2 * NUM_COMPONENT_TYPES;
+/// Number of inline (component × tier) value slots on a node: device tier first, host after.
+pub const NUM_INLINE_VALUE_SLOTS: usize = 2 * NUM_BASE_COMPONENT_TYPES;
 
-/// Flat index of one (component × tier) value slot in a node's `values` array.
-/// All slot arithmetic lives here; nothing else computes raw offsets.
+/// Identifies one (component × tier) value slot on a node (inline or extra window).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct ValueSlotIdx(usize);
+pub struct ValueSlotIdx {
+    component_type: ComponentType,
+    is_host: bool,
+}
 
 impl ValueSlotIdx {
     /// The component's device-tier slot.
     pub const fn device(component_type: ComponentType) -> Self {
-        Self(component_type.idx())
+        Self {
+            component_type,
+            is_host: false,
+        }
     }
 
     /// The component's host-tier slot.
     pub const fn host(component_type: ComponentType) -> Self {
-        Self(NUM_COMPONENT_TYPES + component_type.idx())
-    }
-
-    /// Index into a node's `values` array.
-    pub const fn idx(self) -> usize {
-        self.0
-    }
-
-    /// The slot at a flat index; panics out of range.
-    pub fn from_idx(idx: usize) -> Self {
-        assert!(
-            idx < NUM_VALUE_SLOTS,
-            "from_idx: {idx} is not a value-slot index"
-        );
-        Self(idx)
+        Self {
+            component_type,
+            is_host: true,
+        }
     }
 
     /// Whether this is a host-tier slot.
     pub const fn is_host(self) -> bool {
-        self.0 >= NUM_COMPONENT_TYPES
+        self.is_host
     }
 
     /// The component this slot belongs to.
-    pub fn component_type(self) -> ComponentType {
-        ComponentType::from_idx(self.0 % NUM_COMPONENT_TYPES)
+    pub const fn component_type(self) -> ComponentType {
+        self.component_type
     }
 
     /// The slot's tier name, for diagnostics.
     pub fn tier(self) -> &'static str {
         if self.is_host() { "host" } else { "device" }
     }
+}
+
+/// Per-node state for an additional window slot beyond the first (`ComponentType >= 3`).
+#[derive(Default)]
+pub struct ExtraWindowSlot {
+    pub device: ValueState,
+    pub host: ValueState,
+    pub uuid: Option<i64>,
+    pub host_uuid: Option<i64>,
 }
 
 /// Per-(component × tier) node state: the KV-index `value` (held opaquely)
@@ -1588,6 +1707,8 @@ pub struct NodeArena<K: ChildKeyType> {
     pub(crate) access_events: Option<Box<dyn AccessEvents>>,
     /// The component types this tree runs (every root is locked for each).
     component_types: Vec<ComponentType>,
+    /// Extra window slots beyond the 3 inline slots (0 for 0/1-window trees).
+    num_extra_windows: usize,
     /// Atoms per radix page; children are keyed by their key's first page.
     page_size: usize,
 }
@@ -1595,6 +1716,12 @@ pub struct NodeArena<K: ChildKeyType> {
 impl<K: ChildKeyType> NodeArena<K> {
     /// Build an arena for the given component types and install a fresh root.
     pub fn new(component_types: Vec<ComponentType>, page_size: usize) -> Self {
+        let num_extra_windows = component_types
+            .iter()
+            .map(|ct| ct.idx())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(NUM_BASE_COMPONENT_TYPES - 1);
         let mut arena = NodeArena {
             nodes: Vec::new(),
             free: Vec::new(),
@@ -1604,6 +1731,7 @@ impl<K: ChildKeyType> NodeArena<K> {
             access_counter: 0,
             access_events: None,
             component_types,
+            num_extra_windows,
             page_size,
         };
         arena.reset();
@@ -1656,12 +1784,13 @@ impl<K: ChildKeyType> NodeArena<K> {
         let idx = self.reserve();
         let id = self.mint_id_(idx);
         let tick = self.get_and_bump_access_counter();
-        let node = self.nodes[idx.0].insert(Node::new_root(id));
+        let num_extra = self.num_extra_windows;
+        let node = self.nodes[idx.0].insert(Node::new_root_with_extra(id, num_extra));
         node.idx = idx;
         node.last_access_counter = tick;
         node.creation_counter = tick;
-        for ct in &self.component_types {
-            node.values[ct.idx()].lock_ref = 1;
+        for &ct in &self.component_types {
+            node.set_lock_ref_(ValueSlotIdx::device(ct), 1);
         }
         idx
     }
@@ -1861,7 +1990,8 @@ impl<K: ChildKeyType> NodeArena<K> {
             .last()
             .copied()
             .unwrap_or(NodeIdx_(self.nodes.len()));
-        let mut child_node = Node::new_child(self.next_id, key, priority);
+        let mut child_node =
+            Node::new_child_with_extra(self.next_id, key, priority, self.num_extra_windows);
         child_node.idx = idx;
         let tick = self.get_and_bump_access_counter();
         child_node.last_access_counter = tick;
@@ -1896,7 +2026,13 @@ impl<K: ChildKeyType> NodeArena<K> {
         let idx = self.reserve();
         let id = self.mint_id_(idx);
         let tick = self.get_and_bump_access_counter();
-        let node = self.nodes[idx.0].insert(Node::new_child(id, K::default(), priority));
+        let num_extra = self.num_extra_windows;
+        let node = self.nodes[idx.0].insert(Node::new_child_with_extra(
+            id,
+            K::default(),
+            priority,
+            num_extra,
+        ));
         node.idx = idx;
         node.last_access_counter = tick;
         node.creation_counter = tick;

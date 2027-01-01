@@ -3,8 +3,8 @@
 use super::*;
 use crate::cache_action::{
     BackupKV, FreeComponentDeviceSlot, FreeComponentHostSlot, FreeDeviceKV, FreeDeviceKVFullOnly,
-    MambaEvictExcessPathStates, RebuildFullToSwaMapping, RecoverSwaWithLockedFull, SwaRebuild,
-    UpdatePendingBackupOnNodeSplit,
+    MambaEvictExcessPathStates, RebuildFullToSwaMapping, RecoverEvictedSwa,
+    RecoverSwaWithLockedFull, SwaRebuild, UpdatePendingBackupOnNodeSplit,
 };
 
 impl FreeDeviceKV {
@@ -77,7 +77,26 @@ impl RebuildFullToSwaMapping {
         let tag = self.tag();
         let full_indices = PyList::new(py, self.full_indices.into_iter().map(PyTensor))?;
         let swa_indices = PyList::new(py, self.swa_indices.into_iter().map(PyTensor))?;
-        (tag, full_indices, swa_indices).into_py_any(py)
+        (
+            tag,
+            component_type_to_u8(self.component_type),
+            full_indices,
+            swa_indices,
+        )
+            .into_py_any(py)
+    }
+}
+
+impl RecoverEvictedSwa {
+    pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let tag = self.tag();
+        (
+            tag,
+            component_type_to_u8(self.component_type),
+            PyTensor(self.kept_full),
+            PyTensor(self.incoming_full),
+        )
+            .into_py_any(py)
     }
 }
 
@@ -86,6 +105,7 @@ impl RecoverSwaWithLockedFull {
         let tag = self.tag();
         (
             tag,
+            component_type_to_u8(self.component_type),
             self.node_id,
             PyTensor(self.kept_full),
             PyTensor(self.incoming_full),
@@ -97,6 +117,12 @@ impl RecoverSwaWithLockedFull {
 impl SwaRebuild {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        (tag, self.node_id, PyTensor(self.source_value)).into_py_any(py)
+        (
+            tag,
+            component_type_to_u8(self.component_type),
+            self.node_id,
+            PyTensor(self.source_value),
+        )
+            .into_py_any(py)
     }
 }

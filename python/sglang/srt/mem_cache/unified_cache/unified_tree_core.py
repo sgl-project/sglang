@@ -2037,9 +2037,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.slot_id(TREE_STATE), node_id
         )
 
-    def finish_swa_state_eviction(self, node_id: NodeId) -> EvictDeviceNextNodeResult:
+    def finish_swa_state_eviction(
+        self, node_id: NodeId, component_type: Optional[ComponentType] = None
+    ) -> EvictDeviceNextNodeResult:
         return self._finish_internal_component_eviction(
-            self.slot_id(TREE_WINDOW), node_id
+            self.slot_id(TREE_WINDOW) if component_type is None else component_type,
+            node_id,
         )
 
     def _finish_internal_component_eviction(

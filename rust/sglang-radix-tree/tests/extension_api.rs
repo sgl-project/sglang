@@ -40,6 +40,7 @@ fn public_extension_items_work_from_another_crate() {
         value: Tensor::from_slice(&[10i64, 11, 12, 13]),
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
+        window_evicted_seqlens: None,
         swa_branching_seqlen: None,
         mamba_value: None,
         mamba_host_value: None,

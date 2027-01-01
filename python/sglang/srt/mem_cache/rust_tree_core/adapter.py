@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 from array import array
-from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import msgspec
 import torch
@@ -47,6 +47,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKVFullOnly,
     MambaEvictExcessPathStates,
     RebuildFullToSWAMapping,
+    RecoverEvictedSWA,
     RecoverSWAWithLockedFull,
     SWARebuild,
     UpdatePendingBackupOnNodeSplit,
@@ -60,7 +61,6 @@ from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     NATIVE_FAMILY_IDS,
     non_native_slots,
-    several_window_slots,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import StorageBackupSpec
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
@@ -188,20 +188,34 @@ def _kv_event_from_tagged(
 
 
 class _CoreIds:
-    """The tree's slot ids and the ids the native core stores them by: the core
-    keeps one slot per family, by that family's own id, whatever id the tree
-    gives the slot."""
+    """Map between the tree's ComponentType ids and the native core's slot ids.
+
+    The native core keeps FULL=0, the first window=1 (SWA), MAMBA=2, and any
+    further window slots at 3, 4, ... in registration order.
+    """
 
     def __init__(self, tree_slots):
         slot_ids = tree_slot_ids(tree_slots)
-        self._to_core = {
-            slot_ids[slot.component]: int(NATIVE_FAMILY_IDS[slot.family])
-            for slot in tree_slots
-        }
+        self._to_core: dict[ComponentType, int] = {}
+        next_extra_window = 3
+        seen_window = False
+        windows: list[ComponentType] = []
+        for slot in tree_slots:
+            tree_id = slot_ids[slot.component]
+            if slot.family == TREE_WINDOW:
+                windows.append(tree_id)
+                if not seen_window:
+                    core_id = int(NATIVE_FAMILY_IDS[TREE_WINDOW])
+                    seen_window = True
+                else:
+                    core_id = next_extra_window
+                    next_extra_window += 1
+            else:
+                core_id = int(NATIVE_FAMILY_IDS[slot.family])
+            self._to_core[tree_id] = core_id
         self._to_tree = {core: tree for tree, core in self._to_core.items()}
-        self.window: Optional[ComponentType] = self._to_tree.get(
-            int(NATIVE_FAMILY_IDS[TREE_WINDOW])
-        )
+        self.windows: tuple[ComponentType, ...] = tuple(windows)
+        self.window: Optional[ComponentType] = windows[0] if windows else None
 
     def core(self, component_type: ComponentType) -> int:
         """The core's id for a tree slot. A component the tree does not keep
@@ -241,20 +255,28 @@ def _cache_action_from_tagged(action: tuple, ids: _CoreIds) -> CacheAction:
         )
     if tag == "rebuild_full_to_swa_mapping":
         return RebuildFullToSWAMapping(
-            full_indices=list(action[1]),
-            swa_indices=list(action[2]),
-            component_type=ids.window,
+            full_indices=list(action[2]),
+            swa_indices=list(action[3]),
+            component_type=ids.tree(action[1]),
+        )
+    if tag == "recover_evicted_swa":
+        return RecoverEvictedSWA(
+            component_type=ids.tree(action[1]),
+            kept_full=action[2],
+            incoming_full=action[3],
         )
     if tag == "recover_swa_with_locked_full":
         return RecoverSWAWithLockedFull(
-            node_id=action[1],
-            kept_full=action[2],
-            incoming_full=action[3],
-            component_type=ids.window,
+            node_id=action[2],
+            kept_full=action[3],
+            incoming_full=action[4],
+            component_type=ids.tree(action[1]),
         )
     if tag == "swa_rebuild":
         return SWARebuild(
-            node_id=action[1], source_value=action[2], component_type=ids.window
+            node_id=action[2],
+            source_value=action[3],
+            component_type=ids.tree(action[1]),
         )
     raise ValueError(f"unknown cache action tag: {tag}")
 
@@ -298,14 +320,11 @@ def _dec_lock_ref_params_to_binding(
     )
 
 
-def _transfer_to_binding(
-    transfer: PoolTransfer, names: Mapping[str, str] = {}
-) -> tuple:
+def _transfer_to_binding(transfer: PoolTransfer) -> tuple:
     """The binding's (name, host_indices, device_indices, nodes_to_load, keys,
-    hit_policy) tuple; ``names`` renames host pools to the core's names."""
-    name = str(transfer.name)
+    hit_policy) tuple."""
     return (
-        names.get(name, name),
+        str(transfer.name),
         transfer.host_indices,
         transfer.device_indices,
         transfer.nodes_to_load,
@@ -314,14 +333,11 @@ def _transfer_to_binding(
     )
 
 
-def _transfer_from_binding(
-    transfer: tuple, names: Mapping[str, str] = {}
-) -> PoolTransfer:
-    """Build the Python PoolTransfer for one of the binding's transfer tuples;
-    ``names`` renames the core's host pools to the cache's."""
+def _transfer_from_binding(transfer: tuple) -> PoolTransfer:
+    """Build the Python PoolTransfer for one of the binding's transfer tuples."""
     name, host_indices, device_indices, nodes_to_load, keys, hit_policy = transfer
     return PoolTransfer(
-        name=names.get(name) or name,
+        name=name,
         host_indices=host_indices,
         device_indices=device_indices,
         keys=keys,
@@ -330,41 +346,23 @@ def _transfer_from_binding(
     )
 
 
-def _pool_hits_to_core(
-    hits: Mapping[str, int], names: Mapping[str, str]
-) -> dict[str, int]:
-    """Rekey per-pool hit pages by the core's pool names; a renamed pool's count
-    wins over any entry already under its core name, in either order."""
-    out: dict[str, int] = {}
-    renamed: set[str] = set()
-    for name, pages in hits.items():
-        core = names.get(str(name))
-        if core is not None:
-            out[core] = pages
-            renamed.add(core)
-        elif str(name) not in renamed:
-            out[str(name)] = pages
-    return out
-
-
 def _comp_xfers_to_binding(
     comp_xfers: dict[ComponentType, list[PoolTransfer]],
     ids: _CoreIds,
-    names: Mapping[str, str] = {},
 ) -> dict[int, list[tuple]]:
     """Rekey per-component transfers by the core's ids."""
     return {
-        ids.core(ct): [_transfer_to_binding(x, names) for x in xfers]
+        ids.core(ct): [_transfer_to_binding(x) for x in xfers]
         for ct, xfers in comp_xfers.items()
     }
 
 
 def _comp_xfers_from_binding(
-    comp_xfers: dict[int, list[tuple]], ids: _CoreIds, names: Mapping[str, str] = {}
+    comp_xfers: dict[int, list[tuple]], ids: _CoreIds
 ) -> dict[ComponentType, list[PoolTransfer]]:
     """Rekey the binding's per-component transfer tuples by the tree's ids."""
     return {
-        ids.tree(ct): [_transfer_from_binding(x, names) for x in xfers]
+        ids.tree(ct): [_transfer_from_binding(x) for x in xfers]
         for ct, xfers in comp_xfers.items()
     }
 
@@ -469,11 +467,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             last_visited_node_id=result.last_visited_node_id,
             full_device_match_len=result.full_device_match_len,
             host_hit_length=result.host_hit_length,
-            window_host_hit_lengths=(
-                {}
-                if self._ids.window is None
-                else {self._ids.window: result.swa_host_hit_length}
-            ),
+            window_host_hit_lengths={
+                self._ids.tree(core_id): length
+                for core_id, length in result.window_host_hit_lengths.items()
+            },
             swa_branching_seqlen=result.swa_branching_seqlen,
             mamba_host_hit_length=result.mamba_host_hit_length,
             mamba_branching_seqlen=result.mamba_branching_seqlen,
@@ -514,11 +511,6 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
         # TODO(Jialin): Port custom component registration from #25754 and
         # C128 support from #33676.
-        if several_window_slots(params.tree_slots):
-            raise ValueError(
-                "Rust TreeCore keeps one window slot; this tree has "
-                f"{[s.component for s in params.tree_slots if s.family == TREE_WINDOW]}"
-            )
         unsupported_components = non_native_slots(params.tree_slots)
         if unsupported_components:
             names = ", ".join(
@@ -532,14 +524,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             raise ValueError(
                 "Rust TreeCore does not support component_registry_override"
             )
-        # The core keeps each family's slot by its own id; translate at the
-        # binding, so the tree's ids never reach it.
+        # The core keeps FULL=0, first window=1, MAMBA=2, and further windows
+        # at 3..; translate at the binding, so the tree's ids never reach it.
         self._ids = _CoreIds(params.tree_slots)
-        # The window slot the joint order covers (the tree's one window).
-        self.joint_window_type: Optional[ComponentType] = (
-            self.slot_id(TREE_WINDOW)
-            if uses_joint_lru(params, self.tree_components)
-            else None
+        self.joint_window_types: tuple[ComponentType, ...] = (
+            self._ids.windows if uses_joint_lru(params, self.tree_components) else ()
         )
         # Validate the same constructor options as Python before passing the
         # configured eviction parameters to the native strategy.
@@ -561,22 +550,21 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                     self._bindings, threshold, next_prompt_estimate
                 )
         numbers = {slot.family: slot for slot in params.tree_slots}
-        window = numbers[TREE_WINDOW].window if TREE_WINDOW in families else None
-        # The core names its window host pool `swa`; the cache's may go by the
-        # window sub-pool's name.
-        window_pool = (
-            numbers[TREE_WINDOW].host_pool if TREE_WINDOW in families else None
-        )
-        self._pool_names_to_core: dict[str, str] = (
-            {window_pool: str(PoolName.SWA)}
-            if window_pool is not None and window_pool != PoolName.SWA
-            else {}
-        )
-        self._pool_names_from_core = {
-            core: name for name, core in self._pool_names_to_core.items()
+        window_slots = [
+            slot for slot in params.tree_slots if slot.family == TREE_WINDOW
+        ]
+        for slot in window_slots:
+            if slot.window is None or slot.window <= 0:
+                raise ValueError("the SWA tree component requires a positive window")
+        window = window_slots[0].window if window_slots else None
+        window_configs = {
+            self._ids.core(slot_ids[slot.component]): (slot.window, slot.host_pool)
+            for slot in window_slots
         }
-        if TREE_WINDOW in families and (window is None or window <= 0):
-            raise ValueError("the SWA tree component requires a positive window")
+        self._window_pool_names: set[str] = {
+            str(PoolName.SWA if slot.host_pool is None else slot.host_pool)
+            for slot in window_slots
+        }
 
         self._page_size = params.page_size
         self._swa_backup_index_mapper: Optional[
@@ -641,6 +629,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 # The window slot's history, as SWAComponent keeps it, the
                 # fused draft's front rows included.
                 swa_sliding_window_size=window,
+                window_configs=window_configs,
                 swa_req_ring=not params.swa_gates_prefix_match,
                 enable_kv_cache_events=params.enable_kv_cache_events,
                 dynamo_kv_event_format=params.dynamo_kv_event_format,
@@ -716,8 +705,6 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         end: int,
         component_type: ComponentType,
     ) -> list[tuple[int, int]]:
-        if component_type != self.slot_id(TREE_WINDOW):
-            raise NotImplementedError("The Rust tree core supports one window slot")
         return self._binding.swa_tombstone_ranges(
             self._bindings.MatchParamsBinding(
                 key=_radix_key_buffer(key),
@@ -727,6 +714,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             ),
             start,
             end,
+            self._ids.core(component_type),
         )
 
     def attach_swa_window(
@@ -737,8 +725,6 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         swa_values: torch.Tensor,
         component_type: ComponentType,
     ) -> list[CacheAction | ComponentAction]:
-        if component_type != self.slot_id(TREE_WINDOW):
-            raise NotImplementedError("The Rust tree core supports one window slot")
         return self._cache_actions_from_tagged(
             self._binding.attach_swa_window(
                 self._bindings.MatchParamsBinding(
@@ -752,6 +738,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 window_start,
                 window_end,
                 swa_values,
+                self._ids.core(component_type),
             )
         )
 
@@ -796,6 +783,14 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             result.host_frees[self._ids.tree(component)].extend(tensors)
         result.cache_actions.extend(self._cache_actions_from_tagged(actions))
         return result
+
+    def dec_locks_below_windows(
+        self, node_id: NodeId, params: DecLockRefParams
+    ) -> tuple[DecSwaLockOnlyResult, tuple[ComponentType, ...]]:
+        released = self._binding.dec_locks_below_windows(
+            node_id, _dec_lock_ref_params_to_binding(self._bindings, params, self._ids)
+        )
+        return DecSwaLockOnlyResult(), tuple(self._ids.tree(ct) for ct in released)
 
     def dec_swa_lock_only(
         self,
@@ -855,8 +850,13 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return self._fill_evict_result(binding_result, result)
 
-    def finish_swa_state_eviction(self, node_id: NodeId) -> EvictDeviceNextNodeResult:
-        binding_result = self._binding.finish_swa_state_eviction(node_id)
+    def finish_swa_state_eviction(
+        self, node_id: NodeId, component_type: Optional[ComponentType] = None
+    ) -> EvictDeviceNextNodeResult:
+        binding_result = self._binding.finish_swa_state_eviction(
+            node_id,
+            None if component_type is None else self._ids.core(component_type),
+        )
         result = EvictDeviceNextNodeResult(
             node_id=binding_result.node_id,
             made_progress=binding_result.made_progress,
@@ -1030,6 +1030,14 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self._emit_request_cache_salt
             and key.request_cache_salt is not key.cache_salt
         )
+        window_evicted_seqlens = (
+            {
+                self._ids.core(ct): params.get_evicted_seqlen(ct)
+                for ct in self._ids.windows
+            }
+            if len(self._ids.windows) > 1
+            else None
+        )
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
                 key=_radix_key_buffer(key),
@@ -1046,7 +1054,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 mamba_host_value=params.mamba_host_value,
                 allow_missing_mamba=params.allow_missing_mamba,
                 prev_prefix_len=params.prev_prefix_len,
-                swa_evicted_seqlen=params.get_evicted_seqlen(self.slot_id(TREE_WINDOW)),
+                swa_evicted_seqlen=(
+                    0
+                    if window_evicted_seqlens is not None
+                    else params.get_evicted_seqlen(self.slot_id(TREE_WINDOW))
+                ),
+                window_evicted_seqlens=window_evicted_seqlens,
                 swa_branching_seqlen=params.swa_branching_seqlen,
                 inserted_len=params.inserted_len,
                 priority=0 if params.priority is None else params.priority,
@@ -1211,10 +1224,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         self, node_id: NodeId
     ) -> tuple[torch.Tensor, dict[ComponentType, list[PoolTransfer]]]:
         device_value, comp_xfers = self._binding.build_backup_spec(node_id)
-        comp_xfers = _comp_xfers_from_binding(
-            comp_xfers, self._ids, self._pool_names_from_core
-        )
-        self._refresh_swa_backup_indices(comp_xfers.get(self.slot_id(TREE_WINDOW), ()))
+        comp_xfers = _comp_xfers_from_binding(comp_xfers, self._ids)
+        for window_ct in self._ids.windows:
+            self._refresh_swa_backup_indices(comp_xfers.get(window_ct, ()))
         return device_value, comp_xfers
 
     def _refresh_swa_backup_indices(self, transfers: Sequence[PoolTransfer]) -> None:
@@ -1224,8 +1236,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             return
         for transfer in transfers:
             if (
-                self._pool_names_to_core.get(str(transfer.name), transfer.name)
-                != PoolName.SWA
+                str(transfer.name) not in self._window_pool_names
                 or not transfer.nodes_to_load
             ):
                 continue
@@ -1253,9 +1264,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             token_ids=token_ids,
             hash_value=spec.hash_value,
             prefix_keys=spec.prefix_keys,
-            comp_xfers=_comp_xfers_from_binding(
-                spec.comp_xfers, self._ids, self._pool_names_from_core
-            ),
+            comp_xfers=_comp_xfers_from_binding(spec.comp_xfers, self._ids),
         )
 
     def build_hicache_transfers(
@@ -1283,10 +1292,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         if transfers is None:
             return None
-        transfers = [
-            _transfer_from_binding(transfer, self._pool_names_from_core)
-            for transfer in transfers
-        ]
+        transfers = [_transfer_from_binding(transfer) for transfer in transfers]
         if phase == CacheTransferPhase.BACKUP_HOST:
             self._refresh_swa_backup_indices(transfers)
         return transfers
@@ -1299,10 +1305,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         kv_xfer, comp_xfers = self._binding.build_load_back_spec(
             node_id, mamba_pool_idx
         )
-        kv_xfer = _transfer_from_binding(kv_xfer, self._pool_names_from_core)
-        comp_xfers = _comp_xfers_from_binding(
-            comp_xfers, self._ids, self._pool_names_from_core
-        )
+        kv_xfer = _transfer_from_binding(kv_xfer)
+        comp_xfers = _comp_xfers_from_binding(comp_xfers, self._ids)
         return kv_xfer, comp_xfers
 
     def prefetch_anchor_info(
@@ -1413,7 +1417,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         actions, mamba_exist = self._binding.commit_hicache_transfers(
             node_id,
             phase.value,
-            _comp_xfers_to_binding(comp_xfers, self._ids, self._pool_names_to_core),
+            _comp_xfers_to_binding(comp_xfers, self._ids),
             (
                 None
                 if insert_result is None
@@ -1428,10 +1432,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 if pool_storage_result is None
                 else (
                     pool_storage_result.kv_hit_pages,
-                    _pool_hits_to_core(
-                        pool_storage_result.extra_pool_hit_pages,
-                        self._pool_names_to_core,
-                    ),
+                    {
+                        str(name): pages
+                        for name, pages in pool_storage_result.extra_pool_hit_pages.items()
+                    },
                 )
             ),
         )
@@ -1448,7 +1452,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         self._binding.commit_backup(
             node_id,
             host_indices,
-            _comp_xfers_to_binding(comp_xfers, self._ids, self._pool_names_to_core),
+            _comp_xfers_to_binding(comp_xfers, self._ids),
         )
 
     def commit_load_back(
@@ -1461,8 +1465,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         actions = self._binding.commit_load_back(
             node_id,
             device_indices,
-            _transfer_to_binding(kv_xfer, self._pool_names_to_core),
-            _comp_xfers_to_binding(comp_xfers, self._ids, self._pool_names_to_core),
+            _transfer_to_binding(kv_xfer),
+            _comp_xfers_to_binding(comp_xfers, self._ids),
         )
         return self._cache_actions_from_tagged(actions)
 
@@ -1488,10 +1492,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         transfers = self._binding.build_external_linker_offload_transfers(node_id)
         if transfers is None:
             return None
-        return [
-            _transfer_from_binding(transfer, self._pool_names_from_core)
-            for transfer in transfers
-        ]
+        return [_transfer_from_binding(transfer) for transfer in transfers]
 
     def mark_external_cache_stored_path(
         self, from_node_id: NodeId, until_node_id: NodeId

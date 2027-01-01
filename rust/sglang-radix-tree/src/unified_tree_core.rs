@@ -16,16 +16,15 @@ use crate::components::{
     self, ComponentSet, FullComponent, MambaComponent, SwaComponent, TreeComponent,
 };
 use crate::components::{
-    BASE_COMPONENT_TYPE, ComponentType, FULL, Family, MAMBA, NUM_COMPONENT_TYPES, SWA,
+    BASE_COMPONENT_TYPE, ComponentType, FULL, Family, MAMBA, MAX_COMPONENT_TYPES,
+    NUM_BASE_COMPONENT_TYPES, SWA,
 };
 use crate::node::AccessEvents;
 use crate::node::Node;
 use crate::node::NodeArena;
 use crate::node::NodeSet;
 use crate::node::{ChildKeyType, HashDigest, KeyNamespace, KeyNamespaceRef, KeyQuery};
-use crate::node::{
-    NUM_VALUE_SLOTS, NodeAccessError, NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx,
-};
+use crate::node::{NodeAccessError, NodeId, NodeIdx_, TreeCoreRuntimeError, ValueSlotIdx};
 use crate::unified_lru_list::CostPriority;
 use crate::unified_lru_list::{
     EvictionStrategy, PriorityKey, TlruFloatConfig, get_eviction_strategy,
@@ -38,22 +37,17 @@ const COEXIST_RECLAIM_DIGEST_MASK: i64 = (1 << 42) - 1;
 const COMPONENT_UUID_RANGE_SIZE: i64 = 100_000_000_000_000;
 
 const fn component_uuid_initial_value(component_type: ComponentType) -> i64 {
-    let range_index = match component_type {
-        ComponentType::Swa => 0,
-        ComponentType::Full => 1,
-        ComponentType::Mamba => 2,
+    let range_index = match component_type.idx() {
+        1 => 0,
+        0 => 1,
+        2 => 2,
+        other => other as i64,
     };
     (range_index + 1) * COMPONENT_UUID_RANGE_SIZE
 }
 
-const COMPONENT_UUID_INITIAL_VALUES: [i64; NUM_COMPONENT_TYPES] = [
-    component_uuid_initial_value(FULL),
-    component_uuid_initial_value(SWA),
-    component_uuid_initial_value(MAMBA),
-];
-
 fn next_coexist_reclaim_digest(current: i64, node_id: NodeId, component_idx: usize) -> i64 {
-    let event = (node_id as i64 + 1) * NUM_COMPONENT_TYPES as i64 + component_idx as i64;
+    let event = (node_id as i64 + 1) * NUM_BASE_COMPONENT_TYPES as i64 + component_idx as i64;
     (current * COEXIST_RECLAIM_DIGEST_MULTIPLIER + event) & COEXIST_RECLAIM_DIGEST_MASK
 }
 
@@ -156,6 +150,8 @@ pub struct MatchResult {
     /// SWA tokens that hit on host (within the sliding window) and will be
     /// loaded back into the SWA device pool.
     pub swa_host_hit_length: usize,
+    /// Per-window-slot host hit lengths (all window slots, including single-window).
+    pub window_host_hit_lengths: HashMap<ComponentType, usize>,
     /// The longest page-aligned position that could have hit if an SWA window existed.
     pub swa_branching_seqlen: Option<usize>,
     /// Mamba slots that hit on host and will be loaded back; 0 or 1.
@@ -197,6 +193,8 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     pub prev_prefix_len: usize,
     /// The request's SWA-evicted prefix boundary; SWA data below it stays tombstoned.
     pub swa_evicted_seqlen: usize,
+    /// Per-window evicted seqlens when multiple window slots exist (None falls back to `swa_evicted_seqlen`).
+    pub window_evicted_seqlens: Option<HashMap<ComponentType, usize>>,
     /// The Full-KV-derived boundary whose SWA window this insert should materialize.
     pub swa_branching_seqlen: Option<usize>,
     /// The donated mamba slot for the insert target leaf; None on non-mamba trees.
@@ -215,15 +213,34 @@ pub struct InsertParams<'k, K: ChildKeyType> {
     pub track_adopted_ranges: bool,
 }
 
+impl<K: ChildKeyType> InsertParams<'_, K> {
+    pub fn get_window_evicted_seqlen(&self, component_type: ComponentType) -> usize {
+        match &self.window_evicted_seqlens {
+            Some(map) => map.get(&component_type).copied().unwrap_or(0),
+            None => self.swa_evicted_seqlen,
+        }
+    }
+}
+
 /// component data needed after the insert key has moved into its leaf
 pub struct InsertCommitParams<'a> {
     /// page-aligned atom count, retained after a cold commit moves the key
     pub aligned_key_len: usize,
     pub swa_evicted_seqlen: usize,
+    pub window_evicted_seqlens: Option<&'a HashMap<ComponentType, usize>>,
     pub swa_branching_seqlen: Option<usize>,
     pub mamba_value: Option<&'a Tensor>,
     pub mamba_host_value: Option<&'a Tensor>,
     pub allow_missing_mamba: bool,
+}
+
+impl InsertCommitParams<'_> {
+    pub fn get_window_evicted_seqlen(&self, component_type: ComponentType) -> usize {
+        match self.window_evicted_seqlens {
+            Some(map) => map.get(&component_type).copied().unwrap_or(0),
+            None => self.swa_evicted_seqlen,
+        }
+    }
 }
 
 /// Result of an insert.
@@ -311,6 +328,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     rotation_base: Option<i64>,
     pub(crate) prev_prefix_len: usize,
     swa_evicted_seqlen: usize,
+    window_evicted_seqlens: Option<HashMap<ComponentType, usize>>,
     swa_branching_seqlen: Option<usize>,
     mamba_value: Option<Tensor>,
     mamba_host_value: Option<Tensor>,
@@ -625,6 +643,15 @@ pub struct EvictionStepResult {
     pub swa_backup_num_tokens: usize,
 }
 
+/// Per-slot specification passed to `UnifiedTreeCore::new_with_slot_specs`.
+#[derive(Clone, Debug)]
+pub struct TreeSlotSpec {
+    pub component_type: ComponentType,
+    pub family: Family,
+    pub window_size: Option<usize>,
+    pub host_pool: Option<PoolName>,
+}
+
 /// The radix tree mechanism: owns the tree structure, per-node values, the
 /// per-component LRUs, the size/leaf bookkeeping, and the component drivers,
 /// plus `reset()`.
@@ -633,12 +660,15 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     /// Ordered component registry; each driver reports its own type.
     components: Vec<Arc<dyn TreeComponent<K> + Send + Sync>>,
     /// Prebuilt per-type driver lookup, indexed by `ComponentType::idx`.
-    components_by_type: [Option<Arc<dyn TreeComponent<K> + Send + Sync>>; NUM_COMPONENT_TYPES],
-    /// Each family's slot, indexed by `Family::idx`: the core finds the window
-    /// or state slot by its family, never by its id.
+    components_by_type: Vec<Option<Arc<dyn TreeComponent<K> + Send + Sync>>>,
+    /// First slot of each family, indexed by `Family::idx`.
     slot_of_family: [Option<ComponentType>; Family::COUNT],
+    /// All window-family slots in registration order.
+    window_slots: Vec<ComponentType>,
+    /// True when the tree has more than one window slot (windows stand alone).
+    independent_windows: bool,
     /// Per-component bookkeeping, indexed by `ComponentType::idx`.
-    pub(crate) component_states: [ComponentState; NUM_COMPONENT_TYPES],
+    pub(crate) component_states: Vec<ComponentState>,
     /// Nodes currently eligible for device eviction (D-leaves).
     pub(crate) evictable_device_leaves: NodeSet,
     /// Nodes currently eligible for host eviction (H-leaves).
@@ -652,8 +682,10 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     write_back_queued_count: usize,
     /// Present only during a device-eviction step, including its cascades.
     tracked_unbacked_tokens: Option<usize>,
-    /// Per-slot LRU lists, indexed by `ValueSlotIdx::idx`.
-    pub(crate) lru_lists: [UnifiedLRUList; NUM_VALUE_SLOTS],
+    /// Per-component device-tier LRU lists, indexed by `ComponentType::idx`.
+    pub(crate) device_lru_lists: Vec<UnifiedLRUList>,
+    /// Per-component host-tier LRU lists, indexed by `ComponentType::idx`.
+    pub(crate) host_lru_lists: Vec<UnifiedLRUList>,
     /// Device-eviction candidates; the lowest priority is popped first.
     pub(crate) full_evict_device_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>,
     /// Kept across one Full device-eviction walk: no priority changes mid-walk.
@@ -696,13 +728,15 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) mamba_path_cap_counts_host: bool,
 
     /// Per-component monotonic sources for lock-segment UUIDs.
-    pub(crate) component_uuid_counters: [i64; NUM_COMPONENT_TYPES],
+    pub(crate) component_uuid_counters: Vec<i64>,
     /// Shared empty device-index tensor (an empty match's indices).
     pub(crate) empty_device_indices: Tensor,
     /// The single in-flight resumable insert, if suspended at a barrier.
     ongoing_insert_walk_state: Option<InsertWalkState<K>>,
-    /// Device SWA access ticks, kept only under the joint_lru policy on the unified
-    /// memory pool's two-ended allocator (`CacheInitParams::joint_lru`).
+    /// Window slots participating in `joint_lru`, in component registration order.
+    pub(crate) joint_window_types: Vec<ComponentType>,
+    /// Device window access ticks, kept only under the joint_lru policy on the unified
+    /// memory pool's multi-ended allocator (`CacheInitParams::joint_lru`).
     pub(crate) joint_lru: Option<JointLRU>,
     /// The running joint eviction walk, if any.
     pub(crate) joint_walk: Option<JointEvictionWalk>,
@@ -719,7 +753,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         delta: i64,
     ) -> Result<(), TreeCoreRuntimeError> {
         let node_idx = self.arena.resolve(node_id)?;
-        if self.components_by_type[component_type.idx()].is_none() {
+        if self.try_component_by_type_(component_type).is_none() {
             return Err(TreeCoreRuntimeError::ComponentNotEnabled { component_type });
         }
         let node = self.arena.node(node_idx);
@@ -795,15 +829,36 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .collect()
     }
 
-    /// Build a tree core for the given component types with a fresh arena.
-    /// Fresh per-slot LRU lists.
-    pub(crate) fn new_lru_lists() -> [UnifiedLRUList; NUM_VALUE_SLOTS] {
-        std::array::from_fn(|i| UnifiedLRUList::new(ValueSlotIdx::from_idx(i)))
+    /// Fresh per-component device and host LRU lists sized to `num_slots`.
+    pub(crate) fn new_lru_lists(num_slots: usize) -> (Vec<UnifiedLRUList>, Vec<UnifiedLRUList>) {
+        let device = (0..num_slots)
+            .map(|i| UnifiedLRUList::new(ValueSlotIdx::device(ComponentType::from_idx(i))))
+            .collect();
+        let host = (0..num_slots)
+            .map(|i| UnifiedLRUList::new(ValueSlotIdx::host(ComponentType::from_idx(i))))
+            .collect();
+        (device, host)
+    }
+
+    fn num_slots(&self) -> usize {
+        self.components_by_type.len()
+    }
+
+    /// Whether `component_type` is one of this tree's window slots.
+    pub(crate) fn is_window_slot(&self, component_type: ComponentType) -> bool {
+        self.window_slots.contains(&component_type)
+    }
+
+    /// The ordinal index of `component_type` in `joint_window_types`, if tracked.
+    pub(crate) fn joint_window_ordinal(&self, component_type: ComponentType) -> Option<usize> {
+        self.joint_window_types
+            .iter()
+            .position(|&ct| ct == component_type)
     }
 
     /// The component's device-tier LRU list.
     pub(crate) fn device_lru_list(&self, component_type: ComponentType) -> &UnifiedLRUList {
-        self.lru_list_(ValueSlotIdx::device(component_type))
+        &self.device_lru_lists[component_type.idx()]
     }
 
     /// The component's device-tier LRU list, mutable.
@@ -811,12 +866,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         component_type: ComponentType,
     ) -> &mut UnifiedLRUList {
-        self.lru_list_mut_(ValueSlotIdx::device(component_type))
+        &mut self.device_lru_lists[component_type.idx()]
     }
 
     /// The component's host-tier LRU list.
     pub(crate) fn host_lru_list(&self, component_type: ComponentType) -> &UnifiedLRUList {
-        self.lru_list_(ValueSlotIdx::host(component_type))
+        &self.host_lru_lists[component_type.idx()]
     }
 
     /// The component's host-tier LRU list, mutable.
@@ -824,17 +879,27 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         component_type: ComponentType,
     ) -> &mut UnifiedLRUList {
-        self.lru_list_mut_(ValueSlotIdx::host(component_type))
+        &mut self.host_lru_lists[component_type.idx()]
     }
 
     /// The LRU list gated by the slot's lock.
     pub(crate) fn lru_list_(&self, slot: ValueSlotIdx) -> &UnifiedLRUList {
-        &self.lru_lists[slot.idx()]
+        let idx = slot.component_type().idx();
+        if slot.is_host() {
+            &self.host_lru_lists[idx]
+        } else {
+            &self.device_lru_lists[idx]
+        }
     }
 
     /// The LRU list gated by the slot's lock, mutable.
     pub(crate) fn lru_list_mut_(&mut self, slot: ValueSlotIdx) -> &mut UnifiedLRUList {
-        &mut self.lru_lists[slot.idx()]
+        let idx = slot.component_type().idx();
+        if slot.is_host() {
+            &mut self.host_lru_lists[idx]
+        } else {
+            &mut self.device_lru_lists[idx]
+        }
     }
 
     /// The component's device LRU list, mutable, paired with the arena the
@@ -844,7 +909,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         component_type: ComponentType,
     ) -> (&mut UnifiedLRUList, &NodeArena<K>) {
         (
-            &mut self.lru_lists[ValueSlotIdx::device(component_type).idx()],
+            &mut self.device_lru_lists[component_type.idx()],
             &self.arena,
         )
     }
@@ -950,27 +1015,91 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         params: &CacheInitParams,
         slots: &[(ComponentType, Family)],
     ) -> Result<(), String> {
-        let families: Vec<Family> = slots.iter().map(|&(_, family)| family).collect();
-        if families != [Family::Token]
-            && families != [Family::Token, Family::Window]
-            && families != [Family::Token, Family::State]
-            && families != [Family::Token, Family::Window, Family::State]
-        {
-            return Err("only the [token], [token, window], [token, state], and [token, window, state] slot families are supported".to_owned());
-        }
-        if let Some(&(slot, family)) = slots
+        let specs: Vec<TreeSlotSpec> = slots
             .iter()
-            .find(|&&(slot, family)| slot != components::native_slot(family))
-        {
-            return Err(format!(
-                "the native {family:?} driver serves slot {:?}, not {slot:?}",
-                components::native_slot(family)
-            ));
+            .map(|&(component_type, family)| TreeSlotSpec {
+                component_type,
+                family,
+                window_size: None,
+                host_pool: None,
+            })
+            .collect();
+        Self::validate_init_params_with_specs(params, &specs)
+    }
+
+    /// Validate a tree slot specification list (supporting 0, 1, or N window slots).
+    pub fn validate_init_params_with_specs(
+        params: &CacheInitParams,
+        specs: &[TreeSlotSpec],
+    ) -> Result<(), String> {
+        if specs.is_empty() || specs[0].family != Family::Token {
+            return Err("the first slot must belong to the token family".to_owned());
         }
-        if families.contains(&Family::Window) && params.swa_sliding_window_size.is_none() {
-            return Err("the window slot requires swa_sliding_window_size".to_owned());
+        let mut seen_slots = ComponentSet::EMPTY;
+        let mut token_count = 0usize;
+        let mut state_count = 0usize;
+        let mut window_count = 0usize;
+        for spec in specs {
+            if spec.component_type.idx() >= MAX_COMPONENT_TYPES {
+                return Err(format!(
+                    "slot id {} exceeds maximum supported component slots ({MAX_COMPONENT_TYPES})",
+                    spec.component_type.idx()
+                ));
+            }
+            if seen_slots.contains(spec.component_type) {
+                return Err(format!("duplicate slot id {:?}", spec.component_type));
+            }
+            seen_slots.insert(spec.component_type);
+            match spec.family {
+                Family::Token => {
+                    token_count += 1;
+                    if spec.component_type != FULL {
+                        return Err(format!(
+                            "the native Token driver serves slot {FULL:?}, not {:?}",
+                            spec.component_type
+                        ));
+                    }
+                }
+                Family::State => {
+                    state_count += 1;
+                    if spec.component_type != MAMBA {
+                        return Err(format!(
+                            "the native State driver serves slot {MAMBA:?}, not {:?}",
+                            spec.component_type
+                        ));
+                    }
+                }
+                Family::Window => {
+                    if spec.component_type == FULL || spec.component_type == MAMBA {
+                        return Err(format!(
+                            "window slot cannot use reserved slot {:?}",
+                            spec.component_type
+                        ));
+                    }
+                    if window_count == 0 && spec.component_type != SWA {
+                        return Err(format!(
+                            "the first window slot must be {SWA:?}, not {:?}",
+                            spec.component_type
+                        ));
+                    }
+                    if state_count > 0 {
+                        return Err("window slots must precede the state slot".to_owned());
+                    }
+                    window_count += 1;
+                    if spec
+                        .window_size
+                        .or(params.swa_sliding_window_size)
+                        .is_none()
+                    {
+                        return Err("the window slot requires swa_sliding_window_size".to_owned());
+                    }
+                }
+            }
         }
-        if families.contains(&Family::State) && params.mamba_cache_chunk_size.is_none() {
+        if token_count != 1 || state_count > 1 {
+            return Err("only one token slot and at most one state slot are supported".to_owned());
+        }
+        if state_count > 0 && params.mamba_cache_chunk_size.is_none() {
             return Err("the state slot requires mamba_cache_chunk_size".to_owned());
         }
         if params.page_size == 0 {
@@ -1004,19 +1133,52 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Build a core for `slots`, each slot's id and family as the plan gives
     /// them: the family chooses the driver, the id names its slot.
     pub fn new_with_slots(params: CacheInitParams, slots: Vec<(ComponentType, Family)>) -> Self {
-        let slot_ids: Vec<ComponentType> = slots.iter().map(|&(slot, _)| slot).collect();
+        let specs = slots
+            .into_iter()
+            .map(|(component_type, family)| TreeSlotSpec {
+                component_type,
+                family,
+                window_size: None,
+                host_pool: None,
+            })
+            .collect();
+        Self::new_with_slot_specs(params, specs)
+    }
+
+    /// Build a core from full per-slot specifications (supports N window slots).
+    pub fn new_with_slot_specs(params: CacheInitParams, specs: Vec<TreeSlotSpec>) -> Self {
+        let slot_ids: Vec<ComponentType> = specs.iter().map(|s| s.component_type).collect();
         Self::validate_components_(&slot_ids, params.page_size);
-        let mut components = Vec::with_capacity(slots.len());
-        for &(slot, family) in &slots {
-            let component: Arc<dyn TreeComponent<K> + Send + Sync> = match family {
+        let independent_windows = specs
+            .iter()
+            .filter(|spec| spec.family == Family::Window)
+            .count()
+            > 1;
+        let mut components = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let component: Arc<dyn TreeComponent<K> + Send + Sync> = match spec.family {
                 Family::Token => Arc::new(FullComponent),
-                Family::Window => Arc::new(SwaComponent::new(&params)),
+                Family::Window => {
+                    let window_size = spec
+                        .window_size
+                        .or(params.swa_sliding_window_size)
+                        .expect("the SWA component requires swa_sliding_window_size");
+                    let pool_name = spec.host_pool.clone().unwrap_or(PoolName::Swa);
+                    Arc::new(SwaComponent::new_for_slot(
+                        spec.component_type,
+                        window_size,
+                        pool_name,
+                        independent_windows,
+                        &params,
+                    ))
+                }
                 Family::State => Arc::new(MambaComponent::new(&params)),
             };
             assert_eq!(
                 component.component_type(),
-                slot,
-                "the native {family:?} driver serves slot {:?}",
+                spec.component_type,
+                "the native {:?} driver serves slot {:?}",
+                spec.family,
                 component.component_type()
             );
             components.push(component);
@@ -1042,13 +1204,26 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> Self {
         let component_types: Vec<_> = components.iter().map(|c| c.component_type()).collect();
         Self::validate_components_(&component_types, params.page_size);
-        let arena = NodeArena::new(component_types.clone(), params.page_size);
+        let num_slots = component_types
+            .iter()
+            .map(|ct| ct.idx() + 1)
+            .max()
+            .unwrap_or(0)
+            .max(NUM_BASE_COMPONENT_TYPES);
+        let arena = NodeArena::new(component_types, params.page_size);
+        let (device_lru_lists, host_lru_lists) = Self::new_lru_lists(num_slots);
+        let component_uuid_counters = (0..num_slots)
+            .map(|idx| component_uuid_initial_value(ComponentType::from_idx(idx)))
+            .collect();
+        let joint_lru_enabled = params.joint_lru;
         let mut tree_core = UnifiedTreeCore {
             arena,
             components: Vec::new(),
-            components_by_type: Default::default(),
+            components_by_type: vec![None; num_slots],
             slot_of_family: Default::default(),
-            component_states: Default::default(),
+            window_slots: Vec::new(),
+            independent_windows: false,
+            component_states: (0..num_slots).map(|_| ComponentState::default()).collect(),
             evictable_device_leaves: NodeSet::new(),
             evictable_host_leaves: NodeSet::new(),
             full_coexisting_host_nodes: NodeSet::new(),
@@ -1057,8 +1232,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             write_back_coexist_reclaim_digest: 0,
             write_back_queued_count: 0,
             tracked_unbacked_tokens: None,
-            // Disabled components keep harmless empty lists, like component_states.
-            lru_lists: Self::new_lru_lists(),
+            device_lru_lists,
+            host_lru_lists,
             full_evict_device_heap: BinaryHeap::new(),
             full_evict_host_heap: None,
             mamba_cost_heap: BinaryHeap::new(),
@@ -1083,14 +1258,20 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             namespaced_event_hashes: HashMap::new(),
             write_through_threshold: params.write_through_threshold,
             mamba_path_cap_counts_host: false,
-            component_uuid_counters: COMPONENT_UUID_INITIAL_VALUES,
+            component_uuid_counters,
             empty_device_indices: params.empty_device_indices,
             ongoing_insert_walk_state: None,
-            joint_lru: params.joint_lru.then(JointLRU::default),
+            joint_window_types: Vec::new(),
+            joint_lru: None,
             joint_walk: None,
         };
         for component in components {
             tree_core.register_component_(component);
+        }
+        tree_core.independent_windows = tree_core.window_slots.len() > 1;
+        if joint_lru_enabled {
+            tree_core.joint_window_types = tree_core.window_slots.clone();
+            tree_core.joint_lru = Some(JointLRU::new(tree_core.joint_window_types.len()));
         }
         tree_core
     }
@@ -1135,10 +1316,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// match result.
     pub fn reset(&mut self) {
         self.arena.reset();
+        let num_slots = self.num_slots();
         if let Some(joint_lru) = &mut self.joint_lru {
-            *joint_lru = JointLRU::default();
+            *joint_lru = JointLRU::new(self.joint_window_types.len());
         }
-        self.component_states = Default::default();
+        self.component_states = (0..num_slots).map(|_| ComponentState::default()).collect();
         self.evictable_device_leaves = NodeSet::new();
         self.evictable_host_leaves = NodeSet::new();
         self.full_coexisting_host_nodes = NodeSet::new();
@@ -1147,7 +1329,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.write_back_coexist_reclaim_digest = 0;
         self.write_back_queued_count = 0;
         self.tracked_unbacked_tokens = None;
-        self.lru_lists = Self::new_lru_lists();
+        let (device_lru_lists, host_lru_lists) = Self::new_lru_lists(num_slots);
+        self.device_lru_lists = device_lru_lists;
+        self.host_lru_lists = host_lru_lists;
         self.full_evict_device_heap.clear();
         self.full_evict_host_heap = None;
         self.mamba_cost_heap.clear();
@@ -1365,6 +1549,41 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             cache_actions,
         );
         Ok(())
+    }
+
+    /// Release locks of components ranking below the windows (e.g. Mamba) once
+    /// every window has released its own early; returns the released components.
+    pub fn dec_locks_below_windows(
+        &mut self,
+        node_id: NodeId,
+        params: &DecLockRefParams,
+    ) -> Result<Vec<ComponentType>, NodeAccessError> {
+        let node_idx = self.arena.resolve(node_id)?;
+        self.assert_receipt_anchor_(node_idx, params);
+        let Some(window) = self
+            .slot_of_family(Family::Window)
+            .and_then(|slot| self.try_component_by_type_(slot))
+        else {
+            return Ok(Vec::new());
+        };
+        if self.arena.node(node_idx).is_root() {
+            return Ok(Vec::new());
+        }
+        let window_priority = window.eviction_priority(/* is_leaf = */ false);
+        let mut released = Vec::new();
+        for i in (0..self.components.len()).rev() {
+            let component = Arc::clone(&self.components[i]);
+            let ct = component.component_type();
+            if params.skipped_lock_components.contains(ct) {
+                continue;
+            }
+            if component.eviction_priority(/* is_leaf = */ false) < window_priority {
+                component
+                    .release_component_lock(self, node_idx, params, /* lock_host = */ false);
+                released.push(ct);
+            }
+        }
+        Ok(released)
     }
 
     /// Early-release the SWA portion of a request's tree lock, plus any
@@ -1841,6 +2060,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             mamba_host_hit_length: 0,
             mamba_branching_seqlen: None,
             swa_host_hit_length: 0,
+            window_host_hit_lengths: HashMap::new(),
             swa_branching_seqlen: None,
             full_kv_hit_length,
             cache_actions: Vec::new(),
@@ -1876,6 +2096,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             full_device_match_len: None,
             host_hit_length: 0,
             swa_host_hit_length: 0,
+            window_host_hit_lengths: HashMap::new(),
             swa_branching_seqlen: None,
             full_kv_hit_length: 0,
             mamba_host_hit_length: 0,
@@ -2060,6 +2281,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             rotation_base: params.rotation_base,
             prev_prefix_len: params.prev_prefix_len,
             swa_evicted_seqlen: params.swa_evicted_seqlen,
+            window_evicted_seqlens: params.window_evicted_seqlens.clone(),
             swa_branching_seqlen: params.swa_branching_seqlen,
             mamba_value: params.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: params.mamba_host_value.as_ref().map(Tensor::shallow_clone),
@@ -2237,6 +2459,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             value: state.value.shallow_clone(),
             prev_prefix_len: state.prev_prefix_len,
             swa_evicted_seqlen: state.swa_evicted_seqlen,
+            window_evicted_seqlens: state.window_evicted_seqlens.clone(),
             swa_branching_seqlen: state.swa_branching_seqlen,
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
@@ -2291,6 +2514,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             value: state.value.shallow_clone(),
             prev_prefix_len: state.prev_prefix_len,
             swa_evicted_seqlen: state.swa_evicted_seqlen,
+            window_evicted_seqlens: state.window_evicted_seqlens.clone(),
             swa_branching_seqlen: state.swa_branching_seqlen,
             mamba_value: state.mamba_value.as_ref().map(Tensor::shallow_clone),
             mamba_host_value: state.mamba_host_value.as_ref().map(Tensor::shallow_clone),
@@ -2321,12 +2545,31 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
 
         let dup_start = state.prev_prefix_len.saturating_sub(cursor);
-        if dup_start < consumed_from {
+        if dup_start < consumed_from && self.independent_windows {
+            // Each window component released its duplicate slices or rehomed them.
+            state.pending_actions.push(Box::new(FreeDeviceKVFullOnly {
+                indices: vec![value_slice.narrow(
+                    0,
+                    dup_start as i64,
+                    (consumed_from - dup_start) as i64,
+                )],
+                tree_owned: false,
+            }));
+        } else if dup_start < consumed_from {
             // The duplicate slice may straddle this request's own eviction
             // floor; below it only the full side is still ours to release.
             let dup_len = consumed_from - dup_start;
-            let swa_already_freed = state
-                .swa_evicted_seqlen
+            let evicted_seqlen =
+                self.slot_of_family(Family::Window)
+                    .map_or(state.swa_evicted_seqlen, |ct| {
+                        state
+                            .window_evicted_seqlens
+                            .as_ref()
+                            .map_or(state.swa_evicted_seqlen, |m| {
+                                m.get(&ct).copied().unwrap_or(0)
+                            })
+                    });
+            let swa_already_freed = evicted_seqlen
                 .saturating_sub(cursor + dup_start)
                 .min(dup_len);
             if swa_already_freed > 0 {
@@ -2437,6 +2680,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let params = InsertCommitParams {
             aligned_key_len: state.aligned_key_len,
             swa_evicted_seqlen: state.swa_evicted_seqlen,
+            window_evicted_seqlens: state.window_evicted_seqlens.as_ref(),
             swa_branching_seqlen: state.swa_branching_seqlen,
             mamba_value: state.mamba_value.as_ref(),
             mamba_host_value: state.mamba_host_value.as_ref(),
@@ -2621,16 +2865,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             EvictLayer::Device,
             /* skip_existing = */ true,
         );
-        // A split moves no data, so an SWA fragment keeps the suffix's access.
-        let swa_fragment =
-            self.joint_lru.is_some() && self.device_lru_list(SWA).in_list(Some(new_node_id));
-        if let Some(joint_lru) = &mut self.joint_lru
-            && swa_fragment
-        {
-            let tick = joint_lru
-                .swa_tick(child_id)
-                .expect("a device SWA entry has an access tick");
-            joint_lru.set_swa_tick(new_node_id, tick);
+        // A split moves no data, so each window fragment keeps the suffix's access.
+        if let Some(joint_lru) = &mut self.joint_lru {
+            for (window_idx, &window) in self.joint_window_types.iter().enumerate() {
+                if self.device_lru_lists[window.idx()].in_list(Some(new_node_id)) {
+                    let tick = joint_lru
+                        .window_tick(window_idx, child_id)
+                        .expect("a device window entry has an access tick");
+                    joint_lru.set_window_tick(window_idx, new_node_id, tick);
+                }
+            }
         }
         // Other policies count the suffix as just accessed; under joint_lru it
         // keeps its Full recency too.
@@ -2845,7 +3089,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Register a component driver into the ordered fan-out list and the
-    /// by-type lookup slot; rejects duplicates.
+    /// by-type lookup slot; rejects duplicate slot ids and duplicate non-window families.
     pub(crate) fn register_component_(
         &mut self,
         component: Arc<dyn TreeComponent<K> + Send + Sync>,
@@ -2858,11 +3102,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         *slot = Some(Arc::clone(&component));
         let family = component.family();
-        assert!(
-            self.slot_of_family[family.idx()].is_none(),
-            "a second {family:?} slot ({component_type:?}); the native core keeps one per family"
-        );
-        self.slot_of_family[family.idx()] = Some(component_type);
+        if family == Family::Window {
+            if self.slot_of_family[family.idx()].is_none() {
+                self.slot_of_family[family.idx()] = Some(component_type);
+            }
+            self.window_slots.push(component_type);
+        } else {
+            assert!(
+                self.slot_of_family[family.idx()].is_none(),
+                "a second {family:?} slot ({component_type:?}); the native core keeps one per non-window family"
+            );
+            self.slot_of_family[family.idx()] = Some(component_type);
+        }
         self.components.push(component);
     }
 
@@ -2909,7 +3160,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         component_type: ComponentType,
     ) -> Option<Arc<dyn TreeComponent<K> + Send + Sync>> {
         // Cloning the Arc hands out an owned driver, leaving the registry unborrowed.
-        self.components_by_type[component_type.idx()].clone()
+        self.components_by_type
+            .get(component_type.idx())
+            .and_then(|slot| slot.clone())
     }
 
     /// Begin a component's device-eviction walk for up to request_cnt tokens.
@@ -2949,7 +3202,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let state = self.component_state(component_type);
         if Some(component_type) == self.slot_of_family(Family::State) {
             result.mamba_backup_node_id = state.evict_device_pending_node;
-        } else if Some(component_type) == self.slot_of_family(Family::Window) {
+        } else if self.is_window_slot(component_type) {
             result.swa_backup_node_id = state.evict_device_pending_node;
             result.swa_backup_num_tokens = state.evict_device_pending_num_tokens;
         }
@@ -2972,6 +3225,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Finish an internal SWA eviction after its best-effort host backup.
     pub fn finish_swa_state_eviction(&mut self, node_id: NodeId) -> EvictionStepResult {
         self.finish_internal_component_eviction_(self.family_slot_(Family::Window), node_id)
+    }
+
+    /// Finish an internal window-slot eviction for an explicit window component.
+    pub fn finish_swa_state_eviction_for(
+        &mut self,
+        component_type: ComponentType,
+        node_id: NodeId,
+    ) -> EvictionStepResult {
+        self.finish_internal_component_eviction_(component_type, node_id)
     }
 
     fn finish_internal_component_eviction_(
@@ -3054,8 +3316,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .evict_device_end(self);
     }
 
-    /// Begin a joint Full/SWA eviction walk over one heap of eligible Full leaves
-    /// and SWA entries, ordered by their access ticks.
+    /// Begin a joint Full/Window eviction walk over one heap of eligible Full leaves
+    /// and all tracked window entries, ordered by their access ticks.
     pub fn start_joint_eviction(&mut self) {
         assert!(
             self.joint_walk.is_none(),
@@ -3065,26 +3327,40 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.joint_lru.is_some(),
             "joint eviction needs a joint_lru tree"
         );
-        // SWA victims evict through the SWA walk without collapsing Full leaves.
-        self.evict_device_start(SWA, usize::MAX);
-        self.component_state_mut(SWA).evict_device_strip_only = true;
+        let windows = self.joint_window_types.clone();
+        // Window victims evict through each window's walk without collapsing Full leaves.
+        for &window in &windows {
+            self.evict_device_start(window, usize::MAX);
+            self.component_state_mut(window).evict_device_strip_only = true;
+        }
         let mut heap = BinaryHeap::new();
         for idx in self.evictable_device_leaves.iter() {
             let rank = self.arena.node(idx).id;
             heap.push(Reverse(self.joint_eviction_entry_(idx, FULL, rank)));
         }
-        // Equal SWA ticks (a split's fragments) keep the SWA LRU order.
-        let mut cursor = self.device_lru_list(SWA).get_lru_no_lock(&self.arena);
-        let mut rank = 0;
-        while let Some(idx) = cursor {
-            heap.push(Reverse(self.joint_eviction_entry_(idx, SWA, rank)));
-            rank += 1;
-            cursor = self.device_lru_list(SWA).get_prev_no_lock(idx, &self.arena);
+        // Equal window ticks (a split's fragments) keep that window's LRU order.
+        for &window in &windows {
+            let mut cursor = self.device_lru_list(window).get_lru_no_lock(&self.arena);
+            let mut rank = 0;
+            while let Some(idx) = cursor {
+                heap.push(Reverse(self.joint_eviction_entry_(idx, window, rank)));
+                rank += 1;
+                cursor = self
+                    .device_lru_list(window)
+                    .get_prev_no_lock(idx, &self.arena);
+            }
         }
         self.joint_walk = Some(JointEvictionWalk {
             heap,
             last_full_parent: None,
         });
+    }
+
+    fn component_order_(&self, component_type: ComponentType) -> usize {
+        self.components
+            .iter()
+            .position(|c| c.component_type() == component_type)
+            .expect("component must be registered")
     }
 
     fn joint_eviction_entry_(
@@ -3096,16 +3372,19 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let tick = if component_type == FULL {
             self.arena.node(idx).last_access_counter
         } else {
+            let window_idx = self
+                .joint_window_ordinal(component_type)
+                .expect("window component must be tracked by joint_lru");
             self.joint_lru
                 .as_ref()
                 .expect("joint eviction needs a joint_lru tree")
-                .swa_tick(idx)
-                .expect("a device SWA entry has an access tick")
+                .window_tick(window_idx, idx)
+                .expect("a device window entry has an access tick")
         };
-        (tick, component_type.idx(), rank, idx)
+        (tick, self.component_order_(component_type), rank, idx)
     }
 
-    /// Pop the oldest still-eligible entry. An SWA victim becomes the SWA walk's
+    /// Pop the oldest still-eligible entry. A window victim becomes that window walk's
     /// cursor; a Full victim is a device leaf for the caller to evict.
     pub fn next_joint_eviction_victim(&mut self) -> Option<(ComponentType, NodeId)> {
         let walk = self
@@ -3120,20 +3399,21 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.joint_walk_mut_().heap.push(Reverse(entry));
         }
         loop {
-            let Reverse((_, component, _, idx)) = self.joint_walk_mut_().heap.pop()?;
-            if component == FULL.idx() {
+            let Reverse((_, slot_order, _, idx)) = self.joint_walk_mut_().heap.pop()?;
+            let ct = self.components[slot_order].component_type();
+            if ct == FULL {
                 if self.evictable_device_leaves.contains(idx) {
                     let node = self.arena.node(idx);
                     let (parent, node_id) = (node.try_parent(), node.id);
                     self.joint_walk_mut_().last_full_parent = parent;
                     return Some((FULL, node_id));
                 }
-            // A cascade or an earlier step may have removed this SWA entry.
-            } else if self.device_lru_list(SWA).in_list(Some(idx))
-                && self.arena.device_lock_ref(idx, SWA) == 0
+            // A cascade or an earlier step may have removed this window entry.
+            } else if self.device_lru_list(ct).in_list(Some(idx))
+                && self.arena.device_lock_ref(idx, ct) == 0
             {
-                self.component_state_mut(SWA).evict_device_cursor = Some(idx);
-                return Some((SWA, self.arena.node(idx).id));
+                self.component_state_mut(ct).evict_device_cursor = Some(idx);
+                return Some((ct, self.arena.node(idx).id));
             }
         }
     }
@@ -3144,10 +3424,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .expect("joint eviction not started")
     }
 
-    /// End the joint eviction walk and its SWA walk.
+    /// End the joint eviction walk and all window walks.
     pub fn end_joint_eviction(&mut self) {
         assert!(self.joint_walk.is_some(), "joint eviction not started");
-        self.evict_device_end(SWA);
+        let windows = self.joint_window_types.clone();
+        for window in windows {
+            self.evict_device_end(window);
+        }
         self.joint_walk = None;
     }
 
@@ -3610,13 +3893,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) {
+        if target == EvictLayer::Device
+            && self
+                .component_state(trigger_component_type)
+                .evict_device_strip_only
+        {
+            self.update_evictable_leaf_sets_(node_id);
+            return;
+        }
         let is_leaf = match target {
-            EvictLayer::Device => {
-                self.evictable_device_leaves.contains(node_id)
-                    && !self
-                        .component_state(trigger_component_type)
-                        .evict_device_strip_only
-            }
+            EvictLayer::Device => self.evictable_device_leaves.contains(node_id),
             EvictLayer::Host => self.evictable_host_leaves.contains(node_id),
             EvictLayer::All => panic!("cascade_evict_: EvictLayer::All is not a single layer"),
         };
@@ -3731,7 +4017,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         // Arena slots are reused, so discard tracking before freeing the node.
         self.full_coexisting_host_nodes.discard(node_id);
         if let Some(joint_lru) = &mut self.joint_lru {
-            joint_lru.clear_swa_tick(node_id);
+            joint_lru.clear_node(node_id);
         }
         self.namespaced_event_hashes
             .remove(&self.arena.node(node_id).id);
@@ -3792,10 +4078,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if lru.in_list(Some(node_id)) {
                 lru.remove_node(node_id);
             }
-            if component_type == SWA
+            if let Some(window_idx) = self.joint_window_ordinal(component_type)
                 && let Some(joint_lru) = &mut self.joint_lru
             {
-                joint_lru.clear_swa_tick(node_id);
+                joint_lru.clear_window_tick(window_idx, node_id);
             }
         }
         if target.contains(EvictLayer::Host) {
@@ -3831,7 +4117,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if node.is_device_locked() || node.is_host_locked() {
                 break;
             }
-            let has_device = node.values[ct.idx()].value.is_some();
+            let has_device = node.has_device_value(ct);
             let has_host = node.has_host_value(ct);
 
             if has_device {
@@ -5447,8 +5733,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         spans
     }
 
-    fn validate_swa_span_(&self, key: &K, start: usize, end: usize) -> Result<(), String> {
-        if self.slot_of_family(Family::Window).is_none() {
+    fn validate_swa_span_(
+        &self,
+        key: &K,
+        start: usize,
+        end: usize,
+        component_type: ComponentType,
+    ) -> Result<(), String> {
+        if !self.is_window_slot(component_type) {
             return Err("SWA component is not enabled".into());
         }
         if start > end || end > key.atom_len() {
@@ -5469,15 +5761,29 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         start: usize,
         end: usize,
     ) -> Result<Vec<(usize, usize)>, String> {
-        self.validate_swa_span_(key, start, end)?;
-        let window = self.family_slot_(Family::Window);
+        let window = self
+            .slot_of_family(Family::Window)
+            .ok_or_else(|| "SWA component is not enabled".to_owned())?;
+        self.swa_tombstone_ranges_for(key, namespace, start, end, window)
+    }
+
+    /// Maximal tombstoned ranges for a specific window slot within `[start, end)`.
+    pub fn swa_tombstone_ranges_for(
+        &self,
+        key: &K,
+        namespace: KeyNamespaceRef<'_>,
+        start: usize,
+        end: usize,
+        component_type: ComponentType,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.validate_swa_span_(key, start, end, component_type)?;
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         if start == end {
             return Ok(ranges);
         }
         for (child_id, pos, prefix_len) in self.collect_matched_spans_(key, namespace, end) {
             let seg_end = pos + prefix_len;
-            if seg_end <= start || self.arena.has_device_value(child_id, window) {
+            if seg_end <= start || self.arena.has_device_value(child_id, component_type) {
                 continue;
             }
             let lo = start.max(pos);
@@ -5507,8 +5813,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         window_end: usize,
         swa_values: &Tensor,
     ) -> Result<CacheActions, String> {
-        self.validate_swa_span_(key, window_start, window_end)?;
-        let window = self.family_slot_(Family::Window);
+        let window = self
+            .slot_of_family(Family::Window)
+            .ok_or_else(|| "SWA component is not enabled".to_owned())?;
+        self.attach_swa_window_for(key, namespace, window_start, window_end, swa_values, window)
+    }
+
+    /// Publish loaded window slots for an explicit window component into a tombstoned span.
+    pub fn attach_swa_window_for(
+        &mut self,
+        key: &K,
+        namespace: KeyNamespaceRef<'_>,
+        window_start: usize,
+        window_end: usize,
+        swa_values: &Tensor,
+        component_type: ComponentType,
+    ) -> Result<CacheActions, String> {
+        self.validate_swa_span_(key, window_start, window_end, component_type)?;
         if swa_values.kind() != Kind::Int64 {
             return Err("attach_swa_window requires int64 values".to_owned());
         }
@@ -5535,7 +5856,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if pos + prefix_len <= window_start {
                 continue;
             }
-            if self.arena.has_device_value(child_id, window) {
+            if self.arena.has_device_value(child_id, component_type) {
                 return Err(format!(
                     "attach_swa_window over live SWA at [{}, {})",
                     window_start.max(pos),
@@ -5579,7 +5900,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     (seg_end - seg_start) as i64,
                 )
                 .copy();
-            self.set_component_device_value_(target, window, values);
+            self.set_component_device_value_(target, component_type, values);
         }
         Ok(actions)
     }
@@ -5619,10 +5940,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             host_lru.remove_node(node_id);
         }
         self.device_lru_list_mut(component_type).insert_mru(node_id);
-        if component_type == SWA
-            && let Some(joint_lru) = &mut self.joint_lru
+        if let Some(window_idx) = self.joint_window_ordinal(component_type)
+            && self.joint_lru.is_some()
         {
-            joint_lru.set_swa_tick(node_id, self.arena.get_and_bump_access_counter());
+            let tick = self.arena.get_and_bump_access_counter();
+            self.joint_lru
+                .as_mut()
+                .expect("checked above")
+                .set_window_tick(window_idx, node_id, tick);
         }
         // A value materialized under lock is protected; the last release
         // moves it to evictable.
@@ -5721,7 +6046,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let root = self.arena.node(root_idx);
         for i in 0..self.components.len() {
             let ct = self.components[i].component_type();
-            if root.values[ct.idx()].value.is_some() {
+            if root.has_device_value(ct) {
                 errors.push(format!(
                     "[Root] root {root_idx} holds a {ct:?} device value"
                 ));
@@ -5729,7 +6054,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             if root.has_host_value(ct) {
                 errors.push(format!("[Root] root {root_idx} holds a {ct:?} host value"));
             }
-            if root.values[ct.idx()].lock_ref == 0 {
+            if root.device_lock_ref(ct) == 0 {
                 errors.push(format!("[Root] root {root_idx} {ct:?} lock_ref=0"));
             }
         }
@@ -5852,7 +6177,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 if ct == MAMBA && node.has_device_value(ct) && node.has_host_value(ct) {
                     expected_mamba_duplicates += 1;
                 }
-                if node.values[ct.idx()].value.is_some() && !full_dev {
+                if node.has_device_value(ct) && !full_dev {
                     errors.push(format!(
                         "node {node_id} {ct:?} device present but Full.value=None"
                     ));
@@ -5896,11 +6221,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let full_lock = node.device_lock_ref(FULL);
             for i in 0..self.components.len() {
                 let ct = self.components[i].component_type();
-                let device_state = &node.values[ct.idx()];
-                if ct != BASE_COMPONENT_TYPE && full_lock < device_state.lock_ref {
+                let lock_ref = node.device_lock_ref(ct);
+                if ct != BASE_COMPONENT_TYPE && full_lock < lock_ref {
                     errors.push(format!(
-                        "node {node_id} full_lock={full_lock} < {ct:?}_lock={}",
-                        device_state.lock_ref
+                        "node {node_id} full_lock={full_lock} < {ct:?}_lock={lock_ref}"
                     ));
                 }
                 // Locked tombstones are legal: segment locks count every
@@ -6046,7 +6370,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                         continue;
                     }
                     let node = self.arena.node(node_id);
-                    let has_device = node.values[ct.idx()].value.is_some();
+                    let has_device = node.has_device_value(ct);
                     if has_device != lru.in_list(Some(node_id)) {
                         errors.push(format!(
                             "{ct:?} device LRU mismatch at node {node_id}: value={has_device} in_lru={}",
@@ -6632,7 +6956,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 .iter()
                 .map(|component| {
                     let ct = component.component_type();
-                    let state = if node.values[ct.idx()].value.is_some() {
+                    let state = if node.has_device_value(ct) {
                         "yes"
                     } else {
                         "no"
@@ -6725,7 +7049,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 if ct == BASE_COMPONENT_TYPE {
                     continue;
                 }
-                if let Some(value) = &node.values[ct.idx()].value {
+                if let Some(value) = node.try_device_value(ct) {
                     total_aux_size += value.size()[0] as usize;
                 }
             }

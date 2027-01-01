@@ -46,19 +46,13 @@ _RUST_TREE_CORE_MANIFEST = (
 logger = logging.getLogger(__name__)
 _TOOLCHAIN_PROBE_TIMEOUT_S = 10.0
 
-# The id the native core stores each family's slot by. The native core keeps
-# one slot per family; the Rust adapter maps the tree's slot ids to these.
+# Base slot ids used by the native core for each family. Additional window
+# slots are assigned sequential ids starting at 3 by the Rust adapter.
 NATIVE_FAMILY_IDS = {
     TREE_TOKEN: ComponentType.FULL,
     TREE_WINDOW: ComponentType.SWA,
     TREE_STATE: ComponentType.MAMBA,
 }
-
-
-def several_window_slots(tree_slots) -> bool:
-    """Whether a tree keeps more than one window slot: the native core keeps
-    one."""
-    return sum(slot.family == TREE_WINDOW for slot in tree_slots) > 1
 
 
 def non_native_slots(tree_slots) -> list:
@@ -69,8 +63,6 @@ def non_native_slots(tree_slots) -> list:
 def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
     if params.enable_session_radix_cache:
         return "session-aware caching requires the Python TreeCore"
-    if params.tree_slots is not None and several_window_slots(params.tree_slots):
-        return "a tree with several window slots requires the Python TreeCore"
     if params.tree_slots is not None and non_native_slots(params.tree_slots):
         return "the configured components require the Python TreeCore"
     if params.component_registry_override:

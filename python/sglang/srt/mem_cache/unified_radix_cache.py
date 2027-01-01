@@ -1406,7 +1406,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ):
                 self.evict_host(needed, component_type)
             self.backup_node_for_write_back(node_id)
-            result = self.tree_core.finish_swa_state_eviction(node_id)
+            result = self.tree_core.finish_swa_state_eviction(node_id, component_type)
         self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(
