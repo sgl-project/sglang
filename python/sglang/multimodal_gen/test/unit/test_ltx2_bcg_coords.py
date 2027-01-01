@@ -263,7 +263,17 @@ class TestLTX2GuidanceBCG(CustomTestCase):
             kwargs["audio_hidden_states"] * 0.5 + prompt,
         )
 
-    def _run_step(self, *, mode, warmup, runner, value, sigmas=None, num_outputs=1):
+    def _run_step(
+        self,
+        *,
+        mode,
+        warmup,
+        runner,
+        value,
+        sigmas=None,
+        num_outputs=1,
+        image_tokens=None,
+    ):
         stage = object.__new__(LTX2DenoisingStage)
         stage.sampler_name = "euler"
         stage._attention_backend_active_override = None
@@ -277,6 +287,7 @@ class TestLTX2GuidanceBCG(CustomTestCase):
         stage._ltx2_stg_shared_prefix_block = lambda *_: None
         args = SimpleNamespace(
             enable_cfg_parallel=False,
+            enable_breakable_cuda_graph=image_tokens is not None,
             pipeline_class_name=(
                 "LTX2TwoStageHQPipeline" if mode == "hq" else "LTX2TwoStagePipeline"
             ),
@@ -301,7 +312,7 @@ class TestLTX2GuidanceBCG(CustomTestCase):
             audio_scheduler=scheduler,
             stage="stage1",
             is_warmup=warmup,
-            is_ltx23_variant=False,
+            is_ltx23_variant=image_tokens is not None,
             use_ltx23_legacy_one_stage=mode in ("legacy", "legacy_batched"),
             use_ltx23_hq_timestep_semantics=False,
             denoise_mask=None,
@@ -329,7 +340,9 @@ class TestLTX2GuidanceBCG(CustomTestCase):
             negative_audio_prompt_embeds=[-embeds],
             prompt_attention_mask=torch.ones(1, 2),
             negative_attention_mask=torch.ones(1, 2),
-            ltx2_num_image_tokens=int(mode == "ti2v"),
+            ltx2_num_image_tokens=int(mode == "ti2v")
+            if image_tokens is None
+            else image_tokens,
             do_classifier_free_guidance=True,
             guidance_scale=4.0,
             rollout_controllers={},
@@ -344,6 +357,22 @@ class TestLTX2GuidanceBCG(CustomTestCase):
         }
         stage._run_denoising_step(ctx, step, batch, args)
         return ctx.latents, ctx.audio_latents
+
+    def test_ti2v_reuses_the_t2v_warmup_batch_shape(self):
+        runner = Mock(side_effect=self._model)
+        for warmup, tokens in ((True, 0), (False, 96)):
+            self._run_step(
+                mode="batched",
+                warmup=warmup,
+                runner=runner,
+                value=1.0,
+                image_tokens=tokens,
+            )
+        runner.capture.assert_called_once()
+        self.assertEqual(
+            [call.kwargs["hidden_states"].size(0) for call in runner.call_args_list],
+            [4, 4],
+        )
 
     def test_guidance_paths_capture_only_at_warmup_and_preserve_predictions(self):
         for mode in ("batched", "ti2v", "hq", "legacy", "legacy_batched"):
@@ -610,6 +639,27 @@ class TestLTX2StepHostOverhead(CustomTestCase):
         # the 100-iteration refinement casts the denoised estimates once, not per
         # iteration (two modalities x 100 casts before)
         self.assertLess(ops.casts(), 100)
+
+
+class TestLTX2ImageEncoder(CustomTestCase):
+    def test_condition_encoder_is_shared_across_stages(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
+            LTX2ImageEncodingStage,
+        )
+
+        encoder = torch.nn.Linear(2, 2)
+        encoder._sglang_encoder_dir = "/fake/vae/ltx23_image_encoder"
+        pipeline = SimpleNamespace(get_module={"condition_image_encoder": encoder}.get)
+        stage = LTX2ImageEncodingStage(vae=object(), pipeline=pipeline)
+        arch = SimpleNamespace(condition_encoder_subdir="ltx23_image_encoder")
+        args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(
+                vae_config=SimpleNamespace(arch_config=arch)
+            ),
+            model_paths={"vae": "/fake/vae"},
+        )
+        self.assertTrue(stage._ensure_condition_image_encoder(args))
+        self.assertIs(stage._condition_image_encoder, encoder)
 
 
 if __name__ == "__main__":

@@ -287,10 +287,14 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             reqs = batch if isinstance(batch, list) else [batch]
             # packed stage-2 video latents [B, S, C], the same shape on every rank
             tokens = min(req.latents.shape[1] for req in reqs)
+            # Warm short clips without changing which ring folds need padding.
+            warmup = tokens >= cfg_sp_group.world_size and all(
+                req.is_warmup for req in reqs
+            )
             if (
-                tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK
-                and self._ring_fold_avoids_padding_mask(reqs, cfg_sp_group)
-            ):
+                warmup
+                or tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK
+            ) and self._ring_fold_avoids_padding_mask(reqs, cfg_sp_group):
                 return StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS
         return self.parallelism_type
 
