@@ -1187,6 +1187,7 @@ class GenerateReqInput:
         cache = self.__dict__.setdefault("_sub_obj_cache", {})
         if i in cache:
             return cache[i]
+        token_ids = self.token_ids_logprob[i]
         sub = GenerateReqInput(
             rid=self.rid[i],
             session_id=self.session_id,
@@ -1214,7 +1215,7 @@ class GenerateReqInput:
             return_logprob=self.return_logprob[i],
             logprob_start_len=self.logprob_start_len[i],
             top_logprobs_num=self.top_logprobs_num[i],
-            token_ids_logprob=self.token_ids_logprob[i],
+            token_ids_logprob=None if token_ids == [] else token_ids,
             return_sampling_mask=self.return_sampling_mask[i],
             sampling_logprobs_mode=self.sampling_logprobs_mode[i],
             return_text_in_logprobs=self.return_text_in_logprobs,
