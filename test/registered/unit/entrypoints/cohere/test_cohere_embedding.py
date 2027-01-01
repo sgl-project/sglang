@@ -86,7 +86,7 @@ class TestCohereEncoding(unittest.TestCase):
     def test_binary_sign_zero_and_msb_order(self):
         result = build_typed_embeddings(
             [
-                [-1.0, 0.0, -0.0, 1.0, -1.0, -1.0, 1.0, -1.0],
+                [float("-inf"), 0.0, -0.0, float("inf"), -1.0, -1.0, 1.0, -1.0],
                 [-1.0] * 8,
                 [1.0] * 8,
             ],
@@ -508,19 +508,23 @@ class TestCohereEmbeddingHTTP(unittest.TestCase):
         )
         self.assert_error(self.post(texts=["hello"], max_tokens=33))
 
-    def test_nonfinite_float_output_is_an_error_but_base64_carries_it(self):
-        async def nonfinite_result(request, raw_request):
-            yield [{"embedding": [float("nan")], "meta_info": {"prompt_tokens": 1}}]
+    def test_only_base64_can_represent_nan(self):
+        """NaN must not silently become a negative sign bit or a JSON null."""
 
-        self.manager.generate_request = nonfinite_result
-        for embedding_types in (["float"], ["float", "base64"]):
+        async def nan_result(request, raw_request):
+            embedding = [float("nan")] + [0.0] * 7
+            yield [{"embedding": embedding, "meta_info": {"prompt_tokens": 1}}]
+
+        self.manager.generate_request = nan_result
+        for formats in (["float"], ["float", "base64"], ["binary"], ["ubinary"]):
             error = self.assert_error(
-                self.post(texts=["hello"], embedding_types=embedding_types), 500
+                self.post(texts=["hello"], embedding_types=formats), 500
             )
             self.assertEqual(error["type"], "InternalServerError")
         response = self.post(texts=["hello"], embedding_types=["base64"])
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["embeddings"], {"base64": ["AADAfw=="]})
+        expected = base64.b64encode(bytes.fromhex("0000c07f") + bytes(28)).decode()
+        self.assertEqual(response.json()["embeddings"], {"base64": [expected]})
 
     def test_dependency_http_errors_keep_status_headers_and_envelope(self):
         """An HTTP error raised by a route dependency keeps its status and headers;

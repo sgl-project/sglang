@@ -59,6 +59,8 @@ def build_typed_embeddings(
                         "Embedding dimension must be a multiple of 8 for binary "
                         f"embedding types, but got {array.shape[1]}"
                     )
+                if np.isnan(array).any():
+                    raise FloatingPointError("Embedding contains NaN")
                 # Zero (including -0.0) maps to 1; the first component is the MSB.
                 packed = np.packbits(array >= 0, axis=-1, bitorder="big")
             values = (
