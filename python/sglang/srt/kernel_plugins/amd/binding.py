@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGLang's binding to the AMD monokernel plugin behind --enable-amd-monokernel,
-plus the MSA one, which --enable-nvidia-megakernel routes here.
+the Intel XPU ones behind --enable-xpu-monokernel, and the MSA one, which
+--enable-megakernel routes here.
 
 The shared contract -- startup validation, graph-size alignment, weight
 observation and the forward install -- lives in ``sglang.srt.kernel_plugins.
-mono``, keyed only by the (backend, flag) selected below; this module holds
-what is AMD-specific."""
+mono``, keyed by the (backend, flag) selected below."""
 
 from __future__ import annotations
 
@@ -19,14 +19,17 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     StepMetadata,
     spec_registered,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import FLAG as NVIDIA_FLAG
+from sglang.kernels.plugin_kernels.xpu.spec import BACKEND as XPU_BACKEND
+from sglang.kernels.plugin_kernels.xpu.spec import FLAG as XPU_FLAG
 from sglang.srt.kernel_plugins.mono import shape_key
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG as NVIDIA_FLAG
+from sglang.srt.platforms import current_platform
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 # The MSA plugin serves NVIDIA Blackwell through the monokernel contract, so
-# --enable-nvidia-megakernel routes the architectures it registers here.
+# --enable-megakernel routes the architectures it registers here.
 MSA_BACKEND = "msa"
 
 
@@ -36,10 +39,12 @@ def msa_serves(architectures: Optional[Sequence[str]]) -> bool:
 
 
 def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
-    """The (backend, flag) an AMD-family monokernel may serve here."""
+    """The (backend, flag) a monokernel may serve under this configuration."""
     if cfg.enable_amd_monokernel:
         return BACKEND, FLAG
-    if cfg.enable_nvidia_megakernel:
+    if getattr(cfg, "enable_xpu_monokernel", False):
+        return XPU_BACKEND, XPU_FLAG
+    if cfg.enable_megakernel and current_platform.is_cuda():
         return MSA_BACKEND, NVIDIA_FLAG
     return None
 

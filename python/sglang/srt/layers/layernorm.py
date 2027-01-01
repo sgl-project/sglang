@@ -15,7 +15,7 @@
 
 import logging
 from functools import lru_cache
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -36,7 +36,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    is_cpu,
     is_cuda,
     is_flashinfer_available,
     is_hip,
@@ -46,6 +45,7 @@ from sglang.srt.utils import (
     is_sm100_supported,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
@@ -53,9 +53,9 @@ _is_hip = is_hip()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_mlu = is_mlu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_cpu_amx_available = cpu_has_amx_support()
-_is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _flashinfer_layernorm_available = False
 _flashinfer_rmsnorm_quant_available = False
@@ -82,7 +82,8 @@ if _is_cuda or _is_xpu or _is_musa:
                 beta: torch.Tensor,
                 eps: float = 1e-6,
             ) -> torch.Tensor:
-                return flashinfer.norm.layernorm(input, gamma, beta, eps)
+                # FlashInfer's CUDA LayerNorm assumes contiguous row storage.
+                return flashinfer.norm.layernorm(input.contiguous(), gamma, beta, eps)
 
             _flashinfer_layernorm_available = True
         except (ImportError, AttributeError):
@@ -161,7 +162,86 @@ if _is_cuda:
             hidden_size
         )
 
+    try:
+        import flashinfer.norm as _flashinfer_norm
+
+        if not hasattr(_flashinfer_norm, "_USE_CUDA_NORM"):
+            _flashinfer_norm = None
+    except ImportError:
+        _flashinfer_norm = None
+
+    _UNSET = object()
+    _fast_gemma_fused_add_rmsnorm_by_device: dict[
+        Optional[int], Optional[Callable]
+    ] = {}
+    _fast_gemma_rmsnorm_by_device: dict[Optional[int], Optional[Callable]] = {}
+
+    def _resolve_fast_gemma_fused_add_rmsnorm(
+        device: torch.device,
+    ) -> Optional[Callable]:
+        try:
+            from flashinfer.norm import _use_cuda_norm
+            from flashinfer.norm.kernels.fused_add_rmsnorm import (
+                fused_add_rmsnorm_cute,
+            )
+            from flashinfer.utils import device_support_pdl
+
+            if _use_cuda_norm(device):
+                return None
+        except (ImportError, AttributeError):
+            return None
+        enable_pdl = device_support_pdl(device)
+
+        def launch(x, residual, weight, eps):
+            fused_add_rmsnorm_cute(
+                x, residual, weight, eps, weight_bias=1.0, enable_pdl=enable_pdl
+            )
+
+        return launch
+
+    def _resolve_fast_gemma_rmsnorm(
+        device: torch.device,
+    ) -> Optional[Callable]:
+        try:
+            from flashinfer.norm import _use_cuda_norm
+            from flashinfer.norm.kernels.rmsnorm import rmsnorm_cute
+            from flashinfer.utils import device_support_pdl
+
+            if _use_cuda_norm(device):
+                return None
+        except (ImportError, AttributeError):
+            return None
+        enable_pdl = device_support_pdl(device)
+
+        def launch(x, weight, eps):
+            out = torch.empty_like(x)
+            rmsnorm_cute(x, weight, out, eps, weight_bias=1.0, enable_pdl=enable_pdl)
+            return out
+
+        return launch
+
+    def _gemma_fused_add_rmsnorm(x, residual, weight, eps):
+        index = x.device.index
+        launch = _fast_gemma_fused_add_rmsnorm_by_device.get(index, _UNSET)
+        if launch is _UNSET:
+            launch = _resolve_fast_gemma_fused_add_rmsnorm(x.device)
+            _fast_gemma_fused_add_rmsnorm_by_device[index] = launch
+        if launch is not None and x.numel() > 0 and not torch.compiler.is_compiling():
+            return launch(x, residual, weight, eps)
+        return gemma_fused_add_rmsnorm(x, residual, weight, eps)
+
+    def _gemma_rmsnorm(x, weight, eps):
+        index = x.device.index
+        launch = _fast_gemma_rmsnorm_by_device.get(index, _UNSET)
+        if launch is _UNSET:
+            launch = _resolve_fast_gemma_rmsnorm(x.device)
+            _fast_gemma_rmsnorm_by_device[index] = launch
+        if launch is not None and x.numel() > 0 and not torch.compiler.is_compiling():
+            return launch(x, weight, eps)
+        return gemma_rmsnorm(x, weight, eps)
+
 else:
+    _flashinfer_norm = None
 
     def _jit_rmsnorm_family_available(hidden_size: int) -> bool:
         return False
@@ -172,6 +252,7 @@ logger = logging.getLogger(__name__)
 
 if _is_npu:
     import torch_npu
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
     try:
         from sgl_kernel_npu.operators.norm import gemma_rmsnorm as npu_gemma_rms_norm
@@ -309,12 +390,10 @@ def _forward_with_allreduce_fusion_quant_per_group(
         tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_group,
     )
     from sglang.srt.layers.quantization.fp8_utils import (
-        _use_aiter_bpreshuffle_gfx95 as use_bpreshuffle,
-    )
-    from sglang.srt.layers.quantization.fp8_utils import (
         materialize_bpreshuffle_fp8_scale,
     )
 
+    use_bpreshuffle = _use_aiter_bpreshuffle_gfx95
     if use_attn_tp_group:
         world_size = get_parallel().attn_tp_size
     else:
@@ -699,11 +778,11 @@ class RMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            out, _, residual_out = torch_npu.npu_add_rms_norm(
+            out, _, residual_out = npu_norm_ops.add_rms_norm(
                 residual, x, self.weight.data, self.variance_epsilon
             )
             return out, residual_out
-        return torch_npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
 
     def forward_mlu(
         self,
@@ -1257,6 +1336,30 @@ class LayerNorm(BaseFusedOp):
         else:
             return self.forward_native(x)
 
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        weight = self.weight if self.elementwise_affine else None
+        bias = self.bias if self.use_bias else None
+        if (
+            x.numel() > 0
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and x.dtype == self.dtype
+            and x.stride(-1) == 1
+            and (weight is None or weight.dtype == x.dtype)
+            and (bias is None or bias.dtype == x.dtype)
+        ):
+            output = torch_mlu_ops.fused_layer_norm(
+                x=x.reshape(-1, self.hidden_size),
+                residual=None,
+                gamma=weight,
+                beta=bias,
+                bias=None,
+                eps=self.variance_epsilon,
+                store_output_before_norm=False,
+            )
+            return output.reshape(x.shape)
+        else:
+            return self.forward_native(x)
+
 
 class GemmaRMSNorm(BaseFusedOp):
     supports_non_attn_tp_allreduce = True
@@ -1287,6 +1390,68 @@ class GemmaRMSNorm(BaseFusedOp):
         # CPU offload may move the parameter to host while the buffer stays on device.
         self.gemma_weight.copy_(self.weight.data).add_(1.0)
 
+    def plain_cuda_norm(self) -> Optional[Callable]:
+        """Direct launcher for GemmaRMSNorm.forward_cuda on 2D FP16/BF16 tensors."""
+        from torch.nn.modules import module as nn_module
+
+        from sglang.kernels import fused_op
+        from sglang.kernels.kernel_api_logging import _KERNEL_API_LOG_LEVEL
+
+        if (
+            not _is_cuda
+            or type(self) is not GemmaRMSNorm
+            or _KERNEL_API_LOG_LEVEL != 0
+            or fused_op.get_fused_op_backend() is not None
+            or self.is_torch_compile
+        ):
+            return None
+        method = self._forward_method or self._resolve_forward_method()
+        if getattr(method, "__func__", None) is not GemmaRMSNorm.forward_cuda:
+            return None
+
+        def run(
+            x: torch.Tensor,
+            residual: Optional[torch.Tensor] = None,
+            post_residual_addition: Optional[torch.Tensor] = _UNSET,
+        ):
+            if (
+                (
+                    post_residual_addition is not _UNSET
+                    and post_residual_addition is not None
+                )
+                or self._forward_pre_hooks
+                or self._forward_hooks
+                or nn_module._global_forward_pre_hooks
+                or nn_module._global_forward_hooks
+                or fused_op._trace_enabled
+                or fused_op.get_fused_op_backend() is not None
+                or self.is_torch_compile
+                or torch.compiler.is_compiling()
+                or x.dtype not in _JIT_RMSNORM_DTYPES
+                or x.dim() != 2
+                or x.numel() == 0
+            ):
+                if post_residual_addition is not _UNSET:
+                    return self(x, residual, post_residual_addition)
+                if residual is not None:
+                    return self(x, residual)
+                return self(x)
+            if residual is None:
+                if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+                    return gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
+                return _gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
+            if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+                gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
+            else:
+                _gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
+            return x, residual
+
+        return run
+
     def _forward_impl(
         self,
         x: torch.Tensor,
@@ -1300,11 +1465,19 @@ class GemmaRMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            gemma_fused_add_rmsnorm(
-                x, residual, self.weight.data, self.variance_epsilon
-            )
+            if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+                gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
+            else:
+                _gemma_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon
+                )
             return x, residual
-        out = gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
+        if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
+            out = gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
+        else:
+            out = _gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
         if needs_reshape:
             out = out.reshape(original_shape)
         return out
@@ -1423,7 +1596,7 @@ class GemmaRMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            norm_out, _, residual = torch_npu.npu_add_rms_norm(
+            norm_out, _, residual = npu_norm_ops.add_rms_norm(
                 residual, x, self.gemma_weight.to(x.dtype), self.variance_epsilon
             )
             return norm_out, residual
@@ -1448,6 +1621,56 @@ class GemmaRMSNorm(BaseFusedOp):
         # sgl_kernel's gemma norm ops are built for MUSA (see the import gate
         # above); opt into the CUDA-path implementation explicitly.
         return self._forward_impl(x, residual, post_residual_addition)
+
+    def forward_mlu(
+        self,
+        x: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        post_residual_addition: Optional[torch.Tensor] = None,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if (
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or is_batch_invariant_mode_enabled()
+        ):
+            raise NotImplementedError(
+                "Deterministic inference is not supported for MLU RMSNorm yet."
+            )
+        if (
+            x.numel() > 0
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and x.stride(-1) == 1
+            and self.weight.dtype == x.dtype
+            and (
+                residual is None
+                or (residual.dtype == x.dtype and residual.stride(-1) == 1)
+            )
+            and (
+                residual is None
+                or post_residual_addition is None
+                or post_residual_addition.dtype == x.dtype
+            )
+        ):
+            if residual is not None and post_residual_addition is not None:
+                residual = residual + post_residual_addition
+            shape = x.shape
+            result = torch_mlu_ops.fused_rms_norm(
+                x=x.reshape(-1, shape[-1]),
+                residual=(
+                    residual.reshape(-1, shape[-1]) if residual is not None else None
+                ),
+                gamma=self.weight,
+                beta=None,
+                bias=None,
+                eps=self.variance_epsilon,
+                store_output_before_norm=residual is not None,
+                gamma_add_coef=1.0,
+            )
+            if residual is None:
+                return result.reshape(shape)
+            output, residual_out = result
+            return output.reshape(shape), residual_out.reshape(shape)
+        else:
+            return self.forward_native(x, residual, post_residual_addition)
 
     def forward_with_allreduce_fusion(
         self,
@@ -1567,6 +1790,46 @@ class Gemma3RMSNorm(BaseFusedOp):
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
+    def forward_mlu(
+        self, x: torch.Tensor, residual: Optional[torch.Tensor] = None
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if (
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or is_batch_invariant_mode_enabled()
+        ):
+            raise NotImplementedError(
+                "Deterministic inference is not supported for MLU RMSNorm yet."
+            )
+        if (
+            x.numel() > 0
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and x.stride(-1) == 1
+            and self.weight.dtype == x.dtype
+            and (
+                residual is None
+                or (residual.dtype == x.dtype and residual.stride(-1) == 1)
+            )
+        ):
+            shape = x.shape
+            result = torch_mlu_ops.fused_rms_norm(
+                x=x.reshape(-1, shape[-1]),
+                residual=(
+                    residual.reshape(-1, shape[-1]) if residual is not None else None
+                ),
+                gamma=self.weight,
+                beta=None,
+                bias=None,
+                eps=self.eps,
+                store_output_before_norm=residual is not None,
+                gamma_add_coef=1.0,
+            )
+            if residual is None:
+                return result.reshape(shape)
+            output, residual_out = result
+            return output.reshape(shape), residual_out.reshape(shape)
+        else:
+            return self.forward_native(x, residual)
+
 
 class Gemma4RMSNorm(BaseFusedOp):
     def __init__(
@@ -1652,3 +1915,32 @@ class Gemma4RMSNorm(BaseFusedOp):
         # sgl_kernel's gemma_rmsnorm is not available on ROCm;
         # delegate to the pure-PyTorch implementation.
         return self.forward_native(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+            or is_batch_invariant_mode_enabled()
+        ):
+            raise NotImplementedError(
+                "Deterministic inference is not supported for MLU RMSNorm yet."
+            )
+        gamma = self.weight if self.with_scale else None
+        if (
+            x.numel() > 0
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and x.stride(-1) == 1
+            and (gamma is None or gamma.dtype == x.dtype)
+        ):
+            output = torch_mlu_ops.fused_rms_norm(
+                x=x.reshape(-1, x.shape[-1]),
+                residual=None,
+                gamma=gamma,
+                beta=None,
+                bias=None,
+                eps=self.eps,
+                store_output_before_norm=False,
+                gamma_add_coef=self.scale_shift if self.with_scale else 0.0,
+            )
+            return output.reshape(x.shape)
+        else:
+            return self.forward_native(x)

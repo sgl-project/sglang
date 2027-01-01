@@ -9,7 +9,7 @@ export const benchmarks = [
     // `sglang.test.run_eval --eval-name gsm8k --api chat` (1314 scored questions,
     // max_tokens 8192), deprecated upstream in #41280 after these runs; the Reproduce
     // command now emits `sgl-eval run gsm8k` (single-shot), so expect a slightly
-    // different number until the cell is re-measured with it — 0.959. Speed: bench_serving random
+    // different number until the cell is re-measured with it — 0.959. Speed: server_traffic random
     // ISL 8192 / OSL 1024, --random-range-ratio 1.0, --warmup-requests 4, --flush-cache; P50.
     accuracy: { gsm8k_pct: 95.9 },
     speed: [
@@ -24,7 +24,7 @@ export const benchmarks = [
     sglang_version: "9d58189c12 (main, 2026-09-22)",
     // 8×H100 SXM, TP8/EP8, FP8, MTP 2-1-3, --max-mamba-cache-size 240, --max-running-requests 80,
     // mem-fraction 0.8 (KV pool 185k tokens). GSM8K 0.959 on the full 1314-question chat harness,
-    // identical to the non-speculative cell. Speed: bench_serving random ISL 8192 / OSL 1024,
+    // identical to the non-speculative cell. Speed: server_traffic random ISL 8192 / OSL 1024,
     // --random-range-ratio 1.0, --warmup-requests 4, --flush-cache; P50.
     accuracy: { gsm8k_pct: 95.9 },
     // Accept length 2.82 / 2.85 / 2.78 of 3 at concurrency 1 / 16 / 64.

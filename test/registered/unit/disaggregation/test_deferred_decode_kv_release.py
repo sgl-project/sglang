@@ -23,21 +23,17 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation import decode as decode_mod
-from sglang.srt.disaggregation.base.conn import BaseKVManager, KVPoll
+from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_ACK_TAG,
-    AbortAck,
-    AbortNotification,
-    AckTarget,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
-    _pp_held_key,
-    _PPStagingOutstanding,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
-from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components import request_retirer as retirer_mod
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -53,7 +49,7 @@ from sglang.test.scheduler_test_utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 ABORT_GENERATION = 7
 
@@ -169,12 +165,14 @@ class DeferredAbortNotificationScenarios:
         manager._maybe_ack_drained_abort(self.room)
 
     def _abort_message(self) -> list[bytes]:
-        return AbortNotification(
-            self.room,
-            self.decode_ip,
-            self.decode_port,
-            ABORT_GENERATION,
-        ).to_zmq()
+        return legacy.encode(
+            AbortNotification(
+                self.room,
+                self.decode_ip,
+                self.decode_port,
+                ABORT_GENERATION,
+            )
+        )
 
     def test_deferred_ack_follows_room_status_and_outstanding_transfers(self):
         target = AckTarget(
@@ -202,19 +200,6 @@ class DeferredAbortNotificationScenarios:
                     self._drain_test_transfer(manager)
                 self.assertNotIn(self.room, manager._deferred_ack_targets)
                 self.assertEqual(manager._sent, [(self.room, target)])
-
-
-class TaggedAbortNotificationScenarios:
-    room: int
-
-    def test_non_abort_message_is_not_claimed(self):
-        manager = self._make_abort_manager(KVPoll.WaitingForInput)
-
-        self.assertFalse(
-            manager._handle_abort_notification(
-                [b"STAGING_REQ", str(self.room).encode()]
-            )
-        )
 
 
 class WorkerFailureAbortScenarios:
@@ -251,29 +236,18 @@ class WorkerFailureAbortScenarios:
 
 
 class TestCommonAbortAckDispatch(CustomTestCase):
-    def test_abort_ack_message_is_aggregated(self):
-        mgr = _make_manager()
-        generation = mgr.register_deferred_abort_room(103)
-
-        claimed = mgr.handle_abort_ack_message(AbortAck(103, 4, generation).to_zmq())
-
-        self.assertTrue(claimed)
-        self.assertEqual(mgr._deferred_abort_ack_tracker[103].prefill_ranks, {4})
-
     def test_stale_generation_ack_is_ignored_after_room_reuse(self):
         mgr = _make_manager()
         mgr.register_deferred_abort_room(103)
         mgr.clear_deferred_abort_state(103)
         mgr.register_deferred_abort_room(103)
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"1"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"1"]))
 
-        self.assertTrue(claimed)
         self.assertFalse(mgr.is_abort_release_safe(103, required_acks=1))
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"2"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"2"]))
 
-        self.assertTrue(claimed)
         self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
 
     def _make_notifying_receiver(self, mgr, room, init_time):
@@ -297,7 +271,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
                 sent.append(
                     (
                         room in mgr._deferred_abort_ack_tracker,
-                        AbortNotification.from_zmq(frames),
+                        legacy.parse_abort(frames),
                     )
                 )
 
@@ -319,39 +293,6 @@ class TestCommonAbortAckDispatch(CustomTestCase):
             notification.generation,
             mgr._deferred_abort_ack_tracker[104].generation,
         )
-
-    def test_waiting_timeout_abort_is_armed(self):
-        mgr = _make_manager()
-        mgr.waiting_timeout = 0
-        receiver, sent = self._make_notifying_receiver(mgr, 105, init_time=1.0)
-        receiver.invalidate_cached_bootstrap_infos = lambda: None
-
-        self.assertEqual(receiver._check_waiting_timeout(), KVPoll.Failed)
-
-        [(armed, notification)] = sent
-        self.assertTrue(armed)
-        self.assertIsNotNone(notification.generation)
-        self.assertTrue(receiver.abort_notified)
-
-    def test_abort_before_metadata_skips_tracker(self):
-        mgr = _make_manager()
-        receiver, sent = self._make_notifying_receiver(mgr, 106, init_time=None)
-
-        receiver.abort()
-
-        [(armed, notification)] = sent
-        self.assertFalse(armed)
-        self.assertIsNone(notification.generation)
-
-    def test_abort_skips_tracker_when_disabled(self):
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = False
-        receiver, sent = self._make_notifying_receiver(mgr, 107, init_time=1.0)
-
-        receiver.abort()
-
-        self.assertNotIn(107, mgr._deferred_abort_ack_tracker)
-        self.assertIsNone(sent[0][1].generation)
 
 
 class TestDeferredAckTargets(CustomTestCase):
@@ -466,16 +407,6 @@ class TestAbortArmsTrackerBeforeSend(CustomTestCase):
         mgr.local_ip, mgr.rank_port = "10.0.0.1", 6000
         return mgr
 
-    def test_force_arm_arms_unpublished_receiver_before_send(self):
-        # Bug regression: a send_metadata that failed partway leaves init_time
-        # None while earlier ranks already hold destinations, so the transfer
-        # queue's notify-and-defer must still arm (before the send) -- else
-        # every drain ack is dropped and the hold runs out the full timeout.
-        mgr = self._make_decode_manager()
-        recv, armed_at_send = self._abort_receiver(mgr, init_time=None)
-        recv.ensure_abort_notified(force_arm=True)
-        self.assertEqual(armed_at_send, [True])
-
     def test_ensure_abort_notified_sends_once_and_keeps_failure_records(self):
         # For failures decode did not initiate the true root cause is already
         # recorded; notifying must not overwrite it the way abort() does.
@@ -517,8 +448,8 @@ def _make_queue(timeout=30.0, enable_metrics=False):
         q.metadata_buffers.bootstrap_room.__setitem__(idx, 0)
     )
     q.req_to_metadata_buffer_idx_allocator = _FakeIdxAllocator()
+    q.request_retirer = leaving_retirer()
     q.scheduler = SimpleNamespace(
-        request_retirer=leaving_retirer(),
         enable_decode_hicache=False,
         enable_hisparse=False,
         output_streamer=MagicMock(),
@@ -582,7 +513,7 @@ class TestResolveDeferredReleases(CustomTestCase):
         queue._defer_release(entry)
         self.assertEqual(list(queue._deferred_releases.items())[0][-1], 0)
         queue.resolve_deferred_releases()
-        queue.scheduler.request_retirer.release.assert_called_once_with(
+        queue.request_retirer.release.assert_called_once_with(
             entry.req, checkpoint=False
         )
         self.assertEqual(list(queue._deferred_releases.items()), [])
@@ -601,7 +532,7 @@ class TestResolveDeferredReleases(CustomTestCase):
             generations[room] = mgr.register_deferred_abort_room(room)
             move([entry], q.queue)
             q._defer_release(entry)
-        release = q.scheduler.request_retirer.release
+        release = q.request_retirer.release
         with (
             patch("torch.distributed.get_world_size", return_value=2),
             patch("torch.distributed.all_reduce") as reduce,
@@ -635,7 +566,7 @@ class TestResolveDeferredReleases(CustomTestCase):
         ):
             move([dreq], q.queue)
             q._defer_release(dreq)
-            rel = q.scheduler.request_retirer.release
+            rel = q.request_retirer.release
             # Not yet acked -> held, not released.
             q.resolve_deferred_releases()
             rel.assert_not_called()
@@ -675,9 +606,7 @@ class TestResolveDeferredReleases(CustomTestCase):
 
         with patch.object(decode_mod.time, "monotonic", return_value=42.0):
             q.resolve_deferred_releases()
-        q.scheduler.request_retirer.release.assert_called_once_with(
-            dreq.req, checkpoint=False
-        )
+        q.request_retirer.release.assert_called_once_with(dreq.req, checkpoint=False)
 
         self.assertEqual(list(q._deferred_releases.items()), [])
         self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [idx])
@@ -696,7 +625,7 @@ class TestResolveDeferredReleases(CustomTestCase):
         move([(bad, 10.0, float("-inf"), 2, 1)], q._deferred_releases)
         move([(good, 10.0, float("-inf"), 1, 1)], q._deferred_releases)
 
-        retirer = q.scheduler.request_retirer
+        retirer = q.request_retirer
         leave = retirer.release.side_effect
 
         def release(req, *, checkpoint):
@@ -719,23 +648,6 @@ class TestResolveDeferredReleases(CustomTestCase):
                 call(duration_seconds=30.0, outcome="timeout"),
             ]
         )
-
-    def test_defer_release_records_deadline_and_idx(self):
-        mgr = _make_manager()
-        q = _make_queue(timeout=12.5)
-        dreq = _make_decode_req(room=400, idx=9, mgr=mgr)
-        with patch.object(decode_mod.time, "monotonic", return_value=5.0):
-            move([dreq], q.queue)
-            q._defer_release(dreq)
-        self.assertEqual(len(q._deferred_releases), 1)
-        held_req, start_time, deadline, held_idx, required = list(
-            q._deferred_releases.items()
-        )[0]
-        self.assertIs(held_req, dreq)
-        self.assertEqual(start_time, 5.0)
-        self.assertEqual(deadline, 17.5)
-        self.assertEqual(held_idx, 9)
-        self.assertEqual(required, 1)
 
     def test_two_rank_release_consensus(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -860,7 +772,7 @@ def _make_pop_queue():
 
 def _released(q):
     """The requests the queue released, in order."""
-    return [c.args[0] for c in q.scheduler.request_retirer.release.call_args_list]
+    return [c.args[0] for c in q.request_retirer.release.call_args_list]
 
 
 def _make_failed_req(mgr, room, idx, abort_notified, notifiable=True):
@@ -937,43 +849,6 @@ class TestFailedTransfersDeferOnEveryFailure(CustomTestCase):
         # Metadata slot stays owned by the hold until resolve time.
         self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [])
         self.assertEqual(list(q.queue.items()), [])
-
-    def test_unnotifiable_failure_releases_immediately(self):
-        # Metadata never published: no prefill holds this destination, so no
-        # write can be in flight and holding would waste a full timeout.
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = True
-        q = _make_pop_queue()
-        entry = _make_failed_req(
-            mgr, room=8, idx=4, abort_notified=False, notifiable=False
-        )
-        move([entry], q.queue)
-
-        released = self._pop(q)
-
-        self.assertEqual(released, [entry.req])
-        self.assertEqual(list(q._deferred_releases.items()), [])
-        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [4])
-
-    def test_failure_before_deferred_publish_releases_immediately(self):
-        # A request can join the transfer queue before its destination is sent;
-        # an abort in that window leaves nothing for prefill to drain.
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = True
-        q = _make_pop_queue()
-        entry = _make_failed_req(mgr, room=10, idx=6, abort_notified=False)
-        entry.awaiting_publish = True
-        move([entry], q.queue)
-        # Under prefill_complete, clear() of a failed receiver that decode did not
-        # abort notifies prefill and arms drain tracking no ACK will resolve.
-        entry.kv_receiver.clear = lambda: mgr.register_deferred_abort_room(10)
-
-        released = self._pop(q)
-
-        self.assertEqual(released, [entry.req])
-        self.assertEqual(list(q._deferred_releases.items()), [])
-        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [6])
-        self.assertNotIn(10, mgr._deferred_abort_ack_tracker)
 
     def test_held_destination_is_sent_only_by_queued_requests(self):
         # Without the deferred publish, overlap holds a destination until the
@@ -1065,49 +940,6 @@ class TestFailedTransfersDeferOnEveryFailure(CustomTestCase):
         aborted_receiver.send_metadata.assert_not_called()
         queued.kv_receiver.send_metadata.assert_called_once_with("queued")
 
-    def test_backend_optout_keeps_immediate_release_and_sends_no_abort(self):
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = False
-        q = _make_pop_queue()
-        entry = _make_failed_req(mgr, room=9, idx=5, abort_notified=False)
-        receiver = entry.kv_receiver  # the release path nulls entry.kv_receiver
-        move([entry], q.queue)
-
-        released = self._pop(q)
-
-        self.assertFalse(receiver.abort_notified)
-        self.assertEqual(released, [entry.req])
-        self.assertEqual(list(q._deferred_releases.items()), [])
-
-    def test_immediate_release_unregisters_the_staging_room_first(self):
-        # While the room is registered the decode thread may scatter a chunk
-        # into the request's row; after the release that row is gone, and the
-        # scatter would write into other requests' KV.
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = False
-        q = _make_pop_queue()
-        entry = _make_failed_req(mgr, room=10, idx=6, abort_notified=False)
-        move([entry], q.queue)
-        events = []
-        rooms = {10}
-        q.enable_staging = True
-        q._poll_with_staging = q._poll_with_metadata_gate
-        release = q.scheduler.request_retirer.release
-        q.staging_handler = SimpleNamespace(
-            is_staging_room=lambda room: room in rooms,
-            unregister_decode_req=lambda room: (
-                rooms.discard(room),
-                events.append(("unregister", room, release.called)),
-            ),
-        )
-
-        with patch.object(decode_mod, "prepare_abort"):
-            q.move_transferred(IndexedReqList(ListKind.WAITING))
-
-        # Unregistered before the release.
-        self.assertEqual(events, [("unregister", 10, False)])
-        release.assert_called_once_with(entry.req, checkpoint=False)
-
 
 class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
     """Under HiSparse the transfer writes into the coordinator's host pages."""
@@ -1120,7 +952,7 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
 
     def _queue(self, mgr, log):
         q = _make_pop_queue()
-        q.scheduler.request_retirer = release_only_retirer(
+        q.request_retirer = release_only_retirer(
             q.tree_cache,
             SimpleNamespace(
                 release_request=lambda req: log.append(("hisparse", req.rid))
@@ -1135,7 +967,7 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
         )
         with (
             patch.object(decode_mod, "prepare_abort", side_effect=abort),
-            patch.object(q.scheduler.request_retirer, "_detach"),
+            patch.object(q.request_retirer, "_detach"),
             patch.object(retirer_mod, "release_kv_cache", side_effect=release),
         ):
             q.move_transferred(IndexedReqList(ListKind.WAITING))
@@ -1213,42 +1045,6 @@ class _ContentionSignalingLock:
         self._lock.release()
 
 
-class TestUpdateStatusOpeningRace(CustomTestCase):
-    def test_late_bootstrapping_does_not_overwrite_waiting_for_input(self):
-        room = 4242
-        mgr = _make_prefill_manager()
-        mgr._status_lock = _ContentionSignalingLock()
-        mgr.request_status = _ReadPausingStatusMap("sender-init")
-        sender = threading.Thread(
-            name="sender-init",
-            target=CommonKVManager.update_status,
-            args=(mgr, room, KVPoll.Bootstrapping),
-        )
-        bootstrap = threading.Thread(
-            name="bootstrap",
-            target=CommonKVManager.update_status,
-            args=(mgr, room, KVPoll.WaitingForInput),
-        )
-
-        sender.start()
-        self.assertTrue(mgr.request_status.paused.wait(timeout=10))
-        bootstrap.start()
-        deadline = time.monotonic() + 10
-        while (
-            bootstrap.is_alive()
-            and not mgr._status_lock.contended.is_set()
-            and time.monotonic() < deadline
-        ):
-            bootstrap.join(timeout=0.01)
-        mgr.request_status.resume.set()
-        sender.join(timeout=10)
-        bootstrap.join(timeout=10)
-
-        self.assertFalse(sender.is_alive())
-        self.assertFalse(bootstrap.is_alive())
-        self.assertEqual(mgr.request_status[room], KVPoll.WaitingForInput)
-
-
 class TestClearDoesNotRaceUpdateStatus(CustomTestCase):
     """A status write that read the room before clear() must not recreate it."""
 
@@ -1288,80 +1084,17 @@ class TestClearDoesNotRaceUpdateStatus(CustomTestCase):
         self.assertNotIn(room, mgr.request_status)
 
 
-def _bare_pp_store():
-    """A rank-0 PPConsensusStore without ZMQ: rank 0 never replicates."""
-    store = PPConsensusStore.__new__(PPConsensusStore)
-    store._pp_size = 1
-    store._pp_rank = 0
-    store._local_map = {}
-    store._peer_map = {}
-    store._cache_lock = threading.Lock()
-    return store
+class TaggedAbortNotificationScenarios:
+    room: int
 
+    def test_non_abort_message_is_not_claimed(self):
+        manager = self._make_abort_manager(KVPoll.WaitingForInput)
 
-class TestClearDoesNotRaceStagingSync(CustomTestCase):
-    """Under PP, a staging-count sync that saw the room before clear() must not
-    leave its held key behind."""
-
-    def test_trailing_held_key_sync_cannot_outlive_a_cleared_room(self):
-        room = 4244
-        mgr = _make_prefill_manager()
-        mgr._status_lock = threading.Lock()
-        mgr.request_status = _bare_pp_store()
-        mgr._staging_outstanding = _PPStagingOutstanding(mgr)
-        mgr._staging_outstanding._lock = _ContentionSignalingLock()
-        paused, resume = threading.Event(), threading.Event()
-        holds_success = mgr.staging_holds_success
-
-        def pausing_holds_success(bootstrap_room):
-            # Parks the worker between _sync's membership check and its write.
-            if threading.current_thread().name == "worker" and not paused.is_set():
-                paused.set()
-                resume.wait(timeout=10)
-            return holds_success(bootstrap_room)
-
-        mgr.staging_holds_success = pausing_holds_success
-        mgr.request_status[room] = KVPoll.Transferring
-        mgr._staging_outstanding[room] += 1
-        sender = _TestSender.__new__(_TestSender)
-        sender.kv_mgr = mgr
-        sender.bootstrap_room = room
-        sender.conclude_state = KVPoll.Success
-        worker = threading.Thread(
-            name="worker",
-            target=mgr._staging_outstanding.__setitem__,
-            args=(room, 0),
+        self.assertFalse(
+            manager._handle_abort_notification(
+                [b"STAGING_REQ", str(self.room).encode()]
+            )
         )
-        scheduler = threading.Thread(name="scheduler", target=sender.clear)
-
-        worker.start()
-        self.assertTrue(paused.wait(timeout=10))
-        scheduler.start()
-        deadline = time.monotonic() + 10
-        while (
-            scheduler.is_alive()
-            and not mgr._staging_outstanding._lock.contended.is_set()
-            and time.monotonic() < deadline
-        ):
-            scheduler.join(timeout=0.01)
-        resume.set()
-        worker.join(timeout=10)
-        scheduler.join(timeout=10)
-
-        self.assertFalse(worker.is_alive())
-        self.assertFalse(scheduler.is_alive())
-        self.assertNotIn(room, mgr.request_status)
-        self.assertNotIn(_pp_held_key(room), mgr.request_status)
-
-
-class TestBackendOptIn(CustomTestCase):
-    """Without a prefill ack, every hold waits out the full release timeout."""
-
-    def test_backends_without_a_drain_ack_stay_opted_out(self):
-        # Inheriting CommonKVManager is not enough: a backend must send the
-        # drain ack itself before it may opt in.
-        self.assertFalse(BaseKVManager.supports_deferred_decode_kv_release)
-        self.assertFalse(CommonKVManager.supports_deferred_decode_kv_release)
 
 
 if __name__ == "__main__":

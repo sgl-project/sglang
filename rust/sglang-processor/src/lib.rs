@@ -2,9 +2,13 @@
 //!
 //! The library resolves model files, loads and applies chat templates,
 //! tokenizes rendered prompts, and parses generated output into chat events using
-//! `dynamo-renderer`, `dynamo-tokenizers`, and `dynamo-parsers`. Hosts own
+//! `dynamo-renderer`, `dynamo-tokenizers`, and Dynamo's parsers. Hosts own
 //! request types, sampling, validation, transport, and runtime.
 
+#[cfg(any(feature = "parser", feature = "openai"))]
+mod beam_format;
+#[cfg(any(feature = "render", feature = "openai"))]
+mod chat_protocol;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
 mod error;
@@ -20,6 +24,9 @@ mod parser;
 #[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
 #[cfg_attr(not(any(feature = "parser", feature = "openai")), allow(dead_code))]
 mod py;
+#[cfg(any(feature = "render", feature = "openai"))]
+#[path = "render/reasoning.rs"]
+mod reasoning;
 #[cfg(feature = "render")]
 mod render;
 #[cfg(any(feature = "parser", feature = "openai"))]
@@ -29,6 +36,10 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
+#[cfg(any(feature = "render", feature = "openai"))]
+pub use chat_protocol::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
+#[cfg(feature = "render")]
+pub use chat_protocol::{normalize_tokenize_chat_options, parse_chat_input_ids, pydantic_bool};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -36,24 +47,33 @@ pub use deepseek_output::{
 };
 pub use error::ProcessorError;
 #[cfg(feature = "mm")]
-pub use mm::{MmOutput, MmOutputItem, MmProcessor};
+pub use mm::{
+    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, VideoConfig, VideoHints,
+    VideoSampling, frame_indices,
+};
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
-    dynamo_tool_parser_name, parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, ToolCallOptions, ToolConstraint,
+    chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser,
+    parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
 };
+#[cfg(all(feature = "render", feature = "tokenizer"))]
+pub use render::kimi_k3_chunks;
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany, TemplateArgs,
-    TemplateError, ThinkingTemplates, continues_final_message, extract_images, load_chat_formatter,
-    requested_effort, requested_thinking, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, ChatForwardingScope, ChatPrepareOptions,
+    DeepSeekTokenizer, EncodedPrompt, MediaKind, MediaPlaceholders, MediaPrompt, MediaRef,
+    OneOrMany, PreparedChat, TemplateArgs, TemplateError, ThinkingTemplates, ValidatedChat,
+    ValidatedTokenizeChat, continues_final_message, extract_images, extract_videos,
+    has_image_parts, load_chat_formatter, requested_effort, requested_thinking,
+    select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::ReasoningOptions;
+pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};
 #[cfg(feature = "tokenizer")]
-pub use tokenizer::{DynamoTokenizer, TextTokenizer, load_tokenizer};
+pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use tool_call::tool_call_id;
 

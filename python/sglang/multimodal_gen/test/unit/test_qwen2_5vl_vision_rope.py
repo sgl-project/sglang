@@ -9,13 +9,13 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPlus_2511_PipelineConfig,
     QwenImageEditPlusPipelineConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    component_residency_strategies,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    strategies as component_residency_strategies,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl_vision import (

@@ -1,7 +1,8 @@
 # SGLang router architecture
 
-This document describes `--chat-routing reorg`: the deployment, request flow,
-and routing policies. The default legacy path is outside its scope.
+This document describes the default routing path: the deployment, request
+flow, and routing policies. The `--chat-routing legacy` path is outside its
+scope.
 
 - [1. Overview](#1-overview)
 - [2. Configuration examples](#2-configuration-examples)
@@ -83,7 +84,17 @@ prefill groups only; decode groups use load-aware (`power_of_two`) unless they s
 - **Preferred engine (A):** for `cache_aware`, the best-ranked prefix owner that
   passes admission; for `session_aware`, the engine bound to the session.
 - **Normal engines:** the rest of the engine group. When needed, the router picks
-  one of them (**B**) with the load-aware `power_of_two` policy.
+  one of them (**B**) with `power_of_two`, except:
+  - On a `cache_aware` cold miss (no admitted prefix owner) with replica
+    coordinates (`--replica-index`/`--replica-count`, or peer-discovered via
+    `--kv-peer-selector`), the router stripes deterministically
+    over the fixed URL-sorted pool using Router-local in-flight load only (never
+    engine-reported load snapshots). For unkeyed `--dp-aware` round-robin
+    prefills on uniform multi-rank pools, the stripe spans the unified
+    `(pod, rank)` space (`P × D`). Unpositioned replicas keep `power_of_two`.
+  - For `cache_aware` prefill with an admitted owner in `balanced` mode with
+    `queue_ms`, the router compares all admitted alternatives by prefill load,
+    then confirmed prefix depth, rotating ties from a random offset.
 
 A and B are checked against the same group admission limits (for example
 `max_kv_usage` or `max_waiting_requests`; see [configuration examples](#2-configuration-examples)).
@@ -92,13 +103,17 @@ A and B are checked against the same group admission limits (for example
 - **`balanced` mode:** also pick a B engine and compare the loads of A and B.
   - Switch to B only when it is clearly less loaded:
     `load(A) > load_factor × load(B)` **and** `load(A) − load(B) > load_gap`
-    (defaults: factor 2; gap 1024 tokens, or 4 requests). Otherwise, including
+    (defaults: factor 2; gap 1024 tokens, 4 requests or 1500 ms). Otherwise, including
     when either load is unknown, keep A.
   - `balanced_by` sets the load metric:
     - **`prefill_tokens` (default):** the engine's reported waiting uncached tokens,
       plus the tokens this request would prefill on it. For `cache_aware` that
       subtracts the engine's cached prefix, so A's cache hit counts in its favor.
     - **`running_requests`:** the engine's reported running requests.
+    - **`queue_ms`:** estimated prefill queue time from fresh reports on every
+      rank of both engines. In `cache_aware` prefill each router selects B for
+      at most one spill until all of B's ranks report again, even if the
+      subsequent decode selection fails.
 - **No A, or A fails admission (either mode):** fall back to B.
 
 ## 2. Configuration examples
@@ -130,7 +145,7 @@ How policies apply to each group:
 ### Example A: plain engines, cache-aware
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg \
+sgl-router --model-id qwen3 \
   --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000 \
   --policy cache_aware \
   --affinity-mode prefer --cache-affinity-min-match-ratio 0.2 \
@@ -149,7 +164,7 @@ sgl-router --model-id qwen3 --chat-routing reorg \
 ### Example B: P/D engines, session-aware
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg \
+sgl-router --model-id qwen3 \
   --service-discovery --service-discovery-namespace inference \
   --prefill-selector app=qwen3,role=prefill \
   --decode-selector app=qwen3,role=decode \
@@ -173,7 +188,7 @@ sgl-router --model-id qwen3 --chat-routing reorg \
 ### Example C: P/D buckets from a file
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg \
+sgl-router --model-id qwen3 \
   --service-discovery --service-discovery-namespace inference \
   --prefill-selector app=qwen3,role=prefill \
   --decode-selector app=qwen3,role=decode \
