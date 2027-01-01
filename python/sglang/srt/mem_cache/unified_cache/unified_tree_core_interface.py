@@ -174,10 +174,10 @@ def uses_joint_lru(
 ) -> bool:
     """Whether a tree built from ``params`` with ``component_types`` keeps the
     joint LRU of its token and window entries. The joint_lru policy takes
-    effect only on an enabled tree with exactly one window slot and no state
-    slot, over the two-ended unified allocator (a token end and a window end),
-    whose allocation-time eviction then walks that order too; elsewhere,
-    several windows included, it evicts each component as lru."""
+    effect only on an enabled tree with at least one window slot and no state
+    slot, over a unified allocator without state slots, whose allocation-time
+    eviction then walks that order too; elsewhere it evicts each component as
+    lru."""
     from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
     from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 
@@ -186,9 +186,9 @@ def uses_joint_lru(
     return (
         params.eviction_policy.lower() == JOINT_LRU_EVICTION_POLICY
         and not params.disable
-        and families.count(TREE_WINDOW) == 1
+        and TREE_WINDOW in families
         and TREE_STATE not in families
-        # The chain of two token ends: an owner and a window, no state slots.
+        # Owner plus one or more windows, no state slots.
         and isinstance(allocator, ChainAllocator)
         and allocator.has_window_pool
         and allocator.mamba_allocator is None

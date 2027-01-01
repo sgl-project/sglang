@@ -1582,15 +1582,22 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             for band in (self.full_attn_allocator, *self._windows)
         )
 
-    def shared_bytes(self, full_tokens: int, swa_tokens: int) -> int:
-        """Shared-buffer bytes of FULL and SWA token counts, in whole pages."""
+    def shared_bytes(
+        self, full_tokens: int, swa_tokens: int | Mapping[str, int]
+    ) -> int:
+        """Shared-buffer bytes of FULL and window token counts, in whole pages."""
         page_size = self.page_size
         full_pages = (full_tokens + page_size - 1) // page_size
-        swa_pages = (swa_tokens + page_size - 1) // page_size
-        return (
-            full_pages * self.full_attn_allocator.entry_bytes_per_page
-            + swa_pages * self.swa_attn_allocator.entry_bytes_per_page
-        )
+        total = full_pages * self.full_attn_allocator.entry_bytes_per_page
+        if isinstance(swa_tokens, Mapping):
+            for name, tokens in swa_tokens.items():
+                if tokens > 0:
+                    pages = (tokens + page_size - 1) // page_size
+                    total += pages * self.window_allocators[name].entry_bytes_per_page
+        else:
+            swa_pages = (swa_tokens + page_size - 1) // page_size
+            total += swa_pages * self.swa_attn_allocator.entry_bytes_per_page
+        return total
 
     def set_latest_forward_done_event(self, event: Optional[torch.cuda.Event]) -> None:
         """Forward the per-batch `forward_done` event to every member."""

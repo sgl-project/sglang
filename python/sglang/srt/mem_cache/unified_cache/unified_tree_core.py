@@ -222,38 +222,48 @@ def _set_tlru_lens_and_raise_history(
 
 
 class JointLRU:
-    """Device SWA access times for joint Full/SWA eviction (the joint_lru policy).
+    """Device window access times for joint Full/window eviction (joint_lru).
 
-    Full keeps ``last_access_time``; SWA times come from the same counter, so the
-    two compare. An entry follows the node's place in the device SWA LRU list:
-    stamped when a value enters it or its window is refreshed, inherited by a
-    split's prefix, dropped when the device value leaves it.
+    Full keeps ``last_access_time``; each window slot's times come from the same
+    counter, so all compare. An entry follows the node's place in that slot's
+    device LRU list: stamped when a value enters it or its window is refreshed,
+    inherited by a split's prefix, dropped when the device value leaves it.
     """
 
-    def __init__(self):
-        self.swa_access_time: dict[NodeId, float] = {}
+    def __init__(self, window_types: tuple[ComponentType, ...]):
+        self.window_access_times: dict[ComponentType, dict[NodeId, float]] = {
+            ct: {} for ct in window_types
+        }
 
-    def stamp_swa(self, node: UnifiedTreeNode) -> None:
-        self.swa_access_time[node.id] = get_and_increase_time_counter()
+    def stamp_window(self, ct: ComponentType, node: UnifiedTreeNode) -> None:
+        self.window_access_times[ct][node.id] = get_and_increase_time_counter()
 
-    def window_stamper(self) -> Callable[[UnifiedTreeNode], None]:
+    def window_stamper(self, ct: ComponentType) -> Callable[[UnifiedTreeNode], None]:
         """Stamp one window refresh in walk order: its first (deepest) node is
-        the newest, matching the refreshed SWA LRU order."""
+        the newest, matching the refreshed window LRU order."""
+        times = self.window_access_times[ct]
         time = get_and_increase_time_counter()
 
         def stamp(node: UnifiedTreeNode) -> None:
             nonlocal time
-            self.swa_access_time[node.id] = time
+            times[node.id] = time
             time -= 0.00001
 
         return stamp
 
-    def inherit_swa(self, node: UnifiedTreeNode, source: UnifiedTreeNode) -> None:
+    def inherit_window(
+        self, ct: ComponentType, node: UnifiedTreeNode, source: UnifiedTreeNode
+    ) -> None:
         # A split moves no data, so the new fragment keeps the source's access.
-        self.swa_access_time[node.id] = self.swa_access_time[source.id]
+        times = self.window_access_times[ct]
+        times[node.id] = times[source.id]
 
-    def drop_swa(self, node: UnifiedTreeNode) -> None:
-        self.swa_access_time.pop(node.id, None)
+    def drop_window(self, ct: ComponentType, node: UnifiedTreeNode) -> None:
+        self.window_access_times[ct].pop(node.id, None)
+
+    def drop_node(self, node: UnifiedTreeNode) -> None:
+        for times in self.window_access_times.values():
+            times.pop(node.id, None)
 
 
 class _JointEvictionWalk:
@@ -541,13 +551,23 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.components: tuple[TreeComponent, ...] = tuple(
             self.components_by_type.values()
         )
-        # The joint_lru policy keeps the joint LRU, on the unified memory pool's
-        # Full/SWA trees only (uses_joint_lru).
+        # The joint_lru policy keeps the joint LRU on unified Full/window trees
+        # without state slots (uses_joint_lru).
         self._keeps_joint_lru = uses_joint_lru(params, self.component_types)
-        # The window slot the joint order covers (the tree's one window).
-        self.joint_window_type: Optional[ComponentType] = (
-            self.slot_id(TREE_WINDOW) if self._keeps_joint_lru else None
+        self.joint_window_types: tuple[ComponentType, ...] = (
+            tuple(
+                slot_ids[slot.component]
+                for slot in params.tree_slots
+                if slot.family == TREE_WINDOW
+            )
+            if self._keeps_joint_lru
+            else ()
         )
+        # Slot position order for deterministic heap tie-breaking independent of
+        # process-global ComponentType.of() registration order.
+        self._joint_slot_order: dict[ComponentType, int] = {
+            ct: idx for idx, ct in enumerate(self.component_types)
+        }
 
         self.kv_events = KVCacheEventRecorder(
             enabled=params.enable_kv_cache_events,
@@ -577,7 +597,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._pending_internal_evictions: dict[ComponentType, NodeId] = {}
         # Maintains the NodeId -> active tree node mapping.
         self._node_arena: dict[NodeId, UnifiedTreeNode] = {}
-        self.joint_lru = JointLRU() if self._keeps_joint_lru else None
+        self.joint_lru = (
+            JointLRU(self.joint_window_types) if self._keeps_joint_lru else None
+        )
         # Its component walks ended above, so a suspended joint walk ends too.
         self._joint_walk: Optional[_JointEvictionWalk] = None
 
@@ -848,7 +870,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Drop a tree node from the arena."""
         self._node_arena.pop(node.id, None)
         if self.joint_lru is not None:
-            self.joint_lru.drop_swa(node)
+            self.joint_lru.drop_node(node)
 
     def inc_lock_ref(
         self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
@@ -1735,10 +1757,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             lambda lru, node: lru.insert_after(child, node),
             skip_existing=True,
         )
-        if self.joint_lru is not None and self.lru_lists[
-            self.joint_window_type
-        ].in_list(new_node):
-            self.joint_lru.inherit_swa(new_node, child)
+        if self.joint_lru is not None:
+            for window in self.joint_window_types:
+                if self.lru_lists[window].in_list(new_node):
+                    self.joint_lru.inherit_window(window, new_node, child)
         # Other policies count the suffix as just accessed; under joint_lru it
         # keeps its Full recency too.
         if self.joint_lru is None:
@@ -1876,22 +1898,23 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         and window entries, ordered by their access times."""
         assert self._joint_walk is None, "joint eviction already in progress"
         assert self.joint_lru is not None, "joint eviction needs a joint_lru tree"
-        window = self.joint_window_type
-        # Window victims evict through the window walk without collapsing
+        # Window victims evict through each window walk without collapsing
         # token leaves.
-        self.components_by_type[window].evict_device_start(
-            2**63 - 1, collapse_leaves=False
-        )
+        for window in self.joint_window_types:
+            self.components_by_type[window].evict_device_start(
+                2**63 - 1, collapse_leaves=False
+            )
         heap = [
             self._joint_eviction_entry(node, BASE_COMPONENT_TYPE, node.id)
             for node in self.evictable_device_leaves
         ]
         # Equal window times (a split's fragments) keep the window LRU order.
-        lru = self.lru_lists[window]
-        node, rank = lru.get_lru_no_lock(), 0
-        while node is not None:
-            heap.append(self._joint_eviction_entry(node, window, rank))
-            node, rank = lru.get_prev_no_lock(node), rank + 1
+        for window in self.joint_window_types:
+            lru = self.lru_lists[window]
+            node, rank = lru.get_lru_no_lock(), 0
+            while node is not None:
+                heap.append(self._joint_eviction_entry(node, window, rank))
+                node, rank = lru.get_prev_no_lock(node), rank + 1
         heapq.heapify(heap)
         self._joint_walk = _JointEvictionWalk(heap)
 
@@ -1901,13 +1924,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         time = (
             node.last_access_time
             if component_type == BASE_COMPONENT_TYPE
-            else self.joint_lru.swa_access_time[node.id]
+            else self.joint_lru.window_access_times[component_type][node.id]
         )
-        return time, int(component_type), rank, node
+        return time, self._joint_slot_order[component_type], rank, node
 
     def next_joint_eviction_victim(self) -> Optional[tuple[ComponentType, NodeId]]:
-        """Pop the oldest still-eligible entry. An SWA victim becomes the SWA
-        walk's cursor; a Full victim is a device leaf for the caller to evict."""
+        """Pop the oldest still-eligible entry. A window victim becomes its
+        window walk's cursor; a Full victim is a device leaf for the caller to
+        evict."""
         walk = self._joint_walk
         assert walk is not None, "joint eviction not started"
         parent = walk.last_full_parent
@@ -1917,16 +1941,17 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 self._joint_eviction_entry(parent, BASE_COMPONENT_TYPE, parent.id),
             )
         walk.last_full_parent = None
-        lru = self.lru_lists[self.joint_window_type]
         while walk.heap:
-            _, component_type, _, node = heapq.heappop(walk.heap)
+            _, slot_order, _, node = heapq.heappop(walk.heap)
+            component_type = self.component_types[slot_order]
             if component_type == BASE_COMPONENT_TYPE:
                 if node in self.evictable_device_leaves:
                     walk.last_full_parent = node.parent
                     return BASE_COMPONENT_TYPE, node.id
-            # A cascade or an earlier step may have removed this SWA entry.
+            # A cascade or an earlier step may have removed this window entry.
             elif (
-                lru.in_list(node) and node.component_data[component_type].lock_ref == 0
+                self.lru_lists[component_type].in_list(node)
+                and node.component_data[component_type].lock_ref == 0
             ):
                 self.components_by_type[component_type]._evict_device_cursor = node
                 return component_type, node.id
@@ -1934,7 +1959,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def end_joint_eviction(self) -> None:
         assert self._joint_walk is not None, "joint eviction not started"
-        self.evict_device_end(self.joint_window_type)
+        for window in self.joint_window_types:
+            self.evict_device_end(window)
         self._joint_walk = None
 
     def evict_device_start(
@@ -2530,10 +2556,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         target: EvictLayer = EvictLayer.DEVICE,
     ):
         """Cascade eviction from trigger to lower-or-equal priority components."""
+        if target is EvictLayer.DEVICE and not trigger.collapses_leaves():
+            # Component-only walk (joint_lru): leave peer windows and Full intact.
+            self._update_evictable_leaf_sets(node)
+            return
 
-        is_leaf = self._is_cascade_evict_leaf(node, target) and (
-            target != EvictLayer.DEVICE or trigger.collapses_leaves()
-        )
+        is_leaf = self._is_cascade_evict_leaf(node, target)
         base_evicted = False
 
         for comp in self.components:
@@ -2657,10 +2685,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ct = comp.component_type
         if (
             self.joint_lru is not None
-            and ct == self.joint_window_type
+            and ct in self.joint_window_types
             and EvictLayer.DEVICE in target
         ):
-            self.joint_lru.drop_swa(node)
+            self.joint_lru.drop_window(ct, node)
         for layer, lru_lists in (
             (EvictLayer.DEVICE, self.lru_lists),
             (EvictLayer.HOST, self.host_lru_lists),
@@ -3455,8 +3483,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if host_lru.in_list(node):
             host_lru.remove_node(node)
         self.lru_lists[component_type].insert_mru(node)
-        if self.joint_lru is not None and component_type == self.joint_window_type:
-            self.joint_lru.stamp_swa(node)
+        if self.joint_lru is not None and component_type in self.joint_window_types:
+            self.joint_lru.stamp_window(component_type, node)
         # A value materialized under lock is protected; the last release
         # moves it to evictable.
         ledger = self.components_by_type[component_type].reclaimable_value_len(node)
