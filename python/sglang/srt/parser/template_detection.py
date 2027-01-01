@@ -785,7 +785,7 @@ def build_detection_context(
     reasoning_config: Optional[ReasoningToggleConfig] = None,
     force_reasoning: bool = False,
 ) -> Optional[TemplateDetectionContext]:
-    if template is None:
+    if not isinstance(template, str):
         return None
     vocab = set()
     if tokenizer is not None:
@@ -829,7 +829,7 @@ def detect_reasoning_pattern(
     template: Optional[str],
 ) -> Tuple[bool, Optional[ReasoningToggleConfig]]:
     """Detect if the chat template contains reasoning/thinking patterns."""
-    if template is None:
+    if not isinstance(template, str):
         return False, None
 
     ctx = TemplateDetectionContext(
@@ -955,6 +955,43 @@ def _load_explicit_jinja_template(chat_template_arg: Optional[str]) -> Optional[
         return None
     with open(chat_template_arg, encoding="utf-8") as f:
         return f.read().replace("\\n", "\n")
+
+
+def _select_chat_template(
+    template: object, preferred_name: Optional[str] = None
+) -> Optional[str]:
+    """Select a Jinja template string from a string or named-template dict.
+
+    Matches ``TemplateManager._select_named_template``: when ``preferred_name``
+    is set, select that entry without falling back to another template if it is
+    missing; otherwise select the first available entry.
+    """
+    if isinstance(template, str):
+        return template
+    if isinstance(template, dict):
+        if not template:
+            logger.warning("Empty HuggingFace chat_template dict provided.")
+            return None
+        available_names = list(template.keys())
+        if preferred_name:
+            if preferred_name not in template:
+                logger.warning(
+                    "Specified chat template '%s' not found. Available templates: %s",
+                    preferred_name,
+                    available_names,
+                )
+                return None
+            selected = template[preferred_name]
+        else:
+            selected = template[available_names[0]]
+        if not isinstance(selected, str):
+            logger.warning(
+                "Selected HuggingFace chat template is not a string (got %s).",
+                type(selected).__name__,
+            )
+            return None
+        return selected
+    return None
 
 
 def _log_undetected_parser(attr: str, label: str) -> None:
@@ -1221,7 +1258,10 @@ def resolve_auto_parsers(server_args) -> None:
 
     template = explicit_jinja_template
     if template is None and tokenizer is not None:
-        template = getattr(tokenizer, "chat_template", None)
+        template = _select_chat_template(
+            getattr(tokenizer, "chat_template", None),
+            getattr(cfg, "hf_chat_template_name", None),
+        )
 
     # A Python chat template replacing the checkpoint's renders this model's
     # prompts, so its declared parsers decide; the Jinja source is not consulted.

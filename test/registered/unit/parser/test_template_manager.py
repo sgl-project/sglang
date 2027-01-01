@@ -264,6 +264,13 @@ class TestTemplateManagerReasoningDetection(CustomTestCase):
         _, config = detect_reasoning_pattern(template)
         self.assertIsNone(config)
 
+    def test_non_string_template_degrades_cleanly(self):
+        for template in ({}, {"default": "x"}, 123):
+            with self.subTest(template=template):
+                self.assertEqual(detect_reasoning_pattern(template), (False, None))
+                self.assertIsNone(detect_reasoning_parser(template, None))
+                self.assertIsNone(detect_tool_call_parser(template, None))
+
     def test_enable_thinking_collapsing_default_not_a_toggle(self):
         # default(true, true) / default(true, boolean=true) replace any falsy
         # value with True, so an explicit enable_thinking=false still renders
@@ -844,7 +851,11 @@ class TestResolveAutoParsers(CustomTestCase):
     }
 
     def _make_server_args(
-        self, reasoning_parser=None, tool_call_parser=None, chat_template=None
+        self,
+        reasoning_parser=None,
+        tool_call_parser=None,
+        chat_template=None,
+        hf_chat_template_name=None,
     ):
         # The dummy model path skips resolution; the tokenizer / HF-config
         # loads that detection performs are patched per test.
@@ -854,6 +865,7 @@ class TestResolveAutoParsers(CustomTestCase):
             tool_call_parser=tool_call_parser,
             trust_remote_code=False,
             chat_template=chat_template,
+            hf_chat_template_name=hf_chat_template_name,
         )
 
     def test_resolves_both_parsers_with_tokenizer_template(self):
@@ -865,6 +877,119 @@ class TestResolveAutoParsers(CustomTestCase):
 
         self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
         self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_selects_named_template(self):
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+            hf_chat_template_name="tool_use",
+        )
+        tokenizer = _DummyTokenizer(
+            [],
+            chat_template={
+                "default": "Hello {{ user }}",
+                "tool_use": self.qwen3_template,
+            },
+        )
+
+        with _patch_hf_transformers(Mock(return_value=tokenizer)):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+        self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_first_entry_matches_template_manager_order(self):
+        """Without an explicit name, insertion order wins over either template name."""
+        for first, second in (("default", "tool_use"), ("tool_use", "default")):
+            with self.subTest(first=first):
+                args = self._make_server_args(
+                    reasoning_parser="auto", tool_call_parser="auto"
+                )
+                tokenizer = _DummyTokenizer(
+                    [],
+                    chat_template={
+                        first: self.qwen3_template,
+                        second: "Hello {{ user }}",
+                    },
+                )
+
+                with _patch_hf_transformers(Mock(return_value=tokenizer)):
+                    resolve_auto_parsers(args)
+
+                self.assertEqual(_declared(args, "reasoning_parser"), "qwen3")
+                self.assertEqual(_declared(args, "tool_call_parser"), "qwen")
+
+    def test_dict_chat_template_missing_name_does_not_fall_back(self):
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+            hf_chat_template_name="missing",
+        )
+        tokenizer = _DummyTokenizer([], chat_template={"default": self.qwen3_template})
+
+        with (
+            _patch_hf_transformers(Mock(return_value=tokenizer)),
+            self.assertLogs(
+                "sglang.srt.parser.template_detection", level="WARNING"
+            ) as logs,
+        ):
+            resolve_auto_parsers(args)
+
+        self.assertTrue(
+            any("Specified chat template 'missing' not found" in m for m in logs.output)
+        )
+        self.assertIsNone(_declared(args, "reasoning_parser"))
+        self.assertIsNone(_declared(args, "tool_call_parser"))
+
+    def test_dict_chat_template_empty_and_non_string_values_do_not_crash(self):
+        cases = (
+            ({}, None),
+            ({"default": None}, None),
+            ({"default": 123}, None),
+            ({"default": {"nested": self.qwen3_template}}, None),
+            ({"default": self.qwen3_template, "tool_use": 42}, "tool_use"),
+        )
+        for chat_template, template_name in cases:
+            with self.subTest(
+                chat_template=chat_template, hf_chat_template_name=template_name
+            ):
+                args = self._make_server_args(
+                    reasoning_parser="auto",
+                    tool_call_parser="auto",
+                    hf_chat_template_name=template_name,
+                )
+                tokenizer = _DummyTokenizer([], chat_template=chat_template)
+
+                with _patch_hf_transformers(Mock(return_value=tokenizer)):
+                    resolve_auto_parsers(args)
+
+                self.assertIsNone(_declared(args, "reasoning_parser"))
+                self.assertIsNone(_declared(args, "tool_call_parser"))
+
+    def test_dict_chat_template_named_entry_selects_python_template(self):
+        """A named GLM-5.3 entry takes its parsers from the Python template that
+        renders it, exactly as the same template does when it is a plain string."""
+        args = self._make_server_args(
+            reasoning_parser="auto",
+            tool_call_parser="auto",
+            hf_chat_template_name="tool_use",
+        )
+        tokenizer = _DummyTokenizer(
+            [],
+            chat_template={
+                "default": "Hello {{ user }}",
+                "tool_use": "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>",
+            },
+        )
+        config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+
+        with _patch_hf_transformers(
+            Mock(return_value=tokenizer), Mock(return_value=config)
+        ):
+            resolve_auto_parsers(args)
+
+        self.assertEqual(_declared(args, "reasoning_parser"), "glm45")
+        self.assertEqual(_declared(args, "tool_call_parser"), "glm47")
 
     def test_existing_detection_takes_precedence_over_response_template(self):
         args = self._make_server_args(
