@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, List
 import regex as re
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.moe import (
@@ -37,6 +38,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_context, get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
@@ -84,6 +86,14 @@ def _lazy_import_humming():
     BaseWeightSchema = _BaseWeightSchema
     HummingInputSchema = _HummingInputSchema
     HummingWeightSchema = _HummingWeightSchema
+
+
+def _use_batch_invariant_gemm() -> bool:
+    # Kernel tests build Humming layers without a published exec config.
+    return is_batch_invariant_mode_enabled() or (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 def _expand_tensor_scale_attrs(tensors_attrs, stack_size, num_experts=None):
@@ -1014,6 +1024,10 @@ class HummingLinearMethod(LinearMethodBase):
             "use_f16_accum": envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
             "gemm_type": "dense",
         }
+        if _use_batch_invariant_gemm():
+            # Humming then keeps one K tiling and MMA type for every M and turns
+            # Stream-K off, so a row is reduced in the same order at any batch size.
+            compute_config["use_batch_invariant"] = True
         self.compute_config = json.dumps(compute_config)
 
     def apply(
