@@ -143,6 +143,7 @@ def test_rope_matches_cosmos(height, width):
 
 def test_latents_and_conditioning_preserve_sample_batch():
     config = AnimaPipelineConfig()
+    assert not config.vae_tiling
     config.vae_config.post_init()
     batch = SimpleNamespace(
         height=512,
@@ -323,7 +324,3 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
             server_based_warmup=True,
         )
     assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
-
-
-def test_anima_disables_vae_tiling_by_default():
-    assert AnimaPipelineConfig().vae_tiling is False

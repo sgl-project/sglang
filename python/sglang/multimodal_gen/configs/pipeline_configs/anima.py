@@ -28,8 +28,7 @@ class AnimaPipelineConfig(ImagePipelineConfig):
     should_use_guidance: bool = False
     enable_autocast: bool = False
     vae_precision: str = "bf16"
-    # Match QwenImage/Krea2/MingImage: AutoencoderKLQwenImage uses 256x256 tiles
-    # (36 tiles for 1024x1024); DecodingStage still auto-tiles under tight VRAM.
+    # Keep spatial attention global unless the decoder needs to tile for memory.
     vae_tiling: bool = False
 
     def tokenize_prompt(self, prompt, tokenizer, tok_kwargs):
