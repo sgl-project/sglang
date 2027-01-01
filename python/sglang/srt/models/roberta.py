@@ -218,14 +218,6 @@ class XLMRobertaModel(nn.Module):
             self._model_path = model_path
             self._sparse_head = sparse_head
             self.pooler = SparsePooler(config=config)
-            # Zero out special tokens
-            self._special_tokens = [
-                config.bos_token_id,
-                config.eos_token_id,
-                config.pad_token_id,
-                # self.config.unk_token_id # not available in the XLMRobertaConfig
-            ]
-            self._special_tokens = [t for t in self._special_tokens if t is not None]
         else:
             self._is_sparse = False
             self.pooler = Pooler(pooling_type=PoolingType.CLS, normalize=True)
@@ -241,14 +233,7 @@ class XLMRobertaModel(nn.Module):
         hidden_states = self.roberta(
             input_ids, positions, forward_batch, input_embeds, get_embedding
         )
-        embeddings = self.pooler(hidden_states, forward_batch)
-
-        if self._is_sparse:
-            for token_id in self._special_tokens:
-                embeddings.embeddings[:, token_id] = 0.0
-            embeddings.embeddings = embeddings.embeddings.to_sparse()
-
-        return embeddings
+        return self.pooler(hidden_states, forward_batch)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         self.roberta.load_weights(weights)
