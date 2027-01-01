@@ -2,10 +2,11 @@
 """Manage device slots and asynchronous transfers for one stack of layers."""
 
 import bisect
+import functools
 import gc
 import re
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from typing import (
     Any,
@@ -49,6 +50,18 @@ logger = init_logger(__name__)
 # Emptying the host cache also drops the pinned blocks component offload reuses
 # for per-request copies (re-pinning 14 GiB took ~5 s), so smaller releases skip it.
 HOST_PIN_RELEASE_MIN_BYTES = 1 << 30
+
+
+class LayerwisePrefetchPoint:
+    """One-shot prefetch triggered by a block after its communication phase."""
+
+    def __init__(self) -> None:
+        self.pending: Callable[[], None] | None = None
+
+    def flush(self) -> None:
+        if self.pending is not None:
+            prefetch, self.pending = self.pending, None
+            prefetch()
 
 
 def compute_streamed_layers(
@@ -250,7 +263,14 @@ class LayerwiseOffloadManager:
         pin_component_name: str = "layerwise offload",
         pin_during_initialization: bool = True,
         prefer_mapped: bool = False,
+        prefetch_points: Sequence[LayerwisePrefetchPoint] | None = None,
     ) -> None:
+        if prefetch_points is not None and len(prefetch_points) != num_layers:
+            raise ValueError(
+                f"prefetch_points length ({len(prefetch_points)}) must match "
+                f"num_layers ({num_layers})"
+            )
+        self._prefetch_points = prefetch_points
         self.model = model
         self.layers_attr_str = layers_attr_str
         self.num_layers = num_layers
@@ -1003,7 +1023,7 @@ class LayerwiseOffloadManager:
             f"Initialized synchronous MPS layerwise offload with {self.num_layers} layers"
         )
 
-    def prepare_for_next_req(self, non_blocking=True):
+    def prepare_for_next_req(self, non_blocking=True, *, defer_head: bool = False):
         """
         Prepare for the next round of denoising loop with prefetching the necessary layers
         """
@@ -1028,7 +1048,8 @@ class LayerwiseOffloadManager:
         # already pinned. The per-layer wait_event in the pre-hook blocks
         # exactly when the weights are needed and no earlier.
         for layer_idx in self._head_of_stream():
-            self.prefetch_layer(layer_idx, non_blocking=True)
+            if not defer_head or layer_idx == 0:
+                self.prefetch_layer(layer_idx, non_blocking=True)
 
     @property
     def holds_residents(self) -> bool:
@@ -1318,7 +1339,9 @@ class LayerwiseOffloadManager:
         return tensor.to(self._use_dtype)
 
     @torch.compiler.disable
-    def prefetch_layer(self, layer_idx: int, non_blocking: bool = True) -> None:
+    def prefetch_layer(
+        self, layer_idx: int, non_blocking: bool = True, *, deferred: bool = False
+    ) -> None:
         """
         idempotent
         """
@@ -1356,8 +1379,16 @@ class LayerwiseOffloadManager:
             self._mapped_cpu_weights.get(layer_idx)
         ):
             return
+        ready = None
         if self.copy_stream is not None:
-            self.copy_stream.wait_stream(torch.get_device_module().current_stream())
+            compute_stream = torch.get_device_module().current_stream()
+            if deferred and self._mapped_cpu_weights.get(layer_idx):
+                # The courier and flat-buffer copies use independent streams.
+                ready = torch.get_device_module().Event()
+                ready.record(compute_stream)
+                self.copy_stream.wait_event(ready)
+            else:
+                self.copy_stream.wait_stream(compute_stream)
             stream_context = torch.get_device_module().stream(self.copy_stream)
         else:
             # the device has no CUDA-like stream or pinned-memory support
@@ -1373,7 +1404,7 @@ class LayerwiseOffloadManager:
             non_blocking or self._blocking_load_via_courier()
         ):
             courier = self._ensure_mapped_courier()
-            if courier is not None and courier.submit(layer_idx):
+            if courier is not None and courier.submit(layer_idx, ready=ready):
                 self._courier_inflight.add(layer_idx)
                 ship_mapped = True
                 if (
@@ -1668,6 +1699,7 @@ class LayerwiseOffloadManager:
         self._release_layers(drop_resident=True)
 
     def _release_layers(self, *, drop_resident: bool) -> None:
+        self._clear_deferred_prefetch()
         self._log_direct_read_summary()
         self._log_debug_timing()
         if self._mapped_populator is not None:
@@ -2279,17 +2311,41 @@ class LayerwiseOffloadManager:
                 cpu_buffer = self._consolidated_cpu_weights[layer_idx][dtype]
                 yield name, cpu_buffer[offset : offset + numel].reshape(shape)
 
+    def _prefetch_next(self, i: int, *, deferred: bool = False) -> None:
+        size = self.prefetch_size
+        if self.residency_policy == RESIDENCY_POLICY_STRIDED:
+            # Consecutive streamed layers can be several blocks apart.
+            for idx in self._next_streamed(after=i, count=size):
+                self.prefetch_layer(idx, deferred=deferred)
+        elif size and i % size == 0:
+            if deferred and i == 0:
+                # Prime the rest of the initial window before the next batch.
+                for idx in self._head_of_stream():
+                    if idx != 0:
+                        self.prefetch_layer(idx, deferred=True)
+            for j in range(i + size, i + 2 * size):
+                self.prefetch_layer(j % self.num_layers, deferred=deferred)
+
+    def _clear_deferred_prefetch(self) -> None:
+        if self._prefetch_points is not None:
+            for point in self._prefetch_points:
+                point.pending = None
+
     def register_forward_hooks(self) -> None:
         if not self.enabled:
             return
 
         layers = dict(self.model.named_modules())[self.layers_attr_str]
 
-        def make_pre_hook(i):
+        def make_pre_hook(i, point):
+            if point is not None:
+                prefetch = functools.partial(self._prefetch_next, i, deferred=True)
+
             def hook(module, input):
+                defer = point is not None and self._graph_capture_keepalive is None
                 if i == 0:
                     self._activate_residency()
-                    self.prepare_for_next_req(non_blocking=False)
+                    self.prepare_for_next_req(non_blocking=False, defer_head=defer)
                 elif (
                     self._last_forwarded_layer is not None
                     and i > self._last_forwarded_layer + 1
@@ -2309,35 +2365,25 @@ class LayerwiseOffloadManager:
                     elif i in self._prefetch_events:
                         compute_stream.wait_event(self._prefetch_events[i])
 
-                if self.residency_policy == RESIDENCY_POLICY_STRIDED:
-                    # Top up the stream at every layer rather than in bursts of
-                    # prefetch_size. Under `strided` the next streamed layer can
-                    # be several layers away, so a burst schedule keyed on index
-                    # arithmetic would either skip it or issue it late; asking
-                    # for "the next N streamed layers" is the same request every
-                    # layer and prefetch_layer is idempotent, so the repeats are
-                    # free. This is what buys the wider hiding window: the
-                    # transfer is issued as soon as the previous streamed layer
-                    # is done with, not one layer before it is needed.
-                    for layer_to_prefetch in self._next_streamed(
-                        after=i, count=self.prefetch_size
-                    ):
-                        self.prefetch_layer(layer_to_prefetch, non_blocking=True)
-                # trigger batch prefetch (i + prefetch_size ~ i + 2 * prefetch_size) if needed
-                elif self.prefetch_size and i % self.prefetch_size == 0:
-                    for j in range(i + self.prefetch_size, i + 2 * self.prefetch_size):
-                        layer_to_prefetch = j % self.num_layers
-                        self.prefetch_layer(layer_to_prefetch, non_blocking=True)
+                if defer:
+                    point.pending = prefetch
+                else:
+                    self._prefetch_next(i)
                 successor = getattr(self.model, "layerwise_prefetch_successor", None)
                 if successor is not None:
                     successor(self, i)
 
             return hook
 
-        def make_post_hook(i):
+        def make_post_hook(i, point):
             def hook(module, input, output):
-                # previous, we wait here, until the copy stream for next layer is finished,
-                # now with any prefetch_size, only wait for the copy stream, when the copy stream is for the next layer
+                if point is not None:
+                    if output is None:
+                        # An aborted forward must not retain a pending transfer.
+                        point.pending = None
+                        return
+                    # A skipped attention still needs to prime the next block.
+                    point.flush()
                 self._last_forwarded_layer = i
                 self.release_layer(i)
 
@@ -2346,12 +2392,16 @@ class LayerwiseOffloadManager:
         # register prefetch & release hooks for each layer
         self._forward_hooks.clear()
         for i, layer in enumerate(layers):
-            pre_hook_handle = layer.register_forward_pre_hook(make_pre_hook(i))
-            post_hook_handle = layer.register_forward_hook(make_post_hook(i))
+            point = self._prefetch_points[i] if self._prefetch_points else None
+            pre_hook_handle = layer.register_forward_pre_hook(make_pre_hook(i, point))
+            post_hook_handle = layer.register_forward_hook(
+                make_post_hook(i, point), always_call=point is not None
+            )
             self._forward_hooks.extend([pre_hook_handle, post_hook_handle])
 
     def remove_forward_hooks(self) -> None:
         """Remove all registered forward hooks."""
+        self._clear_deferred_prefetch()
         for hook_handle in self._forward_hooks:
             hook_handle.remove()
         self._forward_hooks.clear()

@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadManager,
+    LayerwisePrefetchPoint,
     compute_streamed_layers,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
@@ -2840,6 +2841,7 @@ def _mapped_manager(
     num_blocks=1,
     pin_budget_bytes=None,
     block_cls=_FileBackedBlock,
+    prefetch_points=None,
 ):
     monkeypatch.setattr(
         layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
@@ -2865,6 +2867,7 @@ def _mapped_manager(
             else None
         ),
         prefetch_size=1,
+        prefetch_points=prefetch_points,
     )
 
 
@@ -4324,3 +4327,144 @@ def test_layerwise_usage_tracker_attributes_calls_to_stages():
         "denoise": {"transformer": {"blocks": (2, 2)}},
         "refine": {"transformer": {"blocks": (1, 1)}},
     }
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_deferred_prefetch_is_block_local_and_survives_skipped_attention(
+    monkeypatch, disabled
+):
+    _patch_fake_device(monkeypatch)
+    monkeypatch.setattr(
+        mixin.envs, "SGLANG_DIFFUSION_DISABLE_DEFERRED_PREFETCH", disabled
+    )
+
+    class Model(_RunnableBlockModel, LayerwiseOffloadableModuleMixin):
+        def layerwise_prefetch_points(self, layer_name, server_args):
+            return points
+
+    model = Model(3)
+    model.layer_names = ["blocks"]
+    points = [LayerwisePrefetchPoint() for _ in model.blocks]
+    model.configure_layerwise_offload(_server_args(dit_layerwise_resident_layers=1))
+    first, second, third = model.blocks
+
+    def attention(module, args):
+        points[1].flush()
+        assert second.weight.numel() == (4 if disabled else 1)
+        points[0].flush()
+        torch.testing.assert_close(second.weight, torch.eye(2))
+
+    first.register_forward_pre_hook(attention)
+    x = torch.ones(1, 2)
+    y = first(x)
+    assert third.weight.numel() == 1
+    y = second(y)
+    torch.testing.assert_close(third.weight, torch.eye(2))
+    torch.testing.assert_close(third(y), x)
+
+
+def test_deferred_prefetch_orders_mapped_courier_stream(tmp_path, monkeypatch):
+    if not pathlib.Path("/proc/self/maps").exists():
+        pytest.skip("needs /proc to tell a mapping from anonymous memory")
+    import contextlib
+    import threading
+
+    lock = threading.Lock()
+    active_stream = threading.local()
+    events: list[tuple] = []
+
+    class _RecordingStream(_FakeStream):
+        def wait_event(self, ev) -> None:
+            with lock:
+                events.append(("wait_event", self, ev))
+
+    class _RecordingEvent(_FakeEvent):
+        def record(self, stream=None) -> None:
+            with lock:
+                events.append(("record", stream, self))
+
+    @contextlib.contextmanager
+    def _use_stream(stream):
+        prev = getattr(active_stream, "current", None)
+        active_stream.current = stream
+        try:
+            yield
+        finally:
+            active_stream.current = prev
+
+    orig_copy_ = torch.Tensor.copy_
+
+    def _recording_copy_(self, *args, **kwargs):
+        stream = getattr(active_stream, "current", None)
+        if stream is not None:
+            with lock:
+                events.append(("copy", stream))
+        return orig_copy_(self, *args, **kwargs)
+
+    class _RunnableMixedBlock(_MixedBlock):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    compute_stream = _RecordingStream()
+    monkeypatch.setattr(_FakeDeviceModule, "Stream", _RecordingStream)
+    monkeypatch.setattr(_FakeDeviceModule, "Event", _RecordingEvent)
+    monkeypatch.setattr(
+        _FakeDeviceModule, "current_stream", staticmethod(lambda: compute_stream)
+    )
+    monkeypatch.setattr(_FakeDeviceModule, "stream", staticmethod(_use_stream))
+    monkeypatch.setattr(torch.Tensor, "copy_", _recording_copy_)
+
+    points = [LayerwisePrefetchPoint(), LayerwisePrefetchPoint()]
+    manager = _mapped_manager(
+        tmp_path,
+        monkeypatch,
+        available_gib=0.001,
+        pin_budget_bytes=0,
+        num_blocks=2,
+        block_cls=_RunnableMixedBlock,
+        prefetch_points=points,
+    )
+    try:
+
+        def flush_mid_block(_module, _args):
+            assert 1 not in manager._courier_inflight
+            events.clear()
+            points[0].flush()
+            assert 1 in manager._courier_inflight
+
+        manager.model.blocks[0].register_forward_pre_hook(flush_mid_block)
+        manager.model.blocks[0](torch.zeros(1))
+
+        courier = manager._mapped_courier
+        assert courier is not None and not courier._direct_copy
+        manager.prefetch_layer(1, non_blocking=False)
+
+        record_idx, ready = next(
+            (i, entry[2])
+            for i, entry in enumerate(events)
+            if entry[0] == "record" and entry[1] is compute_stream
+        )
+        copy_wait_idx = events.index(("wait_event", manager.copy_stream, ready))
+        copy_h2d_idx = events.index(("copy", manager.copy_stream))
+        courier_wait_idx = events.index(("wait_event", courier._stream, ready))
+        courier_h2d_idx = events.index(("copy", courier._stream))
+        courier_record_idx = next(
+            i
+            for i, entry in enumerate(events)
+            if entry[0] == "record" and entry[1] is courier._stream
+        )
+
+        assert record_idx < copy_wait_idx < copy_h2d_idx
+        assert record_idx < courier_wait_idx < courier_h2d_idx < courier_record_idx
+        assert torch.equal(
+            manager.model.blocks[1].weight.detach().cpu(), torch.zeros(8, 8)
+        )
+        assert torch.equal(
+            manager.model.blocks[1].fused.detach().cpu(), torch.zeros(8, 8)
+        )
+    finally:
+        manager.release_all()
+        if manager._mapped_courier is not None:
+            manager._mapped_courier.close()
+        if manager._mapped_populator is not None:
+            manager._mapped_populator.close()

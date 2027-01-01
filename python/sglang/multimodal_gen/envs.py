@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ: bool
     SGLANG_DIFFUSION_DEBUG_HOST_MEMORY: bool
     SGLANG_DIFFUSION_DEBUG_LAYERWISE_TIMING: bool
+    SGLANG_DIFFUSION_DISABLE_DEFERRED_PREFETCH: bool
     SGLANG_DIFFUSION_DISABLE_LORA_MERGE_CACHE: bool
     SGLANG_DIFFUSION_PLATFORM_OVERRIDE: str
     SGLANG_EXTERNAL_MODEL_PACKAGE: str
@@ -461,6 +462,9 @@ _register_bool("SGLANG_DIFFUSION_DEBUG_HOST_MEMORY")
 # Debug: at the end of every layerwise stage, log where the courier and the
 # compute thread spent their time (populate, memcpy, H2D, waits).
 _register_bool("SGLANG_DIFFUSION_DEBUG_LAYERWISE_TIMING")
+# Kill-switch: issue layerwise H2D prefetches immediately in each layer's
+# pre_hook instead of deferring past Ulysses QKV all-to-all on PCIe hosts.
+_register_bool("SGLANG_DIFFUSION_DISABLE_DEFERRED_PREFETCH")
 # Kill-switch: keep LoRA-merged weights in anonymous host memory instead
 # of the file-backed LoRA merge cache.
 _register_bool("SGLANG_DIFFUSION_DISABLE_LORA_MERGE_CACHE")

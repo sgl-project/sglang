@@ -593,7 +593,7 @@ class MappedLayerCourier:
         )
         self._slot_events: List[Optional[Any]] = [None] * self._NUM_SLOTS
         self._stream = torch.get_device_module().Stream()
-        self._tasks: queue.Queue[Optional[int]] = queue.Queue()
+        self._tasks: queue.Queue[tuple[int, torch.Event | None] | None] = queue.Queue()
         self._results: Dict[int, Any] = {}
         self._ready = threading.Condition()
         self._pending: Set[int] = set()
@@ -603,7 +603,7 @@ class MappedLayerCourier:
         )
         self._thread.start()
 
-    def submit(self, layer_idx: int) -> bool:
+    def submit(self, layer_idx: int, *, ready: torch.Event | None = None) -> bool:
         """Queue a layer. False when the courier is out of service."""
         if self._broken:
             return False
@@ -611,7 +611,7 @@ class MappedLayerCourier:
             if layer_idx in self._pending or layer_idx in self._results:
                 return True
             self._pending.add(layer_idx)
-        self._tasks.put(layer_idx)
+        self._tasks.put((layer_idx, ready))
         return True
 
     def pending(self, layer_idx: int) -> bool:
@@ -639,11 +639,12 @@ class MappedLayerCourier:
     def _run(self) -> None:
         slot_turn = 0
         while True:
-            layer_idx = self._tasks.get()
-            if layer_idx is None:
+            task = self._tasks.get()
+            if task is None:
                 return
+            layer_idx, ready = task
             try:
-                outcome = self._ship(layer_idx, slot_turn)
+                outcome = self._ship(layer_idx, slot_turn, ready)
                 slot_turn = (slot_turn + 1) % self._NUM_SLOTS
             except BaseException as exc:  # published, never swallowed
                 outcome = exc
@@ -655,7 +656,7 @@ class MappedLayerCourier:
             if self._broken:
                 return
 
-    def _ship(self, layer_idx: int, slot_turn: int):
+    def _ship(self, layer_idx: int, slot_turn: int, ready: torch.Event | None = None):
         stats = self.stats
         tensors: Dict[str, torch.Tensor] = {}
         if not self._direct_copy:
@@ -680,6 +681,8 @@ class MappedLayerCourier:
         layer_bytes = 0
         with torch.inference_mode(False), torch.no_grad():
             event = torch.get_device_module().Event()
+            if ready is not None:
+                self._stream.wait_event(ready)
             if self._direct_copy:
                 started = time.perf_counter()
                 with torch.get_device_module().stream(self._stream):
