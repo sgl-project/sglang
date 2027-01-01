@@ -29,6 +29,7 @@ import torch
 
 import sglang.srt.models.deepseek_v4_replay_tail as replay_tail
 from sglang.srt.eplb import expert_distribution
+from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import (
@@ -613,13 +614,16 @@ class TestTailExpertCounts(CustomTestCase):
         )
         self.enterContext(get_resources().override(expert_distribution_recorder=None))
 
-    def _recorder(self):
+    def _recorder(self, rank=0):
         metadata = SimpleNamespace(
             num_layers=2,
             num_physical_experts=2,
+            num_local_physical_experts=1,
             physical_to_logical_map=torch.tensor([[0, 1], [0, 1]]),
         )
-        recorder = expert_distribution.ExpertDistributionRecorder.init_new(metadata, 0)
+        recorder = expert_distribution.ExpertDistributionRecorder.init_new(
+            metadata, rank
+        )
         expert_distribution.set_global_expert_distribution_recorder(recorder)
         return recorder
 
@@ -670,6 +674,70 @@ class TestTailExpertCounts(CustomTestCase):
                         self.assertEqual(
                             recorder.decoder_tail_counts().tolist(), [[7, 0], [0, step]]
                         )
+
+    def test_global_prefill_captures_missing_tail_on_idle_and_busy_ranks(self):
+        """Both DP ranks append once, including routes received by the idle rank."""
+        for rank, mode in enumerate((ForwardMode.IDLE, ForwardMode.EXTEND)):
+            tokens = [0, 4]
+            batch = _forward_batch(
+                sharded=False, forward_mode=mode, local=tokens[rank], glob=tokens[rank]
+            )
+            batch.is_extend_in_batch = True
+            batch.extend_num_tokens = tokens[rank]
+            batch.original_global_num_tokens_cpu = batch.global_num_tokens_cpu = tokens
+            batch.global_num_tokens_gpu = torch.tensor(tokens)
+            batch.dp_padding_mode = DpPaddingMode.SUM_LEN
+            decoder = replay_tail.DecoderReplayTail(
+                model=torch.nn.Module(), layer_ids=range(1, 2), row_step=4, max_rows=4
+            )
+            recorder = self._recorder(rank)
+            recorder.start_record()
+
+            def record(body, rows, count, capture_batch, *args, **kwargs):
+                self.assertEqual(capture_batch.forward_mode, ForwardMode.EXTEND)
+                self.assertEqual((rows, int(count)), (4, 3 * rank))
+                with recorder.with_current_layer(1):
+                    row = recorder.get_current_pass_count_buffer()
+                row[rank] += 9
+                return SimpleNamespace(
+                    graph=SimpleNamespace(replay=lambda: row[rank].add_(1)),
+                    num_token_non_padded=count,
+                    outputs=[torch.zeros(rows), None],
+                    batch=(),
+                )
+
+            with (
+                get_parallel().override(
+                    tp_size=2,
+                    ep_size=2,
+                    moe_ep_size=2,
+                    attn_dp_size=2,
+                    tp_rank=rank,
+                    attn_dp_rank=rank,
+                ),
+                patch.object(torch.Tensor, "is_cuda", True),
+                patch.object(torch.cuda, "mem_get_info", return_value=(1, 2)),
+                patch.object(decoder, "_break_context", nullcontext),
+                patch.object(decoder.runner, "_record", record),
+                recorder.with_forward_pass(0, batch),
+            ):
+                self.assertTrue(expert_distribution.should_advance_eplb_counter(batch))
+                with recorder.with_current_layer(0):
+                    recorder.get_current_pass_count_buffer()[rank] = 7
+                run = decoder.run_idle if mode.is_idle() else decoder.run
+                ids = torch.arange(3)
+                run(
+                    state=replay_tail.HcState(ids),
+                    positions=ids,
+                    input_ids=ids,
+                    input_ids_global=None,
+                    forward_batch=batch,
+                    capture_dspark=False,
+                    dp_rows=[0, 3],
+                )
+            ring = recorder._accumulator._global_physical_count_of_buffered_step
+            self.assertEqual(ring._curr_index, 1)
+            self.assertEqual(ring.get_all()[:, :, rank].tolist(), [[7, 1], [0, 0]])
 
     def _cached_tail(self):
         batch, tail = TestDecoderReplayTailMoeBound._batch_and_tail(False, 3, 3, False)
