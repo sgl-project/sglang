@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 
@@ -113,6 +113,7 @@ class ScheduleBatchDisaggregationDecodeMixin:
     def process_prebuilt(
         self: ScheduleBatch,
         future_map: FutureMap,
+        seed_relay: Optional[Callable[[torch.Tensor, torch.Tensor], None]] = None,
     ):
         """Relay the last committed token, including on repeated admission."""
         last_tokens: List[int] = []
@@ -120,6 +121,11 @@ class ScheduleBatchDisaggregationDecodeMixin:
             last_tokens.append(req.output_ids[-1])
             checkpoint_prebuilt_kv_cache(req, self.tree_cache)
         last_tokens_tensor = direct_load_back_ints_to_device(last_tokens, self.device)
+
+        if seed_relay is not None:
+            seed_relay(self.req_pool_indices, last_tokens_tensor)
+            self.input_ids = None
+            return
 
         spec_info = self.spec_algorithm.build_disagg_draft_input(
             self,

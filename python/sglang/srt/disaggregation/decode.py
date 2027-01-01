@@ -2797,7 +2797,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def _spec_uses_metadata_tensors(self) -> bool:
         """Whether speculative decoding consumes topk/hidden-state metadata."""
-        return not self.spec_algorithm.is_none()
+        return not self.spec_algorithm.is_none() and not getattr(
+            self.scheduler, "_pp_spec_relay", False
+        )
 
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
@@ -3045,7 +3047,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.mm_audio_tokens = cached_tokens[5].item()
         decode_req.req.mm_video_tokens = cached_tokens[6].item()
         decode_req.req.mm_token_counts_ready = True
-        if not self.spec_algorithm.is_none():
+        if self._spec_uses_metadata_tensors():
             decode_req.req.output_topk_p = output_topk_p
             decode_req.req.output_topk_index = output_topk_index
             decode_req.req.hidden_states_tensor = output_hidden_states
@@ -3828,7 +3830,13 @@ class SchedulerDisaggregationDecodeMixin:
                     self.tp_worker.model_runner.watermark,
                     self.sampling_params_pool.watermark_candidates(batch.reqs),
                 )
-            batch.process_prebuilt(self.future_map)
+            if getattr(self, "_pp_spec_relay", False):
+                batch.process_prebuilt(
+                    self.future_map,
+                    seed_relay=self._get_pp_spec_relay_table().stash_degenerate,
+                )
+            else:
+                batch.process_prebuilt(self.future_map)
         if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
@@ -3976,7 +3984,11 @@ class SchedulerDisaggregationDecodeMixin:
 
         curr_batch_size = running_batch.batch_size()
 
-        batch_size = min(self.req_to_token_pool.size, self.get_max_running_requests())
+        max_running = self.get_max_running_requests()
+        pp_cap = get_parallel().pp_max_micro_batch_size
+        if pp_cap is not None:
+            max_running = min(max_running, pp_cap)
+        batch_size = min(self.req_to_token_pool.size, max_running)
 
         num_not_used_batch = batch_size - curr_batch_size
         if num_not_used_batch <= 0:

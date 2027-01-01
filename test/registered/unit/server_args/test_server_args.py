@@ -4238,6 +4238,7 @@ class TestPipelineParallelCompat(CustomTestCase):
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
+            speculative_use_rejection_sampling=False,
         )
         cfg.update(overrides)
         return SimpleNamespace(**cfg)
@@ -4288,20 +4289,36 @@ class TestPipelineParallelCompat(CustomTestCase):
                         )
                     )
 
-    def test_pp_spec_env_gate_allows_aggregate_and_rejects_pd(self):
-        cfg = self._cfg(
-            speculative_algorithm="EAGLE",
-            disaggregation_mode="null",
-            speculative_adaptive=False,
-            attn_dp_size=1,
-            ep_join_mode=None,
-        )
+    def test_pp_spec_env_gate_allows_aggregate_and_decode_rejects_prefill(self):
         with patch.object(
             validation_hook.envs.SGLANG_ENABLE_PP_SPEC, "get", return_value=True
         ):
-            check_pipeline_parallel_compat(cfg)
+            for mode in ("null", "decode"):
+                with self.subTest(disaggregation_mode=mode):
+                    check_pipeline_parallel_compat(
+                        self._cfg(
+                            speculative_algorithm="EAGLE",
+                            disaggregation_mode=mode,
+                            speculative_adaptive=False,
+                            attn_dp_size=1,
+                            ep_join_mode=None,
+                        )
+                    )
             with self.assertRaisesRegex(AssertionError, "SGLANG_ENABLE_PP_SPEC"):
                 check_pipeline_parallel_compat(self._cfg(speculative_algorithm="EAGLE"))
+            with self.assertRaisesRegex(
+                AssertionError, "speculative-use-rejection-sampling"
+            ):
+                check_pipeline_parallel_compat(
+                    self._cfg(
+                        speculative_algorithm="EAGLE",
+                        disaggregation_mode="decode",
+                        speculative_adaptive=False,
+                        attn_dp_size=1,
+                        ep_join_mode=None,
+                        speculative_use_rejection_sampling=True,
+                    )
+                )
 
     def test_nextn_resolves_to_eagle_and_is_allowed(self):
         """`--speculative-algorithm NEXTN` has collapsed to EAGLE by the time the

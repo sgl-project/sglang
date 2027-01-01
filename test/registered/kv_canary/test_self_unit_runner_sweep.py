@@ -313,6 +313,10 @@ class TestSelfUnitManagerSweep(CanaryManagerTestCase):
                 sched._consume_canary_late_shared_read
             )
             stage._apply_war_barrier = sched._apply_war_barrier
+            stage._pp_spec_relay = False
+            stage._pp_should_exchange_outputs_before_forward = (
+                Scheduler._pp_should_exchange_outputs_before_forward.__get__(stage)
+            )
             stage._pp_recv_pyobj_from_prev_stage.return_value = [["new"], []]
             stage.process_prealloc_queue = sched.process_prealloc_queue
             sched.disagg_decode_transfer_queue.queue = []
