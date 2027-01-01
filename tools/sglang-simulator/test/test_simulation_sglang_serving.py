@@ -9,10 +9,11 @@ from pathlib import Path
 import psutil
 import pytest
 import requests
+from sglang_simulator.compat import serving_benchmark_module_name
 
 ASSETS = Path(__file__).parent / "assets"
 SGLANG_ROOT = Path(__file__).parents[3]
-BENCH_SERVING = SGLANG_ROOT / "benchmark" / "simulator" / "bench_serving.py"
+SERVER_TRAFFIC_ADAPTER = SGLANG_ROOT / "benchmark" / "simulator" / "server_traffic.py"
 EXAMPLES = Path(__file__).parent.parent / "examples"
 ADMIN_API_KEY = "sk-admin-for-test"
 
@@ -28,6 +29,7 @@ class SGLangServingRunner:
         *,
         engine_args=("--disable-overlap-schedule",),
         nnodes=1,
+        module: str = "sglang_simulator.simulation.sglang.launch_server",
     ):
         from sglang.srt.utils.network import (
             get_free_port,
@@ -49,7 +51,7 @@ class SGLangServingRunner:
         cmd = [
             sys.executable,
             "-m",
-            "sglang_simulator.simulation.sglang.launch_server",
+            module,
             "--model-path",
             str(ASSETS / "qwen3-8b"),
             "--sim-config-path",
@@ -123,17 +125,18 @@ class SGLangServingRunner:
         workload: str = "sharegpt",
         request_rate=None,
         seed=42,
+        base_url=None,
     ) -> dict:
         client = (
-            ["-m", "sglang.benchmark.serving"]
+            ["-m", serving_benchmark_module_name()]
             if self.mode == "blocking"
-            else [str(BENCH_SERVING), "--simulator-mode=offline"]
+            else [str(SERVER_TRAFFIC_ADAPTER), "--simulator-mode=offline"]
         )
         cmd = [
             sys.executable,
             *client,
             "--backend=sglang",
-            f"--base-url={self.base_url}",
+            f"--base-url={base_url or self.base_url}",
             f"--model={ASSETS / 'qwen3-8b'}",
             f"--tokenizer={EXAMPLES / 'assets' / 'tokenizer'}",
             "--num-prompts=3",
@@ -229,6 +232,32 @@ def test_blocking_attention_dp_benchmark(tmp_path, monkeypatch):
             "--enable-dp-attention-local-control-broadcast",
         ),
         nnodes=2,
+    )
+    try:
+        metrics = runner.benchmark(tmp_path / "benchmark.json")
+    finally:
+        runner.shutdown()
+
+    assert_decode_metrics(metrics)
+
+
+def test_offline_serving_accepts_native_gpu_execution_flags(tmp_path):
+    runner = SGLangServingRunner(
+        REPLAY_CONFIG,
+        tmp_path,
+        mode="offline",
+        module="sglang_simulator",
+        engine_args=(
+            "--disable-overlap-schedule",
+            "--attention-backend",
+            "fa3",
+            "--sampling-backend",
+            "flashinfer",
+            "--kv-cache-dtype",
+            "fp8_e4m3",
+            "--moe-runner-backend",
+            "triton",
+        ),
     )
     try:
         metrics = runner.benchmark(tmp_path / "benchmark.json")
@@ -352,10 +381,10 @@ def test_launch_server_and_usercustomize_autodetect_sglang_cpu(
             id="multinode-tp",
         ),
         pytest.param(
-            {"tp_size": 4, "dcp_size": 2},
+            {"tp_size": 4, "attn_cp_size": 2, "moe_dp_size": 2},
             NotImplementedError,
-            "--dcp-size=2",
-            id="tp4-dcp",
+            "--moe-dp-size=2",
+            id="tp4-moe-dp",
         ),
     ],
 )

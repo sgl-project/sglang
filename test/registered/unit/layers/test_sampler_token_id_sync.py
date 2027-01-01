@@ -3,6 +3,7 @@
 import socket
 import unittest
 
+import msgspec
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -50,7 +51,7 @@ def _two_rank_worker(rank: int, port: int, results) -> None:
         logits[torch.arange(3), local_ids] = 2.0
         output = LogitsProcessorOutput(next_token_logits=logits)
         info = SamplingBatchInfo.greedy(3, vocab_size=8, device="cpu")
-        info.grammars = [object()] * 3
+        info = msgspec.structs.replace(info, grammars=[object()] * 3)
         ids = _sampler(dist.group.WORLD).forward(
             output,
             info,

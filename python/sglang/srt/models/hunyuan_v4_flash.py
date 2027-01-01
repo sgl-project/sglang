@@ -13,7 +13,7 @@ adds:
 
 import logging
 from copy import copy
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -28,8 +28,10 @@ from sglang.kernels.ops.embeddings.hy4_flash_engram import (
 )
 from sglang.kernels.ops.layernorm.hy4_ihc import (
     fused_hy4_ihc_post,
+    hy4_ihc_exact_3072_supported,
     hy4_ihc_post_pre_norm,
     ihc_fuses_out_norm,
+    prepare_hy4_ihc_exact_3072,
 )
 from sglang.kernels.ops.layernorm.hy4_ihc_cluster import (
     hy4_ihc_cluster_supported,
@@ -40,6 +42,7 @@ from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import (
     prepare_hy4_ihc_single_pass,
 )
 from sglang.srt.configs.hy_v4_flash import (
+    INDEXPOOL_RING_SIZE,
     SLIDING_ATTENTION,
     HYV4FlashConfig,
     HYV4FlashTextConfig,
@@ -62,39 +65,51 @@ from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
 )
+from sglang.srt.layers.quantization.vision import resolve_vision_quant_config
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
-    prepare_mm_inputs,
-)
+from sglang.srt.managers.mm_utils import prepare_mm_inputs
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
-    MultimodalDataItem,
     MultimodalInputs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
+    get_req_to_token_pool,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, MoEGate
 from sglang.srt.models.hunyuan_v4 import (
+    HYV4_PACKED_MODULES_MAPPING,
     HYV4Attention,
     HYV4HCHeadLayer,
     HYV4HCLayer,
+    HYV4RotaryAdapter,
 )
-from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
+from sglang.srt.models.hunyuan_v4 import (
+    hyv4_mrope_rows_are_equal as _mrope_rows_are_equal,
+)
+from sglang.srt.models.hunyuan_v4 import (
+    hyv4_quant_config,
+)
+from sglang.srt.models.hunyuan_v4_vl import HYV4VisionMixin, HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_parallel,
+    get_spec,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
@@ -112,33 +127,8 @@ def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _mrope_rows_are_equal(forward_mode: ForwardMode) -> bool:
-    return (
-        forward_mode.is_decode()
-        or forward_mode.is_target_verify()
-        or forward_mode.is_draft_extend_v2()
-    )
-
-
-class _FlashMRotaryEmbedding(nn.Module):
-    def __init__(self, rope, mrope):
-        super().__init__()
-        self.rope = rope
-        self.mrope = mrope
-
-    @property
-    def cos_sin_cache(self):
-        return self.rope.cos_sin_cache
-
-    @property
-    def is_neox_style(self):
-        return self.rope.is_neox_style
-
-    def forward(self, positions, query, key):
-        if positions.ndim == 1:
-            return self.rope(positions, query, key)
-        query_out, key_out = self.mrope(positions, query.flatten(1), key.flatten(1))
-        return query_out.view_as(query), key_out.view_as(key)
+class _FlashMRotaryEmbedding(HYV4RotaryAdapter):
+    """Flash manages position deltas in the model's position store."""
 
 
 def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style):
@@ -156,25 +146,113 @@ def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style
     )
 
 
+def _fallback_ring_rows() -> int:
+    req_pool = get_req_to_token_pool()
+    if req_pool is not None:
+        return req_pool.req_to_token.shape[0] + 2
+    return 128
+
+
 class _MRopePositionStore:
     def __init__(self, section):
         self.section = tuple(section)
-        self.buffer: Optional[torch.Tensor] = None
+        self._fallback_buffer: Optional[torch.Tensor] = None
 
-    def write(self, positions: torch.Tensor, out_cache_loc: torch.Tensor):
-        if self.buffer is None:
-            pool = get_token_to_kv_pool()
-            slots = pool.size + 2 * pool.page_size + 1
-            self.buffer = torch.zeros(
-                (slots, 3), dtype=torch.int32, device=positions.device
+    def ring_buffer(self, device) -> torch.Tensor:
+        pool = get_token_to_kv_pool()
+        buf = pool.get_indexpool_mrope_buffer() if pool is not None else None
+        if buf is not None:
+            return buf
+        if self._fallback_buffer is None:
+            self._fallback_buffer = torch.zeros(
+                (_fallback_ring_rows(), INDEXPOOL_RING_SIZE, 3),
+                dtype=torch.int32,
+                device=device,
             )
-        rows = min(out_cache_loc.shape[0], positions.shape[-1])
+        return self._fallback_buffer
+
+    def write(self, positions: torch.Tensor, forward_batch: ForwardBatch):
+        ring = self.ring_buffer(positions.device)
         if positions.ndim == 2:
-            xyz = positions[:, :rows].t()
+            xyz = positions.t().to(torch.int32)
         else:
-            xyz = positions[:rows, None].expand(-1, 3)
-        slots = layout_clamp(out_cache_loc[:rows].to(torch.int64), self.buffer.shape[0])
-        self.buffer[slots] = xyz.to(torch.int32)
+            xyz = positions[:, None].expand(-1, 3).to(torch.int32)
+        if xyz.shape[0] == 0:
+            return
+        max_req_slot = ring.shape[0] - 2
+        sink = (ring.shape[0] - 1) * INDEXPOOL_RING_SIZE
+        flat = ring.view(-1, 3)
+        mode = forward_batch.forward_mode
+        if mode.is_decode():
+            rows = min(
+                forward_batch.req_pool_indices.shape[0],
+                forward_batch.out_cache_loc.shape[0],
+                xyz.shape[0],
+            )
+            if rows == 0:
+                return
+            req_slots = (
+                forward_batch.req_pool_indices[:rows]
+                .to(torch.int64)
+                .clamp(0, max_req_slot)
+            )
+            tok = forward_batch.seq_lens[:rows].to(torch.int64) - 1
+            valid = (forward_batch.out_cache_loc[:rows] > 0) & (tok >= 0)
+            dst = torch.where(
+                valid,
+                req_slots * INDEXPOOL_RING_SIZE + (tok % INDEXPOOL_RING_SIZE),
+                sink,
+            )
+            flat[dst] = xyz[:rows]
+            return
+        if mode.is_target_verify():
+            bs = forward_batch.batch_size
+            if bs == 0:
+                return
+            width = xyz.shape[0] // bs
+            req_slots = (
+                forward_batch.req_pool_indices[:bs]
+                .to(torch.int64)
+                .clamp(0, max_req_slot)
+            )
+            starts = forward_batch.seq_lens[:bs].to(torch.int64)
+            offs = torch.arange(width, device=xyz.device, dtype=torch.int64)
+            tok = starts[:, None] + offs[None, :]
+            out_loc = forward_batch.out_cache_loc[: bs * width].view(bs, width)
+            valid = (out_loc[:, :1] > 0) & (out_loc > 0) & (tok >= 0)
+            dst = torch.where(
+                valid,
+                req_slots[:, None] * INDEXPOOL_RING_SIZE + (tok % INDEXPOOL_RING_SIZE),
+                sink,
+            )
+            flat[dst.reshape(-1)] = xyz[: bs * width]
+            return
+        bs = forward_batch.batch_size
+        if bs == 0:
+            return
+        ends = forward_batch.seq_lens[:bs].to(torch.int64)
+        exts = forward_batch.extend_seq_lens[:bs].to(torch.int64)
+        starts = ends - exts
+        batch_offsets = torch.cumsum(exts, 0) - exts
+        tail_start = torch.maximum(starts, (ends // 4) * 4)
+        tail_len = (ends - tail_start).clamp(0, 3)
+        offs = torch.arange(3, device=xyz.device, dtype=torch.int64)
+        tok = tail_start[:, None] + offs[None, :]
+        batch_idx = (
+            (batch_offsets + (tail_start - starts))[:, None] + offs[None, :]
+        ).clamp(0, xyz.shape[0] - 1)
+        req_slots = (
+            forward_batch.req_pool_indices[:bs].to(torch.int64).clamp(0, max_req_slot)
+        )
+        valid = (offs[None, :] < tail_len[:, None]) & (
+            forward_batch.out_cache_loc[batch_idx] > 0
+        )
+        dst = torch.where(
+            valid,
+            req_slots[:, None] * INDEXPOOL_RING_SIZE + (tok % INDEXPOOL_RING_SIZE),
+            sink,
+        )
+        flat[dst.reshape(-1)] = xyz[batch_idx.reshape(-1)]
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +271,18 @@ class _RowLayout:
             row_to_batch = torch.arange(num_rows, device=device)
         else:
             lengths = metadata.get_seqlens_expanded()[:num_rows].to(torch.int64)
-            if mode.is_target_verify():
+            if (
+                mode.is_target_verify()
+                and num_rows > 0
+                and forward_batch.batch_size > 0
+                and num_rows % forward_batch.batch_size == 0
+            ):
+                # Target verify duplicates each request's page-table row across
+                # its verify width; point all verify rows of a request at its
+                # first row so _logits_rows_kernel shares pooled-key tiles.
+                width = num_rows // forward_batch.batch_size
+                row_to_batch = (torch.arange(num_rows, device=device) // width) * width
+            elif mode.is_target_verify():
                 row_to_batch = torch.arange(num_rows, device=device)
             else:
                 row_to_batch = torch.repeat_interleave(
@@ -207,6 +296,7 @@ class _RowLayout:
         self.row_to_batch = row_to_batch
         self.metadata = metadata
         self.num_rows = num_rows
+        self._window_cache: dict[tuple[int, int], torch.Tensor] = {}
 
     @property
     def max_tokens(self) -> int:
@@ -267,7 +357,11 @@ class FlashWindowIndexer(nn.Module):
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         layout = _row_layout(forward_batch, metadata, num_rows)
-        return indexpool_kernels.window_indices(
+        key = (self.window, self.index_topk)
+        cached = layout._window_cache.get(key)
+        if cached is not None:
+            return cached
+        indices = indexpool_kernels.window_indices(
             layout.positions.contiguous(),
             metadata.get_page_table_64(),
             layout.row_to_batch.contiguous(),
@@ -275,6 +369,8 @@ class FlashWindowIndexer(nn.Module):
             self.window,
             self.index_topk,
         )
+        layout._window_cache[key] = indices
+        return indices
 
 
 class FlashIndexPool(nn.Module):
@@ -356,17 +452,30 @@ class FlashIndexPool(nn.Module):
         self._key_head_weight = None
         self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERROR
         self.dfly_topk_capture: Optional[torch.Tensor] = None
+        self.register_buffer(
+            "_zero_offsets", torch.zeros(4096, dtype=torch.int32), persistent=False
+        )
+        self._radix_topk_supported: Optional[bool] = None
+        self._radix_row_states: Optional[torch.Tensor] = None
 
     @staticmethod
     def _copy_loader(param, loaded_weight):
         param.data.copy_(loaded_weight.to(param.dtype))
 
     def _raw_key_buffer(self, device) -> torch.Tensor:
+        pool = get_token_to_kv_pool()
+        buf = (
+            pool.get_indexpool_raw_key_buffer(self.layer_id)
+            if pool is not None
+            else None
+        )
+        if buf is not None:
+            return buf
         if self._raw_keys is None:
-            pool = get_token_to_kv_pool()
-            slots = pool.size + 2 * pool.page_size + 1
             self._raw_keys = torch.zeros(
-                (slots, INDEX_DIM), dtype=torch.bfloat16, device=device
+                (_fallback_ring_rows(), INDEXPOOL_RING_SIZE, INDEX_DIM),
+                dtype=torch.bfloat16,
+                device=device,
             )
         return self._raw_keys
 
@@ -379,6 +488,18 @@ class FlashIndexPool(nn.Module):
                 [self.token_key_projection.weight, self.head_weight_projection.weight],
                 out=self._key_head_weight,
             )
+        if self.key_norm.is_cuda and self._radix_topk_supported is None:
+            # lazy: flashinfer.topk initializes CUDA device state on import/probe
+            import flashinfer.topk as ft
+
+            with torch.cuda.device(self.key_norm.device):
+                self._radix_topk_supported = bool(ft.can_implement_filtered_topk())
+            if self._radix_topk_supported:
+                self._radix_row_states = torch.zeros(
+                    ft._ROW_STATES_NBYTES,
+                    dtype=torch.uint8,
+                    device=self.key_norm.device,
+                )
 
     def _transposed_weights(self):
         if self._weights_t is None:
@@ -402,12 +523,12 @@ class FlashIndexPool(nn.Module):
 
     def _index_buffer(self):
         pool = get_token_to_kv_pool()
-        return pool.get_index_k_with_scale_buffer(
-            layer_id=self.layer_id
-        ), pool.index_page_size
+        return (
+            pool.get_index_k_with_scale_buffer(layer_id=self.layer_id),
+            pool.index_page_size,
+        )
 
-    def _pool_groups(self, members, first_positions, write_slots):
-        raw_buf = self._raw_keys
+    def _pool_groups_from(self, raw_buf, members, first_positions, write_slots):
         buf, page_size = self._index_buffer()
         indexpool_kernels.indexpool_pool_write(
             raw_buf,
@@ -445,43 +566,149 @@ class FlashIndexPool(nn.Module):
             self.inv_freq,
             buf,
             page_size,
-            rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
+            rope_xyz=(
+                self.rope_store.ring_buffer(raw_key_proj.device)
+                if self.rope_store is not None
+                else None
+            ),
             mrope_section=self.mrope_section,
+            req_pool_indices=forward_batch.req_pool_indices[:rows],
+            ring_size=INDEXPOOL_RING_SIZE,
         )
 
-    def _update_cache(self, keys, forward_batch, layout: "_RowLayout"):
-        raw_buf = self._raw_key_buffer(keys.device)
-        out_loc = forward_batch.out_cache_loc[: keys.shape[0]].to(torch.int64)
-        raw_buf[layout_clamp(out_loc, raw_buf.shape[0])] = keys
+    def _update_cache(self, keys, positions, forward_batch, layout: "_RowLayout"):
+        bs = forward_batch.batch_size
+        if bs == 0 or keys.shape[0] == 0:
+            return
+        ring_buf = self._raw_key_buffer(keys.device)
+        flat_ring = ring_buf.view(-1, INDEX_DIM)
+        max_req_slot = ring_buf.shape[0] - 2
+        sink = (ring_buf.shape[0] - 1) * INDEXPOOL_RING_SIZE
         ratio = self.ratio
         device = keys.device
-        ends = forward_batch.seq_lens.to(torch.int64)
-        starts = ends - forward_batch.extend_seq_lens.to(torch.int64)
-        first_group = starts // ratio
-        counts = (ends // ratio - first_group).clamp_min(0)
+        ends = forward_batch.seq_lens[:bs].to(torch.int64)
+        exts = forward_batch.extend_seq_lens[:bs].to(torch.int64)
+        starts = ends - exts
+        batch_offsets = torch.cumsum(exts, 0) - exts
+        req_slots = (
+            forward_batch.req_pool_indices[:bs].to(torch.int64).clamp(0, max_req_slot)
+        )
+        offs3 = torch.arange(3, device=device, dtype=torch.int64)
         seq_cpu, ext_cpu = forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu
+
+        # 1. Complete any split boundary group (starts % 4 != 0) from the request ring.
+        if seq_cpu is not None and ext_cpu is not None:
+            boundary_count = sum(
+                1
+                for e, n in zip(seq_cpu.tolist()[:bs], list(ext_cpu)[:bs])
+                if (s := e - n) % ratio != 0 and e >= (s // ratio + 1) * ratio
+            )
+        else:
+            boundary_count = int(
+                ((starts % ratio != 0) & (ends >= (starts // ratio + 1) * ratio))
+                .sum()
+                .item()
+            )
+        if boundary_count > 0:
+            boundary_end = (starts // ratio + 1) * ratio
+            has_boundary = (starts % ratio != 0) & (ends >= boundary_end)
+            front_len = torch.where(has_boundary, boundary_end - starts, 0).clamp(0, 3)
+            front_tok = starts[:, None] + offs3[None, :]
+            front_batch_idx = (batch_offsets[:, None] + offs3[None, :]).clamp(
+                0, keys.shape[0] - 1
+            )
+            front_valid = (offs3[None, :] < front_len[:, None]) & (
+                forward_batch.out_cache_loc[front_batch_idx] > 0
+            )
+            front_dst = torch.where(
+                front_valid,
+                req_slots[:, None] * INDEXPOOL_RING_SIZE
+                + (front_tok % INDEXPOOL_RING_SIZE),
+                sink,
+            )
+            flat_ring[front_dst.reshape(-1)] = keys[front_batch_idx.reshape(-1)]
+
+            b_indices = torch.repeat_interleave(
+                torch.arange(bs, device=device),
+                has_boundary.to(torch.int64),
+                output_size=boundary_count,
+            )
+            b_group = starts[b_indices] // ratio
+            b_members = b_group[:, None] * ratio + torch.arange(ratio, device=device)
+            b_ring_slots = req_slots[b_indices, None] * INDEXPOOL_RING_SIZE + (
+                b_members % INDEXPOOL_RING_SIZE
+            )
+            b_write_slots = layout.slots(b_members[:, 0], b_indices)
+            b_write_slots = torch.where(
+                forward_batch.out_cache_loc[batch_offsets[b_indices]] > 0,
+                b_write_slots,
+                -1,
+            )
+            b_first_pos = b_members[:, 0]
+            if self.rope_store is not None:
+                mrope_flat = self.rope_store.ring_buffer(device).view(-1, 3)
+                b_first_pos = mrope_flat[b_ring_slots[:, 0]]
+            self._pool_groups_from(flat_ring, b_ring_slots, b_first_pos, b_write_slots)
+
+        # 2. Pool interior groups wholly contained within this extend batch.
+        interior_first = (starts + ratio - 1) // ratio
+        counts = (ends // ratio - interior_first).clamp_min(0)
         if seq_cpu is not None and ext_cpu is not None:
             # Size the work from host copies: a device sync here would stall the
             # launch queue once per DSA layer.
             total = sum(
-                max(e // ratio - (e - n) // ratio, 0)
-                for e, n in zip(seq_cpu.tolist(), list(ext_cpu))
+                max(e // ratio - (e - n + ratio - 1) // ratio, 0)
+                for e, n in zip(seq_cpu.tolist()[:bs], list(ext_cpu)[:bs])
             )
         else:
             total = int(counts.sum().item())
-        if total == 0:
-            return
-        batch = torch.repeat_interleave(
-            torch.arange(counts.shape[0], device=device), counts, output_size=total
+        if total > 0:
+            batch = torch.repeat_interleave(
+                torch.arange(bs, device=device), counts, output_size=total
+            )
+            prefix = torch.cumsum(counts, 0) - counts
+            group = (
+                interior_first[batch]
+                + torch.arange(total, device=device)
+                - prefix[batch]
+            )
+            members = group[:, None] * ratio + torch.arange(ratio, device=device)
+            member_batch_rows = batch_offsets[batch, None] + (
+                members - starts[batch, None]
+            )
+            write_slots = layout.slots(members[:, 0], batch)
+            write_slots = torch.where(
+                forward_batch.out_cache_loc[member_batch_rows[:, 0]] > 0,
+                write_slots,
+                -1,
+            )
+            first_positions = members[:, 0]
+            if self.rope_store is not None:
+                first_rows = member_batch_rows[:, 0]
+                if positions.ndim == 2:
+                    first_positions = positions[:, first_rows].t()
+                else:
+                    first_positions = positions[first_rows, None].expand(-1, 3)
+            self._pool_groups_from(
+                keys, member_batch_rows, first_positions, write_slots
+            )
+
+        # 3. Scatter the 0..3 open tail tokens into the per-request ring for PD/decode.
+        tail_start = torch.maximum(starts, (ends // ratio) * ratio)
+        tail_len = (ends - tail_start).clamp(0, 3)
+        tail_tok = tail_start[:, None] + offs3[None, :]
+        tail_batch_idx = (
+            (batch_offsets + (tail_start - starts))[:, None] + offs3[None, :]
+        ).clamp(0, keys.shape[0] - 1)
+        tail_valid = (offs3[None, :] < tail_len[:, None]) & (
+            forward_batch.out_cache_loc[tail_batch_idx] > 0
         )
-        prefix = torch.cumsum(counts, 0) - counts
-        group = first_group[batch] + torch.arange(total, device=device) - prefix[batch]
-        members = group[:, None] * ratio + torch.arange(ratio, device=device)
-        member_slots = layout.slots(members, batch)
-        first_positions = members[:, 0]
-        if self.rope_store is not None:
-            first_positions = self.rope_store.buffer[member_slots[:, 0]]
-        self._pool_groups(member_slots, first_positions, member_slots[:, 0])
+        tail_dst = torch.where(
+            tail_valid,
+            req_slots[:, None] * INDEXPOOL_RING_SIZE + (tail_tok % INDEXPOOL_RING_SIZE),
+            sink,
+        )
+        flat_ring[tail_dst.reshape(-1)] = keys[tail_batch_idx.reshape(-1)]
 
     def _verify_update_cache(self, raw_key_proj, forward_batch, layout: "_RowLayout"):
         """Target verify: one kernel normalizes and stores the block's raw keys
@@ -489,12 +716,13 @@ class FlashIndexPool(nn.Module):
         raw_buf = self._raw_key_buffer(raw_key_proj.device)
         buf, page_size = self._index_buffer()
         rows = raw_key_proj.shape[0]
+        bs = forward_batch.batch_size
         indexpool_kernels.indexpool_verify_update(
             raw_key_proj,
             self.token_key_norm.weight,
             self.token_key_norm.eps,
             forward_batch.out_cache_loc[:rows],
-            forward_batch.seq_lens[: forward_batch.batch_size],
+            forward_batch.seq_lens[:bs],
             layout.metadata.get_page_table_64(),
             raw_buf,
             *self._transposed_weights(),
@@ -504,8 +732,14 @@ class FlashIndexPool(nn.Module):
             self.inv_freq,
             buf,
             page_size,
-            rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
+            rope_xyz=(
+                self.rope_store.ring_buffer(raw_key_proj.device)
+                if self.rope_store is not None
+                else None
+            ),
             mrope_section=self.mrope_section,
+            req_pool_indices=forward_batch.req_pool_indices[:bs],
+            ring_size=INDEXPOOL_RING_SIZE,
         )
 
     def _capture_dfly_topk(self, indices, forward_batch):
@@ -545,7 +779,8 @@ class FlashIndexPool(nn.Module):
         chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
 
         if decode and count > 0:
-            from flashinfer.topk import top_k_ragged_transform
+            # lazy: flashinfer.topk initializes CUDA device state on import
+            import flashinfer.topk as ft
 
             # Decode CUDA graphs size the logits for the longest context; select
             # each row's top groups within its own length instead of over that width.
@@ -561,13 +796,58 @@ class FlashIndexPool(nn.Module):
                 num_groups,
                 lengths=lengths,
             )
-            picked = top_k_ragged_transform(
-                logits,
-                torch.zeros_like(lengths),
-                lengths,
-                count,
-                dsa_graph_safe=True,
+            offsets = (
+                self._zero_offsets[:rows]
+                if rows <= self._zero_offsets.shape[0]
+                and self._zero_offsets.device == lengths.device
+                else torch.zeros_like(lengths)
             )
+            if self._radix_topk_supported is None and logits.is_cuda:
+                with torch.cuda.device(logits.device):
+                    self._radix_topk_supported = bool(ft.can_implement_filtered_topk())
+            if (
+                self._radix_topk_supported
+                and count <= 2048
+                and not get_exec().overlap.enable_two_batch_overlap
+            ):
+                row_states = self._radix_row_states
+                if row_states is None or row_states.device != logits.device:
+                    if torch.cuda.is_current_stream_capturing():
+                        row_states = torch.zeros(
+                            ft._ROW_STATES_NBYTES,
+                            dtype=torch.uint8,
+                            device=logits.device,
+                        )
+                    else:
+                        row_states = torch.zeros(
+                            ft._ROW_STATES_NBYTES,
+                            dtype=torch.uint8,
+                            device=logits.device,
+                        )
+                        self._radix_row_states = row_states
+                picked = torch.empty(
+                    (rows, count), dtype=torch.int32, device=logits.device
+                )
+                ft.get_topk_module().radix_topk_ragged_transform(
+                    logits,
+                    picked,
+                    offsets,
+                    lengths,
+                    row_states,
+                    count,
+                    False,
+                    ft.TopKTieBreak.NONE,
+                    True,
+                    row_starts=None,
+                )
+            else:
+                picked = ft.top_k_ragged_transform(
+                    logits,
+                    offsets,
+                    lengths,
+                    count,
+                    dsa_graph_safe=True,
+                )
             return indexpool_kernels.indexpool_expand(
                 picked,
                 None,
@@ -636,7 +916,7 @@ class FlashIndexPool(nn.Module):
             self._verify_update_cache(raw_key_proj, forward_batch, layout)
         else:
             keys = self.token_key_norm(raw_key_proj)
-            self._update_cache(keys, forward_batch, layout)
+            self._update_cache(keys, positions, forward_batch, layout)
         q_fp8, weights = indexpool_kernels.indexpool_query(
             self.query_projection(q_lora)[0],
             self._query_rope_positions(positions, layout),
@@ -760,10 +1040,25 @@ class FlashEngramHasher(EngramHasher):
 
     def _ensure_history(self, device):
         if self.history is None:
-            from sglang.srt.model_executor.forward_context import get_req_to_token_pool
-
             self.init_history(get_req_to_token_pool().size + 1, device)
         return self.history
+
+    def history_row(self, ids: list[int], req=None) -> list[int]:
+        n1 = self.max_ngram_size - 1
+        if not self.visual_token_ids or not any(t >= MM_PAD_SHIFT_VALUE for t in ids):
+            return [0] * (n1 - len(ids)) + [min(t, MM_PAD_SHIFT_VALUE) for t in ids]
+        image_id, video_id = self.visual_token_ids
+        token_of_pad = {}
+        mm_inputs = getattr(req, "multimodal_inputs", None) if req is not None else None
+        if mm_inputs is not None and mm_inputs.mm_items:
+            for item in mm_inputs.mm_items:
+                token_id = video_id if item.modality == Modality.VIDEO else image_id
+                for pad in item.padding_values():
+                    token_of_pad.setdefault(pad, token_id)
+        resolved = [
+            token_of_pad.get(t, image_id) if t >= MM_PAD_SHIFT_VALUE else t for t in ids
+        ]
+        return [0] * (n1 - len(resolved)) + resolved
 
     def _restore_visual_ids(self, tokens, mm_pad_ids):
         pads = tokens >= MM_PAD_SHIFT_VALUE
@@ -831,7 +1126,7 @@ class FlashEngramHasher(EngramHasher):
             else:
                 commit_rows = req
                 commit_last = (starts + lens - 1).clamp_min(0)
-        if self.visual_token_ids and not mode.is_decode_or_idle():
+        if self.visual_token_ids:
             tokens = self._restore_visual_ids(tokens, mm_pad_ids)
         shifts = torch.arange(n, device=device)
         blocked = positions[:, None] < shifts
@@ -1527,6 +1822,14 @@ class HYV4FlashModel(nn.Module):
                 device=torch.device("cuda", torch.cuda.current_device()),
                 out_norm_variants=tuple({n is not None for n in out_norms}),
             )
+        elif self.embed_tokens.weight.is_cuda and hy4_ihc_exact_3072_supported(
+            hc_mult=config.hc_mult,
+            hidden_size=config.hidden_size,
+            dtype=self.embed_tokens.weight.dtype,
+        ):
+            prepare_hy4_ihc_exact_3072(
+                device=torch.device("cuda", torch.cuda.current_device())
+            )
         self.engram_hasher = None
         self.engram_index = {}
         if config.engram_layer_ids:
@@ -1569,8 +1872,10 @@ class HYV4FlashModel(nn.Module):
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
-        if self.rope_store is not None and not forward_batch.forward_mode.is_idle():
-            self.rope_store.write(positions, forward_batch.out_cache_loc)
+        mode = forward_batch.forward_mode
+        is_decode_or_verify = mode.is_decode() or mode.is_target_verify()
+        if self.rope_store is not None and not mode.is_idle() and is_decode_or_verify:
+            self.rope_store.write(positions, forward_batch)
         hashes = None
         if self.engram_hasher is not None:
             hashes = self.engram_hasher(input_ids, forward_batch, mm_pad_ids)
@@ -1593,6 +1898,12 @@ class HYV4FlashModel(nn.Module):
                 layer_hashes,
                 pending,
             )
+        if (
+            self.rope_store is not None
+            and not mode.is_idle()
+            and not is_decode_or_verify
+        ):
+            self.rope_store.write(positions, forward_batch)
         hidden_states = HYV4FlashDecoderLayer._finish_post(hidden_states, pending)
         return self.hc_head(hidden_states, self.norm)
 
@@ -1604,8 +1915,52 @@ _RENAMED_WEIGHTS = (
 )
 
 
-class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
-    packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+def _resolve_hyv4_flash_weight_scale(
+    name: str, param_names: Set[str], *, prefer_inv: bool = False
+) -> str:
+    """Redirect `.weight_scale` to `.weight_scale_inv` only when the target
+    parameter is registered as `*_weight_scale_inv` (block-FP8), preserving real
+    `weight_scale` parameters (ModelOpt NVFP4/FP8, compressed-tensors)."""
+    if not name.endswith(".weight_scale"):
+        return name
+    probe = name
+    if ".mlp.experts." in probe:
+        prefix = probe.split(".mlp.experts.", 1)[0]
+        shard = "w2" if ".down_proj." in probe else "w13"
+        probe = f"{prefix}.mlp.experts.{shard}_weight_scale"
+    else:
+        for src, dst in (
+            (".gate_proj.", ".gate_up_proj."),
+            (".up_proj.", ".gate_up_proj."),
+            (".q_a_proj.", ".fused_qkv_a_proj_with_mqa."),
+            (".kv_a_proj_with_mqa.", ".fused_qkv_a_proj_with_mqa."),
+        ):
+            if src in probe:
+                probe = probe.replace(src, dst)
+                break
+    if (prefer_inv or probe not in param_names) and f"{probe}_inv" in param_names:
+        return f"{name}_inv"
+    return name
+
+
+class HYV4FlashForConditionalGeneration(
+    HYV4VisionMixin, nn.Module, DeepseekV2WeightLoaderMixin
+):
+    vision_weight_prefixes = ("visual.", "vit.")
+    packed_modules_mapping = HYV4_PACKED_MODULES_MAPPING
+    hf_to_sglang_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "vit.vit.": "visual.",
+            "vit.": "visual.",
+            "vit*": "visual*",
+        },
+        orig_to_new_substr={
+            ".compressed_indexer.": ".indexer.",
+            ".mlp.routed_expert_down_proj": ".mlp.routed_latent_down",
+            ".mlp.routed_expert_up_proj": ".mlp.routed_latent_up",
+            ".indexer.key_gate_projection": ".indexer.key_gating",
+        },
+    )
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
@@ -1614,24 +1969,29 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__()
         text_config = getattr(config, "text_config", config)
+        quant_config = hyv4_quant_config(quant_config)
         self.config = text_config
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
         self.num_fused_shared_experts = 0
         self.visual = None
         self.visual_token_ids = None
-        if (
+        has_vision_config = (
             isinstance(config, HYV4FlashConfig)
             and config.vision_config is not None
             and not config.language_model_only
-        ):
+        )
+        if has_vision_config:
             if text_config.mrope_section is None:
                 raise ValueError("Hy4-Flash vision serving requires mrope_section")
-            self.visual = HYV4VisionTransformer(
-                config.vision_config, quant_config=None, prefix="visual"
-            )
             self.visual_token_ids = (config.image_token_id, config.video_token_id)
-        self.is_mrope_enabled = self.visual is not None
+            if not should_skip_vision_tower(config):
+                self.visual = HYV4VisionTransformer(
+                    config.vision_config,
+                    quant_config=resolve_vision_quant_config(quant_config),
+                    prefix="visual",
+                )
+        self.is_mrope_enabled = has_vision_config
         self.model = HYV4FlashModel(
             text_config,
             quant_config,
@@ -1705,24 +2065,12 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         return self.model.embed_tokens
 
     def pad_input_ids(self, input_ids, mm_inputs: MultimodalInputs):
-        if mm_inputs and mm_inputs.mm_items and self.visual is None:
+        if mm_inputs and mm_inputs.mm_items and self.visual_token_ids is None:
             raise RuntimeError(
                 "Hy4-Flash was loaded language_model_only; multimodal inputs are "
                 "not supported."
             )
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
-
-    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "image_grid_thw")
-
-    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "video_grid_thw")
-
-    def _get_visual_feature(self, items, grid_key: str) -> torch.Tensor:
-        pixel_values = torch.cat([item.feature for item in items], dim=0)
-        grid_thw = torch.cat([getattr(item, grid_key) for item in items], dim=0)
-        return torch.cat(self.visual(pixel_values, grid_thw.tolist()), dim=0)
+        return super().pad_input_ids(input_ids, mm_inputs)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
@@ -1731,6 +2079,8 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         model = self.model
         dfly_weights = []
         vision_weights = []
+        param_names = {name for name, _ in self.named_parameters()}
+        prefer_inv = bool(getattr(self.quant_config, "is_nvfp4_online", False))
 
         def mapped_weights():
             for name, loaded_weight in weights:
@@ -1765,7 +2115,9 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
                 ):
                     name = name.removesuffix("_inv")
                 elif name.endswith(".weight_scale"):
-                    name += "_inv"
+                    name = _resolve_hyv4_flash_weight_scale(
+                        name, param_names, prefer_inv=prefer_inv
+                    )
                 yield name, loaded_weight
 
         self.do_load_weights(mapped_weights())

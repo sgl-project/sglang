@@ -20,6 +20,7 @@ from sglang.srt.layers.moe.topk import (
     select_experts,
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+from sglang.srt.runtime_context import get_exec, get_forward
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -105,9 +106,12 @@ def fused_topk_npu(
             renorm=0 if topk_config.scoring_func == "sigmoid" else renormalize,
             # 1 for sigmoid, 0 for softmax
             norm_type=(0 if topk_config.scoring_func == "softmax" else 1),
+            # MegaMoE adds the unscaled shared expert after the routed sum.
+            # Apply the routed factor here exactly once, before that addition.
             routed_scaling_factor=(
                 topk_config.routed_scaling_factor
                 if topk_config.apply_routed_scaling_factor_on_output
+                or get_forward().npu_mega_moe_shared_args is not None
                 else 1
             ),
             eps=float(1e-20),
@@ -218,7 +222,12 @@ def _finalize_topk_npu(
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
-    if num_token_non_padded is not None:
+    if (
+        num_token_non_padded is not None
+        # Check the configured mode because recording can start after capture.
+        # The graph must already mask padded expert IDs with -1 for the recorder.
+        and get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
         rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
         recorder_ids = routed_ids.masked_fill(
             (rows >= num_token_non_padded)[:, None], -1

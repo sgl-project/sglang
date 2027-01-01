@@ -219,6 +219,11 @@ pub struct SamplingParams {
         deserialize_with = "bool_false::deserialize"
     )]
     pub no_stop_trim: bool,
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub ignore_stop_in_reasoning: bool,
     #[serde(default)]
     pub stream_interval: Option<i64>,
 
@@ -235,6 +240,11 @@ pub struct SamplingParams {
     pub custom_params: Option<BTreeMap<String, CustomParamValue>>,
     #[serde(default)]
     pub watermark: Option<WatermarkRequestConfig>,
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub stop_token_ids_only: bool,
 
     // Normalized internal fields.
     //
@@ -295,8 +305,10 @@ impl Default for SamplingParams {
             skip_special_tokens: bool_true::default(),
             spaces_between_special_tokens: bool_true::default(),
             no_stop_trim: bool_false::default(),
+            ignore_stop_in_reasoning: bool_false::default(),
             custom_params: None,
             watermark: None,
+            stop_token_ids_only: bool_false::default(),
             stream_interval: None,
             logit_bias: None,
             sampling_seed: None,
@@ -573,6 +585,22 @@ impl SamplingParams {
                 }
             }
         }
+        if self.stop_token_ids_only {
+            if self.ignore_eos {
+                return Err(bad(
+                    "stop_token_ids_only cannot be combined with ignore_eos=True".into(),
+                ));
+            }
+            if self
+                .stop_token_ids
+                .as_ref()
+                .is_none_or(|ids| ids.is_empty())
+            {
+                return Err(bad(
+                    "stop_token_ids_only requires a non-empty stop_token_ids".into(),
+                ));
+            }
+        }
         // Grammars are mutually exclusive.
         let grammars = [
             &self.json_schema,
@@ -786,11 +814,13 @@ mod tests {
         "skip_special_tokens",
         "spaces_between_special_tokens",
         "no_stop_trim",
+        "ignore_stop_in_reasoning",
         "stream_interval",
         "logit_bias",
         "sampling_seed",
         "custom_params",
         "watermark",
+        "stop_token_ids_only",
         "stop_strs",
         "stop_regex_strs",
         "stop_str_max_len",
@@ -829,6 +859,7 @@ mod tests {
             skip_special_tokens: false,
             spaces_between_special_tokens: false,
             no_stop_trim: true,
+            ignore_stop_in_reasoning: true,
             stream_interval: Some(30),
             sampling_seed: Some(31),
             ..Default::default()
@@ -864,6 +895,7 @@ mod tests {
         assert_eq!(arr[at("ignore_eos")].as_bool(), Some(true));
         assert_eq!(arr[at("skip_special_tokens")].as_bool(), Some(false));
         assert_eq!(arr[at("no_stop_trim")].as_bool(), Some(true));
+        assert_eq!(arr[at("ignore_stop_in_reasoning")].as_bool(), Some(true));
         assert_eq!(arr[at("stream_interval")].as_i64(), Some(30));
         assert_eq!(arr[at("sampling_seed")].as_i64(), Some(31));
         // Unset optionals ride as nil rather than being skipped.
@@ -1295,5 +1327,26 @@ mod tests {
         let json = serde_json::json!({ "stop": stops }).to_string();
         let err = norm_err(&json).to_string();
         assert!(err.contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn stop_token_ids_only_validation() {
+        let err = norm_err(r#"{"stop_token_ids_only": true}"#).to_string();
+        assert!(err.contains("stop_token_ids_only"), "{err}");
+
+        let err = norm_err(r#"{"stop_token_ids_only": true, "stop_token_ids": []}"#).to_string();
+        assert!(err.contains("stop_token_ids_only"), "{err}");
+
+        let err = norm_err(
+            r#"{"stop_token_ids_only": true, "stop_token_ids": [99], "ignore_eos": true}"#,
+        )
+        .to_string();
+        assert!(err.contains("ignore_eos"), "{err}");
+
+        let mut ok: SamplingParams =
+            serde_json::from_str(r#"{"stop_token_ids_only": true, "stop_token_ids": [99]}"#)
+                .unwrap();
+        assert!(ok.normalize(false, TEST_VOCAB).is_ok());
+        assert!(ok.stop_token_ids_only);
     }
 }
