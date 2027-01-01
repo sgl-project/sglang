@@ -15,18 +15,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages i
 _IS_SM90 = (
     torch.cuda.is_available()
     and torch.version.hip is None
-    and torch.cuda.get_device_capability()[0] == 9
+    and torch.cuda.get_device_capability() == (9, 0)
 )
-
-
-def _has_sgl_fa3() -> bool:
-    try:
-        import sgl_fa3  # noqa: F401
-        import sgl_kernel  # noqa: F401
-
-        return True
-    except Exception:
-        return False
 
 
 def test_extract_pkv_layer_supports_layers_key_cache_and_tuple():
@@ -250,11 +240,13 @@ class _TinyMultimodalVL(nn.Module):
 
 
 @pytest.mark.skipif(
-    not (_IS_SM90 and _has_sgl_fa3()),
+    not _IS_SM90,
     reason="Hopper SM90 CUDA GPU with sgl_fa3 and sgl_kernel required",
 )
 @torch.no_grad()
 def test_sm90_multimodal_caption_cuda_graph_decoder_parity_and_eos():
+    pytest.importorskip("sgl_fa3")
+    pytest.importorskip("sgl_kernel")
     torch.manual_seed(123)
     device = torch.device("cuda")
     model = _TinyMultimodalVL(rope_delta=-12).to(device).eval()

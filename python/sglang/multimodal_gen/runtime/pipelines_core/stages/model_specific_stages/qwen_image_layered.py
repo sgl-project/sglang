@@ -607,7 +607,7 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
                 "QwenImageLayeredBeforeDenoisingStage: enabled SM90 FA3 multimodal caption CUDA Graph decode (max_cache_len=%d).",
                 max_cache_len,
             )
-        except Exception as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             logger.warning(
                 "QwenImageLayeredBeforeDenoisingStage: CUDA Graph caption decode unavailable (%s); falling back to eager.",
                 exc,
