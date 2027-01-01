@@ -174,7 +174,8 @@ async def process_asr_chunk(
     rendered_text: Optional[str] = None,
 ) -> str:
     """Run inference on one audio chunk. Shared by the HTTP and WebSocket paths."""
-    prompt = (rendered_text or adapter.prompt_template) + state.get_prefix_text()
+    prefix_text = state.get_prefix_text()
+    prompt = (rendered_text or adapter.prompt_template) + prefix_text
 
     chunk_request = GenerateReqInput(
         text=prompt,
@@ -204,6 +205,10 @@ async def process_asr_chunk(
 
     text = normalize_whitespace(adapter.postprocess_text(ret.get("text", "")))
 
+    if prefix_text:
+        # With a prefix the model returns only the text after emitted_text,
+        # so diff it against nothing rather than the previous transcript.
+        state.confirmed_text = ""
     if is_last:
         state.full_transcript = text
         return state.finalize()
