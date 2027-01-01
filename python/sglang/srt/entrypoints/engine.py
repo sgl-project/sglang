@@ -1276,6 +1276,17 @@ class Engine(EngineScoreMixin, EngineBase):
                             f"collides with Rust HTTP listener port "
                             f"({obs.metrics_server_port})"
                         )
+                    if serving.ssl_port is not None:
+                        rust_tls_ports = [
+                            serving.ssl_port + (p - serving.port)
+                            for p in rust_http_ports
+                        ]
+                        if obs.metrics_server_port in rust_tls_ports:
+                            raise ValueError(
+                                f"--metrics-server-port ({obs.metrics_server_port}) "
+                                f"collides with Rust TLS listener port "
+                                f"({obs.metrics_server_port})"
+                            )
                     if serving.grpc_port is not None:
                         rust_grpc_ports = [
                             serving.grpc_port + (p - serving.port)
