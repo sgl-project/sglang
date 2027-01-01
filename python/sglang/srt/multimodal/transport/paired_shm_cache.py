@@ -621,7 +621,9 @@ class ShmFeatureSenderCache:
 
     def plan_bytes(
         self,
-        items: Sequence[tuple[Optional[bytes], int]],
+        items: Sequence[
+            tuple[Optional[bytes], int] | tuple[Optional[bytes], int, float]
+        ],
         *,
         expected_generation: Optional[int] = None,
         assumed_promoted: Optional[dict[bytes, int]] = None,
@@ -629,12 +631,14 @@ class ShmFeatureSenderCache:
     ) -> int:
         """estimate new /dev/shm bytes needed for one request without mutating state"""
         if not items or not self.enabled:
-            return sum(nb for _, nb in items)
+            return sum(item[1] for item in items)
         min_b, eg = self.min_tensor_bytes, expected_generation
         with self._lock:
             if eg is not None and eg != self._generation:
-                return sum(nb for _, nb in items)
-            cands = [k for k, nb in items if k is not None and nb >= min_b]
+                return sum(item[1] for item in items)
+            cands = [
+                item[0] for item in items if item[0] is not None and item[1] >= min_b
+            ]
             live, uniq = {k for k in cands if k in self._entries}, set(cands)
             dedup, pinned = False, 0
             need_dedup = assumed_promoted is not None or len(cands) > len(uniq)
@@ -649,12 +653,20 @@ class ShmFeatureSenderCache:
             self._effective_max_bytes_and_avail() if dedup else (0, 0, 0)
         )
         total = 0
-        for key, nb in items:
+        for item in items:
+            key, nb = item[0], item[1]
+            frac = item[2] if len(item) > 2 else 1.0
             if key is None or nb < min_b:
                 total += nb
             elif key not in live and key not in prom:
                 total += nb
-                if dedup and pinned + pb + nb <= max_b and avail >= nb + res:
+                entry_limit = max_b if frac >= 1.0 else int(max_b * frac)
+                if (
+                    dedup
+                    and nb <= entry_limit
+                    and pinned + pb + nb <= max_b
+                    and avail >= nb + res
+                ):
                     prom[key], pb = nb, pb + nb
                 if assumed_seen is not None:
                     assumed_seen.add(key)
@@ -819,6 +831,7 @@ class ShmFeatureSenderCache:
         expected_generation: Optional[int] = None,
         budget_lease: Any = None,
         budget_handles: Optional[list[SharedShmBudgetLeaseHandle]] = None,
+        max_entry_fraction: float = 1.0,
     ) -> Optional[CachedShmFeatureRef]:
         """return a CachedShmFeatureRef on hit or promotion, else None for main path"""
         if not self.enabled or not tensor.is_cpu:
@@ -848,7 +861,10 @@ class ShmFeatureSenderCache:
                 return None
             # 2. check budget and reserve byte + fd headroom
             max_b, avail, res = self._effective_max_bytes_and_avail()
-            if max_b <= 0 or nb > max_b or avail < nb + res:
+            entry_limit = (
+                max_b if max_entry_fraction >= 1.0 else int(max_b * max_entry_fraction)
+            )
+            if max_b <= 0 or nb > entry_limit or avail < nb + res:
                 with self._lock:
                     self.skips_over_budget += 1
                 return None

@@ -310,10 +310,12 @@ class W4A8Linear(nn.Module):
             self._unpacked_key = key
         return self._unpacked_weight
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, gelu: bool = False) -> Tensor:
         from sglang.kernels.ops.gemm.vidu_s3_w4a8 import w4a8_linear
 
         if self.slices > 1:
+            if gelu:
+                x = F.gelu(x)
             if x.shape[-1] != self.slices * self.in_features:
                 raise ValueError(
                     f"Expected {self.slices * self.in_features} input channels, got {x.shape[-1]}"
@@ -341,6 +343,7 @@ class W4A8Linear(nn.Module):
             self.channel_scale,
             self.inv_smooth,
             unpacked_weight=self._get_unpacked_weight(),
+            gelu=gelu,
         )
         return out if self.bias is None else out + self.bias
 

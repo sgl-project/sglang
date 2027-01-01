@@ -350,6 +350,9 @@ impl Runnable for DetokenizerWorker {
                     &self.backend,
                 ),
                 DetokMsg::Result { rid, payload } => handle_result(&mut table, &rid, payload),
+                DetokMsg::PrefillStarted { rid } => {
+                    send_non_terminal(&mut table, &rid, ResponseItem::PrefillStarted, &self.abort)
+                }
                 DetokMsg::Fail { rid, message } => {
                     handle_fail(&mut table, &rid, message, &self.abort)
                 }
@@ -391,6 +394,33 @@ fn handle_result(table: &mut HashMap<Rid, DetokState>, rid: &Rid, payload: bytes
         // Response FSM: a control request goes straight to Completed (no Streaming
         // / Finalizing states — single response, never streamed).
         st.fsm = RequestState::Completed;
+    }
+}
+
+fn send_non_terminal(
+    table: &mut HashMap<Rid, DetokState>,
+    rid: &Rid,
+    item: ResponseItem,
+    abort: &flume::Sender<AbortSource>,
+) {
+    let Some(st) = table.get_mut(rid) else {
+        return;
+    };
+    // A failed send (`Closed` or `Full`) is terminal: silently dropping an
+    // item would truncate the stream. Abort only on `Full` (`Closed` means
+    // `CoreCall` already queued the abort).
+    if let Err(e) = st.sink.try_send(item) {
+        match e {
+            SinkError::Full => {
+                tracing::warn!(rid = %rid, "detok: sink full; aborting (client backpressure)");
+                let _ = abort.send(AbortSource::Detok(rid.clone()));
+            }
+            SinkError::Closed => {
+                tracing::debug!(rid = %rid, "detok: sink closed; aborting (client gone)");
+            }
+        }
+        let _ = st.fsm.apply(Event::Disconnect);
+        table.remove(rid);
     }
 }
 
@@ -516,34 +546,7 @@ fn handle_chunk(
         });
         table.remove(&rid);
     } else {
-        // Every intermediate chunk emits its delta frame. A failed send means the
-        // client can't receive it — `Closed` (gone) or `Full` (backpressure: not
-        // reading fast enough). Either way we can't buffer unboundedly, and
-        // silently dropping the frame would truncate the response and still look
-        // like success at EOS. So treat both as terminal: drop the request AND
-        // abort scheduler work for it.
-        if let Err(e) = st.sink.try_send(ResponseItem::Frame(ev)) {
-            match e {
-                SinkError::Full => {
-                    tracing::warn!(
-                        rid = %rid,
-                        "detok: sink full; aborting (client backpressure)"
-                    )
-                }
-                SinkError::Closed => {
-                    tracing::debug!(rid = %rid, "detok: sink closed; aborting (client gone)")
-                }
-            }
-            let _ = st.fsm.apply(Event::Disconnect);
-            // Abort ONLY when the sink is full. `Closed` means the handler future is
-            // already gone, so its `CoreCall` has queued the abort; do not emit
-            // the same lifecycle event a second time. A full sink still has a live
-            // handler, so the detokenizer must initiate cleanup itself.
-            if matches!(e, SinkError::Full) {
-                let _ = abort.send(AbortSource::Detok(rid.clone()));
-            }
-            table.remove(&rid);
-        }
+        send_non_terminal(table, &rid, ResponseItem::Frame(ev), abort);
     }
 }
 
@@ -712,6 +715,39 @@ mod tests {
         let mut t = "b".to_string();
         trim_stop_str(&mut t, "", false, Some(5));
         assert_eq!(t, "b");
+    }
+
+    #[test]
+    fn prefill_started_forwards_to_sink_and_keeps_entry() {
+        let (tx, mut rx) = mpsc::channel::<ResponseItem>(4);
+        let mut table = HashMap::from([(
+            Rid::from("p1"),
+            DetokState {
+                sink: ResponseSink::Local(tx),
+                decode_logprob_text: false,
+                no_stop_trim: false,
+                decoder: None,
+                fsm: RequestState::Queued,
+            },
+        )]);
+        let (abort_tx, abort_rx) = flume::unbounded::<AbortSource>();
+
+        send_non_terminal(
+            &mut table,
+            &Rid::from("p1"),
+            ResponseItem::PrefillStarted,
+            &abort_tx,
+        );
+        send_non_terminal(
+            &mut table,
+            &Rid::from("missing"),
+            ResponseItem::PrefillStarted,
+            &abort_tx,
+        );
+        assert!(matches!(rx.try_recv(), Ok(ResponseItem::PrefillStarted)));
+        assert!(rx.try_recv().is_err());
+        assert!(table.contains_key(&Rid::from("p1")));
+        assert!(abort_rx.try_recv().is_err());
     }
 
     #[test]

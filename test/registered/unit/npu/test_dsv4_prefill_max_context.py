@@ -42,6 +42,7 @@ class TestDsv4PrefillMaxContext(unittest.TestCase):
         backend.use_sliding_window_kv_pool = False
         backend.use_mla = False
         backend.use_quant_flash_attn = False
+        backend.use_flash_attn = False
         backend.use_flash_mla = False
         backend.use_paged_mtp = False
         backend.dense_mla_dcp_target = False

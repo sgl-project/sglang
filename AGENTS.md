@@ -18,6 +18,11 @@ other agents should read the matching files below before editing).
   and mutate `ScheduleBatch` direct fields out of place.
 - **Models and evals**: Read the model's `docs/cookbook/` page before serving or
   benchmarking it, and use `sgl-eval` for accuracy evaluations.
+- **Before opening a PR**: Run a self-simplification pass on your own diff
+  (`git diff origin/main...HEAD`) using
+  [`simplify-pr`](.agents/skills/simplify-pr/SKILL.md) to strip hot-path
+  over-defense, unnecessary env vars/aliases, coarse arch gates, silent
+  swallows, dead code, and bloated tests.
 - **Pre-commit**: Run `pre-commit run --files <changed files>` before pushing.
 
 ## Repo Rules (`.claude/rules/`)
@@ -34,4 +39,4 @@ Read every rule matching the files or task you touch:
 
 ## Skills (`.agents/skills/`, symlinked at `.claude/skills/`)
 
-Task-specific guides include [`write-sglang-test`](.agents/skills/write-sglang-test/SKILL.md), [`rerun-test`](.agents/skills/rerun-test/SKILL.md), [`kernel-organization`](.agents/skills/kernel-organization/SKILL.md), [`sglang-runtime-context`](.agents/skills/sglang-runtime-context/SKILL.md), and [`ci-workflow-guide`](.agents/skills/ci-workflow-guide/SKILL.md).
+Task-specific guides include [`simplify-pr`](.agents/skills/simplify-pr/SKILL.md), [`write-sglang-test`](.agents/skills/write-sglang-test/SKILL.md), [`rerun-test`](.agents/skills/rerun-test/SKILL.md), [`kernel-organization`](.agents/skills/kernel-organization/SKILL.md), [`sglang-runtime-context`](.agents/skills/sglang-runtime-context/SKILL.md), and [`ci-workflow-guide`](.agents/skills/ci-workflow-guide/SKILL.md).

@@ -76,6 +76,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
                 kvc = SimpleNamespace(
                     model_config=model,
                     kv_cache_dtype=torch.float8_e4m3fn,
+                    kv_cache_dtype_str="fp8_e4m3",
                     server_args=args,
                     is_draft_worker=False,
                     use_combined_kv_buffer=False,
@@ -216,6 +217,7 @@ class TestNPUIndexerLayerLayout(CustomTestCase):
         configurator.device = "cpu"
         configurator.is_draft_worker = False
         configurator.kv_cache_dtype = torch.bfloat16
+        configurator.kv_cache_dtype_str = "bf16"
         configurator.layer_info = SimpleNamespace(
             start_layer=10,
             end_layer=14,

@@ -645,7 +645,16 @@ class MiniMaxH3DecodingStage(DecodingStage):
         # The resize quantizes (and, when verified exact, resizes) on the device
         # and returns a host tensor, so only 8-bit pixels cross to the host.
         if shape["output_width"] is None:
-            pixels = pixels.cpu()
+            # The image writer packs RGB on CUDA before copying to pinned memory.
+            if not (
+                pixels.is_cuda
+                and current_platform.is_cuda()
+                and batch.return_file_paths_only
+                and batch.return_image_bytes
+                and not batch.enable_upscaling
+                and quality_allows(batch.quality, "lossless")
+            ):
+                pixels = pixels.cpu()
         else:
             width, height = int(shape["output_width"]), int(shape["output_height"])
             logger.info(

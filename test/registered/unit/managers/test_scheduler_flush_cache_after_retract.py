@@ -89,7 +89,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.tree_cache = MagicMock()
         scheduler.req_to_token_pool = MagicMock()
         scheduler.token_to_kv_pool_allocator = MagicMock()
-        scheduler.draft_worker = None
+        scheduler.spec_worker = None
         scheduler.metrics_reporter = MagicMock()
         scheduler.invariant_checker = MagicMock()
         scheduler.gc_controller = MagicMock()

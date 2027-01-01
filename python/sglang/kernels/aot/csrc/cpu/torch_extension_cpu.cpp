@@ -394,6 +394,19 @@ at::Tensor flash_attn_varlen_func(
     const std::optional<at::Tensor>& sinks,
     const std::optional<at::Tensor>& out);
 
+// flash mla
+std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
+    const at::Tensor& q,
+    const at::Tensor& kv,
+    const at::Tensor& indices,
+    double sm_scale,
+    int64_t d_v,
+    const std::optional<at::Tensor>& attn_sink,
+    const std::optional<at::Tensor>& topk_length);
+
+at::Tensor dequantize_k_cache_paged_dsa_cpu(
+    const at::Tensor& quant_k_cache, const at::Tensor& page_table_1_flattened, int64_t group_size);
+
 // linear attention
 at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& query,
@@ -407,7 +420,11 @@ at::Tensor chunk_gated_delta_rule_cpu(
     bool head_first,
     bool use_qk_l2norm_in_kernel,
     const at::Tensor& initial_state_indices,
-    double eps = 1e-6);
+    double eps = 1e-6,
+    const std::optional<at::Tensor>& out = std::nullopt,
+    const std::optional<at::Tensor>& A_log = std::nullopt,
+    const std::optional<at::Tensor>& dt_bias = std::nullopt,
+    bool beta_is_raw = false);
 
 at::Tensor selective_state_update_cpu(
     at::Tensor& state,
@@ -564,8 +581,14 @@ std::tuple<at::Tensor, at::Tensor> per_token_quant_fp8_cpu(at::Tensor& input);
 #endif
 
 // gemm
-at::Tensor
-weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias, bool is_vnni);
+at::Tensor weight_packed_linear(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    const std::optional<at::Tensor>& bias,
+    bool is_vnni,
+    std::optional<at::ScalarType> out_dtype);
+
+at::Tensor linear_bf16_fp32_cpu(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias);
 
 // gemm fusion
 at::Tensor fused_linear_sigmoid_mul(
@@ -1145,11 +1168,23 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "int sm_margin=0, bool return_softmax_lse=False, Tensor? sinks=None, Tensor(a!)? out=None) -> Tensor(a!)");
   m.impl("flash_attn_varlen_func", torch::kCPU, &flash_attn_varlen_func);
 
+  // flash mla
+  m.def(
+      "flash_mla_sparse_fwd_cpu(Tensor q, Tensor kv, Tensor indices, float sm_scale, int d_v=512, "
+      "Tensor? attn_sink=None, Tensor? topk_length=None) -> (Tensor, Tensor, Tensor)");
+  m.impl("flash_mla_sparse_fwd_cpu", torch::kCPU, &flash_mla_sparse_fwd_cpu);
+
+  m.def(
+      "dequantize_k_cache_paged_dsa_cpu(Tensor quant_k_cache, Tensor page_table_1_flattened, "
+      "int group_size=128) -> Tensor");
+  m.impl("dequantize_k_cache_paged_dsa_cpu", torch::kCPU, &dequantize_k_cache_paged_dsa_cpu);
+
   // linear attn
   m.def(
       "chunk_gated_delta_rule_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
       "Tensor(a!) initial_state, bool output_final_state, Tensor cu_seqlens, bool head_first, "
-      "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6) -> Tensor");
+      "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6, "
+      "Tensor(b!)? out=None, Tensor? A_log=None, Tensor? dt_bias=None, bool beta_is_raw=False) -> Tensor");
   m.impl("chunk_gated_delta_rule_cpu", torch::kCPU, &chunk_gated_delta_rule_cpu);
 
   m.def(
@@ -1247,8 +1282,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 #endif
 
   // gemm
-  m.def("weight_packed_linear(Tensor mat1, Tensor mat2, Tensor? bias, bool is_vnni) -> Tensor");
+  m.def(
+      "weight_packed_linear(Tensor mat1, Tensor mat2, Tensor? bias, bool is_vnni, ScalarType? out_dtype=None) -> "
+      "Tensor");
   m.impl("weight_packed_linear", torch::kCPU, &weight_packed_linear);
+
+  m.def("linear_bf16_fp32_cpu(Tensor mat1, Tensor mat2, Tensor? bias=None) -> Tensor");
+  m.impl("linear_bf16_fp32_cpu", torch::kCPU, &linear_bf16_fp32_cpu);
 
   // gemm fusion
   m.def(
