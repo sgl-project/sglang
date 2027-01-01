@@ -8,7 +8,9 @@ from unittest.mock import patch
 import torch
 
 import sglang.srt.distributed.device_communicators.custom_all_reduce as car
+import sglang.srt.distributed.device_communicators.custom_all_reduce_utils as car_utils
 import sglang.srt.distributed.device_communicators.custom_all_reduce_v2 as car_v2
+import sglang.srt.distributed.device_communicators.pcie_ipc_ar as pcie_ipc_ar
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -211,6 +213,223 @@ class TestGfx1250InboxRanges(CustomTestCase):
             self.assertIs(inbox.choose(low + 16), True)
             self.assertIs(inbox.choose(high), True)
             self.assertIsNone(inbox.choose(high + 16))
+
+
+class TestCudaPcieAllReduceRouting(CustomTestCase):
+    """CPU-only tests for CUDA PCIe switch vs root-complex AllReduce routing."""
+
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE.clear()
+        envs.SGLANG_PCIE_IPC_MAX_NUMEL.clear()
+
+    def _make_car(self, world_size, *, full_nvlink=False, pcie_switch=False):
+        fake_ops = SimpleNamespace(
+            IS_CUSTOM_AR_AVAILABLE=True,
+            meta_size=lambda: 0,
+            init_custom_ar=lambda *args: 1,
+            register_buffer=lambda *args: None,
+            dispose=lambda ptr: None,
+        )
+        with (
+            patch.multiple(car, _is_cuda=True, _is_hip=False, ops=fake_ops),
+            patch.object(car, "_allocator_settings", return_value={}),
+            patch.object(car.dist, "get_rank", return_value=0),
+            patch.object(car.dist, "get_world_size", return_value=world_size),
+            patch.object(
+                car, "can_use_custom_all_reduce_with_nvlink", return_value=full_nvlink
+            ),
+            patch.object(
+                car, "gather_physical_device_ids", return_value=list(range(world_size))
+            ),
+            patch.object(car, "is_pcie_switch_fabric", return_value=pcie_switch),
+            patch.object(
+                car.CustomAllreduce,
+                "create_shared_buffer",
+                return_value=[1] * world_size,
+            ),
+            patch.object(car.CustomAllreduce, "free_shared_buffer", return_value=None),
+        ):
+            comm = car.CustomAllreduce(group=object(), device="cpu")
+        self.addCleanup(setattr, comm, "_ptr", 0)
+        return comm
+
+    def test_pcie_switch_fabric_nvml_topology(self):
+        fake_nvml = SimpleNamespace(
+            NVML_TOPOLOGY_HOSTBRIDGE=30,
+            nvmlInit=lambda: None,
+            nvmlShutdown=lambda: None,
+            nvmlDeviceGetHandleByIndex=lambda idx: idx,
+            nvmlDeviceGetTopologyCommonAncestor=lambda a, b: (
+                10 if (a // 4 == b // 4) else 50
+            ),
+        )
+        with (
+            patch.multiple(car_utils, _is_cuda=True, _is_hip=False),
+            patch.object(car_utils, "pynvml", fake_nvml, create=True),
+        ):
+            self.assertTrue(car_utils.is_pcie_switch_fabric([0, 1, 2, 3]))
+            self.assertTrue(car_utils.is_pcie_switch_fabric([4, 5]))
+            self.assertFalse(car_utils.is_pcie_switch_fabric([0, 1, 4, 5]))
+            self.assertFalse(car_utils.is_pcie_switch_fabric([0, 4]))
+
+    def test_custom_ar_pcie_crossover_caps(self):
+        with patch.multiple(car, _is_cuda=True, _is_hip=False):
+            tp4_pix = self._make_car(4, pcie_switch=True)
+            self.assertTrue(
+                tp4_pix.should_custom_ar(torch.empty(24 * 1024, dtype=torch.bfloat16))
+            )
+            self.assertFalse(
+                tp4_pix.should_custom_ar(
+                    torch.empty(24 * 1024 + 8, dtype=torch.bfloat16)
+                )
+            )
+
+            tp4_root = self._make_car(4, pcie_switch=False)
+            self.assertFalse(
+                tp4_root.should_custom_ar(torch.empty(64, dtype=torch.bfloat16))
+            )
+
+            tp2_pix = self._make_car(2, pcie_switch=True)
+            self.assertTrue(
+                tp2_pix.should_custom_ar(torch.empty(512 * 1024, dtype=torch.bfloat16))
+            )
+
+            tp2_root = self._make_car(2, pcie_switch=False)
+            self.assertTrue(
+                tp2_root.should_custom_ar(torch.empty(512 * 1024, dtype=torch.bfloat16))
+            )
+
+    def test_pcie_ipc_auto_eligibility(self):
+        group = object()
+        dev = torch.device("cuda", 0)
+        with (
+            patch.object(pcie_ipc_ar, "_is_cuda", True),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(
+                pcie_ipc_ar, "_cuda_graph_persistence_enabled", return_value=False
+            ),
+            patch.object(pcie_ipc_ar, "is_root_complex_pcie_group", return_value=True),
+        ):
+            self.assertTrue(
+                pcie_ipc_ar.eligible_group(
+                    group_name="tp",
+                    world_size=8,
+                    deterministic=False,
+                    use_custom_allreduce=True,
+                    cpu_group=group,
+                    device=dev,
+                )
+            )
+            self.assertFalse(
+                pcie_ipc_ar.eligible_group(
+                    group_name="tp",
+                    world_size=8,
+                    deterministic=False,
+                    use_custom_allreduce=False,
+                    cpu_group=group,
+                    device=dev,
+                )
+            )
+            self.assertFalse(
+                pcie_ipc_ar.eligible_group(
+                    group_name="attn_tp",
+                    world_size=8,
+                    deterministic=False,
+                    use_custom_allreduce=True,
+                    cpu_group=group,
+                    device=dev,
+                )
+            )
+            with envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE.override(False):
+                self.assertFalse(
+                    pcie_ipc_ar.eligible_group(
+                        group_name="tp",
+                        world_size=8,
+                        deterministic=False,
+                        use_custom_allreduce=True,
+                        cpu_group=group,
+                        device=dev,
+                    )
+                )
+
+    def test_tune_batches_and_prefill_guard(self):
+        batches = pcie_ipc_ar._tune_batches(
+            48, capture_rows=(1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+        )
+        self.assertEqual(batches, (1, 2, 4, 8, 12, 16, 24, 32, 48))
+
+        built = {}
+
+        class _FakeWorkspace:
+            def __init__(self, **kwargs):
+                built.update(kwargs)
+
+            def supports(self, inp):
+                return inp.numel() <= built["max_numel"]
+
+            def prepare(self, shapes, *, dtype):
+                built["prepared"] = list(shapes)
+                return {}
+
+        fake_fi_comm = SimpleNamespace(PcieIpcAllReduceWorkspace=_FakeWorkspace)
+        with (
+            patch.dict("sys.modules", {"flashinfer.comm": fake_fi_comm}),
+            patch.object(pcie_ipc_ar.dist, "get_world_size", return_value=8),
+            patch.object(pcie_ipc_ar, "_autotune_disabled", return_value=True),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(
+                torch,
+                "empty",
+                side_effect=lambda shape, dtype=torch.bfloat16, device="cpu": (
+                    torch.zeros(shape, dtype=dtype)
+                ),
+            ),
+        ):
+            comm = pcie_ipc_ar.PcieIpcCommunicator(
+                group=object(), device=torch.device("cuda", 0)
+            )
+            comm.prepare(
+                hidden=4096,
+                max_rows=256,
+                capture_rows=(1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256),
+            )
+
+        # 1 MiB cap at TP8 hidden=4096 bf16 -> 128 rows max; non-power-of-two 12,24,48,96 included.
+        self.assertEqual(comm.max_numel, 128 * 4096)
+        self.assertEqual(
+            built["tune_batches"], (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+        )
+        self.assertEqual(len(built["prepared"]), 128)
+
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        inp = torch.zeros((16, 4096), dtype=torch.bfloat16)
+        self.assertTrue(comm.should_pcie_ipc_ar(inp))
+        for mode, expected in (
+            (ForwardMode.EXTEND, False),
+            (ForwardMode.MIXED, False),
+            (ForwardMode.DLLM_EXTEND, False),
+            (ForwardMode.TARGET_VERIFY, True),
+            (ForwardMode.DRAFT_EXTEND_V2, True),
+            (ForwardMode.DECODE, True),
+            (ForwardMode.IDLE, True),
+        ):
+            fb = SimpleNamespace(
+                forward_mode=mode,
+                moe_num_token_non_padded=None,
+                moe_dp_real_rows=None,
+            )
+            with forward_context(ForwardContext(attn_backend=None), forward_batch=fb):
+                self.assertIs(comm.should_pcie_ipc_ar(inp), expected)
+        # Context cleanup restores no-context state cleanly.
+        self.assertTrue(comm.should_pcie_ipc_ar(inp))
 
 
 if __name__ == "__main__":

@@ -637,6 +637,9 @@ class GroupCoordinator:
             group_name=group_name,
             world_size=self.world_size,
             deterministic=self._deterministic_collectives_enabled(),
+            use_custom_allreduce=use_custom_allreduce,
+            cpu_group=self.cpu_group,
+            device=self.device,
         ):
             try:
                 # The IPC handshake needs the CUDA (NCCL) group, not the CPU one.
@@ -903,6 +906,7 @@ class GroupCoordinator:
             # outplace custom op.
             if (
                 self.ca_comm is None
+                and self.pcie_ipc_comm is None
                 and self.tlx_ar_comm is None
                 and self.qr_comm is None
                 and self.pymscclpp_comm is None
@@ -928,11 +932,17 @@ class GroupCoordinator:
         ) or (
             self.tlx_ar_comm is not None and self.tlx_ar_comm.should_all_reduce(input_)
         )
+        should_use_pcie_ipc_allreduce = (
+            self.pcie_ipc_comm is not None
+            and not self.pcie_ipc_comm.disabled
+            and self.pcie_ipc_comm.should_pcie_ipc_ar(input_)
+        )
         if (
             pynccl_comm is not None
             and self.is_symmetric_memory_enabled()
             and not should_use_pymscclpp_allreduce
             and not should_use_custom_allreduce
+            and not should_use_pcie_ipc_allreduce
         ):
             self.debug_check_symmetric_mempool(self, {"input": input_}, "all_reduce")
             with pynccl_comm.change_state(enable=True):
@@ -1137,6 +1147,23 @@ class GroupCoordinator:
             and self.tlx_ar_comm.should_all_reduce(input_)
         ):
             return "tlx"
+        # On root-complex PCIe groups (neither NVLink nor shared PCIe switch),
+        # FlashInfer's staged PCIe-IPC kernels take priority over legacy 2-rank
+        # CustomAllreduce for bf16 while leaving CustomAllreduce as the fallback
+        # for other dtypes or non-FlashInfer builds.
+        ca_on_fast_fabric = self.ca_comm is not None and (
+            getattr(self.ca_comm, "full_nvlink", False)
+            or getattr(self.ca_comm, "pcie_switch_fabric", False)
+            or is_hip()
+        )
+        if (
+            not ca_on_fast_fabric
+            and self.pcie_ipc_comm is not None
+            and not self.pcie_ipc_comm.disabled
+            and not should_use_pymscclpp_allreduce
+            and self.pcie_ipc_comm.should_pcie_ipc_ar(input_)
+        ):
+            return "pcie_ipc"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1144,9 +1171,6 @@ class GroupCoordinator:
             and self.ca_comm.should_custom_ar(input_)
         ):
             return "ca"
-        # After ``ca``: the PCIe-IPC kernels are for hosts where no fabric-specific
-        # backend applies. They do not probe for NVLink, so on a host that has it
-        # this ordering is what keeps the faster backend in front of them.
         if (
             self.pcie_ipc_comm is not None
             and not self.pcie_ipc_comm.disabled
@@ -1227,7 +1251,16 @@ class GroupCoordinator:
         torch_symm_mem_comm = self.torch_symm_mem_comm
         if outplace_all_reduce_method == "tlx":
             return self.tlx_ar_comm.all_reduce(input_)
-        assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
+        assert any(
+            [
+                qr_comm,
+                ca_comm,
+                self.pcie_ipc_comm,
+                pymscclpp_comm,
+                torch_symm_mem_comm,
+                pynccl_comm,
+            ]
+        )
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
             out = ca_comm.custom_all_reduce(input_)

@@ -63,15 +63,25 @@ kernels anyway.
 
 import functools
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
+    is_root_complex_pcie_group,
+)
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
+from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
+
+_is_cuda = is_cuda()
 
 # The kernels build IPC channels for these world sizes only.
 _SUPPORTED_WORLD_SIZES = (2, 4, 8)
@@ -79,6 +89,16 @@ _SUPPORTED_WORLD_SIZES = (2, 4, 8)
 # Fallback decode width when the server args are absent (unit tests, embedded
 # use). Covers the batch sizes we serve; anything larger stays on NCCL.
 _FALLBACK_DECODE_WIDTH = 64
+
+# Default byte ceiling per reduction when SGLANG_PCIE_IPC_MAX_NUMEL is unset:
+# keeps the double-buffered IPC workspace tight in L2 and hands wide reductions
+# above the PCIe-IPC vs NCCL crossover directly to NCCL.
+_DEFAULT_PCIE_IPC_MAX_BYTES = {
+    2: 1024 * 1024,
+    4: 512 * 1024,
+    8: 1024 * 1024,
+}
+_PRE_RESOLVE_EAGER_MAX_ROWS = 256
 
 
 #: attention_tp / moe_tp carry no pynccl or custom
@@ -95,23 +115,62 @@ def _warn_deterministic_wins() -> None:
     )
 
 
+def _cuda_graph_persistence_enabled() -> bool:
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    return get_exec().graph.cuda_graph_persistence is not None
+
+
+def _is_prefill_extend() -> bool:
+    """True during regular prefill / chunked-prefill extend forwards.
+
+    Keeping prefill chunks on NCCL avoids stream-rebind thrashing against the
+    captured decode graph stream and lazy host-synchronizing config lookups on
+    unprepared ragged token counts.
+    """
+    if not has_forward_context():
+        return False
+    mode = get_forward_context().forward_mode
+    return mode is not None and mode.is_extend_without_speculative()
+
+
 def eligible_group(
-    *, group_name: Optional[str], world_size: int, deterministic: bool
+    *,
+    group_name: Optional[str],
+    world_size: int,
+    deterministic: bool,
+    use_custom_allreduce: bool = True,
+    cpu_group: Optional[ProcessGroup] = None,
+    device: Optional[torch.device] = None,
 ) -> bool:
     """Whether ``GroupCoordinator`` should build this backend for a group."""
-    if not (
-        envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE.get()
-        and world_size > 1
-        and group_name in _ELIGIBLE_GROUP_NAMES
+    if world_size <= 1 or group_name not in _ELIGIBLE_GROUP_NAMES:
+        return False
+
+    env = envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE
+    if env.is_set():
+        if not env.get():
+            return False
+        if deterministic:
+            _warn_deterministic_wins()
+            return False
+        return True
+
+    if (
+        not _is_cuda
+        or not use_custom_allreduce
+        or deterministic
+        or world_size not in _SUPPORTED_WORLD_SIZES
+        or cpu_group is None
+        or device is None
+        or device.type != "cuda"
+        or not torch.cuda.is_available()
+        or _cuda_graph_persistence_enabled()
     ):
         return False
-    # Tactic is chosen per shape, so the reduction order would follow the
-    # batch shape; disabling tuning alone does not help, the seed policy is
-    # per-shape too.
-    if deterministic:
-        _warn_deterministic_wins()
-        return False
-    return True
+    return is_root_complex_pcie_group(cpu_group, device)
 
 
 @functools.lru_cache(maxsize=None)
@@ -178,18 +237,21 @@ def _tune_cache_path(world_size: int) -> Optional[str]:
         return None
 
 
-def _tune_batches(max_rows: int) -> tuple[int, ...]:
+def _tune_batches(
+    max_rows: int, capture_rows: Optional[Sequence[int]] = None
+) -> tuple[int, ...]:
     """Row counts to profile, bounded by what the workspace can actually take.
 
-    The autotuner measures one tactic per shape, so profiling rows the workspace
-    would reject is wasted startup time. Powers of two cover the captured decode
-    batches; ``max_rows`` is appended because it is the widest reduction served
-    and is not always a power of two.
+    Includes the runner's actual captured CUDA graph row counts alongside power-of-two
+    anchors so non-power-of-two graph buckets (12, 24, 40, 48, ...) run measured
+    tactics instead of floored buckets.
     """
-    rows = [r for r in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512) if r <= max_rows]
-    if max_rows >= 1 and max_rows not in rows:
-        rows.append(max_rows)
-    return tuple(rows)
+    rows = {r for r in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512) if 1 <= r <= max_rows}
+    if capture_rows:
+        rows.update(int(r) for r in capture_rows if 1 <= int(r) <= max_rows)
+    if max_rows >= 1:
+        rows.add(int(max_rows))
+    return tuple(sorted(rows))
 
 
 class PcieIpcCommunicator:
@@ -207,6 +269,7 @@ class PcieIpcCommunicator:
         self._bound_stream: Optional[torch.cuda.Stream] = None
         self._cpu_group = cpu_group
         self._max_rows: Optional[int] = None
+        self._capture_rows: Optional[tuple[int, ...]] = None
 
         world_size = dist.get_world_size(group=group)
         if world_size not in _SUPPORTED_WORLD_SIZES:
@@ -273,14 +336,20 @@ class PcieIpcCommunicator:
                     _FALLBACK_DECODE_WIDTH,
                 )
                 width = _FALLBACK_DECODE_WIDTH
+            max_bytes = _DEFAULT_PCIE_IPC_MAX_BYTES.get(self._world_size)
+            if max_bytes is not None and hidden > 0:
+                max_rows_cap = max(1, max_bytes // (hidden * 2))
+                width = min(width, max_rows_cap)
             max_numel = width * hidden
 
+        max_rows_admitted = max_numel // hidden
+        tune_rows = _tune_batches(max_rows_admitted, self._capture_rows)
         try:
             self._workspace = self._workspace_cls(
                 group=self._group,
                 max_numel=max_numel,
                 dtype=torch.bfloat16,
-                tune_batches=_tune_batches(max_numel // hidden),
+                tune_batches=tune_rows,
                 tune_cache=_tune_cache_path(self._world_size),
             )
         except Exception as e:
@@ -301,25 +370,67 @@ class PcieIpcCommunicator:
             max_numel,
             hidden,
         )
-        self._tune(hidden)
+        self._tune(hidden, tune_rows=tune_rows)
+        self._prepare_shapes(hidden, max_rows_admitted, tune_rows)
         return True
 
-    def prepare(self, *, hidden: int, max_rows: Optional[int] = None) -> None:
+    def prepare(
+        self,
+        *,
+        hidden: int,
+        max_rows: Optional[int] = None,
+        capture_rows: Optional[Sequence[int]] = None,
+    ) -> None:
         """Build and measure ahead of the first reduction.
 
         Tuning runs here rather than on the first reduction, which may land
         inside graph capture or another autotune pass; ``_tune`` declines in
         both, leaving the kernels on FlashInfer's seed policy.
 
-        ``max_rows`` is the widest decode reduction the runner will issue.
+        ``max_rows`` is the widest decode reduction the runner will issue, and
+        ``capture_rows`` lists the exact CUDA graph row counts to autotune and
+        pre-resolve before graph capture.
         """
         if self.disabled or self._workspace is not None:
             return
+        if capture_rows:
+            self._capture_rows = tuple(
+                sorted({int(r) for r in capture_rows if int(r) > 0})
+            )
+            if max_rows is None and self._capture_rows:
+                max_rows = self._capture_rows[-1]
         self._max_rows = max_rows
         probe = torch.empty((1, hidden), dtype=torch.bfloat16, device=self._device)
         self._ensure_workspace(probe)
 
-    def _tune(self, hidden: int) -> None:
+    def _prepare_shapes(
+        self,
+        hidden: int,
+        max_rows: int,
+        tune_rows: tuple[int, ...],
+    ) -> None:
+        """Pre-resolve launch configs ahead of capture and serving so runtime calls
+        hit the workspace's O(1) dict cache instead of issuing collective checks."""
+        if self._workspace is None or not hasattr(self._workspace, "prepare"):
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        rows = set(tune_rows)
+        rows.update(range(1, min(max_rows, _PRE_RESOLVE_EAGER_MAX_ROWS) + 1))
+        shapes = [(r, hidden) for r in sorted(rows) if 1 <= r <= max_rows]
+        if not shapes:
+            return
+        try:
+            self._workspace.prepare(shapes, dtype=torch.bfloat16)
+        except Exception as e:
+            logger.debug(
+                "FlashInfer PCIe-IPC pre-resolve skipped (%s); resolving on demand.",
+                e,
+            )
+
+    def _tune(
+        self, hidden: int, *, tune_rows: Optional[tuple[int, ...]] = None
+    ) -> None:
         """Measure the launch tactics for this workspace's shapes.
 
         Without this the kernels run FlashInfer's seed policy, and ``supports``
@@ -369,33 +480,42 @@ class PcieIpcCommunicator:
         # Report what tune() covered, not that it returned: it declines shapes
         # silently, and a log line that only proves no exception was raised is
         # how an autotune that measured nothing reads as a success.
+        rows_logged = (
+            tune_rows
+            if tune_rows is not None
+            else _tune_batches(self.max_numel // hidden, self._capture_rows)
+        )
         if not tuned:
             logger.warning(
                 "FlashInfer PCIe-IPC autotune covered no shapes for hidden=%d "
                 "(requested rows %s); the kernels keep the seed policy.",
                 hidden,
-                _tune_batches(self.max_numel // hidden),
+                rows_logged,
             )
             return
         logger.info(
             "FlashInfer PCIe-IPC all-reduce autotuned %d shape(s) (hidden=%d, rows=%s)",
             len(tuned),
             hidden,
-            _tune_batches(self.max_numel // hidden),
+            rows_logged,
         )
 
     def should_pcie_ipc_ar(self, inp: torch.Tensor) -> bool:
         """Whether this reduction should go to the kernels rather than NCCL.
 
         ``supports`` answers whether the kernels can run the tensor, not
-        whether they beat NCCL on it, so the size bound above is what keeps
-        prefill-sized reductions on NCCL.
+        whether they beat NCCL on it, so the size bound above and the prefill
+        phase check keep prefill-sized and ragged extend reductions on NCCL.
         """
         if self.disabled or not inp.is_contiguous() or inp.dim() < 2:
+            return False
+        if self._workspace is not None and inp.numel() > self.max_numel:
             return False
         # FlashInfer keys tuning results by dtype, and only bf16 is tuned here.
         if inp.dtype is not torch.bfloat16:
             _warn_untuned_dtype(inp.dtype)
+            return False
+        if not envs.SGLANG_PCIE_IPC_MAX_NUMEL.get() and _is_prefill_extend():
             return False
         if not self._ensure_workspace(inp):
             return False

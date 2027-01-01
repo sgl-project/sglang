@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,8 @@ class ForwardContext:
     write time — use dataclasses.replace for per-call overrides."""
 
     attn_backend: AttentionBackend
+    # Active ForwardMode for the current forward pass; None outside a forward.
+    forward_mode: Optional[ForwardMode] = None
     # Resolve after batch preparation; captured calls retain the static buffer.
     moe_num_token_non_padded: Optional[Callable[[], Optional[torch.Tensor]]] = None
     # Real rows per DP rank when the MoE input is a MAX_LEN DP gather; same
@@ -102,12 +105,18 @@ def forward_context(
     if forward_batch is not None:
         ctx = replace(
             ctx,
+            forward_mode=forward_batch.forward_mode,
             moe_num_token_non_padded=forward_batch.moe_num_token_non_padded,
             moe_dp_real_rows=forward_batch.moe_dp_real_rows,
         )
     elif ctx.moe_num_token_non_padded is None and _current is not None:
         ctx = replace(
             ctx,
+            forward_mode=(
+                ctx.forward_mode
+                if ctx.forward_mode is not None
+                else _current.forward_mode
+            ),
             moe_num_token_non_padded=_current.moe_num_token_non_padded,
             moe_dp_real_rows=_current.moe_dp_real_rows,
         )

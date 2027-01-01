@@ -410,6 +410,75 @@ def is_full_nvlink(physical_device_ids: List[int], world_size: int) -> bool:
         return True
 
 
+@with_nvml_context
+def is_pcie_switch_fabric(physical_device_ids: List[int]) -> bool:
+    """True iff every pair of CUDA GPUs communicates within a PCIe switch tree
+    without crossing a CPU PCIe host bridge (PIX / PXB)."""
+    if not _is_cuda or len(physical_device_ids) <= 1:
+        return False
+    hostbridge = getattr(pynvml, "NVML_TOPOLOGY_HOSTBRIDGE", 30)
+    try:
+        handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids]
+        for i, handle in enumerate(handles):
+            for j in range(i + 1, len(handles)):
+                ancestor = pynvml.nvmlDeviceGetTopologyCommonAncestor(
+                    handle, handles[j]
+                )
+                if ancestor >= hostbridge:
+                    return False
+    except Exception:
+        return False
+    return True
+
+
+def _group_can_p2p(group: torch.distributed.ProcessGroup, device: torch.device) -> bool:
+    world_size = dist.get_world_size(group=group)
+    local_idx = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    dev_tensor = torch.tensor([local_idx], dtype=torch.int32, device="cpu")
+    gathered = [
+        torch.tensor([0], dtype=torch.int32, device="cpu") for _ in range(world_size)
+    ]
+    dist.all_gather(gathered, dev_tensor, group=group)
+    local_devs = [int(t.item()) for t in gathered]
+    skip_p2p_check = sglang_envs.SGLANG_SKIP_P2P_CHECK.get()
+    local_ok = True
+    for peer_dev in local_devs:
+        if peer_dev == local_idx:
+            continue
+        if skip_p2p_check:
+            if not torch.cuda.can_device_access_peer(local_idx, peer_dev):
+                local_ok = False
+                break
+        elif not gpu_p2p_access_check(local_idx, peer_dev):
+            local_ok = False
+            break
+    ok_tensor = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device="cpu")
+    dist.all_reduce(ok_tensor, op=dist.ReduceOp.MIN, group=group)
+    return int(ok_tensor.item()) == 1
+
+
+def is_root_complex_pcie_group(
+    group: torch.distributed.ProcessGroup, device: torch.device
+) -> bool:
+    """True iff ``group`` is an intra-node CUDA group whose peers have working P2P
+    access, lack full NVLink, and cross at least one CPU PCIe host bridge."""
+    if not _is_cuda or device.type != "cuda":
+        return False
+    world_size = dist.get_world_size(group=group)
+    if world_size <= 1:
+        return False
+    if not all(in_the_same_node_as(group, source_rank=0)):
+        return False
+    physical_device_ids = gather_physical_device_ids(group, device)
+    if is_full_nvlink(physical_device_ids, world_size):
+        return False
+    if is_pcie_switch_fabric(physical_device_ids):
+        return False
+    return _group_can_p2p(group, device)
+
+
 def is_one_nvlink_clique(
     group: torch.distributed.ProcessGroup, device: torch.device
 ) -> bool:
@@ -521,15 +590,21 @@ def can_use_custom_all_reduce_with_nvlink(
 
     physical_device_ids = gather_physical_device_ids(group, device)
     full_nvlink = is_full_nvlink(physical_device_ids, world_size)
+    pcie_switch = (
+        _is_cuda
+        and not full_nvlink
+        and world_size in (2, 4)
+        and is_pcie_switch_fabric(physical_device_ids)
+    )
 
     # test nvlink first, this will filter out most of the cases
     # where custom allreduce is not supported
     # this checks hardware and driver support for NVLink
-    if world_size > 2 and not full_nvlink:
+    if world_size > 2 and not full_nvlink and not pcie_switch:
         logger.warning(
             f"{cls_name} is disabled because it's not supported on"
-            " more than two PCIe-only GPUs. To silence this warning, "
-            "specify disable_custom_all_reduce=True explicitly."
+            " more than two PCIe-only GPUs outside a shared PCIe switch. "
+            "To silence this warning, specify disable_custom_all_reduce=True explicitly."
         )
         return
 
