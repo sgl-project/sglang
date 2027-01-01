@@ -4295,8 +4295,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
         """Whether this stage registers a layout decode_pulls_last_pp_stage can
         read on a peer: entries paired by layer id, or by position with exactly
-        each layer's. Appended draft entries, compressed MLA's buffer groups and a
-        page envelope are not."""
+        each layer's. Compressed MLA's buffer groups and a page envelope are not.
+        Own appended draft entries count as unreadable too, though a peer's
+        declared ones are read."""
         if self.kv_args.kv_layer_ids:
             return True
         return len(self.kv_args.kv_data_ptrs) == _positional_kv_entries(

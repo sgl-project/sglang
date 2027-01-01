@@ -79,7 +79,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import is_cuda, is_npu
+from sglang.srt.utils.device import is_confidential_compute, is_cuda, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -463,6 +463,8 @@ class SchedulerPPMixin:
                 not self.spec_algorithm.is_eagle()
                 or self.spec_algorithm == SpeculativeAlgorithm.EAGLE
             )
+            # Here the GPU cannot write the host metadata rows.
+            and not is_confidential_compute()
             and not _is_npu
         )
 
@@ -534,10 +536,12 @@ class SchedulerPPMixin:
         with self.forward_stream_ctx:
             # An aborted request's writes may land in a row already handed on. Rows
             # are assigned before launch, so the next owner's are queued after them.
-            for i, req in reqs:
-                self.disagg_metadata_buffers.queue_first_output(
-                    req, result.next_token_ids[i : i + 1], draft_input, i
-                )
+            self.disagg_metadata_buffers.queue_first_outputs(
+                [req.metadata_buffer_index for _, req in reqs],
+                [i for i, _ in reqs],
+                result.next_token_ids,
+                draft_input,
+            )
             token_event = self.device_module.Event()
             token_event.record(self.device_module.current_stream())
         for _, req in reqs:

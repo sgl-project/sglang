@@ -43,7 +43,11 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import (
+    async_h2d,
+    is_pin_memory_available,
+    tensor_from_pointer,
+)
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 
 if TYPE_CHECKING:
@@ -969,8 +973,8 @@ class MetadataBuffers:
             if self.custom_mem_pool
             else nullcontext()
         ):
-            # RDMA requires 64-byte rows. Pin host rows for the asynchronous copies
-            # of a PP early send (queue_first_output).
+            # RDMA requires 64-byte rows. Pinned host rows can be written by the GPU,
+            # as a PP early send does (queue_first_outputs).
             pin_memory = device == "cpu" and is_pin_memory_available()
             self.output_ids = torch.zeros(
                 (size, 16),
@@ -1192,33 +1196,41 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def queue_first_output(
-        self, req: Req, token: torch.Tensor, draft_input=None, row: int = 0
+    def queue_first_outputs(
+        self, rows: list[int], picks: list[int], tokens, draft_input=None
     ) -> None:
-        """Queue the sampled token and, when the forward drafted, row ``row`` of its
-        EAGLE draft input on the current stream before the early send."""
-        idx = req.metadata_buffer_index
-        self.output_ids[idx, :1].copy_(token, non_blocking=True)
+        """Queue ``picks`` of a batch's sampled tokens and, when the forward drafted,
+        of its EAGLE draft input into ``rows`` on the current stream before the early
+        send. One GPU write per buffer: a copy per request costs the scheduler 20 us."""
+        device = tokens.device
+        rows, picks = async_h2d([rows, picks], dtype=torch.int64, device=device)
+
+        def write(buffer, src):
+            if buffer.device != device:
+                # The pinned host rows, at the address the GPU writes them.
+                buffer = tensor_from_pointer(
+                    buffer.data_ptr(),
+                    buffer.nbytes,
+                    shape=buffer.shape,
+                    dtype=buffer.dtype,
+                    device_id=device.index,
+                )
+            src = src.index_select(0, picks).to(buffer.dtype)
+            buffer[:, : src.size(1)].index_copy_(0, rows, src)
+
+        write(self.output_ids, tokens.unsqueeze(1))
         if draft_input is None:
             return
-        topk = draft_input.topk_p.size(1)
-        self.output_topk_p[idx, :topk].copy_(draft_input.topk_p[row], non_blocking=True)
-        self.output_topk_index[idx, :topk].copy_(
-            draft_input.topk_index[row], non_blocking=True
-        )
-        self.output_hidden_states[idx].copy_(
-            draft_input.hidden_states[row], non_blocking=True
-        )
+        write(self.output_topk_p, draft_input.topk_p)
+        write(self.output_topk_index, draft_input.topk_index)
+        write(self.output_hidden_states, draft_input.hidden_states)
         if self.output_dsa_topk_indices is not None:
-            dst = self.output_dsa_topk_indices[idx]
             dsa_topk_indices = draft_input.dsa_topk_indices
-            # Copied, not filled on the host, to stay behind queued writes to the row.
-            src = (
-                torch.full_like(dst, -1, device=token.device)
-                if dsa_topk_indices is None
-                else dsa_topk_indices[row]
-            )
-            dst.copy_(src, non_blocking=True)
+            if dsa_topk_indices is None:
+                dsa_topk_indices = tokens.new_full(
+                    (tokens.numel(), self.output_dsa_topk_indices_dim), -1
+                )
+            write(self.output_dsa_topk_indices, dsa_topk_indices)
 
     def set_buf(self, req: Req, first_token_queued: bool = False):
         self._set_customized_info(req)

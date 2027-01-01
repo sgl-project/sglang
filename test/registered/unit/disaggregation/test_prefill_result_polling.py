@@ -1092,9 +1092,9 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixi
         )
         self.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
         self.disagg_metadata_buffers = SimpleNamespace(
-            queue_first_output=lambda req, token, draft_input, row: (
+            queue_first_outputs=lambda rows, picks, tokens, draft_input: (
                 self.stream_ops.append(
-                    ("write", req.rid, token.tolist(), self.current_stream)
+                    ("write", rows, tokens[picks].tolist(), self.current_stream)
                 )
             )
         )
@@ -1201,7 +1201,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(
             last.stream_ops,
             [
-                ("write", "done", [7], "forward"),
+                ("write", [0], [7], "forward"),
                 ("record", token_event, "forward"),
                 ("send", "done", "schedule"),
             ],
