@@ -333,12 +333,12 @@ pub struct CompletionResponder {
 
 impl CompletionResponder {
     /// `_handle_non_streaming_request` over a `/generate` response.
-    pub fn unary(self, ret: Vec<GenerateResponse>) -> Option<Reply> {
+    pub fn unary(self, mut ret: Vec<GenerateResponse>) -> Option<Reply> {
         let mut choices = Vec::with_capacity(ret.len());
-        for (index, item) in ret.iter().enumerate() {
+        for (index, item) in ret.iter_mut().enumerate() {
             let default_meta = GenerateMetaInfo::default();
             let meta = item.meta_info.as_ref().unwrap_or(&default_meta);
-            let mut text = item.text.clone();
+            let mut text = std::mem::take(&mut item.text);
             if let Some(echo) = self.echo_prompts.get(index / self.n) {
                 text.insert_str(0, echo);
             }
