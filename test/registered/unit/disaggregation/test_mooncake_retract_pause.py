@@ -25,6 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.test.scheduler_test_utils import FakeReq
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -34,21 +35,18 @@ OLD_ROOM = 11
 NEW_ROOM = 12
 
 
-class _Req:
+class _Req(FakeReq):
     def __init__(self):
         self.rid = "request"
         self.bootstrap_room = OLD_ROOM
-        self.owner_list = None
         self.kv = SimpleNamespace(holds_kv=True)
         self.cache_request_handle = object()
         self.start_send_idx = 128
         self.origin_input_ids = [0] * 256
-        self.to_finish = None
         self.pending_bootstrap = False
-        self.inflight_steps = 0
         self.return_logprob = False
         self.resumable_by_rebootstrap = True
-        self.session = self.beam_group = None
+        self.beam_group = None
         self.time_stats = Mock()
         self.disagg_kv_sender = None
 

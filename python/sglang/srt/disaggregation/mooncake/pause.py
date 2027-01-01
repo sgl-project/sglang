@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import secrets
 import time
-from dataclasses import dataclass
 from queue import Empty
 from typing import TYPE_CHECKING, Optional
+
+import msgspec
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mooncake.wire.v2 import (
@@ -34,8 +35,7 @@ if TYPE_CHECKING:
 RETRY_INTERVAL = 0.25
 
 
-@dataclass(frozen=True)
-class PauseRooms:
+class PauseRooms(msgspec.Struct, frozen=True):
     old_room: int
     new_room: int
     target: tuple[str, int]
@@ -48,8 +48,7 @@ class PauseRooms:
         )
 
 
-@dataclass
-class PauseAttempt:
+class PauseAttempt(msgspec.Struct):
     req: Req
     rooms: PauseRooms
     next_send: float = 0.0

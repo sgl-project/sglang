@@ -72,7 +72,6 @@ if TYPE_CHECKING:
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
 
-_MARLIN_SHAPE_ALIGNMENT = 64
 _MARLIN_BLOCK_SIZE_M_CANDIDATES = (8, 16, 32, 48, 64)
 
 # Measured range: decode up to c = 128 with 8 draft tokens.
@@ -163,18 +162,6 @@ class MuseSpark1xFp4Experts(nn.Module):
         capability = _worker_device_capability() if is_cuda() else None
         self.use_marlin = self.moe_runner_backend.is_marlin()
         self._sm_major = capability[0] if capability is not None else 0
-        if self.use_marlin:
-            assert hidden_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
-                f"NVFP4 Marlin MoE needs expert hidden_size divisible by "
-                f"{_MARLIN_SHAPE_ALIGNMENT}, got {hidden_size}. Gated NVFP4 Marlin "
-                "preparation asserts on the unpadded shape instead of padding."
-            )
-            assert intermediate_size % _MARLIN_SHAPE_ALIGNMENT == 0, (
-                f"NVFP4 Marlin MoE needs moe_intermediate_size divisible by "
-                f"{_MARLIN_SHAPE_ALIGNMENT}, got {intermediate_size}. Gated NVFP4 "
-                "Marlin preparation asserts on the unpadded shape instead of "
-                "padding."
-            )
         from sglang.srt.layers.muse_spark.fused.glue import hopper_kernels_enabled
 
         # Why these experts cannot run the fused W4A16 kernels, or None.
@@ -312,6 +299,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         Call before CUDA graph capture: captured graphs keep the old addresses."""
         relocate_local_expert_parameters(self, stacks)
 
+    def pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
+        """Public for plugins; the BF16 weight the fused norm + FP4 quantization reads."""
+        return self._pre_norm_weight(pre_expert_norm)
+
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
         cached = getattr(self, "_pre_norm_weight_cache", (None, None))
@@ -387,6 +378,24 @@ class MuseSpark1xFp4Experts(nn.Module):
         )
         return FlashinferCombineInput(combine_payload)
 
+    def finalize_deferred_output(
+        self,
+        deferred_output,
+        *,
+        num_tokens: int,
+        post_expert_norm: Optional[nn.Module],
+        out_dtype: torch.dtype,
+        ar_workspace: FinalizePushWorkspace | None = None,
+    ) -> torch.Tensor:
+        """Public for plugins; fused with the TP all-reduce when ``ar_workspace`` is set."""
+        return self._finalize_deferred_output(
+            deferred_output,
+            num_tokens=num_tokens,
+            post_expert_norm=post_expert_norm,
+            out_dtype=out_dtype,
+            ar_workspace=ar_workspace,
+        )
+
     def _finalize_deferred_output(
         self,
         deferred_output,
@@ -459,7 +468,8 @@ class MuseSpark1xFp4Experts(nn.Module):
         hidden_states = hidden_states.contiguous()
         num_tokens, size_k = hidden_states.shape
         topk = topk_ids.shape[1]
-        size_n = self.intermediate_size_per_partition
+        # The intermediate size the Marlin prep padded each half to.
+        size_n = self.w2_weight.shape[1] * 16
         gemm1_n = 2 * size_n
         expert_map = self._expert_map
 

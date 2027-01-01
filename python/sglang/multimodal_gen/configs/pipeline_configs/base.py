@@ -7,13 +7,15 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from enum import Enum
-from typing import Any, ClassVar
+from types import FunctionType
+from typing import Any, ClassVar, TypeVar
 
 import numpy as np
 import PIL
 import torch
 from einops import rearrange
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models import (
     DiTConfig,
     EncoderConfig,
@@ -27,7 +29,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 )
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import update_config_from_args
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
@@ -67,6 +68,23 @@ def pack_latents_2x2(latents, batch_size, num_channels_latents, height, width):
 
 def postprocess_text(output: BaseEncoderOutput, _text_inputs) -> torch.tensor:
     raise NotImplementedError
+
+
+_Postprocessor = TypeVar("_Postprocessor", bound=Callable)
+
+
+def hidden_states_only(func: _Postprocessor) -> _Postprocessor:
+    """Declare that a text postprocessor can run without full-sequence logits."""
+    # functools.wraps copies attributes, so bind the opt-in to this exact function.
+    func.__dict__["_hidden_states_only"] = func
+    return func
+
+
+def uses_hidden_states_only(func: Callable) -> bool:
+    return (
+        isinstance(func, FunctionType)
+        and func.__dict__.get("_hidden_states_only") is func
+    )
 
 
 @dataclass(frozen=True)
@@ -112,7 +130,9 @@ def shard_rotary_emb_for_sp(emb):
     lengths pad by repeating the last row (position labels, never attention
     K/V, so the pad value only needs to stay finite)."""
     try:
-        from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import shard_seq
+        from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
+            shard_seq,
+        )
 
         return shard_seq(emb, dim=0, pad_mode="repeat_last")[0]
     except Exception:
@@ -152,6 +172,10 @@ class PipelineConfig:
     # False when changing component placement after a calibration request is
     # known to alter the pipeline's numerical path.
     supports_auto_residency: bool = True
+    # Explicit warmup resolutions are often deliberately tiny or atypical.
+    # Only pipelines whose explicit resolution is a representative residency
+    # probe should let it drive the auto-residency planner.
+    calibrate_auto_residency_with_explicit_warmup_resolutions: bool = False
 
     model_path: str = ""
     pipeline_config_path: str | None = None
@@ -262,6 +286,17 @@ class PipelineConfig:
         automatic memory policy."""
         del server_args
         return ()
+
+    def auto_resident_weight_savings_gb(self, server_args: Any) -> float:
+        """Signed per-GPU, per-resident-DiT GiB saved by runtime rebuilds
+        (for example online AdaLN); negative when rebuild buffers exceed the
+        omitted weight shard."""
+        del server_args
+        return 0.0
+
+    def serves_realtime(self) -> bool:
+        """Whether this configured variant serves realtime sessions."""
+        return True
 
     def checkpoint_subfolder(self, server_args: Any) -> str | None:
         """Repository subfolder holding the model_index.json this deployment
@@ -857,7 +892,8 @@ class PipelineConfig:
     def _unpad_and_unpack_latents(self, latents, audio_latents, batch, vae, audio_vae):
         raise NotImplementedError("not yet implemented")
 
-    def gather_denoising_env_static_for_sp(self, batch, cond_kwargs: dict | None):
+    def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
+        """Restore full conditioning for trainer replay after sequence parallelism."""
         return cond_kwargs
 
     @staticmethod

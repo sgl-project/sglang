@@ -184,7 +184,7 @@ jobs:
             --index-strategy unsafe-best-match
           uv pip install -e "python[dev_npu]" --index-strategy unsafe-best-match
 
-      - name: Run NPU unit tests
+      - name: "Run test: NPU unit tests"
         timeout-minutes: 10
         run: |
           cd test
@@ -239,7 +239,7 @@ jobs:
           uv pip install -e "python[dev_npu]" --index-strategy unsafe-best-match
           pip install coverage==7.8.*
 
-      - name: Run test with coverage
+      - name: "Run test: NPU coverage"
         timeout-minutes: 40
         run: |
           # Hosted runners cannot write the shared disk, so stage locally;

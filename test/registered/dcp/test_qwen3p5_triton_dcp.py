@@ -32,6 +32,9 @@ GSM8K_ACCURACY_THRESHOLD = 0.90
 class TestQwen35TritonDCPGsm8k(CustomTestCase):
     """Qwen3.5 Triton DCP (TP4/DCP4) full GSM8K accuracy."""
 
+    attention_args = ["--attention-backend", "triton"]
+    summary_name = "qwen3.5-triton-dcp4"
+
     @classmethod
     def setUpClass(cls):
         cls.model = QWEN35_MODEL_PATH
@@ -43,8 +46,7 @@ class TestQwen35TritonDCPGsm8k(CustomTestCase):
             str(TP_SIZE),
             "--dcp-size",
             str(DCP_SIZE),
-            "--attention-backend",
-            "triton",
+            *cls.attention_args,
             "--context-length",
             "1048576",
             "--json-model-override-args",
@@ -86,9 +88,22 @@ class TestQwen35TritonDCPGsm8k(CustomTestCase):
 
         if is_in_ci():
             write_github_step_summary(
-                f'### test_a_gsm8k (qwen3.5-triton-dcp4)\n{metrics["score"]=:.3f}\n'
+                f'### test_a_gsm8k ({self.summary_name})\n{metrics["score"]=:.3f}\n'
             )
         self.assertGreater(metrics["score"], GSM8K_ACCURACY_THRESHOLD)
+
+
+@unittest.skipIf(torch.version.hip, "TRTLLM MHA is CUDA-only")
+class TestQwen35TrtllmMhaDecodeDCPGsm8k(TestQwen35TritonDCPGsm8k):
+    """TRTLLM MHA DCP decode with Triton prefill (TP4/DCP4)."""
+
+    attention_args = [
+        "--prefill-attention-backend",
+        "triton",
+        "--decode-attention-backend",
+        "trtllm_mha",
+    ]
+    summary_name = "qwen3.5-trtllm-mha-decode-dcp4"
 
 
 if __name__ == "__main__":

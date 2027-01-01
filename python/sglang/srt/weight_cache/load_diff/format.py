@@ -13,13 +13,15 @@ installs it.
   transport moves whole storages, on the model's device or the CPU, and
   nothing else.
 - Every plain value that loading changed since construction is encoded as
-  data. Decoding never imports, never runs code of the model or of a library,
-  and never creates an instance of a class named in the snapshot. Besides
-  data, an encoding may name an object the reader already has: one of its
-  modules, an object at a path in its model, or a member of an enum its
-  process has already imported.
+  data. Decoding never imports and never runs arbitrary model or library
+  constructors; it only looks up classes already present in ``sys.modules``
+  and restricts reconstruction to an explicit allowlist of NamedTuple
+  subclasses (``REBUILDABLE_CLASSES`` via ``tuple.__new__``). Besides data, an
+  encoding may name an object the reader already has: one of its modules, an
+  object at a path in its model, or a member of an enum its process has
+  already imported.
 
-``walk_model`` decides where to look, the same way for owner and reader: the
+The owner calls ``walk_model`` before and after weight loading. It visits the
 registered parameters and buffers of every module, then its plain attributes
 and what they hold: tensors (with their own Python attributes), tuples, lists
 and dicts, and the ``__dict__`` of other objects. A container is visited
@@ -28,11 +30,7 @@ found; another object is visited once, at its first path. An object bound in
 a Python module's namespace is looked at, not into: it is not the model's.
 Anything else is a leaf, compared by identity.
 
-A storage's bytes are checked with a BLAKE3-256 digest, computed on the GPU
-with the kernel the multimodal cache uses. A reader that rebuilds, from the
-tensors it actually installed, the same storage of each tensor at the same
-byte offset with the same dtype, shape and stride, on storages whose digests
-match the owner's, holds the same bytes in every tensor.
+The separate final-state attestation covers storage bytes and tensor layout.
 """
 
 from __future__ import annotations
@@ -62,9 +60,11 @@ import msgspec
 import torch
 from torch import nn
 
+from sglang.srt.weight_cache.walk import ATOM, ATOM_TYPES, COMMON_HANDLERS, ModelWalker
+
 logger = logging.getLogger(__name__)
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 # nn.Module's own bookkeeping (_parameters, _buffers, _modules, hooks, ...):
 # never a module's plain attribute.
@@ -81,7 +81,6 @@ MAX_BYTES_VALUE = 1 << 20
 _MAX_ITEMS = 10_000
 _INT64_MAX = (1 << 63) - 1
 
-_ATOMS = (type(None), bool, int, float, str, bytes)
 _OPAQUE = (
     type,
     types.ModuleType,
@@ -181,6 +180,7 @@ def step_into(obj: Any, kind: str, key: Any) -> Any:
 # the model's cannot run code on these reads.
 _TYPE_MRO = type.__dict__["__mro__"]
 _TYPE_DICT = type.__dict__["__dict__"]
+_TYPE_DICT_OFFSET = type.__dict__["__dictoffset__"]
 
 
 def vars_of(obj: Any) -> dict:
@@ -197,25 +197,11 @@ def vars_of(obj: Any) -> dict:
     raise TypeError(f"{type(obj).__name__} has no plain __dict__")
 
 
-def process_local_fields(kind: type) -> frozenset:
-    """The attribute names ``kind`` or a base class declares in a class-level
-    ``_process_local_fields``: tensors valid in one process only, such as
-    scratch a kernel writes on every call. A snapshot carries their dtype and
-    shape, never their bytes, and a reader makes its own, zeroed."""
-    names: Set[str] = set()
-    for klass in _TYPE_MRO.__get__(kind):
-        declared = _TYPE_DICT.__get__(klass).get("_process_local_fields")
-        if type(declared) in (frozenset, set, tuple):
-            names.update(name for name in declared if type(name) is str)
-    return frozenset(names)
-
-
-def _has_dict(obj: Any) -> bool:
+def _plain_fields(obj: Any) -> Optional[dict]:
     try:
-        vars_of(obj)
-        return True
+        return vars_of(obj)
     except (TypeError, AttributeError):
-        return False
+        return None
 
 
 def items_of(container: Any) -> List[Tuple[Any, Any]]:
@@ -289,43 +275,48 @@ class ModuleLevel:
         return id(value) in self.ids
 
 
-def is_module_level_object(value: Any, module_level: ModuleLevel, module_ids) -> bool:
-    """Whether writing into ``value`` changes process-global state: it is bound
-    in a Python module's namespace (``module_level``) and is not immutable,
-    data, a tensor or a module of the model (``module_ids``), as walk_model
-    tells them. An opaque object there (a function, say) counts: walk_model
-    never enters one, so no load writes into it."""
-    kind = type(value)
-    if issubclass(kind, _ATOMS + (tuple, frozenset)) or value not in module_level:
-        return False
-    if kind is set:
-        return True
-    return not (
-        is_data_leaf(value)
-        or issubclass(kind, torch.Tensor)
-        or (issubclass(kind, nn.Module) and id(value) in module_ids)
-    )
+class ReaderGlobals:
+    def __init__(self, modules: Dict[str, nn.Module]):
+        self.module_ids = {id(module) for module in modules.values()}
+
+    # Preflight and replay each need a fresh view of reader globals. A
+    # registration-only install never needs to scan sys.modules.
+    @functools.cached_property
+    def index(self) -> ModuleLevel:
+        return ModuleLevel()
+
+    def is_global(self, value: Any) -> bool:
+        kind = type(value)
+        if (
+            issubclass(kind, ATOM_TYPES + (tuple, frozenset, torch.Tensor))
+            or id(value) in self.module_ids
+            # A shared mutable set remains protected even when it holds only atoms.
+            or (kind is not set and is_data_leaf(value))
+        ):
+            return False
+        return value in self.index
 
 
 def is_data_leaf(value: Any) -> bool:
     kind = type(value)
-    if kind in _ATOMS or kind in (torch.dtype, torch.device, torch.Size):
+    if kind in ATOM_TYPES or kind in (torch.dtype, torch.device, torch.Size):
         return True
     if issubclass(kind, enum.Enum):
         return True
     if kind in (set, frozenset):
-        return all(type(item) in _ATOMS for item in value)
+        return all(type(item) in ATOM_TYPES for item in value)
     return False
 
 
 def leaf_key(value: Any) -> Any:
     """What a data leaf is compared by: its type and value, floats by their
     IEEE bytes (NaN equals NaN, -0.0 is not 0.0)."""
-    if type(value) is float:
+    cls = type(value)
+    if cls is float:
         return (float, struct.pack("<d", value))
-    if type(value) in (set, frozenset):
-        return (type(value), frozenset(value))
-    return (type(value), value)
+    if cls is set or cls is frozenset:
+        return (cls, frozenset(value))
+    return (cls, value)
 
 
 def _identity(value: Any) -> tuple:
@@ -361,7 +352,9 @@ def _global_state(value: Any) -> tuple:
         kind = type(v)
         if issubclass(kind, (torch.Tensor, nn.Module) + _OPAQUE) or id(v) in on_path:
             return ("x", kind, id(v))
-        big = _len(v) if _is_container(v) else len(vars_of(v)) if _has_dict(v) else 0
+        container = _is_container(v)
+        fields = None if container else _plain_fields(v)
+        big = _len(v) if container else len(fields or ())
         if budget[0] < big or depth >= MAX_DEPTH:
             return ("big", kind, id(v), big)
         budget[0] -= big
@@ -369,10 +362,10 @@ def _global_state(value: Any) -> tuple:
             return ("v", leaf_key(v))
         if issubclass(kind, (set, frozenset)):
             return ("set", kind, id(v), frozenset(_identity(m) for m in _members(v)))
-        if _is_container(v):
+        if container:
             items = items_of(v)
-        elif _has_dict(v):
-            items = list(vars_of(v).items())
+        elif fields is not None:
+            items = fields.items()
         else:
             return ("x", kind, id(v))
         on_path.add(id(v))
@@ -397,166 +390,188 @@ class Walk(msgspec.Struct):
     object whose ``__dict__`` it walked and ("r", first path) where it saw
     that object again, ("g", type, id, state) for a module-level object,
     ("y", type, id) for a container already on the path (a cycle), ("l",)
-    for a process-local tensor and ("x", type, id) for any other leaf. ``objects`` holds the values themselves
-    (only with ``keep_objects``). ``tensors`` holds every place that holds a
-    tensor, registered or not, and ``homes`` the first such place of each
-    tensor, where its own attributes were walked; ``local`` every place of a
-    process-local tensor (process_local_fields), which is in neither. ``registries`` holds every
-    module's parameters and buffers in registration order, by the module's
-    first name: (name, "p" or "b", tensor or None, persistent).
+    for a process-local tensor and ("x", type, id) for any other leaf.
+
+    ``objects`` holds live values. ``tensors`` records every tensor path and
+    ``homes`` its first path. ``local`` tracks process-local tensors separately.
+    ``modules`` retains aliases; ``registries`` records parameters and buffers
+    once per module, in registration order.
     """
 
-    modules: List[Tuple[str, nn.Module]] = []
+    modules: Dict[str, nn.Module] = {}
+    module_names: Dict[int, str] = {}
     registries: List[Tuple[str, List[tuple]]] = []
     values: Dict[tuple, tuple] = {}
     objects: Dict[tuple, Any] = {}
+    first_paths: Dict[int, tuple] = {}
     tensors: Dict[tuple, torch.Tensor] = {}
     homes: Dict[int, tuple] = {}
     local: Dict[tuple, torch.Tensor] = {}
-    boundaries: Dict[tuple, Any] = {}
+    boundaries: List[tuple] = []
     problems: List[str] = []
 
+    def unique_modules(self):
+        for name in self.module_names.values():
+            yield name, self.modules[name]
 
-def walk_model(
-    model: nn.Module,
-    *,
-    module_level: Optional[ModuleLevel] = None,
-    boundaries: Optional[Set[tuple]] = None,
-    keep_objects: bool = False,
-) -> Walk:
-    """Walk ``model``. An owner passes ``module_level``; a reader passes the
-    ``boundaries`` (paths) at which the owner's walk stopped instead, so that
-    both stop at the same places."""
-    walk = Walk()
-    walk.modules = list(model.named_modules(remove_duplicate=False))
-    module_names: Dict[int, str] = {}
-    for name, module in walk.modules:
-        module_names.setdefault(id(module), name)
-    first_path: Dict[int, tuple] = {}
-    on_path: Set[int] = set()
-    states: Dict[int, tuple] = {}
-    declared: Dict[type, frozenset] = {}
-    nodes = 0
 
-    def local_of(kind: type) -> frozenset:
-        if kind not in declared:
-            declared[kind] = process_local_fields(kind)
-        return declared[kind]
+def _named_modules(model: nn.Module) -> Dict[str, nn.Module]:
+    modules = {}
+    for name, module in model.named_modules(remove_duplicate=False):
+        if name in modules:
+            raise SnapshotError("ambiguous model", [f"duplicate module path: {name}"])
+        modules[name] = module
+    return modules
 
-    def global_value(path: tuple, value: Any) -> None:
-        # Only an owner compares the state; a reader just stops here.
-        if id(value) not in states:
-            states[id(value)] = () if module_level is None else _global_state(value)
-        walk.values[path] = ("g", type(value), id(value), states[id(value)])
-        walk.boundaries[path] = value
 
-    def visit(path: tuple, value: Any, depth: int) -> None:
-        nonlocal nodes
-        nodes += 1
-        if nodes > MAX_NODES:
-            if nodes == MAX_NODES + 1:
-                walk.problems.append(f"{path_str(path)}: more than {MAX_NODES} values")
-            return
-        if keep_objects:
-            walk.objects[path] = value
+def walk_model(model: nn.Module, *, module_level: ModuleLevel) -> Walk:
+    walk = Walk(modules=_named_modules(model))
+    visitor = ExportVisitor(walk=walk, module_level=module_level)
+    walker = ModelWalker(visitor)
+    # Registrations own tensor homes even when an attribute reaches a tensor first.
+    for name, module in walk.modules.items():
+        if id(module) not in walk.module_names:
+            walk.module_names[id(module)] = name
+            visitor.register(name, module, walker.local_fields(type(module), (name,)))
+    for path in list(walk.homes.values()):
+        walker.fields(walk.tensors[path], path, 0)
+    for name, module in walk.unique_modules():
+        walker.fields(module, (name,), -1)
+    return walk
+
+
+class ExportVisitor:
+    handlers = COMMON_HANDLERS
+    strict_fields = False
+    revisit_containers = True
+
+    def __init__(self, walk: Walk, module_level: ModuleLevel):
+        self.walk = walk
+        self.module_level = module_level
+        self.global_states = {}
+        self.nodes = 0
+
+    def register(self, name, module, local):
+        walk = self.walk
+        registry = []
+        for kind, store in (("p", module._parameters), ("b", module._buffers)):
+            for key, tensor in store.items():
+                persistent = key not in module._non_persistent_buffers_set
+                registry.append((key, kind, tensor, persistent))
+                if tensor is None:
+                    continue
+                path = (name, ("p", key))
+                if key in local:
+                    walk.problems.append(
+                        f"{path_str(path)}: declared process-local, but registered"
+                    )
+                walk.values[path] = ("t",)
+                walk.objects[path] = walk.tensors[path] = tensor
+                walk.homes.setdefault(id(tensor), path)
+        walk.registries.append((name, registry))
+
+    def enter(self, value, path, depth, handler, scratch):
+        walk = self.walk
         kind = type(value)
-        # Immutable values (atoms, tuples such as (), frozensets) are shared
-        # freely and cannot be changed in place: never module-level objects.
-        is_global = not issubclass(kind, _ATOMS + (tuple, frozenset)) and (
-            (boundaries is not None and path in boundaries)
-            or (module_level is not None and value in module_level)
-        )
-        if is_global and kind is set:  # data, but shared
-            global_value(path, value)
-        elif is_data_leaf(value):
+        if scratch and issubclass(kind, torch.Tensor):
+            walk.values[path] = ("l",)
+            walk.local[path] = value
+            return None
+        self.nodes += 1
+        if self.nodes > MAX_NODES:
+            if self.nodes == MAX_NODES + 1:
+                walk.problems.append(f"{path_str(path)}: more than {MAX_NODES} values")
+            return None
+        walk.objects[path] = value
+        if kind is set and value in self.module_level:
+            self._global(path, value)
+        elif handler is ATOM or is_data_leaf(value):
             walk.values[path] = ("v", leaf_key(value))
         elif issubclass(kind, torch.Tensor):
-            walk.values[path] = ("t",)
-            walk.tensors[path] = value
-            if id(value) not in walk.homes:
-                walk.homes[id(value)] = path
-                children(path, list(vars_of(value).items()), "a", depth)
-        elif issubclass(kind, nn.Module) and id(value) in module_names:
-            walk.values[path] = ("m", module_names[id(value)])
+            return ModelWalker.tensor
+        elif issubclass(kind, nn.Module) and id(value) in walk.module_names:
+            walk.values[path] = ("m", walk.module_names[id(value)])
         elif depth >= MAX_DEPTH:
             walk.problems.append(f"{path_str(path)}: deeper than {MAX_DEPTH}")
         elif issubclass(kind, _OPAQUE):
             walk.values[path] = ("x", kind, id(value))
-        elif is_global:
-            global_value(path, value)
-        elif issubclass(kind, (tuple, list, dict)):
-            if id(value) in on_path:
-                walk.values[path] = ("y", kind, id(value))
-                return
-            items = items_of(value)
-            shape = tuple(k for k, _ in items) if issubclass(kind, dict) else len(items)
-            if issubclass(kind, defaultdict):
-                shape = (shape, value.default_factory)
-            walk.values[path] = ("c", kind, id(value), shape)
-            on_path.add(id(value))
-            try:
-                children(path, items, "k" if issubclass(kind, dict) else "i", depth)
-            finally:
-                on_path.discard(id(value))
-        elif id(value) in first_path:
-            walk.values[path] = ("r", first_path[id(value)])
-        elif _has_dict(value):
-            first_path[id(value)] = path
-            walk.values[path] = ("o", kind, id(value))
-            children(path, list(vars_of(value).items()), "a", depth, local_of(kind))
+        elif (
+            not issubclass(kind, ATOM_TYPES + (tuple, frozenset))
+            and value in self.module_level
+        ):
+            self._global(path, value)
+        elif _stateful_tuple(kind):
+            walk.problems.append(
+                f"{path_str(path)}: a {kind.__module__}.{kind.__qualname__} with __dict__"
+            )
+        elif handler is not None:
+            return handler
+        elif issubclass(kind, (list, tuple)):
+            return ModelWalker.sequence
+        elif issubclass(kind, dict):
+            return ModelWalker.mapping
         else:
-            walk.values[path] = ("x", kind, id(value))
+            return ModelWalker.fields
+        return None
 
-    def children(path, items, step, depth, local=frozenset()):
-        for key, item in items:
-            if key in local and issubclass(type(item), torch.Tensor):
-                walk.values[path + ((step, key),)] = ("l",)
-                walk.local[path + ((step, key),)] = item
-            else:
-                visit(path + ((step, key),), item, depth + 1)
+    def tensor(self, obj, path):
+        walk = self.walk
+        walk.values[path] = ("t",)
+        walk.tensors[path] = obj
+        if id(obj) in walk.homes:
+            return False
+        walk.homes[id(obj)] = path
+        return True
 
-    # Every registration first, so that a registered tensor's home (where its
-    # own attributes are walked) is its registered name; then their
-    # attributes; then the modules' plain attributes.
-    for path, tensor in _walk_registrations(model, walk, keep_objects):
-        if walk.homes[id(tensor)] == path:
-            children(path, list(vars_of(tensor).items()), "a", 0)
-    for name, module in model.named_modules():
-        local = local_of(type(module))
-        for kind, store in (("p", module._parameters), ("b", module._buffers)):
-            for key in sorted(local.intersection(store)):
-                if store[key] is not None:  # a reader would get the owner's bytes
-                    path = path_str((name, ("p", key)))
-                    walk.problems.append(
-                        f"{path}: declared process-local, but registered"
-                    )
-        attrs = [(k, v) for k, v in vars_of(module).items() if k not in MODULE_FIELDS]
-        children((name,), attrs, "a", -1, local)
-    return walk
+    def fields(self, obj, path, fields):
+        module = len(path) == 1
+        if module or issubclass(type(obj), torch.Tensor):
+            fields = vars_of(obj)
+        else:
+            key = id(obj)
+            if key in self.walk.first_paths:
+                self.walk.values[path] = ("r", self.walk.first_paths[key])
+                return
+            fields = _plain_fields(obj)
+            if fields is None:
+                self.walk.values[path] = ("x", type(obj), key)
+                return
+            self.walk.first_paths[key] = path
+            self.walk.values[path] = ("o", type(obj), key)
+        for name, value in fields.items():
+            if module and name in MODULE_FIELDS:
+                continue
+            yield path + (("a", name),), name, value
 
+    def cycle(self, obj, path):
+        self.walk.values[path] = ("y", type(obj), id(obj))
 
-def _walk_registrations(
-    model: nn.Module, walk: Walk, keep_objects: bool
-) -> List[Tuple[tuple, torch.Tensor]]:
-    """Record every module's registry, and every registered tensor at its
-    registered name, in ``walk``. Returns (path, tensor) of each one."""
-    registered: List[Tuple[tuple, torch.Tensor]] = []
-    for name, module in model.named_modules():
-        registry = []
-        for kind, store in (("p", module._parameters), ("b", module._buffers)):
-            for key, tensor in list(store.items()):
-                persistent = key not in module._non_persistent_buffers_set
-                registry.append((key, kind, tensor, persistent))
-                if tensor is not None:
-                    path = (name, ("p", key))
-                    walk.values[path] = ("t",)
-                    walk.tensors[path] = tensor
-                    walk.homes.setdefault(id(tensor), path)
-                    registered.append((path, tensor))
-                    if keep_objects:
-                        walk.objects[path] = tensor
-        walk.registries.append((name, registry))
-    return registered
+    def begin_sequence(self, obj, path):
+        self.walk.values[path] = ("c", type(obj), id(obj), _len(obj))
+        # Export follows physical indices even if a subclass overrides iteration.
+        if issubclass(type(obj), list):
+            return list.__iter__(obj)
+        return tuple.__iter__(obj)
+
+    def item_path(self, path, i):
+        return path + (("i", i),)
+
+    def begin_mapping(self, obj, path, items):
+        shape = tuple(k for k, _ in items)
+        if issubclass(type(obj), defaultdict):
+            shape = (shape, obj.default_factory)
+        self.walk.values[path] = ("c", type(obj), id(obj), shape)
+        return items
+
+    def mapping_path(self, walker, path, i, key, depth):
+        return path + (("k", key),)
+
+    def _global(self, path, value):
+        key = id(value)
+        if key not in self.global_states:
+            self.global_states[key] = _global_state(value)
+        self.walk.values[path] = ("g", type(value), key, self.global_states[key])
+        self.walk.boundaries.append(path)
 
 
 # ---------------------------------------------------------------------------
@@ -690,52 +705,20 @@ def make_view(
 # ---------------------------------------------------------------------------
 
 
-def storage_digests(storages: Sequence[torch.Tensor]) -> List[bytes]:
-    """BLAKE3-256 of every byte of each storage, given as uint8 tensors that
-    cover their storages. CUDA storages are hashed on their GPU, with one
-    host synchronization per device; CPU ones on the host; others are copied
-    to the host first, a piece at a time. The caller makes sure the bytes
-    are written."""
-    import blake3
-
-    digests: List[Optional[bytes]] = [None] * len(storages)
-    on_gpu: Dict[torch.device, List[int]] = {}
-    for i, storage in enumerate(storages):
-        if storage.numel() == 0:
-            digests[i] = blake3.blake3(b"").digest()
-        elif storage.device.type == "cuda":
-            on_gpu.setdefault(storage.device, []).append(i)
-        else:
-            hasher = blake3.blake3()
-            for piece in storage.split(64 << 20):
-                hasher.update(memoryview(piece.cpu().numpy()))
-            digests[i] = hasher.digest()
-    if on_gpu:
-        from sglang.kernels.selector import get_kernel
-
-        hash_batch = get_kernel("memory.gpu_tensors_blake3")
-        for indices in on_gpu.values():
-            batch = hash_batch([storages[i] for i in indices])
-            for i, digest in zip(indices, batch):
-                digests[i] = digest
-    return digests
-
-
-def structure_digest(model: nn.Module) -> Tuple[bytes, int, int]:
+def structure_digest(named_modules: Dict[str, nn.Module]) -> Tuple[bytes, int, int]:
     """(SHA-256, module names, registrations) of what construction decides:
     every module's name, class and which name it was first reached by, and
     its parameters' and buffers' names, kinds, shapes and dtypes. Plain
     values are left out: two correct processes may differ in them."""
     digest = hashlib.sha256()
     first_name: Dict[int, str] = {}
-    modules = registrations = 0
-    for name, module in model.named_modules(remove_duplicate=False):
+    registrations = 0
+    for name, module in named_modules.items():
         cls = type(module)
         shared = first_name.setdefault(id(module), name)
         digest.update(
             f"M {name} {cls.__module__}.{cls.__qualname__} {shared}\n".encode()
         )
-        modules += 1
         if shared != name:
             continue
         for kind, store in (("p", module._parameters), ("b", module._buffers)):
@@ -746,7 +729,7 @@ def structure_digest(model: nn.Module) -> Tuple[bytes, int, int]:
                     what = f"{list(tensor.shape)} {dtype_name(tensor.dtype)}"
                 digest.update(f"{kind} {key} {what}\n".encode())
                 registrations += 1
-    return digest.digest(), modules, registrations
+    return digest.digest(), len(named_modules), registrations
 
 
 # ---------------------------------------------------------------------------
@@ -754,12 +737,12 @@ def structure_digest(model: nn.Module) -> Tuple[bytes, int, int]:
 # ---------------------------------------------------------------------------
 
 
-def _lookup_enum(module_name: Any, qualname: Any) -> type:
-    """The enum class that a module this process has already imported defines
-    at ``qualname``. Reads module and class ``__dict__``s only; imports
+def _lookup(module_name: Any, qualname: Any) -> Any:
+    """What a module this process has already imported defines at
+    ``qualname``. Reads module and class ``__dict__``s only; imports
     nothing. Raises KeyError."""
     if type(module_name) is not str or type(qualname) is not str:
-        raise KeyError("an enum is named by two strings")
+        raise KeyError("a class is named by two strings")
     obj = sys.modules.get(module_name)
     if not issubclass(type(obj), types.ModuleType):
         raise KeyError(f"module {module_name} is not imported in this process")
@@ -770,9 +753,57 @@ def _lookup_enum(module_name: Any, qualname: Any) -> type:
             obj = vars(obj)[part]
         except KeyError:
             raise KeyError(f"{module_name}:{qualname} does not exist here") from None
+    return obj
+
+
+def _lookup_enum(module_name: Any, qualname: Any) -> type:
+    """The enum class that a module this process has already imported defines
+    at ``qualname``. Raises KeyError."""
+    obj = _lookup(module_name, qualname)
     if not issubclass(type(obj), enum.EnumMeta):
         raise KeyError(f"{module_name}:{qualname} is not an enum")
     return obj
+
+
+# NamedTuple subclasses that loading may rebuild, as (module, qualname): a
+# reader makes one again from its tuple items via tuple.__new__, without
+# running a custom constructor. Each was read (holds no state outside its
+# tuple items) and its model measured against a load from the checkpoint.
+REBUILDABLE_CLASSES = {
+    ("sglang.srt.models.deepseek_v4_mhc", "HcSubLayer"),
+}
+
+
+def is_named_tuple(kind: type) -> bool:
+    return issubclass(kind, tuple) and kind is not tuple
+
+
+def _stateful_tuple(kind: type) -> bool:
+    """Whether instances can carry state outside their tuple items."""
+    return is_named_tuple(kind) and _TYPE_DICT_OFFSET.__get__(kind) != 0
+
+
+def rebuildable_namedtuple(module_name: Any, qualname: Any) -> type:
+    """An allowlisted NamedTuple subclass that a module this process has
+    already imported defines. Raises KeyError."""
+    if (
+        type(module_name) is not str
+        or type(qualname) is not str
+        or (module_name, qualname) not in REBUILDABLE_CLASSES
+    ):
+        raise KeyError(f"{module_name}:{qualname} is not a class a reader makes again")
+    cls = _lookup(module_name, qualname)
+    fields = getattr(cls, "_fields", None)
+    if not (
+        isinstance(cls, type)
+        and is_named_tuple(cls)
+        and isinstance(fields, tuple)
+        and all(type(f) is str for f in fields)
+    ):
+        raise KeyError(f"{module_name}:{qualname} is not a NamedTuple class")
+    if _stateful_tuple(cls):
+        raise KeyError(f"{module_name}:{qualname} is a NamedTuple with __dict__")
+    return cls
 
 
 class EncodeContext(msgspec.Struct, kw_only=True):
@@ -780,7 +811,7 @@ class EncodeContext(msgspec.Struct, kw_only=True):
 
     ``tensor_ids``: id(tensor) -> its number in the snapshot.
     ``first_paths``: id(object) -> the first path of each object the walk
-    visited once, and of each list or dict (first_paths()); anywhere else
+    visited once, and of each retained container; anywhere else
     such an object is a reference to that path, so that aliases survive.
     ``module_names``: id(module) -> its first name in the model.
     ``device``: the model's device.
@@ -817,6 +848,8 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
 
     def enc(v, here):
         kind = type(v)
+        if _stateful_tuple(kind):
+            raise Unencodable(f"a {kind.__module__}.{kind.__qualname__} with __dict__")
         if here != path and ctx.keep is not None and ctx.keep(here, v):
             return ["keep"]
         if kind is int:
@@ -847,7 +880,7 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
                 pass
             raise Unencodable(f"a member of {kind.__qualname__}, not found by its name")
         if kind in (set, frozenset):
-            if not all(type(item) in _ATOMS for item in v):
+            if not all(type(item) in ATOM_TYPES for item in v):
                 raise Unencodable(f"a {kind.__name__} of objects")
             for item in v:
                 if type(item) is int:
@@ -866,6 +899,26 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
             if here[: len(first)] == first:
                 raise Unencodable("a container that holds itself")
             return ["ref", encode_path(first, ctx)]
+        if is_named_tuple(kind):
+            name = kind.__module__, kind.__qualname__
+            try:
+                known = rebuildable_namedtuple(*name) is kind
+            except KeyError:
+                known = False
+            if not known:
+                raise Unencodable(f"a {name[0]}.{name[1]}")
+            if id(v) in building:
+                raise Unencodable("a container that holds itself")
+            building.append(id(v))
+            try:
+                items = [
+                    enc(item, here + (("i", i),))
+                    for i, item in enumerate(tuple.__iter__(v))
+                ]
+                ctx.first_paths.setdefault(id(v), here)
+                return ["ntuple", name[0], name[1], items]
+            finally:
+                building.pop()
         if kind in (tuple, list, dict, OrderedDict, defaultdict):
             if id(v) in building:
                 raise Unencodable("a container that holds itself")
@@ -873,6 +926,8 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
             try:
                 if kind in (tuple, list):
                     items = [enc(item, here + (("i", i),)) for i, item in enumerate(v)]
+                    if kind is list:
+                        ctx.first_paths.setdefault(id(v), here)
                     return ["tuple" if kind is tuple else "list", items]
                 pairs = [
                     [encode_key(key, ctx), enc(item, here + (("k", key),))]
@@ -886,27 +941,19 @@ def encode_value(value: Any, path: tuple, ctx: EncodeContext) -> Any:
                         is not factory
                     ):
                         raise Unencodable(f"a defaultdict whose factory is {factory!r}")
+                    ctx.first_paths.setdefault(id(v), here)
                     return [
                         "ddict",
                         None if factory is None else factory.__name__,
                         pairs,
                     ]
+                ctx.first_paths.setdefault(id(v), here)
                 return ["odict" if kind is OrderedDict else "dict", pairs]
             finally:
                 building.pop()
         raise Unencodable(f"a {kind.__module__}.{kind.__qualname__}")
 
     return enc(value, path)
-
-
-def first_paths(walk: Walk) -> Dict[int, tuple]:
-    """id -> first path, of every object ``walk`` walked into and of every
-    list or dict it saw (EncodeContext.first_paths)."""
-    out: Dict[int, tuple] = {}
-    for path, desc in walk.values.items():
-        if desc[0] == "o" or (desc[0] == "c" and desc[1] in MUTABLE_CONTAINERS):
-            out.setdefault(desc[2], path)
-    return out
 
 
 MUTABLE_CONTAINERS = (list, dict, OrderedDict, defaultdict)
@@ -970,7 +1017,7 @@ def decode_value(encoded: Any, path: tuple, ctx: DecodeContext) -> Any:
 
     def dec(e, here):
         out = dec_one(e, here)
-        if type(e) is list and e[0] in ("list", "dict", "odict", "ddict"):
+        if type(e) is list and e[0] in ("list", "dict", "odict", "ddict", "ntuple"):
             made[here] = out
         return out
 
@@ -999,6 +1046,12 @@ def decode_value(encoded: Any, path: tuple, ctx: DecodeContext) -> Any:
             if target in made:
                 return made[target]
             return resolve_path(ctx.modules, target)
+        if tag == "ntuple":
+            cls = rebuildable_namedtuple(args[0], args[1])
+            items = [dec(item, here + (("i", i),)) for i, item in enumerate(args[2])]
+            if len(items) != len(cls._fields):
+                raise KeyError(f"{args[1]} has {len(cls._fields)} fields here")
+            return tuple.__new__(cls, items)
         if tag in ("tuple", "list"):
             items = [dec(item, here + (("i", i),)) for i, item in enumerate(args[0])]
             return tuple(items) if tag == "tuple" else items
@@ -1033,7 +1086,6 @@ class StorageEntry(
 
     nbytes: Count
     where: Literal["model", "cpu"]  # the model's device, or host memory
-    digest: Digest  # BLAKE3-256 of its bytes
 
 
 class TensorEntry(
@@ -1080,12 +1132,16 @@ class Place(msgspec.Struct, array_like=True, frozen=True, forbid_unknown_fields=
 
 class Local(msgspec.Struct, array_like=True, frozen=True, forbid_unknown_fields=True):
     """A process-local tensor: every attribute that holds it, and its dtype
-    and shape; a reader makes it, zeroed, on the model's device or the CPU."""
+    and shape; a reader makes it, zeroed, on the model's device or the CPU.
+    ``same_as`` is the earlier entry whose storage it shares (another tensor
+    object over the same scratch, such as ``x.detach()``): a reader makes it
+    as another tensor object over that entry's storage."""
 
     dtype: str
     shape: List[Count]
     where: Literal["model", "cpu"]
     places: List[list]
+    same_as: Optional[Count] = None
 
 
 class Structure(
@@ -1186,6 +1242,15 @@ def validate_manifest(m: Manifest) -> None:
             entry.dtype in _DTYPES and len(entry.shape) <= MAX_DEPTH and entry.places
         ):
             problems.append(f"local[{i}]")
+        if entry.same_as is not None:
+            first = m.local[entry.same_as] if entry.same_as < i else None
+            kind = (entry.dtype, entry.shape, entry.where)
+            if (
+                first is None
+                or first.same_as is not None
+                or (first.dtype, first.shape, first.where) != kind
+            ):
+                problems.append(f"local[{i}]: same_as")
         for place in entry.places:
             path = repr(place)
             if path in paths or not (_valid_path(place) and place[1]):
@@ -1274,7 +1339,7 @@ def _valid_key(e: Any, depth: int) -> bool:
 _TAGS = {
     "keep": 0, "dtype": 1, "device": 1, "size": 1, "enum": 3, "set": 1,
     "fset": 1, "tensor": 1, "module": 1, "ref": 1, "tuple": 1, "list": 1,
-    "dict": 1, "odict": 1, "ddict": 2,
+    "dict": 1, "odict": 1, "ddict": 2, "ntuple": 3,
 }  # fmt: skip
 
 
@@ -1302,13 +1367,20 @@ def _valid_encoding(e: Any, n_tensors: int, depth: int) -> bool:
     if tag == "enum":
         return all(type(a) is str for a in args)
     if tag in ("set", "fset"):
-        return type(args[0]) is list and all(type(v) in _ATOMS for v in args[0])
+        return type(args[0]) is list and all(type(v) in ATOM_TYPES for v in args[0])
     if tag == "tensor":
         return _is_int(args[0]) and args[0] < n_tensors
     if tag == "module":
         return type(args[0]) is str
     if tag == "ref":
         return _valid_path(args[0], depth + 1)
+    if tag == "ntuple":
+        return (
+            type(args[0]) is str
+            and type(args[1]) is str
+            and type(args[2]) is list
+            and all(_valid_encoding(v, n_tensors, depth + 1) for v in args[2])
+        )
     if tag in ("tuple", "list"):
         return type(args[0]) is list and all(
             _valid_encoding(v, n_tensors, depth + 1) for v in args[0]
