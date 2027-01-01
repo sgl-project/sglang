@@ -306,12 +306,19 @@ class BaseReasoningFormatDetector:
         think_start_text = self.think_start_token + self.think_start_self_label
 
         # If the current text is a prefix of the think token, keep buffering
-        tokens_to_check = [think_start_text, self.think_end_token]
-        if self.tool_start_token:
-            tokens_to_check.append(self.tool_start_token)
-        if any(
-            token.startswith(current_text) and token != current_text
-            for token in tokens_to_check
+        end_token = self.think_end_token
+        tool_start = self.tool_start_token
+        if (
+            (
+                think_start_text.startswith(current_text)
+                and think_start_text != current_text
+            )
+            or (end_token.startswith(current_text) and end_token != current_text)
+            or (
+                tool_start
+                and tool_start.startswith(current_text)
+                and tool_start != current_text
+            )
         ):
             return StreamingParseResult()
 
@@ -358,18 +365,23 @@ class BaseReasoningFormatDetector:
                 )
             if self.stream_reasoning:
                 # Minus any trailing slice that could be a token split across chunks.
-                holdback_tokens = [self.think_end_token]
+                holdback = self._ends_with_partial_token(
+                    current_text, self.think_end_token
+                )
                 if self.tool_start_token:
-                    holdback_tokens.append(self.tool_start_token)
+                    h = self._ends_with_partial_token(
+                        current_text, self.tool_start_token
+                    )
+                    if h > holdback:
+                        holdback = h
                 if not self.stripped_think_start:
                     # force_reasoning never saw the opening token; it can still split.
-                    holdback_tokens.append(think_start_text)
-                holdback = max(
-                    self._ends_with_partial_token(current_text, token)
-                    for token in holdback_tokens
-                )
-                self._buffer = current_text[len(current_text) - holdback :]
-                reasoning_text = current_text[: len(current_text) - holdback]
+                    h = self._ends_with_partial_token(current_text, think_start_text)
+                    if h > holdback:
+                        holdback = h
+                cut = len(current_text) - holdback
+                self._buffer = current_text[cut:]
+                reasoning_text = current_text[:cut]
                 if reasoning_text:
                     self._streamed_reasoning_tail = reasoning_text[-1]
                 return StreamingParseResult(reasoning_text=reasoning_text)
