@@ -658,7 +658,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 ranks = ThreadRanks(world_size)
                 gc.collect()
                 torch.cuda.empty_cache()
-                torch.accelerator.empty_host_cache()
+                parallel_safetensors.empty_host_cache()
                 torch.cuda.reset_peak_memory_stats()
                 torch.cuda.reset_peak_host_memory_stats()
                 # Requested bytes leave out how the allocator rounds its blocks.
@@ -773,7 +773,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
 
         with (
             tiny_sizes(num_threads=32),
-            mock.patch.object(torch.accelerator, "empty_host_cache", check_stream),
+            mock.patch.object(parallel_safetensors, "empty_host_cache", check_stream),
             mock.patch.object(parallel_safetensors.StreamReader, "_read", delayed_read),
         ):
             # more threads than the allocated tensors have chunks
@@ -801,7 +801,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
         for direct_io in ("always", "never"):
             with self.subTest(direct_io=direct_io):
                 gc.collect()
-                torch.accelerator.empty_host_cache()
+                parallel_safetensors.empty_host_cache()
                 pinned = torch.cuda.host_memory_stats()["allocated_bytes.current"]
                 gc.disable()
                 try:

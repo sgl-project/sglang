@@ -506,6 +506,14 @@ def split_targets(
         yield from zip(cuts, counts, target.view(source.dtype).split(counts))
 
 
+def empty_host_cache() -> None:
+    # torch.accelerator has this function since torch 2.12.
+    if hasattr(torch.accelerator, "empty_host_cache"):
+        torch.accelerator.empty_host_cache()
+    else:
+        torch._C._host_emptyCache()
+
+
 class StreamReader:
     """Threads that read byte ranges of files and copy them to the GPU.
 
@@ -647,7 +655,7 @@ class StreamReader:
             # The frames of a failed thread hold its pinned chunk.
             traceback.clear_frames(error.__traceback__)
         # The pinned buffers would otherwise stay allocated for the life of the server.
-        torch.accelerator.empty_host_cache()
+        empty_host_cache()
 
 
 class StreamDestinations:
