@@ -240,6 +240,13 @@ class TestTentTransferEngine(CustomTestCase):
             {"enable": True, "closest_tier_only": False},
         )
 
+    def test_checked_registration_registers_and_deregisters_the_region(self):
+        """PD TP-up gather scratch registers through try_register on every engine."""
+        engine, _ = self._engine()
+        self.assertTrue(engine.try_register(0x1000, 64))
+        self.assertEqual(engine.batch_deregister([0x1000]), 0)
+        self.assertEqual(engine.engine.unregistered, [([0x1000], [64])])
+
     def test_failed_transfer_closes_segment_only_after_last_user(self):
         """A failed layer must not close the handle other layers still write through."""
         engine, _ = self._engine()

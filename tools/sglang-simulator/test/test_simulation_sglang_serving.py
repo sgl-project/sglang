@@ -29,6 +29,7 @@ class SGLangServingRunner:
         *,
         engine_args=("--disable-overlap-schedule",),
         nnodes=1,
+        module: str = "sglang_simulator.simulation.sglang.launch_server",
     ):
         from sglang.srt.utils.network import (
             get_free_port,
@@ -50,7 +51,7 @@ class SGLangServingRunner:
         cmd = [
             sys.executable,
             "-m",
-            "sglang_simulator.simulation.sglang.launch_server",
+            module,
             "--model-path",
             str(ASSETS / "qwen3-8b"),
             "--sim-config-path",
@@ -240,6 +241,32 @@ def test_blocking_attention_dp_benchmark(tmp_path, monkeypatch):
     assert_decode_metrics(metrics)
 
 
+def test_offline_serving_accepts_native_gpu_execution_flags(tmp_path):
+    runner = SGLangServingRunner(
+        REPLAY_CONFIG,
+        tmp_path,
+        mode="offline",
+        module="sglang_simulator",
+        engine_args=(
+            "--disable-overlap-schedule",
+            "--attention-backend",
+            "fa3",
+            "--sampling-backend",
+            "flashinfer",
+            "--kv-cache-dtype",
+            "fp8_e4m3",
+            "--moe-runner-backend",
+            "triton",
+        ),
+    )
+    try:
+        metrics = runner.benchmark(tmp_path / "benchmark.json")
+    finally:
+        runner.shutdown()
+
+    assert_decode_metrics(metrics)
+
+
 def test_launch_server_rejects_legacy_scheduler_cp(tmp_path, monkeypatch):
     monkeypatch.delenv("SGLANG_SIMULATOR_CONFIG_PATH", raising=False)
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
@@ -354,10 +381,10 @@ def test_launch_server_and_usercustomize_autodetect_sglang_cpu(
             id="multinode-tp",
         ),
         pytest.param(
-            {"tp_size": 4, "dcp_size": 2},
+            {"tp_size": 4, "attn_cp_size": 2, "moe_dp_size": 2},
             NotImplementedError,
-            "--dcp-size=2",
-            id="tp4-dcp",
+            "--moe-dp-size=2",
+            id="tp4-moe-dp",
         ),
     ],
 )

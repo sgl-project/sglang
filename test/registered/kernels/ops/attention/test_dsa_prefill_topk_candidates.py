@@ -1,5 +1,5 @@
 """Correctness tests for the prefill DSA candidate top-k (``dsa/litetopk_prefill/topk_candidates_fp32.cuh``
-and ``dsa/litetopk_prefill/topk_candidates_bf16.cuh``, both behind ``topk_candidates``).
+and ``dsa/litetopk_prefill/topk_candidates_bf16.cuh``).
 
 Rows are synthetic candidate slabs: a long score row, a threshold T taken as the
 fp16 floor of the (1 + alpha) k-th largest score, the candidates ``>= T`` in key
@@ -16,7 +16,8 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.litetopk_prefill.topk_candidates import (
     TOPK_CANDIDATES_CAP,
-    topk_candidates,
+    topk_candidates_bf16,
+    topk_candidates_fp32,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -101,7 +102,7 @@ def run_all(scores, indices, count, thr, k, with_offsets=True):
         else None
     )
     out = torch.full((R, k), -7, dtype=torch.int32, device="cuda")
-    topk_candidates(scores, indices, count, thr, out, out_offsets=off)
+    topk_candidates_fp32(scores, indices, count, thr, out, out_offsets=off)
     torch.cuda.synchronize()
     if off is not None:
         out = torch.where(out >= 0, out - off[:, None], out)
@@ -131,7 +132,7 @@ def run_bf16(scores, indices, count, thr, k, with_offsets=True):
         else None
     )
     out = torch.full((R, k), -7, dtype=torch.int32, device="cuda")
-    topk_candidates(sb, indices, count, tb, out, out_offsets=off)
+    topk_candidates_bf16(sb, indices, count, tb, out, out_offsets=off)
     torch.cuda.synchronize()
     if off is not None:
         out = torch.where(out >= 0, out - off[:, None], out)
@@ -199,6 +200,156 @@ def test_ties(k):
     thr[3] = s.min().half().float()
     run_all(scores, indices, count, thr, k)
     run_bf16(scores, indices, count, thr, k)
+
+
+@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+@pytest.mark.parametrize("k", [512, 2048])
+def test_wide_ties(k, dtype):
+    """Wide rank-k bins must yield k valid indices without dropping higher scores beyond the first 256 entries."""
+    _requires_sm100()
+    run = run_all if dtype == "fp32" else run_bf16
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    cap = TOPK_CANDIDATES_CAP
+
+    def copy_kth(s):
+        order = s.argsort(descending=True)
+        s[order[k - 400 : k + 1200]] = s[order[k - 1]].item()
+
+    scores, indices, count, thr = make_rows(4, k, [cap, 9000, 3000, 8192], gen)
+    scores[0] = 0.0
+    thr[0] = 0.0
+    copy_kth(scores[1, :9000])
+    # k - 100 scores above, then 1000 zeros of both signs, the rest below
+    s = scores[2, :3000]
+    s[: k - 100] = 5.0
+    s[k - 100 : k + 900] = 0.0
+    s[k - 100 : k + 900 : 2] = -0.0
+    thr[2] = s.min().half().float()
+    # 4096 zeros arrive first, then k - 100 scores above and 200 of a higher value in the zeros' bin
+    # (one fp16-code bin of score - T for fp32, one log bin for bf16)
+    s = scores[3, :8192]
+    late = 4096 + (k - 100)
+    s[:4096] = 0.0
+    s[4096:late] = 5.0
+    s[late : late + 200] = 2.0**-8 if dtype == "fp32" else 2.0**-7
+    s[late + 200 :] = -0.5
+    thr[3] = -1.0
+    run(scores, indices, count, thr, k)
+    # T = -inf rows (short rows keep every key)
+    scores, indices, count, thr = make_rows(2, k, [cap, 5000], gen, thr_mode="neg_inf")
+    scores[0] = -3.0
+    copy_kth(scores[1, :5000])
+    run(scores, indices, count, thr, k)
+
+
+def test_fp32_deterministic_and_exact_fallback():
+    _requires_sm100()
+    import deep_gemm
+
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp8_indexer_exact_topk
+    from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer_exact_fallback import (
+        fp8_indexer_exact_fallback,
+    )
+
+    k = 2048
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    counts = [k // 2, 9000, 3000]
+    scores, indices, count, thr = make_rows(3, k, counts, gen)
+    s1 = scores[1, :9000]
+    s1[s1.argsort(descending=True)[k - 450 : k + 450]] = s1.sort(
+        descending=True
+    ).values[k - 1]
+    thr[1] = s1.min().half().float()
+    s2 = scores[2, :3000]
+    s2[: k - 80], s2[k - 80 : k + 80], s2[k - 80 : k + 80 : 2] = 5.0, 0.0, -0.0
+    thr[2] = s2.min().half().float()
+
+    off = torch.arange(3, dtype=torch.int32, device="cuda") * 100
+    ref = torch.empty((3, k), dtype=torch.int32, device="cuda")
+    ov = torch.zeros(3, dtype=torch.int32, device="cuda")
+    bad_r, bad_c = (
+        torch.empty(3, dtype=torch.int32, device="cuda"),
+        torch.zeros(1, dtype=torch.int32, device="cuda"),
+    )
+    topk_candidates_fp32(
+        scores,
+        indices,
+        count,
+        thr,
+        ref,
+        out_offsets=off,
+        overflow=ov,
+        bad_rows=bad_r,
+        bad_count=bad_c,
+    )
+    assert int(bad_c.item()) == 0 and int(ov.sum().item()) == 0
+    check(scores, indices, count, k, torch.where(ref >= 0, ref - off[:, None], ref))
+
+    perm_s, perm_i = scores.clone(), indices.clone()
+    for r, n in enumerate(counts):
+        p = torch.randperm(n, device="cuda", generator=gen)
+        perm_s[r, :n], perm_i[r, :n] = scores[r, :n][p], indices[r, :n][p]
+    out_p = torch.empty_like(ref)
+    topk_candidates_fp32(
+        perm_s, perm_i, count, thr, out_p, out_offsets=off, deterministic=True
+    )
+    assert torch.equal(out_p, ref)
+
+    torch.manual_seed(114)
+    rows, keys = 8, 32768
+    q = (torch.randn(rows, 32, 128, dtype=torch.bfloat16, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    w = torch.randn(rows, 32, dtype=torch.float32, device="cuda").abs() + 0.05
+    kv = (torch.randn(keys, 128, dtype=torch.bfloat16, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    kv_s = (
+        torch.rand(keys, dtype=torch.float32, device="cuda") * 0.5 + 0.5
+    ).contiguous()
+    ks = torch.tensor([0] * 6 + [4096, 4096], dtype=torch.int32, device="cuda")
+    ke = torch.linspace(1024, keys, rows, dtype=torch.int32, device="cuda")
+
+    out1, ov1, any1 = fp8_indexer_exact_topk(q, w, kv, kv_s, ks, ke, k)
+    assert int(any1.item()) == 0 and int(ov1.sum().item()) == 0
+    ref_l = deep_gemm.fp8_mqa_logits(q, (kv, kv_s), w, ks, ke, clean_logits=False)
+    for r in range(rows):
+        s_r, e_r = int(ks[r].item()), int(ke[r].item())
+        vn = min(k, e_r - s_r)
+        got = out1[r, :vn]
+        assert (got >= 0).all() and (out1[r, vn:] == -1).all()
+        got_v = ref_l[r, s_r + got.long()].sort(descending=True).values
+        ref_v = torch.topk(ref_l[r, s_r:e_r], vn).values.sort(descending=True).values
+        torch.testing.assert_close(got_v, ref_v, rtol=1e-5, atol=1e-5)
+
+    ke4 = torch.full((4,), keys, dtype=torch.int32, device="cuda")
+    out_c, _, bc = fp8_indexer_exact_topk(
+        torch.zeros_like(q[:4]), w[:4], kv, kv_s, ks[:4], ke4, k
+    )
+    assert int(bc.item()) == 4 and torch.equal(
+        out_c, torch.arange(k, dtype=torch.int32, device="cuda").expand(4, k)
+    )
+    kv_nan = kv_s.clone()
+    kv_nan[1234] = float("nan")
+    out_n, _, bn = fp8_indexer_exact_topk(q[:4], w[:4], kv, kv_nan, ks[:4], ke4, k)
+    assert int(bn.item()) == 4 and not (out_n == 1234).any()
+
+    br = torch.arange(6, dtype=torch.int32, device="cuda")
+    c6, c4 = (
+        torch.tensor([6], dtype=torch.int32, device="cuda"),
+        torch.tensor([4], dtype=torch.int32, device="cuda"),
+    )
+    out_u, out_t = (
+        torch.full((6, k), -7, dtype=torch.int32, device="cuda"),
+        torch.full((4, k), -7, dtype=torch.int32, device="cuda"),
+    )
+    fp8_indexer_exact_fallback(
+        q[:6], w[:6], kv, kv_s, ks[:6], ke[:6], br, c6, out_u, max_slots=4
+    )
+    fp8_indexer_exact_fallback(
+        q[:4], w[:4], kv, kv_s, ks[:4], ke[:4], br[:4], c4, out_t, max_slots=0
+    )
+    assert torch.equal(out_u[:4], out_t)
 
 
 if __name__ == "__main__":

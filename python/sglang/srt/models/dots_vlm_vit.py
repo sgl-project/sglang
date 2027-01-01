@@ -8,6 +8,7 @@ import torch.utils.checkpoint
 from torch.nn import LayerNorm
 from transformers.modeling_utils import PreTrainedModel
 
+from sglang.media_input.vision_grid import vision_position_ids
 from sglang.srt.configs.dots_vlm import DotsVisionConfig
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -268,35 +269,8 @@ class DotsVisionTransformer(PreTrainedModel):
     def device(self) -> torch.device:
         return self.blocks[0].mlp.fc2.weight.device
 
-    def get_pos_ids_by_grid(self, grid_thw):
-        pos_ids = []
-        for t, h, w in grid_thw:
-            hpos_ids = torch.arange(h).unsqueeze(1).expand(-1, w)
-            hpos_ids = hpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            hpos_ids = hpos_ids.permute(0, 2, 1, 3)
-            hpos_ids = hpos_ids.flatten()
-
-            wpos_ids = torch.arange(w).unsqueeze(0).expand(h, -1)
-            wpos_ids = wpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            wpos_ids = wpos_ids.permute(0, 2, 1, 3)
-            wpos_ids = wpos_ids.flatten()
-            pos_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
-
-        return pos_ids
-
     def rot_pos_emb(self, grid_thw):
-        pos_ids = self.get_pos_ids_by_grid(grid_thw)
-        pos_ids = torch.cat(pos_ids, dim=0)
+        pos_ids = vision_position_ids(grid_thw, self.spatial_merge_size)
         max_grid_size = grid_thw[:, 1:].max()
         rotary_pos_emb_full = self.rotary_pos_emb(max_grid_size)
         rotary_pos_emb = rotary_pos_emb_full[pos_ids].flatten(1)

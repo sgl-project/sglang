@@ -20,7 +20,10 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqOutput, ProfileReqType
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.step_span_utils import set_detailed_annotations_enabled
+from sglang.srt.model_executor.step_span_utils import (
+    emit_staged_seq_lens,
+    set_detailed_annotations_enabled,
+)
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.srt.observability.roctx_profiler import (
@@ -65,6 +68,10 @@ class SchedulerProfilerManager:
 
     def __post_init__(self) -> None:
         self.dp_tp_cpu_group = get_dp_tp_group().cpu_group
+        # The by-stage decode window on numbered attention-DP steps: the
+        # gathered hold of the last step, and the step id the window ends on.
+        self._dp_decode_hold: Optional[tuple[int, bool]] = None
+        self._dp_decode_end_step_id: Optional[int] = None
         if envs.SGLANG_PROFILE_V2.get():
             self._profile_manager = ProfileManager(
                 cpu_group=self.dp_tp_cpu_group,
@@ -148,6 +155,8 @@ class SchedulerProfilerManager:
             return ProfileReqOutput(success=False, message=err)
 
         self.profile_by_stage = profile_by_stage
+        # A window stopped early must not hold this rank out of the next start.
+        self._dp_decode_end_step_id = None
         self.merge_profiles = merge_profiles
 
         self.torch_profiler_output_dir = Path(output_dir).expanduser()
@@ -451,6 +460,7 @@ class SchedulerProfilerManager:
             if _is_npu:
                 NPUTraceHandler.stop_capture(self.torch_profiler)
             else:
+                emit_staged_seq_lens(wait=True)
                 self.torch_profiler.stop()
                 # Build filename with only non-zero ranks to maintain backward compatibility
                 filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
@@ -536,12 +546,56 @@ class SchedulerProfilerManager:
             return ProfileReqOutput(success=False, message=native_stop_error)
         return ProfileReqOutput(success=True, message=f"Succeeded.{merge_message}")
 
+    def dp_decode_hold_callbacks(self) -> dict:
+        """SchedulerDPAttnAdapter callbacks that start a by-stage decode window
+        on the same attention-DP step on every rank; none under v2."""
+        if envs.SGLANG_PROFILE_V2.get():
+            return {}
+        return dict(
+            get_profiler_decode_hold=self._holds_dp_decode_start,
+            on_profiler_decode_hold=self._on_dp_decode_hold,
+        )
+
+    def _holds_dp_decode_start(self, batch: Optional[ScheduleBatch]) -> bool:
+        min_bs = envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.get()
+        if batch is None or batch.forward_mode.is_idle():
+            # An idle rank holds only when every rank must reach min_bs.
+            ready = min_bs <= 0
+        else:
+            ready = batch.forward_mode.is_decode() and batch.batch_size() >= min_bs
+        return not (self.profile_by_stage and self.profiler_decode_ct == 0 and ready)
+
+    def _on_dp_decode_hold(self, step_id: int, any_hold: bool) -> None:
+        self._dp_decode_hold = (step_id, any_hold)
+
+    def _step_dp_decode_window(self, step_id: int) -> None:
+        """Starts the decode window on the first step no rank holds, and
+        stops it num_steps numbered steps later, on every rank alike."""
+        if self._dp_decode_hold is None or self._dp_decode_hold[0] != step_id:
+            raise RuntimeError(f"no profiler hold gathered for DP step {step_id}")
+        if self._dp_decode_end_step_id is not None:
+            if step_id >= self._dp_decode_end_step_id:
+                self._dp_decode_end_step_id = None
+                if self.profile_in_progress:
+                    self._stop_profile(stage=ForwardMode.DECODE)
+        elif self.profiler_decode_ct == 0 and not self._dp_decode_hold[1]:
+            if self.profile_in_progress:
+                # force trace flush (a prefill capture must not absorb decode steps)
+                self._stop_profile(stage=ForwardMode.EXTEND)
+            self.profiler_decode_ct = 1
+            self._dp_decode_end_step_id = step_id + self.profiler_target_decode_ct
+            self._start_profile(ForwardMode.DECODE)
+            # Every rank starts before any launches a captured step.
+            torch.distributed.barrier(get_parallel().tp_group.cpu_group)
+
     def _profile_batch_predicate(self, batch: ScheduleBatch):
         if envs.SGLANG_PROFILE_V2.get():
             self._profile_manager.step(forward_mode=batch.forward_mode)
             return
 
         if self.profile_by_stage:
+            if batch.dp_step_id is not None:
+                self._step_dp_decode_window(batch.dp_step_id)
             if batch.forward_mode.is_prefill():
                 if self.profiler_prefill_ct == 0:
                     self._start_profile(batch.forward_mode)
@@ -550,6 +604,8 @@ class SchedulerProfilerManager:
                     if self.profile_in_progress:
                         self._stop_profile(stage=ForwardMode.EXTEND)
             elif batch.forward_mode.is_decode():
+                if batch.dp_step_id is not None:
+                    return  # _step_dp_decode_window runs the window
                 if self.profiler_decode_ct == 0:
                     if self.profile_in_progress:
                         # force trace flush (a prefill capture must not absorb decode steps)

@@ -1,7 +1,6 @@
 """FOPE coefficient loading follows the destination attention partition."""
 
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,34 +14,15 @@ from sglang.srt.models.interns1pro import (
 from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.parallel_groups import parallel_scope, publish, rank_size
+from sglang.test.parallel_groups import (
+    loading_scope,
+    parallel_scope,
+    publish,
+    rank_size,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-small")
-
-
-def loading_scope(changed):
-    if not changed:
-        return nullcontext()
-    return parallel_scope(
-        tp_size=1,
-        tp_rank=0,
-        tp_group=None,
-        attn_tp_size=1,
-        attn_tp_rank=0,
-        attn_tp_group=None,
-        attn_dp_size=1,
-        attn_dp_rank=0,
-        attn_cp_size=1,
-        attn_cp_rank=0,
-        moe_tp_size=1,
-        moe_tp_rank=0,
-        moe_ep_size=1,
-        moe_ep_rank=0,
-        moe_ep_group=None,
-        moe_dp_size=1,
-        moe_dp_rank=0,
-    )
 
 
 def build_model(kv_heads, head_dim=16):
@@ -50,7 +30,9 @@ def build_model(kv_heads, head_dim=16):
         InternS1ProForConditionalGeneration
     )
     torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(num_experts=0)
+    model.config = SimpleNamespace(
+        num_experts=0, encoder_only=False, language_only=False
+    )
     with torch.device("cuda"):
         attention = InternS1ProTextAttention(
             128,

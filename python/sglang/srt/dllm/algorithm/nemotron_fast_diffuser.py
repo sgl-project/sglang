@@ -139,6 +139,7 @@ def _exact_log_f64(x: float) -> float:
 class NemotronFastDiffuser(DllmAlgorithm):
     supported_architectures = ("NemotronLabsDiffusionModel",)
     requires_separate_context_encoding = True
+    min_block_size = 2
     required_attention_backend = "flashinfer"
     supported_attention_backends = ("flashinfer", "fa4")
     STREAMING_SESSION_UNSUPPORTED_MSG = (
@@ -292,12 +293,7 @@ class NemotronFastDiffuser(DllmAlgorithm):
             or self.mask_id < 0
         ):
             raise ValueError("NemotronFastDiffuser mask_id must be an integer >= 0")
-        if (
-            isinstance(self.block_size, bool)
-            or not isinstance(self.block_size, int)
-            or self.block_size < 2
-        ):
-            raise ValueError("NemotronFastDiffuser block_size must be an integer >= 2")
+        self.validate_block_size(self.block_size)
 
     def run(self, model_runner, forward_batch, algo_states=None):
         if not forward_batch.forward_mode.is_dllm_extend():

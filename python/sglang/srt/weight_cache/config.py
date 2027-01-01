@@ -7,9 +7,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.model_config import is_multimodal_model
 from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.environ import envs
 from sglang.srt.layers import dp_attention
@@ -36,6 +37,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_spec,
+    should_skip_vision_tower,
 )
 
 from .protocol import (
@@ -160,16 +162,28 @@ def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
     return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
 
 
-def _model_class(model_config: ModelConfig) -> str:
+def _resolve_model_cls(model_config: ModelConfig):
     """The class get_model_architecture builds the model from.
 
     It can import a model's remote code; the loader does the same when it builds
     the model.
     """
     if not model_config.hf_config.architectures:
-        return ""
+        return None
     model_cls, _ = get_model_architecture(model_config)
-    return f"{model_cls.__module__}.{model_cls.__qualname__}"
+    return model_cls
+
+
+def _skips_vision_tower(model_config: ModelConfig, model_cls) -> bool:
+    if model_cls is None or not getattr(model_cls, "vision_weight_prefixes", ()):
+        return False
+    architectures = model_config.hf_config.architectures
+    if not (
+        model_config.is_multimodal
+        or (architectures and is_multimodal_model(architectures))
+    ):
+        return False
+    return should_skip_vision_tower(model_config.hf_config)
 
 
 def _expert_placement() -> str:
@@ -187,6 +201,12 @@ def _expert_placement() -> str:
     digest = hashlib.sha256(repr(tuple(placement.shape)).encode())
     digest.update(placement.contiguous().numpy().tobytes())
     return digest.hexdigest()
+
+
+def check_export_placement(spec: LoadSpec) -> None:
+    """Only publish rows that still match the expert placement agreed before loading."""
+    if _expert_placement() != spec.expert_placement:
+        raise RuntimeError("Expert placement changed during weight loading")
 
 
 def build_load_spec(
@@ -227,15 +247,21 @@ def build_load_spec(
             else "row_major"
         )
 
+    model_cls = _resolve_model_cls(model_config)
+    model_class = (
+        "" if model_cls is None else f"{model_cls.__module__}.{model_cls.__qualname__}"
+    )
+
     return LoadSpec(
         # Model config.
         checkpoint_id=checkpoint_id,
         model_arch=architectures[0] if architectures else "",
-        model_class=_model_class(model_config),
+        model_class=model_class,
         hf_config_hash=_hf_config_hash(model_config.hf_config),
         dtype=str(model_config.dtype),
         role="draft" if model_config.is_draft_model else "target",
         draft_model_idx=draft_model_idx,
+        skip_vision_tower=_skips_vision_tower(model_config, model_cls),
         # Quantization config.
         quant_method=quant_method,
         quant_config_hash=hash_quant_config(quant_config),
@@ -285,14 +311,11 @@ def build_load_spec(
     )
 
 
-# Quantization methods a snapshot may carry. Add one only with its raw-load
-# parity record (roadmap E2).
-_SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
-
-# Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
-# support record: a model may write its weights during inference, or hold state
-# that a snapshot does not carry.
-_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset()
+# Opt in exact implementations only after checkpoint and snapshot parity tests.
+SNAPSHOT_MODELS: dict[str, Literal["dense", "moe"]] = {
+    "sglang.srt.models.qwen3.Qwen3ForCausalLM": "dense",
+    "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM": "moe",
+}
 
 # Formats an owner may publish from: DefaultModelLoader reading the checkpoint
 # files that LoadSpec.checkpoint_id and weight_files name, unchanged. Every other
@@ -376,14 +399,63 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
         return reason
     if spec.role == "draft":
         return "a draft loads raw: LoadSpec records the target's MoE backends"
-    if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
+    if spec.model_class not in SNAPSHOT_MODELS:
         return f"no snapshot support record for model class {spec.model_class!r}"
-    if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
+    if spec.quant_method != "":
         return f"no snapshot parity record for quantization {spec.quant_method!r}"
     for _, active, raw_reason in _raw_only_settings():
         if active:
             return raw_reason
     return None
+
+
+def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
+    """Restrict local VMM publications and readers to the verified layout."""
+    if not current_platform.is_cuda():
+        return "Local VMM snapshots require CUDA"
+    if not (
+        spec.pp_size == spec.dp_size == spec.attn_cp_size == spec.attn_dcp_size == 1
+    ):
+        return "Local VMM snapshots require TP or static EP"
+    if reason := snapshot_support(spec):
+        return reason
+    if spec.dtype not in ("torch.bfloat16", "torch.float16"):
+        return f"No VMM snapshot support for {spec.model_class} with {spec.dtype}"
+    if SNAPSHOT_MODELS[spec.model_class] == "moe":
+        return _check_static_moe(spec)
+    if spec.ep_size != 1:
+        return "Dense snapshots require TP only"
+    return None
+
+
+def _check_static_moe(spec: LoadSpec) -> str | None:
+    if (
+        spec.moe_a2a_backend != "none"
+        or spec.moe_dp_size != 1
+        or spec.attn_dp_size != 1
+    ):
+        return "MoE snapshots require the standard TP/EP dispatcher"
+    if spec.moe_runner_backend in ("auto", "triton"):
+        return None
+    if spec.moe_runner_backend != "flashinfer_trtllm":
+        return "Unsupported MoE snapshot runner"
+    # The fused router consumes one logit per physical expert and cannot
+    # remap logical IDs to a different placement.
+    if (
+        spec.dtype != "torch.bfloat16"
+        or spec.ep_num_redundant_experts
+        or spec.init_expert_location not in (None, "trivial")
+    ):
+        return "FlashInfer TRT-LLM MoE snapshots require BF16 and trivial placement"
+    return None
+
+
+def supports_vmm_snapshot(spec: LoadSpec, load_format: str) -> bool:
+    """Keep unaudited raw loaders and model layouts on named-tensor IPC."""
+    return (
+        LoadFormat(load_format) in _SNAPSHOT_CHECKPOINT_FORMATS
+        and vmm_snapshot_support(spec) is None
+    )
 
 
 def require_checkpoint_loader(
