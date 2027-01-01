@@ -475,5 +475,100 @@ def test_fused_inplace_qknorm_rope_npu_guards():
         )
 
 
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_apply_qk_norm_rope_npu_norm_type_dispatch():
+    """Verify apply_qk_norm_rope admits exact RMSNorm and rejects custom norms (e.g. ZImageRMSNorm)."""
+    from sglang.multimodal_gen.runtime.layers import layernorm
+
+    class _CustomBf16RMSNorm(torch.nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-6):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(dim))
+            self.variance_epsilon = eps
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            orig_dtype = x.dtype
+            out = x * torch.rsqrt(
+                x.pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon
+            )
+            return (out * self.weight.to(device=x.device, dtype=x.dtype)).to(orig_dtype)
+
+    dev = torch.device("npu:0")
+    q = torch.randn(1, 16, 4, 128, device=dev, dtype=torch.bfloat16)
+    k = torch.randn(1, 16, 4, 128, device=dev, dtype=torch.bfloat16)
+    cache = torch.randn(16, 128, device=dev, dtype=torch.float32)
+    pos = torch.arange(16, device=dev, dtype=torch.long)
+
+    with torch.no_grad():
+        # Exact RMSNorm with default flags dispatches to the fused NPU kernel.
+        q_norm = layernorm.RMSNorm(128, eps=1e-6).to(device=dev, dtype=torch.bfloat16)
+        k_norm = layernorm.RMSNorm(128, eps=1e-6).to(device=dev, dtype=torch.bfloat16)
+        with mock.patch.object(
+            layernorm,
+            "fused_inplace_qknorm_rope_npu",
+            wraps=layernorm.fused_inplace_qknorm_rope_npu,
+        ) as spy:
+            layernorm.apply_qk_norm_rope(
+                q.clone(),
+                k.clone(),
+                q_norm,
+                k_norm,
+                128,
+                cache,
+                is_neox=True,
+                positions=pos,
+            )
+            assert spy.call_count == 1
+
+        # Custom BF16 RMSNorm (like ZImageRMSNorm) must NOT enter the FP32-accum NPU kernel.
+        custom_q = _CustomBf16RMSNorm(128, eps=1e-6).to(
+            device=dev, dtype=torch.bfloat16
+        )
+        custom_k = _CustomBf16RMSNorm(128, eps=1e-6).to(
+            device=dev, dtype=torch.bfloat16
+        )
+        with mock.patch.object(
+            layernorm,
+            "fused_inplace_qknorm_rope_npu",
+            wraps=layernorm.fused_inplace_qknorm_rope_npu,
+        ) as spy:
+            layernorm.apply_qk_norm_rope(
+                q.clone(),
+                k.clone(),
+                custom_q,
+                custom_k,
+                128,
+                cache,
+                is_neox=True,
+                positions=pos,
+            )
+            assert spy.call_count == 0
+
+        # RMSNorm with cast_x_before_out_mul=True or variance_size_override must also fall back.
+        cast_norm = layernorm.RMSNorm(128, eps=1e-6, cast_x_before_out_mul=True).to(
+            device=dev, dtype=torch.bfloat16
+        )
+        var_norm = layernorm.RMSNorm(128, eps=1e-6, var_hidden_size=64).to(
+            device=dev, dtype=torch.bfloat16
+        )
+        for bad_q, bad_k in ((cast_norm, k_norm), (q_norm, var_norm)):
+            with mock.patch.object(
+                layernorm,
+                "fused_inplace_qknorm_rope_npu",
+                wraps=layernorm.fused_inplace_qknorm_rope_npu,
+            ) as spy:
+                layernorm.apply_qk_norm_rope(
+                    q.clone(),
+                    k.clone(),
+                    bad_q,
+                    bad_k,
+                    128,
+                    cache,
+                    is_neox=True,
+                    positions=pos,
+                )
+                assert spy.call_count == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -1368,8 +1368,6 @@ def apply_qk_norm_rope(
         )
         return q, k
 
-    q_weight = getattr(q_norm, "weight", None)
-    k_weight = getattr(k_norm, "weight", None)
     if (
         fused_enabled
         and _is_npu
@@ -1377,17 +1375,19 @@ def apply_qk_norm_rope(
         and fused_inplace_qknorm_rope_npu is not None
         and allow_inplace
         and (q_eps == k_eps)
+        and type(q_norm) is RMSNorm
+        and type(k_norm) is RMSNorm
+        and not q_norm.cast_x_before_out_mul
+        and not k_norm.cast_x_before_out_mul
+        and q_norm.variance_size_override is None
+        and k_norm.variance_size_override is None
         and q_has_supported_layout
         and k_has_supported_layout
-        and not getattr(q_norm, "cast_x_before_out_mul", False)
-        and not getattr(k_norm, "cast_x_before_out_mul", False)
-        and getattr(q_norm, "variance_size_override", None) is None
-        and getattr(k_norm, "variance_size_override", None) is None
         and can_use_fused_inplace_qknorm_rope_npu(
             q=q,
             k=k,
-            q_weight=q_weight,
-            k_weight=k_weight,
+            q_weight=q_norm.weight,
+            k_weight=k_norm.weight,
             cos_sin_cache=cos_sin_cache,
             positions=positions,
             is_neox=is_neox,
@@ -1401,8 +1401,8 @@ def apply_qk_norm_rope(
         fused_inplace_qknorm_rope_npu(
             q=q,
             k=k,
-            q_weight=q_weight,
-            k_weight=k_weight,
+            q_weight=q_norm.weight,
+            k_weight=k_norm.weight,
             cos_sin_cache=cos_sin_cache,
             positions=positions,
             is_neox=is_neox,
