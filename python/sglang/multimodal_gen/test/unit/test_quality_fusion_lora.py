@@ -48,6 +48,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import (
+    IrisLayerCache,
     IrisTransformer3DModel,
     IrisTransformerBlock,
 )
@@ -124,7 +125,7 @@ def _iris_packed_qkv():
         site,
         ("to_q", "to_k", "to_v"),
         lambda site, x: site._project_qkv(
-            x, use_packed=IRIS_FUSED_OPS.is_enabled(site)
+            x, IrisLayerCache(), use_packed=IRIS_FUSED_OPS.is_enabled(site)
         ),
     )
 

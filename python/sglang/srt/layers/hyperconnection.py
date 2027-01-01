@@ -444,12 +444,13 @@ class GatedResidual(nn.Module):
     def _sm120_boundary_mix(
         self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
     ):
-        """Fused SM120 mix for one Qwen request's rows (<= 16), applying a pending combine first;
+        """Fused SM120 mix for up to 16 rows of a Qwen model, applying a pending combine first;
         None when the operands do not fit it."""
         if not (
             self._sm120_mix_ok
             and hyper_input.ndim == 2
-            and 1 <= hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
+            and _sm120_qwen_request_rows() > 0
+            and 1 <= hyper_input.shape[0] <= 16
             and not is_batch_invariant_mode_enabled()
         ):
             return None
@@ -611,12 +612,13 @@ class GatedResidual(nn.Module):
             if fused is not None:
                 return fused
 
-        # One request's rows on SM120 Qwen (at most the kernel's 16). Past 16 rows
-        # the generic mix rounds differently, so batch-invariant mode stays on it.
+        # Qwen on SM120, up to the kernel's 16 rows. Past 16 rows the generic mix
+        # rounds differently, so batch-invariant mode stays on it.
         if (
             self._sm120_mix_ok
             and hyper_input.ndim == 2
-            and hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
+            and _sm120_qwen_request_rows() > 0
+            and hyper_input.shape[0] <= 16
             and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.gemm.hc_mix_sm120 import (

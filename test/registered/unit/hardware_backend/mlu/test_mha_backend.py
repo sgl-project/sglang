@@ -3,6 +3,7 @@
 import unittest
 from contextlib import ExitStack
 from functools import partial
+from itertools import product
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -47,13 +48,15 @@ class TestMLUMHABackend(CustomTestCase):
         context_len=128,
         *,
         page_size=16,
+        cache_dtype=torch.bfloat16,
+        input_dtype=torch.bfloat16,
         num_q_heads=8,
         is_draft_worker=False,
     ):
         pool = MLUMHATokenToKVPool(
             size=256,
             page_size=page_size,
-            dtype=torch.bfloat16,
+            dtype=cache_dtype,
             head_num=2,
             head_dim=128,
             layer_num=1,
@@ -83,11 +86,11 @@ class TestMLUMHABackend(CustomTestCase):
                 model_config=NS(context_len=context_len),
                 req_to_token_pool=NS(req_to_token=req_to_token),
                 token_to_kv_pool=pool,
-                kv_cache_dtype=torch.bfloat16,
+                kv_cache_dtype=cache_dtype,
             )
         )
         kv_lens = [21, 35]
-        k = torch.randn(sum(kv_lens), 2, 128, device="mlu", dtype=torch.bfloat16)
+        k = torch.randn(sum(kv_lens), 2, 128, device="mlu", dtype=input_dtype)
         v = torch.randn_like(k)
         loc = torch.cat(
             [
@@ -154,6 +157,8 @@ class TestMLUMHABackend(CustomTestCase):
         context_len=48,
         *,
         page_size=16,
+        cache_dtype=torch.bfloat16,
+        input_dtype=torch.bfloat16,
         num_q_heads=8,
     ):
         # Create the backend, batch, and input tensors.
@@ -163,6 +168,8 @@ class TestMLUMHABackend(CustomTestCase):
             mixed_prefill_reqs,
             context_len,
             page_size=page_size,
+            cache_dtype=cache_dtype,
+            input_dtype=input_dtype,
             num_q_heads=num_q_heads,
         )
         fixture.layer.sliding_window_size = window
@@ -216,7 +223,61 @@ class TestMLUMHABackend(CustomTestCase):
         torch.testing.assert_close(with_lse, actual, rtol=3e-2, atol=3e-2)
         self.assertEqual(lse.shape, expected_lse.shape)
         self.assertEqual(lse.dtype, torch.float32)
-        torch.testing.assert_close(lse.cpu(), expected_lse, rtol=1e-3, atol=1e-3)
+        lse_tol = 3e-2 if cache_dtype == torch.int8 else 1e-3
+        torch.testing.assert_close(lse.cpu(), expected_lse, rtol=lse_tol, atol=lse_tol)
+
+    def test_int8_paged_gqa(self):
+        cases = (
+            (ForwardMode.EXTEND, [21, 35], None),  # No cached prefixes.
+            (ForwardMode.EXTEND, [2, 3], None),  # Both requests have cached prefixes.
+            (ForwardMode.EXTEND, [21, 3], None),  # Only one request has a prefix.
+            (ForwardMode.DECODE, [1, 1], None),  # One decode token per request.
+            (ForwardMode.MIXED, [2, 1], 1),  # Cached-prefix prefill plus decode.
+        )
+        for dtype, (mode, query_lens, count) in product(
+            (torch.bfloat16, torch.float16), cases
+        ):
+            with self.subTest(dtype=dtype, mode=mode, query_lens=query_lens):
+                self._check_attention(
+                    mode,
+                    query_lens,
+                    count,
+                    cache_dtype=torch.int8,
+                    input_dtype=dtype,
+                )
+
+    def test_int8_prefill_groups_reuse_workspace(self):
+        f = self._create_fixture(ForwardMode.EXTEND, [2, 3], cache_dtype=torch.int8)
+        forward = partial(
+            f.backend.forward,
+            q=f.q,
+            layer=f.layer,
+            forward_batch=f.forward_batch,
+            return_lse=True,
+        )
+        expected, expected_lse = forward(k=f.current_k, v=f.current_v)
+
+        # Each request fits individually, but their 56 KV rows need two groups.
+        f.backend.dequant_workspace_size = 35
+        f.backend.init_forward_metadata(f.forward_batch)
+        with patch.object(
+            torch_mlu_ops,
+            "dequant_from_paged_cache",
+            wraps=torch_mlu_ops.dequant_from_paged_cache,
+        ) as dequant:
+            actual, lse = forward(k=None, v=None, save_kv_cache=False)
+
+        # Verify both calls use the same K/V buffers and keep each request intact.
+        k_buf, v_buf = f.backend.token_to_kv_pool.get_dequant_workspace()
+        self.assertEqual(dequant.call_count, 2)
+        for call, rows in zip(dequant.call_args_list, (21, 35)):
+            self.assertEqual(call.kwargs["key"].shape[0], rows)
+            self.assertEqual(call.kwargs["key"].data_ptr(), k_buf.data_ptr())
+            self.assertEqual(call.kwargs["value"].data_ptr(), v_buf.data_ptr())
+
+        # Verify that splitting at request boundaries preserves output and LSE order.
+        torch.testing.assert_close(actual, expected, atol=3e-3, rtol=1e-3)
+        torch.testing.assert_close(lse, expected_lse, atol=3e-3, rtol=1e-3)
 
     def test_chain_verify_input_across_pages(self):
         """Reordered requests must keep their verify positions and paged KV slots."""

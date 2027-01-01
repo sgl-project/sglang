@@ -31,12 +31,6 @@ REF_SIDE = 16
 REF_TOKENS = REF_SLOTS * REF_SIDE**2
 
 
-def _safe_tensor_version(tensor: torch.Tensor | None) -> int | None:
-    if tensor is None or tensor.is_inference():
-        return None
-    return tensor._version
-
-
 class ActionResidualBlock(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -102,6 +96,7 @@ class IrisLayerCache:
     values: torch.Tensor | None = None
 
     text_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+    packed_qkv: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def visible_kv(self, k, v, visible_tokens, commit):
         if self.keys is not None:
@@ -127,15 +122,8 @@ class IrisTransformerBlock(CausalWanTransformerBlock):
             prefix=kwargs.get("prefix", ""),
             quant_config=kwargs.get("quant_config"),
         )
-        self._packed_qkv_cache: tuple | None = None
 
     def _can_pack_qkv(self, x: torch.Tensor) -> bool:
-        if (
-            not x.is_cuda
-            or x.dtype not in (torch.bfloat16, torch.float16)
-            or torch.compiler.is_compiling()
-        ):
-            return False
         for lin in (self.to_q, self.to_k, self.to_v):
             if (
                 type(lin) is not ReplicatedLinear
@@ -143,36 +131,22 @@ class IrisTransformerBlock(CausalWanTransformerBlock):
                 or lin.weight.dtype != x.dtype
                 or lin.bias is None
                 or lin.bias.dtype != x.dtype
+                or lin._forward_pre_hooks
+                or lin._forward_hooks
             ):
                 return False
         return True
 
-    def _get_packed_qkv(self) -> tuple[torch.Tensor, torch.Tensor]:
-        tensors = (
-            self.to_q.weight,
-            self.to_q.bias,
-            self.to_k.weight,
-            self.to_k.bias,
-            self.to_v.weight,
-            self.to_v.bias,
-        )
-        key = tuple((t.data_ptr(), _safe_tensor_version(t)) for t in tensors)
-        cached = self._packed_qkv_cache
-        if cached is not None and cached[0] == key:
-            return cached[1], cached[2]
-        w_qkv = torch.cat(
-            (self.to_q.weight, self.to_k.weight, self.to_v.weight), dim=0
-        ).contiguous()
-        b_qkv = torch.cat(
-            (self.to_q.bias, self.to_k.bias, self.to_v.bias), dim=0
-        ).contiguous()
-        self._packed_qkv_cache = (key, w_qkv, b_qkv)
-        return w_qkv, b_qkv
-
-    def _project_qkv(self, normed: torch.Tensor, *, use_packed: bool) -> torch.Tensor:
+    def _project_qkv(
+        self, normed: torch.Tensor, cache: IrisLayerCache, *, use_packed: bool
+    ) -> torch.Tensor:
         if use_packed and self._can_pack_qkv(normed):
-            w_qkv, b_qkv = self._get_packed_qkv()
-            return F.linear(normed, w_qkv, b_qkv)
+            if cache.packed_qkv is None:
+                cache.packed_qkv = (
+                    torch.cat((self.to_q.weight, self.to_k.weight, self.to_v.weight)),
+                    torch.cat((self.to_q.bias, self.to_k.bias, self.to_v.bias)),
+                )
+            return F.linear(normed, *cache.packed_qkv)
         return torch.cat(
             (self.to_q(normed)[0], self.to_k(normed)[0], self.to_v(normed)[0]), dim=-1
         )
@@ -336,7 +310,7 @@ class IrisTransformer3DModel(CausalWanTransformer3DModel):
         for idx, (block, layer_cache) in enumerate(
             zip(self.blocks, cache, strict=True)
         ):
-            qkv = block._project_qkv(normed, use_packed=True)
+            qkv = block._project_qkv(normed, layer_cache, use_packed=True)
             if layer_cache.keys is None:
                 k_rot_buf, _ = self._get_kv_scratch(
                     batch,
