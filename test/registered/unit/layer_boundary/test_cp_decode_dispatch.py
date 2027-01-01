@@ -277,6 +277,72 @@ class TestCpDecodeDispatch(CustomTestCase):
         self.assertEqual(layer.input_size_per_partition, 768)
         self.assertEqual(ctx._slice_cache, {})
 
+    def test_inline_projection_sums_within_the_active_dp_replica(self):
+        """A one-token prefill must finish even if the other DP replicas are idle."""
+        from sglang.srt.layers.linear import RowParallelLinear
+
+        inputs = torch.arange(1, 9, dtype=torch.float32).reshape(1, 8)
+        weight = torch.arange(1, 33, dtype=torch.float32).reshape(4, 8)
+        peer_partial = torch.nn.functional.linear(inputs[:, :4], weight[:, :4])
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.arange(1),
+            extend_seq_lens_cpu=[1],
+            attn_cp_metadata=None,
+        )
+
+        def unexpected_reduce(_):
+            self.fail("Output projection reduced outside its attention CP group")
+
+        tp_group = SimpleNamespace(
+            ranks=list(range(8)),
+            world_size=8,
+            rank_in_group=3,
+            all_reduce=unexpected_reduce,
+        )
+        attn_tp_group = SimpleNamespace(
+            ranks=[3], world_size=1, rank_in_group=0, all_reduce=unexpected_reduce
+        )
+        cp_group = SimpleNamespace(
+            ranks=[2, 3],
+            world_size=2,
+            rank_in_group=1,
+            all_reduce=lambda partial: partial + peer_partial,
+        )
+        with (
+            get_context().override_server_args(
+                tp_size=8,
+                attn_dp_size=4,
+                attn_cp_size=2,
+                enable_prefill_cp=True,
+                cp_strategy="interleave",
+                enable_cp_decode_attn_tp=True,
+                device="cuda",
+                _model_config=get_context().server_args._model_config,
+            ),
+            get_parallel().override(
+                tp_group=tp_group,
+                attn_tp_group=attn_tp_group,
+                attn_cp_group=cp_group,
+                tp_rank=3,
+                attn_dp_rank=1,
+                attn_cp_rank=1,
+            ),
+        ):
+            layer = RowParallelLinear(
+                8, 4, bias=False, reduce_results=False, parallel_group="attn_tp"
+            )
+            layer.weight.weight_loader(layer.weight, weight)
+            ctx = CpDecodeAttnTpContext()
+            with ctx.maybe_use_decode_attn_tp(
+                forward_batch, [layer], defer_all_reduce=can_defer_cp_decode_attn_tp()
+            ):
+                projected, _ = layer(inputs[:, 4:])
+
+        torch.testing.assert_close(
+            projected, torch.nn.functional.linear(inputs, weight), rtol=0, atol=0
+        )
+
     def test_weight_dispatch_restores_after_decode_and_exception(self):
         from sglang.srt.layers.linear import RowParallelLinear
 
