@@ -48,6 +48,14 @@ def try_pack_dcp_src(
     pack_offset_bytes: int = 0,
     pack_capacity_bytes: Optional[int] = None,
 ) -> Optional[Tuple[List[int], npt.NDArray[np.int64]]]:
+    """Gather strided source rows into a contiguous pack region.
+
+    Caller must ensure prior writes to ``kv_data_ptrs`` are visible (e.g.
+    forward completed or ``TransferKVChunk.wait_event`` synchronized). The
+    gather does not insert a per-call dependency on the caller's current stream
+    (first use waits for the buffer's allocation stream) and synchronizes
+    ``gather_stream`` before returning so packed bytes are ready for RDMA.
+    """
     if pack_offset_bytes < 0:
         raise ValueError(
             f"pack_offset_bytes must be non-negative, got {pack_offset_bytes}"
@@ -77,9 +85,6 @@ def try_pack_dcp_src(
         return None
 
     pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
-    row_indices = torch.as_tensor(
-        src_token_indices, device=pack.device, dtype=torch.int64
-    )
     active_ptrs = [kv_data_ptrs[i] for i in active]
     active_lens = [token_item_lens[i] for i in active]
     active_src_lens = (
@@ -88,8 +93,12 @@ def try_pack_dcp_src(
         else None
     )
     gather_stream = pack_buffer.get_gather_stream()
-    gather_stream.wait_stream(pack_buffer.producer_stream())
+    # Caller already ensured source KV visibility; keep row-index uploads on
+    # gather_stream so they do not serialize behind the calling thread's stream.
     with device_stream_context(gather_stream):
+        row_indices = torch.as_tensor(
+            src_token_indices, device=pack.device, dtype=torch.int64
+        )
         if pack.device.type == "npu":
             pack_buffer.pack_rows(
                 active_ptrs, row_indices, pack, active_lens, active_src_lens

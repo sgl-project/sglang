@@ -11,6 +11,7 @@ from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingBuffer,
     _can_use_aligned_staging_copy,
+    _gather_all_layers_torch,
     _gather_all_layers_triton,
     _scatter_staging_to_kv_triton,
     kv_buffers_preserve_16_byte_alignment,
@@ -69,6 +70,7 @@ class TestDisaggregationStagingBuffer(CustomTestCase):
         ]
         for tensor in raw:
             tensor.random_(0, 100)
+        torch.cuda.current_stream().synchronize()
         buffers = [
             torch.as_strided(
                 tensor,
@@ -450,6 +452,113 @@ class TestDisaggregationStagingBuffer(CustomTestCase):
             expected_dispatch=False,
         )
 
+    def test_gather_torch_and_triton_paths_after_producer_event(self):
+        """Both torch and Triton gather paths must be bit-exact after a
+        producer-stream event and upload metadata on gather_stream."""
+        gpu_id = torch.cuda.current_device()
+        device = torch.device("cuda", gpu_id)
+        page_indices = np.array([1, 3], dtype=np.int64)
+        num_heads = 2
+        src_head_start = 1
+        for page_size in (1, self.PAGE_SIZE):
+            num_tokens = len(page_indices) * page_size
+            per_layer_elems = num_tokens * num_heads * self.HEAD_DIM
+            total_bytes = per_layer_elems * self.NUM_LAYERS * 2 * 2
+
+            producer_stream = torch.cuda.Stream(device=device)
+            producer_event = torch.cuda.Event()
+            with torch.cuda.stream(producer_stream):
+                stride_pool_token = self.TOTAL_HEADS * self.HEAD_DIM
+                raw = [
+                    torch.empty(
+                        self.POOL_TOKENS * stride_pool_token,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ).random_(0, 100)
+                    for _ in range(2 * self.NUM_LAYERS)
+                ]
+                buffers = [
+                    t.view(self.POOL_TOKENS, self.TOTAL_HEADS, self.HEAD_DIM)
+                    for t in raw
+                ]
+                producer_event.record(producer_stream)
+            producer_event.synchronize()
+
+            k_buffers = buffers[: self.NUM_LAYERS]
+            v_buffers = buffers[self.NUM_LAYERS :]
+            token_indices = (
+                torch.as_tensor(
+                    page_indices, dtype=torch.int64, device=device
+                ).unsqueeze(1)
+                * page_size
+                + torch.arange(page_size, device=device)
+            ).reshape(-1)
+            expected = torch.cat(
+                [
+                    buf[
+                        token_indices,
+                        src_head_start : src_head_start + num_heads,
+                        :,
+                    ]
+                    .contiguous()
+                    .view(torch.int16)
+                    .reshape(-1)
+                    for buf in buffers
+                ]
+            )
+
+            for name, gather_fn in (
+                ("torch", _gather_all_layers_torch),
+                ("triton", _gather_all_layers_triton),
+            ):
+                with self.subTest(path=name, page_size=page_size):
+                    staging = StagingBuffer(total_bytes, str(device), gpu_id)
+                    upload_streams = []
+                    real_from_numpy = torch.from_numpy
+                    real_make_ptr_table = staging_buffer_module.make_ptr_table
+
+                    def record_from_numpy(*args, **kwargs):
+                        upload_streams.append(torch.cuda.current_stream(device))
+                        return real_from_numpy(*args, **kwargs)
+
+                    def record_ptr_table(*args, **kwargs):
+                        upload_streams.append(torch.cuda.current_stream(device))
+                        return real_make_ptr_table(*args, **kwargs)
+
+                    with (
+                        mock.patch.object(
+                            staging_buffer_module.torch,
+                            "from_numpy",
+                            side_effect=record_from_numpy,
+                        ),
+                        mock.patch.object(
+                            staging_buffer_module,
+                            "make_ptr_table",
+                            side_effect=record_ptr_table,
+                        ),
+                    ):
+                        written = gather_fn(
+                            k_buffers,
+                            v_buffers,
+                            page_indices,
+                            staging,
+                            src_head_start,
+                            num_heads,
+                            page_size,
+                        )
+                    gather_stream = staging.get_gather_stream()
+                    self.assertNotEqual(
+                        gather_stream, torch.cuda.default_stream(device)
+                    )
+                    expected_uploads = (
+                        [gather_stream]
+                        if name == "torch"
+                        else [gather_stream, gather_stream]
+                    )
+                    self.assertEqual(upload_streams, expected_uploads)
+                    actual = staging.buffer[:written].view(torch.int16)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
 
 class _TpUpScratchPool:
     """A GatherScratchPool stand-in: one plain device scratch, no registration."""
@@ -474,10 +583,12 @@ class TestTpUpHeadSliceGather(CustomTestCase):
 
     def _pools(self, *, entries, num_items, tokens_per_item, heads, head_bytes):
         shape = (num_items * tokens_per_item, heads * head_bytes)
-        return [
+        pools = [
             torch.randint(0, 256, shape, dtype=torch.uint8, device="cuda")
             for _ in range(entries)
         ]
+        torch.cuda.current_stream().synchronize()
+        return pools
 
     def _slice(self, pool, items, *, tokens_per_item, heads, head_bytes, start, n):
         rows = pool.view(-1, tokens_per_item, heads, head_bytes)[items]
