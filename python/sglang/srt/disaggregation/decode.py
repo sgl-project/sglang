@@ -40,6 +40,7 @@ from typing import (
     Optional,
     Protocol,
     Sequence,
+    Set,
     Tuple,
 )
 
@@ -1395,9 +1396,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         rids_to_check: Optional[List[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
-    ) -> None:
+    ) -> Set[str]:
+        timed_out_rids: Set[str] = set()
         if not self.queue:
-            return
+            if self.pp_size > 1 and dist.is_available() and dist.is_initialized():
+                # Keep the PP timeout collective matched when one stage's queue
+                # is empty but a peer stage still has handshake waiters.
+                self.scheduler.pp_group.all_gather_object(set())
+            return timed_out_rids
 
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
@@ -1414,15 +1420,78 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.gloo_group,
             )
 
-        for decode_req, poll in zip(self.queue.items(), polls):
-            if poll is None:
-                continue
+        bootstrap_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
+        now = time.perf_counter()
+        queue = list(self.queue.items())
+        timeout_flags = []
+        for decode_req in queue:
+            entry_time = getattr(
+                getattr(decode_req.req, "time_stats", None),
+                "decode_prealloc_queue_entry_time",
+                0,
+            )
+            timeout_flags.append(
+                int(
+                    isinstance(entry_time, (int, float))
+                    and 0 < entry_time
+                    and now - entry_time > bootstrap_timeout
+                )
+            )
+        if dist.is_available() and dist.is_initialized():
+            timeout_flags = all_reduce_flags(
+                timeout_flags, self.gloo_group, op=dist.ReduceOp.MAX
+            )
+            if self.pp_size > 1:
+                # Sync this stage's TP group first; merge PP timeout results by
+                # rid so the decision does not depend on the local queue order.
+                timed_out_rids = {
+                    decode_req.req.rid
+                    for decode_req, flag in zip(queue, timeout_flags)
+                    if flag
+                }
+                agreed_rids = set().union(
+                    *self.scheduler.pp_group.all_gather_object(timed_out_rids)
+                )
+                timeout_flags = [
+                    int(decode_req.req.rid in agreed_rids) for decode_req in queue
+                ]
+                timed_out_rids = agreed_rids
+            else:
+                timed_out_rids = {
+                    decode_req.req.rid
+                    for decode_req, flag in zip(queue, timeout_flags)
+                    if flag
+                }
+
+        for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
+            # Under PP, poll_and_all_reduce_pp returns None for a request that
+            # neither stage has classified as good/bad: it is still
+            # Bootstrapping. The timeout decision is already synchronized by
+            # request id above, so handle it before the None early-continue.
+            if poll in (None, KVPoll.Bootstrapping) and timeout_flags[i]:
+                error_message = (
+                    f"Decode prealloc timeout for request rank={self.tp_rank} "
+                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
+                    f"after {bootstrap_timeout}s"
+                )
+                logger.error(error_message)
+                prepare_abort(
+                    decode_req.req,
+                    error_message,
+                    status_code=HTTPStatus.GATEWAY_TIMEOUT,
+                )
+                if self.scheduler.metrics_reporter.enable_metrics:
+                    self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+                timed_out_rids.add(decode_req.req.rid)
+                continue
+            if poll is None:
+                continue
             if poll == KVPoll.Bootstrapping:
-                pass
-            elif poll == KVPoll.WaitingForInput:
+                continue
+            if poll == KVPoll.WaitingForInput:
                 decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
@@ -1447,6 +1516,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
+
+        return timed_out_rids
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]
@@ -1641,8 +1712,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raise ValueError("PP consensus is required when pp_size > 1")
 
         self._resolve_pending_reqs()
-        self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
-        rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
+        timed_out_rids = self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
+        rids_to_check = (
+            set(pp_good_rids) | set(pp_bad_rids) | timed_out_rids
+            if is_pp_mode
+            else None
+        )
         if not self.queue:
             # Nothing to preallocate: skip the capacity budgets below.
             return [], []
@@ -3204,6 +3279,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         admission_stats = None
         num_host_staged_landed = 0
         queue = list(self.queue.items())
+        transfer_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
+        now = time.perf_counter()
         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if rids_to_check is not None:
                 if decode_req.req.rid not in rids_to_check:
@@ -3329,7 +3406,25 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 KVPoll.WaitingForInput,
                 KVPoll.Transferring,
             ]:
-                pass
+                entry_time = getattr(
+                    getattr(decode_req.req, "time_stats", None),
+                    "decode_transfer_queue_entry_time",
+                    0,
+                )
+                if (
+                    isinstance(entry_time, (int, float))
+                    and entry_time > 0
+                    and now - entry_time > transfer_timeout
+                ):
+                    logger.error(
+                        "Decode transfer timeout for request rank=%s rid=%s room=%s "
+                        "after %ss",
+                        self.tp_rank,
+                        decode_req.req.rid,
+                        decode_req.req.bootstrap_room,
+                        transfer_timeout,
+                    )
+                    decode_req.kv_receiver.abort()
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
