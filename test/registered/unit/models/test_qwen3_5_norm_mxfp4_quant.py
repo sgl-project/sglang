@@ -200,11 +200,11 @@ class TestMxfp4Consumers(CustomTestCase):
                     SimpleNamespace(**gdn), num_tokens
                 )
 
-        # The row caps of the packed GEMM: 64 eager, 256 under graph capture.
+        # The row cap of the packed GEMM, eager and under graph capture.
         self.assertTrue(applies(1) and applies(64))
         self.assertFalse(applies(0) or applies(65))
-        self.assertTrue(applies(256, capture=True))
-        self.assertFalse(applies(257, capture=True))
+        self.assertTrue(applies(64, capture=True))
+        self.assertFalse(applies(65, capture=True))
         self.assertFalse(applies(1, _fused_in_proj_weight=None))
         self.assertFalse(applies(1, _fused_in_proj_mxfp4=False))
         self.assertFalse(applies(1, _fused_fp8_in_proj_sources_valid=lambda: False))

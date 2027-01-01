@@ -8,9 +8,15 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.mem_cache import hicache_auto_size as sizing
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.device_pool_info import (
+    DevicePoolInfo,
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
+)
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -19,7 +25,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _leaf(pool):
@@ -29,13 +35,13 @@ def _leaf(pool):
     return pool
 
 
-def _windowed(pool):
+def _windowed(pool, full_layers=None, swa_layers=None):
     """Route a fake pool over its full and sliding-window sub-pool views."""
     pool.layer_router = KVLayerRouter.from_layer_maps(
         pool,
         [
-            (IdSpaceKind.FULL, pool.full_kv_pool, {}),
-            (IdSpaceKind.SLIDING_WINDOW, pool.swa_kv_pool, {}),
+            (IdSpaceKind.FULL, pool.full_kv_pool, full_layers or {}),
+            (IdSpaceKind.SLIDING_WINDOW, pool.swa_kv_pool, swa_layers or {}),
         ],
     )
     return pool
@@ -93,6 +99,19 @@ class TestHiCacheAutoSize(CustomTestCase):
                 ),
                 512,
             ),
+            # A draft with routed full and SWA layers gets both sidecars.
+            (
+                _windowed(
+                    Mock(
+                        spec=BaseSWAKVPool,
+                        full_kv_pool=draft_mha,
+                        swa_kv_pool=draft_mha,
+                    ),
+                    full_layers={2: 0},
+                    swa_layers={0: 0},
+                ),
+                2048 + 512,
+            ),
         ):
             with self.subTest(
                 draft_type=type(draft).__name__, bytes=expected_sidecar_bytes
@@ -102,6 +121,43 @@ class TestHiCacheAutoSize(CustomTestCase):
                     sizing._estimate_hicache_bytes(params, plan),
                     4096 + 1024 + expected_sidecar_bytes,
                 )
+
+    def test_index_key_sidecar_bytes_are_added_to_the_hybrid_pool(self):
+        """The hybrid pool's index keys (SDSA, QSA) mirror one host slot per KV
+        slot, and the KV views do not count them: dropping the term would leave
+        the host budget without room for them."""
+        keys = tuple(torch.zeros(192, 1, 4, dtype=torch.bfloat16) for _ in range(2))
+        info = DevicePoolInfo(
+            pool_name=PoolName.INDEXER,
+            indices_from_pool=PoolName.KV,
+            layer_ids=(0, 1),
+            buffer_info=IndexKeyBufferInfo(
+                page_size=64,
+                compress_ratio=1,
+                key_layout=IndexKeyLayout.KEY_ROWS,
+                buffers=keys,
+            ),
+        )
+        pool = Mock(
+            spec=HybridLinearKVPool,
+            get_device_pool_infos=Mock(return_value=(info,)),
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+            token_to_kv_pool_allocator=Mock(get_kvcache=Mock(return_value=pool)),
+            page_size=64,
+        )
+        key_bytes = sum(key.nbytes for key in keys)
+        with (
+            patch.object(sizing, "_sub_pool_views", return_value=[object()]),
+            patch.object(sizing, "_pool_bytes", return_value=4096),
+        ):
+            self.assertEqual(
+                sizing._estimate_hicache_bytes(params, None), 4096 + key_bytes
+            )
+            pool.get_device_pool_infos.return_value = ()
+            self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096)
 
     def test_unified_views_are_sized_from_host_capacity(self):
         """Unified sub-pools answer get_kv_size_bytes with zero (UnifiedKVPool

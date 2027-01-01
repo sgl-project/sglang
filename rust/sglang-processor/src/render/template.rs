@@ -8,15 +8,15 @@ use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletion
 use dynamo_renderer::RenderedPrompt;
 use serde_json::{Value, json};
 
-use super::models::{continues_final_message, function_dump, pydantic_bool, split_continuation};
-use super::{
-    ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
-};
+use super::models::{continues_final_message, function_dump, split_continuation};
+use super::{ChatFormatter, TemplateArgsRequest, TemplateError, requested_thinking};
+use crate::chat_protocol::pydantic_bool;
+use crate::reasoning::normalized_request_effort;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
 #[derive(Debug, Clone)]
 pub struct TemplateArgs {
-    kwargs: HashMap<String, Value>,
+    kwargs: Result<HashMap<String, Value>, String>,
     continuing: Result<bool, String>,
     tools: Option<Value>,
 }
@@ -25,24 +25,27 @@ impl TemplateArgs {
     /// The server `defaults`, under the request effort's thinking toggle, under its own
     /// `chat_template_kwargs`; a default effort wins (`_convert_to_internal_request`).
     pub fn new(body: &Value, defaults: &HashMap<String, Value>) -> Self {
-        let mut kwargs = defaults.clone();
-        if let Some(thinking) = requested_thinking(body) {
-            kwargs.insert("thinking".into(), thinking.into());
-            kwargs.insert("enable_thinking".into(), thinking.into());
-        }
-        let mut own = body["chat_template_kwargs"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        // `pop("reasoning_effort", None)`: a null keeps the request's effort.
-        let effort = own
-            .remove("reasoning_effort")
-            .filter(|effort| !effort.is_null())
-            .or_else(|| requested_effort(body).cloned());
-        kwargs.extend(own);
-        if let Some(effort) = effort {
-            kwargs.entry("reasoning_effort".into()).or_insert(effort);
-        }
+        let kwargs = normalized_request_effort(body).map(|request_effort| {
+            let mut kwargs = defaults.clone();
+            if let Some(thinking) = requested_thinking(body) {
+                kwargs.insert("thinking".into(), thinking.into());
+                kwargs.insert("enable_thinking".into(), thinking.into());
+            }
+            let mut own = body["chat_template_kwargs"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            // `pop("reasoning_effort", None)`: a null keeps the request's effort.
+            let effort = own
+                .remove("reasoning_effort")
+                .filter(|effort| !effort.is_null())
+                .or(request_effort);
+            kwargs.extend(own);
+            if let Some(effort) = effort {
+                kwargs.entry("reasoning_effort".into()).or_insert(effort);
+            }
+            kwargs
+        });
         Self {
             kwargs,
             continuing: continues_final_message(body),
@@ -59,6 +62,10 @@ impl ChatFormatter {
         request: &CreateChatCompletionRequest,
         args: &TemplateArgs,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        let kwargs = args
+            .kwargs
+            .clone()
+            .map_err(|message| TemplateError::Renderer { message })?;
         let continuing = args
             .continuing
             .clone()
@@ -73,14 +80,14 @@ impl ChatFormatter {
         let jinja = matches!(
             self,
             ChatFormatter::HuggingFace { .. }
-                | ChatFormatter::Glm53(_)
+                | ChatFormatter::Glm53 { .. }
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
         );
         let request = TemplateArgsRequest {
             request,
-            args: args.kwargs.clone(),
+            args: kwargs,
             messages,
             tools: jinja.then(|| args.tools.clone()),
         };
@@ -200,6 +207,13 @@ mod tests {
         let expected = ("<user>Hi<user>Hel<assistant>".into(), String::new());
         assert_eq!(render(&formatter, body, &none), expected);
 
+        // The DeepSeek API spelling of the same continuation.
+        let mut messages = trailing("Hel".into());
+        messages[1]["prefix"] = json!(true);
+        let body = json!({"messages": messages});
+        let expected = ("<user>Hi<assistant>".into(), "Hel".into());
+        assert_eq!(render(&formatter, body, &none), expected);
+
         // A null content is "" first, so the turn is still asked as a user's.
         let mut messages = trailing(Value::Null);
         messages[1]["tool_calls"] =
@@ -255,6 +269,58 @@ mod tests {
         let (prompt, continuation) = render(&formatter, body, &none);
         assert_eq!(continuation, "Hel");
         assert!(!prompt.contains("Hel"), "{prompt}");
+
+        // The DeepSeek `prefix: true` spelling, through the processor's own
+        // `render_request` path (K3's internal flag read).
+        let body = json!({"model": "m", "messages": trailing("Hel".into()),
+            "continue_final_message": true});
+        let flagged = formatter.render_request(body, &none).unwrap();
+        let mut messages = trailing("Hel".into());
+        messages[1]["prefix"] = json!(true);
+        let body = json!({"model": "m", "messages": messages});
+        let spelled = formatter.render_request(body, &none).unwrap();
+        assert_eq!(spelled.1, flagged.1);
+        assert_eq!(spelled.0.into_text(), flagged.0.into_text());
+    }
+
+    /// The `prefix: true` spelling through every renderer that takes
+    /// `messages` out of the request before reading the flag.
+    #[test]
+    fn prefix_spelling_reaches_every_renderer() {
+        let body = "{%- for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor -%}\
+             {%- if add_generation_prompt %}<assistant>{% endif -%}";
+        let none = HashMap::new();
+        for markers in [
+            // GLM-5.3
+            "[gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value>",
+            // MiniMax-M3
+            "<mm:think>",
+            // Qwen3.8
+            "<|im_start|><function=<parameter= preserve_thinking Reasoning effort is set to",
+            // StepFun
+            "<|im_start|>tool_response <im_patch><function=<parameter=",
+            // Beam
+            "<|channel|><rfl:parameter",
+        ] {
+            let template = format!("{{#- {markers} -#}}{body}");
+            let formatter =
+                ChatFormatter::from_tokenizer_config(&json!({ "chat_template": template }))
+                    .unwrap();
+            assert!(
+                !matches!(formatter, ChatFormatter::HuggingFace { .. }),
+                "{markers}"
+            );
+            let body = json!({"model": "m", "messages": trailing("Hel".into()),
+                "continue_final_message": true});
+            let flagged = formatter.render_request(body, &none).unwrap();
+            let mut messages = trailing("Hel".into());
+            messages[1]["prefix"] = json!(true);
+            let body = json!({"model": "m", "messages": messages});
+            let spelled = formatter.render_request(body, &none).unwrap();
+            assert_eq!(flagged.1, "Hel", "{markers}");
+            assert_eq!(spelled.1, flagged.1, "{markers}");
+            assert_eq!(spelled.0.into_text(), flagged.0.into_text(), "{markers}");
+        }
     }
 
     /// The request's effort and the thinking toggle it implies sit beneath its
@@ -296,7 +362,7 @@ mod tests {
         });
         let args = TemplateArgs::new(&body, &defaults);
         assert_eq!(
-            args.kwargs,
+            args.kwargs.unwrap(),
             HashMap::from([
                 ("reasoning_effort".to_owned(), json!("none")),
                 ("thinking".to_owned(), json!(true)),

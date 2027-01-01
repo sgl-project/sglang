@@ -34,8 +34,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     ExtraHostRegion,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
+    DSV4PoolConfigurator,
+)
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
-from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 from sglang.srt.runtime_context import get_exec, get_spec
 
 if TYPE_CHECKING:

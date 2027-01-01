@@ -3,9 +3,9 @@
 
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
+use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
 use sglang_processor::openai::OpenAiSettings;
-use sglang_runtime_v1_types::sglang_service_client::SglangServiceClient;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -51,6 +51,19 @@ pub struct EngineProfile {
     pub openai: Option<Arc<OpenAiSettings>>,
     /// The engine's native gRPC port; `None` means gRPC clients cannot reach it.
     pub grpc_port: Option<u16>,
+    /// The engine's chat template renders a system message after the first.
+    pub supports_inline_system: bool,
+    /// A prefill engine answers a request for at most one token with no decode.
+    pub prefill_answers_alone: bool,
+    pub media_url_policy: Option<MediaUrlPolicy>,
+    pub server_info_missing: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct MediaUrlPolicy {
+    pub allowed_domains: Vec<String>,
+    pub allow_private: bool,
+    pub max_file_bytes: Option<u64>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -60,12 +73,16 @@ impl From<WireProtocol> for EngineProfile {
             dp_ranks: 1,
             openai: None,
             grpc_port: None,
+            supports_inline_system: false,
+            prefill_answers_alone: false,
+            media_url_policy: None,
+            server_info_missing: false,
         }
     }
 }
 
 /// The engine's own default message cap (`DEFAULT_GRPC_MAX_MESSAGE_SIZE` in
-/// rust/sglang-grpc), so the router never rejects what the engine accepts.
+/// rust/sglang-server/src/api_server/grpc/app.rs).
 pub const GRPC_MAX_MESSAGE_BYTES: usize = 64 << 20;
 
 /// A client that dials on first use; only an unparsable address yields `None`.
@@ -88,19 +105,20 @@ fn grpc_client(host: &str, port: u16) -> Option<SglangServiceClient<tonic::trans
 pub struct DpRankGuard {
     inflight: Arc<[AtomicUsize]>,
     rank: usize,
+    stamp: Option<(Arc<[SlotRegistry]>, u64)>,
 }
 
 impl Drop for DpRankGuard {
     fn drop(&mut self) {
         self.inflight[self.rank].fetch_sub(1, Ordering::Relaxed);
+        if let Some((slots, id)) = &self.stamp {
+            slots[self.rank].release(*id);
+        }
     }
 }
 
-/// Parse a host from a worker URL. Matches SMG's `worker_builder.rs`
-/// fallback chain: parse as-is, retry with `http://` prefix if missing,
-/// fall back to `"localhost"` if both fail. The fallback is defensive —
-/// discovery code should never emit an unparsable URL — but a panic
-/// here would crash the whole router on a single bad config entry.
+/// Falls back to `"localhost"` rather than panicking: one bad config entry must
+/// not crash the router.
 fn parse_bootstrap_host(url: &str) -> String {
     if let Ok(parsed) = url::Url::parse(url) {
         if let Some(h) = parsed.host_str() {
@@ -121,24 +139,29 @@ fn parse_bootstrap_host(url: &str) -> String {
     "localhost".to_string()
 }
 
+/// Retention window for recently released slot timestamps. Must exceed the
+/// live-decode freshness TTL (1,500 ms) so completion credits cover the full
+/// inter-snapshot interval while bounding per-rank history to O(QPS * 2s).
+const RELEASE_RETENTION: Duration = Duration::from_secs(2);
+
 /// Tracks each in-flight slot with an acquisition timestamp so a routing
 /// policy can ask how many slots were claimed recently
-/// ([`count_acquired_since`](SlotRegistry::count_acquired_since)). The
+/// ([`count_acquired_since`](SlotRegistry::count_acquired_since)) or completed
+/// recently ([`count_released_since`](SlotRegistry::count_released_since)). The
 /// registry is separate from [`Worker::active_requests`]: ordinary load
 /// tracking stays lock-free, while policies that correct an engine snapshot
 /// explicitly opt into timestamp tracking.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SlotRegistry {
     slots: Mutex<HashMap<u64, Instant>>,
+    /// `(acquired_at, released_at)` for slots released within [`RELEASE_RETENTION`].
+    released: Mutex<VecDeque<(Instant, Instant)>>,
     next_id: AtomicU64,
 }
 
 impl SlotRegistry {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            slots: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(0),
-        })
+        Arc::new(Self::default())
     }
 
     /// Records one timestamped slot and returns its identity.
@@ -148,9 +171,26 @@ impl SlotRegistry {
         id
     }
 
-    /// Releases timestamped slot `id`.
+    /// Releases timestamped slot `id` and records its completion timestamp.
     fn release(&self, id: u64) {
-        self.slots.lock().unwrap().remove(&id);
+        let Some(acquired_at) = self.slots.lock().unwrap().remove(&id) else {
+            return;
+        };
+        let mut released = self.released.lock().unwrap();
+        Self::record_release(&mut released, acquired_at, Instant::now());
+    }
+
+    fn record_release(
+        released: &mut VecDeque<(Instant, Instant)>,
+        acquired_at: Instant,
+        now: Instant,
+    ) {
+        if let Some(cutoff) = now.checked_sub(RELEASE_RETENTION) {
+            while released.front().is_some_and(|&(_, rel)| rel < cutoff) {
+                released.pop_front();
+            }
+        }
+        released.push_back((acquired_at, now));
     }
 
     /// Count of currently-claimed slots acquired at or after `since`. Used to
@@ -166,6 +206,22 @@ impl SlotRegistry {
             .unwrap()
             .values()
             .filter(|&&t| t >= since)
+            .count()
+    }
+
+    /// Count of slots acquired before `since` that were released at or after
+    /// `since`. Pairs with [`Self::count_acquired_since`] when adjusting an
+    /// engine snapshot captured at `since`: requests already in flight before
+    /// `since` that finished afterward have left the engine since the snapshot,
+    /// whereas requests both acquired and released after `since` were never in
+    /// the snapshot (and are already absent from `count_acquired_since`).
+    pub fn count_released_since(&self, since: Instant) -> usize {
+        let released = self.released.lock().unwrap();
+        released
+            .iter()
+            .rev()
+            .take_while(|&&(_, rel)| rel >= since)
+            .filter(|&&(acq, _)| acq < since)
             .count()
     }
 }
@@ -233,6 +289,7 @@ pub struct Worker {
     /// Timestamped ledger for requests whose policy reads Engine Load;
     /// answers [`Worker::slots_acquired_since`].
     slots: Arc<SlotRegistry>,
+    last_prefill_spill: Arc<parking_lot::Mutex<Option<Instant>>>,
     /// Hostname parsed from `url` at construction time and cached.
     /// Used as the `bootstrap_host` field on PD-disagg requests so the
     /// prefill engine can match incoming KV-transfer requests from
@@ -253,9 +310,16 @@ pub struct Worker {
     services: RwLock<BTreeSet<String>>,
     /// Router in-flight requests per DP rank; one slot per rank.
     dp_rank_inflight: Arc<[AtomicUsize]>,
+    /// Timestamped dispatches per DP rank, claimed only by
+    /// [`Worker::dp_rank_timestamped_guard`].
+    dp_rank_slots: Arc<[SlotRegistry]>,
     /// Round-robin position over this worker's DP ranks.
     dp_rank_turn: AtomicUsize,
     openai: Option<Arc<OpenAiSettings>>,
+    supports_inline_system: bool,
+    prefill_answers_alone: bool,
+    media_url_policy: Option<MediaUrlPolicy>,
+    server_info_missing: bool,
 }
 
 impl Worker {
@@ -276,6 +340,10 @@ impl Worker {
             dp_ranks,
             openai,
             grpc_port,
+            supports_inline_system,
+            prefill_answers_alone,
+            media_url_policy,
+            server_info_missing,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -295,19 +363,53 @@ impl Worker {
             breaker,
             active_requests,
             slots,
+            last_prefill_spill: Arc::default(),
             bootstrap_host,
             bootstrap_port: spec.bootstrap_port,
             pooled_at: tokio::time::Instant::now(),
             version_group: spec.version_group,
             services: RwLock::new(spec.services),
             dp_rank_inflight: (0..dp_ranks.max(1)).map(|_| AtomicUsize::new(0)).collect(),
-            dp_rank_turn: AtomicUsize::new(0),
+            dp_rank_slots: (0..dp_ranks.max(1))
+                .map(|_| SlotRegistry::default())
+                .collect(),
+            dp_rank_turn: AtomicUsize::new(rand::random()),
             openai,
+            supports_inline_system,
+            prefill_answers_alone,
+            media_url_policy,
+            server_info_missing,
         }
     }
 
     pub fn openai_settings(&self) -> Option<&Arc<OpenAiSettings>> {
         self.openai.as_ref()
+    }
+
+    pub(crate) fn all_support_mistral_common_thinking(workers: &[Arc<Worker>]) -> bool {
+        !workers.is_empty()
+            && workers.iter().all(|w| {
+                w.openai_settings()
+                    .is_some_and(|s| s.supports_mistral_common_thinking)
+            })
+    }
+
+    pub fn supports_inline_system(&self) -> bool {
+        self.supports_inline_system
+    }
+
+    pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
+        self.media_url_policy.as_ref()
+    }
+
+    pub(crate) fn server_info_missing(&self) -> bool {
+        self.server_info_missing
+    }
+
+    /// Whether this prefill engine answers a request for at most one token by
+    /// itself, as reported by its `/server_info`.
+    pub fn prefill_answers_alone(&self) -> bool {
+        self.prefill_answers_alone
     }
 
     pub fn services(&self) -> BTreeSet<String> {
@@ -348,6 +450,13 @@ impl Worker {
         }
         self.active_requests = Arc::clone(&prev.active_requests);
         self.slots = Arc::clone(&prev.slots);
+        self.last_prefill_spill = Arc::clone(&prev.last_prefill_spill);
+        // Per-rank counters too, while the engine has as many ranks: rank
+        // guards still in flight release into these arrays.
+        if prev.dp_ranks() == self.dp_ranks() {
+            self.dp_rank_inflight = Arc::clone(&prev.dp_rank_inflight);
+            self.dp_rank_slots = Arc::clone(&prev.dp_rank_slots);
+        }
     }
 
     /// A prefill whose bootstrap port `/server_info` has not reported.
@@ -405,12 +514,54 @@ impl Worker {
     }
 
     pub fn dp_rank_guard(&self, rank: u32) -> DpRankGuard {
+        self.guard_rank(rank, false)
+    }
+
+    /// [`Self::dp_rank_guard`] that also stamps the dispatch, so
+    /// [`Self::dp_rank_dispatched_since`] can correct an engine reading.
+    pub fn dp_rank_timestamped_guard(&self, rank: u32) -> DpRankGuard {
+        self.guard_rank(rank, true)
+    }
+
+    fn guard_rank(&self, rank: u32, stamped: bool) -> DpRankGuard {
         let rank = rank as usize;
         self.dp_rank_inflight[rank].fetch_add(1, Ordering::Relaxed);
+        let stamp = stamped.then(|| {
+            let id = self.dp_rank_slots[rank].claim();
+            (Arc::clone(&self.dp_rank_slots), id)
+        });
         DpRankGuard {
             inflight: Arc::clone(&self.dp_rank_inflight),
             rank,
+            stamp,
         }
+    }
+
+    /// Stamped requests still in flight on `rank` that were dispatched at or
+    /// after `since`.
+    pub fn dp_rank_dispatched_since(&self, rank: u32, since: Instant) -> usize {
+        self.dp_rank_slots[rank as usize].count_acquired_since(since)
+    }
+
+    /// Stamped requests on `rank` that were already in flight before `since`
+    /// and completed at or after `since`; 0 for a rank this worker does not
+    /// have. Pairs with [`Self::dp_rank_dispatched_since`] to credit local
+    /// completions not yet reflected in an engine snapshot.
+    pub fn dp_rank_completed_since(&self, rank: u32, since: Instant) -> usize {
+        self.dp_rank_slots
+            .get(rank as usize)
+            .map_or(0, |slots| slots.count_released_since(since))
+    }
+
+    /// Reserve at selection time so concurrent picks cannot all spill onto
+    /// the same queue before dispatch. Wait for every rank to report again.
+    pub(crate) fn try_prefill_spill(&self, captured_at: Instant) -> bool {
+        let mut last = self.last_prefill_spill.lock();
+        if last.is_some_and(|at| at >= captured_at) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
     }
 
     pub fn router_inflight_load(&self) -> usize {
@@ -672,6 +823,12 @@ mod tests {
     }
 
     #[test]
+    fn dp_rank_turn_starts_independently_per_worker() {
+        let first = test_worker().next_dp_rank_turn();
+        assert!((0..4).any(|_| test_worker().next_dp_rank_turn() != first));
+    }
+
+    #[test]
     fn slots_acquired_since_excludes_earlier_slots() {
         let w = test_worker();
         let _g_old = w.timestamped_load_guard();
@@ -708,5 +865,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let cutoff = Instant::now();
         assert_eq!(w.slots_acquired_since(cutoff), 0);
+    }
+
+    #[test]
+    fn slot_registry_prunes_old_releases() {
+        let reg = SlotRegistry::default();
+        let t0 = Instant::now();
+        let since = t0 + Duration::from_millis(500);
+        {
+            let mut released = reg.released.lock().unwrap();
+            // Released before `since`: excluded from `count_released_since(since)`.
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_millis(200));
+            // Acquired before `since` and released after `since`: counted.
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_millis(800));
+            // Both acquired and released after `since`: excluded to avoid double-subtraction.
+            SlotRegistry::record_release(
+                &mut released,
+                t0 + Duration::from_millis(600),
+                t0 + Duration::from_millis(900),
+            );
+        }
+        assert_eq!(reg.count_released_since(since), 1);
+        assert_eq!(reg.released.lock().unwrap().len(), 3);
+
+        // Recording a release past the retention window prunes all three older entries.
+        {
+            let mut released = reg.released.lock().unwrap();
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_secs(3));
+        }
+        assert_eq!(reg.released.lock().unwrap().len(), 1);
+        assert_eq!(reg.count_released_since(since), 1);
+        assert_eq!(reg.count_released_since(t0 + Duration::from_secs(4)), 0);
     }
 }

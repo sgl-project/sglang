@@ -36,6 +36,25 @@ if [[ "${GPU_FAMILY}" == "mi35x" ]]; then
   ENV_MAP[GPU_ARCHS]="gfx950"
 fi
 
+# The download-sgl-router action puts the binary in the workspace, which the
+# container mounts at /sglang-checkout.
+if [[ -n "${SGLANG_TEST_PD_ROUTER_BINARY:-}" && -n "${GITHUB_WORKSPACE:-}" ]]; then
+  router="/sglang-checkout${SGLANG_TEST_PD_ROUTER_BINARY#"${GITHUB_WORKSPACE}"}"
+  # A router built on the runner can require a newer glibc than the ROCm
+  # container ships. Keep testing the checkout, including any router changes.
+  if ! probe=$(docker exec "$CI_CONTAINER_NAME" "$router" --version 2>&1); then
+    echo "$probe" >&2
+    if [[ "$probe" != *GLIBC_*"not found"* ]]; then
+      exit 1
+    fi
+    echo "Rebuilding sgl-router against the CI container's glibc"
+    router_dir=$(docker exec "$CI_CONTAINER_NAME" mktemp -d /tmp/sgl-router.XXXXXXXX)
+    router="$router_dir/sgl-router"
+    docker exec "$CI_CONTAINER_NAME" bash /sglang-checkout/sgl-router/scripts/build.sh "$router"
+  fi
+  ENV_MAP[SGLANG_TEST_PD_ROUTER_BINARY]="$router"
+fi
+
 # Parse -w/--workdir and -e ENV=VAL
 while [[ $# -gt 0 ]]; do
   case "$1" in

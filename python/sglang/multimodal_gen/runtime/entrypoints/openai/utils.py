@@ -1,62 +1,49 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
-import asyncio
 import dataclasses
-import inspect
 import json
 import os
-import re
-import shutil
+import sys
 import tempfile
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from functools import cache
-from typing import Any, Generator, List, Literal, Optional, Union
+from typing import Any, Generator, Literal, Optional
+from urllib.parse import urlparse
 
-import httpx
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException
 from pydantic import BaseModel
 
+from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.lora import normalize_request_lora
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
-from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
-    ListLorasReq,
-    MergeLoraWeightsReq,
-    SetLoraReq,
-    ShutdownReq,
-    UnmergeLoraWeightsReq,
+from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+    admit_media,
+    admit_structured_media,
 )
-from sglang.multimodal_gen.runtime.entrypoints.utils import (
-    format_lora_message,
-    save_outputs,
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
 )
+from sglang.multimodal_gen.runtime.entrypoints.utils import save_outputs
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
+from sglang.multimodal_gen.runtime.observability.logging import (
+    log_batch_completion,
+    log_generation_timer,
+)
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import trace_req
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.common import parse_size
 from sglang.multimodal_gen.runtime.utils.image_io import (
     ensure_path_within_root,
-    save_base64_image_to_path,
-    save_image_bytes_to_path,
+    temporary_media_directory,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    init_logger,
-    log_batch_completion,
-    log_generation_timer,
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.multimodal.media_io import (
+    check_remote_media_url,
 )
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import trace_req
-
-# re-export LoRA protocol types for backward compatibility
-__all__ = [
-    "SetLoraReq",
-    "MergeLoraWeightsReq",
-    "UnmergeLoraWeightsReq",
-    "ListLorasReq",
-    "ShutdownReq",
-    "format_lora_message",
-]
 
 logger = init_logger(__name__)
 
@@ -80,6 +67,105 @@ def _validate_positive_int(kwargs: dict[str, Any], name: str) -> None:
     value = kwargs.get(name)
     if value is not None and int(value) <= 0:
         raise _bad_request(f"{name} must be positive")
+
+
+# Upper bound for the text-encoder sequence length accepted from HTTP
+# clients. The largest in-tree model caps are 4096 (Anima, Cosmos3) and the
+# largest text length is 8192, so this leaves headroom while bounding the
+# padding allocation a single request can force.
+_MAX_SEQUENCE_LENGTH = 16384
+
+# diffusers_kwargs keys that duplicate validated top-level request fields.
+# The diffusers backend forwards the validated batch values for these names,
+# so accepting them inside diffusers_kwargs would silently override the
+# validated request (e.g. num_inference_steps=0 or width=8192). Clients must
+# pass them as top-level fields instead. Pipeline-specific extras such as
+# SANA-WM camera controls (action, intrinsics, ...) and the documented
+# output_type pass-through are not listed and stay allowed.
+_DIFFUSERS_KWARGS_RESERVED_KEYS = frozenset(
+    {
+        "prompt",
+        "negative_prompt",
+        "num_inference_steps",
+        "guidance_scale",
+        "true_cfg_scale",
+        "width",
+        "height",
+        "num_frames",
+        "generator",
+        "seed",
+        "image",
+        "num_images_per_prompt",
+        "num_outputs_per_prompt",
+    }
+)
+
+
+def _validate_max_sequence_length(value: Any, source: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _bad_request(f"{source} must be an int, got {value!r}")
+    if not 1 <= value <= _MAX_SEQUENCE_LENGTH:
+        raise _bad_request(
+            f"{source} must be between 1 and {_MAX_SEQUENCE_LENGTH}, got {value!r}"
+        )
+
+
+def _validate_flow_shift(value: Any, source: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _bad_request(f"{source} must be a number, got {value!r}")
+    if not 0 < value <= sys.float_info.max:
+        raise _bad_request(f"{source} must be positive and finite")
+
+
+def _validate_diffusers_kwargs(kwargs: dict[str, Any]) -> None:
+    """Validate diffusers_kwargs and the fields it can promote.
+
+    Only network entry points call this (via build_sampling_params); the CLI
+    and Python API are operator-controlled and keep accepting free-form
+    pipeline kwargs.
+    """
+    _validate_max_sequence_length(
+        kwargs.get("max_sequence_length"), "max_sequence_length"
+    )
+    _validate_flow_shift(kwargs.get("flow_shift"), "flow_shift")
+
+    diffusers_kwargs = kwargs.get("diffusers_kwargs")
+    if diffusers_kwargs is None:
+        return
+    if not isinstance(diffusers_kwargs, dict):
+        raise _bad_request(
+            f"diffusers_kwargs must be an object, got {type(diffusers_kwargs).__name__}"
+        )
+    if any(not isinstance(key, str) for key in diffusers_kwargs):
+        raise _bad_request("diffusers_kwargs keys must be strings")
+    reserved = sorted(
+        key for key in diffusers_kwargs if key in _DIFFUSERS_KWARGS_RESERVED_KEYS
+    )
+    if reserved:
+        raise _bad_request(
+            "diffusers_kwargs must not override validated request fields "
+            f"({', '.join(reserved)}); pass them as top-level fields instead"
+        )
+    for name in ("max_sequence_length", "flow_shift"):
+        if (
+            name in diffusers_kwargs
+            and kwargs.get(name) is not None
+            and diffusers_kwargs[name] != kwargs[name]
+        ):
+            raise _bad_request(
+                f"Conflicting top-level and diffusers_kwargs values for {name}"
+            )
+    _validate_max_sequence_length(
+        diffusers_kwargs.get("max_sequence_length"),
+        "diffusers_kwargs.max_sequence_length",
+    )
+    _validate_flow_shift(
+        diffusers_kwargs.get("flow_shift"), "diffusers_kwargs.flow_shift"
+    )
 
 
 def flatten_extra_params(payload: Any) -> dict[str, Any]:
@@ -239,11 +325,8 @@ def temp_dir_if_disabled(
         os.makedirs(configured_path, exist_ok=True)
         yield configured_path
     else:
-        tmp = tempfile.mkdtemp(prefix="sglang_")
-        try:
+        with temporary_media_directory() as tmp:
             yield tmp
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def choose_output_image_ext(
@@ -255,6 +338,51 @@ def choose_output_image_ext(
     if (background or "auto").lower() == "transparent":
         return "png"
     return "jpg"
+
+
+# Upper bound for num_profiled_timesteps when request profiling is enabled;
+# -1 means "all denoising steps". Far above any pipeline's step count, it
+# only guards against absurd schedule values reaching torch.profiler.
+_MAX_PROFILED_TIMESTEPS = 1000
+
+
+def _validate_request_profiling(kwargs: dict[str, Any]) -> None:
+    """Reject per-request profiling unless the server operator opted in.
+
+    A client-supplied ``profile`` makes the worker run ``torch.profiler``
+    and write a uniquely named trace file per request, so an unauthenticated
+    caller could fill the disk (and add large host-memory overhead) with
+    ordinary inference requests. Only network entry points call this; the
+    CLI and Python API still accept ``--profile``.
+    """
+    requested = []
+    for name in ("profile", "profile_all_stages"):
+        value = kwargs.get(name)
+        if value is not None and not isinstance(value, bool):
+            raise _bad_request(f"{name} must be a boolean")
+        if value:
+            requested.append(name)
+    num_steps = kwargs.get("num_profiled_timesteps")
+    if num_steps is not None:
+        requested.append("num_profiled_timesteps")
+    if not requested:
+        return
+    if not envs.SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING:
+        raise _bad_request(
+            "Per-request profiling is disabled on this server "
+            f"({', '.join(requested)}); start the server with "
+            "SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING=1 to allow it"
+        )
+    if num_steps is not None and (
+        isinstance(num_steps, bool)
+        or not isinstance(num_steps, int)
+        or num_steps < -1
+        or num_steps > _MAX_PROFILED_TIMESTEPS
+    ):
+        raise _bad_request(
+            "num_profiled_timesteps must be -1 (all steps) or an integer "
+            f"between 0 and {_MAX_PROFILED_TIMESTEPS}"
+        )
 
 
 _MODEL_PATH_FIELDS = ("upscaling_model_path", "frame_interpolation_model_path")
@@ -272,6 +400,130 @@ def _reject_remote_model_paths(kwargs: dict[str, Any]) -> None:
                 status_code=400,
                 detail=f"{name} must be a local path or a HuggingFace repo id, not a URL",
             )
+
+
+def _validate_request_lora(lora: Any, server_args: Any) -> None:
+    """Request LoRA paths name a local file or a HuggingFace repo, never a URL."""
+    try:
+        adapters = normalize_request_lora(lora)
+    except ValueError as exc:
+        raise _bad_request(str(exc)) from exc
+    if adapters is not None and (
+        server_args.disagg_mode or server_args.stage_deployment is not None
+    ):
+        # the stage transfer protocol carries no adapter list
+        raise _bad_request("lora is not supported with disaggregated serving")
+    for adapter in adapters or ():
+        if adapter.path is not None and "://" in adapter.path:
+            raise _bad_request(
+                "lora path must be a local path or a HuggingFace repo id, not a URL"
+            )
+
+
+_FILE_OUTPUT_PATH_FIELDS = ("perf_dump_path", "output_path")
+
+
+def _validate_file_output_paths(kwargs: dict[str, Any], server_args: Any) -> None:
+    """Contain request-supplied file-output paths under the server output root.
+
+    `perf_dump_path`/`output_path` reach code that creates directories and
+    atomically overwrites files (e.g. PerformanceLogger.dump_benchmark_report),
+    so a client must not point them at arbitrary locations. The containment
+    root is the operator-configured `server_args.output_path` ("outputs/" by
+    default). When the operator disabled on-disk output (root is None), the
+    only paths the server itself generates are temporary directories, so the
+    system temp dir is the fallback root. `output_file_name` is joined onto
+    the output path by SamplingParams.output_file_path(), so it must be a
+    plain file name and cannot smuggle in a `..` traversal.
+    """
+    root = getattr(server_args, "output_path", None) or tempfile.gettempdir()
+    for name in _FILE_OUTPUT_PATH_FIELDS:
+        value = kwargs.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(
+                status_code=400,
+                detail=f"{name} must be a non-empty path string",
+            )
+        try:
+            ensure_path_within_root(value, root)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{name} must stay within the server output directory ({root})",
+            ) from exc
+    file_name = kwargs.get("output_file_name")
+    if file_name is not None and (
+        not isinstance(file_name, str)
+        or not file_name.strip()
+        or file_name in {".", ".."}
+        or "/" in file_name
+        or "\\" in file_name
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="output_file_name must be a plain file name",
+        )
+
+
+# Request fields that name client-supplied media. Their values flow to media
+# loaders (``load_video`` / ``load_image`` / ``av.open``), so every URL among
+# them is validated at the entry point, before any fetch happens.
+_MEDIA_URL_FIELDS = (
+    "video_path",
+    "video_url",
+    "image_path",
+    "input_reference",
+    "reference_url",
+    "control_path",
+)
+
+
+def _validate_remote_media_value(field_name: str, value: str) -> None:
+    """Reject a media field value that would make a loader fetch remotely.
+
+    http(s) URLs must pass the shared media URL policy (public hosts only);
+    ``data:`` URLs are self-contained and allowed; local paths and base64
+    payloads have no scheme and are allowed. Any other scheme-like prefix
+    (``file:``, ``concat:``, ``ftp:``, ...) is rejected: loaders such as
+    PyAV/FFmpeg would interpret it as a fetch protocol. So is a value whose
+    text before the first ``/`` holds ``:`` other than a one-letter drive, and
+    one that starts with ``subfile,``: FFmpeg reads both
+    ``subfile,,start,0,end,9,,:http:h/x`` and ``subfile,//:http:h/x`` as
+    protocol strings with no URL scheme. No DNS lookup here (this runs on the
+    event loop); a hostname's addresses are checked when the loader connects.
+    """
+    head = value.split("/", 1)[0]
+    colon = head.find(":")
+    names_protocol = value.lower().startswith("subfile,") or (
+        colon >= 0 and not (colon == 1 and head[0].isalpha())
+    )
+    try:
+        scheme = urlparse(value).scheme.lower()
+        if scheme in ("http", "https"):
+            check_remote_media_url(value)
+        elif scheme != "data" and ("://" in value or names_protocol):
+            raise _bad_request(
+                f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
+            )
+        return
+    except ValueError:
+        pass
+    # Parser and policy diagnostics can include request data or operator configuration.
+    raise _bad_request(f"{field_name} points to a disallowed media URL")
+
+
+def _validate_remote_media_paths(kwargs: dict[str, Any]) -> None:
+    """Fail fast (400) on remote media URLs the loaders must not fetch."""
+    for name in _MEDIA_URL_FIELDS:
+        value = kwargs.get(name)
+        if value is None:
+            continue
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            if isinstance(item, str) and item:
+                _validate_remote_media_value(name, item)
 
 
 def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
@@ -299,6 +551,37 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     _reject_remote_model_paths(kwargs)
+    _validate_request_lora(kwargs.get("lora"), server_args)
+    _validate_remote_media_paths(kwargs)
+    for field in (
+        *_MEDIA_URL_FIELDS,
+        "audio_path",
+        "pose_video_path",
+        "reference_images",
+    ):
+        if field in kwargs:
+            kwargs[field] = admit_media(kwargs[field])
+    conditions = kwargs.get("condition_inputs")
+    if isinstance(conditions, dict):
+        kwargs["condition_inputs"] = {
+            name: admit_media(value)
+            if name in ("camera_path", "intrinsics_path")
+            else value
+            for name, value in conditions.items()
+        }
+    for field, keys in (
+        ("reference_timeline", {"images"}),
+        ("conditions", {"uri"}),
+        (
+            "multiview",
+            {"vision", "control", "vision_path", "control_path", "condition_path"},
+        ),
+        ("lidar", {"control_path", "condition_path"}),
+    ):
+        if field in kwargs:
+            kwargs[field] = admit_structured_media(kwargs[field], keys)
+    _validate_diffusers_kwargs(kwargs)
+    _validate_request_profiling(kwargs)
     has_explicit_compression = kwargs.get("output_compression") is not None
 
     # parse "WxH" size string if provided
@@ -322,6 +605,7 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
 
     # filter out None values to let SamplingParams defaults apply
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
+    _validate_file_output_paths(kwargs, server_args)
     kwargs.setdefault("save_output", True)
 
     try:
@@ -369,251 +653,14 @@ def resolve_sampling_params_cls(server_args: Any) -> type[SamplingParams]:
             server_args.model_path,
             backend=server_args.backend,
             model_id=server_args.model_id,
+            revision=getattr(server_args, "revision", None),
+            transformer_path=(getattr(server_args, "component_paths", None) or {}).get(
+                "transformer"
+            ),
         )
         if model_info is not None:
             sampling_params_cls = model_info.sampling_param_cls
     return sampling_params_cls
-
-
-def sanitize_upload_filename(filename: str, fallback: str) -> str:
-    name = os.path.basename((filename or "").replace("\\", "/"))
-    if not name or name in {".", ".."}:
-        name = fallback
-
-    stem, ext = os.path.splitext(name)
-    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
-    safe_ext = re.sub(r"[^A-Za-z0-9.]+", "", ext)
-    if not safe_stem:
-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", fallback).strip("._") or "upload"
-    return f"{safe_stem}{safe_ext}"
-
-
-async def save_image_to_path(
-    image: Union[UploadFile, bytes, str],
-    target_path: str,
-    *,
-    prefer_remote_source: bool = False,
-    uploads_root: str | None = None,
-) -> str:
-    if uploads_root is not None:
-        target_path = ensure_path_within_root(target_path, uploads_root)
-    input_path = await _maybe_url_image(
-        image,
-        target_path,
-        prefer_remote_source=prefer_remote_source,
-        uploads_root=uploads_root,
-    )
-    if input_path is None:
-        input_path = await _save_upload_to_path(image, target_path)
-    return input_path
-
-
-# Helpers
-async def save_first_input_image(
-    image_sources,
-    request_id: str,
-    uploads_dir: str,
-    *,
-    prefer_remote_source: bool = False,
-) -> str | None:
-    """Save the first input image from a list of sources and return its path."""
-    image_list = merge_image_input_list(image_sources)
-    if not image_list:
-        return None
-    image = image_list[0]
-
-    os.makedirs(uploads_dir, exist_ok=True)
-
-    filename = image.filename if hasattr(image, "filename") else "url_image"
-    safe_name = sanitize_upload_filename(filename, "url_image")
-    target_path = os.path.join(uploads_dir, f"{request_id}_{safe_name}")
-    return await save_image_to_path(
-        image,
-        target_path,
-        prefer_remote_source=prefer_remote_source,
-        uploads_root=uploads_dir,
-    )
-
-
-async def _save_upload_to_path(
-    upload: Union[UploadFile, bytes], target_path: str
-) -> str:
-    if isinstance(upload, bytes):
-        content = upload
-    elif isinstance(upload, (bytearray, memoryview)):
-        content = bytes(upload)
-    else:
-        read = getattr(upload, "read", None)
-        if not callable(read):
-            raise TypeError(f"Unsupported image upload type: {type(upload).__name__}")
-        content = read()
-        if inspect.isawaitable(content):
-            content = await content
-        if isinstance(content, (bytearray, memoryview)):
-            content = bytes(content)
-        if not isinstance(content, bytes):
-            raise TypeError(
-                f"Image upload read() returned {type(content).__name__}, expected bytes"
-            )
-    return save_image_bytes_to_path(content, target_path)
-
-
-async def _maybe_url_image(
-    img_url: str,
-    target_path: str,
-    *,
-    prefer_remote_source: bool = False,
-    uploads_root: str | None = None,
-) -> str | None:
-    if not isinstance(img_url, str):
-        return None
-
-    if img_url.lower().startswith(("http://", "https://")):
-        # Only bypass persistence when the caller explicitly disables input saves.
-        # Otherwise keep the prefetch outside the measured server stages.
-        if prefer_remote_source:
-            return img_url
-        # download image from URL and persist on disk
-        input_path = await _save_url_image_to_path(
-            img_url, target_path, uploads_root=uploads_root
-        )
-        return input_path
-    elif img_url.startswith("data:image"):
-        if prefer_remote_source:
-            return img_url
-        # encode image base64 url and persist on disk
-        input_path = save_base64_image_to_path(
-            img_url, target_path, uploads_root=uploads_root
-        )
-        return input_path
-    else:
-        raise ValueError("Unsupported image url format")
-
-
-# Arbitrary cap; keeps a hostile or mistaken URL from filling server memory.
-_MAX_IMAGE_DOWNLOAD_BYTES = 50 * 1024 * 1024
-
-
-async def _download_capped_to_temp_file(
-    response: httpx.Response, directory: str
-) -> str:
-    too_large = f"Image exceeds the {_MAX_IMAGE_DOWNLOAD_BYTES} byte download limit"
-    declared = response.headers.get("content-length")
-    if declared and declared.isdigit() and int(declared) > _MAX_IMAGE_DOWNLOAD_BYTES:
-        raise ValueError(too_large)
-    fd, part_path = tempfile.mkstemp(dir=directory)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            total = 0
-            async for chunk in response.aiter_bytes():
-                total += len(chunk)
-                if total > _MAX_IMAGE_DOWNLOAD_BYTES:
-                    raise ValueError(too_large)
-                await asyncio.to_thread(f.write, chunk)
-    except BaseException:
-        os.remove(part_path)
-        raise
-    return part_path
-
-
-async def _save_url_image_to_path(
-    image_url: str, target_path: str, *, uploads_root: str | None = None
-) -> str:
-    """Download image from URL and save to target path."""
-
-    def _is_retryable_download_error(error: Exception) -> bool:
-        if isinstance(error, httpx.HTTPStatusError):
-            status_code = error.response.status_code
-            # Retry on rate limit and transient server-side failures.
-            return status_code == 429 or 500 <= status_code < 600
-        # Retry on transient network/protocol issues.
-        return isinstance(
-            error,
-            (
-                httpx.TimeoutException,
-                httpx.NetworkError,
-                httpx.RemoteProtocolError,
-            ),
-        )
-
-    os.makedirs(os.path.dirname(target_path), exist_ok=True)
-
-    max_attempts = 3
-    backoff_seconds = 0.2
-
-    try:
-        async with httpx.AsyncClient(follow_redirects=True) as client:
-            for attempt in range(1, max_attempts + 1):
-                part_path = None
-                try:
-                    async with client.stream(
-                        "GET", image_url, timeout=10.0
-                    ) as response:
-                        response.raise_for_status()
-                        part_path = await _download_capped_to_temp_file(
-                            response, os.path.dirname(target_path)
-                        )
-
-                    # Determine file extension from content type or URL after downloading
-                    if not os.path.splitext(target_path)[1]:
-                        content_type = response.headers.get("content-type", "").lower()
-
-                        url_path = image_url.split("?")[0]
-                        _, url_ext = os.path.splitext(url_path)
-                        url_ext = url_ext.lower()
-
-                        if url_ext in {
-                            ".jpg",
-                            ".jpeg",
-                            ".png",
-                            ".webp",
-                            ".gif",
-                            ".bmp",
-                        }:
-                            ext = ".jpg" if url_ext == ".jpeg" else url_ext
-                        elif content_type.startswith("image/"):
-                            if "jpeg" in content_type or "jpg" in content_type:
-                                ext = ".jpg"
-                            elif "png" in content_type:
-                                ext = ".png"
-                            elif "webp" in content_type:
-                                ext = ".webp"
-                            else:
-                                ext = ".jpg"  # Default to jpg
-                        elif content_type == "application/octet-stream":
-                            # for octet-stream, if we couldn't get it from URL, default to jpg
-                            ext = ".jpg"
-                        else:
-                            raise ValueError(
-                                f"URL does not point to an image. Content-Type: {content_type}"
-                            )
-                        target_path = f"{target_path}{ext}"
-
-                    if uploads_root is not None:
-                        target_path = ensure_path_within_root(target_path, uploads_root)
-                    # same-filesystem rename publishes only a complete download
-                    os.replace(part_path, target_path)
-
-                    return target_path
-                except Exception as e:
-                    if attempt == max_attempts or not _is_retryable_download_error(e):
-                        raise
-                    wait_s = backoff_seconds * (2 ** (attempt - 1))
-                    logger.warning(
-                        "Retrying image download (%s/%s) for %s after %.1fs due to: %s",
-                        attempt,
-                        max_attempts,
-                        image_url,
-                        wait_s,
-                        e,
-                    )
-                    await asyncio.sleep(wait_s)
-                finally:
-                    if part_path is not None:
-                        with suppress(FileNotFoundError):
-                            os.remove(part_path)
-    except Exception as e:
-        raise Exception(f"Failed to download image from URL {image_url}: {e}")
 
 
 async def process_generation_batch(
@@ -704,34 +751,6 @@ def select_output_variant(
     if values:
         return values[index] if 0 <= index < len(values) else None
     return item.get(one) if index == 0 else None
-
-
-def merge_image_input_list(*inputs: Union[List, Any, None]) -> List:
-    """
-    Merge multiple image input sources into a single list.
-
-    This function handles both single items and lists of items, merging them
-    into a single flattened list. Useful for processing images, URLs, or other
-    multimedia inputs that can come as either single items or lists.
-
-    Args:
-        *inputs: Variable number of inputs, each can be None, single item, or list
-
-    Returns:
-        List: Flattened list of all non-None inputs
-
-    Example:
-        >>> merge_image_input_list(["img1", "img2"], "img3", None)
-        ["img1", "img2", "img3"]
-    """
-    result = []
-    for input_item in inputs:
-        if input_item is not None:
-            if isinstance(input_item, list):
-                result.extend(input_item)
-            else:
-                result.append(input_item)
-    return result
 
 
 def add_common_data_to_response(

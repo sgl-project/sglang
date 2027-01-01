@@ -145,12 +145,26 @@ transfer_item_warp(int32_t lane_id, const void* src_addr, void* dst_addr, int64_
   {
     const uint64_t* __restrict__ src = static_cast<const uint64_t*>(src_addr);
     uint64_t* __restrict__ dst = static_cast<uint64_t*>(dst_addr);
-    for (int j = lane_id; j < total_pairs; j += WARP_SIZE) {
-      uint64_t lo, hi;
-      const uint64_t* s = src + j * 2;
-      asm volatile("ld.global.nc.v2.b64 {%0,%1},[%2];" : "=l"(lo), "=l"(hi) : "l"(s) : "memory");
-      uint64_t* d = dst + j * 2;
-      asm volatile("st.global.cg.v2.b64 [%0],{%1,%2};" ::"l"(d), "l"(lo), "l"(hi) : "memory");
+    // Per 1 KiB chunk a lane loads both of its 16 B pairs before storing either,
+    // so a 656 B MLA row waits one host round trip, not two; ptxas can sink .nc loads below stores, so check the SASS.
+    constexpr int kPairsPerLane = 2;
+#pragma unroll 1
+    for (int p0 = 0; p0 < total_pairs; p0 += WARP_SIZE * kPairsPerLane) {
+      uint64_t lo[kPairsPerLane], hi[kPairsPerLane];
+#pragma unroll
+      for (int k = 0; k < kPairsPerLane; ++k) {
+        const int j = p0 + k * WARP_SIZE + lane_id;
+        if (j < total_pairs) {
+          asm volatile("ld.global.nc.v2.b64 {%0,%1},[%2];" : "=l"(lo[k]), "=l"(hi[k]) : "l"(src + j * 2) : "memory");
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kPairsPerLane; ++k) {
+        const int j = p0 + k * WARP_SIZE + lane_id;
+        if (j < total_pairs) {
+          asm volatile("st.global.cg.v2.b64 [%0],{%1,%2};" ::"l"(dst + j * 2), "l"(lo[k]), "l"(hi[k]) : "memory");
+        }
+      }
     }
   }
 
@@ -444,7 +458,7 @@ __global__ void load_cache_to_device_buffer_kernel(
         if (token_pos >= 0 && token_pos < seq_len) {
           device_loc = req_device_buffer_locs[token_pos];
         }
-      } else if (i < count && token_pos >= 0) {
+      } else if (i < count && token_pos >= 0 && token_pos < seq_len) {
         device_loc = req_device_buffer_locs[token_pos];
       }
       req_top_k_device_locs[i] = device_loc;
@@ -502,12 +516,10 @@ __global__ void load_cache_to_device_buffer_kernel(
   // Insert top-k tokens into shared-memory hash table.
   for (int i = tid; i < NUM_TOP_K_TOKENS; i += BLOCK_SIZE) {
     const int32_t token_idx = resolve_selected_token<SPARSE_BLOCK_SIZE, TopKIsBlocks>(req_top_k, i);
-    if constexpr (TopKIsBlocks || PassThroughDeviceLocs) {
-      if (token_idx < 0 || token_idx >= seq_len) {
-        s_top_k_tokens[i] = TOKEN_HIT;
-        req_top_k_device_locs[i] = -1;
-        continue;
-      }
+    if (token_idx < 0 || token_idx >= seq_len) {
+      s_top_k_tokens[i] = TOKEN_HIT;
+      req_top_k_device_locs[i] = -1;
+      continue;
     }
     if constexpr (PassThroughDeviceLocs) {
       const int32_t pool_loc = req_device_locs[token_idx];
@@ -585,23 +597,13 @@ __global__ void load_cache_to_device_buffer_kernel(
     __syncthreads();
 
     if (warp_id == 0) {
-#ifdef USE_ROCM
-      // ROCm wavefront64: WARP_SIZE (64) > NUM_WARPS (16 at block_size=1024),
-      // so the wide-count form below would let lanes beyond this iteration's
-      // NUM_WARPS-wide window write the accumulator into s_chunk_offset
-      // positions belonging to future iterations, corrupting their reads.
-      // Bound the scan window to NUM_WARPS lanes.
+      // Each iteration produces NUM_WARPS chunks, not a full warp of chunks.
       const int scan_offset = iter * NUM_WARPS + 1;
       const int scan_count = min(scan_offset + NUM_WARPS, NUM_BUFFER_CHUNKS + 1);
       total_hit_count = warp_inclusive_scan(s_chunk_offset, lane_id, scan_offset, scan_count, total_hit_count);
       total_evict_count =
           warp_inclusive_scan(s_evict_chunk_offset, lane_id, scan_offset, scan_count, total_evict_count);
-#else
-      total_hit_count =
-          warp_inclusive_scan(s_chunk_offset, lane_id, chunk_idx + 1, NUM_BUFFER_CHUNKS + 1, total_hit_count);
-      total_evict_count =
-          warp_inclusive_scan(s_evict_chunk_offset, lane_id, chunk_idx + 1, NUM_BUFFER_CHUNKS + 1, total_evict_count);
-#endif
+
       if (tid == 0) {
         s_total_hits = total_hit_count;
       }
@@ -660,13 +662,10 @@ __global__ void load_cache_to_device_buffer_kernel(
     __syncthreads();
 
     if (warp_id == 0) {
-#ifdef USE_ROCM
       const int scan_offset = iter * NUM_WARPS + 1;
       const int scan_count = min(scan_offset + NUM_WARPS, NUM_TOKEN_CHUNKS + 1);
       total_misses = warp_inclusive_scan(s_chunk_offset, lane_id, scan_offset, scan_count, total_misses);
-#else
-      total_misses = warp_inclusive_scan(s_chunk_offset, lane_id, chunk_idx + 1, NUM_TOKEN_CHUNKS + 1, total_misses);
-#endif
+
       if (tid == 0) {
         s_total_misses = total_misses;
       }

@@ -1,6 +1,9 @@
 export const config = {
   modelName: "Ming-Image",
-  supportedHardware: ["h200"],
+  supportedHardware: ["h200", "arc_b"],
+  hardware: [
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
+  ],
   groupHardware: false,
   matchDims: [],
   overlayDims: [
@@ -10,11 +13,11 @@ export const config = {
       scope: "base",
       default: "text",
       description:
-        "Design serves generation and editing. Decomposition uses the separate Design-Layer checkpoint.",
+        "Design serves generation and editing. Decomposition uses the separate Design-Layer 0.2 checkpoint.",
       options: [
         { id: "text", label: "Design: generation" },
         { id: "edit", label: "Design: edit" },
-        { id: "layer", label: "Design-Layer: decompose" },
+        { id: "layer", label: "Design-Layer 0.2: decompose" },
       ],
     },
     {
@@ -104,11 +107,18 @@ export const config = {
     resource: {
       limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 2 } },
       verifiedRecipes: [],
-      autoTopology: (s) => ({
-        tp_size: 1,
-        ulysses_degree: Number(s.gpus_per_node),
-        ring_degree: 1,
-      }),
+      autoTopology: (s) =>
+        s.hw === "arc_b"
+          ? {
+              tp_size: Number(s.gpus_per_node),
+              ulysses_degree: 1,
+              ring_degree: 1,
+            }
+          : {
+              tp_size: 1,
+              ulysses_degree: Number(s.gpus_per_node),
+              ring_degree: 1,
+            },
       validateTopology: (s, topology) => {
         const errors = [];
         const { tp_size: tp, ulysses_degree: sp, ring_degree: ring } = topology;
@@ -142,17 +152,24 @@ export const config = {
       const errors = resource.validateTopology(s, topology);
       const world = Number(s.nodes) * Number(s.gpus_per_node);
       const verifiedServe =
-        s.hw === "h200" &&
-        world === 1 &&
-        s.placement === "resident" &&
-        s.attention === "platform";
+        (s.hw === "h200" &&
+          world === 1 &&
+          s.placement === "resident" &&
+          s.attention === "platform") ||
+        (s.hw === "arc_b" &&
+          world === 2 &&
+          topology.tp_size === 2 &&
+          s.mode === "text" &&
+          s.placement === "resident" &&
+          s.attention === "platform");
       const verifiedRequest =
         verifiedServe &&
-        s.resolution === "512" &&
-        (s.mode !== "layer" || Number(s.layers) === 2);
+        (s.hw === "arc_b"
+          ? s.resolution === "1024"
+          : s.resolution === "512" && (s.mode !== "layer" || Number(s.layers) === 2));
       const model =
         s.mode === "layer"
-          ? "inclusionAI/Ming-Image-0.1-Design-Layer"
+          ? "inclusionAI/Ming-Image-0.2-Design-Layer"
           : "inclusionAI/Ming-Image-0.1-Design";
       const flags = [`--model-path ${model}`];
       if (world > 1)

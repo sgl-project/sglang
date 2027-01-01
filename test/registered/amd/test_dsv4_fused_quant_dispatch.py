@@ -9,7 +9,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=10, suite="stage-a-test-1-gpu-small-amd")
+register_amd_ci(est_time=10, suite="base-a-test-1-gpu-small-amd")
 
 
 class TestFusedQuantDispatch(unittest.TestCase):
@@ -74,13 +74,6 @@ class TestFusedQuantDispatch(unittest.TestCase):
                         stack.enter_context(
                             mock.patch.object(
                                 unified_kv_gate, "is_unified_kv_fp8", return_value=False
-                            )
-                        )
-                        stack.enter_context(
-                            mock.patch.object(
-                                model.envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY,
-                                "get",
-                                return_value=False,
                             )
                         )
                         stack.enter_context(

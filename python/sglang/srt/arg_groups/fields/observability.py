@@ -24,7 +24,6 @@ class Observability(msgspec.Struct):
     """Namespace ``observability``."""
 
     _NS_PATH = "observability"
-
     # -------------------------------------------------------------------------
     # Logging, metrics, and tracing
     # -------------------------------------------------------------------------
@@ -70,14 +69,12 @@ class Observability(msgspec.Struct):
         Optional[str],
         "Folder path to dump requests from the last 5 min before a crash (if any). If not specified, crash dumping is disabled.",
     ] = None
-    show_time_cost: A[bool, "Show time cost of custom marks."] = False
     enable_metrics: A[bool, "Enable log prometheus metrics."] = False
-    smg_http_sidecar_port: A[
+    metrics_server_port: A[
         Optional[int],
-        Arg(
-            help="Port for the HTTP sidecar server in legacy SMG gRPC mode (--smg-grpc-mode). Serves Prometheus metrics and profiling endpoints. Defaults to --port + 1. Not used in HTTP mode.",
-            aliases=["--grpc-http-sidecar-port"],
-        ),
+        "Dedicated HTTP port for serving Prometheus /metrics. When set (with "
+        "--enable-metrics), /metrics is served only on this port and not on the "
+        "main API port. Unset by default (serves /metrics on --port).",
     ] = None
     enable_mfu_metrics: A[
         bool,
@@ -147,7 +144,7 @@ class Observability(msgspec.Struct):
     ] = False
     kv_events_config: A[
         Optional[str],
-        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port.",
+        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port. With the zmq publisher, the Rust server also streams the same batches on --grpc-port (sglang.api.v1.KvEvents). Set snapshot_endpoint (e.g. tcp://*:5559) to let a router that starts late fetch the current cache state; /server_info advertises its port too. Its exports are at least snapshot_min_interval seconds apart (default 1), and past snapshot_max_blocks cached blocks (default 1000000) it answers FAILED until restart. The snapshot endpoint is experimental.",
     ] = None
     load_publish_endpoint: A[
         Optional[str],

@@ -1,6 +1,5 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-import ipaddress
 import logging
 import os
 import socket
@@ -42,14 +41,6 @@ def upload_without_sync(batch, device):
         }
     )
     return pinned.to(device, non_blocking=True)
-
-
-def is_valid_ipv6_address(address: str) -> bool:
-    try:
-        ipaddress.IPv6Address(address)
-        return True
-    except ValueError:
-        return False
 
 
 def normalize_gpu_ids(gpu_ids: Any) -> list[int] | None:
@@ -150,6 +141,7 @@ def get_zmq_socket(
     bind: bool,
     max_bind_retries: int = 10,
     same_port: bool = False,
+    use_peer_policy: bool = False,
 ) -> tuple[zmq.Socket, str]:
     """
     Create and configure a ZMQ socket.
@@ -163,6 +155,7 @@ def get_zmq_socket(
         same_port: If True, retry on the same port instead of incrementing.
             Useful when the port must be fixed (e.g., disagg sockets where
             DiffusionServer connects to a pre-determined port).
+        use_peer_policy: Apply SRT's peer allowlist and source IP to TCP pool traffic.
 
     Returns:
         A tuple of (socket, actual_endpoint). The actual_endpoint may differ from the
@@ -198,6 +191,13 @@ def get_zmq_socket(
     else:
         raise ValueError(f"Unsupported socket type: {socket_type}")
 
+    def bind_socket(address):
+        if use_peer_policy and address.startswith("tcp://"):
+            from sglang.srt.utils.network import restrict_zmq_peers
+
+            restrict_zmq_peers(context, socket)
+        socket.bind(address)
+
     if bind:
         # Parse port from endpoint for retry logic
         import re
@@ -229,7 +229,7 @@ def get_zmq_socket(
                             f"on same port {original_port}..."
                         )
 
-                    socket.bind(current_endpoint)
+                    bind_socket(current_endpoint)
 
                     if attempt > 0:
                         logger.warning(
@@ -274,10 +274,15 @@ def get_zmq_socket(
                 raise last_exception
         else:
             # No retry logic needed (either no port in endpoint or max_bind_retries == 1)
-            socket.bind(endpoint)
+            bind_socket(endpoint)
             return socket, endpoint
     else:
-        socket.connect(endpoint)
+        if use_peer_policy:
+            from sglang.srt.utils.network import zmq_connect
+
+            zmq_connect(socket, endpoint)
+        else:
+            socket.connect(endpoint)
         return socket, endpoint
 
     return socket, endpoint

@@ -2,17 +2,17 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_cpu_ci(est_time=8, suite="stage-b-test-cpu-intel")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 import unittest
 from array import array
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.layers.sampler import apply_custom_logit_processor
 from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_THINKING,
@@ -21,17 +21,24 @@ from sglang.srt.parser.inkling_tokenizer import (
 )
 from sglang.srt.sampling.custom_logit_processor import (
     NGRAM_OUTPUT_ONLY_KEY,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
     DeepseekOCRNoRepeatNGramLogitProcessor,
     DeepSeekR1ThinkingBudgetLogitProcessor,
     DisallowedTokensLogitsProcessor,
     InklingThinkingBudgetLogitProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
+    _uncommitted_output_ids,
+    apply_custom_logit_processor,
+    output_ids_with_uncommitted,
 )
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
+    SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import REQUEST_REASONING_END_TOKEN_IDS_KEY
+from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -65,26 +72,19 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
             top_ps=torch.ones(batch_size),
             top_ks=torch.zeros(batch_size, dtype=torch.int32),
             min_ps=torch.zeros(batch_size),
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
             vocab_size=4,
-            has_custom_logit_processor=True,
+            facts=SamplingFacts(custom_logit_processor=True),
             custom_params=params,
-            custom_logit_processor={
-                0: ProcessorEntry(
-                    processor=processor, rows=[0, 2], indices=torch.tensor([0, 2])
+            custom_logit_processors=[
+                ProcessorRows(
+                    processor=processor, rows_host=[0, 2], rows=torch.tensor([0, 2])
                 )
-            },
+            ],
             device="cpu",
         )
         logits = torch.zeros(batch_size * num_tokens, 4)
 
-        apply_custom_logit_processor(
-            logits, sampling_info, num_tokens_in_batch=num_tokens
-        )
+        apply_custom_logit_processor(logits, sampling_info, rows_per_request=num_tokens)
 
         expected = torch.tensor(
             [[1.0] * 4, [1.0] * 4, [0.0] * 4, [0.0] * 4, [3.0] * 4, [3.0] * 4]
@@ -92,88 +92,54 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
         self.assertTrue(torch.equal(logits, expected))
 
 
-class TestCustomLogitProcessorRows(CustomTestCase):
-    """The recorded row list must select the same rows as the device indices.
-
-    Rows and indices are two representations of one selection, rebuilt at three
-    separate sites. Every other case here constructs the entry by hand, so only
-    a filtered or merged batch exercises both representations at once -- drift
-    between them would process the wrong rows with nothing turning red.
-    """
-
-    KEY = 0
-
-    @staticmethod
-    def _mark_row(logits, custom_params):
-        logits[:, 1] = 1.0
+class _WriteRowId(CustomLogitProcessor):
+    def __call__(self, logits, custom_param_list=None):
+        for i, params in enumerate(custom_param_list):
+            logits[i, 0] = params["row"]
         return logits
 
-    def _info(self, batch_size, rows):
-        return SamplingBatchInfo(
-            temperatures=torch.ones(batch_size, 1),
-            top_ps=torch.ones(batch_size),
-            top_ks=torch.zeros(batch_size, dtype=torch.int32),
-            min_ps=torch.zeros(batch_size),
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
-            vocab_size=4,
-            penalizer_orchestrator=MagicMock(is_required=False),
-            has_custom_logit_processor=True,
-            custom_params=[{"row": i} for i in range(batch_size)],
-            custom_logit_processor={
-                self.KEY: ProcessorEntry(
-                    processor=self._mark_row,
-                    rows=list(rows),
-                    indices=torch.tensor(rows, dtype=torch.long),
-                )
-            },
-            device="cpu",
+
+class TestCustomLogitProcessorRows(CustomTestCase):
+    def test_a_reordered_batch_keeps_each_row_on_its_own_params(self):
+        """Retraction reorders the running batch in keep-preference order, not
+        ascending. A row then fed another request's params, so the page guard
+        forced or allowed EOS on the wrong document. Covers both the all-rows
+        and the gathered-rows path."""
+        processor_str = _WriteRowId.to_str()
+        exec_context = SimpleNamespace(
+            features=SimpleNamespace(enable_custom_logit_processor=True),
+            deterministic=SimpleNamespace(enable_deterministic_inference=False),
         )
-
-    def test_rows_track_the_mask_and_both_paths_agree(self):
-        # Rows [0, 2] of 3; keep [0, 2] remaps them to [0, 1] of 2.
-        info = self._info(3, [0, 2])
-        info.filter_batch([0, 2], torch.tensor([0, 2]))
-        # Merge a 2-row batch whose only opted-in row is old index 1.
-        info.merge_batch(self._info(2, [1]))
-
-        entry = info.custom_logit_processor[self.KEY]
-        self.assertEqual(entry.rows, entry.indices.tolist())
-
-        expected = torch.zeros(4, 4)
-        expected[[0, 1, 3], 1] = 1.0
-        logits = torch.zeros(4, 4)
-        apply_custom_logit_processor(logits, info)
-        self.assertTrue(torch.equal(logits, expected))
-
-    def test_a_reordering_filter_keeps_each_row_on_its_own_params(self):
-        """Retraction filters the running batch in keep-preference order, not
-        ascending. The rows path then fed every row another request's params,
-        so the page guard forced or allowed EOS on the wrong document."""
-
-        def write_row_id(logits, custom_params):
-            for i, params in enumerate(custom_params):
-                logits[i, 0] = params["row"]
-            return logits
-
+        # Row j holds request order[j].
+        order = [2, 0, 1]
         for opted_in in ([0, 1, 2], [0, 2]):
             with self.subTest(opted_in=opted_in):
-                info = self._info(3, opted_in)
-                entry = info.custom_logit_processor[self.KEY]
-                info.custom_logit_processor = {
-                    self.KEY: ProcessorEntry(
-                        processor=write_row_id, rows=entry.rows, indices=entry.indices
+                reqs = [
+                    SimpleNamespace(
+                        custom_logit_processor=(
+                            processor_str if rid in opted_in else None
+                        ),
+                        grammar=None,
+                        return_sampling_mask=False,
+                        sampling_params=SimpleNamespace(
+                            custom_params={"row": rid},
+                            logit_bias=None,
+                            sampling_seed=None,
+                        ),
                     )
-                }
-                # New row j holds old request keep[j].
-                keep = [2, 0, 1]
-                info.filter_batch(keep, torch.tensor(keep))
+                    for rid in order
+                ]
+                info = SamplingBatchInfo(vocab_size=4, device="cpu")
+                with patch(
+                    "sglang.srt.sampling.sampling_batch_info.get_exec",
+                    return_value=exec_context,
+                ):
+                    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
+                    rows = rows._replace(facts=SamplingFacts())
+                    info.set_launch_state(reqs, rows, num_prefill_rows=0)
                 logits = torch.full((3, 4), -1.0)
                 apply_custom_logit_processor(logits, info)
-                want = [float(old) if old in opted_in else -1.0 for old in keep]
+                want = [float(rid) if rid in opted_in else -1.0 for rid in order]
                 self.assertEqual(logits[:, 0].tolist(), want)
 
 
@@ -215,6 +181,31 @@ class TestDisallowedTokensLogitsProcessor(CustomTestCase):
         params = [{"token_ids": [1, 2]}, {"token_ids": [3, 4]}]
         with self.assertRaises(AssertionError):
             self.processor(logits, params)
+
+    def test_rows_without_token_ids_stay_unmasked(self):
+        """A request that selects the processor without token_ids must not crash
+        sampling; its row stays unmasked while other rows keep their mask."""
+        result = self.processor(torch.ones(1, 10), [None])
+        torch.testing.assert_close(result, torch.ones(1, 10))
+
+        params = [
+            {"token_ids": [2, 5]},
+            None,
+            {REQUEST_REASONING_END_TOKEN_IDS_KEY: [7]},
+            {"token_ids": [2, 5]},
+        ]
+        result = self.processor(torch.ones(4, 10), params)
+        expected = torch.ones(4, 10)
+        expected[0, [2, 5]] = -float("inf")
+        expected[3, [2, 5]] = -float("inf")
+        torch.testing.assert_close(result, expected)
+
+
+def _assert_logits_unchanged(test, params):
+    logits = test._logits()
+    original = logits.clone()
+    result = test.processor(logits, params)
+    test.assertTrue(torch.equal(result, original))
 
 
 # ThinkingBudgetLogitProcessor (using Qwen3 variant)
@@ -278,10 +269,7 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         """Test skip when THINKING_START is absent (no thinking phase)."""
         req = _make_req(origin_input_ids=[100, 101], output_ids=[102])
         params = [{"thinking_budget": 0, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_skips_when_thinking_already_ended(self):
         """Test skip when THINKING_END already appeared."""
@@ -290,42 +278,27 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
             output_ids=[100, self.END, 200],
         )
         params = [{"thinking_budget": 0, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_skips_when_budget_is_none(self):
         """Test that thinking_budget=None is ignored even during thinking phase."""
         req = _make_req(origin_input_ids=[self.START], output_ids=[100] * 10)
         params = [{"thinking_budget": None, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_skips_when_budget_is_negative(self):
         """Test that negative thinking_budget is treated as disabled (no enforcement)."""
         req = _make_req(origin_input_ids=[self.START], output_ids=[100] * 10)
         params = [{"thinking_budget": -1, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_none_params_returns_unchanged(self):
         """Test that passing None as param list returns logits unchanged."""
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, None)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, None)
 
     def test_empty_params_returns_unchanged(self):
         """Test that passing empty param list returns logits unchanged."""
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, [])
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, [])
 
     def test_budget_zero_forces_immediate_end(self):
         """Test that budget=0 forces thinking to end immediately."""
@@ -364,10 +337,7 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         # Most recent START at index 3, tokens_after_start = 2
         # Budget=4 → 2 < 4 → no modification (index 0 would have given 5)
         params = [{"thinking_budget": 4, "__req__": req}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_inkling_end_token_in_prompt_does_not_disable_budget(self):
         proc = InklingThinkingBudgetLogitProcessor()
@@ -507,35 +477,23 @@ class TestDeepseekOCRNoRepeatNGramLogitProcessor(CustomTestCase):
         """ngram_size=0 is invalid and should be skipped (no modification)."""
         req = _make_req(output_ids=[1, 2, 1, 2])
         params = [{"__req__": req, "ngram_size": 0, "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_window_size_zero_skips(self):
         """Test that window_size=0 disables ngram checking (no modification)."""
         req = _make_req(output_ids=[1, 2, 1, 2])
         params = [{"__req__": req, "ngram_size": 2, "window_size": 0}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_empty_params_returns_unchanged(self):
         """Test that None param list returns logits unchanged (early return)."""
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, None)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, None)
 
     def test_short_sequence_skips(self):
         """Sequence shorter than ngram_size should be skipped."""
         req = _make_req(output_ids=[1])
         params = [{"__req__": req, "ngram_size": 3, "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_unigram_mode(self):
         """ngram_size=1 bans any token already seen in the window."""
@@ -553,19 +511,13 @@ class TestDeepseekOCRNoRepeatNGramLogitProcessor(CustomTestCase):
     def test_none_req_skips(self):
         """If __req__ is missing, the batch item should be skipped."""
         params = [{"ngram_size": 2, "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_invalid_ngram_size_type_skips(self):
         """Non-numeric ngram_size should be handled gracefully."""
         req = _make_req(output_ids=[1, 2, 1, 2])
         params = [{"__req__": req, "ngram_size": "invalid", "window_size": 100}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_falsy_params_in_list_skipped(self):
         """A falsy entry (None, {}, 0) in param list should be skipped."""
@@ -586,10 +538,7 @@ class TestDeepseekOCRNoRepeatNGramLogitProcessor(CustomTestCase):
         # search_end (2) <= search_start (2) → skip
         req = _make_req(output_ids=[1, 2, 3, 4])
         params = [{"__req__": req, "ngram_size": 3, "window_size": 2}]
-        logits = self._logits()
-        original = logits.clone()
-        result = self.processor(logits, params)
-        self.assertTrue(torch.equal(result, original))
+        _assert_logits_unchanged(self, params)
 
     def test_invalid_whitelist_type_handled(self):
         """Test graceful handling of non-iterable whitelist_token_ids."""
@@ -905,6 +854,105 @@ class TestNGramProcessorBatchEdits(CustomTestCase):
         finally:
             torch.cuda.set_sync_debug_mode(previous)
         self.assertTrue(torch.equal(result.cpu(), self._expected()))
+
+
+class TestUncommittedOutputIdsReadAsOutput(CustomTestCase):
+    """A row's uncommitted output ids read as a request whose output holds them."""
+
+    def _check(self, processor, params, prompt, output, uncommitted_cases, vocab):
+        for uncommitted in uncommitted_cases:
+            with self.subTest(
+                processor=type(processor).__name__, uncommitted=uncommitted
+            ):
+                as_uncommitted = processor(
+                    torch.zeros(1, vocab),
+                    [
+                        {
+                            **params,
+                            "__req__": _make_req(prompt, output),
+                            UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted,
+                        }
+                    ],
+                )
+                as_output = processor(
+                    torch.zeros(1, vocab),
+                    [{**params, "__req__": _make_req(prompt, output + uncommitted)}],
+                )
+                self.assertTrue(torch.equal(as_uncommitted, as_output))
+
+    def test_thinking_budget(self):
+        p = Qwen3ThinkingBudgetLogitProcessor
+        # Under the budget, at it without a newline, at it after one.
+        self._check(
+            p(),
+            {"thinking_budget": 4},
+            [p.THINKING_START_TOKEN_ID],
+            [100, 101, 102],
+            [[], [103], [103, p.NEW_LINE_TOKEN_ID]],
+            vocab=200000,
+        )
+
+    def test_page_guard(self):
+        page, eos, img = 7, 1, 50
+        params = {"max_page_tokens": 3, "page_token_id": page, "eos_token_id": eos}
+        # One page open of two, then the page's cap, then the last page open.
+        self._check(
+            DeepseekOCRNoRepeatNGramLogitProcessor(),
+            params,
+            [page, img, page, img],
+            [page, 10],
+            [[], [11, 12], [page]],
+            vocab=100,
+        )
+
+    def test_page_guard_state_counts_committed_output_only(self):
+        page = 7
+        req = _make_req([page, 50, page, 50], [page, 10])
+        DeepseekOCRNoRepeatNGramLogitProcessor()(
+            torch.zeros(1, 100),
+            [
+                {
+                    "__req__": req,
+                    "max_page_tokens": 3,
+                    "page_token_id": page,
+                    "eos_token_id": 1,
+                    UNCOMMITTED_OUTPUT_IDS_KEY: [page, 11],
+                }
+            ],
+        )
+        st = req.page_guard_state
+        self.assertEqual((st.seen, st.marks, st.last), (2, 1, 0))
+
+
+class TestUncommittedOutputIdsMalformed(CustomTestCase):
+    """A malformed __uncommitted_output_ids__ (e.g. the int 1 from a client)
+    must read as no uncommitted tokens, not raise inside the forward pass."""
+
+    def test_malformed_uncommitted_reads_as_none(self):
+        req = SimpleNamespace(output_ids=array("q", [7, 8]))
+        for value in (1, "ab", [1, "x"], {"a": 1}, [2**70]):
+            self.assertEqual(
+                list(
+                    output_ids_with_uncommitted(
+                        req, {UNCOMMITTED_OUTPUT_IDS_KEY: value}
+                    )
+                ),
+                [7, 8],
+            )
+        self.assertEqual(
+            list(output_ids_with_uncommitted(req, {UNCOMMITTED_OUTPUT_IDS_KEY: [9]})),
+            [7, 8, 9],
+        )
+
+    def test_uncommitted_reaches_page_guard_uncopied(self):
+        """The per-row page-guard read must hand the engine's list through as
+        is; converting it to an array cost 5-10x per verify row."""
+        uncommitted = [9, 10, 11]
+        self.assertIs(
+            _uncommitted_output_ids({UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted}),
+            uncommitted,
+        )
+        self.assertEqual(_uncommitted_output_ids({UNCOMMITTED_OUTPUT_IDS_KEY: 1}), ())
 
 
 if __name__ == "__main__":

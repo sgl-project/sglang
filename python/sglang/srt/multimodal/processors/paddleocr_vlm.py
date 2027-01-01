@@ -19,6 +19,7 @@ from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 
 class PaddleOCRVLImageProcessor(QwenVLImageProcessor):
     models = [PaddleOCRVLForConditionalGeneration]
+    supports_packed_image_artifacts = False
 
     # A document page is a far heavier preprocessing unit than a chat image:
     # resize + normalize + patchify of a full-resolution scan costs tens of

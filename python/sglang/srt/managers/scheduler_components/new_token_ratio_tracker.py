@@ -7,7 +7,7 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 @dataclass(slots=True, kw_only=True)

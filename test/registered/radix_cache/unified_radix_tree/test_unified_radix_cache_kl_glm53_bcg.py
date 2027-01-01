@@ -35,7 +35,7 @@ from sglang.test.test_utils import (
 
 # Full GLM-5.3 weights require the same runner as the existing B200 recipe.
 # Provisional wall time including startup; calibrate with the B200 CI timing.
-register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=551, stage="extra-b", runner_config="4-gpu-b200")
 
 MODEL_PATH = "zai-org/GLM-5.3-Flash"
 TRACK_INTERVAL = 256
@@ -117,7 +117,6 @@ class TestUnifiedGLM53HiCacheSlowLoadBCG(CustomTestCase):
                     "python",
                     SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES=str(DELAY_CYCLES),
                     SGLANG_ENABLE_CUDA_GRAPH_DEDUP="0",
-                    SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND="0",
                     SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS="1",
                 ),
             )

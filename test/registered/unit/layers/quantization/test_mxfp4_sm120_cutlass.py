@@ -263,7 +263,52 @@ def test_dsv4_sm120_matches_direct_flashinfer(monkeypatch, stated_tp_group):
     assert torch.equal(actual, expected)
 
 
-def test_gpt_oss_sm120_padding_layout_and_kernel(monkeypatch, stated_tp_group):
+@pytest.mark.parametrize(
+    ("config_kwargs", "interleaved", "swiglu_params", "use_swiglu_step"),
+    [
+        pytest.param(
+            {"gemm1_alpha": 1.702, "gemm1_clamp_limit": 7.0},
+            True,
+            (1.702, 1.0, 7.0),
+            False,
+            id="gpt-oss",
+        ),
+        pytest.param({}, False, (None, None, None), False, id="silu"),
+        pytest.param(
+            {
+                "gate_up_interleaved": False,
+                "gemm1_alpha": 1.5,
+                "gemm1_clamp_limit": 5.0,
+            },
+            False,
+            (1.5, 1.0, 5.0),
+            False,
+            id="custom-swiglu",
+        ),
+        pytest.param(
+            {"swiglu_limit": 6.0},
+            False,
+            (1.0, 0.0, 6.0),
+            False,
+            id="clamped-silu",
+        ),
+        pytest.param(
+            {"gemm1_clamp_limit": 2.0},
+            False,
+            (1.0, 0.0, 2.0),
+            True,
+            id="post-silu-clamp",
+        ),
+    ],
+)
+def test_sm120_padding_layout_and_kernel(
+    monkeypatch,
+    stated_tp_group,
+    config_kwargs,
+    interleaved,
+    swiglu_params,
+    use_swiglu_step,
+):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     if torch.cuda.get_device_capability() != (12, 0):
@@ -341,8 +386,7 @@ def test_gpt_oss_sm120_padding_layout_and_kernel(monkeypatch, stated_tp_group):
         top_k=4,
         activation="silu",
         is_gated=True,
-        gemm1_alpha=1.702,
-        gemm1_clamp_limit=7.0,
+        **config_kwargs,
     )
     # The fused func reads the layer's MoE placement off the config.
     config.layer = layer
@@ -350,47 +394,36 @@ def test_gpt_oss_sm120_padding_layout_and_kernel(monkeypatch, stated_tp_group):
     method.runner = MoeRunner(MoeRunnerBackend.FLASHINFER_MXFP4, config)
     method._process_weights_for_sm120_cutlass(layer)
 
-    expected_w13 = torch.zeros(
-        num_experts,
-        2 * padded_intermediate,
-        padded_hidden // 2,
-        dtype=torch.uint8,
-        device="cuda",
-    )
-    expected_w13[:, :intermediate, : hidden // 2] = w13[:, 1::2]
-    expected_w13[
-        :, padded_intermediate : padded_intermediate + intermediate, : hidden // 2
-    ] = w13[:, 0::2]
-    expected_w13_scale = torch.zeros(
-        num_experts,
-        2 * padded_intermediate,
-        padded_hidden // 32,
-        dtype=torch.uint8,
-        device="cuda",
-    )
+    gate = slice(0, None, 2) if interleaved else slice(intermediate)
+    up = slice(1, None, 2) if interleaved else slice(intermediate, None)
+    gate_out = slice(padded_intermediate, padded_intermediate + intermediate)
+    expected_w13 = torch.zeros_like(layer.w13_weight)
+    expected_w13[:, :intermediate, : hidden // 2] = w13[:, up]
+    expected_w13[:, gate_out, : hidden // 2] = w13[:, gate]
+    expected_w13_scale = torch.zeros_like(layer.w13_weight_scale)
     expected_w13_scale[:, :intermediate, : hidden // 32] = w13_scale.view(torch.uint8)[
-        :, 1::2
+        :, up
     ]
-    expected_w13_scale[
-        :,
-        padded_intermediate : padded_intermediate + intermediate,
-        : hidden // 32,
-    ] = w13_scale.view(torch.uint8)[:, 0::2]
+    expected_w13_scale[:, gate_out, : hidden // 32] = w13_scale.view(torch.uint8)[
+        :, gate
+    ]
     expected_w13_scale = block_scale_interleave(expected_w13_scale).reshape_as(
         expected_w13_scale
     )
+    expected_w13_bias = torch.zeros_like(layer.w13_weight_bias)
+    expected_w13_bias[:, :intermediate] = w13_bias[:, up]
+    expected_w13_bias[:, gate_out] = w13_bias[:, gate]
     assert torch.equal(layer.w13_weight, expected_w13)
     assert torch.equal(layer.w13_weight_scale, expected_w13_scale)
-    assert torch.equal(layer.w13_weight_bias[:, :intermediate], w13_bias[:, 1::2])
-    assert torch.equal(
-        layer.w13_weight_bias[
-            :, padded_intermediate : padded_intermediate + intermediate
-        ],
-        w13_bias[:, 0::2],
-    )
-    assert torch.all(layer.swiglu_alpha == 1.702)
-    assert torch.all(layer.swiglu_beta == 1.0)
-    assert torch.all(layer.swiglu_limit == 7.0)
+    assert torch.equal(layer.w13_weight_bias, expected_w13_bias)
+    for actual, expected in zip(
+        (layer.swiglu_alpha, layer.swiglu_beta, layer.swiglu_limit), swiglu_params
+    ):
+        if expected is None:
+            assert actual is None
+        else:
+            torch.testing.assert_close(actual, torch.full_like(actual, expected))
+    assert method._use_swiglu_step is use_swiglu_step
     assert layer._mxfp4_backend == "flashinfer_cutlass_sm120"
 
     x = torch.randn(
@@ -445,7 +478,9 @@ def test_gpt_oss_sm120_padding_layout_and_kernel(monkeypatch, stated_tp_group):
         swiglu_limit=layer.swiglu_limit,
         use_w4_group_scaling=False,
         use_mxfp8_act_scaling=True,
-        activation_type=ActivationType.Swiglu,
+        activation_type=(
+            ActivationType.SwigluStep if use_swiglu_step else ActivationType.Swiglu
+        ),
         tune_max_num_tokens=8,
         output=expected,
     )

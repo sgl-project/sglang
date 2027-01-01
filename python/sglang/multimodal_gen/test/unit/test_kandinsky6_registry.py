@@ -81,7 +81,7 @@ def test_model_routing(monkeypatch, model_path, expected):
     monkeypatch.setattr(
         registry,
         "maybe_download_model_index",
-        lambda _: {"_class_name": pipeline.pipeline_name},
+        lambda _, *, revision=None: {"_class_name": pipeline.pipeline_name},
     )
     assert registry.is_registered_diffusion_model_path(model_path)
     info = registry.get_model_info(model_path, backend="sglang")
@@ -165,7 +165,7 @@ def test_request_defaults_and_overrides(
     monkeypatch.setattr(
         registry,
         "maybe_download_model_index",
-        lambda _: {"_class_name": "Kandinsky6TI2VAPipeline"},
+        lambda _, *, revision=None: {"_class_name": "Kandinsky6TI2VAPipeline"},
     )
     args = SimpleNamespace(
         backend="sglang",

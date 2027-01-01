@@ -21,7 +21,9 @@ from sglang.srt.multimodal.cache import (
     snapshot_media,
 )
 from sglang.srt.multimodal.cache.digest import media_identity
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.utils import is_hip
 
 _CALLER_IDENTITY_KEYS = ("hash", "pad_value", "pad_values", "identity")
 
@@ -40,15 +42,21 @@ def unwrap_kimi_images(images):
     ]
 
 
-def kimi_image_identity(content_config_digest: str, grid_thw: Sequence[int]) -> bytes:
+def kimi_image_identity(
+    content_config_digest: str,
+    grid_thw: Sequence[int],
+    *,
+    checkpoint_retry: bool = False,
+) -> bytes:
     """Bind a full source/config digest to the image's token grid."""
     digest = parse_content_hash(content_config_digest)
     if digest is None:
         raise ValueError("Kimi image identity requires a content digest")
+    grid = tuple(int(dim) for dim in grid_thw)
     return media_identity(
         bytes.fromhex(digest[len(CONTENT_HASH_PREFIX) :]),
         modality="image",
-        metadata=tuple(int(dim) for dim in grid_thw),
+        metadata=("checkpoint-resize", grid) if checkpoint_retry else grid,
     )
 
 
@@ -88,7 +96,8 @@ class KimiGridMMDataMixin:
             return super()._load_single_item(data, modality, *args, **kwargs)
         # hash the bytes already on the host, before nvJPEG creates a GPU tensor
         snapshot = snapshot_media(data)
-        image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
+        with decoding_admitted_media(snapshot.data):
+            image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
         return KimiLoadedImage(image, snapshot.content_digest)
 
     def process_mm_data(self, input_text, images=None, **kwargs):
@@ -158,7 +167,12 @@ class KimiGridMMDataMixin:
                 continue
             item.set_identity(
                 kimi_image_identity(
-                    self.kimi_content_config_digest(images[index]), grid
+                    self.kimi_content_config_digest(images[index]),
+                    grid,
+                    # K2.5 and K3 bind identity before moving GPU patches to CPU.
+                    checkpoint_retry=is_hip()
+                    and item.feature is not None
+                    and item.feature.device.type == "cpu",
                 )
             )
 

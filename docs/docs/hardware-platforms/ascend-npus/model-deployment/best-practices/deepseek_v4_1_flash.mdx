@@ -1,0 +1,940 @@
+---
+title: "DeepSeek-V4.1-Flash"
+metatags:
+  description: "Best Practice for DeepSeek-V4.1-Flash on Ascend NPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for DeepSeek-V4.1-Flash on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [DeepSeek-V4.1-Flash Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash).
+
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
+</Note>
+
+### Low Latency
+
+| Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| DeepSeek-V4.1-Flash | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 10s | W4A8 INT8 | [Optimal Configuration](#deepseek-v4-1-flash-w4a8-1p1d-16cards-in128k-out1k-prefix90-20ms) |
+| DeepSeek-V4.1-Flash | 950PR/DT Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 10s | FP4 | [Optimal Configuration](#deepseek-v4-1-flash-fp4-1p1d-16cards-950pr/dt-series-in128k-out1k-prefix90-20ms) |
+
+## Optimal Configuration
+
+<a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
+
+### DeepSeek-V4.1-Flash W4A8 1P1D 16Cards IN128K OUT1K PREFIX90 20ms
+
+**Model**: DeepSeek-V4.1-Flash
+
+**Model ID**: Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
+
+**Hardware**: A3 Series Products
+
+**Cards**: 16
+
+**Deploy Mode**: PD Disaggregation
+
+**Quantization**: W4A8 INT8
+
+**Dataset**: 128k+1k (90% prefix cache hit rate)
+
+**TPOT**: 20ms
+
+**TTFT**: 10s
+
+#### Model Deployment
+
+Save the Prefill and Decode scripts on the corresponding nodes, and set `MC_TENT_CONF` in both to the path of `memfabric_tent.json`. The file is needed only on the prefill and decode nodes; the Router does not use it.
+
+<Tabs>
+  <Tab title="Prefill">
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   P_IP: prefill node IP address
+#   MC_TENT_CONF: path to the memfabric_tent.json configuration file
+#   MODEL_PATH: path to the model weights directory
+#   HCCL_SOCKET_IFNAME: network interface name for HCCL
+#   GLOO_SOCKET_IFNAME: network interface name for Gloo
+# ============================================================
+
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+sysctl -w kernel.sched_migration_cost_ns=50000
+
+unset https_proxy
+unset http_proxy
+unset HTTPS_PROXY
+unset HTTP_PROXY
+unset ASCEND_LAUNCH_BLOCKING
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_MF_TRANSFER_PROTOCOL=sdma
+export DEEPEP_HCCL_BUFFSIZE=1400
+export GLOO_SOCKET_IFNAME=<network-interface>
+export HCCL_BUFFSIZE=400
+export HCCL_CONNECT_TIMEOUT=300
+export HCCL_EXEC_TIMEOUT=1800
+export HCCL_IF_BASE_PORT=61800
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_SOCKET_IFNAME=<network-interface>
+export INF_NAN_MODE_FORCE_DISABLE=1
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=1920
+export SGLANG_DEFAULT_THINKING=0
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=300
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=300
+export SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX=1
+export SGLANG_DSPARK_FOLDED_PROPOSAL=1
+export SGLANG_DSPARK_FUSED_ACCEPT_TAIL=1
+export SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0
+export SGLANG_DSPARK_USE_GREEDY_DRAFT=1
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_ENABLE_SPEC_V2=1
+export SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE=128
+export SGLANG_NPU_A3_FUSED_ENGRAM_GATE=1
+export SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0
+export SGLANG_NPU_DSPARK_BF16_WO_A=1
+export SGLANG_NPU_DSPARK_MEGA_MHC=1
+export SGLANG_NPU_DSV41_PAGED_INDEXER=0
+export SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1
+export SGLANG_NPU_MEGA_MOE_FAST_PREP=1
+export SGLANG_NPU_MEGA_MOE_FUSE_SHARED_EXPERT=1
+export SGLANG_NPU_USE_FIAS_V2_BSND=1
+export SGLANG_NPU_USE_MULTI_STREAM=1
+export SGLANG_NPU_USE_SCATTER_PA_KV_CACHE=1
+export SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE=1
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
+export SGLANG_OPT_DSV41_A3_DP_INFLIGHT=1
+export SGLANG_OPT_DSV41_A3_ENGRAM_PREFETCH=1
+export SGLANG_OPT_DSV41_A3_EPLB_BOOTSTRAP=1
+export SGLANG_OPT_DSV41_A3_EPLB_BULK_COPY=1
+export SGLANG_OPT_DSV41_A3_EPLB_SHARD=1
+export SGLANG_OPT_DSV41_A3_GATE_DRAW_OVERLAP=1
+export SGLANG_OPT_DSV41_A3_MHC_GATE_OVERLAP=1
+export SGLANG_OPT_DSV41_A3_PACKED_GATE=1
+export SGLANG_OPT_DSV41_A3_VERIFY_FUSION=1
+export SGLANG_OPT_DSV41_A3_VERIFY_MASK=1
+export SGLANG_OPT_DSV41_DSPARK_MID_FOLD=1
+export SGLANG_OPT_DSV41_DSPARK_POST_FOLD=1
+export SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE=1
+export SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS=1
+export SGLANG_OPT_FP8_WO_A_GEMM=False
+export SGLANG_OPT_FUSE_WQA_WKV=1
+export SGLANG_OPT_SCHEDULER_SHM_SYNC=1
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_SET_CPU_AFFINITY=1
+export SGL_IDLE_COALESCE_MS=0
+export SGL_IDLE_COALESCE_QUIET_MS=0
+export SGL_MEGA_MOE_ARCH22_IMPL=ascendc
+export STREAMS_PER_DEVICE=32
+export TASK_QUEUE_ENABLE=1
+
+# ====== Mooncake + TENT + MemFabric ======
+MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib,mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
+MEMFABRIC_PACKAGE_DIR="$(python3 -c 'import pathlib,memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
+export LD_LIBRARY_PATH="$MEMFABRIC_PACKAGE_DIR/lib:$MOONCAKE_PACKAGE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MC_USE_TENT=1
+export MF_PROTOCOL=device_sdma
+export MF_TRANSFER_TIMEOUT=10000
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+# Clear legacy settings that may change the transfer path
+unset MC_FORCE_TCP MF_DATA_OP_TYPE SGLANG_MF_SPLIT_PROTOCOLS
+
+P_IP="<your prefill ip>"
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+export MC_TENT_CONF=/path/to/memfabric_tent.json
+
+sglang serve \
+    --model-path ${MODEL_PATH} \
+    --served-model-name dsv4 \
+    --host ${P_IP} \
+    --port 30000 \
+    --disaggregation-mode prefill \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-bootstrap-port 18998 \
+    --watchdog-timeout 1200 \
+    --device npu \
+    --attention-backend dsv4 \
+    --page-size 128 \
+    --trust-remote-code \
+    --tp-size 16 \
+    --ep-size 16 \
+    --attn-dp-size 16 \
+    --enable-dp-lm-head \
+    --engram-config '{
+        "placement": "cpu",
+        "replication": "per_node",
+        "pool": {
+            "store_url": "tcp://127.0.0.1:24680"
+        }
+    }' \
+    --moe-a2a-backend ascend_ops \
+    --disable-shared-experts-fusion \
+    --moe-ascend-ops-config '{
+        "prefill": "fused_op",
+        "decode": "fused_op",
+        "fused_op_max_tokens_per_rank": 1920
+    }' \
+    --speculative-algorithm DSPARK \
+    --speculative-draft-model-path ${MODEL_PATH} \
+    --speculative-draft-model-quantization modelslim \
+    --speculative-draft-attention-backend ascend \
+    --speculative-num-draft-tokens 8 \
+    --speculative-dspark-block-size 7 \
+    --speculative-moe-a2a-backend ascend_ops \
+    --speculative-moe-ascend-ops-config '{
+        "prefill": "alltoallv",
+        "decode": "low_latency"
+    }' \
+    --skip-server-warmup \
+    --cuda-graph-backend-prefill disabled \
+    --cuda-graph-backend-decode disabled \
+    --enable-encoder-swa-bounded-replay \
+    --enable-decoder-swa-bounded-replay \
+    --context-length 139264 \
+    --mem-fraction-static 0.81 \
+    --swa-full-tokens-ratio 0.25 \
+    --max-total-tokens 262144 \
+    --max-running-requests 96 \
+    --max-prefill-tokens 131072 \
+    --chunked-prefill-size 30720 \
+    --load-balance-method round_robin \
+    --load-snapshot-publish-interval 1 \
+    --enable-eplb \
+    --ep-dispatch-algorithm dynamic \
+    --ep-num-redundant-experts 64 \
+    --eplb-rebalance-num-iterations 512 \
+    --expert-distribution-recorder-buffer-size 128 \
+    --json-model-override-args '{
+        "architectures": [
+            "DeepseekV4ForCausalLM"
+        ],
+        "quantization_config": null
+    }' \
+    --language-model-only \
+    --reasoning-parser deepseek-v4 \
+    --enable-metrics \
+    --enable-cache-report \
+    --tokenizer-worker-num 8 \
+    --detokenizer-worker-num 4
+```
+
+  </Tab>
+  <Tab title="Decode">
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   D_IP: decode node IP address
+#   MC_TENT_CONF: path to the memfabric_tent.json configuration file
+#   MODEL_PATH: path to the model weights directory
+#   HCCL_SOCKET_IFNAME: network interface name for HCCL
+#   GLOO_SOCKET_IFNAME: network interface name for Gloo
+# ============================================================
+
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+sysctl -w kernel.sched_migration_cost_ns=50000
+
+unset https_proxy
+unset http_proxy
+unset HTTPS_PROXY
+unset HTTP_PROXY
+unset ASCEND_LAUNCH_BLOCKING
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_MF_TRANSFER_PROTOCOL=sdma
+export DEEPEP_HCCL_BUFFSIZE=1400
+export GLOO_SOCKET_IFNAME=<network-interface>
+export HCCL_BUFFSIZE=400
+export HCCL_CONNECT_TIMEOUT=300
+export HCCL_EXEC_TIMEOUT=1800
+export HCCL_IF_BASE_PORT=61800
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_SOCKET_IFNAME=<network-interface>
+export INF_NAN_MODE_FORCE_DISABLE=1
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=96
+export SGLANG_DEFAULT_THINKING=0
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=300
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=300
+export SGLANG_DSPARK_FOLDED_PROPOSAL=1
+export SGLANG_DSPARK_FUSED_ACCEPT_TAIL=1
+export SGLANG_DSPARK_NVLINK_VOCAB_GATHER=0
+export SGLANG_DSPARK_USE_GREEDY_DRAFT=1
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_ENABLE_SPEC_V2=1
+export SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE=128
+export SGLANG_NPU_A3_FUSED_ENGRAM_GATE=1
+export SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0
+export SGLANG_NPU_DSPARK_BF16_WO_A=1
+export SGLANG_NPU_DSPARK_MEGA_MHC=1
+export SGLANG_NPU_DSV41_PAGED_INDEXER=0
+export SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1
+export SGLANG_NPU_MEGA_MOE_FAST_PREP=1
+export SGLANG_NPU_MEGA_MOE_FUSE_SHARED_EXPERT=1
+export SGLANG_NPU_USE_FIAS_V2_BSND=1
+export SGLANG_NPU_USE_MULTI_STREAM=1
+export SGLANG_NPU_USE_SCATTER_PA_KV_CACHE=1
+export SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE=1
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
+export SGLANG_OPT_DSV41_A3_DP_INFLIGHT=1
+export SGLANG_OPT_DSV41_A3_DSPARK_MC2=1
+export SGLANG_OPT_DSV41_A3_ENGRAM_PREFETCH=1
+export SGLANG_OPT_DSV41_A3_EPLB_BOOTSTRAP=1
+export SGLANG_OPT_DSV41_A3_EPLB_BULK_COPY=1
+export SGLANG_OPT_DSV41_A3_EPLB_SHARD=1
+export SGLANG_OPT_DSV41_A3_GATE_DRAW_OVERLAP=1
+export SGLANG_OPT_DSV41_A3_MHC_GATE_OVERLAP=1
+export SGLANG_OPT_DSV41_A3_PACKED_GATE=1
+export SGLANG_OPT_DSV41_A3_VERIFY_FUSION=1
+export SGLANG_OPT_DSV41_A3_VERIFY_MASK=1
+export SGLANG_OPT_DSV41_DSPARK_MID_FOLD=1
+export SGLANG_OPT_DSV41_DSPARK_POST_FOLD=1
+export SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE=1
+export SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS=1
+export SGLANG_OPT_FP8_WO_A_GEMM=False
+export SGLANG_OPT_FUSE_WQA_WKV=1
+export SGLANG_OPT_SCHEDULER_SHM_SYNC=1
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_SET_CPU_AFFINITY=1
+export SGL_MEGA_MOE_ARCH22_IMPL=ascendc
+export STREAMS_PER_DEVICE=32
+export TASK_QUEUE_ENABLE=1
+
+# ====== Mooncake + TENT + MemFabric ======
+MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib,mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
+MEMFABRIC_PACKAGE_DIR="$(python3 -c 'import pathlib,memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
+export LD_LIBRARY_PATH="$MEMFABRIC_PACKAGE_DIR/lib:$MOONCAKE_PACKAGE_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export MC_USE_TENT=1
+export MF_PROTOCOL=device_sdma
+export MF_TRANSFER_TIMEOUT=10000
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+# Clear legacy settings that may change the transfer path
+unset MC_FORCE_TCP MF_DATA_OP_TYPE SGLANG_MF_SPLIT_PROTOCOLS
+
+D_IP="<your decode ip>"
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+export MC_TENT_CONF=/path/to/memfabric_tent.json
+
+sglang serve \
+    --model-path ${MODEL_PATH} \
+    --served-model-name dsv4 \
+    --host ${D_IP} \
+    --port 30000 \
+    --disaggregation-mode decode \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-bootstrap-port 18998 \
+    --watchdog-timeout 1200 \
+    --device npu \
+    --attention-backend dsv4 \
+    --page-size 128 \
+    --trust-remote-code \
+    --tp-size 16 \
+    --ep-size 16 \
+    --attn-dp-size 16 \
+    --enable-dp-lm-head \
+    --engram-config '{
+        "placement": "cpu",
+        "replication": "per_node",
+        "pool": {
+            "store_url": "tcp://127.0.0.1:24680"
+        }
+    }' \
+    --moe-a2a-backend ascend_ops \
+    --disable-shared-experts-fusion \
+    --moe-ascend-ops-config '{
+        "prefill": "fused_op",
+        "decode": "fused_op",
+        "fused_op_max_tokens_per_rank": 96
+    }' \
+    --speculative-algorithm DSPARK \
+    --speculative-draft-model-path ${MODEL_PATH} \
+    --speculative-draft-model-quantization modelslim \
+    --speculative-draft-attention-backend ascend \
+    --speculative-num-draft-tokens 8 \
+    --speculative-dspark-block-size 7 \
+    --speculative-moe-a2a-backend ascend_ops \
+    --speculative-moe-ascend-ops-config '{
+        "prefill": "alltoallv",
+        "decode": "low_latency"
+    }' \
+    --skip-server-warmup \
+    --cuda-graph-backend-prefill disabled \
+    --cuda-graph-bs-decode 1 2 3 4 5 6 7 8 10 12 \
+    --context-length 139264 \
+    --mem-fraction-static 0.84 \
+    --swa-full-tokens-ratio 0.02 \
+    --max-total-tokens 1310720 \
+    --max-running-requests 192 \
+    --max-prefill-tokens 131072 \
+    --chunked-prefill-size 1536 \
+    --load-balance-method round_robin \
+    --load-snapshot-publish-interval 1 \
+    --enable-eplb \
+    --ep-dispatch-algorithm dynamic \
+    --ep-num-redundant-experts 64 \
+    --eplb-rebalance-num-iterations 4096 \
+    --expert-distribution-recorder-buffer-size 128 \
+    --json-model-override-args '{
+        "architectures": [
+            "DeepseekV4ForCausalLM"
+        ],
+        "quantization_config": null
+    }' \
+    --language-model-only \
+    --reasoning-parser deepseek-v4 \
+    --enable-metrics \
+    --enable-cache-report \
+    --tokenizer-worker-num 8 \
+    --detokenizer-worker-num 4
+```
+
+  </Tab>
+  <Tab title="Router">
+
+```bash Command
+# ============================================================
+# Before running, replace the following placeholders:
+#   <your prefill ip>: prefill node IP address
+#   <your decode ip>: decode node IP address
+# ============================================================
+
+sgl-router \
+    --model-id dsv4 \
+    --host 0.0.0.0 \
+    --port 6688 \
+    --worker-urls http://<your prefill ip>:30000 http://<your decode ip>:30000 \
+    --no-tokenizer \
+    --policy power_of_two \
+    --decode-policy power_of_two \
+    --dp-aware \
+    --dp-rank-policy round_robin \
+    --decode-dp-rank-policy round_robin \
+    --request-timeout-secs 600 \
+    --stream-idle-timeout-secs 600 \
+    --retry-max-attempts 1
+```
+
+  </Tab>
+  <Tab title="memfabric_tent.json">
+
+Save this file as `memfabric_tent.json` on both the prefill and decode nodes, and set `MC_TENT_CONF` in the Prefill and Decode scripts to its path.
+
+The two copies are identical except for `rpc_server_hostname`: set it to the prefill node's IP on the prefill node and to the decode node's IP on the decode node.
+
+```json
+{
+  "metadata_type": "p2p",
+  "rpc_server_hostname": "<your node ip>",
+  "rpc_server_port": 0,
+  "log_level": "info",
+  "transports": {
+    "memfabric": {
+      "enable": true
+    },
+    "ascend_direct": {
+      "enable": false
+    },
+    "rdma": {
+      "enable": false
+    },
+    "tcp": {
+      "enable": false
+    },
+    "shm": {
+      "enable": false
+    },
+    "gds": {
+      "enable": false
+    },
+    "hp_tcp": {
+      "enable": false
+    },
+    "fabric": {
+      "enable": false
+    },
+    "mnnvl": {
+      "enable": false
+    },
+    "nvlink": {
+      "enable": false
+    }
+  },
+  "policy": [
+    {
+      "name": "default_memory",
+      "segment_type": "memory",
+      "transports": [
+        "memfabric"
+      ]
+    }
+  ]
+}
+```
+
+  </Tab>
+</Tabs>
+
+#### Benchmark
+
+Use the following command to reproduce the 128k+1k workload with a 90% shared prefix:
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
+
+```bash Command
+python -m sglang.benchmark.serving \
+    --dataset-name generated-shared-prefix \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 6688 \
+    --gsp-num-groups 1 \
+    --gsp-prompts-per-group 4096 \
+    --gsp-system-prompt-len 117964 \
+    --gsp-question-len 13107 \
+    --gsp-output-len 1024 \
+    --max-concurrency 104 \
+    --num-prompts 4096 \
+    --request-rate 3
+```
+
+### DeepSeek-V4.1-Flash FP4 1P1D 16Cards 950PR/DT Series IN128K OUT1K PREFIX90 20ms
+
+**Model**: DeepSeek-V4.1-Flash
+
+**Model ID**: deepseek-ai/DeepSeek-V4.1-Flash-1017
+
+**Hardware**: 950PR/DT Series Products
+
+**Cards**: 16
+
+**Deploy Mode**: PD Disaggregation
+
+**Quantization**: FP4
+
+**Dataset**: 128k+1k (90% prefix cache hit rate)
+
+**TPOT**: 20ms
+
+**TTFT**: 10s
+
+#### Model Deployment
+
+Use the official FP4 checkpoint `deepseek-ai/DeepSeek-V4.1-Flash-1017` on the 950PR/DT Series. Save the Prefill and Decode scripts on the corresponding nodes, and set `MC_TENT_CONF` in both to the path of `memfabric_tent.json`. The file is needed only on the prefill and decode nodes; the Router does not use it.
+
+<Tabs>
+  <Tab title="Prefill">
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   P_IP: prefill node IP address
+#   MC_TENT_CONF: path to the memfabric_tent.json configuration file
+#   MODEL_PATH: path to the model weights directory
+#   HCCL_SOCKET_IFNAME: network interface name for HCCL
+#   GLOO_SOCKET_IFNAME: network interface name for Gloo
+# ============================================================
+
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+unset ASCEND_LAUNCH_BLOCKING HCCL_HOST_SOCKET_PORT_RANGE HCCL_DETERMINISTIC
+
+source /usr/local/Ascend/cann/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+SITE_PACKAGES="$(python3 -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("mooncake").origin).parent.parent)')"
+DRIVER_LIB=/usr/local/Ascend/driver/lib64
+export LD_LIBRARY_PATH="$SITE_PACKAGES/memfabric_hybrid/lib:$SITE_PACKAGES/mooncake:$DRIVER_LIB/driver:$DRIVER_LIB/common:$DRIVER_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HF_HUB_OFFLINE=1
+export PYTHONUNBUFFERED=1
+export PYTHONDONTWRITEBYTECODE=1
+export XDG_CACHE_HOME="$PWD/cache"
+export TRITON_CACHE_DIR="$PWD/cache/triton"
+export TORCH_EXTENSIONS_DIR="$PWD/cache/torch"
+export CANNBOTDSL_CACHE_DIR="$PWD/cache/cannbot"
+mkdir -p "$TORCH_EXTENSIONS_DIR" "$TRITON_CACHE_DIR" "$CANNBOTDSL_CACHE_DIR"
+
+export HCCL_SOCKET_IFNAME=<network-interface>
+export GLOO_SOCKET_IFNAME=<network-interface>
+export HCCL_CONNECT_TIMEOUT=300
+export HCCL_EXEC_TIMEOUT=900
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_BUFFSIZE=128
+
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export STREAMS_PER_DEVICE=32
+export SGLANG_SET_CPU_AFFINITY=1
+export TASK_QUEUE_ENABLE=1
+export INF_NAN_MODE_FORCE_DISABLE=1
+export OMP_NUM_THREADS=2
+export SGLANG_NPU_USE_MULTI_STREAM=1
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0
+export SGLANG_DSV4_FP4_EXPERTS=True
+export SGLANG_OPT_FUSE_WQA_WKV=1
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_USE_OVERLAP_STORE_CACHE=False
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
+export SGLANG_OPT_FP8_WO_A_GEMM=False
+export SGLANG_COMPRESSOR_PREFILL_USE_TRITON=1
+export SGLANG_COMPRESSOR_DECODE_USE_TRITON=1
+export SGLANG_DEFAULT_THINKING=1
+export SGLANG_DSV4_REASONING_EFFORT=max
+export SGLANG_DSV4_GRAPH_MAX_SEQ=131072
+export SGLANG_DSPARK_USE_GREEDY_DRAFT=1
+export SGLANG_ENABLE_SPEC_V2=1
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_DSPARK_FAST_KERNEL=0
+export FORCE_DRAFT_MODEL_NON_QUANT=1
+export SGLANG_NPU_FUSE_MEGA_MOE_INPUTS=1
+export SGLANG_NPU_DIRECT_DSPARK_SPARSE=1
+export SGL_IDLE_COALESCE_MS=0
+
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=1
+export MF_DEVICE_URMA_ENABLE_UBOE=1
+export MF_HYBM_USE_VMM_SEGMENT=1
+export MF_LOG_LEVEL=2
+export MF_PROTOCOL=device_urma
+export MF_TRANSFER_TIMEOUT=10000
+export MC_USE_TENT=1
+# Clear legacy settings that may change the transfer path
+unset MC_FORCE_TCP MF_DATA_OP_TYPE SGLANG_MF_SPLIT_PROTOCOLS
+
+P_IP="<your prefill ip>"
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017
+export MC_TENT_CONF=/path/to/memfabric_tent.json
+
+export SGLANG_ADMIN_API_KEY=${SGLANG_ADMIN_API_KEY:-sglang-admin}
+export SGLANG_HOST_IP="$P_IP"
+export MOONCAKE_LOCAL_HOSTNAME="$P_IP"
+ulimit -c 0
+
+sglang serve \
+    --model-path ${MODEL_PATH} \
+    --served-model-name dsv4 \
+    --host ${P_IP} \
+    --port 30000 \
+    --disaggregation-mode prefill \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-bootstrap-port 32155 \
+    --nccl-port 32157 \
+    --tp-size 8 \
+    --attn-dp-size 8 \
+    --enable-dp-lm-head \
+    --tokenizer-worker-num 8 \
+    --device npu \
+    --page-size 128 \
+    --trust-remote-code \
+    --attention-backend dsv4 \
+    --language-model-only \
+    --load-balance-method round_robin \
+    --swa-prefix-tails 32 \
+    --context-length 135168 \
+    --mem-fraction-static 0.86 \
+    --kv-cache-dtype auto \
+    --json-model-override-args '{"architectures":["DeepseekV4ForCausalLM"]}' \
+    --reasoning-parser deepseek-v4 \
+    --ep-size 8 \
+    --moe-a2a-backend ascend_ops \
+    --enable-eplb \
+    --ep-dispatch-algorithm dynamic \
+    --enable-metrics \
+    --enable-cache-report \
+    --disable-prefill-cuda-graph \
+    --disable-decode-cuda-graph \
+    --enable-decoder-swa-bounded-replay \
+    --speculative-algorithm DSPARK \
+    --speculative-moe-ascend-ops-config '{"decode":"low_latency"}' \
+    --speculative-draft-attention-backend ascend \
+    --speculative-num-draft-tokens 6 \
+    --speculative-dspark-block-size 5 \
+    --watchdog-timeout 1800 \
+    --max-running-requests 96 \
+    --max-total-tokens 327680 \
+    --chunked-prefill-size 215040 \
+    --max-prefill-tokens 262144 \
+    --optimistic-prefill-attempts 1 \
+    --prefill-max-requests 2 \
+    --pp-max-micro-batch-size 4 \
+    --engram-config '{"placement":"cpu","pool":{"store_url":"tcp://127.0.0.1:18626"}}' \
+    --enable-prefill-delayer \
+    --prefill-delayer-max-delay-passes 96 \
+    --ep-num-redundant-experts 8 \
+    --eplb-rebalance-num-iterations 16 \
+    --expert-distribution-recorder-buffer-size 16 \
+    --expert-balancedness-report-mode server_log \
+    --eplb-min-rebalancing-utilization-threshold 0.89 \
+    --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}'
+```
+
+  </Tab>
+  <Tab title="Decode">
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   D_IP: decode node IP address
+#   MC_TENT_CONF: path to the memfabric_tent.json configuration file
+#   MODEL_PATH: path to the model weights directory
+#   HCCL_SOCKET_IFNAME: network interface name for HCCL
+#   GLOO_SOCKET_IFNAME: network interface name for Gloo
+# ============================================================
+
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+unset ASCEND_LAUNCH_BLOCKING HCCL_HOST_SOCKET_PORT_RANGE HCCL_DETERMINISTIC
+
+source /usr/local/Ascend/cann/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+SITE_PACKAGES="$(python3 -c 'import importlib.util,pathlib;print(pathlib.Path(importlib.util.find_spec("mooncake").origin).parent.parent)')"
+DRIVER_LIB=/usr/local/Ascend/driver/lib64
+export LD_LIBRARY_PATH="$SITE_PACKAGES/memfabric_hybrid/lib:$SITE_PACKAGES/mooncake:$DRIVER_LIB/driver:$DRIVER_LIB/common:$DRIVER_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HF_HUB_OFFLINE=1
+export PYTHONUNBUFFERED=1
+export PYTHONDONTWRITEBYTECODE=1
+export XDG_CACHE_HOME="$PWD/cache"
+export TRITON_CACHE_DIR="$PWD/cache/triton"
+export TORCH_EXTENSIONS_DIR="$PWD/cache/torch"
+export CANNBOTDSL_CACHE_DIR="$PWD/cache/cannbot"
+mkdir -p "$TORCH_EXTENSIONS_DIR" "$TRITON_CACHE_DIR" "$CANNBOTDSL_CACHE_DIR"
+
+export HCCL_SOCKET_IFNAME=<network-interface>
+export GLOO_SOCKET_IFNAME=<network-interface>
+export HCCL_CONNECT_TIMEOUT=300
+export HCCL_EXEC_TIMEOUT=900
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_BUFFSIZE=400
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1200
+
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export STREAMS_PER_DEVICE=32
+export SGLANG_SET_CPU_AFFINITY=1
+export TASK_QUEUE_ENABLE=1
+export INF_NAN_MODE_FORCE_DISABLE=1
+export OMP_NUM_THREADS=2
+export SGLANG_NPU_USE_MULTI_STREAM=1
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0
+export SGLANG_DSV4_FP4_EXPERTS=True
+export SGLANG_OPT_FUSE_WQA_WKV=1
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_USE_OVERLAP_STORE_CACHE=False
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
+export SGLANG_OPT_FP8_WO_A_GEMM=False
+export SGLANG_COMPRESSOR_PREFILL_USE_TRITON=1
+export SGLANG_COMPRESSOR_DECODE_USE_TRITON=1
+export SGLANG_DEFAULT_THINKING=1
+export SGLANG_DSV4_REASONING_EFFORT=max
+export SGLANG_DSV4_GRAPH_MAX_SEQ=131072
+export SGLANG_DSPARK_USE_GREEDY_DRAFT=1
+export SGLANG_ENABLE_SPEC_V2=1
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_DSPARK_FAST_KERNEL=0
+export FORCE_DRAFT_MODEL_NON_QUANT=1
+export SGLANG_NPU_FUSE_MEGA_MOE_INPUTS=1
+export SGLANG_NPU_DIRECT_DSPARK_SPARSE=1
+export SGL_IDLE_COALESCE_MS=0
+export SGLANG_NPU_DSV41_VERIFY_OVERLAP=1
+export SGLANG_NPU_DSV41_DP_FOLD_ACCEPT=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=288
+
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=1
+export MF_DEVICE_URMA_ENABLE_UBOE=1
+export MF_HYBM_USE_VMM_SEGMENT=1
+export MF_LOG_LEVEL=2
+export MF_PROTOCOL=device_urma
+export MF_TRANSFER_TIMEOUT=10000
+export MC_USE_TENT=1
+# Clear legacy settings that may change the transfer path
+unset MC_FORCE_TCP MF_DATA_OP_TYPE SGLANG_MF_SPLIT_PROTOCOLS
+
+D_IP="<your decode ip>"
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017
+export MC_TENT_CONF=/path/to/memfabric_tent.json
+
+export SGLANG_ADMIN_API_KEY=${SGLANG_ADMIN_API_KEY:-sglang-admin}
+export SGLANG_HOST_IP="$D_IP"
+export MOONCAKE_LOCAL_HOSTNAME="$D_IP"
+ulimit -c 0
+
+sglang serve \
+    --model-path ${MODEL_PATH} \
+    --served-model-name dsv4 \
+    --host ${D_IP} \
+    --port 30000 \
+    --disaggregation-mode decode \
+    --disaggregation-transfer-backend mooncake \
+    --nccl-port 32157 \
+    --tp-size 8 \
+    --attn-dp-size 8 \
+    --enable-dp-lm-head \
+    --tokenizer-worker-num 8 \
+    --device npu \
+    --page-size 128 \
+    --trust-remote-code \
+    --attention-backend dsv4 \
+    --language-model-only \
+    --load-balance-method round_robin \
+    --swa-prefix-tails 0 \
+    --context-length 135168 \
+    --mem-fraction-static 0.91 \
+    --kv-cache-dtype auto \
+    --json-model-override-args '{"architectures":["DeepseekV4ForCausalLM"]}' \
+    --reasoning-parser deepseek-v4 \
+    --ep-size 8 \
+    --moe-a2a-backend ascend_ops \
+    --enable-eplb \
+    --ep-dispatch-algorithm dynamic \
+    --enable-metrics \
+    --enable-cache-report \
+    --disable-prefill-cuda-graph \
+    --enable-decoder-swa-bounded-replay \
+    --cuda-graph-bs-decode 1 2 4 8 12 16 20 24 28 32 \
+    --speculative-algorithm DSPARK \
+    --speculative-moe-ascend-ops-config '{"decode":"low_latency"}' \
+    --speculative-draft-attention-backend ascend \
+    --speculative-num-draft-tokens 6 \
+    --speculative-dspark-block-size 5 \
+    --watchdog-timeout 1800 \
+    --stream-interval 16 \
+    --max-running-requests 256 \
+    --max-total-tokens 4587520 \
+    --chunked-prefill-size -1 \
+    --ep-num-redundant-experts 16 \
+    --eplb-rebalance-num-iterations 2048 \
+    --expert-distribution-recorder-buffer-size 1000 \
+    --eplb-rebalance-layers-per-chunk 1 \
+    --moe-ascend-ops-config '{"prefill":"alltoallv","decode":"fused_op","fused_op_max_tokens_per_rank":192}'
+```
+
+  </Tab>
+  <Tab title="Router">
+
+```bash Command
+# ============================================================
+# Before running, replace the following placeholders:
+#   <your prefill ip>: prefill node IP address
+#   <your decode ip>: decode node IP address
+# ============================================================
+
+sgl-router \
+    --model-id dsv4 \
+    --no-tokenizer \
+    --worker-urls http://<your prefill ip>:30000 http://<your decode ip>:30000 \
+    --host 0.0.0.0 \
+    --port 6688 \
+    --request-timeout-secs 1800 \
+    --retry-max-attempts 1
+```
+
+  </Tab>
+  <Tab title="memfabric_tent.json">
+
+Save this file as `memfabric_tent.json` on both the prefill and decode nodes, and set `MC_TENT_CONF` in the Prefill and Decode scripts to its path.
+
+The two copies are identical except for `rpc_server_hostname`: set it to the prefill node's IP on the prefill node and to the decode node's IP on the decode node.
+
+```json
+{
+  "metadata_type": "p2p",
+  "rpc_server_hostname": "<your node ip>",
+  "rpc_server_port": 0,
+  "log_level": "info",
+  "transports": {
+    "memfabric": {
+      "enable": true
+    },
+    "ascend_direct": {
+      "enable": false
+    },
+    "rdma": {
+      "enable": false
+    },
+    "tcp": {
+      "enable": false
+    },
+    "shm": {
+      "enable": false
+    },
+    "gds": {
+      "enable": false
+    },
+    "hp_tcp": {
+      "enable": false
+    },
+    "fabric": {
+      "enable": false
+    },
+    "mnnvl": {
+      "enable": false
+    },
+    "nvlink": {
+      "enable": false
+    }
+  },
+  "policy": [
+    {
+      "name": "default_memory",
+      "segment_type": "memory",
+      "transports": [
+        "memfabric"
+      ]
+    }
+  ]
+}
+```
+
+  </Tab>
+</Tabs>
+
+#### Benchmark
+
+Use the following command to reproduce the 128k+1k workload with a 90% shared prefix:
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
+
+```bash Command
+python -m sglang.benchmark.serving \
+    --dataset-name generated-shared-prefix \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 6688 \
+    --gsp-num-groups 1 \
+    --gsp-prompts-per-group 480 \
+    --gsp-system-prompt-len 117964 \
+    --gsp-question-len 13107 \
+    --gsp-output-len 1024 \
+    --max-concurrency 120 \
+    --num-prompts 480 \
+    --request-rate 3
+```

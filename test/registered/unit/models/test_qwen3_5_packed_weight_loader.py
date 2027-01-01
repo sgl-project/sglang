@@ -10,7 +10,7 @@ Regression test for https://github.com/sgl-project/sglang/issues/23051
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -22,7 +22,9 @@ from sglang.srt.layers.parameter import PerTensorScaleParameter
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
     Qwen3_5GatedDeltaNet,
+    Qwen3_5MoeForConditionalGeneration,
 )
+from sglang.test.test_utils import CustomTestCase
 
 
 def _make_mock_module(output_sizes):
@@ -127,63 +129,82 @@ class TestMakePackedWeightLoader(unittest.TestCase):
     #  Passthrough for non-tuple shard_id                                 #
     # ------------------------------------------------------------------ #
 
-    def test_int_shard_id_passthrough(self):
-        """An int shard_id should bypass the tuple logic entirely."""
-        module = _make_mock_module(output_sizes=[128, 128, 64, 64])
-
-        calls = []
-
-        def original_loader(p, loaded_weight, shard_id):
-            calls.append(("original", shard_id))
-
-        loader = Qwen3_5GatedDeltaNet._make_packed_weight_loader(
-            module, original_loader
-        )
-
-        weight = torch.randn(128, 256)
-        loader(MagicMock(), weight, loaded_shard_id=2)
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0], ("original", 2))
-
-    def test_none_shard_id_passthrough(self):
-        """None shard_id should pass through to the original loader."""
-        module = _make_mock_module(output_sizes=[128])
-
-        calls = []
-
-        def original_loader(p, loaded_weight, shard_id):
-            calls.append(("original", shard_id))
-
-        loader = Qwen3_5GatedDeltaNet._make_packed_weight_loader(
-            module, original_loader
-        )
-
-        weight = torch.randn(128, 256)
-        loader(MagicMock(), weight, loaded_shard_id=None)
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0], ("original", None))
-
     # ------------------------------------------------------------------ #
     #  Edge case: nested single-element tensors                           #
     # ------------------------------------------------------------------ #
 
 
-class TestGraphCapturePrepareForwarding(unittest.TestCase):
+class TestFusedExpertScaleLoading(CustomTestCase):
+    def test_scale_tensor_loads_without_its_weight_tensor(self):
+        """A fused expert scale must load when its load_weights call carries no
+        fused expert weight, as a chunked weight update can deliver it."""
+        num_experts, rows, groups = 4, 6, 2
+        loaded = {}
+
+        def record(param, weight, name, shard_id, expert_id):
+            loaded[shard_id, expert_id] = weight.clone()
+
+        experts = torch.nn.Module()
+        experts.w13_weight_scale_inv = torch.nn.Parameter(
+            torch.zeros(num_experts, 2 * rows, groups, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        experts.w13_weight_scale_inv.weight_loader = record
+
+        model = Qwen3_5MoeForConditionalGeneration.__new__(
+            Qwen3_5MoeForConditionalGeneration
+        )
+        torch.nn.Module.__init__(model)
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        model.model.start_layer, model.model.end_layer = 0, 1
+        model.model.layers[0].mlp = torch.nn.Module()
+        model.model.layers[0].mlp.experts = experts
+        model.config = SimpleNamespace(
+            num_experts=num_experts, tie_word_embeddings=False, encoder_only=False
+        )
+        model.enable_shared_expert_fusion = False
+
+        scale = torch.arange(
+            num_experts * 2 * rows * groups, dtype=torch.uint8
+        ).reshape(num_experts, 2 * rows, groups)
+        model.load_weights(
+            [
+                (
+                    "model.language_model.layers.0.mlp.experts.gate_up_proj_scale_inv",
+                    scale,
+                )
+            ]
+        )
+
+        self.assertEqual(len(loaded), 2 * num_experts)
+        for expert_id in range(num_experts):
+            gate_up = torch.cat([loaded["w1", expert_id], loaded["w3", expert_id]])
+            self.assertTrue(torch.equal(gate_up, scale[expert_id]))
+
+
+class _RecordingBackbone:
+    """Stands in for the text backbone, which owns the graph-capture hook."""
+
+    def __init__(self):
+        self.model_runners = []
+
+    def prepare_before_cuda_graph_capture(self, model_runner):
+        self.model_runners.append(model_runner)
+
+
+class TestGraphCapturePrepareForwarding(CustomTestCase):
     def test_dense_vl_entry_forwards_to_backbone(self):
         """The model runner calls prepare_before_cuda_graph_capture on the
-        entry class only. Without a forwarder on the dense VL entry class
-        (dense Qwen3.5-family checkpoints) the GDN in_proj packing in the text
-        backbone silently never ran."""
-        model = object.__new__(Qwen3_5ForConditionalGeneration)
-        object.__setattr__(model, "model", MagicMock())
-        runner = object()
+        entry class only, so the dense VL entry class has to forward it or the
+        GDN in_proj packing in the text backbone silently never runs."""
+        backbone, model_runner = _RecordingBackbone(), object()
 
-        prepare = getattr(model, "prepare_before_cuda_graph_capture", None)
-        self.assertIsNotNone(prepare)
-        prepare(runner)
-        model.model.prepare_before_cuda_graph_capture.assert_called_once_with(runner)
+        Qwen3_5ForConditionalGeneration.prepare_before_cuda_graph_capture(
+            SimpleNamespace(model=backbone), model_runner
+        )
+
+        self.assertEqual(backbone.model_runners, [model_runner])
 
 
 if __name__ == "__main__":

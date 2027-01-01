@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 
+from sglang.srt.configs.loop_plan import LoopPlan, get_full_stack_loop_builder
 from sglang.srt.configs.model_config import ModelConfig, uses_compressed_kv_attention
 from sglang.srt.runtime_context import get_exec, get_spec
 
@@ -48,6 +49,12 @@ class SpecAuxHiddenStateConfig(msgspec.Struct, kw_only=True):
     draft_kv_num_layers: Optional[int] = None
     # Route the DFLASH-family capture to the model's DSPARK hook when it has one.
     is_dspark: bool = False
+
+    @property
+    def draft_hf_config(self):
+        if self.draft_model_config is None:
+            return None
+        return self.draft_model_config.hf_config
 
 
 def resolve_spec_aux_hidden_state_config(
@@ -110,17 +117,24 @@ def _resolve_capture_only_aux_hidden_state(
         config.is_dspark = method == "dspark"
 
 
+def _capture_depth(model_config: ModelConfig) -> int | None:
+    """Capture IDs index steps, even when passes share KV slots."""
+    text = model_config.hf_text_config
+    depth = getattr(text, "num_hidden_layers", None)
+    if depth is None:
+        return None
+    builder = get_full_stack_loop_builder(model_config.hf_config.architectures)
+    plan = builder(text) if builder is not None else getattr(text, "loop_plan", None)
+    return plan.num_steps if isinstance(plan, LoopPlan) else int(depth)
+
+
 def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> None:
-    num_layers = getattr(model_config.hf_text_config, "num_hidden_layers", None)
+    num_layers = _capture_depth(model_config)
     if num_layers is None:
         raise ValueError(
             "--return-aux-hidden-state-layer-ids requires target num_hidden_layers "
             "in config."
         )
-    # Loop models: target layer ids span num_hidden_layers * num_loops.
-    num_layers = int(num_layers) * int(
-        getattr(model_config.hf_text_config, "num_loops", 1)
-    )
     out_of_range = [layer_id for layer_id in layer_ids if layer_id >= num_layers]
     if out_of_range:
         raise ValueError(
@@ -220,28 +234,26 @@ def _resolve_dflash_aux_hidden_state(
         dflash_draft_config = parse_dflash_draft_config(
             draft_hf_config=draft_model_config.hf_config
         )
+        _check_dflash_target_hidden_size(
+            draft_target_hidden_size=dflash_draft_config.target_hidden_size,
+            target_hidden_size=model_config.hidden_size,
+        )
         draft_num_layers = dflash_draft_config.require_num_layers()
         trained_target_layers = dflash_draft_config.num_target_layers
 
-        target_num_layers = getattr(
-            model_config.hf_text_config, "num_hidden_layers", None
-        )
+        target_num_layers = _capture_depth(model_config)
         if target_num_layers is None:
             raise ValueError(
                 "Block-draft-with-target-kv spec requires target num_hidden_layers "
                 f"in config. Got target={target_num_layers}."
             )
-        target_num_layers = int(target_num_layers)
-        # Loop models: target layer ids span num_hidden_layers * num_loops.
-        num_loops = getattr(model_config.hf_text_config, "num_loops", 1)
-        target_num_layers = target_num_layers * int(num_loops)
 
         if (
             trained_target_layers is not None
             and trained_target_layers != target_num_layers
         ):
             logger.warning(
-                "Draft config num_target_layers=%s differs from runtime target num_hidden_layers=%s; "
+                "Draft config num_target_layers=%s differs from runtime target capture depth=%s; "
                 "selecting capture layers based on the runtime target model.",
                 trained_target_layers,
                 target_num_layers,
@@ -284,3 +296,16 @@ def _resolve_dflash_aux_hidden_state(
         config.draft_model_config = draft_model_config
         config.draft_kv_num_layers = int(draft_num_layers)
         config.dflash_target_layer_ids = target_layer_ids
+
+
+def _check_dflash_target_hidden_size(
+    *, draft_target_hidden_size: Optional[int], target_hidden_size: int
+) -> None:
+    if draft_target_hidden_size is not None and draft_target_hidden_size != int(
+        target_hidden_size
+    ):
+        raise ValueError(
+            "DFLASH draft expects a target with "
+            f"hidden_size={draft_target_hidden_size}, "
+            f"but the target model has hidden_size={target_hidden_size}."
+        )

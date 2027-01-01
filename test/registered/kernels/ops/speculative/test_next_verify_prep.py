@@ -1,9 +1,10 @@
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 from sglang.kernels.ops.speculative.eagle import (
     prepare_draft_extend_inputs,
@@ -88,7 +89,9 @@ def test_spec_mrope_positions_graph(dtype, mixed):
         multimodal_inputs=mm_inputs, spec_info=SimpleNamespace(positions=positions)
     )
     runner = SimpleNamespace(device="cuda")
-    output = SimpleNamespace(seq_lens=torch.ones(3, device="cuda"))
+    output = SimpleNamespace(
+        seq_lens=torch.ones(3, device="cuda"), ragged_verify_layout=None
+    )
     ForwardBatch.compute_spec_mrope_positions(output, runner, batch)
     graph = torch.cuda.CUDAGraph()
     if not mixed:
@@ -333,20 +336,139 @@ def test_combined_verify_commit_metadata(bs, width, interval):
             assert tracking is None
 
 
+def _legacy_chain_accept_indices(num_accept_tokens, block_size):
+    steps = torch.arange(block_size, device=num_accept_tokens.device)
+    rows = torch.arange(num_accept_tokens.numel(), device=num_accept_tokens.device)
+    flat = rows[:, None] * block_size + steps
+    return torch.where(steps < num_accept_tokens[:, None], flat, -1)
+
+
+@pytest.mark.parametrize("block_size", [2, 3, 5, 8, 16])
+@pytest.mark.parametrize("bs", [1, 7, 64])
+@pytest.mark.parametrize("accept", ["greedy", "sampled", "reject_all", "accept_all"])
+def test_dflash_commit_block_graph(block_size, bs, accept):
+    """The graph-replayed committed block and chain indices equal the eager ops
+    the DFlash worker ran before, bit for bit and dtype for dtype."""
+    from sglang.kernels.ops.speculative.dflash import (
+        compute_dflash_correct_drafts_and_bonus,
+        dflash_chain_accept_indices,
+        dflash_commit_block,
+    )
+    from sglang.srt.speculative.dflash_utils import block_accept_tokens
+
+    gen = torch.Generator(device="cuda").manual_seed(bs * 31 + block_size)
+
+    def draw(*shape):
+        return torch.randint(0, 1 << 40, shape, device="cuda", generator=gen)
+
+    candidates = draw(bs, block_size)
+    prefix_lens = draw(bs)
+    # A strided int32 view, as a sampler's accept column can be.
+    num_correct_drafts = torch.zeros((bs, 2), device="cuda", dtype=torch.int32)[:, 0]
+    bonus_tokens = draw(bs)
+    out_tokens = torch.full((bs, block_size), -7, device="cuda", dtype=torch.int64)
+    num_accept_tokens = torch.full((bs,), -7, device="cuda", dtype=torch.int32)
+    new_seq_lens = torch.full((bs,), -7, device="cuda", dtype=torch.int64)
+
+    def launch():
+        dflash_commit_block(
+            candidates=candidates,
+            num_correct_drafts=num_correct_drafts,
+            bonus_tokens=bonus_tokens,
+            prefix_lens=prefix_lens,
+            out_tokens=out_tokens,
+            num_accept_tokens_out=num_accept_tokens,
+            new_seq_lens_out=new_seq_lens,
+        )
+        return dflash_chain_accept_indices(
+            num_accept_tokens=num_accept_tokens, block_size=block_size
+        )
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        accept_indices = launch()
+    for _ in range(3):
+        candidates.copy_(draw(bs, block_size))
+        prefix_lens.copy_(draw(bs))
+        if accept == "greedy":
+            # Each target token matches the next draft with probability 3/4.
+            hit = torch.rand((bs, block_size), device="cuda", generator=gen) < 0.75
+            target = torch.where(hit, candidates.roll(-1, dims=1), draw(bs, block_size))
+            correct, bonus = compute_dflash_correct_drafts_and_bonus(
+                candidates=candidates, target_predict=target
+            )
+        else:
+            correct = {
+                "sampled": torch.randint(
+                    0, block_size, (bs,), device="cuda", generator=gen
+                ),
+                "reject_all": torch.zeros((bs,), device="cuda"),
+                "accept_all": torch.full((bs,), block_size - 1, device="cuda"),
+            }[accept]
+            bonus = draw(bs)
+        num_correct_drafts.copy_(correct)
+        bonus_tokens.copy_(bonus)
+        graph.replay()
+
+        ref_tokens, ref_num_accept = block_accept_tokens(
+            candidates, num_correct_drafts, bonus_tokens
+        )
+        expected = (
+            ref_tokens,
+            ref_num_accept,
+            prefix_lens + ref_num_accept.to(prefix_lens.dtype),
+            _legacy_chain_accept_indices(ref_num_accept, block_size),
+        )
+        actual = (out_tokens, num_accept_tokens, new_seq_lens, accept_indices)
+        for a, e in zip(actual, expected):
+            torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+
+def test_dspark_commit_swa_graph():
+    from sglang.kernels.ops.speculative.dspark.commit_swa import committed_swa_locations
+
+    # An odd width splits requests across block boundaries.
+    bs, width = 87, 3
+    locations = torch.arange(bs * width, device="cuda")
+    locations[-1] = -1
+    mapping = torch.arange(bs * width + 1, device="cuda", dtype=torch.int64).flip(0)
+    mapped = mapping[locations].int()
+    loc = locations.clone()
+    lens = torch.zeros(bs, device="cuda", dtype=torch.int32)
+
+    committed_swa_locations(loc, mapping, lens, width)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = committed_swa_locations(loc, mapping, lens, width)
+
+    # Sampling can disable all commits for a step and re-enable them on replay.
+    columns = torch.arange(width, device="cuda")
+    for length in (width, 1, 0, width):
+        lens.fill_(length)
+        mask = (columns < lens[:, None]).flatten()
+        # Rejected slots may contain invalid indices. Never use them to read the map.
+        loc.copy_(torch.where(mask, locations, mapping.numel()))
+        graph.replay()
+        torch.testing.assert_close(out, torch.where(mask, mapped, -1))
+
+
 @pytest.mark.parametrize(
     "operation",
-    ["cache", "commit", "commit_basic", "inputs", "lengths", "layout", "tree"],
+    ["cache", "commit", "commit_basic", "swa", "inputs", "lengths", "layout", "tree"],
 )
 def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
     """Changing request counts must not create new eager preparation variants."""
     from collections import defaultdict
 
     from sglang.kernels.ops.speculative import cache_locs, eagle
+    from sglang.kernels.ops.speculative.dspark import commit_swa
 
     kernels = {
         "cache": cache_locs.assign_draft_cache_locs_contiguous,
         "commit": eagle._verify_commit_outputs_kernel,
         "commit_basic": eagle._verify_commit_outputs_kernel,
+        "swa": commit_swa._committed_swa_locations,
         "inputs": eagle._draft_extend_inputs_kernel,
         "lengths": eagle._prepare_draft_extend_lengths_kernel,
         "layout": eagle._prepare_draft_extend_lengths_kernel,
@@ -366,6 +488,12 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
     table = torch.arange(max_bs * 64, device="cuda", dtype=torch.int32).reshape(
         max_bs, 64
     )
+    if operation == "swa":
+        mapping = table.flatten().flip(0).long()
+        commit_lens = (requests % (width + 1)).int()
+        committed = torch.arange(width, device="cuda") < commit_lens[:, None]
+        expected_swa = torch.where(committed, mapping[indices], -1).int()
+
     sizes = [1, 2, 15, 16, 17, 31, 32, 33, 127, 128, 129, 257, 257]
     for i, bs in enumerate(sizes):
         token_count = bs * width + (3 if i == len(sizes) - 1 else 0)
@@ -387,6 +515,11 @@ def test_dynamic_batch_reuses_kernel(operation, monkeypatch):
             torch.testing.assert_close(
                 mrope, seq[:bs][None, :].expand(3, -1), rtol=0, atol=0
             )
+        elif operation == "swa":
+            out = commit_swa.committed_swa_locations(
+                indices[:bs].flatten(), mapping, commit_lens[:bs], width
+            )
+            torch.testing.assert_close(out, expected_swa[:bs].flatten())
         elif operation in ("commit", "commit_basic"):
             out = eagle.prepare_verify_commit_outputs(
                 predict[:token_count],

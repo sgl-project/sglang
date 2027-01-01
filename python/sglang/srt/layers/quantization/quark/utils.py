@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -28,6 +29,11 @@ except ImportError:
 
     dynamic_mxfp4_quant = raise_aiter_import_error
 from torch import nn
+
+from sglang.srt.environ import envs
+from sglang.srt.utils import log_info_on_rank0
+
+logger = logging.getLogger(__name__)
 
 
 def deep_compare(dict1: Any, dict2: Any) -> bool:
@@ -190,8 +196,45 @@ def e8m0_to_f32(x):
     return x_f32
 
 
+_mla_absorb_bf16_logged = set()
+
+
+def _keep_mla_absorb_bf16(w: torch.Tensor) -> bool:
+    """Whether SGLANG_USE_MLA_ABSORB_BF16 keeps this kv_b_proj out of mxfp4.
+
+    Only a kv_b_proj the checkpoint stores in BF16 can stay BF16. One already
+    stored as mxfp4 has no full-precision values to keep, so the flag is
+    ignored for it with a warning. Reports each outcome once.
+    """
+    if not envs.SGLANG_USE_MLA_ABSORB_BF16.get():
+        return False
+    keep = w.dtype == torch.bfloat16
+    if keep not in _mla_absorb_bf16_logged:
+        _mla_absorb_bf16_logged.add(keep)
+        if keep:
+            log_info_on_rank0(
+                logger,
+                "SGLANG_USE_MLA_ABSORB_BF16=1: keeping kv_b_proj MLA-absorb "
+                "weights in BF16 (skipping quark mxfp4 re-quant)",
+            )
+        else:
+            logger.warning(
+                "SGLANG_USE_MLA_ABSORB_BF16=1 has no effect: kv_b_proj is stored "
+                "as %s, not BF16, so the MLA-absorb weights stay mxfp4",
+                w.dtype,
+            )
+    return keep
+
+
 def quark_post_load_weights(self_attn: nn.Module, w: torch.Tensor, quant_format: str):
     if "mxfp4" in quant_format:
+        if _keep_mla_absorb_bf16(w):
+            # Hand back the plain BF16 split with no mxfp4 scales; the ROCm
+            # absorb then runs it as a BF16 bmm.
+            w_kc, w_vc = w.unflatten(
+                0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
+            ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
+            return w_kc, None, w_vc, None
         # when dtype is bf16, the processing flow is to dynamic quantize bf16 tensor to uint8 tensor
         # do w_kc (bf16) first to get the w_kc(uint8) w_s_kc(uint8)
         # and w_vc repeating the same procedure of w_kc to get  w_vc(uint8) w_s_vc(uint8)
