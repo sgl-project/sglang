@@ -3,6 +3,11 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.srt.utils import is_gfx1250_supported
+
+# Logits a program of softcap_inplace_logits_kernel. The larger block is measured.
+_LOGITS_BLOCK = 2048 if is_gfx1250_supported() else 1024
+
 
 @triton.jit
 def softcap_inplace_logits_kernel(
@@ -58,7 +63,7 @@ def _softcap_logits(full_logits, final_logit_softcapping, output=None):
                 nrows <= 1 or output.stride(0) >= ncols
             ), "softcap output requires contiguous, non-overlapping rows"
 
-    BLOCK_SIZE = 1024
+    BLOCK_SIZE = _LOGITS_BLOCK
     grid = ((ncols + BLOCK_SIZE - 1) // BLOCK_SIZE, nrows)
 
     softcap_inplace_logits_kernel[grid](
