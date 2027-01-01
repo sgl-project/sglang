@@ -259,6 +259,20 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
             )
         raise NotImplementedError
 
+    def forward_mixed(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        **kwargs,
+    ):
+        return self.forward_extend(
+            q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+        )
+
 
 def resolve_minimax_sparse_backend_cls(
     runner: ModelRunner,
