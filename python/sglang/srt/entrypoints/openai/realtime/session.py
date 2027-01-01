@@ -73,7 +73,6 @@ from sglang.srt.entrypoints.openai.transcription_adapters.base import (
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.runtime_context import get_serving
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import random_uuid
 
 logger = logging.getLogger(__name__)
@@ -175,12 +174,10 @@ class RealtimeConnection:
         websocket: WebSocket,
         tokenizer_manager: TokenizerManager,
         adapter: TranscriptionAdapter,
-        server_args: ServerArgs,
     ) -> None:
         self.websocket = websocket
         self.tokenizer_manager = tokenizer_manager
         self.adapter = adapter
-        self.server_args = server_args
 
         self.session_id = f"sess_{random_uuid()}"
         self._current_client_event_id: Optional[str] = None
@@ -296,9 +293,9 @@ class RealtimeConnection:
         if isinstance(event, SessionUpdateEvent):
             await self._on_session_update(event)
         elif isinstance(event, InputAudioBufferCommitEvent):
-            await self._on_input_audio_buffer_commit(event)
+            await self._on_input_audio_buffer_commit()
         elif isinstance(event, InputAudioBufferClearEvent):
-            await self._on_input_audio_buffer_clear(event)
+            await self._on_input_audio_buffer_clear()
         return False
 
     async def _on_session_update(self, event: SessionUpdateEvent) -> None:
@@ -386,8 +383,10 @@ class RealtimeConnection:
         # Mutation pass — no early returns past this point.
         self.config.input_sample_rate = new_rate
         if transcription is not None:
-            self.config.client_model = transcription.model
-            self.config.language = transcription.language
+            if "model" in transcription.model_fields_set:
+                self.config.client_model = transcription.model
+            if "language" in transcription.model_fields_set:
+                self.config.language = transcription.language
         self.config.sampling_params = self.adapter.build_sampling_params(
             TranscriptionRequest(language=self.config.language)
         )
@@ -483,9 +482,7 @@ class RealtimeConnection:
                 return True
         return False
 
-    async def _on_input_audio_buffer_commit(
-        self, event: InputAudioBufferCommitEvent
-    ) -> None:
+    async def _on_input_audio_buffer_commit(self) -> None:
         if not self.config.configured:
             await self._send_error("invalid_state", "Send session.update before commit")
             return
@@ -563,9 +560,7 @@ class RealtimeConnection:
 
         self._start_next_item()
 
-    async def _on_input_audio_buffer_clear(
-        self, event: InputAudioBufferClearEvent
-    ) -> None:
+    async def _on_input_audio_buffer_clear(self) -> None:
         # Reserve a fresh current_item_id so post-clear pre-commit deltas
         # don't share an item_id with deltas the client already received
         # for the abandoned audio. previous_item_id is NOT touched — the

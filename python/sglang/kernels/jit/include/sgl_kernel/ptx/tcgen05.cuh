@@ -57,6 +57,9 @@ namespace device::ptx {
 // clang-format on
 
 struct TCGen05Common {
+  // PTX ISA 8.8: tcgen05.ld.red is sm_103f / sm_110f or higher in their families, not sm_100.
+  static constexpr bool kHasLdRed = SGL_CUDA_ARCH == 1030 || SGL_CUDA_ARCH == 1100;
+
   // ---- ordering ------------------------------------------------------------
 
   SGL_DEVICE static void fence_before_thread_sync() {
@@ -89,8 +92,7 @@ struct TCGen05Common {
     static_assert(N >= 2 && N <= 128 && (N & (N - 1)) == 0);
     static_assert(OP == ReductionOp::MIN || OP == ReductionOp::MAX);
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>);
-    // PTX ISA 8.8: sm_103f / sm_110f only, not sm_100.
-    static_assert(N > 0 && (SGL_CUDA_ARCH == 1030 || SGL_CUDA_ARCH == 1100), "tcgen05.ld.red needs sm_103 or sm_110");
+    static_assert(N > 0 && kHasLdRed, "tcgen05.ld.red needs sm_103 or sm_110");
     const auto r = static_cast<uint32_t*>(dst);
     uint32_t red;
     if constexpr (std::is_same_v<T, uint32_t>) {
@@ -128,8 +130,8 @@ struct TCGen05Common {
   /// Shared-memory operand descriptor (addresses and offsets in 16 B units).
   union SmemDesc {
     struct {
-      uint64_t start_address : 14;        // [ 0,14)
-      uint64_t : 2;                       // [14,16)
+      uint64_t start_address : 15;        // [ 0,15) 16 B units (< 512 KiB)
+      uint64_t : 1;                       // [15,16)
       uint64_t leading_byte_offset : 14;  // [16,30) stride between K atoms
       uint64_t : 2;                       // [30,32)
       uint64_t stride_byte_offset : 14;   // [32,46) stride between MN atoms
@@ -143,8 +145,8 @@ struct TCGen05Common {
     };
     uint64_t bits;
 
-    /// The operand window slid by `bytes`: one 32-bit add on the low word, as the 14-bit address field never
-    /// carries (smem < 256 KiB).
+    /// The operand window slid by `bytes`: one 32-bit add on the low word, as the 15-bit address field never
+    /// carries (smem < 512 KiB).
     SGL_DEVICE SmemDesc advance_bytes(uint32_t bytes) const {
       SmemDesc desc = *this;
       desc.lo_bits += bytes >> 4;
@@ -250,6 +252,20 @@ struct TCGen05Common {
     uint32_t bits;
   };
   static_assert(sizeof(InstrDesc) == 4);
+
+  /// bf16 x bf16 (kind::f16, formats 1 = BF16), f32 accumulate, both K-major.
+  template <uint32_t M, uint32_t N>
+  SGL_DEVICE static InstrDesc make_instr_desc_bf16() {
+    static_assert(M == 64 || M == 128 || M == 256);
+    static_assert(N >= 8 && N <= 256 && N % (M == 64 ? 8 : 16) == 0);
+    InstrDesc desc{};
+    desc.c_format = 1;
+    desc.a_format = 1;
+    desc.b_format = 1;
+    desc.n_dim = N >> 3;
+    desc.m_dim = M >> 4;
+    return desc;
+  }
 
   /// e4m3 x e4m3, f32 accumulate, both K-major, no scales.
   template <uint32_t M, uint32_t N>
@@ -381,6 +397,22 @@ struct TCGen05 : TCGen05Common {
     asm volatile(
         "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
         "tcgen05.mma.cta_group::%5.kind::f8f6f4 [%0], %1, %2, %3, p;\n\t}" ::"r"(taddr_d),
+        "l"(adesc),
+        "l"(bdesc),
+        "r"(idesc),
+        "r"(accumulate),
+        "n"(kCtaGroup)
+        : "memory");
+  }
+
+  // ---- 16-bit MMA (kind::f16: f16 / bf16 inputs) ----------------------------
+
+  /// D [+]= A x B with A and B from smem; `idesc` from make_instr_desc_bf16.
+  SGL_DEVICE static void
+  mma_f16_ss(uint32_t taddr_d, uint64_t adesc, uint64_t bdesc, uint32_t idesc, uint32_t accumulate) {
+    asm volatile(
+        "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
+        "tcgen05.mma.cta_group::%5.kind::f16 [%0], %1, %2, %3, p;\n\t}" ::"r"(taddr_d),
         "l"(adesc),
         "l"(bdesc),
         "r"(idesc),
