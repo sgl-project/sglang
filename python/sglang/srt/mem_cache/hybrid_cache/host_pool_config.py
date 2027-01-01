@@ -195,8 +195,9 @@ def prepare_host_pool_config(
             )
         if not 0 <= device_id < root.layer_num:
             raise ValueError(f"device layer {device_id} outside [0, {root.layer_num})")
+    optional = {name for name, info in targets.items() if info.draft_may_omit}
     for pool, pools in zip(packed_draft_device_pools, drafts):
-        if set(pools) != set(targets):
+        if set(pools) - set(targets) or set(targets) - set(pools) - optional:
             raise ValueError(
                 f"packed draft pools {tuple(pools)} differ from target {tuple(targets)}"
             )
@@ -204,6 +205,11 @@ def prepare_host_pool_config(
             raise ValueError(
                 f"packed draft requires exactly one KV layer per draft pool, got {pool.layer_num}"
             )
+    # Sidecar layers are numbered by position among the drafts that carry them,
+    # so every draft or none must.
+    for name in optional:
+        if len({name in pools for pools in drafts}) > 1:
+            raise ValueError(f"{name}: some packed drafts carry it and some do not")
     mapping = with_packed_draft_layer_mapping(
         full_layer_mapping,
         transfer_layer_start=transfer_layer_id_max,
@@ -218,7 +224,7 @@ def prepare_host_pool_config(
     sidecars = tuple(
         _prepare_sidecar(
             info,
-            tuple(pools[name] for pools in drafts),
+            tuple(pools[name] for pools in drafts if name in pools),
             model_layer_ids=root.model_layer_ids,
             owned_layer_range=owned_range,
             layer_mapping=mapping,

@@ -9,7 +9,7 @@ from sglang.kernels.ops.sampling.synthid import MAX_CHAIN_WIDTH
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.async_probe import sanitize_nan_logits
-from sglang.srt.utils.device import async_h2d, is_cuda, rows_where
+from sglang.srt.utils.device import async_h2d, is_cuda, is_npu, rows_where
 
 from ..batch_layout import seed_and_commit_masks
 from ..config import SYNTHID_CONFIG_FIELDS, WatermarkRequestConfig
@@ -190,6 +190,20 @@ class SynthIDEngine:
         self.watermark = watermark
         self.allow_fused_sample = allow_fused_sample
 
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
+        return {
+            name: getattr(self.watermark.config, name) for name in SYNTHID_CONFIG_FIELDS
+        }
+
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
+        state = self.watermark.state
+        slots = async_h2d(
+            [req.kv.req_pool_idx for req in reqs],
+            dtype=torch.int64,
+            device=state.context.device,
+        )
+        state.seed(slots, [req.output_ids for req in reqs])
+
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SynthIDSample]:
         rows = forward_batch.sampling_info.watermark
         if rows is None:
@@ -368,8 +382,10 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         raise ValueError("--watermark-algorithm synthid requires watermark config keys")
     # SynthIDConfig validates the keys and the other fields.
     _synthid_config(cfg)
-    if not is_cuda():
-        raise ValueError("--watermark-algorithm synthid requires NVIDIA CUDA")
+    if not is_cuda() and not is_npu():
+        raise ValueError(
+            "--watermark-algorithm synthid requires NVIDIA CUDA or Ascend NPU"
+        )
     if cfg.rl_on_policy_target is not None:
         raise ValueError(
             "--watermark-algorithm synthid is incompatible with "

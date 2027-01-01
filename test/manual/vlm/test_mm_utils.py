@@ -3,7 +3,8 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers import mm_utils, schedule_batch
+from sglang.srt.environ import envs
+from sglang.srt.managers import mm_utils
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
@@ -32,11 +33,9 @@ class TestMultimodalInputsFromDict(unittest.TestCase):
         )
 
         with (
-            patch.object(schedule_batch.torch.cuda, "is_available", return_value=True),
-            patch.object(schedule_batch.torch.cuda, "current_device", return_value=0),
-            patch.object(
-                schedule_batch.envs.SGLANG_MM_BUFFER_SIZE_MB, "get", return_value=0
-            ),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(envs.SGLANG_MM_BUFFER_SIZE_MB, "get", return_value=0),
         ):
             mm_inputs = MultimodalInputs.from_processor_output(
                 MultimodalProcessorOutput(mm_items=[mm_item])
@@ -58,11 +57,9 @@ class TestMultimodalInputsFromDict(unittest.TestCase):
         )
 
         with (
-            patch.object(schedule_batch.torch.cuda, "is_available", return_value=True),
-            patch.object(schedule_batch.torch.cuda, "current_device", return_value=0),
-            patch.object(
-                schedule_batch.envs.SGLANG_MM_BUFFER_SIZE_MB, "get", return_value=0
-            ),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(envs.SGLANG_MM_BUFFER_SIZE_MB, "get", return_value=0),
         ):
             mm_inputs = MultimodalInputs.from_processor_output(
                 MultimodalProcessorOutput(mm_items=[mm_item])
@@ -88,11 +85,9 @@ class TestMultimodalInputsFromDict(unittest.TestCase):
         )
 
         with (
-            patch.object(schedule_batch.torch.cuda, "is_available", return_value=True),
-            patch.object(schedule_batch.torch.cuda, "current_device", return_value=0),
-            patch.object(
-                schedule_batch.envs.SGLANG_MM_BUFFER_SIZE_MB, "get", return_value=0
-            ),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(envs.SGLANG_MM_BUFFER_SIZE_MB, "get", return_value=0),
         ):
             mm_inputs = MultimodalInputs.from_processor_output(
                 MultimodalProcessorOutput(mm_items=[mm_item])

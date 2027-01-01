@@ -14,6 +14,10 @@ from typing import Any, Optional
 import numpy as np
 from transformers import AutoConfig, PretrainedConfig, WhisperConfig
 
+from sglang.srt.configs.mistral_large_5 import (
+    is_mistral_large_5_params,
+    mistral_large_5_config_dict,
+)
 from sglang.srt.utils import logger
 from sglang.srt.utils.common import find_local_repo_dir
 
@@ -29,6 +33,9 @@ def adapt_config_dict(
     config_dict: dict[str, Any], model: str, **kwargs
 ) -> tuple[dict, PretrainedConfig]:
     config_dict.update(kwargs)
+    if is_mistral_large_5_params(config_dict):
+        config_dict = mistral_large_5_config_dict(config_dict, model)
+        return config_dict, PretrainedConfig.from_dict(config_dict)
     has_explicit_max_seq_len = "max_seq_len" in config_dict
     config_dict = _remap_general_mistral_args(config_dict)
 
@@ -804,7 +811,7 @@ def load_mistral_config(
     return loaded_config
 
 
-def wrap_as_pixtral(processor, config):
+def wrap_as_pixtral(processor, config, spatial_merge_size: Optional[int] = None):
     """Wrap a tokenizer as a PixtralProcessor for Mistral vision models."""
     from transformers.models.pixtral.image_processing_pixtral import (
         PixtralImageProcessor,
@@ -816,7 +823,8 @@ def wrap_as_pixtral(processor, config):
     vision_config = config.vision_config
     patch_size = vision_config.patch_size
     image_size = vision_config.image_size
-    spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
+    if spatial_merge_size is None:
+        spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
 
     effective_patch = patch_size * spatial_merge_size
     image_processor = PixtralImageProcessor(
@@ -910,11 +918,21 @@ def to_mistral_common_response_format(response_format) -> Optional[dict]:
     }
 
 
-def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
-    from mistral_common.protocol.instruct.request import ReasoningEffort
+def mistral_common_reasoning_effort_values(tokenizer) -> tuple[str, ...]:
+    """Return the effort enum values declared by a mistral-common tokenizer."""
+    values = getattr(_mistral_common_effort_setting(tokenizer), "values", None) or ()
+    return tuple(getattr(v, "value", v) for v in values)
 
-    supported = [e.value for e in ReasoningEffort]
-    if reasoning_effort is not None and reasoning_effort not in supported:
+
+def check_mistral_common_reasoning_effort(reasoning_effort, tokenizer=None) -> None:
+    if reasoning_effort is None:
+        return
+    supported = list(mistral_common_reasoning_effort_values(tokenizer))
+    if not supported:
+        from mistral_common.protocol.instruct.request import ReasoningEffort
+
+        supported = [e.value for e in ReasoningEffort]
+    if reasoning_effort not in supported:
         raise ValueError(
             f"reasoning_effort={reasoning_effort} is not supported by Mistral "
             f"models. Supported values are: {supported}."
@@ -932,8 +950,8 @@ def _mistral_common_effort_setting(tokenizer):
 
 
 def mistral_common_supports_thinking(tokenizer) -> bool:
-    values = getattr(_mistral_common_effort_setting(tokenizer), "values", None) or ()
-    return "none" in values and "high" in values
+    values = mistral_common_reasoning_effort_values(tokenizer)
+    return bool(values) and any(v != "none" for v in values)
 
 
 def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
@@ -991,7 +1009,7 @@ def normalize_mistral_reasoning_effort(
             if template_effort is not None
             else default_kwarg_effort
         )
-        check_mistral_common_reasoning_effort(effort)
+        check_mistral_common_reasoning_effort(effort, tokenizer=tokenizer)
         request.reasoning_effort = effort
         if request.chat_template_kwargs:
             request.chat_template_kwargs.pop("reasoning_effort", None)
@@ -1142,6 +1160,48 @@ def patch_mistral_common_tokenizer(tokenizer):
     tokenizer.batch_decode = _drop_kwargs(
         tokenizer.batch_decode, ["spaces_between_special_tokens"]
     )
+
+    # Fast Rust tiktoken decode strictly for Tekkenizer-backed MistralCommon
+    # tokenizers (never SentencePieceTokenizer, whose IDs are not offset by
+    # num_special_tokens). Avoids HF wrapper overhead and per-call
+    # set(all_special_ids) rebuilds in detokenizer_manager (~20x faster at c=64
+    # while preserving exact Tekkenizer SpecialTokenPolicy semantics).
+    _tek = getattr(
+        getattr(getattr(tokenizer, "tokenizer", None), "instruct_tokenizer", None),
+        "tokenizer",
+        None,
+    )
+    try:
+        from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+        from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+    except ImportError:
+        Tekkenizer = None
+        SpecialTokenPolicy = None
+    _tek_model = getattr(_tek, "_model", None)
+    _tek_n_spec = getattr(_tek, "num_special_tokens", None)
+    if (
+        Tekkenizer is not None
+        and isinstance(_tek, Tekkenizer)
+        and _tek_model is not None
+        and isinstance(_tek_n_spec, int)
+        and hasattr(_tek_model, "decode")
+    ):
+        _ignore_policy = SpecialTokenPolicy.IGNORE
+        _keep_policy = SpecialTokenPolicy.KEEP
+
+        def _tekken_fast_decode(token_ids, skip_special_tokens=False):
+            if not token_ids:
+                return ""
+            if all(t >= _tek_n_spec for t in token_ids):
+                return _tek_model.decode([t - _tek_n_spec for t in token_ids])
+            return _tek.decode(
+                token_ids,
+                special_token_policy=(
+                    _ignore_policy if skip_special_tokens else _keep_policy
+                ),
+            )
+
+        tokenizer._sglang_fast_decode = _tekken_fast_decode
 
     if hasattr(tokenizer, "_text_to_ids"):
         _orig_text_to_ids = tokenizer._text_to_ids

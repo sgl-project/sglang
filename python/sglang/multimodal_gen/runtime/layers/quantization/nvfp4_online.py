@@ -34,7 +34,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4LinearMethod,
     _get_fp4_quantize_op,
     apply_nvfp4_gemm_prequantized,
@@ -91,6 +91,8 @@ def default_exclusion_reason(prefix: str) -> str | None:
 
 class NVFP4OnlineConfig(QuantizationConfig):
     """Quantize BF16/FP16 linears to NVFP4 W4A4 after loading."""
+
+    quantize_weights_on_load = True
 
     def __init__(
         self,
@@ -385,6 +387,28 @@ class NVFP4PerTokenLinearMethod(_SrtNvFp4OnlineLinearMethod):
         self.quant_config = quant_config
         self.prefix = prefix
         self.fallback = UnquantizedLinearMethod()
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not isinstance(x, tuple):
+            return super().apply(layer, x, bias)
+        from sglang.srt.layers.quantization.modelopt_quant import fp4_gemm
+
+        q, s, alpha = x
+        out = fp4_gemm(
+            q,
+            layer.weight.T,
+            s,
+            layer.weight_scale.T,
+            alpha,
+            torch.bfloat16,
+            layer.weight.shape[0],
+        )
+        return out if bias is None else out + bias
 
     def create_weights(
         self,

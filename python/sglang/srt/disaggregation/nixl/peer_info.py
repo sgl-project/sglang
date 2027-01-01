@@ -4,14 +4,20 @@ produce and consume these; handlers never see frames."""
 
 from __future__ import annotations
 
-import dataclasses
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 
 from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
+from sglang.srt.disaggregation.nixl.buffers import (
+    PEER_STAGING_KEY,
+    BufferKeys,
+    NixlBufferDesc,
+    NixlBufferKey,
+)
+from sglang.srt.disaggregation.nixl.peer import NixlPeerLayout
 
 KV_MEM_KINDS = {"VRAM", "DRAM"}
 
@@ -31,14 +37,6 @@ def normalize_kv_mem_kinds(kinds: Optional[List[str]], expected_len: int) -> Lis
     return kinds
 
 
-class KVXferPreparedSegment(msgspec.Struct, frozen=True):
-    start: int
-    end: int
-    src_layout: str
-    dst_layout: str
-    dst_num_slots: int
-
-
 class TransferInfo(msgspec.Struct):
     """Where a decode rank wants one request's KV written, from its TRANSFER."""
 
@@ -56,42 +54,36 @@ class TransferInfo(msgspec.Struct):
     staging: Optional[StagingTransferInfo] = None
 
 
-@dataclasses.dataclass
-class KVArgsRegisterInfo:
-    """A decode rank's buffers and layout, from its REGISTER. Prefill itself
-    fills requires_dcp_relayout, the dcp_* fields, dst_homogeneous_mem_kind,
-    kv_xfer_segments and unified_layout_error while preparing transfers."""
+class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
+    """A REGISTER decoded from either wire version, before local layout checks."""
 
-    room: str
     endpoint: str
     dst_port: int
-    agent_name: str
-    agent_metadata: bytes
-    dst_kv_ptrs: list[int]
-    dst_kv_mem_kinds: list[str]
-    dst_aux_ptrs: list[int]
-    dst_state_data_ptrs: List[List[int]]
     gpu_id: int
-    decode_tp_size: int
-    decode_tp_rank: int
-    dst_kv_item_len: int
-    dst_kv_item_lens: list[int]
-    dst_kv_layer_ids: list[int] = dataclasses.field(default_factory=list)
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    requires_dcp_relayout: bool = False
-    dcp_token_item_lens: Optional[List[int]] = None
-    dcp_dst_region_indices: Optional[List[int]] = None
-    dst_draft_rows_dcp_collapsed: bool = False
-    dst_num_slots: Optional[int] = None
-    dst_state_item_lens: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_state_dim_per_tensor: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_state_layer_ids: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_homogeneous_mem_kind: Optional[str] = None
-    kv_xfer_segments: Optional[List[KVXferPreparedSegment]] = None
-    staging_base_ptr: int = 0
-    staging_total_size: int = 0
-    dst_state_data_lens: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_aux_item_lens: Optional[List[int]] = None
-    dst_unified_layout: Optional[dict] = None
-    unified_layout_error: Optional[str] = None
+    keys: BufferKeys
+    desc: NixlBufferDesc
+    layout: NixlPeerLayout
+
+    @property
+    def addr(self) -> Tuple[str, int]:
+        return (self.endpoint, self.dst_port)
+
+    @property
+    def agent_name(self) -> str:
+        return self.desc.agent_name
+
+    @property
+    def has_staging(self) -> bool:
+        return self.layout.staging_total_size > 0
+
+    @property
+    def export_keys(self) -> List[NixlBufferKey]:
+        """One key per base in desc, in the same order: KV, aux, each state
+        type's, then the staging ring when the decode has one."""
+        return self.keys.flat() + ([PEER_STAGING_KEY] if self.has_staging else [])
+
+    @property
+    def state_registered(self) -> Tuple[Tuple[bool, ...], ...]:
+        bases = self.desc.bases[:-1] if self.has_staging else self.desc.bases
+        _, _, state = self.keys.unflatten(bases)
+        return tuple(tuple(ptr != 0 for ptr in ptrs) for ptrs in state)

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch, sentinel
 
 import zmq
 
@@ -87,6 +87,21 @@ class TestKvMetricsBackpressure(unittest.TestCase):
         self.assertEqual(metrics.request_active_slots, 2)
         self.assertEqual(metrics.kv_active_blocks, 256)
         self.assertEqual(metrics.data_parallel_rank, 2)
+
+    def test_snapshot_stats_go_to_the_metrics_collector(self):
+        receiver = self.receiver()
+        self.publisher.kv_event_publisher = Mock()
+        self.publisher.kv_event_publisher.snapshot_stats.return_value = sentinel.stats
+        self.publisher.metrics_collector = Mock()
+        self.publisher.emit_kv_metrics()
+        observe = self.publisher.metrics_collector.observe_kv_snapshot_stats
+        observe.assert_called_once_with(sentinel.stats)
+        # The KV metrics still go out.
+        self.assertIsInstance(sock_recv(receiver), module.KvMetrics)
+        # A publisher without a snapshot endpoint has nothing to record.
+        self.publisher.kv_event_publisher.snapshot_stats.return_value = None
+        self.publisher.emit_kv_metrics()
+        observe.assert_called_once()
 
 
 if __name__ == "__main__":

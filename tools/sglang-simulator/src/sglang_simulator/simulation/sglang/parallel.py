@@ -1,12 +1,13 @@
 """Use the deployment intra-stage TP/EP layout while preserving native PP stages."""
 
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from inspect import signature
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
-from msgspec.structs import asdict
+from msgspec.structs import asdict, replace
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.utils import get_logger
@@ -85,8 +86,6 @@ def _check_parallelism(fields: dict[str, Any]) -> None:
     unsupported = [
         f"--{name.replace('_', '-')}={fields[name]}"
         for name in (
-            "attn_cp_size",
-            "dcp_size",
             "moe_dp_size",
             "dwdp_size",
         )
@@ -99,8 +98,6 @@ def _check_parallelism(fields: dict[str, Any]) -> None:
         unsupported.append(
             f"--nnodes={nnodes} requires Attention DP or PP with pp_size % nnodes == 0"
         )
-    if fields["enable_prefill_cp"]:
-        unsupported.append("--enable-prefill-cp")
     if unsupported:
         raise NotImplementedError(
             f"Unsupported parallel options: {', '.join(unsupported)}"
@@ -146,27 +143,63 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
 
 
 def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
+    from sglang_simulator.compat import (
+        attach_target_execution_config,
+        capture_target_execution_config,
+    )
+
     from sglang.srt.arg_groups.fields.parallel import Parallel
 
+    target_execution = capture_target_execution_config(server_args)
     override_kwargs: dict[str, Any] = asdict(server_args)
     server_args.resolve_once()
     resolved_server_args: dict[str, Any] = server_args.resolved_dict()
     _check_parallelism(resolved_server_args)
-    # DP replicas need native workers and IPC; only collapse a single replica.
-    if (
-        resolved_server_args["dp_size"] != 1
-        or resolved_server_args["attn_dp_size"] != 1
-    ):
+    dp_size = resolved_server_args["dp_size"]
+    attn_dp_size = resolved_server_args["attn_dp_size"]
+    attn_cp_size = resolved_server_args["attn_cp_size"]
+    dcp_size = resolved_server_args["dcp_size"]
+    ep_size = resolved_server_args["ep_size"]
+    enable_prefill_cp = bool(resolved_server_args["enable_prefill_cp"])
+    # DP replicas need native workers and IPC; collapse intra-replica TP/CP/DCP.
+    if dp_size != 1 or attn_dp_size != 1:
         if Envs.simulation_mode() != "BLOCKING":
             raise ValueError(
                 "Multiple replicas (--dp-size or --attn-dp-size > 1) require BLOCKING mode"
             )
-        server_args.check_server_args()
-        return server_args
-    if server_args.tp_size == 1:
+    sim_tp_size = attn_dp_size
+    # The native launcher partitions PP x TP over the original hosts. Keep
+    # the TP workers if folded stages cannot be split evenly across hosts.
+    if (sim_tp_size * server_args.pp_size) % server_args.nnodes:
+        sim_tp_size = server_args.tp_size
+    needs_folding = (
+        server_args.tp_size != sim_tp_size
+        or ep_size != 1
+        or attn_cp_size != 1
+        or dcp_size != 1
+        or enable_prefill_cp
+    )
+    if not needs_folding:
+        if dp_size != 1 or attn_dp_size != 1:
+            server_args.check_server_args()
+        attach_target_execution_config(server_args, target_execution)
         return server_args
     server_args.check_server_args()
-    override_kwargs.update(tp_size=1, ep_size=1)
+    override_kwargs.update(
+        tp_size=sim_tp_size,
+        ep_size=1,
+        attn_cp_size=1,
+        dcp_size=1,
+        dcp_comm_backend=None,
+        dcp_replicate_q_proj=None,
+        enable_prefill_cp=False,
+        cp_strategy=None,
+        cp_kv_layout=None,
+        enable_cp_tp_group_sharing=False,
+        cp_decode_attn_mode=None,
+        enable_kv_cache_sharding=False,
+        enable_dsa_cache_layer_split=False,
+    )
     # These defaults depend on the deployment width and device memory.
     for field_name in (
         "mem_fraction_static",
@@ -175,46 +208,164 @@ def _simulation_parallel_args(server_args: "ServerArgs") -> "ServerArgs":
         "ple_offload_embedding",
         "disable_overlap_schedule",
     ):
-        if field_name in resolved_server_args:
-            override_kwargs[field_name] = resolved_server_args[field_name]
+        if field_name not in resolved_server_args:
+            continue
+        value = resolved_server_args[field_name]
+        # handle_data_parallelism divides chunked_prefill_size by attn_dp_size
+        # when override_server_args resolves again; restore the pre-division size.
+        if (
+            field_name == "chunked_prefill_size"
+            and attn_dp_size > 1
+            and value is not None
+        ):
+            value = value * attn_dp_size
+        override_kwargs[field_name] = value
     override_server_args = type(server_args)(**override_kwargs)
     deployment_parallel = Parallel(
         **{name: resolved_server_args[name] for name in Parallel.__struct_fields__}
     )
     override_server_args._simulator_parallel = deployment_parallel
+    if hasattr(server_args, "_launch_command"):
+        override_server_args._launch_command = server_args._launch_command
+    attach_target_execution_config(override_server_args, target_execution)
     logger.info(
-        "Simulating deployment TP=%d EP=%d PP=%d with %d scheduler process(es)",
+        "Simulating deployment TP=%d EP=%d PP=%d ADP=%d CP=%d DCP=%d with %d scheduler process(es)",
         deployment_parallel.tp_size,
         deployment_parallel.ep_size,
         deployment_parallel.pp_size,
-        deployment_parallel.pp_size,
+        deployment_parallel.attn_dp_size,
+        deployment_parallel.attn_cp_size,
+        deployment_parallel.dcp_size,
+        sim_tp_size * deployment_parallel.pp_size * deployment_parallel.dp_size,
     )
     return override_server_args
+
+
+@contextmanager
+def _meta_moe_overrides(server_args):
+    execution = getattr(server_args, "_simulator_execution", None)
+    if execution is None:
+        yield
+        return
+    redundant = int(execution.ep_num_redundant_experts or 0)
+    target_a2a = execution.moe_a2a_backend
+    restore_a2a = target_a2a not in (None, "none")
+    if redundant <= 0 and not restore_a2a:
+        yield
+        return
+
+    with ExitStack() as stack:
+        if redundant > 0:
+            from sglang.srt.runtime_context import get_exec
+
+            exec_moe = getattr(get_exec(), "moe", None)
+            if exec_moe is not None and callable(getattr(exec_moe, "override", None)):
+                stack.enter_context(
+                    exec_moe.override(ep_num_redundant_experts=redundant)
+                )
+        if restore_a2a:
+            from sglang.srt.layers.moe.ep_moe.layer import DeepEPMoE
+            from sglang.srt.layers.moe.fused_moe_triton import layer as moe_layer
+            from sglang.srt.layers.moe.utils import MoeA2ABackend
+            from sglang.srt.runtime_context import get_context, get_flags, get_model
+
+            try:
+                a2a_enum = MoeA2ABackend(target_a2a)
+            except ValueError:
+                a2a_enum = None
+            if a2a_enum is not None:
+                ctx = get_context()
+                is_pub = getattr(ctx, "is_config_namespace_published", None)
+                model_ns = get_model()
+                bound = (
+                    getattr(model_ns, "moe_backends", None)
+                    if callable(is_pub) and is_pub("model")
+                    else None
+                )
+                if bound is not None and callable(getattr(model_ns, "override", None)):
+                    stack.enter_context(
+                        model_ns.override(
+                            moe_backends=replace(bound, a2a_backend=a2a_enum)
+                        )
+                    )
+                else:
+                    moe_flags = get_flags().moe
+                    prev_a2a = moe_flags.a2a_backend
+                    moe_flags.a2a_backend = a2a_enum
+                    stack.callback(setattr, moe_flags, "a2a_backend", prev_a2a)
+                if hasattr(moe_layer, "create_moe_dispatcher"):
+                    stack.enter_context(
+                        patch.object(
+                            moe_layer,
+                            "create_moe_dispatcher",
+                            lambda cfg, *_args, **_kwargs: moe_layer.StandardDispatcher(
+                                cfg
+                            ),
+                        )
+                    )
+                stack.enter_context(
+                    patch.object(DeepEPMoE, "__init__", moe_layer.FusedMoE.__init__)
+                )
+        yield
 
 
 @contextmanager
 def model_parallel_layout(server_args):
     topology = getattr(server_args, "_simulator_parallel", None)
     if topology is None:
-        yield
+        with _meta_moe_overrides(server_args):
+            yield
         return
 
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import derive_spawn_ranks, get_parallel
 
     parallel = get_parallel()
     tp, ep = topology.tp_size, topology.ep_size
-    fields = dict(
-        tp_size=tp, ep_size=ep, moe_ep_size=ep, attn_tp_size=tp, moe_tp_size=tp // ep
+    attn_dp, attn_cp = topology.attn_dp_size, topology.attn_cp_size
+    attn_tp = tp // (attn_dp * attn_cp)
+    # A folded replica represents its first TP lane. With an unfolded
+    # multi-host TP layout the CPU lane already includes the CP offset.
+    tp_rank = parallel.attn_dp_rank * (tp // attn_dp) + parallel.attn_tp_rank
+    offset = topology.ep_join_rank_offset
+    world_rank = offset + parallel.pp_rank * tp + tp_rank
+    ranks = derive_spawn_ranks(
+        world_rank=world_rank,
+        tp_size=tp,
+        ep_join_rank_offset=offset,
+        attn_cp_size=attn_cp,
+        attn_tp_size=attn_tp,
+        moe_dp_size=1,
+        moe_ep_size=ep,
     )
-    for name, width in (
-        ("tp_group", tp),
-        ("attn_tp_group", tp),
-        ("moe_ep_group", ep),
-        ("moe_tp_group", tp // ep),
+    attn_tp_rank = tp_rank % attn_tp
+    fields = dict(
+        tp_size=tp,
+        tp_rank=tp_rank,
+        ep_size=ep,
+        moe_ep_size=ep,
+        moe_ep_rank=ranks["moe_ep_rank"],
+        moe_tp_rank=ranks["moe_tp_rank"],
+        attn_tp_size=attn_tp,
+        attn_tp_rank=attn_tp_rank,
+        attn_dp_size=attn_dp,
+        attn_cp_size=attn_cp,
+        attn_cp_rank=ranks["attn_cp_rank"],
+        enable_cp_tp_group_sharing=topology.enable_cp_tp_group_sharing,
+        moe_tp_size=tp // ep,
+    )
+    for name, width, rank, stride in (
+        ("tp_group", tp, tp_rank, 1),
+        ("attn_tp_group", attn_tp, attn_tp_rank, 1),
+        ("attn_cp_group", attn_cp, ranks["attn_cp_rank"], attn_tp),
+        ("moe_ep_group", ep, ranks["moe_ep_rank"], tp // ep),
+        ("moe_tp_group", tp // ep, ranks["moe_tp_rank"], 1),
     ):
         group = copy(getattr(parallel, name))
         group.world_size = width
-        group.ranks = list(range(width))
+        group.rank = world_rank
+        group.rank_in_group = rank
+        start = world_rank - rank * stride
+        group.ranks = list(range(start, start + width * stride, stride))
         fields[name] = group
-    with parallel.override(**fields):
+    with parallel.override(**fields), _meta_moe_overrides(server_args):
         yield
