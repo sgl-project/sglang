@@ -83,6 +83,12 @@ export const config = (() => {
     return hw === "h200" ? "fp8_experts_sm90" : "fp8_experts_fast";
   };
 
+  const modelPathOf = (checkpoint) => {
+    if (checkpoint === "gptq_int4") return "RadixArk/MAGI-2-INT4";
+    if (checkpoint === "nvfp4_prequant") return "mesmertech/MAGI-2-NVFP4";
+    return "sand-ai/MAGI-2";
+  };
+
   const checkpointSummaryOf = (checkpoint) => {
     if (checkpoint === "gptq_int4") return "RadixArk/MAGI-2-INT4 (V1)";
     if (checkpoint === "nvfp4_prequant") return "mesmertech/MAGI-2-NVFP4";
@@ -220,8 +226,6 @@ export const config = (() => {
     runModes: ["python"],
     showPlaygroundLink: false,
     placeholders: {
-      HOST_IP: { target: "command", label: "Bind host", default: "127.0.0.1" },
-      PORT: { target: "command", label: "Bind port", default: "30000" },
       CURL_HOST: { target: "curl", label: "Server host", default: "127.0.0.1" },
       CURL_PORT: { target: "curl", label: "Server port", default: "30000" },
     },
@@ -231,7 +235,7 @@ export const config = (() => {
         title: "Checkpoint",
         scope: "base",
         default: "official",
-        description: "Choose official BF16 weights or a prequantized 4-bit expert derivative checkpoint for lower VRAM and host RAM.",
+        description: "Choose official BF16 weights or a prequantized 4-bit expert checkpoint. Companion codecs auto-download on first run, or override locally with --component-paths.*.",
         learnMore: "#derivative-checkpoints",
         options: [
           {
@@ -251,9 +255,6 @@ export const config = (() => {
             description: "Prepacked asymmetric INT4 experts (271 GiB on disk) for H200, RTX PRO 6000 and RTX 5090.",
             disabled: (s) => !supportsGptq(s),
             disableReason: "GPTQ INT4 experts require NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).",
-            hints: [
-              "Set MODEL_PATH to assembled RadixArk/MAGI-2-INT4 (v1/MAGI-2-int4 + companion codecs); see #gptq-int4-experts.",
-            ],
           },
           {
             id: "nvfp4_prequant",
@@ -262,9 +263,6 @@ export const config = (() => {
             description: "Prepacked NVFP4 experts (~243 GiB). Skips the BF16 load-time quantization RAM spike.",
             disabled: (s) => !supportsNvfp4(s),
             disableReason: nvfp4Requirement,
-            hints: [
-              "Set MODEL_PATH to assembled mesmertech/MAGI-2-NVFP4 (rev 95c0f349 + companion codecs); see #nvfp4-experts-on-blackwell.",
-            ],
           },
         ],
       },
@@ -660,14 +658,19 @@ export const config = (() => {
         if (s.hw === "mi355x" && n === 8) env.push("SGLANG_ROCM_MHA_V4=1");
 
         const flags = [
-          '--model-path "$MODEL_PATH"',
-          "--num-gpus " + totalGpus,
+          "--model-path " + modelPathOf(s.checkpoint),
+          ...(totalGpus > 1 ? ["--num-gpus " + totalGpus] : []),
           ...(tp > 1 ? ["--tp-size " + tp] : []),
-          "--ulysses-degree " + sp,
+          ...(sp > 1 ? ["--ulysses-degree " + sp] : []),
           ...(ring > 1 ? ["--ring-degree " + ring] : []),
           ...(nodes > 1 ? ["--encoder-parallel fold"] : []),
-          "--attention-backend " + (ascend ? "ascend_sparse_attn" : amd ? "aiter" : sol ? "sol_attn" : "fa"),
-          "--use-fsdp-inference false",
+          ...(ascend
+            ? ["--attention-backend ascend_sparse_attn"]
+            : sol
+              ? ["--attention-backend sol_attn"]
+              : amd && ring > 1
+                ? ["--attention-backend aiter"]
+                : []),
           "--warmup-mode off",
         ];
 
@@ -722,14 +725,12 @@ export const config = (() => {
             if (tier === "nvfp4_w4a4") env.push('TMPDIR="${TMPDIR:?Set TMPDIR to a local NVMe directory}"');
           }
           if (prefetch && quad5090(s)) flags.push("--disable-conditioning-cache");
-          if (rtx && profile === "nvfp4_cost") flags.push('--component-paths.dense "$INT4_DIR/v1/MAGI-2-int4/base"');
+          if (rtx && profile === "nvfp4_cost") flags.push("--component-paths.dense RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base");
           if (BLACKWELL.has(s.hw) && isFp8) env.push("SGLANG_MAGI2_SM103_EP_OVERLAP=1");
           if (s.hw === "h200" && ep === 8 && isFp8) {
             env.push("SGLANG_MAGI2_SM90_EP_DIRECT=1", "SGLANG_MAGI2_SM90_EP_OVERLAP=0");
           }
         }
-
-        flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
 
         const verification = errors.length
           ? { serve: "error", request: "error" }
@@ -752,12 +753,8 @@ export const config = (() => {
         if (verification.serve === "verified" && tier && !amd) {
           warnings.push("FP8 HTTP checks used development weights. Repeat the request with your checkpoint.");
         }
-        if (s.checkpoint === "gptq_int4") {
-          warnings.push("Point MODEL_PATH at assembled RadixArk/MAGI-2-INT4 (v1/MAGI-2-int4 + companion codecs). Do not mix BF16 and GPTQ indices.");
-          if (singlePrefetch) warnings.push("The INT4 timings used cached weights. Reading from disk on every step can take longer.");
-        }
-        if (s.checkpoint === "nvfp4_prequant") {
-          warnings.push("Point MODEL_PATH at assembled mesmertech/MAGI-2-NVFP4 (rev 95c0f349 + companion codecs).");
+        if (s.checkpoint === "gptq_int4" && singlePrefetch) {
+          warnings.push("The INT4 timings used cached weights. Reading from disk on every step can take longer.");
         }
         if (s.profile === "dense" && n === 1) {
           warnings.push("Single-GPU BF16 needs ~740–1000 GiB host RAM; for ~285 GiB host RAM on 1 × H200, switch Checkpoint to GPTQ INT4 (RadixArk/MAGI-2-INT4).");
@@ -778,7 +775,7 @@ export const config = (() => {
             warnings.push("Use S6 joint for the 5s text recipe. It peaked at 90.69 GiB VRAM. Check speech timing.");
           } else if (rtx) {
             warnings.push("See Multi-GPU RTX recipes for 5s timings and memory. On a stall, disable expert prefetch.");
-            if (profile === "nvfp4_cost") warnings.push("Set INT4_DIR to the INT4 V1 download directory to restore BF16 projections. Remove --component-paths.dense and its value to use the community checkpoint alone.");
+            if (profile === "nvfp4_cost") warnings.push("Uses BF16 dense projections from RadixArk/MAGI-2-INT4 via --component-paths.dense. Remove that flag to run mesmertech/MAGI-2-NVFP4 alone.");
           } else {
             if (s.clip === "low" && s.mode === "text") warnings.push("This 540p clip is too short for sparse attention and runs dense. Use FP8 experts instead.");
             if (s.mode !== "text") warnings.push("Check speech timing and reference identity against FP8 with FlashAttention.");

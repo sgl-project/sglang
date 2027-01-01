@@ -41,6 +41,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_sp_group,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+    resolve_magi2_base_dense_dir,
+    resolve_magi2_base_transformer_dir,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -2312,9 +2316,10 @@ def load_magi2_base_dit(
         quantizer = Magi2NpuQuantizer(
             quantization, "Magi2BaseDiT", device, policy=expert_mxfp4
         )
+    resolved_transformer_dir = resolve_magi2_base_transformer_dir(component_path)
     path = (
-        os.path.join(component_path, "base")
-        if os.path.isdir(os.path.join(component_path, "base"))
+        str(resolved_transformer_dir)
+        if resolved_transformer_dir is not None
         else component_path
     )
     from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -2443,7 +2448,8 @@ def load_magi2_base_dit(
             if gptq:
                 reader.stream_heads = stream_heads
             if comfy and dense_dir:
-                reader.use_bf16_dense(_read_weight_map(dense_dir))
+                resolved_dense_dir = resolve_magi2_base_dense_dir(dense_dir)
+                reader.use_bf16_dense(_read_weight_map(resolved_dense_dir))
             prefetch = (
                 expert_prefetch
                 and reader.stream_heads

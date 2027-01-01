@@ -109,6 +109,12 @@ function effectiveTpOf(s) {
     : config.commandBuilder.resource.autoTopology(s).tp_size;
 }
 
+function effectiveRingOf(s) {
+  return s.topology_mode === "manual"
+    ? Number(s.ring_degree)
+    : config.commandBuilder.resource.autoTopology(s).ring_degree;
+}
+
 function multiGpuOffloadFlags(s) {
   if (UNIFIED_128G.includes(s.hw)) return unified128Flags();
   // Preserve the exact verified 2x RTX 5090 and Intel Arc Pro B70 recipes.
@@ -488,7 +494,11 @@ return {
         {
           id: "platform",
           label: "Automatic",
-          flags: (s) => ["mi300x", "mi355x"].includes(s.hw) ? ["--attention-backend aiter"] : [],
+          // Ring > 1 runs before _set_default_attention_backend() in ServerArgs and
+          // forces "fa" (which falls back to SDPA on ROCm) unless aiter is explicit.
+          flags: (s) => ["mi300x", "mi355x"].includes(s.hw) && effectiveRingOf(s) > 1
+            ? ["--attention-backend aiter"]
+            : [],
           env: (s) => ["mi300x", "mi355x"].includes(s.hw) ? ["SGLANG_USE_AITER=1"] : [],
           recommended: true,
           description: "Applies the verified backend policy for the selected hardware.",
@@ -552,7 +562,7 @@ return {
         {
           id: "auto",
           label: "Auto",
-          flags: (s) => s.hw === "xeon" ? ["--encoder-parallel auto"] : (s.nodes > 1 ? ["--encoder-parallel replicate"] : []),
+          flags: (s) => s.hw !== "xeon" && s.nodes > 1 ? ["--encoder-parallel replicate"] : [],
           recommended: true,
           description: "Folds on verified single-host P2P systems and resolves to replicate across nodes.",
         },
@@ -812,7 +822,8 @@ return {
           verificationStatus: "unverified",
           env: ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"],
           flags: [
-            `--model-path MiniMaxAI/MiniMax-H3 \\\n  --tp-size ${s.nodes}`,
+            "--model-path MiniMaxAI/MiniMax-H3",
+            ...(Number(s.nodes) > 1 ? [`--tp-size ${s.nodes}`] : []),
             "--host {{HOST_IP}}",
             "--port {{PORT}}",
           ],
@@ -936,7 +947,7 @@ return {
 
       let automaticAttention = "FlashAttention (auto)";
       if (["mi300x", "mi355x"].includes(s.hw)) {
-        automaticAttention = "AITER (auto)";
+        automaticAttention = topology.ring_degree > 1 ? "AITER" : "AITER (auto)";
       } else if (s.hw === "b70") {
         automaticAttention = "XPU Attention (auto)";
       } else if (topology.ring_degree === 1 && ["b200", "gb200"].includes(s.hw)) {

@@ -16,7 +16,7 @@ import { benchmarks } from '/src/snippets/configs/SandAI/magi-2-base-benchmarks.
 
 ## 1. Quick start
 
-Follow the [installation steps for your hardware](#install-sglang-diffusion). Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint), then choose a launch command below. Start with a 2-second 720p clip and Cache-DiT off.
+Follow the [installation steps for your hardware](#install-sglang-diffusion), then choose a launch command below. Passing `--model-path sand-ai/MAGI-2` (or a derivative checkpoint repo) downloads the DiT weights and companion codecs automatically on first run. Start with a 2-second 720p clip and Cache-DiT off.
 
 <Deployment config={config} benchmarks={benchmarks} />
 
@@ -36,7 +36,6 @@ cd sglang-magi2
 uv venv --python 3.12
 source .venv/bin/activate
 uv pip install -e "python[diffusion]" --prerelease=allow
-export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="AMD ROCm">
@@ -50,7 +49,6 @@ python -c 'import torch; assert torch.version.hip, "ROCm PyTorch required"'
 cp python/pyproject_other.toml python/pyproject.toml
 python -m pip list --format=freeze | grep -E '^(torch|triton)' > rocm-constraints.txt
 python -m pip install -c rocm-constraints.txt -e "python[all_hip]"
-export MODEL_PATH=/data/MAGI-2
 ```
 </Tab>
 <Tab title="Ascend 950">
@@ -65,7 +63,6 @@ cd sglang-magi2-ascend
 git fetch --depth=1 https://github.com/sgl-project/sglang.git refs/pull/62576/head
 git checkout --detach FETCH_HEAD
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
-export MODEL_PATH=/data/MAGI-2
 ```
 
 Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-examples).
@@ -93,9 +90,13 @@ Choose MAGI-2 for direct 720p/25 fps or 540p/12.5 fps generation with multimodal
 
 ### Prepare the checkpoint
 
-Point `MODEL_PATH` at the directory containing `base/` (recognized via `base/model.safetensors.index.json` regardless of directory name). Budget about 1 TB of disk for the assembled weights plus download cache. The Base model and Turbo VAE decoder require separate downloads. Check that you have access to both. Record the Base and decoder revisions separately. The tables below identify the weights used for each run.
+Pass a Hugging Face repository ID directly to `--model-path` — no manual directory assembly is required:
 
-For prequantized weights, replace the BF16 Base download with [GPTQ INT4](#gptq-int4-experts) or [NVFP4](#nvfp4-experts-on-blackwell). Use a separate directory for each checkpoint.
+- **Official BF16:** `--model-path sand-ai/MAGI-2`
+- **GPTQ INT4 (V1):** `--model-path RadixArk/MAGI-2-INT4` (downloads only `v1/MAGI-2-int4/base/*` and skips `samples/`)
+- **Pre-quantized NVFP4:** `--model-path mesmertech/MAGI-2-NVFP4` (downloads weights/metadata and skips `examples/`)
+
+On first launch, SGLang downloads the selected DiT checkpoint along with the companion codecs into the Hugging Face cache: `Qwen/Qwen3.5-27B` (text encoder and processor), `sand-ai/MAGI-2-TurboVAED` (video decoder), `Wan2.2_VAE.pth` from `Wan-AI/Wan2.2-TI2V-5B` (video encoder only), `pretrained_weight/ear_vae_44k.pyt` from `earlab/EAR_VAE` (audio codec), and `audio_latent_stats.safetensors` from `sand-ai/MAGI-2` when omitted by a derivative repo such as `RadixArk/MAGI-2-INT4`. Budget about **1 TB** of disk for Official BF16 (or ~330 GiB for GPTQ INT4 / ~300 GiB for NVFP4) including companion codecs and cache. Check that you have access to both `sand-ai/MAGI-2` and `sand-ai/MAGI-2-TurboVAED`.
 
 <a id="derivative-checkpoints" />
 
@@ -108,31 +109,28 @@ For prequantized weights, replace the BF16 Base download with [GPTQ INT4](#gptq-
   </tbody>
 </table>
 
-<Accordion title="Assemble the model, text encoder and codecs">
+<Accordion title="Offline mirrors, local overrides (--component-paths.*), and assembled directories">
 
-```bash Official BF16 Base only
-export MODEL_PATH=/data/MAGI-2
-hf download sand-ai/MAGI-2 --local-dir "$MODEL_PATH/base"
+Override any component with `--component-paths.<name>` using either a local path or a Hugging Face repo / `org/repo/subfolder`:
+
+- `--component-paths.transformer`: DiT weights directory (flat, `base/`, or `v1/MAGI-2-int4/base/`).
+- `--component-paths.text_encoder`: Qwen3.5-27B directory (inherited by `tokenizer` unless `--component-paths.tokenizer` is also set).
+- `--component-paths.turbo_vae`: MAGI-2 TurboVAED directory (`config.json` + `model.safetensors`).
+- `--component-paths.vae`: directory containing `Wan2.2_VAE.pth` or direct path to `Wan2.2_VAE.pth`.
+- `--component-paths.audio_vae`: EAR-VAE directory (`pretrained_weight/ear_vae_44k.pyt`) or direct path to `ear_vae_44k.pyt`.
+- `--component-paths.dense`: BF16 dense-projection checkpoint for NVFP4 (for example `RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base` or a local directory).
+
+```bash Point at local mirrors without network access
+sglang serve --model-path /data/sand-ai-MAGI-2 \
+  --component-paths.text_encoder /data/Qwen3.5-27B \
+  --component-paths.turbo_vae /data/MAGI-2-TurboVAED \
+  --component-paths.vae /data/Wan2.2_VAE.pth \
+  --component-paths.audio_vae /data/EAR_VAE \
+  --num-gpus 4 --ulysses-degree 4 --warmup-mode off
 ```
 
-```bash Companion components for all checkpoints
-hf download sand-ai/MAGI-2-TurboVAED --local-dir "$MODEL_PATH/turbo_vae"
-hf download Qwen/Qwen3.5-27B --local-dir "$MODEL_PATH/text_encoder"
-hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$MODEL_PATH/vae"
-hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$MODEL_PATH/ear_vae"
-```
+Legacy pre-assembled local directories containing `base/`, `turbo_vae/`, `text_encoder/`, `vae/`, and `ear_vae/` (as well as local clones of `RadixArk/MAGI-2-INT4` or flat `sand-ai/MAGI-2` / `mesmertech/MAGI-2-NVFP4` snapshots) continue to work automatically with zero network access — SGLang prefers `--component-paths.*`, then local `<model_path>/<subdir>`, and only downloads companion repos when absent locally.
 </Accordion>
-
-```bash Check the local layout
-(
-  cd "$MODEL_PATH" || exit 1
-  for file in base/model.safetensors.index.json base/audio_latent_stats.safetensors \
-              text_encoder/config.json vae/Wan2.2_VAE.pth ear_vae/pretrained_weight/ear_vae_44k.pyt; do
-    test -s "$file" || { echo "Missing $file" >&2 && exit 1; }
-  done
-  test -d turbo_vae || { echo "Missing turbo_vae/" >&2 && exit 1; }
-)
-```
 
 ## 3. Quality gates and evaluation caveats
 
@@ -194,13 +192,12 @@ For Balanced FP8 experts with per-chunk Modality-Split MXFP8 video attention, ad
 ```bash Run on both nodes (NODE_RANK=0 on head, 1 on worker)
 SGLANG_USE_AITER=1 \
 SGLANG_ROCM_MHA_V4=1 \
-sglang serve --model-path "$MODEL_PATH" \
+sglang serve --model-path sand-ai/MAGI-2 \
   --num-gpus 16 --ulysses-degree 8 --ring-degree 2 \
   --nnodes 2 --node-rank "$NODE_RANK" --dist-init-addr "$HEAD_IP:20000" \
-  --encoder-parallel fold \
-  --attention-backend aiter --use-fsdp-inference false --warmup-mode off \
+  --encoder-parallel fold --attention-backend aiter --warmup-mode off \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
-  --host 0.0.0.0 --port 30000
+  --host 0.0.0.0
 ```
 </Tab>
 <Tab title="2 × 4 B300 / 2 × 8 H200">
@@ -210,13 +207,12 @@ For `2 × 4` B300/B200 (`U4×R2`) FP8 experts, run with `SGLANG_MAGI2_BASE_TIER=
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 SGLANG_MAGI2_BASE_TIER=fp8_experts_fast \
 SGLANG_MAGI2_SM103_EP_OVERLAP=1 \
-sglang serve --model-path "$MODEL_PATH" \
+sglang serve --model-path sand-ai/MAGI-2 \
   --num-gpus 8 --ulysses-degree 4 --ring-degree 2 \
   --nnodes 2 --node-rank "$NODE_RANK" --dist-init-addr "$HEAD_IP:20000" \
-  --encoder-parallel fold \
-  --attention-backend fa --use-fsdp-inference false --warmup-mode off \
+  --encoder-parallel fold --warmup-mode off \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
-  --host 0.0.0.0 --port 30000
+  --host 0.0.0.0
 ```
 
 For BF16 dense on `2 × 4` B300/B200 (or `2 × 8` H200), unset the FP8 variables and replace `--component-residency ... dit=resident` with the builder's layerwise-offload flags (`30` resident layers on B300, `18` on B200, or `24` on `2 × 8` H200):
@@ -236,7 +232,7 @@ See [Multi-node scaling measurements](#multi-node-scaling-2-x-8-mi355x) for 1-no
 Use TP 1, `quality="high"` and FlashInfer with CuTe DSL. RTX Blackwell also requires `B12xMoEWrapper`. Choose one Base checkpoint:
 
 - With `sand-ai/MAGI-2`, SGLang quantizes routed experts at load time. Dense projections keep their original precision.
-- With [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4), SGLang reads packed experts directly. Some dense projections also retain quantization error. Replace the Base download with `hf download mesmertech/MAGI-2-NVFP4 --revision 95c0f349df0df9356a58e0f1babaa47ace4782fa --local-dir "$MODEL_PATH/base"`.
+- With [mesmertech/MAGI-2-NVFP4](https://huggingface.co/mesmertech/MAGI-2-NVFP4), pass `--model-path mesmertech/MAGI-2-NVFP4` directly (optionally add `--revision 95c0f349df0df9356a58e0f1babaa47ace4782fa`). SGLang reads packed experts directly and skips the `examples/` folder; some dense projections also retain quantization error unless overridden with `--component-paths.dense RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base`.
 
 On two RTX PRO 6000s, use prequantized mixed or W4A4 experts with resident dense layers. W4A16 as a standalone tier is unavailable on this topology.
 
@@ -250,25 +246,13 @@ On four B300s or B200s with all 40 layers resident, replace `fp8_experts_fast` w
 
 ### GPTQ INT4 experts
 
-Use [RadixArk/MAGI-2-INT4 V1](https://huggingface.co/RadixArk/MAGI-2-INT4) on local NVMe (271 GiB). This tier requires prepacked asymmetric INT4 experts with group size 64.
-
-```bash Download and verify the GPTQ INT4 checkpoint
-export INT4_DIR=/data/magi2-gptq
-export MODEL_PATH="$INT4_DIR/v1/MAGI-2-int4"
-hf download RadixArk/MAGI-2-INT4 --revision f40a2bb8c427bf91c435bab9a0bdda5f8ce08f21 \
-  --include 'v1/MAGI-2-int4/base/*' LICENSE NOTICE --local-dir "$INT4_DIR"
-(cd "$MODEL_PATH/base" && sha256sum -c SHA256SUMS)
-hf download sand-ai/MAGI-2 audio_latent_stats.safetensors --local-dir "$MODEL_PATH/base"
-```
-
-Keep this `MODEL_PATH` and download only the [companion components](#prepare-the-checkpoint) to avoid overwriting the GPTQ index. Set `N` to the GPU count.
+Pass `--model-path RadixArk/MAGI-2-INT4` directly (271 GiB on local NVMe; optionally pin `--revision f40a2bb8c427bf91c435bab9a0bdda5f8ce08f21`). SGLang downloads only `v1/MAGI-2-int4/base/*` (skipping `samples/`) and fetches `audio_latent_stats.safetensors` plus the companion codecs automatically. This tier requires prepacked asymmetric INT4 experts with group size 64. Set `N` to the GPU count.
 
 ```bash Two H200s, 5-second clip with automatic placement
 N=2
 PYTORCH_ALLOC_CONF=expandable_segments:True SGLANG_MAGI2_BASE_TIER=gptq_int4 \
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus "$N" --ulysses-degree "$N" --tp-size 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off --disable-conditioning-cache \
+sglang generate --model-path RadixArk/MAGI-2-INT4 \
+  --num-gpus "$N" --ulysses-degree "$N" --disable-conditioning-cache \
   --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
   --num-inference-steps 16 --width 1280 --height 720 --num-frames 126 --fps 25 \
   --save-output --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.'
@@ -327,7 +311,7 @@ export PYTHONPATH="$MAGI2_SOL_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
 Launch the Sol server in the same shell. Keep this directory available for all worker processes. The [Sol backend guide](/docs/sglang-diffusion/attention_backends) lists the runtime prerequisites.
 
-In the picker, select **FP8 + Sol**, **10s · 720p** and **W8-S5**. Alternatively, replace `--attention-backend fa` in the matching FP8 command below with one of these flag pairs.
+In the picker, select **FP8 + Sol**, **10s · 720p** and **W8-S5**. Alternatively, add one of these flag pairs to the matching FP8 command below.
 
 ```bash 4 × B300 · 40 resident layers
 --attention-backend sol_attn --attention-backend-config '{"tau":1.0,"dense_steps":3,"kv_splits":"auto"}'
@@ -351,7 +335,7 @@ On SM103 or SM120, skip the v1 patch above and set `"quality":"high"` on the req
 python -m pip install "git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd9055352c7ea67bc2adfb9d#subdirectory=techniques/sparse_backends"
 ```
 
-```bash Replace --attention-backend fa in the B300 FP8 command
+```bash Add to the B300 FP8 command
 --attention-backend sol_attn --attention-backend-config '{"version":2,"dense_steps":3}'
 ```
 
@@ -387,7 +371,7 @@ To return to Balanced, unset the variable, restart the server and use `magi2_s5`
 
 ### Launch examples
 
-Set `MODEL_PATH` in your launch shell. Choose one server command. The offline smoke check runs without a server.
+Choose one server command. The offline smoke check runs without a server.
 
 <Accordion title="NVIDIA B300 (SM103) & B200 (SM100)">
 
@@ -395,22 +379,19 @@ Set `MODEL_PATH` in your launch shell. Choose one server command. The offline sm
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 SGLANG_MAGI2_BASE_TIER=fp8_experts_fast \
 SGLANG_MAGI2_SM103_EP_OVERLAP=1 \
-sglang serve --model-path "$MODEL_PATH" \
-  --num-gpus 4 --ulysses-degree 4 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
-  --host 127.0.0.1 --port 30000
+sglang serve --model-path sand-ai/MAGI-2 \
+  --num-gpus 4 --ulysses-degree 4 --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident
 ```
 
 ```bash 4x B300 — Exact BF16 offline smoke check (2s 720p)
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 4 --ulysses-degree 4 --attention-backend fa \
+sglang generate --model-path sand-ai/MAGI-2 \
+  --num-gpus 4 --ulysses-degree 4 \
   --dit-layerwise-offload --dit-layerwise-resident-layers 30 \
   --dit-layerwise-residency-policy strided \
   --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1 \
-  --use-fsdp-inference false --warmup-mode off --quality exact \
-  --seed 42 --num-inference-steps 16 \
+  --quality exact --seed 42 --num-inference-steps 16 \
   --width 1280 --height 720 --num-frames 50 --fps 25 --save-output \
   --prompt "A ferry crosses a quiet harbor. Waves lap against the hull."
 ```
@@ -423,23 +404,19 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90 \
 SGLANG_MAGI2_SM90_EP_DIRECT=1 \
 SGLANG_MAGI2_SM90_EP_OVERLAP=0 \
-sglang serve --model-path "$MODEL_PATH" \
-  --num-gpus 8 --ulysses-degree 8 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
-  --host 127.0.0.1 --port 30000
+sglang serve --model-path sand-ai/MAGI-2 \
+  --num-gpus 8 --ulysses-degree 8 --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident
 ```
 
 ```bash 4x H200 — Strided FP8 experts
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
 SGLANG_MAGI2_BASE_TIER=fp8_experts_sm90 \
-sglang serve --model-path "$MODEL_PATH" \
-  --num-gpus 4 --ulysses-degree 4 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
+sglang serve --model-path sand-ai/MAGI-2 \
+  --num-gpus 4 --ulysses-degree 4 --warmup-mode off \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
   --dit-layerwise-resident-layers 16 --dit-layerwise-residency-policy strided \
-  --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1 \
-  --host 127.0.0.1 --port 30000
+  --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1
 ```
 
 **Single H200.** For [GPTQ INT4](#gptq-int4-experts), set `N=1`. A 5-second 720p clip took 23m 24s and peaked at 65.37 GiB VRAM (NVML) and 285.88 GiB host RAM (RSS).
@@ -453,9 +430,7 @@ export SGLANG_MAGI2_LOAD_THREADS=8
 export SGLANG_CACHE_DIT_ENABLED=0
 unset SGLANG_MAGI2_BASE_TIER
 
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
+sglang generate --model-path sand-ai/MAGI-2 \
   --component-residency all=component-offload \
       text_encoder=layerwise-offload dit=layerwise-offload \
   --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
@@ -473,22 +448,18 @@ sglang generate --model-path "$MODEL_PATH" \
 SGLANG_USE_AITER=1 \
 SGLANG_ROCM_MHA_V4=1 \
 SGLANG_MAGI2_BASE_TIER=mxfp4_fast \
-sglang serve --model-path "$MODEL_PATH" \
-  --num-gpus 8 --ulysses-degree 8 --attention-backend aiter \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
-  --host 127.0.0.1 --port 30000
+sglang serve --model-path sand-ai/MAGI-2 \
+  --num-gpus 8 --ulysses-degree 8 --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident
 ```
 
 ```bash 8x MI355X — Balanced (FP8 experts and MXFP8 attention)
 SGLANG_USE_AITER=1 \
 SGLANG_ROCM_MHA_V4=1 \
 SGLANG_MAGI2_BASE_TIER=fp8_mxfp8attn \
-sglang serve --model-path "$MODEL_PATH" \
-  --num-gpus 8 --ulysses-degree 8 --attention-backend aiter \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
-  --host 127.0.0.1 --port 30000
+sglang serve --model-path sand-ai/MAGI-2 \
+  --num-gpus 8 --ulysses-degree 8 --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident
 ```
 </Accordion>
 
@@ -510,7 +481,7 @@ PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
 SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
 sglang serve \
   --pipeline-class-name Magi2BasePipeline \
-  --model-path "$MODEL_PATH" \
+  --model-path sand-ai/MAGI-2 \
   --num-gpus 8 \
   --ulysses-degree 8 \
   --attention-backend ascend_sparse_attn \
@@ -525,7 +496,6 @@ sglang serve \
     vae=component-offload \
     turbo_vae=component-offload \
     audio_vae=component-offload \
-  --use-fsdp-inference false \
   --pin-cpu-memory false \
   --warmup-mode off \
   2>&1 | tee magi2_ascend_mxfp8_offload.log
@@ -548,7 +518,7 @@ SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
 SGLANG_MAGI2_EXPERT_MXFP4=off \
 sglang serve \
   --pipeline-class-name Magi2BasePipeline \
-  --model-path "$MODEL_PATH" \
+  --model-path sand-ai/MAGI-2 \
   --num-gpus 8 \
   --ulysses-degree 8 \
   --attention-backend ascend_sparse_attn \
@@ -562,7 +532,6 @@ sglang serve \
     vae=component-offload \
     turbo_vae=component-offload \
     audio_vae=component-offload \
-  --use-fsdp-inference false \
   --pin-cpu-memory false \
   --warmup-mode off \
   2>&1 | tee magi2_ascend_bf16_offload.log
@@ -583,7 +552,7 @@ SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
 SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16 \
 sglang serve \
   --pipeline-class-name Magi2BasePipeline \
-  --model-path "$MODEL_PATH" \
+  --model-path sand-ai/MAGI-2 \
   --num-gpus 8 \
   --ulysses-degree 8 \
   --attention-backend ascend_sparse_attn \
@@ -594,7 +563,6 @@ sglang serve \
     vae=component-offload \
     turbo_vae=component-offload \
     audio_vae=component-offload \
-  --use-fsdp-inference false \
   --pin-cpu-memory false \
   --warmup-mode off \
   2>&1 | tee magi2_ascend_mxfp4_resident.log
@@ -614,7 +582,7 @@ PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
 SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
 sglang serve \
   --pipeline-class-name Magi2BasePipeline \
-  --model-path "$MODEL_PATH" \
+  --model-path sand-ai/MAGI-2 \
   --num-gpus 8 \
   --ulysses-degree 8 \
   --attention-backend ascend_sparse_attn \
@@ -623,7 +591,6 @@ sglang serve \
   --dit-cpu-offload false \
   --component-residency text_encoder=component-offload \
     vae=component-offload turbo_vae=component-offload audio_vae=component-offload \
-  --use-fsdp-inference false \
   --pin-cpu-memory false \
   --warmup-mode off \
   2>&1 | tee magi2_ascend_mxfp8_resident.log
@@ -661,20 +628,18 @@ Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](htt
 
 Both GPUs completed 16 steps of **GPTQ INT4 + FA** with a **32 GiB host RAM limit** per job and swap disabled. The RTX 5090 streamed weights from local NVMe. The RTX PRO 6000 used cached weights. Neither test used a PC with 32 GB of physical RAM. **—** means no low-memory test.
 
-Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
+Use local NVMe for the Hugging Face cache if the weights exceed host RAM. These examples generate a 5-second clip with audio.
 
 <Tabs>
 <Tab title="RTX 5090">
-Use [NVFP4 W4A4](#nvfp4-experts-on-blackwell) with layerwise offload. SGLang prefetches one expert head at a time. Set `TMPDIR` to a private directory on local NVMe with at least 34 GiB free for the dense weights. For [GPTQ INT4](#gptq-int4-experts), switch checkpoints and set `SGLANG_MAGI2_BASE_TIER=gptq_int4`. INT4 maps the existing files directly.
+Use [NVFP4 W4A4](#nvfp4-experts-on-blackwell) with layerwise offload. SGLang prefetches one expert head at a time. Set `TMPDIR` to a private directory on local NVMe with at least 34 GiB free for the dense weights. For [GPTQ INT4](#gptq-int4-experts), switch `--model-path` to `RadixArk/MAGI-2-INT4` and set `SGLANG_MAGI2_BASE_TIER=gptq_int4`. INT4 maps the existing files directly.
 
 ```bash RTX 5090, 720p, 5 seconds
 export TMPDIR=/data/magi2-tmp
 mkdir -p -m 700 "$TMPDIR"
 CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
 SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
+sglang generate --model-path mesmertech/MAGI-2-NVFP4 \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
   --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
   --layerwise-prefetch-size experts=1 --pin-cpu-memory false --disable-conditioning-cache \
@@ -689,9 +654,7 @@ With [GPTQ INT4](#gptq-int4-experts), the FA example keeps all dense layers on t
 ```bash RTX PRO 6000 Blackwell, 720p, 5 seconds
 CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
 SGLANG_MAGI2_BASE_TIER=gptq_int4 \
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
+sglang generate --model-path RadixArk/MAGI-2-INT4 \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
   --layerwise-prefetch-size experts=1 --pin-cpu-memory false --disable-conditioning-cache \
   --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
@@ -701,7 +664,7 @@ sglang generate --model-path "$MODEL_PATH" \
 </Tab>
 </Tabs>
 
-**Experimental Sol D2 + S7 joint.** [Install Sol](#try-sol-on-nvidia-gpus), then replace `--attention-backend fa` and `--enable-cache-dit false` in either example above with these flags. Keep the example's layer placement. The 5090 stores cache residuals on the CPU and the PRO 6000 keeps them on the GPU. Check visual details and speech against FA. The 5090 sample changed both framing and voice timbre.
+**Experimental Sol D2 + S7 joint.** [Install Sol](#try-sol-on-nvidia-gpus), then add `--attention-backend sol_attn ...` and replace `--enable-cache-dit false` in either example above with these flags. Keep the example's layer placement. The 5090 stores cache residuals on the CPU and the PRO 6000 keeps them on the GPU. Check visual details and speech against FA. The 5090 sample changed both framing and voice timbre.
 
 ```bash
 --attention-backend sol_attn \
@@ -712,7 +675,7 @@ sglang generate --model-path "$MODEL_PATH" \
 
 #### Multi-GPU RTX recipes
 
-In the [command builder](#1-quick-start), select **Text**, **5s** and either **FA + expert prefetch** or **Sol + expert prefetch**. For Sol, [install LSE support](#try-sol-on-nvidia-gpus). For NVFP4 mixed, set `INT4_DIR` for the [INT4 V1](#gptq-int4-experts) BF16 dense projections.
+In the [command builder](#1-quick-start), select **Text**, **5s** and either **FA + expert prefetch** or **Sol + expert prefetch**. For Sol, [install LSE support](#try-sol-on-nvidia-gpus). For NVFP4 mixed on 2× PRO 6000, the command builder passes `--component-paths.dense RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base` to load BF16 dense projections automatically.
 
 <table>
   <thead><tr><th>GPUs</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time (s)</th><th>Peak VRAM/GPU (GiB)</th><th>Host RAM (GiB)</th></tr></thead>
