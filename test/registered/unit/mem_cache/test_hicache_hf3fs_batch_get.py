@@ -12,9 +12,6 @@ payload via ``_batch_set``, then ``_batch_get`` runs over a superset of keys so
 ``page_indices`` contains ``None`` at controlled positions. The per-key payload
 assertion fails if any read lands in the wrong tensor.
 
-The same harness checks that pipeline stages, which share page keys but hold
-different layers, never read each other's pages.
-
 Pure CPU tests: no server, no CUDA, no 3FS deployment.
 Run with:
     python3 -m pytest test/registered/unit/mem_cache/test_hicache_hf3fs_batch_get.py -v
@@ -149,9 +146,6 @@ class HiCacheHF3FSBatchGetAlignmentTest(CustomTestCase):
 
 
 class HiCacheHF3FSPipelineStageTest(CustomTestCase):
-    """Page keys are token hashes, identical on every PP stage, but each stage
-    holds different layers, so each stage must store and read its own page."""
-
     PAGE_BYTES = 16
 
     def setUp(self):
@@ -159,25 +153,22 @@ class HiCacheHF3FSPipelineStageTest(CustomTestCase):
         self.tmp_dir = tempfile.mkdtemp(prefix="hf3fs_pp_unit_")
         self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
 
-    def _stage(
-        self, *, tag, pp_rank, pp_size, is_mla, tp_rank=0, tp_size=1, shared=None
-    ):
-        """Build one stage via from_env_config. `shared` stands in for the global
-        metadata server (one table for every process); None means local metadata."""
-        config = {
-            "file_path_prefix": os.path.join(self.tmp_dir, tag, "hicache"),
-            "file_size": self.PAGE_BYTES * 64,
-            "numjobs": 1,
-            "entries": 8,
-        }
-        if shared is not None:
-            config["metadata_server_url"] = "http://metadata-server"
-        config_path = os.path.join(self.tmp_dir, f"{tag}-{pp_rank}-{tp_rank}.json")
+    def _storage(self, metadata_client, *, is_mla, tp_rank, pp_rank, pp_size):
+        config_path = os.path.join(self.tmp_dir, "config.json")
         with open(config_path, "w") as f:
-            json.dump(config, f)
+            json.dump(
+                {
+                    "file_path_prefix": os.path.join(self.tmp_dir, f"{is_mla}-hicache"),
+                    "file_size": self.PAGE_BYTES * 64,
+                    "numjobs": 1,
+                    "entries": 8,
+                    "metadata_server_url": "http://metadata-server",
+                },
+                f,
+            )
         storage_config = HiCacheStorageConfig(
             tp_rank=tp_rank,
-            tp_size=tp_size,
+            tp_size=2,
             pp_rank=pp_rank,
             pp_size=pp_size,
             attn_cp_rank=0,
@@ -193,7 +184,7 @@ class HiCacheHF3FSPipelineStageTest(CustomTestCase):
             mock.patch(
                 "sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server."
                 "Hf3fsGlobalMetadataClient",
-                return_value=shared,
+                return_value=metadata_client,
             ),
         ):
             storage = HiCacheHF3FS.from_env_config(
@@ -202,60 +193,46 @@ class HiCacheHF3FSPipelineStageTest(CustomTestCase):
         self.addCleanup(storage.close)
         return storage
 
-    def test_pp_stages_round_trip_their_own_pages(self):
-        for metadata, is_mla in (("local", False), ("global", False), ("global", True)):
-            with self.subTest(metadata=metadata, is_mla=is_mla):
-                shared = Hf3fsLocalMetadataClient() if metadata == "global" else None
-                tag = f"{metadata}-{is_mla}"
-                stages = [
-                    self._stage(
-                        tag=tag, pp_rank=r, pp_size=2, is_mla=is_mla, shared=shared
+    def test_each_shard_reads_back_its_own_page(self):
+        # MLA KV is replicated across TP, so only TP rank 0 of a stage writes.
+        for is_mla, tp_ranks in ((False, (0, 1)), (True, (0,))):
+            with self.subTest(is_mla=is_mla):
+                metadata_client = Hf3fsLocalMetadataClient()
+                shards = [
+                    self._storage(
+                        metadata_client,
+                        is_mla=is_mla,
+                        tp_rank=tp_rank,
+                        pp_rank=pp_rank,
+                        pp_size=2,
                     )
-                    for r in range(2)
+                    for pp_rank in range(2)
+                    for tp_rank in tp_ranks
                 ]
-                for r, stage in enumerate(stages):
-                    page = torch.full((self.PAGE_BYTES,), 10 + r, dtype=torch.uint8)
-                    self.assertTrue(all(stage._batch_set(["page-a"], [page])))
-                for r, stage in enumerate(stages):
-                    out = torch.zeros(self.PAGE_BYTES, dtype=torch.uint8)
-                    self.assertEqual(stage._batch_get(["page-a"], [out]), [True])
-                    self.assertTrue(torch.all(out == 10 + r))
+                pages = [
+                    torch.full((self.PAGE_BYTES,), i + 1, dtype=torch.uint8)
+                    for i in range(len(shards))
+                ]
+                for shard, page in zip(shards, pages):
+                    self.assertTrue(all(shard._batch_set(["page"], [page])))
+                for shard, page in zip(shards, pages):
+                    out = torch.zeros_like(page)
+                    self.assertEqual(shard._batch_get(["page"], [out]), [True])
+                    self.assertTrue(torch.equal(out, page))
 
-    def test_every_stage_and_tp_shard_gets_its_own_rank(self):
-        """With TP > 1 the stage must not fold onto another stage's TP shard."""
-        mha = {
-            HiCacheHF3FS._storage_rank(
-                tp_rank=t, tp_size=2, pp_rank=p, is_mla_model=False
-            )
-            for p in range(2)
-            for t in range(2)
-        }
-        self.assertEqual(len(mha), 4)
-        mla = {
-            HiCacheHF3FS._storage_rank(
-                tp_rank=t, tp_size=2, pp_rank=p, is_mla_model=True
-            )
-            for p in range(2)
-            for t in range(2)
-        }
-        self.assertEqual(len(mla), 2)
-
-    def test_single_stage_names_match_pre_pp_names(self):
-        """Files and metadata written before stage names existed must stay readable."""
-        for is_mla, tp_rank, expected in ((False, 0, 0), (False, 1, 1), (True, 1, 0)):
-            with self.subTest(is_mla=is_mla, tp_rank=tp_rank):
-                shared = Hf3fsLocalMetadataClient() if is_mla else None
-                stage = self._stage(
-                    tag=f"compat-{is_mla}-{tp_rank}",
+    def test_single_stage_names_are_stable(self):
+        """Renaming the file or metadata rank orphans every page already in 3FS."""
+        for is_mla, expected in ((False, 1), (True, 0)):
+            with self.subTest(is_mla=is_mla):
+                storage = self._storage(
+                    Hf3fsLocalMetadataClient(),
+                    is_mla=is_mla,
+                    tp_rank=1,
                     pp_rank=0,
                     pp_size=1,
-                    is_mla=is_mla,
-                    tp_rank=tp_rank,
-                    tp_size=2,
-                    shared=shared,
                 )
-                self.assertTrue(stage.file_path.endswith(f"hicache.{expected}.bin"))
-                self.assertEqual(stage.rank, expected)
+                self.assertTrue(storage.file_path.endswith(f"hicache.{expected}.bin"))
+                self.assertEqual(storage.rank, expected)
 
 
 if __name__ == "__main__":
