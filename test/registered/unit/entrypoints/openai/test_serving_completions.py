@@ -433,6 +433,60 @@ class ServingCompletionTestCase(unittest.TestCase):
             },
         )
 
+    def test_batched_cache_details_count_each_prompt_once(self):
+        req = CompletionRequest(
+            model="x",
+            prompt=["first", "second"],
+            n=2,
+            return_cached_tokens_details=True,
+        )
+        results = [_spec_result(i) for i in range(4)]
+        for row, details in zip(
+            results,
+            [
+                {"device": 3, "host": 2},
+                {"device": 8, "host": 0},
+                {"device": 1, "host": 1, "storage": 2, "storage_backend": "file"},
+                {"device": 8, "host": 0},
+            ],
+        ):
+            row["meta_info"]["cached_tokens_details"] = details
+            row["meta_info"]["cached_tokens"] = sum(
+                details.get(tier, 0) for tier in ("device", "host", "storage")
+            )
+
+        expected = {"device": 4, "host": 3, "storage": 2, "storage_backend": "file"}
+        with (
+            self.subTest(stream=False),
+            get_context().override_server_args(enable_cache_report=True),
+        ):
+            response = self.sc._build_completion_response(req, results, 1234567890)
+            self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 9)
+            self.assertEqual(
+                response.sglext.cached_tokens_details.model_dump(), expected
+            )
+
+        async def generate(*args):
+            for row in reversed(results):
+                yield row
+
+        self.sc.tokenizer_manager.generate_request = generate
+        stream_req = req.model_copy(update={"stream": True})
+        adapted, _ = self.sc._convert_to_internal_request(stream_req)
+
+        async def read_details():
+            async for chunk in self.sc._generate_completion_stream(
+                adapted, stream_req, self.fastapi_request
+            ):
+                if chunk.strip() != "data: [DONE]":
+                    data = json.loads(chunk.removeprefix("data: "))
+                    if data.get("sglext"):
+                        return data["sglext"]["cached_tokens_details"]
+
+        with self.subTest(stream=True):
+            actual = get_or_create_event_loop().run_until_complete(read_details())
+            self.assertEqual(actual, expected)
+
     def test_parallel_sampling_returns_spec_details_per_choice(self):
         req = CompletionRequest(
             model="x",

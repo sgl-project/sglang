@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +11,7 @@ from fastapi import Request
 from fastapi.responses import StreamingResponse
 
 from sglang.srt.entrypoints.openai.protocol import (
+    CachedTokensDetails,
     CompletionRequest,
     CompletionResponse,
     CompletionResponseChoice,
@@ -23,8 +24,6 @@ from sglang.srt.entrypoints.openai.protocol import (
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
-    cached_tokens_details_from_dict,
-    process_cached_tokens_details_from_ret,
     process_hidden_states_for_response,
     process_hidden_states_from_ret,
     process_routed_experts_from_ret,
@@ -46,6 +45,23 @@ if TYPE_CHECKING:
     from sglang.srt.parser.template_manager import TemplateManager
 
 logger = logging.getLogger(__name__)
+
+
+def _sum_cached_tokens_details(
+    prompt_details: Iterable[dict[str, Any] | None],
+) -> CachedTokensDetails | None:
+    hits = [details for details in prompt_details if details is not None]
+    if not hits:
+        return None
+
+    storage = [details for details in hits if "storage" in details]
+    backends = {d["storage_backend"] for d in storage if d.get("storage_backend")}
+    return CachedTokensDetails(
+        device=sum(d.get("device", 0) for d in hits),
+        host=sum(d.get("host", 0) for d in hits),
+        storage=sum(d["storage"] for d in storage) if storage else None,
+        storage_backend=backends.pop() if len(backends) == 1 else None,
+    )
 
 
 class OpenAIServingCompletion(OpenAIServingBase):
@@ -271,9 +287,10 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
                 hidden_states[index] = content["meta_info"].get("hidden_states", None)
                 routed_experts[index] = content["meta_info"].get("routed_experts", None)
-                cached_tokens_details[index] = content["meta_info"].get(
-                    "cached_tokens_details", None
-                )
+                if request.return_cached_tokens_details and index % request.n == 0:
+                    cached_tokens_details[index] = content["meta_info"].get(
+                        "cached_tokens_details"
+                    )
                 if request.return_spec_tokens_details:
                     spec_tokens_details[index] = spec_tokens_details_from_meta_info(
                         content["meta_info"]
@@ -463,15 +480,9 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     (v for v in routed_experts.values() if v is not None), None
                 )
 
-            sglext_cached_tokens_details = None
-            if request.return_cached_tokens_details and cached_tokens_details:
-                first_details = next(
-                    (v for v in cached_tokens_details.values() if v is not None), None
-                )
-                if first_details is not None:
-                    sglext_cached_tokens_details = cached_tokens_details_from_dict(
-                        first_details
-                    )
+            sglext_cached_tokens_details = _sum_cached_tokens_details(
+                cached_tokens_details.values()
+            )
 
             sglext_spec_tokens_details = None
             if request.return_spec_tokens_details and spec_tokens_details:
@@ -577,12 +588,15 @@ class OpenAIServingCompletion(OpenAIServingBase):
             echo_prompts = self._prepare_echo_prompts(request)
             echo = True
 
-        # Build sglext at response level (from first ret_item, as these are per-request)
+        # Build sglext at response level
         first_ret = ret[0]
         routed_experts = process_routed_experts_from_ret(first_ret, request)
-        cached_tokens_details = process_cached_tokens_details_from_ret(
-            first_ret, request
-        )
+        cached_tokens_details = None
+        if request.return_cached_tokens_details:
+            cached_tokens_details = _sum_cached_tokens_details(
+                ret[i]["meta_info"].get("cached_tokens_details")
+                for i in range(0, len(ret), request.n)
+            )
         spec_details = [
             detail
             for detail in (
