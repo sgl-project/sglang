@@ -193,7 +193,8 @@ export const config = (() => {
           && steps === (distilled(s) ? 10 : 40) && s.audio === "false";
         const flags = [
           distilled(s) ? "--model-path {{DISTILLED_MODEL_PATH}}" : "--model-path {{MODEL_NAME}}",
-          "--port {{PORT}}", "--num-gpus " + s.gpus_per_node,
+          "--port {{PORT}}",
+          ...(Number(s.gpus_per_node) > 1 ? ["--num-gpus " + s.gpus_per_node] : []),
         ];
         const env = s.hw === "rtx4090" ? ["PYTORCH_ALLOC_CONF=expandable_segments:True"] : [];
         if (cfgDegree(s) === 2) flags.push("--enable-cfg-parallel");

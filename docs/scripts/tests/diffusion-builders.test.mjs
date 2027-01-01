@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
+import { findRedundantDiffusionFlags } from "../diffusion_default_flags.mjs";
 
 const docs = fileURLToPath(new URL("../..", import.meta.url));
 const walk = (dir) =>
@@ -1422,21 +1423,23 @@ test("Qwen-Image 2.1 multi-GPU consumer autoTopology shards weights with TP2", (
   }
 });
 
-test("shared deployment builder supports opt-in kv_gather_degree without changing non-opt-in pickers", () => {
+const createCommandEngine = (() => {
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
   const start = shared.indexOf("// ==== COMMAND ENGINE ====");
   const end = shared.indexOf("// ==== end COMMAND ENGINE ====");
   assert.ok(start >= 0 && end > start);
-  const createEngine = new Function(
+  return new Function(
     "config",
-    `${shared.slice(start, end)}\nreturn { renderCommand, applyBuilderTopologyEdit, supportsKvGather, builderTopologyKeys };`,
+    `${shared.slice(start, end)}\nreturn { renderCommand, applyBuilderTopologyEdit, supportsKvGather, builderTopologyKeys, commandHeaderModeDisplay };`,
   );
+})();
 
+test("shared deployment builder supports opt-in kv_gather_degree without changing non-opt-in pickers", () => {
   // Opt-in picker (Ideogram 4.6 dev, 4x H200 auto U2xK2): switching Ring -> K/V-gather
   // from auto mode preserves the active ulysses_degree, enforces mutual exclusion, and
   // renders the expected serve command.
   const ideogram = get("Ideogram/Ideogram4.mdx");
-  const ideogramEngine = createEngine(ideogram);
+  const ideogramEngine = createCommandEngine(ideogram);
   assert.equal(ideogramEngine.supportsKvGather, true);
   assert.deepEqual(ideogramEngine.builderTopologyKeys, [
     "tp_size",
@@ -1481,7 +1484,7 @@ test("shared deployment builder supports opt-in kv_gather_degree without changin
 
   // Non-opt-in picker stays free of kv_gather_degree while still preserving active auto topology.
   const h3 = get("MiniMax/MiniMax-H3.mdx");
-  const h3Engine = createEngine(h3);
+  const h3Engine = createCommandEngine(h3);
   assert.equal(h3Engine.supportsKvGather, false);
   assert.deepEqual(h3Engine.builderTopologyKeys, ["tp_size", "ulysses_degree", "ring_degree"]);
   const h3AutoSel = selection(h3, { hw: "h200", nodes: 2, gpus_per_node: 8, placement: "resident" });
@@ -1502,7 +1505,7 @@ test("shared deployment builder supports opt-in kv_gather_degree without changin
   assert.doesNotMatch(h3Cmd, /--kv-gather-degree/);
 
   // COMMAND ENGINE anchors multi-node flags right after --kv-gather-degree.
-  const engine = createEngine({
+  const engine = createCommandEngine({
     modelName: "TestModel",
     supportedHardware: ["h200"],
     matchDims: [],
@@ -1528,4 +1531,175 @@ test("shared deployment builder supports opt-in kv_gather_degree without changin
     cmd,
     /--kv-gather-degree 4[\s\\\n]+--nnodes 2[\s\\\n]+--node-rank 0[\s\\\n]+--dist-init-addr 10\.0\.0\.1:20000[\s\\\n]+--port 30000/,
   );
+});
+
+test("commandBuilder header mode display omits Python badge and labels multi-mode shell tab as Shell", () => {
+  const { commandHeaderModeDisplay } = createCommandEngine({
+    modelName: "TestModel",
+    commandBuilder: { defaultSelection: { hw: "h200", nodes: 1, gpus_per_node: 1 } },
+  });
+
+  // Single-mode shell-only card renders neither tabs nor a "Python" badge.
+  assert.deepEqual(commandHeaderModeDisplay(["python"], "python", true, false), {
+    kind: "none",
+    label: null,
+  });
+  // Multi-mode shell+docker card renders tabs labeled "Shell" and "Docker".
+  assert.deepEqual(commandHeaderModeDisplay(["python", "docker"], "python", true, false), {
+    kind: "tabs",
+    tabs: [
+      { mode: "python", label: "Shell" },
+      { mode: "docker", label: "Docker" },
+    ],
+  });
+  // Single-mode Docker card keeps the "Docker" badge.
+  assert.deepEqual(commandHeaderModeDisplay(["docker"], "docker", true, false), {
+    kind: "label",
+    label: "Docker",
+  });
+  // Legacy non-builder cards preserve existing Python / Shell / Docker labels.
+  assert.deepEqual(commandHeaderModeDisplay(["python"], "python", false, false), {
+    kind: "label",
+    label: "Python",
+  });
+  assert.deepEqual(commandHeaderModeDisplay(["python"], "python", false, true), {
+    kind: "label",
+    label: "Shell",
+  });
+
+  // Verify the commandBuilder card header delegates directly to commandHeaderModeDisplay.
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const builderStart = shared.indexOf("\n  if (commandBuilder) {\n");
+  const builderSrc = shared.slice(builderStart, shared.indexOf("\n  const selectedHwDesc =", builderStart));
+  assert.match(builderSrc, /commandHeaderModeDisplay\(runModes, activeRunMode, true, false\)/);
+});
+
+test("commandBuilder renderCommand omits default host/port on shell, restores on Env override, and binds 0.0.0.0 in bridge Docker", () => {
+  const mockConfig = {
+    modelName: "TestModel",
+    modelNames: { default: "org/test-model" },
+    commandBuilder: { defaultSelection: { hw: "h200", nodes: 1, gpus_per_node: 1 } },
+    placeholders: {
+      HOST_IP: { target: "command", label: "Bind host", default: "127.0.0.1" },
+      PORT: { target: "command", label: "Bind port", default: "30000" },
+    },
+    dockerImages: { h200: "lmsysorg/sglang:latest" },
+  };
+  const engine = createCommandEngine(mockConfig);
+  const cell = {
+    match: { hw: "h200" },
+    nnodes: 1,
+    flags: ["--model-path {{MODEL_NAME}}", "--host {{HOST_IP}}", "--port {{PORT}}"],
+  };
+  const sel = { hw: "h200", nodes: 1, gpus_per_node: 1 };
+
+  // Default host (127.0.0.1) and port (30000) are omitted from rendered shell command.
+  const defaultCmd = engine.renderCommand(cell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "python");
+  assert.doesNotMatch(defaultCmd, /--host\b/);
+  assert.doesNotMatch(defaultCmd, /--port\b/);
+  assert.match(defaultCmd, /--model-path org\/test-model/);
+
+  // Non-default overrides in Env immediately re-emit --host and --port.
+  const customCmd = engine.renderCommand(cell, sel, { HOST_IP: "0.0.0.0", PORT: "30010" }, "python");
+  assert.match(customCmd, /--host 0\.0\.0\.0/);
+  assert.match(customCmd, /--port 30010/);
+
+  // Equals-syntax defaults are also omitted on shell.
+  const eqCell = { ...cell, flags: ["--model-path {{MODEL_NAME}}", "--host={{HOST_IP}}", "--port={{PORT}}"] };
+  const eqCmd = engine.renderCommand(eqCell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "python");
+  assert.doesNotMatch(eqCmd, /--host\b/);
+  assert.doesNotMatch(eqCmd, /--port\b/);
+
+  // Bridge-networked Docker (-p 30000:30000) preserves --host 0.0.0.0 and omits redundant --port 30000.
+  const dockerCmd = engine.renderCommand(cell, sel, { HOST_IP: "0.0.0.0", PORT: "30000" }, "docker");
+  assert.match(dockerCmd, /-p 30000:30000/);
+  assert.match(dockerCmd, /--host 0\.0\.0\.0/);
+  assert.doesNotMatch(dockerCmd, /--port 30000/);
+
+  // Bridge-networked Docker rewrites loopback 127.0.0.1 (or missing --host) to 0.0.0.0 so host curl works.
+  const dockerLoopbackCmd = engine.renderCommand(cell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "docker");
+  assert.match(dockerLoopbackCmd, /-p 30000:30000/);
+  assert.match(dockerLoopbackCmd, /--host 0\.0\.0\.0/);
+  assert.doesNotMatch(dockerLoopbackCmd, /--host 127\.0\.0\.1/);
+  const dockerNoHostCmd = engine.renderCommand(
+    { ...cell, flags: ["--model-path {{MODEL_NAME}}", "--port {{PORT}}"] },
+    sel,
+    { PORT: "30000" },
+    "docker",
+  );
+  assert.match(dockerNoHostCmd, /--host 0\.0\.0\.0/);
+});
+
+test("default-flag policy enforces contextual exemptions for ROCm Ring AITER, Ascend SP=1, and Xeon Anima fallback", () => {
+  // Trivial CLI defaults are flagged by the single-source-of-truth validator.
+  assert.deepEqual(
+    findRedundantDiffusionFlags([
+      "--model-path org/model",
+      "--num-gpus 1",
+      "--tp-size 1",
+      "--performance-mode auto",
+      "--warmup-mode server",
+    ]),
+    ["--num-gpus 1", "--tp-size 1", "--performance-mode auto", "--warmup-mode server"],
+  );
+
+  // AMD ROCm: --attention-backend aiter is redundant on non-Ring, required on Ring > 1.
+  assert.deepEqual(
+    findRedundantDiffusionFlags(
+      ["--model-path org/model", "--num-gpus 8", "--ulysses-degree 8", "--attention-backend aiter"],
+      { hw: "mi355x" },
+    ),
+    ["--attention-backend aiter"],
+  );
+  assert.deepEqual(
+    findRedundantDiffusionFlags(
+      ["--model-path org/model", "--num-gpus 16", "--ulysses-degree 8", "--ring-degree 2", "--attention-backend aiter"],
+      { hw: "mi355x" },
+    ),
+    [],
+  );
+
+  // MiniMax-H3 ROCm: 2x8 MI355X (Ring 2) emits --attention-backend aiter; 1x8 omits it.
+  const h3 = get("MiniMax/MiniMax-H3.mdx");
+  const h3Engine = createCommandEngine(h3);
+  const h3RingSel = selection(h3, { hw: "mi355x", nodes: 2, gpus_per_node: 8, placement: "resident" });
+  const h3RingRes = h3.commandBuilder.resolveDeployment(h3RingSel);
+  const h3RingCmd = h3Engine.renderCommand(h3RingRes, h3RingSel, { HOST_IP: "0.0.0.0", PORT: "30010", NODE_RANK: "0", NODE0_IP: "10.0.0.1" }, "python");
+  assert.match(h3RingCmd, /--ring-degree 2/);
+  assert.match(h3RingCmd, /--attention-backend aiter/);
+  assert.equal(h3RingRes.builder.resolvedSettings.attention, "AITER");
+
+  const h3SingleSel = selection(h3, { hw: "mi355x", nodes: 1, gpus_per_node: 8, placement: "resident" });
+  const h3SingleRes = h3.commandBuilder.resolveDeployment(h3SingleSel);
+  const h3SingleCmd = h3Engine.renderCommand(h3SingleRes, h3SingleSel, { HOST_IP: "0.0.0.0", PORT: "30010" }, "python");
+  assert.doesNotMatch(h3SingleCmd, /--attention-backend aiter/);
+  assert.equal(h3SingleRes.builder.resolvedSettings.attention, "AITER (auto)");
+
+  // --sp-degree 1: allowed when num_gpus > tp_size suppresses auto-CFG, forbidden otherwise.
+  assert.deepEqual(
+    findRedundantDiffusionFlags(["--model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers", "--tp-size 2", "--sp-degree 1", "--num-gpus 4"]),
+    [],
+  );
+  assert.deepEqual(
+    findRedundantDiffusionFlags(["--model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers", "--tp-size 2", "--sp-degree 1", "--num-gpus 2"]),
+    ["--sp-degree 1"],
+  );
+  assert.deepEqual(
+    findRedundantDiffusionFlags(["--model-path org/model", "--sp-degree 1"]),
+    ["--sp-degree 1"],
+  );
+
+  // Ascend Wan2.2 / Wan2.1: 4-chip A2 keeps --sp-degree 1; 2-chip A3 (num_gpus === tp_size) omits it.
+  for (const page of ["/Wan/Wan2.1.mdx", "/Wan/Wan2.2.mdx"]) {
+    const wan = get(page);
+    const a2Four = resolve(wan, { hw: "a2", variant: "t2v-14b", gpus_per_node: 4 });
+    assert.ok(a2Four.flags.includes("--tp-size 2") && a2Four.flags.includes("--sp-degree 1") && a2Four.flags.includes("--num-gpus 4"), page);
+    const a3Two = resolve(wan, { hw: "a3", variant: "t2v-14b", gpus_per_node: 2 });
+    assert.ok(a3Two.flags.includes("--tp-size 2") && a3Two.flags.includes("--num-gpus 2") && !a3Two.flags.includes("--sp-degree 1"), page);
+  }
+
+  // Anima Xeon automatic attention honestly reports the AMX / Torch SDPA fallback.
+  const anima = get("/CircleStone/Anima.mdx");
+  const animaXeon = resolve(anima, { hw: "xeon", execution: "eager" });
+  assert.equal(animaXeon.builder.resolvedSettings.attention, "Auto (AMX / Torch SDPA)");
 });
