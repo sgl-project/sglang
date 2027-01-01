@@ -30,11 +30,6 @@ def _fake_mxfp4_quant(x):
     return x.to(torch.uint8), torch.ones_like(x[..., :1], dtype=torch.uint8)
 
 
-def _fake_mxfp4_unpack(x, is_3d):
-    """Stand-in for mxfp4_to_f32, which builds its lookup table on the GPU."""
-    return torch.zeros(*x.shape[:-1], x.shape[-1] * 2)
-
-
 def _attn(kv_b_weight):
     kv_b_proj = SimpleNamespace(weight=kv_b_weight, quant_method=None, scheme=None)
     if kv_b_weight.dtype == torch.uint8:
@@ -72,7 +67,6 @@ class TestQuarkMlaAbsorbBf16Flag(CustomTestCase):
     def setUp(self):
         patches = [
             patch.object(quark_utils, "b_dynamic_mxfp4_quant", _fake_mxfp4_quant),
-            patch.object(quark_utils, "mxfp4_to_f32", _fake_mxfp4_unpack),
             patch.object(quark_utils, "_mla_absorb_bf16_logged", set()),
         ]
         for p in patches:

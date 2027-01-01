@@ -10,9 +10,34 @@ import torch
 
 from sglang.srt.layers.quantization.quark.utils import (
     e8m0_to_f32,
+    mxfp4_to_f32,
     should_ignore_layer,
 )
 from sglang.test.test_utils import CustomTestCase
+
+
+class TestMxfp4ToF32(CustomTestCase):
+    def test_unpack_on_input_device(self):
+        """Packed weights decode low nibble first on their own device, including signed zero."""
+        packed = torch.tensor(
+            [[0x10, 0x32, 0x54, 0x76], [0x98, 0xBA, 0xDC, 0xFE]],
+            dtype=torch.uint8,
+            device="cpu",
+        )
+        magnitudes = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+            dtype=torch.float32,
+            device=packed.device,
+        )
+        expected = torch.stack((magnitudes, -magnitudes))
+        for weights, reference in (
+            (packed, expected),
+            (packed.unsqueeze(0), expected.unsqueeze(0)),
+        ):
+            with self.subTest(shape=weights.shape):
+                decoded = mxfp4_to_f32(weights, is_3d=weights.ndim == 3)
+                torch.testing.assert_close(decoded, reference, rtol=0, atol=0)
+                torch.testing.assert_close(decoded.signbit(), reference.signbit())
 
 
 class TestShouldIgnoreLayer(CustomTestCase):
