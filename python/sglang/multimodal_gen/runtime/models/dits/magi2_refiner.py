@@ -27,6 +27,10 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerConfig,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    validate_magi2_non_expert_lora_layers,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -42,6 +46,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     pad_rows_to_multiple,
     shard_packed_rows,
     swiglu7_interleaved,
+)
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_attn_head_gate,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
@@ -71,7 +78,7 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     _fsdp_shard_conditions = [is_block]
     _compile_conditions = [is_block]
-    param_names_mapping: dict = {}
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     layer_names = ["blocks"]
     _fsdp_mixed_dtype_params = True
     # flex_attention drives the grid mask; this only picks the dense fallback.
@@ -100,6 +107,10 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.post_adapter = Magi2PostAdapter(arch)
 
         self.__post_init__()
+
+    def validate_lora_layers(self, layer_names: list[str]) -> None:
+        validate_magi2_non_expert_lora_layers(layer_names)
+        super().validate_lora_layers(layer_names)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """The rope projection is memoized per coords tensor."""
@@ -264,7 +275,8 @@ class Magi2RefinerAttention(nn.Module):
             q, k = fused_qk
 
         out = self.attention(q, k, v, grid=grid)
-        out = out * torch.sigmoid(gate).unsqueeze(-1)
+        gated = fused_attn_head_gate(out, gate) if request_allows("lossless") else None
+        out = gated if gated is not None else out * torch.sigmoid(gate).unsqueeze(-1)
         return self.linear_proj(out.reshape(tokens, q_width), modality_ids)
 
 
@@ -506,6 +518,119 @@ def cached_block_scan_order(
     return block_scan_order(grid=grid, device=device)
 
 
+_FA4_PAGE = 16
+
+
+@functools.lru_cache(maxsize=4)
+def _supports_paged_fa4(*, grid: Magi2BlockGrid, device: torch.device) -> bool:
+    if (
+        device.type != "cuda"
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability(device) != (10, 3)
+    ):
+        return False
+    from sglang.kernels.ops.attention.flash_attention_v4 import (
+        is_flash_attention_v4_available,
+    )
+
+    # Each block, including the final partial block on each axis, must own whole pages.
+    sizes = [{min(n, b), n % b or b} for n, b in zip(grid.latent_thw, grid.block_thw)]
+    return (
+        is_flash_attention_v4_available()
+        and grid.seq_len % _FA4_PAGE == 0
+        and all(
+            t * h * w % _FA4_PAGE == 0
+            for t in sizes[0]
+            for h in sizes[1]
+            for w in sizes[2]
+        )
+    )
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_page_plan(
+    *, grid: Magi2BlockGrid, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Map each video query block to its local KV pages followed by the shared tail."""
+    counts = _block_token_counts(grid=grid, device=device)
+    starts = F.pad(counts.cumsum(0), (1, 0)).int()
+    nt, nh, nw = grid.block_grid_thw
+    coords = torch.cartesian_prod(
+        *(torch.arange(n, device=device) for n in (nt, nh, nw))
+    )
+    offsets = torch.cartesian_prod(
+        *(torch.arange(-r, r + 1, device=device) for r in grid.radius_thw)
+    )
+    t, h, w = (coords[:, None, :] + offsets).unbind(-1)
+    inside = (t >= 0) & (t < nt) & (h >= 0) & (h < nh) & (w >= 0) & (w < nw)
+    neighbor = ((t * nh + h) * nw + w).clamp(0, counts.numel() - 1)
+
+    # Compact in block-scan order. Unused entries must still be valid page IDs.
+    max_q = math.prod(min(n, b) for n, b in zip(grid.latent_thw, grid.block_thw))
+    offset = torch.arange(max_q // _FA4_PAGE, device=device)
+    pages = (starts[neighbor] // _FA4_PAGE)[..., None] + offset
+    valid = inside[..., None] & (offset < (counts[neighbor] // _FA4_PAGE)[..., None])
+    pages, valid = pages.flatten(1), valid.flatten(1)
+    order = torch.argsort((~valid).to(torch.int8), dim=1, stable=True)
+    table = pages.masked_fill(~valid, 0).int().gather(1, order)
+    lengths = valid.sum(1)
+    if grid.num_tail_tokens:
+        tail = torch.arange(math.ceil(grid.num_tail_tokens / _FA4_PAGE), device=device)
+        table = F.pad(table, (0, tail.numel()))
+        tail_ids = (grid.num_video_tokens // _FA4_PAGE + tail).int()
+        table.scatter_(1, lengths[:, None] + tail, tail_ids.expand(counts.numel(), -1))
+    used = (lengths * _FA4_PAGE + grid.num_tail_tokens).int()
+    return starts, table, used, max_q
+
+
+def _paged_fa4(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    grid: Magi2BlockGrid,
+    scale: float,
+) -> torch.Tensor:
+    from sglang.kernels.ops.attention.flash_attention_v4 import (
+        flash_attn_varlen_func,
+        flash_attn_with_kvcache,
+    )
+
+    starts, table, used, max_q = _cached_page_plan(grid=grid, device=q.device)
+    video, valid = grid.num_video_tokens, grid.num_valid_tokens
+    out = torch.empty_like(q)
+    out[:video] = flash_attn_with_kvcache(
+        q[:video],
+        k.view(-1, _FA4_PAGE, *k.shape[1:]),
+        v.view(-1, _FA4_PAGE, *v.shape[1:]),
+        cache_seqlens=used,
+        page_table=table,
+        cu_seqlens_q=starts,
+        max_seqlen_q=max_q,
+        softmax_scale=scale,
+    )
+    if grid.seq_len > video:
+        # Tail and pad queries see all valid keys. Split per KV head so Ulysses
+        # sharding does not change the split-K reduction layout.
+        cu_q = starts.new_tensor([0, grid.seq_len - video])
+        cu_k = starts.new_tensor([0, valid])
+        group = q.shape[1] // k.shape[1]
+        for i in range(k.shape[1]):
+            heads = slice(i * group, (i + 1) * group)
+            out[video:, heads] = flash_attn_varlen_func(
+                q[video:, heads],
+                k[:valid, i : i + 1],
+                v[:valid, i : i + 1],
+                cu_seqlens_q=cu_q,
+                cu_seqlens_k=cu_k,
+                max_seqlen_q=grid.seq_len - video,
+                max_seqlen_k=valid,
+                softmax_scale=scale,
+                num_splits=16,
+            )
+    return out
+
+
 @functools.lru_cache(maxsize=4)
 def cached_ffa_ranges(
     *, grid: Magi2BlockGrid, device: torch.device
@@ -695,7 +820,15 @@ class Magi2BlockGridAttention(nn.Module):
             # Per-tensor: the packed helper asserts q/k/v share a shape, and this is GQA.
             q, k, v = (_usp_input_all_to_all(t[None], head_dim=2)[0] for t in (q, k, v))
 
-        if _HAS_FFA and not self.dense_fallback:
+        if (
+            not self.dense_fallback
+            and not torch.is_grad_enabled()
+            and q.dtype == torch.bfloat16
+            and self.head_dim == 128
+            and _supports_paged_fa4(grid=grid, device=q.device)
+        ):
+            out = _paged_fa4(q=q, k=k, v=v, grid=grid, scale=self.softmax_scale)
+        elif _HAS_FFA and not self.dense_fallback:
             # FFA takes the packed [S, H, D] layout directly, with no transpose.
             out = self._attend_ffa(q=q, k=k, v=v, grid=grid)
         else:

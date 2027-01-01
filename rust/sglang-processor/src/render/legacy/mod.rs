@@ -1,6 +1,6 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
-use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
 use dynamo_protocols::types::{
@@ -12,7 +12,7 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
-use super::{OneOrMany, TemplateError, requested_thinking};
+use super::{OneOrMany, TemplateError};
 
 mod builtins;
 
@@ -96,9 +96,39 @@ impl Default for LegacySpec {
 #[derive(Clone)]
 pub struct LegacyFormatter {
     pub(super) spec: LegacySpec,
+    has_reasoning_parser: bool,
+    pub(super) model_hooks: super::models::ModelReasoningHooks,
 }
 
 impl LegacyFormatter {
+    pub(super) fn with_model_type(spec: LegacySpec, model_type: Option<&str>) -> Self {
+        Self {
+            spec,
+            has_reasoning_parser: false,
+            model_hooks: super::models::ModelReasoningHooks::from_model_type(model_type),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(spec: LegacySpec) -> Self {
+        Self::with_model_type(spec, None)
+    }
+
+    pub(super) fn configure_reasoning(&mut self) {
+        self.has_reasoning_parser = true;
+    }
+
+    /// Decline to Python whenever a legacy conversation template may append a
+    /// reasoning opener (any configured `reasoning_parser`, or an explicit
+    /// `enable_thinking` toggle on templates with `enable_thinking_suffix`).
+    pub(super) fn may_append_reasoning_prefix(&self, kwargs: &HashMap<String, Value>) -> bool {
+        self.has_reasoning_parser
+            || (self.spec.has_enable_thinking_suffix
+                && kwargs
+                    .get("enable_thinking")
+                    .is_some_and(|value| !value.is_null()))
+    }
+
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
         let enable_thinking = request
             .chat_template_args()
@@ -109,7 +139,6 @@ impl LegacyFormatter {
     pub(super) fn render_raw_with_continuation(
         &self,
         body: &Value,
-        default_kwargs: &std::collections::HashMap<String, Value>,
         continuing: bool,
     ) -> Result<String, TemplateError> {
         let mut system_message = self.spec.system_message.clone();
@@ -177,21 +206,8 @@ impl LegacyFormatter {
             }
         }
         let continuing = continuing && last_is_assistant;
-        // Python precedence (`protocol.py::normalize_reasoning_inputs` +
-        // `serving_chat.py::_apply_request_defaults`): explicit kwargs (including
-        // null), then request-derived thinking, then server defaults.
-        let enable_thinking = body["chat_template_kwargs"]
-            .get("enable_thinking")
-            .map(Cow::Borrowed)
-            .or_else(|| requested_thinking(body).map(|value| Cow::Owned(Value::Bool(value))))
-            .or_else(|| default_kwargs.get("enable_thinking").map(Cow::Borrowed));
-        self.finalize_prompt(
-            &system_message,
-            &mut messages,
-            continuing,
-            true,
-            enable_thinking.as_deref(),
-        )
+        // `render_legacy_request` already enforced `may_append_reasoning_prefix`.
+        self.finalize_prompt(&system_message, &mut messages, continuing, true, None)
     }
 
     fn finalize_prompt(
@@ -202,7 +218,7 @@ impl LegacyFormatter {
         add_generation_prompt: bool,
         enable_thinking: Option<&Value>,
     ) -> Result<String, TemplateError> {
-        self.check_enable_thinking_suffix(continuing, enable_thinking)?;
+        self.check_reasoning_prefix(continuing, add_generation_prompt, enable_thinking)?;
         if !continuing && add_generation_prompt {
             messages.push((self.spec.roles.1.clone(), String::new()));
         }
@@ -213,14 +229,17 @@ impl LegacyFormatter {
         Ok(prompt)
     }
 
-    fn check_enable_thinking_suffix(
+    fn check_reasoning_prefix(
         &self,
         continuing: bool,
+        add_generation_prompt: bool,
         enable_thinking: Option<&Value>,
     ) -> Result<(), TemplateError> {
         if !continuing
-            && self.spec.has_enable_thinking_suffix
-            && enable_thinking.is_some_and(|value| !value.is_null())
+            && add_generation_prompt
+            && (self.has_reasoning_parser
+                || (self.spec.has_enable_thinking_suffix
+                    && enable_thinking.is_some_and(|value| !value.is_null())))
         {
             return Err(TemplateError::NeedsRenderFallback {
                 message: "the Python legacy reasoning prefix".into(),
@@ -1056,9 +1075,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        LegacyFormatter { spec: spec(style) }
-            .render(&request)
-            .unwrap()
+        LegacyFormatter::new(spec(style)).render(&request).unwrap()
     }
 
     /// Every separator style renders exactly like Python's `Conversation.get_prompt()`.
@@ -1180,7 +1197,7 @@ mod tests {
         .unwrap();
         let mut spec = spec("LLAMA2");
         spec.system_message = String::new();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "[INST] Hello ASSISTANT World|sep2|USER");
     }
 
@@ -1197,7 +1214,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "USER: Hello|sep|ASSISTANT: World|sep|ASSISTANT:");
     }
 
@@ -1215,7 +1232,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sys|sep|USER\nx Audio 1: <|audio_bos|><|AUDIO|><|audio_eos|>\n y Audio 2: <|audio_bos|><|AUDIO|><|audio_eos|>\n|sep|ASSISTANT\n"
@@ -1235,7 +1252,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sysUSER: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>What is this?\nASSISTANT: "
@@ -1254,7 +1271,7 @@ mod tests {
         // on a list / None) — error deliberately.
         let mut spec = spec("QWEN2_VL_EMBED");
         spec.stop_str = Some(OneOrMany::Many(vec!["a".into(), "b".into()]));
-        let error = LegacyFormatter { spec }.render(&request).unwrap_err();
+        let error = LegacyFormatter::new(spec).render(&request).unwrap_err();
         assert!(error.to_string().contains("stop_str"));
         // The built-in gme-qwen2-vl registers a single-string stop.
         let spec = builtin_template("gme-qwen2-vl").unwrap();
@@ -1299,9 +1316,7 @@ mod tests {
     /// roles are rejected.
     #[test]
     fn content_extraction_matches_python() {
-        let formatter = LegacyFormatter {
-            spec: spec("CHATML"),
-        };
+        let formatter = LegacyFormatter::new(spec("CHATML"));
         // User array content concatenates text parts.
         let request = serde_json::from_value::<CreateChatCompletionRequest>(serde_json::json!({
             "model": "test",
@@ -1376,11 +1391,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rendered = LegacyFormatter {
-            spec: spec("ADD_COLON_SINGLE"),
-        }
-        .render(&request)
-        .unwrap();
+        let rendered = LegacyFormatter::new(spec("ADD_COLON_SINGLE"))
+            .render(&request)
+            .unwrap();
         assert_eq!(rendered, "sys|sep|USER: Hello|sep|ASSISTANT:");
     }
 
@@ -1550,6 +1563,7 @@ mod tests {
             args: enable_defaults,
             messages: None,
             tools: None,
+            add_generation_prompt: None,
         };
         assert!(matches!(
             formatter.render_prompt(&prompt_enabled),
@@ -1657,5 +1671,69 @@ mod tests {
             ),
             Err(TemplateError::Renderer { ref message }) if message.contains("expected a boolean")
         ));
+    }
+
+    #[test]
+    fn legacy_reasoning_prefix_declines_unless_continuing_assistant() {
+        let empty = std::collections::HashMap::new();
+        let mut r1_legacy = LegacyFormatter::new(builtin_template("chatml").unwrap());
+        r1_legacy.configure_reasoning();
+        let r1_fmt = ChatFormatter::Legacy(Box::new(r1_legacy));
+
+        let trailing_asst = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hel"}],
+            "continue_final_message": true,
+        });
+        let typed_asst: CreateChatCompletionRequest =
+            serde_json::from_value(trailing_asst.clone()).unwrap();
+        let expected_cont = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n\
+                             <|im_start|>user\nhi<|im_end|>\n\
+                             <|im_start|>assistant\nHel<|im_end|>\n";
+        assert_eq!(
+            r1_fmt
+                .render_request(trailing_asst.clone(), &empty)
+                .unwrap()
+                .0
+                .as_str(),
+            expected_cont
+        );
+        assert_eq!(
+            r1_fmt
+                .render_template(
+                    &typed_asst,
+                    &crate::render::TemplateArgs::new(&trailing_asst, &empty)
+                )
+                .unwrap()
+                .0
+                .as_str(),
+            expected_cont
+        );
+
+        let trailing_user = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "continue_final_message": true,
+        });
+        let typed_user: CreateChatCompletionRequest =
+            serde_json::from_value(trailing_user.clone()).unwrap();
+        for res in [
+            r1_fmt
+                .render_request(trailing_user.clone(), &empty)
+                .map(|_| ()),
+            r1_fmt
+                .render_template(
+                    &typed_user,
+                    &crate::render::TemplateArgs::new(&trailing_user, &empty),
+                )
+                .map(|_| ()),
+            r1_fmt.render_prompt(&typed_user).map(|_| ()),
+        ] {
+            assert!(matches!(
+                res,
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message.contains("legacy reasoning prefix")
+            ));
+        }
     }
 }

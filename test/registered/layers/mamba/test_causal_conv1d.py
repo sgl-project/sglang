@@ -500,19 +500,18 @@ def test_causal_conv1d_varlen_mixed_input_and_state_dtype():
     torch.testing.assert_close(conv_states, conv_states_ref, rtol=1e-2, atol=5e-2)
 
 
-def test_causal_conv1d_varlen_compiles_once_across_state_row_counts():
-    """A conv-state tensor staged per batch has a different row count on every
-    call; prefill must reuse one compiled kernel rather than compile per count."""
+def test_causal_conv1d_varlen_compiles_once_across_row_and_token_counts():
+    """The conv-state rows and the tokens differ from batch to batch; prefill must
+    reuse one compiled kernel rather than compile per count."""
     device = get_device()
     torch.manual_seed(0)
-    dim, width, seqlen = 64, 4, 2
-    # Token-major activations seen transposed, as the GDN prefill passes them.
-    x = torch.randn(seqlen, dim, device=device, dtype=torch.bfloat16).T
+    dim, width = 64, 4
     weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16)
-    query_start_loc = torch.tensor([0, seqlen], dtype=torch.int32, device=device)
     has_initial_state = torch.ones(1, dtype=torch.bool, device=device)
 
-    def run(num_rows):
+    def run(num_rows, seqlen):
+        # Part of a wider token-major projection, as the GDN prefill passes it.
+        x = torch.randn(seqlen, dim + 8, device=device, dtype=torch.bfloat16)[:, :dim].T
         conv_states = torch.randn(
             num_rows, width - 1, dim, device=device, dtype=torch.bfloat16
         ).transpose(1, 2)
@@ -521,7 +520,7 @@ def test_causal_conv1d_varlen_compiles_once_across_state_row_counts():
             weight,
             bias=None,
             conv_states=conv_states,
-            query_start_loc=query_start_loc,
+            query_start_loc=torch.tensor([0, seqlen], dtype=torch.int32, device=device),
             seq_lens_cpu=[seqlen],
             cache_indices=torch.tensor(
                 [num_rows - 1], dtype=torch.int32, device=device
@@ -537,11 +536,13 @@ def test_causal_conv1d_varlen_compiles_once_across_state_row_counts():
             for caches in _causal_conv1d_fwd_kernel.device_caches.values()
         )
 
-    run(1)
+    run(1, 2)
     compiled = num_compiled()
     # 1 and 16 cross Triton's default ==1 and divisible-by-16 int specializations.
     for num_rows in range(2, 18):
-        run(num_rows)
+        run(num_rows, 2)
+    for seqlen in (1, 16, 17):
+        run(2, seqlen)
     assert num_compiled() == compiled
 
 

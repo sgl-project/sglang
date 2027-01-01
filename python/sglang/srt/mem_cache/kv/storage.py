@@ -829,6 +829,14 @@ class KVStorage:
         """The key PD peers tell entries of one state type apart by."""
         return entry.key
 
+    def entry_page_scope(self, entry: WireEntry) -> Optional[str]:
+        """Local page-selection rule for a transfer entry, or None."""
+        return None
+
+    def entry_page_sub_pool(self, entry: WireEntry) -> Optional[str]:
+        """Local window sub-pool identity for a page-scoped entry, or None."""
+        return None
+
     def host_pool_name(self, sub_pool: str) -> str:
         """The host pool a sub-pool's rows back up to and load from."""
         return self._plan.sub_pool(sub_pool).external.host_pool
@@ -1100,6 +1108,7 @@ class KVStorage:
         reads them, before its first wait, so nothing else pays a device
         read for them."""
         release = ReceiveHold()
+        self.end_receive_hold(req)
         self._receive_holds[_lifetime(req)] = (req, release)
         # One copy of the rows, which every member band's record shares.
         tokens = self.requests.req_to_token[

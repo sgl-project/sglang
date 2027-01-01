@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_jit import try_magi2_swiglu7
+from sglang.kernels.ops.diffusion.common.magi2_cuda import REFINER_CUDA_CAPS
 from sglang.kernels.ops.diffusion.norm.magi2_residual_rmsnorm_jit import (
     try_magi2_residual_rmsnorm,
 )
@@ -22,9 +23,10 @@ register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-l
 
 pytestmark = pytest.mark.skipif(
     torch.version.cuda is None
+    or torch.version.hip is not None
     or not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() != (9, 0),
-    reason="MAGI-2 BF16 refiner fusions require Hopper",
+    or torch.cuda.get_device_capability() not in REFINER_CUDA_CAPS,
+    reason="MAGI-2 BF16 refiner fusions require Hopper or Blackwell (SM90+)",
 )
 
 

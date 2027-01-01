@@ -182,6 +182,16 @@ For FP8 `TP=2`, replace the model ID with `ideogram-ai/Ideogram-4.6-dev-fp8` and
 - **2048×2048 single-GPU headroom**: all three single-RTX 5090 recipes above also clear 2048×2048 generation (BF16: 28.76 s at 29.70 GiB peak reserved across 2048×2048 requests, FP8: 28.15 s at 29.84 GiB, NF4: 28.57 s at 28.84 GiB). Moving to 2× RTX 5090 `TP=2` cuts 2048×2048 latency to 19.57 s (BF16) and 18.61 s (FP8) while dropping BF16 host offloading.
 - **PCIe topology tradeoff**: on non-NVLink PCIe RTX 5090 pairs, `--tp-size 2` speeds up both 1024×1024 (~1.4×) and 2048×2048 (~1.5×) generation. `--ulysses-degree 2` keeps the 18.56 GB DiT replicated on each GPU, retains text-encoder offloading, and pays heavy PCIe all-to-all overhead, making it slower than a single card.
 
+#### Four- and eight-GPU scaling (2D Ulysses × K/V-Gather)
+
+Ideogram 4.6 dev's DiT has **18 attention heads**: `--tp-size` must divide 18 (e.g. `1` or `2`), whereas explicit `--ulysses-degree 4` or `8` runs via head padding (padding 18 heads to 20 or 24 and trimming on return) with extra communication and compute overhead, and Ring SP (`--ring-degree > 1`) is not supported on Ideogram's masked attention path. To avoid head-padding overhead on 4- or 8-GPU deployments of `Ideogram-4.6-dev` and `Ideogram-4.6-dev-fp8` (including multi-image editing with longer joint sequences), the deployment picker above defaults to 2D `Ulysses × K/V-Gather` and hybrid `TP × K/V-Gather` layouts (currently **unverified / unmeasured**):
+
+- **4 GPUs (datacenter NVLink)**: `U2×K2` (`--num-gpus 4 --ulysses-degree 2 --kv-gather-degree 2`, also auto-factored from `--sp-degree 4` since `gcd(18, 4) = 2`).
+- **4 GPUs (memory-constrained / 32 GB cards)**: `T2×K2` (`--num-gpus 4 --tp-size 2 --kv-gather-degree 2`), sharding DiT weights across 2 TP ranks (`18 % 2 = 0`) without Ulysses head padding.
+- **8 GPUs (datacenter NVLink)**: `U2×K4` (`--num-gpus 8 --ulysses-degree 2 --kv-gather-degree 4`, also auto-factored from `--sp-degree 8`), or `T2×K4` (`--tp-size 2 --kv-gather-degree 4`).
+
+See [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism) for how 2D `Ulysses × K/V-Gather` works and when each split fits best.
+
 #### Optional Magic Prompt
 
 The image server accepts plain text and prewritten structured captions. To have it rewrite natural-language requests, serve Qwen3-VL-8B-Instruct with the trained Magic Prompt adapter on an OpenAI-compatible endpoint. The adapter covers the vision tower as well as the language model. The generator repositories contain the adapter and LM head. The standalone prompt-enhancer repository packages the captioning stage for modular workflows. See the [official server setup](https://github.com/ideogram-oss/ideogram4.6/blob/main/docs/prompting.md#faster-magic-prompt-on-a-separate-server).
@@ -293,7 +303,7 @@ HF_TOKEN=$HF_TOKEN sglang serve \
   --port 30010
 ```
 
-Replace the model ID with `fal/ideogram-v4-fast` to use the same layouts for Fast. TP2 and Ulysses/SP2 are the validated configurations; Ring SP is not yet validated for this pipeline. Ideogram 4 has 18 attention heads, so any other TP degree must divide 18.
+Replace the model ID with `fal/ideogram-v4-fast` to use the same layouts for Fast. TP2 and Ulysses/SP2 are the validated configurations; Ring SP is not supported on Ideogram's masked attention path. Ideogram 4 and 4.6 dev have 18 attention heads, so `--tp-size` must divide 18, while explicit `--ulysses-degree 4` or `8` pads heads (18 to 20 or 24). To avoid head-padding overhead on 4- or 8-GPU sequence parallelism, SGLang prefers 2D `Ulysses × K/V-Gather` (`--ulysses-degree 2 --kv-gather-degree 2` on 4 GPUs and `--ulysses-degree 2 --kv-gather-degree 4` on 8 GPUs, auto-factored from `--sp-degree 4` / `8`; unvalidated on Ideogram 4 — see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
 
 ### Layerwise offload
 
