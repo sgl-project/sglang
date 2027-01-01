@@ -70,14 +70,19 @@ def sgemm_lora_a_fwd(
         rank = lora_ranks[lora_idx]
         if rank > 0:
             x_seq = inputs[token_offset : token_offset + seq_len]
-            w_seq = weights[lora_idx, : num_slices * rank]
-
-            output[token_offset : token_offset + seq_len, : num_slices * rank].addmm_(
-                x_seq,
-                w_seq.T,
-                beta=0,
-                alpha=scaling_tensor[lora_idx].item(),
-            )
+            alpha = scaling_tensor[lora_idx].item()
+            for slice_idx in range(num_slices):
+                slice_start = slice_idx * max_rank
+                slice_end = slice_start + rank
+                w_slice = weights[lora_idx, slice_start:slice_end]
+                output[
+                    token_offset : token_offset + seq_len, slice_start:slice_end
+                ].addmm_(
+                    x_seq,
+                    w_slice.T,
+                    beta=0,
+                    alpha=alpha,
+                )
 
         token_offset += seq_len
 
@@ -103,6 +108,7 @@ def sgemm_lora_b_fwd(
         )
 
     num_slices = len(slice_offsets) - 1
+    max_rank = inputs.shape[1] // num_slices
 
     if base_output is not None:
         output = base_output
@@ -119,8 +125,8 @@ def sgemm_lora_b_fwd(
         rank = lora_ranks[lora_idx]
         if rank > 0:
             for slice_idx in range(num_slices):
-                slice_start_input = slice_idx * rank
-                slice_end_input = (slice_idx + 1) * rank
+                slice_start_input = slice_idx * max_rank
+                slice_end_input = slice_start_input + rank
 
                 slice_start_output = slice_offsets[slice_idx]
                 slice_end_output = slice_offsets[slice_idx + 1]
