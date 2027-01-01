@@ -23,25 +23,37 @@ def merge_state_torch(
         output = torch.empty_like(prefix_output)
     if output_lse is None:
         output_lse = torch.empty_like(prefix_lse)
-    p_lse = prefix_lse
-    s_lse = suffix_lse
+    p_lse = prefix_lse.clone()
+    s_lse = suffix_lse.clone()
     # inf -> -inf
     p_lse[p_lse == torch.inf] = -torch.inf
     s_lse[s_lse == torch.inf] = -torch.inf
-    # max_lse [NUM_HEADS, NUM_TOKENS]
+    p_valid = p_lse != -torch.inf
+    s_valid = s_lse != -torch.inf
+    both_empty = ~p_valid & ~s_valid
+    # max_lse [NUM_TOKENS, NUM_HEADS]
     max_lse = torch.maximum(p_lse, s_lse)
-    p_lse = p_lse - max_lse
-    s_lse = s_lse - max_lse
-    p_lse_exp = torch.exp(p_lse)
-    s_lse_exp = torch.exp(s_lse)
+    safe_max_lse = torch.where(both_empty, torch.zeros_like(max_lse), max_lse)
+    p_lse_exp = torch.exp(p_lse - safe_max_lse)
+    s_lse_exp = torch.exp(s_lse - safe_max_lse)
     out_se = p_lse_exp + s_lse_exp
     if output_lse is not None:
-        output_lse = torch.log(out_se) + max_lse
-    p_scale = p_lse_exp / out_se
-    s_scale = s_lse_exp / out_se
-    p_scale = p_scale.unsqueeze(2)  # [NUM_TOKENS, NUM_HEADS, 1]
-    s_scale = s_scale.unsqueeze(2)  # [NUM_TOKENS, NUM_HEADS, 1]
-    output = prefix_output * p_scale + suffix_output * s_scale
+        merged_lse = torch.where(
+            both_empty,
+            torch.full_like(max_lse, -torch.inf),
+            torch.log(out_se) + safe_max_lse,
+        )
+        output_lse.copy_(merged_lse)
+    safe_out_se = torch.where(both_empty, torch.ones_like(out_se), out_se)
+    p_scale = (p_lse_exp / safe_out_se).unsqueeze(2)  # [NUM_TOKENS, NUM_HEADS, 1]
+    s_scale = (s_lse_exp / safe_out_se).unsqueeze(2)  # [NUM_TOKENS, NUM_HEADS, 1]
+    p_term = torch.where(
+        p_valid.unsqueeze(2), prefix_output * p_scale, torch.zeros_like(prefix_output)
+    )
+    s_term = torch.where(
+        s_valid.unsqueeze(2), suffix_output * s_scale, torch.zeros_like(suffix_output)
+    )
+    output.copy_((p_term + s_term).to(output.dtype))
     return output, output_lse
 
 
@@ -120,13 +132,9 @@ def test_merge_attn_states(
     prefix_lse = torch.randn(NUM_TOKENS, NUM_HEADS, dtype=torch.float32, device="cuda")
     suffix_lse = torch.randn(NUM_TOKENS, NUM_HEADS, dtype=torch.float32, device="cuda")
 
-    # Generate boolean masks
-    mask_prefix = torch.rand(NUM_TOKENS, NUM_HEADS) < 0.1
-    mask_suffix = torch.rand(NUM_TOKENS, NUM_HEADS) < 0.1
-    # Ensure that the same position is not True at the same time
-    combined_mask = torch.logical_and(mask_prefix, mask_suffix)
-    mask_prefix = torch.logical_and(mask_prefix, ~combined_mask)
-    mask_suffix = torch.logical_and(mask_suffix, ~combined_mask)
+    # Generate boolean masks (including dual-empty entries where both are True)
+    mask_prefix = torch.rand(NUM_TOKENS, NUM_HEADS, device="cuda") < 0.1
+    mask_suffix = torch.rand(NUM_TOKENS, NUM_HEADS, device="cuda") < 0.1
 
     prefix_lse[mask_prefix] = float("inf")
     suffix_lse[mask_suffix] = float("inf")
@@ -237,14 +245,19 @@ def test_merge_attn_states(
     rtol = 1e-2 if output_dtype == torch.bfloat16 else 1e-3
 
     def diff(a: torch.Tensor, b: torch.Tensor):
-        max_diff = torch.max(torch.abs(a.float() - b.float()))
-        return max_diff
+        af, bf = a.float(), b.float()
+        same_inf = torch.isinf(af) & (af == bf)
+        delta = torch.where(same_inf, torch.zeros_like(af), torch.abs(af - bf))
+        return torch.max(delta)
 
     # Use Triton output as reference because we want to replace
     # the Triton kernel with custom CUDA kernel for merge attn
     # states operation.
     output_ref = output_ref_triton
     output_lse_ref = output_lse_ref_triton
+    torch.testing.assert_close(
+        output_ref.float(), output_torch.float(), atol=1e-3, rtol=rtol
+    )
     torch.testing.assert_close(
         output_v2.float(), output_ref.float(), atol=1e-3, rtol=rtol
     )
@@ -254,6 +267,9 @@ def test_merge_attn_states(
     print(f"(CUDA v2 vs Triton): {diff(output_ref, output_v2)}")
     print("-" * 100)
 
+    torch.testing.assert_close(
+        output_lse_ref.float(), output_lse_torch.float(), atol=1e-3, rtol=rtol
+    )
     torch.testing.assert_close(
         output_lse_v2.float(), output_lse_ref.float(), atol=1e-3, rtol=rtol
     )
@@ -371,6 +387,59 @@ def test_merge_state_v2_empty_input():
     assert output_lse.shape == (0, 8)
     torch.cuda.synchronize()
     assert (torch.ones(1, device="cuda") + 1).item() == 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_merge_state_empty_splits_and_nan_payload_isolation(dtype: torch.dtype):
+    """Empty splits (±inf LSE) must produce zero output, -inf LSE, and ignore NaN payloads."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    num_tokens, num_heads, head_size = 6, 4, 128
+    v_a = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device="cuda")
+    v_b = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device="cuda")
+    s_a = torch.zeros(num_tokens, num_heads, dtype=torch.float32, device="cuda")
+    s_b = torch.zeros(num_tokens, num_heads, dtype=torch.float32, device="cuda")
+
+    # Rows 0..2: both splits empty under (-inf, -inf), (+inf, +inf), (-inf, +inf)
+    s_a[0].fill_(-torch.inf)
+    s_b[0].fill_(-torch.inf)
+    s_a[1].fill_(torch.inf)
+    s_b[1].fill_(torch.inf)
+    s_a[2].fill_(-torch.inf)
+    s_b[2].fill_(torch.inf)
+    v_a[:3].fill_(float("nan"))
+    v_b[:3].fill_(float("nan"))
+
+    # Row 3: prefix empty with NaN payload, suffix valid
+    s_a[3].fill_(-torch.inf)
+    s_b[3].fill_(1.75)
+    v_a[3].fill_(float("nan"))
+
+    # Row 4: prefix valid, suffix empty (+inf) with NaN payload
+    s_a[4].fill_(-0.5)
+    s_b[4].fill_(torch.inf)
+    v_b[4].fill_(float("nan"))
+
+    # Row 5: both splits finite
+    s_a[5].fill_(0.25)
+    s_b[5].fill_(1.25)
+
+    ref_out, ref_lse = merge_state_torch(v_a, s_a, v_b, s_b)
+    for fn in (merge_state_triton, merge_state_v2):
+        out = torch.full_like(v_a, 7.0)
+        out_lse = torch.zeros_like(s_a)
+        out, out_lse = fn(v_a, s_a, v_b, s_b, out, out_lse)
+        assert not torch.isnan(out).any()
+        assert not torch.isnan(out_lse).any()
+        assert torch.all(out[:3] == 0)
+        assert torch.all(out_lse[:3] == -torch.inf)
+        torch.testing.assert_close(out[3], v_b[3], atol=0, rtol=0)
+        torch.testing.assert_close(out_lse[3], s_b[3], atol=0, rtol=0)
+        torch.testing.assert_close(out[4], v_a[4], atol=0, rtol=0)
+        torch.testing.assert_close(out_lse[4], s_a[4], atol=0, rtol=0)
+        torch.testing.assert_close(out.float(), ref_out.float(), atol=1e-3, rtol=1e-2)
+        torch.testing.assert_close(out_lse, ref_lse, atol=1e-3, rtol=1e-3)
 
 
 if __name__ == "__main__":
