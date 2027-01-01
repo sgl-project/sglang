@@ -199,11 +199,30 @@ class RepoIdScanner:
                 for target in targets:
                     if ids and isinstance(target, ast.Name):
                         table[target.id] = table.get(target.id, set()) | ids
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                ids = self.node_repo_ids(stmt, table)
-                if ids:
-                    table[stmt.name] = ids
+        # Helpers can refer to later definitions. Collect their direct ids and
+        # reverse references once, then propagate ids back to their users.
+        definitions = [
+            stmt
+            for stmt in tree.body
+            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        models = {stmt.name: self.node_repo_ids(stmt, table) for stmt in definitions}
+        users = {name: set() for name in models}
+        for stmt in definitions:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    if node.id in users:
+                        users[node.id].add(stmt.name)
+
+        # Only revisit a helper when it gains an id, even in recursive cycles.
+        pending = [name for name, ids in models.items() if ids]
+        while pending:
+            name = pending.pop()
+            for user in users[name]:
+                if not models[name] <= models[user]:
+                    models[user].update(models[name])
+                    pending.append(user)
+        table.update((name, ids) for name, ids in models.items() if ids)
         return table
 
     def node_repo_ids(self, node: ast.AST, table: Dict[str, Set[str]]) -> Set[str]:
