@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import copy
+import functools
 import hashlib
 import logging
+import threading
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
@@ -124,6 +126,21 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 logger = logging.getLogger(__name__)
+
+# Runs external NGRAM corpus file I/O and tokenization off the event loop.
+_EXTERNAL_CORPUS_LOADER = concurrent.futures.ThreadPoolExecutor(
+    1, thread_name_prefix="external-corpus-loader"
+)
+
+
+def _clone_tokenizer_for_corpus(tokenizer):
+    # Fast Rust tokenizers mutate truncation/padding state during encode and
+    # raise "Already borrowed" if shared across threads with live requests.
+    try:
+        return copy.deepcopy(tokenizer)
+    except (TypeError, copy.Error):
+        return tokenizer
+
 
 # Declarative spec: (attr_name_prefix, response_type[, mode])
 # Each entry creates self.{prefix}_communicator and registers
@@ -291,52 +308,40 @@ class TokenizerControlMixin:
                 success=False,
                 message="Ngram speculative decoding is not enabled.",
             )
-        truncated = False
+        if obj.file_path is None and obj.documents is None:
+            return AddExternalCorpusReqOutput(
+                success=False,
+                message="Either file_path or documents must be provided.",
+            )
         try:
             if not obj.corpus_id:
                 obj.corpus_id = uuid.uuid4().hex
-            if obj.file_path is not None:
-                from sglang.srt.speculative.cpp_ngram.external_corpus import (
-                    iter_external_corpus_chunks,
-                )
+            from sglang.srt.speculative.cpp_ngram.external_corpus import (
+                prepare_external_corpus_chunks,
+            )
 
-                max_tokens = get_spec().speculative_ngram_external_corpus_max_tokens
-                obj.token_chunks = list(
-                    iter_external_corpus_chunks(
-                        obj.file_path, self.tokenizer, max_tokens
-                    )
+            max_tokens = get_spec().speculative_ngram_external_corpus_max_tokens
+            file_path = obj.file_path
+            documents = list(obj.documents) if obj.documents is not None else None
+            corpus_tokenizer = _clone_tokenizer_for_corpus(self.tokenizer)
+            cancel_event = threading.Event()
+            loop = asyncio.get_running_loop()
+            try:
+                token_chunks, truncated = await loop.run_in_executor(
+                    _EXTERNAL_CORPUS_LOADER,
+                    functools.partial(
+                        prepare_external_corpus_chunks,
+                        file_path=file_path,
+                        documents=documents,
+                        tokenizer=corpus_tokenizer,
+                        max_tokens=max_tokens,
+                        cancel_event=cancel_event,
+                    ),
                 )
-            elif obj.documents is not None:
-                from sglang.srt.speculative.cpp_ngram.external_corpus import (
-                    SEPARATOR_TOKEN,
-                )
-
-                max_tokens = get_spec().speculative_ngram_external_corpus_max_tokens
-                token_chunks = []
-                total_tokens = 0
-                has_prev = False
-                for doc in obj.documents:
-                    if not doc:
-                        continue
-                    token_ids = list(
-                        self.tokenizer.encode(doc, add_special_tokens=False)
-                    )
-                    if not token_ids:
-                        continue
-                    if has_prev:
-                        token_ids = [SEPARATOR_TOKEN] + token_ids
-                    if total_tokens + len(token_ids) > max_tokens:
-                        truncated = True
-                        break
-                    token_chunks.append(token_ids)
-                    total_tokens += len(token_ids)
-                    has_prev = True
-                obj.token_chunks = token_chunks
-            else:
-                return AddExternalCorpusReqOutput(
-                    success=False,
-                    message="Either file_path or documents must be provided.",
-                )
+            except BaseException:
+                cancel_event.set()
+                raise
+            obj.token_chunks = token_chunks
             obj.file_path = None
             obj.documents = None
             results = await self.add_external_corpus_communicator(obj)
