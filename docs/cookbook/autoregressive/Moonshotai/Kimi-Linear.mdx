@@ -80,7 +80,7 @@ pip install sentencepiece tiktoken
 ```shell Command
 export SGLANG_ROCM_FUSED_DECODE_MLA=0
 
-SGLANG_ROCM_FUSED_DECODE_MLA=0 python3 -m sglang.launch_server \
+SGLANG_ROCM_FUSED_DECODE_MLA=0 sglang serve \
   --model-path moonshotai/Kimi-Linear-48B-A3B-Instruct \
   --tokenizer-path  moonshotai/Kimi-Linear-48B-A3B-Instruct \
   --tp 4 \
@@ -102,7 +102,7 @@ sglang version: 0.5.7
 - **Model Deployment**
 
 ```bash Command
-SGLANG_ROCM_FUSED_DECODE_MLA=0 python3 -m sglang.launch_server \
+SGLANG_ROCM_FUSED_DECODE_MLA=0 sglang serve \
   --model-path moonshotai/Kimi-Linear-48B-A3B-Instruct \
   --tokenizer-path  moonshotai/Kimi-Linear-48B-A3B-Instruct \
   --tp 4 \
@@ -279,7 +279,7 @@ Max ITL (ms):                            2481.11
 - Server Command
 
 ```shell Command
-SGLANG_ROCM_FUSED_DECODE_MLA=0 python3 -m sglang.launch_server \
+SGLANG_ROCM_FUSED_DECODE_MLA=0 sglang serve \
   --model-path moonshotai/Kimi-Linear-48B-A3B-Instruct \
   --tokenizer-path  moonshotai/Kimi-Linear-48B-A3B-Instruct \
   --tp 4 \

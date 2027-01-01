@@ -59,7 +59,7 @@ def load_format_identity(fmt: Any) -> tuple[str, str]:
 def resolve_load_group(load_group: LoadGroup) -> Optional[GroupCoordinator]:
     """The ranks that synchronize on one load, from ``LoadConfig.load_group``.
 
-    SnapshotLoader resolves this inside load_model() and reuses the same group
+    WeightSnapshotLoader resolves this inside load_model() and reuses the same group
     for publish_snapshot().
     The default is every rank of a distributed run: each TP and PP rank, across
     nodes (EP and DP groups are subsets of those ranks and add none). A single

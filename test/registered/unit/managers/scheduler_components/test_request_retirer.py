@@ -31,7 +31,9 @@ def _req(finished_reason, calls):
         finished_reason=finished_reason,
         cache_request_handle=object(),
         session=SimpleNamespace(
-            streaming=True, abort_req=lambda req=None: calls.append("session")
+            streaming=True,
+            abort_req=lambda req=None: calls.append("abort"),
+            finish_req=lambda req: calls.append("commit"),
         ),
         get_mm_token_counts=lambda: calls.append("counts"),
         release_mm_inputs_on_abort=lambda: calls.append("mm"),
@@ -71,6 +73,12 @@ class TestRelease(CustomTestCase):
 
         self.assertEqual(list(queue), [other])
         self.assertIsNone(req.owner_list)
+        self.assertEqual(calls[-2:], [False, "abort"])
+
+    def test_streaming_commit_follows_row_release(self):
+        calls = []
+        self._release(_req(FINISH_LENGTH(length=2), calls), calls)
+        self.assertEqual(calls, [False, "commit"])
 
 
 class TestPenaltyIndexExit(CustomTestCase):

@@ -1,19 +1,20 @@
+import os
 import unittest
 from unittest.mock import patch
 
 from sglang.multimodal_gen.runtime.platforms.cuda import CudaPlatform
 
-ENV_PATH = (
-    "sglang.multimodal_gen.runtime.platforms.cuda.envs."
-    "SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND"
-)
+ENV_VAR = "SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND"
 
 
 def _backend(env_value, *, sm120):
     CudaPlatform.get_modelopt_flashinfer_fp4_backend.cache_clear()
+    env = {k: v for k, v in os.environ.items() if k != ENV_VAR}
+    if env_value is not None:
+        env[ENV_VAR] = env_value
     try:
         with (
-            patch(ENV_PATH, env_value),
+            patch.dict(os.environ, env, clear=True),
             patch.object(CudaPlatform, "is_sm120", classmethod(lambda cls: sm120)),
         ):
             return CudaPlatform.get_modelopt_flashinfer_fp4_backend()

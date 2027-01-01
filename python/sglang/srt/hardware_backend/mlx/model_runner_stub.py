@@ -253,6 +253,9 @@ class MlxModelRunnerStub(ModelRunner):
         """
         from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
+        # MLX owns the Metal memory; every Torch table a batch indexes is on the host.
+        self.device = "cpu"
+
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=get_exec().features.enable_memory_saver
         )
@@ -340,10 +343,6 @@ class MlxModelRunnerStub(ModelRunner):
             f"max_running_requests={self.max_running_requests}, "
             f"zero GPU KV cache allocation)"
         )
-
-    def alloc_memory_pool(self, memory_pool_config=None, *, draft_parallel_layout=None):
-        """No-op: MLX manages its own KV cache."""
-        pass
 
     def init_attention_backends(self):
         """No-op: attention runs inside the MLX runner.

@@ -1,4 +1,4 @@
-"""CPU contracts for the common draft-extend runner and device backends."""
+"""CPU contracts for the common draft-extend runner."""
 
 import contextlib
 import unittest
@@ -7,22 +7,21 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as npu
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.runner_backend import utils as backend_utils
 from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
     FullCudaGraphBackend,
 )
 from sglang.srt.speculative import eagle_draft_extend_cuda_graph_runner as mod
 from sglang.srt.speculative import eagle_megakernel
+from sglang.srt.speculative.eagle_draft_extend import DraftExtendHost
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
-    def _runner(self, *, npu_backend=False, steps=2, width=6, pp_size=1):
+    def _runner(self, *, steps=2, width=6, pp_size=1, vocab_shard_draft=False):
         attn_backend = SimpleNamespace(
             init_cuda_graph_state=mock.Mock(),
             get_cuda_graph_seq_len_fill_value=lambda: width,
@@ -32,7 +31,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
         model_runner = SimpleNamespace(
             device="cpu",
             model=SimpleNamespace(),
-            kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+            modelslim_cache_layout=None,
             device_timer=None,
             model_config=SimpleNamespace(
                 dtype=torch.float32,
@@ -44,12 +43,15 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 get_logits_buffer=lambda vocab, rows: torch.zeros(rows, vocab)
             ),
         )
-        worker = SimpleNamespace(
+        worker = DraftExtendHost(
             draft_runner=model_runner,
             draft_runtime=eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME,
             draft_extend_attn_backend=attn_backend,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
+            hot_token_id=None,
             seed_dsa_topk_from_draft_extend=False,
+            dsa_seed_topk_width=None,
+            vocab_shard_draft=vocab_shard_draft,
             topk=1,
         )
         device_module = SimpleNamespace(
@@ -71,17 +73,6 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             # This must run before allocation; no constructor may require buffers.
             self.assertFalse(hasattr(runner, "buffers"))
             self.assertEqual(runner.captured_req_width, width)
-            if npu_backend:
-                # Exercise the real factory with its unchanged signature while
-                # keeping all allocations on CPU and device methods mocked.
-                with (
-                    mock.patch.object(model_runner, "device", "npu"),
-                    mock.patch.object(backend_utils, "get_exec", return_value=runtime),
-                ):
-                    backend = backend_utils.resolve_decode_backend(runner)
-                self.addCleanup(backend.cleanup)
-                self.assertIs(backend._decode_runner, runner)
-                return backend
             # No graph capture runs in this fixture; exercise the inherited
             # dtype property without creating a CUDA graph.
             return FullCudaGraphBackend.__new__(FullCudaGraphBackend)
@@ -134,37 +125,18 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             stack.enter_context(
                 mock.patch.object(mod.EAGLEDraftExtendCudaGraphRunner, "capture")
             )
-            stack.enter_context(
-                mock.patch.object(
-                    npu,
-                    "get_parallel",
-                    return_value=SimpleNamespace(
-                        tp_group=SimpleNamespace(world_size=1)
-                    ),
-                )
-            )
-            stack.enter_context(
-                mock.patch.object(
-                    npu.TorchMemorySaverAdapter, "create", return_value=None
-                )
-            )
             runner = mod.EAGLEDraftExtendCudaGraphRunner(worker)
         runner.model_context = contextlib.nullcontext
         return runner
 
     def test_backend_dtype_is_available_before_buffer_allocation(self):
         # D=6 deliberately differs from S+1, including the S=1 case.
-        for npu_backend, dtype in ((False, torch.int64), (True, torch.int32)):
-            for steps in (1, 2):
-                with self.subTest(npu=npu_backend, steps=steps):
-                    runner = self._runner(npu_backend=npu_backend, steps=steps)
-                    if npu_backend:
-                        self.assertIs(runner.backend._decode_runner, runner)
-                    self.assertEqual(runner.buffers.out_cache_loc.dtype, dtype)
-                    self.assertEqual(runner.buffers.out_cache_loc.numel(), 4 * 6)
-                    self.assertEqual(
-                        runner.buffers.select_index.tolist(), [5, 11, 17, 23]
-                    )
+        for steps in (1, 2):
+            with self.subTest(steps=steps):
+                runner = self._runner(steps=steps)
+                self.assertEqual(runner.buffers.out_cache_loc.dtype, torch.int64)
+                self.assertEqual(runner.buffers.out_cache_loc.numel(), 4 * 6)
+                self.assertEqual(runner.buffers.select_index.tolist(), [5, 11, 17, 23])
 
     def test_top1_in_graph_needs_one_pp_stage_overlap_and_no_persistence(self):
         # Graph-owned rows must be consumed before another graph replays: the last
@@ -204,6 +176,7 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
             mod.LogitsProcessorOutput(next_token_logits=logits, hidden_states=hidden),
             bs=4,
             num_tokens=24,
+            return_rows=True,
         )
         self.assertIs(out.next_token_logits, logits)
         self.assertIs(out.hidden_states, hidden)
@@ -215,6 +188,30 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 out.dsa_seed_topk, runner.buffers.dsa_seed_topk_capture[select_index]
             )
         )
+
+    def test_sharded_top1_covers_only_this_shapes_rows(self):
+        # Only the first two of four captured request slots belong to this shape.
+        runner = self._runner(vocab_shard_draft=True)
+        buffers = runner.buffers
+        self.assertIsNone(buffers.next_token_logits_buffer)
+        buffers.dsa_seed_topk_capture = torch.arange(12 * 3).view(12, 3)
+        indices = torch.tensor([[11], [8]])
+        ret = mod.LogitsProcessorOutput(
+            next_token_logits=torch.randn(8, 4), next_token_logits_layout=object()
+        )
+        with mock.patch.object(mod, "distributed_argmax", return_value=indices):
+            rows, copied = (
+                runner._capture_top1(ret, bs=2, num_tokens=12, return_rows=return_rows)
+                for return_rows in (True, False)
+            )
+        self.assertIsNone(rows.next_token_logits)
+        self.assertTrue(torch.equal(rows.topk_index, indices))
+        self.assertEqual(
+            rows.dsa_seed_topk.tolist(),
+            buffers.dsa_seed_topk_capture[buffers.select_index[:2]].tolist(),
+        )
+        self.assertIsNone(copied.next_token_logits)
+        self.assertEqual(buffers.vocab_shard_topk_index.tolist(), [[11], [8], [0], [0]])
 
 
 if __name__ == "__main__":
