@@ -96,6 +96,14 @@ def mori_recv_bound(local_rows: int, sender_rows: Optional[tuple[int, ...]]) -> 
         or any(rows < 0 for rows in sender_rows)
     ):
         return 0
+    if (
+        envs.SGLANG_A2A_DECODE_ON_ATTENTION_ROWS.get()
+        and attn_tp_size > 1
+        and local_rows == sender_rows[attn_dp_rank]
+    ):
+        # Whole rows from every attention-TP rank (or a slice that happens to
+        # hold them all, which this bound also covers).
+        return attn_tp_size * sum(sender_rows)
     base, extra = divmod(sender_rows[attn_dp_rank], attn_tp_size)
     expected_local_rows = base + int(attn_tp_rank < extra)
     if local_rows != expected_local_rows:
