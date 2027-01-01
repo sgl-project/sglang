@@ -11,6 +11,7 @@ from diffusers.models.transformers.transformer_cosmos import CosmosRotaryPosEmbe
 from transformers import BatchEncoding
 
 from sglang.cli.utils import get_is_diffusion_model
+from sglang.kernels.arch import current_arch
 from sglang.multimodal_gen.configs.models.dits.anima import AnimaArchConfig
 from sglang.multimodal_gen.configs.pipeline_configs.anima import AnimaPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
@@ -323,3 +324,76 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
             server_based_warmup=True,
         )
     assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
+
+
+def test_gelu_erf_lookup_skips_hopper(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from sglang.kernels.ops.diffusion.activation import gelu_erf_lookup_triton as mod
+
+    with FakeTensorMode():
+        x = torch.empty(1, 4096, 8192, device="cuda", dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        mod,
+        "current_arch",
+        lambda: SimpleNamespace(is_sm_at_least=lambda major: 9 >= major),
+    )
+    assert mod.try_gelu_erf_lookup(x) is None
+
+
+def test_anima_sm100_bitexact_fusions_and_cross_block_resnorm(monkeypatch):
+    if not current_arch().is_sm_at_least(10):
+        pytest.skip("Requires an SM100+ CUDA GPU")
+
+    from sglang.kernels.ops.diffusion.activation.gelu_erf_lookup_triton import (
+        try_gelu_erf_lookup,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import anima
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    torch.manual_seed(0)
+
+    x_gelu = torch.randn(1, 4096, 8192, device=device, dtype=dtype)
+    out_lut = try_gelu_erf_lookup(x_gelu)
+    assert out_lut is not None
+    ref_gelu = torch.nn.functional.gelu(x_gelu)
+    assert torch.equal(out_lut.view(torch.int16), ref_gelu.view(torch.int16))
+
+    with torch.no_grad():
+        res = torch.randn(1, 256, 2048, device=device, dtype=dtype)
+        upd = torch.randn(1, 256, 2048, device=device, dtype=dtype)
+        gate = torch.randn(1, 1, 2048, device=device, dtype=dtype)
+        et = torch.randn(1, 2048, device=device, dtype=dtype)
+        temb = torch.randn(1, 6144, device=device, dtype=dtype)
+        silu_et = torch.nn.functional.silu(et)
+
+        ref_res = res + gate * upd
+        for gated in (True, False):
+            fusion = anima.BitExactFusionGate("Anima resnorm", per_signature=True)
+            monkeypatch.setattr(anima, "_ANIMA_RESNORM", fusion)
+            norm = anima.AnimaAdaLayerNorm(2048, 256, gated=gated).to(
+                device=device, dtype=dtype
+            )
+            norm.linear_1.weight.data.normal_(0, 0.02)
+            norm.linear_2.weight.data.normal_(0, 0.02)
+            norm.eval()
+            ref_out = norm(ref_res, et, temb)
+            fus_x, fus_res, fus_gate = anima._residual_then_norm(
+                norm,
+                res,
+                upd,
+                gate,
+                et,
+                temb,
+                None,
+                silu_embedded_timestep=silu_et,
+            )
+            assert fusion.is_verified((res.device, res.shape, norm.norm.eps))
+            assert torch.equal(fus_res, ref_res)
+            if gated:
+                assert torch.equal(fus_x, ref_out[0])
+                assert torch.equal(fus_gate, ref_out[1])
+            else:
+                assert torch.equal(fus_x, ref_out)
+                assert fus_gate is None

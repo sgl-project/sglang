@@ -84,14 +84,15 @@ class Inkling2VisionAttention(nn.Module):
         )
         q, k = _rotary(q, k, positions)
         if hidden.is_cuda and self.fa4:
-            from sglang.kernels.ops.attention.flash_attn.cute import (
-                flash_attn_varlen_func,
+            from sglang.kernels.ops.attention.flash_attention_v4 import (
+                interface_flash_attn_varlen_func,
             )
 
             if torch.cuda.get_device_capability(hidden.device)[0] not in (9, 10, 12):
                 raise ValueError(
                     "Inkling2 vision attention requires Hopper or Blackwell"
                 )
+            flash_attn_varlen_func = interface_flash_attn_varlen_func(hidden.device)
             max_length = max(257, sum(lengths) - len(lengths) + 1)
             output, _ = flash_attn_varlen_func(
                 q,

@@ -31,6 +31,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_mlu,
     _is_musa,
     _is_npu,
+    _is_xpu,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.utils import BumpAllocator, next_power_of_2
@@ -296,6 +297,10 @@ class DeepseekMHAForwardMixin:
                         q.dtype,
                         forward_batch,
                     )
+        elif not self.use_dsa and self.kv_cache_dtype == "int8":
+            kv_a, k_pe = self._get_mla_kv_buffer(
+                forward_batch.out_cache_loc, q.dtype, forward_batch
+            )
         kv = self.kv_b_proj(kv_a)[0]
         kv = kv.view(-1, self.num_local_heads, self.qk_nope_head_dim + self.v_head_dim)
         k_nope = kv[..., : self.qk_nope_head_dim]
@@ -611,8 +616,10 @@ class DeepseekMHAForwardMixin:
         k_pe: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        if _is_cuda:
-            # Save latent cache
+        if _is_cuda or _is_xpu:
+            # XPU joins this door because it is the only MLA write that resolves
+            # the DCP owner rule; the combined-row store below takes a widened
+            # loc it has no path for. The scatter is Triton, so it runs on both.
             get_kv_layers().layer(self.attn_mha.layer_id).store_mla(
                 self.attn_mha,
                 KVWriteLoc.for_batch(forward_batch),

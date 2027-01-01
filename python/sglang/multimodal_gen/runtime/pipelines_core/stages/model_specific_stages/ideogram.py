@@ -420,7 +420,7 @@ class Ideogram4DenoisingStage(DenoisingStage):
         super()._maybe_enable_cache_dit(*args, **kwargs)
         self.unconditional_transformer = self.transformer_2
 
-    def _manage_unconditional_transformer_use_site(self, batch: Req) -> None:
+    def _manage_unconditional_transformer_use_site(self) -> None:
         manager = self._component_residency_manager
         if manager is None:
             return
@@ -460,6 +460,8 @@ class Ideogram4DenoisingStage(DenoisingStage):
         return current_model(llm_cond=llm_cond_cache[branch], **call_kwargs)
 
     def _preprocess_sp_latents(self, batch: Req, server_args: ServerArgs):
+        # Ideogram4Transformer2DModel shards and gathers the joint sequence
+        # internally so positive, reference, and negative branches stay aligned.
         batch.did_sp_shard_latents = False
 
     def _postprocess_sp_latents(
@@ -645,7 +647,7 @@ class Ideogram4DenoisingStage(DenoisingStage):
 
             neg_v = None
             if not skip_unconditional and self.unconditional_transformer is not None:
-                self._manage_unconditional_transformer_use_site(batch)
+                self._manage_unconditional_transformer_use_site()
                 with set_forward_context(
                     current_timestep=i,
                     attn_metadata=step.attn_metadata,
