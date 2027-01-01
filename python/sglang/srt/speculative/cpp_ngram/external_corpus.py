@@ -1,5 +1,8 @@
+import copy
 import json
-from collections.abc import Iterator
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import closing
 from pathlib import Path
 
 # Must match SuffixAutomaton::kSeparatorToken in suffix_automaton.h.
@@ -60,3 +63,48 @@ def iter_external_corpus_chunks(
             for i in range(0, len(token_ids), chunk_size):
                 yield token_ids[i : i + chunk_size]
             has_previous_doc = True
+
+
+def prepare_external_corpus(
+    *,
+    tokenizer,
+    file_path: str | None,
+    documents: Sequence[str] | None,
+    max_tokens: int,
+    cancelled: threading.Event,
+) -> tuple[list[list[int]], bool]:
+    if file_path is None and documents is None:
+        raise ValueError("Either file_path or documents must be provided.")
+    if cancelled.is_set():
+        return [], False
+
+    # Fast tokenizers carry mutable padding/truncation settings.
+    tokenizer = copy.deepcopy(tokenizer)
+    chunks = []
+    if file_path is not None:
+        with closing(
+            iter_external_corpus_chunks(file_path, tokenizer, max_tokens)
+        ) as source:
+            while not cancelled.is_set():
+                chunk = next(source, None)
+                if chunk is None:
+                    break
+                chunks.append(chunk)
+        return chunks, False
+
+    total_tokens = 0
+    for document in documents:
+        if cancelled.is_set():
+            break
+        if not document:
+            continue
+        tokens = list(tokenizer.encode(document, add_special_tokens=False))
+        if not tokens:
+            continue
+        if chunks:
+            tokens = [SEPARATOR_TOKEN] + tokens
+        if total_tokens + len(tokens) > max_tokens:
+            return chunks, True
+        chunks.append(tokens)
+        total_tokens += len(tokens)
+    return chunks, False
