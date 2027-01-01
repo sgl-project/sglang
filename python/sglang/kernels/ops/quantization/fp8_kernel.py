@@ -163,6 +163,9 @@ def saturate_to_fp8_range(value: torch.Tensor, dtype: torch.dtype) -> torch.Tens
     return value.clamp(-limit, limit)
 
 
+_BLOCK_QUANT_MAX_TILE_ELEMS = 16384
+
+
 @triton.jit
 def _block_quant_fp8_kernel(
     x_ptr,
@@ -181,47 +184,82 @@ def _block_quant_fp8_kernel(
     quant_max,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLUMNS: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
     TILE_COLUMNS: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
 ):
     """Quantize one logical 2D block per Triton program."""
-    block_row = tl.program_id(0)
-    block_column = tl.program_id(1)
+    block_row = tl.program_id(0).to(tl.int64)
+    block_column = tl.program_id(1).to(tl.int64)
     row_start = block_row * BLOCK_ROWS
-    column_offsets = block_column * BLOCK_COLUMNS + tl.arange(0, TILE_COLUMNS)
+    row_end = tl.minimum(row_start + BLOCK_ROWS, num_rows)
+    column_offsets = (
+        block_column * BLOCK_COLUMNS + tl.arange(0, TILE_COLUMNS).to(tl.int64)
+    )
     column_mask = (column_offsets < num_columns) & (
         column_offsets < (block_column + 1) * BLOCK_COLUMNS
     )
 
-    block_amax = 0.0
-    for row_offset in tl.range(0, BLOCK_ROWS):
-        row = row_start + row_offset
+    if SINGLE_PASS:
+        rows = row_start + tl.arange(0, TILE_ROWS).to(tl.int64)
+        mask = (rows[:, None] < row_end) & column_mask[None, :]
         values = tl.load(
-            x_ptr + row * stride_x_row + column_offsets * stride_x_column,
-            mask=(row < num_rows) & column_mask,
-            other=0.0,
-        ).to(tl.float32)
-        block_amax = tl.maximum(block_amax, tl.max(tl.abs(values)))
-
-    scale = tl.maximum(block_amax, eps) / quant_max
-    inverse_scale = 1.0 / scale
-    for row_offset in tl.range(0, BLOCK_ROWS):
-        row = row_start + row_offset
-        mask = (row < num_rows) & column_mask
-        values = tl.load(
-            x_ptr + row * stride_x_row + column_offsets * stride_x_column,
+            x_ptr
+            + rows[:, None] * stride_x_row
+            + column_offsets[None, :] * stride_x_column,
             mask=mask,
             other=0.0,
         ).to(tl.float32)
+        block_amax = tl.max(tl.abs(values))
+        scale = tl.maximum(block_amax, eps) / quant_max
+        inverse_scale = 1.0 / scale
         quantized = tl.clamp(values * inverse_scale, quant_min, quant_max).to(
             output_ptr.dtype.element_ty
         )
         tl.store(
             output_ptr
-            + row * stride_output_row
-            + column_offsets * stride_output_column,
+            + rows[:, None] * stride_output_row
+            + column_offsets[None, :] * stride_output_column,
             quantized,
             mask=mask,
         )
+    else:
+        amax_tile = tl.zeros((TILE_ROWS, TILE_COLUMNS), dtype=tl.float32)
+        for row_offset in tl.range(0, BLOCK_ROWS, TILE_ROWS):
+            rows = row_start + row_offset + tl.arange(0, TILE_ROWS).to(tl.int64)
+            mask = (rows[:, None] < row_end) & column_mask[None, :]
+            values = tl.load(
+                x_ptr
+                + rows[:, None] * stride_x_row
+                + column_offsets[None, :] * stride_x_column,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            amax_tile = tl.maximum(amax_tile, tl.abs(values))
+
+        block_amax = tl.max(amax_tile)
+        scale = tl.maximum(block_amax, eps) / quant_max
+        inverse_scale = 1.0 / scale
+        for row_offset in tl.range(0, BLOCK_ROWS, TILE_ROWS):
+            rows = row_start + row_offset + tl.arange(0, TILE_ROWS).to(tl.int64)
+            mask = (rows[:, None] < row_end) & column_mask[None, :]
+            values = tl.load(
+                x_ptr
+                + rows[:, None] * stride_x_row
+                + column_offsets[None, :] * stride_x_column,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            quantized = tl.clamp(values * inverse_scale, quant_min, quant_max).to(
+                output_ptr.dtype.element_ty
+            )
+            tl.store(
+                output_ptr
+                + rows[:, None] * stride_output_row
+                + column_offsets[None, :] * stride_output_column,
+                quantized,
+                mask=mask,
+            )
 
     tl.store(
         scale_ptr + block_row * stride_scale_row + block_column * stride_scale_column,
@@ -291,6 +329,14 @@ def block_quant_fp8(
         device=x.device,
     )
     tile_columns = triton.next_power_of_2(block_columns)
+    max_tile_rows = max(1, _BLOCK_QUANT_MAX_TILE_ELEMS // tile_columns)
+    tile_rows = min(triton.next_power_of_2(block_rows), max_tile_rows)
+    single_pass = tile_rows >= block_rows
+    if tile_rows == 1:
+        num_warps = min(max(tile_columns // 32, 1), 8)
+    else:
+        num_warps = min(max((tile_rows * tile_columns) // 1024, 2), 4)
+    num_stages = 1 if single_pass else 2
     _block_quant_fp8_kernel[scales.shape](
         x,
         output,
@@ -308,9 +354,11 @@ def block_quant_fp8(
         fp8_max,
         BLOCK_ROWS=block_rows,
         BLOCK_COLUMNS=block_columns,
+        TILE_ROWS=tile_rows,
         TILE_COLUMNS=tile_columns,
-        num_warps=min(max(tile_columns // 32, 1), 8),
-        num_stages=1,
+        SINGLE_PASS=single_pass,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return output, scales
 
