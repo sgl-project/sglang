@@ -972,10 +972,14 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
     profile: "gptq_int4",
   });
   assert.equal(h200Gptq2.builder.errors.length, 0);
+  assert.ok(h200Gptq2.flags.includes("--model-path RadixArk/MAGI-2-INT4"));
   assert.ok(h200Gptq2.env.includes("SGLANG_MAGI2_BASE_TIER=gptq_int4"));
   assert.ok(!h200Gptq2.flags.some((f) => f.startsWith("--component-residency")));
+  for (const redundant of ["--use-fsdp-inference", "--attention-backend", "--host", "--port"]) {
+    assert.ok(!h200Gptq2.flags.some((f) => f.startsWith(redundant)), `unexpected ${redundant}`);
+  }
 
-  // RTX PRO 6000 keeps dense layers resident; RTX 5090 streams 0/40 layers.
+  // RTX PRO 6000 keeps dense layers resident; single-GPU omits --num-gpus 1 and --ulysses-degree 1.
   const pro6000Gptq = resolve(magi, {
     hw: "rtxpro6000",
     gpus_per_node: 1,
@@ -983,7 +987,9 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
     profile: "gptq_int4",
   });
   assert.equal(pro6000Gptq.builder.errors.length, 0);
+  assert.ok(pro6000Gptq.flags.includes("--model-path RadixArk/MAGI-2-INT4"));
   assert.ok(pro6000Gptq.flags.some((f) => f.includes("dit=resident")));
+  assert.ok(!pro6000Gptq.flags.some((f) => f.startsWith("--num-gpus") || f.startsWith("--ulysses-degree")));
 
   const rtx5090Nvfp4 = resolve(magi, {
     hw: "rtx5090",
@@ -993,8 +999,21 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
   });
   assert.equal(rtx5090Nvfp4.builder.errors.length, 0);
   assert.equal(rtx5090Nvfp4.builder.verification.serve, "offline");
+  assert.ok(rtx5090Nvfp4.flags.includes("--model-path mesmertech/MAGI-2-NVFP4"));
   assert.ok(rtx5090Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4"));
   assert.ok(rtx5090Nvfp4.flags.includes("--dit-layerwise-resident-layers 0"));
+
+  // Dual RTX PRO 6000 NVFP4 mixed resolves BF16 dense projections directly from HF.
+  const dualProNvfp4 = resolve(magi, {
+    hw: "rtxpro6000",
+    gpus_per_node: 2,
+    checkpoint: "nvfp4_prequant",
+    profile: "rtx_sol",
+  });
+  assert.equal(dualProNvfp4.builder.errors.length, 0);
+  assert.ok(dualProNvfp4.flags.includes("--model-path mesmertech/MAGI-2-NVFP4"));
+  assert.ok(dualProNvfp4.flags.includes("--component-paths.dense RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base"));
+  assert.ok(dualProNvfp4.flags.includes("--attention-backend sol_attn"));
 
   // B300 EP4 supports load-time NVFP4 from official checkpoint without SM103 FP8 overlap flag.
   const b300Nvfp4 = resolve(magi, {
@@ -1005,8 +1024,19 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
   });
   assert.equal(b300Nvfp4.builder.errors.length, 0);
   assert.equal(b300Nvfp4.builder.verification.serve, "offline");
+  assert.ok(b300Nvfp4.flags.includes("--model-path sand-ai/MAGI-2"));
   assert.ok(b300Nvfp4.env.includes("SGLANG_MAGI2_BASE_TIER=nvfp4_cost"));
   assert.ok(!b300Nvfp4.env.includes("SGLANG_MAGI2_SM103_EP_OVERLAP=1"));
+  assert.ok(!b300Nvfp4.flags.some((f) => f.startsWith("--attention-backend")));
+
+  // Non-Ring ROCm omits default --attention-backend aiter; Ascend keeps non-default ascend_sparse_attn.
+  const mi355xDense = resolve(magi, { hw: "mi355x", gpus_per_node: 8, checkpoint: "official", profile: "dense" });
+  assert.equal(mi355xDense.builder.errors.length, 0);
+  assert.ok(mi355xDense.flags.includes("--model-path sand-ai/MAGI-2"));
+  assert.ok(!mi355xDense.flags.some((f) => f.startsWith("--attention-backend")));
+  const ascendMxfp8 = resolve(magi, { hw: "ascend950", gpus_per_node: 8, checkpoint: "official", profile: "mxfp8" });
+  assert.equal(ascendMxfp8.builder.errors.length, 0);
+  assert.ok(ascendMxfp8.flags.includes("--attention-backend ascend_sparse_attn"));
 
   // Illegal combos must error cleanly.
   const badB300Gptq = resolve(magi, {
@@ -1075,6 +1105,7 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.deepEqual(mi355xU4R2.builder.errors, []);
   assert.equal(mi355xU4R2.nnodes, 1);
   assert.ok(mi355xU4R2.flags.includes("--ring-degree 2"));
+  assert.ok(mi355xU4R2.flags.includes("--attention-backend aiter"));
   assert.ok(mi355xU4R2.flags.includes("--dit-layerwise-resident-layers 30"));
   assert.equal(mi355xU4R2.builder.verification.serve, "offline");
   assert.equal(mi355xU4R2.builder.verification.request, "offline");
@@ -1095,6 +1126,7 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.ok(mi355x16.flags.includes("--ulysses-degree 8"));
   assert.ok(mi355x16.flags.includes("--ring-degree 2"));
   assert.ok(mi355x16.flags.includes("--encoder-parallel fold"));
+  assert.ok(mi355x16.flags.includes("--attention-backend aiter"));
   assert.ok(mi355x16.env.includes("SGLANG_ROCM_MHA_V4=1"));
   assert.equal(mi355x16.builder.verification.serve, "verified");
   assert.equal(mi355x16.builder.verification.request, "verified");
