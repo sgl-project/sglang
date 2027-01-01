@@ -24,6 +24,7 @@ from sglang.multimodal_gen.configs.sample.wan import (
     _wan_14b_coefficients,
 )
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+    AutoResidencyReq,
     GetDisaggStatsReq,
     ListLorasReq,
     MergeLoraWeightsReq,
@@ -70,6 +71,7 @@ from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder, _name
 
 _CONTROL = (
+    AutoResidencyReq,
     GetDisaggStatsReq,
     ListLorasReq,
     MergeLoraWeightsReq,

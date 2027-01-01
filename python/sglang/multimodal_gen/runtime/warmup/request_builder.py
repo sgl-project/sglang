@@ -20,10 +20,12 @@ request transport path as real generation.
 """
 
 import json
+import shutil
 from copy import copy
 from dataclasses import fields, replace
 from typing import Any
 
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.sample.nomas import NomasSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
@@ -39,6 +41,7 @@ from sglang.multimodal_gen.runtime.server_args import (
 )
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     auto_residency_args_skip_reason,
+    runtime_residency_args_skip_reason,
 )
 from sglang.multimodal_gen.runtime.utils.common import parse_size
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -63,6 +66,22 @@ SERVER_WARMUP_VIDEO_STEPS = 2
 # residency extrapolates this timing to the default request, so collect four
 # steps while retaining the shorter warmup for every non-planning path.
 AUTO_RESIDENCY_TIMING_STEPS = 4
+# Second step count used with AUTO_RESIDENCY_TIMING_STEPS so black-box probes
+# fit per-layer call counts c(N) = a + b*N and stage times T(N) = a + b*N
+# without requiring per-stage iteration declarations.
+AUTO_RESIDENCY_SECONDARY_PROBE_STEPS = 2
+
+
+def _resolve_secondary_probe_steps(
+    primary_steps: int,
+    sampling_defaults: SamplingParams,
+) -> int | None:
+    """Return a distinct lower step count for two-point black-box fitting."""
+    floor = max(1, int(sampling_defaults.min_num_inference_steps))
+    if primary_steps <= floor:
+        return None
+    secondary = min(primary_steps - 1, max(floor, AUTO_RESIDENCY_SECONDARY_PROBE_STEPS))
+    return secondary if secondary < primary_steps else None
 
 
 def get_model_sampling_defaults(server_args: ServerArgs) -> SamplingParams:
@@ -598,6 +617,15 @@ def should_include_warmup_audio(server_args: ServerArgs) -> bool:
     return server_args.pipeline_config.task_type.requires_audio_input()
 
 
+def cleanup_warmup_temp_dirs(warmup_reqs: list[Req]) -> None:
+    """Remove any temporary media directories synthesized for warmup requests."""
+    for req in warmup_reqs:
+        if not isinstance(req, Req):
+            continue
+        for path in req.extra.pop("_warmup_temp_dirs", ()):
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def build_warmup_reqs(
     server_args: ServerArgs,
     *,
@@ -606,6 +634,7 @@ def build_warmup_reqs(
     warmup_audio_path: str | None = None,
     return_warmup_result: bool = False,
     server_based_warmup: bool = False,
+    include_secondary_probe: bool = True,
 ) -> list[Req]:
     task_type = server_args.pipeline_config.task_type
     if not supports_synthetic_warmup(server_args):
@@ -647,32 +676,73 @@ def build_warmup_reqs(
         if warmup_resolutions is None
         else None
     )
-    collect_auto_residency_metrics = (
-        warmup_resolutions is None
-        and server_based_warmup
+    # Most explicit warmup resolutions are deliberately lightweight and are
+    # not representative residency probes. Pipelines that opt in treat their
+    # explicit resolution as the intended planner calibration shape.
+    calibrate_explicit_resolution = (
+        warmup_resolutions is not None
+        and isinstance(server_args.pipeline_config, PipelineConfig)
+        and server_args.pipeline_config.calibrate_auto_residency_with_explicit_warmup_resolutions
+    )
+    eligible_warmup_resolutions = (
+        warmup_resolutions is None or calibrate_explicit_resolution
+    )
+    startup_auto_residency = (
+        server_based_warmup
+        and eligible_warmup_resolutions
         and auto_residency_args_skip_reason(server_args) is None
     )
-    if collect_auto_residency_metrics and sampling_defaults.num_inference_steps:
+    collect_auto_residency_metrics = (
+        server_based_warmup
+        and eligible_warmup_resolutions
+        and (
+            startup_auto_residency
+            or runtime_residency_args_skip_reason(server_args) is None
+        )
+    )
+    if startup_auto_residency and sampling_defaults.num_inference_steps:
         warmup_steps = min(
             int(sampling_defaults.num_inference_steps),
             max(warmup_steps, AUTO_RESIDENCY_TIMING_STEPS),
         )
+    secondary_steps = (
+        _resolve_secondary_probe_steps(warmup_steps, sampling_defaults)
+        if startup_auto_residency and include_secondary_probe
+        else None
+    )
     shapes = [
-        (width, height, warmup_num_frames, False) for width, height in resolutions
+        (width, height, warmup_num_frames, warmup_steps, False)
+        for width, height in resolutions
     ]
     if auto_residency_warmup_shape is not None:
         # The bounded warmup runs first: its measurement lets the worker size
         # the full-shape probe to the memory the card actually has left. The
         # bounded shape then runs once more so the allocator pool and kernel
         # caches serving starts from are shaped by a serving-sized request,
-        # not by the probe (the worker drops the probe's pool before it).
-        shapes.append((*auto_residency_warmup_shape, True))
-        shapes.append(shapes[0])
+        # not by the probe (the worker drops the probe's pool before it). On
+        # initial calibration that trailing request runs at secondary_steps
+        # (N_b) so black-box fitting observes two step counts with no extra
+        # request.
+        shapes.append((*auto_residency_warmup_shape, warmup_steps, True))
+        shapes.append(
+            (
+                shapes[0][0],
+                shapes[0][1],
+                warmup_num_frames,
+                secondary_steps if secondary_steps is not None else warmup_steps,
+                False,
+            )
+        )
+    elif secondary_steps is not None and shapes:
+        # Target shape equals bounded shape (e.g. image models): add one short
+        # N_b request so c(N) and T(N) fit without per-stage declarations.
+        last_w, last_h = shapes[-1][0], shapes[-1][1]
+        shapes.append((last_w, last_h, warmup_num_frames, secondary_steps, False))
 
     # build warmup reqs
     warmup_reqs = []
     include_warmup_image = should_include_warmup_image(server_args, server_based_warmup)
-    for width, height, num_frames, is_probe in shapes:
+    for width, height, num_frames, req_warmup_steps, is_probe in shapes:
         req_kwargs = dict(
             task_type=task_type,
             data_type=task_type.data_type(),
@@ -728,16 +798,20 @@ def build_warmup_reqs(
             prompt_req_kwargs["sampling_params"] = copy(req_kwargs["sampling_params"])
             req = Req(**prompt_req_kwargs)
             if not run_real_path_prewarm or prompt_idx == 0:
-                req.set_as_warmup(warmup_steps)
+                req.set_as_warmup(req_warmup_steps)
             else:
-                req.sampling_params.num_inference_steps = warmup_steps
+                req.sampling_params.num_inference_steps = req_warmup_steps
                 req.save_output = False
                 req.suppress_logs = True
                 req.metrics.suppress_stage_breakdown = True
                 req.extra["server_internal_prewarm"] = True
-            req.sampling_params.prepare_synthetic_warmup_request_for_queue(
-                req, server_args
-            )
+            try:
+                req.sampling_params.prepare_synthetic_warmup_request_for_queue(
+                    req, server_args
+                )
+            except Exception:
+                cleanup_warmup_temp_dirs(warmup_reqs)
+                raise
             if return_warmup_result:
                 req.extra["return_warmup_result"] = True
             if server_based_warmup:

@@ -61,8 +61,10 @@ def quant_mode_dtype(quant_mode: int) -> torch.dtype:
     raise ValueError(f"unknown NPU MoE quant mode {quant_mode}")
 
 
-def normalize_mxfp_scale(scale: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-    """Reshape a flat 2D e8m0 block scale into the pair-split ``[N, M//2, 2]`` form.
+def normalize_mxfp_scale(
+    scale: Optional[torch.Tensor], *, quant_mode: int = MXFP8_QUANT_MODE
+) -> Optional[torch.Tensor]:
+    """Pair E8M0 blocks per token, padding odd MXFP8 rows independently.
 
     ``npu_dynamic_mx_quant`` and ``npu_moe_init_routing_v2`` emit the scale
     flat while the Ascend grouped matmuls take the pair-split view.  Already
@@ -71,6 +73,10 @@ def normalize_mxfp_scale(scale: Optional[torch.Tensor]) -> Optional[torch.Tensor
     """
     if scale is None or scale.ndim != 2:
         return scale
+    if scale.shape[1] % 2:
+        if quant_mode != MXFP8_QUANT_MODE:
+            raise ValueError(f"MXFP4 requires an even scale count, got {scale.shape}")
+        scale = torch.nn.functional.pad(scale, (0, 1))
     return scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
 
 
@@ -139,7 +145,7 @@ def npu_moe_init_routing(
     if quant_mode == -1:
         pertoken_scale = None
     elif quant_mode in (MXFP8_QUANT_MODE, MXFP4_QUANT_MODE):
-        pertoken_scale = normalize_mxfp_scale(pertoken_scale)
+        pertoken_scale = normalize_mxfp_scale(pertoken_scale, quant_mode=quant_mode)
     return RoutedTokens(
         hidden_states, expanded_row_idx, expert_tokens.to(torch.int64), pertoken_scale
     )
