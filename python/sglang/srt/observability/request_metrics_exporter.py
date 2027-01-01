@@ -141,7 +141,7 @@ class FileRequestMetricsExporter(RequestMetricsExporter):
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], out_dict: dict
     ):
         # Do not log health check requests, since they don't represent real user requests.
-        if isinstance(obj.rid, str) and HEALTH_CHECK_RID_PREFIX in obj.rid:
+        if isinstance(obj.rid, str) and obj.rid.startswith(HEALTH_CHECK_RID_PREFIX):
             return
 
         try:

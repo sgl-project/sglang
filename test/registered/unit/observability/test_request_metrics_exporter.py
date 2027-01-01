@@ -276,6 +276,20 @@ class TestFileRequestMetricsExporter(unittest.TestCase):
         files = os.listdir(self.tmp_dir)
         self.assertEqual(len(files), 0)
 
+    def test_write_record_keeps_rid_containing_health_check_prefix(self):
+        """Only rids starting with the reserved prefix are health-check probes."""
+        exporter = self._make_exporter()
+        rid = f"client-{HEALTH_CHECK_RID_PREFIX}-request"
+        obj = _GenerateReqInput(rid=rid, text="hello")
+        asyncio.run(exporter.write_record(obj, {}))
+
+        files = os.listdir(self.tmp_dir)
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(self.tmp_dir, files[0])) as f:
+            record = json.loads(f.readline())
+        self.assertEqual(json.loads(record["request_parameters"])["rid"], rid)
+        exporter.close()
+
     def test_write_record_exception(self):
         """Exceptions during write are caught and logged."""
         exporter = self._make_exporter()
