@@ -186,6 +186,7 @@ struct QuantKernelParams {
   detail::ScaleStoreArgs scale;
   uint32_t num_tokens;   // tokens_pad for the masked kernel
   uint32_t hidden_size;  // = num_groups * kGroupSize
+  float swiglu_limit;    // > 0: clamp gate to (-inf, L] and up to [-L, L]
 };
 
 struct MaskedQuantKernelParams {
@@ -299,16 +300,24 @@ struct QuantTrait {
     if constexpr (kFuseSiluAndMul) {
       in_vec_t up;
       up.load(token_in + group_offset + params.hidden_size, lane_id);
+      const float limit = params.swiglu_limit;
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        const auto gate = cast<float2>(in[i]);
+        auto gate = cast<float2>(in[i]);
+        auto up_v = up[i];
+        if (limit > 0.0f) {
+          gate.x = fminf(gate.x, limit);
+          gate.y = fminf(gate.y, limit);
+          const auto uf = cast<float2>(up_v);
+          up_v = cast<T2>(float2{fmaxf(fminf(uf.x, limit), -limit), fmaxf(fminf(uf.y, limit), -limit)});
+        }
         if constexpr (kDenseSiluAndMul) {
           // Match dense activation.cuh: round the product, not SiLU, to T.
-          const auto up_f32 = cast<float2>(up[i]);
+          const auto up_f32 = cast<float2>(up_v);
           in[i] = cast<T2>(float2{activation::silu(gate.x) * up_f32.x, activation::silu(gate.y) * up_f32.y});
         } else {
           const auto act = cast<T2>(float2{detail::silu(gate.x), detail::silu(gate.y)});
-          in[i] = __hmul2(act, up[i]);
+          in[i] = __hmul2(act, up_v);
         }
       }
     }
@@ -335,15 +344,20 @@ struct QuantTrait {
         scale_inv = __uint_as_float(static_cast<uint32_t>(exp) << 23);
       }
       const float quant_scale = inv_scale_ue8m0(exp);
-      const auto scale2 = cast<T2>(float2{quant_scale, quant_scale});
+      if constexpr (std::is_same_v<T, bf16_t>) {
+        // The power-of-two multiplier and every product are exact in BF16.
+        const auto scale2 = cast<T2>(float2{quant_scale, quant_scale});
 #pragma unroll
-      for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        if constexpr (std::is_same_v<T, bf16_t>) {
+        for (uint32_t i = 0; i < kVecSize / 2; ++i) {
           out[i] = static_cast<Q2>(__hmul2(in[i], scale2));
-        } else {
-          // FP16 scaling can overflow even for finite inputs (zero * inf).
-          const auto max_clip = cast<T>(kMaxValue);
-          out[i] = static_cast<Q2>(__hmin2(__hmul2(in[i], scale2), T2{max_clip, max_clip}));
+        }
+      } else {
+        // The multiplier of a small-amax group (up to 2^42) overflows FP16, so
+        // scale in FP32; the result equals the FP16 product wherever that is finite.
+        const auto quant_scale2 = float2{quant_scale, quant_scale};
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+          out[i] = WTrait::quant(math::mul_f32x2(cast<float2>(in[i]), quant_scale2));
         }
       }
     } else {
@@ -436,15 +450,18 @@ struct QuantTrait {
 // Flat schedule: one subwarp (kNumLanes) per group over a linear grid. With
 // kSortedRows, rows are in the sorted MoE layout and padding rows are skipped.
 // ---------------------------------------------------------------------------
+// One CTA of the flat schedule; block_idx lets a fused kernel place it after its
+// own CTAs.
 template <typename Trait, bool kUsePDL, bool kSortedRows = false>
-__global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_kernel(
-    const __grid_constant__ std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams> kernel_params) {
+SGL_DEVICE void per_token_group_quant_flat_block(
+    const std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams>& kernel_params,
+    const uint32_t block_idx) {
   using namespace device;
   const QuantKernelParams& params = detail::base_params(kernel_params);
   constexpr uint32_t kNumLanes = Trait::kNumLanes;
   constexpr uint32_t kWorkPerWarp = kWarpThreads / kNumLanes;
   const auto num_groups = params.scale.num_groups;
-  const auto global_tid = blockIdx.x * Trait::kBlockSize + threadIdx.x;
+  const auto global_tid = block_idx * Trait::kBlockSize + threadIdx.x;
   // only exit when the whole warp is invalid
   const auto global_warp_id = global_tid / kWarpThreads;
   const auto total_work = params.num_tokens * num_groups;
@@ -467,6 +484,12 @@ __global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_
   }
   Trait::run(params, 0, token_idx, group_idx, lane_id);
   PDLTriggerSecondary<kUsePDL>();
+}
+
+template <typename Trait, bool kUsePDL, bool kSortedRows = false>
+__global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_kernel(
+    const __grid_constant__ std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams> kernel_params) {
+  per_token_group_quant_flat_block<Trait, kUsePDL, kSortedRows>(kernel_params, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -534,7 +557,7 @@ QuantHostContext<Trait> build_quant_context( //
     TensorMatcher({N, H}).with_dtype<T>().with_device(device).verify(input);
     TensorMatcher({N, H}).with_strides({-1, 1}).with_dtype<Q>().with_device(device).ensure_alignment(16).verify(
         output_q);
-    TensorMatcher({N, G}).with_dtype<S>().with_device(device).verify(output_s);
+    TensorMatcher({N, G}).with_strides({-1, -1}).with_dtype<S>().with_device(device).verify(output_s);
   } else if constexpr (kMasked) {
     TensorMatcher({E, N, -1}).with_strides({-1, -1, 1}).with_dtype<T>().with_device(device).verify(input);
     TensorMatcher({E, N, H}).with_strides({-1, -1, 1}).with_dtype<Q>().with_device(device).verify(output_q);
@@ -614,19 +637,24 @@ QuantHostContext<Trait> build_quant_context( //
               .scale = scale_args,
               .num_tokens = num_tokens,
               .hidden_size = hidden_size,
+              .swiglu_limit = 0.0f,
           },
       .num_experts = num_experts,
       .device = device.unwrap(),
   };
 }
 
+template <typename Trait>
+uint32_t flat_num_blocks(const QuantKernelParams& p) {
+  const int64_t total_threads = int64_t{p.num_tokens} * p.scale.num_groups * Trait::kNumLanes;
+  return static_cast<uint32_t>(host::div_ceil(total_threads, int64_t{Trait::kBlockSize}));
+}
+
 template <typename Trait, bool kUsePDL, bool kSortedRows, typename Params>
 void launch_flat_kernel(const QuantHostContext<Trait>& ctx, const Params& params) {
   using namespace host;
-  const auto& p = ctx.params;
-  const int64_t total_threads = int64_t{p.num_tokens} * p.scale.num_groups * Trait::kNumLanes;
-  if (total_threads == 0) return;
-  const uint32_t num_blocks = div_ceil(total_threads, int64_t{Trait::kBlockSize});
+  const uint32_t num_blocks = flat_num_blocks<Trait>(ctx.params);
+  if (num_blocks == 0) return;
   LaunchKernel(num_blocks, Trait::kBlockSize, ctx.device)
       .config({.use_pdl = kUsePDL})(per_token_group_quant_flat_kernel<Trait, kUsePDL, kSortedRows>, params);
 }
@@ -654,8 +682,10 @@ struct PerTokenGroupQuantFlatKernel {
       kFuseSiluAndMul,
       kDenseSiluAndMul>;
 
-  static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
-    const auto ctx = build_quant_context<Trait, /*kMasked=*/false>(input, output_q, output_s);
+  static void
+  run(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s, double swiglu_limit) {
+    auto ctx = build_quant_context<Trait, /*kMasked=*/false>(input, output_q, output_s);
+    ctx.params.swiglu_limit = static_cast<float>(swiglu_limit);
     launch_flat_kernel<Trait, kUsePDL, /*kSortedRows=*/false>(ctx, ctx.params);
   }
 };
@@ -669,10 +699,19 @@ template <
     bool kRowMajor,
     bool kAligned,
     bool kFuseSiluAndMul,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kDenseSiluAndMul = false>
 struct PerTokenGroupQuantSortedKernel {
-  using Trait =
-      QuantTrait<InputType, QuantType, kGroupSize, kUe8m0, kPackedScale, kRowMajor, kAligned, kFuseSiluAndMul>;
+  using Trait = QuantTrait<
+      InputType,
+      QuantType,
+      kGroupSize,
+      kUe8m0,
+      kPackedScale,
+      kRowMajor,
+      kAligned,
+      kFuseSiluAndMul,
+      kDenseSiluAndMul>;
 
   /// \brief Flat quantization over the sorted, block-padded MoE layout.
   /// \param sorted_token_ids moe_align_block_size output; entries >= num_valid_tokens are padding.

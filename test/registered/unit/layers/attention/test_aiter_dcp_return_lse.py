@@ -43,7 +43,7 @@ def _dcp_mla_backend():
     backend.muse_extend_fly_gfx1250 = False
     backend.forward_metadata = SimpleNamespace(
         max_q_len=_TOKENS,
-        max_kv_len=_TOKENS,
+        batch_max_kv_len=_TOKENS,
         kv_indptr=None,
         kv_indices=None,
         qo_indptr=None,

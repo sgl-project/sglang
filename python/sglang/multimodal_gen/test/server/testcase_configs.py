@@ -34,8 +34,8 @@ from sglang.multimodal_gen.registry import (
     get_model_info,
     get_pipeline_config_classes,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.test.test_utils import (
     SGL_TEST_FILES_CI_DATA_REPO,
     SGL_TEST_FILES_CI_DATA_REVISION,
@@ -56,6 +56,7 @@ class ToleranceConfig:
     runtime_peak_vram: float = 0.02
     host_anon: float = 0.02
     load: float | None = None
+    profile_name: str = "pr_test"
 
     @classmethod
     def load_profile(cls, all_tolerances: dict, profile_name: str) -> ToleranceConfig:
@@ -68,9 +69,8 @@ class ToleranceConfig:
                 f"No tolerance profile found for '{profile_name}' and no default 'pr_test' profile exists."
             )
 
-        print(f"--- Performance Tolerance Profile: {actual_profile} ---")
-
         return cls(
+            profile_name=actual_profile,
             e2e=float(os.getenv("SGLANG_E2E_TOLERANCE", tol_data["e2e"])),
             denoise_stage=float(
                 os.getenv("SGLANG_STAGE_TIME_TOLERANCE", tol_data["denoise_stage"])
@@ -134,6 +134,8 @@ class ScenarioConfig:
     # rather than by the code under test. VRAM guards keep the profile
     # tolerance -- they are what such a case actually protects.
     timing_tolerance: float | None = None
+    # auto-placement can trade resident weights for faster requests on this GPU
+    min_free_vram_mb: dict[str, float] | None = None
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> ScenarioConfig:
@@ -141,6 +143,9 @@ class ScenarioConfig:
             value = cfg.get(name)
             return float(value) if value is not None else None
 
+        floors = cfg.get("min_free_vram_mb")
+        if isinstance(floors, (int, float)):
+            floors = dict.fromkeys(("load", "warmup", "serving"), float(floors))
         return cls(
             stages_ms=cfg["stages_ms"],
             denoise_step_ms={int(k): v for k, v in cfg["denoise_step_ms"].items()},
@@ -158,6 +163,7 @@ class ScenarioConfig:
             runtime_peak_host_anon_mb=optional_float("runtime_peak_host_anon_mb"),
             host_anon_tolerance=optional_float("host_anon_tolerance"),
             timing_tolerance=optional_float("timing_tolerance"),
+            min_free_vram_mb=floors,
         )
 
 
@@ -168,6 +174,7 @@ class BaselineConfig:
     scenarios: dict[str, ScenarioConfig]
     step_fractions: Sequence[float]
     tolerances: ToleranceConfig
+    runner_prefix: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> BaselineConfig:
@@ -177,6 +184,7 @@ class BaselineConfig:
 
         # runner pools with the same gpu can have different host-side latency
         runner_name = os.environ.get("RUNNER_NAME", "")
+        runner_prefix = None
         for prefix, overrides in data.get("runner_overrides", {}).items():
             if runner_name.startswith(prefix):
                 for name, metrics in overrides.items():
@@ -187,7 +195,7 @@ class BaselineConfig:
                             scenario[key] = {**scenario[key], **value}
                         else:
                             scenario[key] = value
-                print(f"--- Performance Runner Baseline: {prefix} ---")
+                runner_prefix = prefix
                 break
 
         # Get tolerance profile, defaulting to 'pr_test'
@@ -199,12 +207,14 @@ class BaselineConfig:
         scenarios = {
             name: ScenarioConfig.from_dict(cfg)
             for name, cfg in data["scenarios"].items()
+            if set(cfg) != {"estimated_full_test_time_s"}
         }
 
         return cls(
             scenarios=scenarios,
             step_fractions=tuple(data["sampling"]["step_fractions"]),
             tolerances=tolerances,
+            runner_prefix=runner_prefix,
         )
 
     def update(self, path: Path):
@@ -216,6 +226,7 @@ class BaselineConfig:
             {
                 name: ScenarioConfig.from_dict(cfg)
                 for name, cfg in data["scenarios"].items()
+                if set(cfg) != {"estimated_full_test_time_s"}
             }
         )
         return self
@@ -295,7 +306,7 @@ class DiffusionSamplingParams:
 
     # inputs and conditioning
     prompt: str | None = None  # text prompt for generation
-    image_path: Path | str | None = None  # input image/video for editing (Path or URL)
+    image_path: Path | str | list[Path | str] | None = None  # local paths or URLs
 
     # duration
     seconds: int = 1  # for video: duration in seconds
@@ -323,6 +334,7 @@ class DiffusionSamplingParams:
     # Additional request-level parameters (e.g. enable_teacache, enable_upscaling, …)
     # merged directly into the OpenAI extra_body dict.
     extras: dict = field(default_factory=dict)
+    expect_rgba_layers: bool = False
 
 
 @dataclass(frozen=True)
@@ -344,6 +356,7 @@ class DiffusionTestCase:
     run_models_api_check: bool = True
     expected_model_id: str | None = None
     run_t2v_input_reference_check: bool = True
+    min_input_first_frame_psnr: float | None = None
     run_lora_basic_api_check: bool = False
     run_lora_dynamic_load_check: bool = False
     run_lora_dynamic_switch_check: bool = False
@@ -355,6 +368,8 @@ class DiffusionTestCase:
     reference_quality: str | None = None
     # ... and must change once the server's LoRA adapter is deactivated
     run_lora_effect_check: bool = False
+    # Reason the case is skipped in CI test runs; None runs it.
+    disabled: str | None = None
 
     def lead_case(self) -> DiffusionTestCase:
         """The lead request as a case named "<id>_lead" (its golden's name)."""
@@ -626,6 +641,14 @@ class PerformanceSummary:
     avg_frame_time_ms: float | None = None
     denoising_stages: set[str] = field(default_factory=set)
     load_time_ms: float | None = None
+    min_free_vram_by_gpu_mb: dict[str, list[float]] = field(default_factory=dict)
+
+    @property
+    def min_free_vram_mb(self) -> dict[str, float]:
+        return {
+            phase: min(samples)
+            for phase, samples in self.min_free_vram_by_gpu_mb.items()
+        }
 
     @staticmethod
     def from_req_perf_record(
@@ -760,6 +783,9 @@ COSMOS3_NANO_CI_sampling_params = DiffusionSamplingParams(
         "num_inference_steps": 35,
         "seed": 0,
         "max_sequence_length": 128,
+        # Exercise the default lossless serving path (ragged batched CFG matches
+        # the golden at >46 dB PSNR / >0.9999 SSIM).
+        "quality": "lossless",
         "extra_args": {
             "guardrails": False,
             "use_resolution_template": False,
@@ -840,6 +866,7 @@ MULTI_FRAME_I2I_sampling_params = DiffusionSamplingParams(
     num_frames=4,
     direct_url_test=True,
     output_format="png",
+    expect_rgba_layers=True,
 )
 
 T2V_PROMPT = "A curious raccoon"
@@ -940,6 +967,18 @@ TI2V_sampling_params = DiffusionSamplingParams(
     direct_url_test=True,
 )
 
+# Wan I2V keeps the input image's aspect ratio inside the pixel budget: the square CI image
+# at the 640x384 budget of the T2V smoke comes back as 496x496.
+CONVROT_INT8_I2V_CI_sampling_params = DiffusionSamplingParams(
+    prompt=TI2V_sampling_params.prompt,
+    image_path=TI2V_sampling_params.image_path,
+    direct_url_test=True,
+    output_size="496x496",
+    num_frames=17,
+    # "exact" is the level the H100 baselines were measured at.
+    extras={"num_inference_steps": 12, "seed": 0, "quality": "exact"},
+)
+
 SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
     prompt=TI2V_sampling_params.prompt,
     image_path=TI2V_sampling_params.image_path,
@@ -947,6 +986,13 @@ SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
     output_size="384x640",
     num_frames=17,
     extras={"num_inference_steps": 12, "seed": 0, "guidance_scale": 4.5},
+)
+
+LINGBOT_VIDEO_TI2V_CI_sampling_params = replace(
+    LINGBOT_VIDEO_T2V_CI_sampling_params,
+    image_path="https://raw.githubusercontent.com/Robbyant/lingbot-video/dd5c231e793406c6a8893e9e4307008a9c2adfe4/assets/cases/ti2v/example_4/first_frame.png",
+    output_size="320x192",
+    direct_url_test=True,
 )
 
 LONGLIVE2_T2V_CI_sampling_params = replace(
@@ -1115,6 +1161,7 @@ MODELOPT_QWEN_IMAGE_EDIT_FP8_TRANSFORMER = (
     "lmsys/qwen-image-edit-modelopt-fp8-sglang-transformer"
 )
 MODELOPT_FLUX2_NVFP4_WEIGHTS = "black-forest-labs/FLUX.2-dev-NVFP4"
+MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL = "black-forest-labs/FLUX.2-klein-4b-nvfp4"
 MODELOPT_QWEN_IMAGE_2512_NVFP4_MODEL = "lmsys/qwen-image-2512-modelopt-nvfp4-sglang"
 MODELOPT_WAN22_NVFP4_MODEL = "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4"
 MODELOPT_NVFP4_B200_ENV_VARS = {}
@@ -1127,6 +1174,7 @@ PERF_BASELINE_FILE_BY_PLATFORM = {
     "b200": "b200.json",
     "5090": "5090.json",
     "xpu_b60": "xpu_b60.json",
+    "xpu_b70": "xpu_b70.json",
 }
 PERF_BASELINE_PLATFORM_ALIASES = {
     "sm90": "h100",
@@ -1140,6 +1188,10 @@ PERF_BASELINE_PLATFORM_ALIASES = {
     "5090": "5090",
     "xpu": "xpu_b60",
     "bmg": "xpu_b60",
+    "b60": "xpu_b60",
+    "xpub60": "xpu_b60",
+    "b70": "xpu_b70",
+    "xpub70": "xpu_b70",
 }
 
 
@@ -1155,12 +1207,24 @@ def _normalize_perf_baseline_platform(platform: str) -> str:
     return PERF_BASELINE_PLATFORM_ALIASES[normalized]
 
 
+def _xpu_perf_baseline_platform(device_name: str, total_bytes: int) -> str:
+    # CI pools mix Arc Pro B60 (24 GiB) and B70 (32 GiB) under one runner label;
+    # memory is the fallback when the driver reports a generic device name.
+    name = device_name.upper()
+    if "B70" in name or ("B60" not in name and total_bytes > 28 * 1024**3):
+        return "xpu_b70"
+    return "xpu_b60"
+
+
 def get_perf_baseline_platform() -> str:
     override = os.getenv(PERF_BASELINE_PLATFORM_ENV)
     if override:
         return _normalize_perf_baseline_platform(override)
     if current_platform.is_xpu():
-        return "xpu_b60"
+        return _xpu_perf_baseline_platform(
+            current_platform.get_device_name(),
+            current_platform.get_device_total_memory(),
+        )
     if current_platform.is_sm120():
         return "5090"
     if current_platform.is_blackwell():
@@ -1195,6 +1259,8 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
+    min_input_first_frame_psnr: float | None = None,
+    disabled: str | None = None,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
         case_id,
@@ -1208,6 +1274,8 @@ def _make_modelopt_ci_case(
         run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
+        min_input_first_frame_psnr=min_input_first_frame_psnr,
+        disabled=disabled,
     )
 
 

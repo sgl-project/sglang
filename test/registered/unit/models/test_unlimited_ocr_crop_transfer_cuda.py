@@ -8,16 +8,17 @@ from sglang.srt.environ import envs
 from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
     UnlimitedOcrCropTransfer,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class UnlimitedOcrCropTransferCudaTest(CustomTestCase):
     def test_repeated_pinned_reuse_preserves_bytes(self):
         # Prefetch off: every batch goes through the pinned staging slots.
-        with envs.SGLANG_ENABLE_UOCR_CROP_PREFETCH.override(False):
+        with envs.SGLANG_UOCR_CROP_PREFETCH_MAX_MB.override(0):
             transfer = UnlimitedOcrCropTransfer(model_dtype=torch.bfloat16)
         self.addCleanup(transfer.close)
         sources = [
