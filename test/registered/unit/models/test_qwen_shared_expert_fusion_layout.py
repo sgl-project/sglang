@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from transformers import Qwen2MoeConfig
+
 from sglang.srt.configs.qwen3_5 import Qwen3_5MoeConfig
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.layers.moe.utils import (
@@ -34,7 +36,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from transformers import Qwen2MoeConfig
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -198,11 +199,33 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
                 with self.subTest(router_dtype=router_dtype):
                     config = _qwen3_5_config(shared_intermediate_size=0)
                     config.text_config.router_dtype = router_dtype
-                    _, block, _ = self._build(
-                        Qwen3_5MoeForConditionalGeneration,
-                        config,
-                        _qwen3_5_block,
-                        block_config=config.text_config,
+                    bind_runner_backend = qwen2_moe.TopK.bind_runner_backend
+
+                    def bind_bypassed(topk, *args, **kwargs):
+                        bind_runner_backend(topk, *args, **kwargs)
+                        topk.topk_config.output_format = (
+                            qwen2_moe.TopKOutputFormat.BYPASSED
+                        )
+
+                    with patch.object(
+                        qwen2_moe.TopK,
+                        "bind_runner_backend",
+                        autospec=True,
+                        side_effect=bind_bypassed,
+                    ):
+                        _, block, _ = self._build(
+                            Qwen3_5MoeForConditionalGeneration,
+                            config,
+                            _qwen3_5_block,
+                            block_config=config.text_config,
+                        )
+                    expected_format = (
+                        qwen2_moe.TopKOutputFormat.STANDARD
+                        if router_dtype == "fp32"
+                        else qwen2_moe.TopKOutputFormat.BYPASSED
+                    )
+                    self.assertEqual(
+                        block.topk.topk_config.output_format, expected_format
                     )
                     block.gate.weight_loader(block.gate.weight, weight)
                     self.assertEqual(block.gate.weight.dtype, expected.dtype)

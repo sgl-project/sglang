@@ -465,6 +465,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if router_dtype not in (None, "fp32"):
             raise ValueError("Qwen3.5 MoE router_dtype must be None or 'fp32'")
         self.router_dtype = torch.float32 if router_dtype == "fp32" else None
+        if self.router_dtype is not None:
+            # Keep precision-sensitive routing in SGLang's TopK implementation;
+            # the fused TRT-LLM FP8 path downcasts non-DeepSeek logits to BF16.
+            self.topk.topk_config.output_format = TopKOutputFormat.STANDARD
         self.gate = router_cls(
             config.hidden_size,
             config.num_experts,
@@ -791,7 +795,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     @property
     def supports_deferred_finalize(self) -> bool:
         return bool(
-            self.experts.supports_deferred_finalize and self.shared_expert is not None
+            self.router_dtype is None
+            and self.experts.supports_deferred_finalize
+            and self.shared_expert is not None
         )
 
     def _forward_router_experts(
