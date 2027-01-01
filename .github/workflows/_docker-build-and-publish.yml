@@ -115,6 +115,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-sources.outputs.sglang_commit }}
+          persist-credentials: false  # .git is in the docker build context
 
       - name: Compute Docker build metadata args
         run: |
@@ -207,6 +208,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-sources.outputs.sglang_commit }}
+          persist-credentials: false  # .git is in the docker build context
 
       - name: Compute Docker build metadata args
         run: |

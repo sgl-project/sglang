@@ -146,6 +146,7 @@ jobs:
           # PRs (including fork PRs) resolve via refs/pull/<N>/head on upstream.
           # Otherwise fall back to the branch name on sgl-project/sglang.
           ref: ${{ inputs.pr_number && format('refs/pull/{0}/head', inputs.pr_number) || inputs.sglang_branch }}
+          persist-credentials: false  # .git is in the docker build context
 
       - name: Verify checkout
         env:
