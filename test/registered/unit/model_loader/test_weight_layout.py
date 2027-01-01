@@ -5,8 +5,10 @@ The layouts of real models are compared with ``load_weights`` in ``unit/models``
 """
 
 import itertools
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -22,6 +24,9 @@ from sglang.srt.model_loader.weight_layout import (
     ModelLayout,
     Shards,
     get_weight_layout,
+)
+from sglang.srt.model_loader.weight_layout import plan as plan_module
+from sglang.srt.model_loader.weight_layout import (
     weight_hook,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -226,6 +231,35 @@ class TestWeightLayout(CustomTestCase):
         del weights["blocks.1.bottom"]
         with self.assertRaisesRegex(RuntimeError, "blocks.1.bottom"):
             plan.load(weights.items())
+
+    def test_the_reader_waits_for_steps_that_hold_tensors(self):
+        model = _Model()
+        started, go_on, taken = threading.Event(), threading.Event(), []
+
+        def store_slowly(param, loaded):
+            started.set()
+            go_on.wait()
+            param.copy_(loaded)
+
+        def read():
+            weights = _checkpoint()
+            for name in sorted(weights, key="norm.weight".__ne__):
+                taken.append(name)
+                yield name, weights[name]
+
+        model.norm.weight.weight_loader = store_slowly
+        plan = _plan(model, _checkpoint())
+        with patch.object(plan_module, "_MAX_WAITING", 1):
+            loading = threading.Thread(target=plan.load, args=(read(),))
+            loading.start()
+            try:
+                self.assertTrue(started.wait(timeout=10))
+                loading.join(timeout=0.2)
+                self.assertLess(len(taken), len(_checkpoint()))
+            finally:
+                go_on.set()
+                loading.join()
+        torch.testing.assert_close(model.norm.weight, torch.tensor([1.0, 2.0]))
 
     def test_applies_only_to_its_own_class_and_config(self):
         class Subclass(_Model):

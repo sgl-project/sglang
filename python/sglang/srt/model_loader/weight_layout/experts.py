@@ -141,6 +141,8 @@ class Experts(_ExpertSource):
                 ),
                 checks=[as_fp4] if converted else as_built,
                 skip="" if slots[i] else "belong to experts of other ranks",
+                # w1 and w3 share one input scale, and FusedMoE refuses two that differ.
+                alone=field == "input_scale",
             )
 
     def __repr__(self):

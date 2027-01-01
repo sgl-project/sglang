@@ -134,8 +134,10 @@ class WeightLayoutTestCase(CustomTestCase):
         def build_poisoned(*args, **kwargs):
             # A parameter that a loader forgets must not pass as uninitialized memory.
             model = build(*args, **kwargs)
-            for param in model.parameters():
-                param.data.fill_(-7)
+            for name, param in model.named_parameters():
+                # FusedMoE compares an input scale with the 1 that it starts with.
+                if not name.endswith("input_scale"):
+                    param.data.fill_(-7)
             if isinstance(model, loader.SplitPostLoad):
                 model.bind_runtime = partial(self._bind, model, model.bind_runtime)
             return model

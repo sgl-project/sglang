@@ -415,6 +415,16 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
             self.assert_refused(
                 DeepseekV4ForCausalLM, config, fewer, "1 slots get no w1"
             )
+        # Not fused, the shared expert is a linear layer, which pads a scale that is short.
+        with _server(rank=1, size=2):
+            config = ModelConfig(str(self.path), dtype="bfloat16")
+            short_scale = {**weights, scale: weights[scale][:1]}
+            self.assert_refused(
+                DeepseekV4ForCausalLM,
+                config,
+                short_scale,
+                r"weight_scale_inv: \(1, 4\) is not \(2, 4\)",
+            )
         # A paged expert without a slot looks like one of another rank.
         paged = SimpleNamespace(moe=SimpleNamespace(enable_paged_experts=True))
         with _server(), patch.object(experts, "get_exec", return_value=paged):

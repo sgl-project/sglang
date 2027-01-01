@@ -22,6 +22,7 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.parameter import BlockQuantScaleParameter
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 
 _FLOATS = (torch.float64, torch.float32, torch.float16, torch.bfloat16)
@@ -45,6 +46,9 @@ class LoadStep(msgspec.Struct, frozen=True, eq=False):
     via: str = ""
     # Why this rank leaves the inputs unread, if it does.
     skip: str = ""
+    # The loader compares the value with what another step stored, so this step runs
+    # beside no other.
+    alone: bool = False
 
     def validate(self, headers: Mapping[str, torch.Tensor]) -> None:
         """Raise ``Mismatch`` if ``run`` would go wrong. Needs only meta tensors."""
@@ -146,14 +150,17 @@ def shard_sizes(layer: nn.Module) -> dict[Any, int]:
 
 
 def _check_linear(param: ModelParam, shard: Any, value: torch.Tensor) -> None:
-    """Refuse a weight or a bias that has not the shape of its linear layer on all ranks.
+    """Refuse a weight, a bias or a block scale that has not the shape of its linear
+    layer on all ranks.
 
     The loader of a layer that is split over ranks takes this rank's channels. It fills
     missing ones with zeros, and leaves out those that are too many. A wrong size in
     another dimension stops it, but only after the weights were read.
     """
     layer, tensor = param.module, param.tensor
-    if param.path.rpartition(".")[2] not in ("weight", "bias"):
+    # A block scale has one value for each block of the weight.
+    scale = isinstance(tensor, BlockQuantScaleParameter)
+    if param.path.rpartition(".")[2] not in ("weight", "bias") and not scale:
         return
     if getattr(layer, "use_presharded_weights", False):
         return
@@ -171,9 +178,12 @@ def _check_linear(param: ModelParam, shard: Any, value: torch.Tensor) -> None:
             return
     else:
         return
-    expected = list(tensor.shape)
+    expected = list(layer.weight.shape if scale else tensor.shape)
     if split is not None:
         expected[split] = size
+    if scale:
+        blocks = layer._scale_block_size()
+        expected = [-(-n // block) for n, block in zip(expected, blocks)]
     if list(value.shape) != expected:
         raise Mismatch(
             f"{tuple(value.shape)} is not {tuple(expected)}, its shape on all ranks"

@@ -26,6 +26,8 @@ from sglang.srt.model_loader.weight_layout.steps import LoadStep, Mismatch, Mode
 from sglang.srt.model_loader.weight_layout.table import LayoutTable
 
 _MAX_LISTED = 20
+# Steps that may wait for a worker, each with the tensors it read.
+_MAX_WAITING = 64
 _OTHER_STAGE = "belong to other pipeline stages"
 
 
@@ -171,16 +173,22 @@ class LoadPlan:
         A tensor must stay valid after the iterator moves on.
         """
         futures: list[concurrent.futures.Future] = []
+        done = 0
         with concurrent.futures.ThreadPoolExecutor() as executor:
             for step, tensors in self._ready(weights):
                 maybe_executor_submit(
                     executor=executor,
                     futures=futures,
-                    use_async=all(map(should_async_load, tensors.values())),
+                    use_async=not step.alone
+                    and all(map(should_async_load, tensors.values())),
                     func=step.run,
                     func_args=(tensors,),
                 )
-            for future in concurrent.futures.as_completed(futures):
+                # A step that waits keeps its tensors, so the reader must not run ahead.
+                while len(futures) - done > _MAX_WAITING:
+                    futures[done].result()
+                    done += 1
+            for future in futures[done:]:
                 future.result()
 
     def _ready(
