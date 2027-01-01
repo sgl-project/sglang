@@ -132,6 +132,11 @@ export const config = {
     a3:     "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B050",
   },
 
+  // The pinned ROCm v0.5.22/23 images still scale explicit fractions without this opt-in.
+  dockerRunCommand: (s) => ["mi300x", "mi350x", "mi355x"].includes(s.hw)
+    ? "env SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1 sglang serve"
+    : "sglang serve",
+
   // Per-hardware notes shown above a multi-node command. Every multi-node recipe
   // here crosses IB (only GB300 has rack-scale NVLink and needs no manual NIC
   // config); without a pinned socket interface and HCA list, RCCL/GLOO can pick a

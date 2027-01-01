@@ -58,7 +58,7 @@ IMAGE_PATH = Path(__file__).resolve().parents[4] / "examples/assets/example_imag
 TP_SIZE = int(os.environ.get("QWEN38_FLASH_NEXT_FP8_TP_SIZE", "1"))
 EP_SIZE = int(os.environ.get("QWEN38_FLASH_NEXT_FP8_EP_SIZE", "1"))
 MEM_FRACTION_STATIC = os.environ.get(
-    "QWEN38_FLASH_NEXT_FP8_MEM_FRACTION_STATIC", "0.95"
+    "QWEN38_FLASH_NEXT_FP8_MEM_FRACTION_STATIC", "0.8075"
 )
 
 if TP_SIZE % EP_SIZE != 0:
