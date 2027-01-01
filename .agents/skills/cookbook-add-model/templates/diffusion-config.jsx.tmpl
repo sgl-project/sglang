@@ -164,9 +164,12 @@ export const config = {
 
   modelNames: { default: "__MODEL_ID__" },
   placeholders: {
-    HOST_IP: { target: "command", label: "Bind host", default: "127.0.0.1" },
+    // Keep 0.0.0.0 when Docker port-mapping (-p) is offered so host curl reaches
+    // the container; shell-only configs (runModes: ["python"]) can default to
+    // 127.0.0.1 so _deployment.jsx omits --host at CLI default.
+    HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },
     PORT: { target: "command", label: "Bind port", default: "30000" },
-    CURL_HOST: { target: "curl", label: "Server host", default: "127.0.0.1" },
+    CURL_HOST: { target: "curl", label: "Server host", default: "localhost" },
     CURL_PORT: { target: "curl", label: "Server port", default: "30000" },
   },
   curl: (s) => `curl -sS -X POST http://{{CURL_HOST}}:{{CURL_PORT}}/__REQUEST_PATH__ \\

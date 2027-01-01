@@ -89,19 +89,26 @@ Every command rendered by a diffusion `commandBuilder` must be directly runnable
 - **Strictly omit CLI, platform, and model default-equal flags**: verify every emitted flag against
   `python/sglang/multimodal_gen/runtime/server_args/server_args.py`, `auto_tune.py`, `cli/serve.py`,
   and the model's `pipeline_config` before emitting it. Never emit:
-  - `--host 127.0.0.1` or `--port 30000` (keep `--host {{HOST_IP}}` / `--port {{PORT}}` in `flags`
-    when the `Env` modal exposes bind host/port; `_deployment.jsx` omits them automatically at
-    defaults `127.0.0.1` / `30000` and re-emits them when the user overrides `Env`);
+  - `--host 127.0.0.1` or `--port 30000` on native shell commands (keep `--host {{HOST_IP}}` /
+    `--port {{PORT}}` in `flags` when the `Env` modal exposes bind host/port; `_deployment.jsx`
+    omits them automatically at defaults `127.0.0.1` / `30000` on shell and re-emits them when the
+    user overrides `Env`). For Docker commands using `-p` bridge port mapping, keep `--host 0.0.0.0`
+    so host requests reach the container (`HOST_IP.default: "0.0.0.0"` in Docker-capable configs;
+    `_deployment.jsx` also rewrites loopback `127.0.0.1` to `0.0.0.0` on bridge-mapped Docker);
   - `--num-gpus 1`, `--tp-size 1`, `--ulysses-degree 1`, `--ring-degree 1`, `--sp-degree 1`,
-    `--kv-gather-degree 1` (only emit each flag when its value is `> 1`);
+    `--kv-gather-degree 1` (only emit each flag when its value is `> 1`, except `--sp-degree 1`
+    when `num_gpus > tp_size` and omitting it would let `_resolve_cfg_and_sp_degrees` auto-enable
+    CFG splitting);
   - `--performance-mode auto`, `--warmup-mode server` (default for `sglang serve`),
     `--encoder-parallel auto`, `--backend sglang` (for native registered models);
   - `--use-fsdp-inference false` unless `auto_tune.py` / `fsdp_auto_min_available_memory_gb`
     auto-enables FSDP on that topology and the recipe intentionally disables it;
   - `--attention-backend <backend>` when the platform or model already picks that exact backend by
-    default (e.g. `aiter` on ROCm via `server_args.py`, `fa` on Hopper, `torch_sdpa` on SM120 GeForce);
-    keep explicit `--attention-backend` only when overriding the platform/model default (such as
-    overriding `dynamic_cudnn_sdpa` on Blackwell or RTX PRO 6000);
+    default (e.g. `aiter` on non-Ring ROCm via `server_args.py`, `fa` on Hopper, `torch_sdpa` on
+    SM120 GeForce); keep explicit `--attention-backend` when overriding the platform/model default
+    (such as overriding `dynamic_cudnn_sdpa` on Blackwell or RTX PRO 6000, or passing
+    `--attention-backend aiter` on ROCm when `--ring-degree > 1`, where `_adjust_attention_backend`
+    otherwise forces `fa` before applying the ROCm default);
   - `--enable-torch-compile false` unless the model enables `speed_mode_enable_torch_compile_by_default`
     in `--performance-mode speed`.
 - **No duplicate comment hints**: do not emit `# ...` hint lines inside the command block when the

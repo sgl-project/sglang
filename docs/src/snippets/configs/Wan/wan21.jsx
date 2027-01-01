@@ -20,7 +20,8 @@ export const config = (() => {
         sp = !small && fast ? 4 : 1;
         gpus = fast ? 8 : s.hw === "a3" ? 2 : 4;
         if (tp > 1) flags.push("--tp-size " + tp);
-        if (sp > 1) flags.push("--sp-degree " + sp);
+        // Keep --sp-degree 1 when num_gpus > tp_size so ServerArgs does not auto-enable CFG splitting.
+        if (sp > 1 || gpus > tp) flags.push("--sp-degree " + sp);
         if (gpus > 1) flags.push("--num-gpus " + gpus);
       }
       if (fast) flags.push("--attention-backend laser_attn");

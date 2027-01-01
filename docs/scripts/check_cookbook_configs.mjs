@@ -23,6 +23,10 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DIFFUSION_DEFAULT_FLAG_SKIP,
+  findRedundantDiffusionFlags,
+} from "./diffusion_default_flags.mjs";
 
 const SNIPPETS = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "snippets");
 const CONFIGS = join(SNIPPETS, "configs");
@@ -30,24 +34,6 @@ const DIFFUSION_COOKBOOK = join(SNIPPETS, "..", "..", "cookbook", "diffusion");
 const COOKBOOK_MODEL_TEMPLATE = join(
   SNIPPETS, "..", "..", "..", ".claude", "skills", "cookbook-add-model",
   "templates", "config.jsx.tmpl");
-const DIFFUSION_DEFAULT_FLAG_PATTERNS = [
-  /^--host(?:=|\s+)127\.0\.0\.1$/,
-  /^--port(?:=|\s+)30000$/,
-  /^--num-gpus(?:=|\s+)1$/,
-  /^--tp-size(?:=|\s+)1$/,
-  /^--ulysses-degree(?:=|\s+)1$/,
-  /^--ring-degree(?:=|\s+)1$/,
-  /^--sp-degree(?:=|\s+)1$/,
-  /^--kv-gather-degree(?:=|\s+)1$/,
-  /^--performance-mode(?:=|\s+)auto$/,
-  /^--warmup-mode(?:=|\s+)server$/,
-  /^--encoder-parallel(?:=|\s+)auto$/,
-  /^--backend(?:=|\s+)sglang$/,
-];
-// Config updated in a parallel PR; remove once it lands.
-const DIFFUSION_DEFAULT_FLAG_SKIP = new Set([
-  "snippets/configs/SandAI/magi-2-base.jsx",
-]);
 const LEGACY_DIMS = ["variants", "quantizations", "strategies", "nodesOptions"];
 
 const failures = [];
@@ -290,13 +276,8 @@ for (const path of walk(CONFIGS)) {
       const duplicate = families.find((family, index) => families.indexOf(family) !== index);
       if (duplicate) fail(where, `${label} emits duplicate flag family ${duplicate}`);
       if (!DIFFUSION_DEFAULT_FLAG_SKIP.has(where)) {
-        for (const flag of flags) {
-          for (const part of flag.split(/\s*\\\n\s*/)) {
-            const trimmed = part.trim();
-            if (DIFFUSION_DEFAULT_FLAG_PATTERNS.some((rx) => rx.test(trimmed))) {
-              fail(where, `${label} emits redundant CLI default flag "${trimmed}"`);
-            }
-          }
+        for (const redundant of findRedundantDiffusionFlags(flags, { hw: selection.hw })) {
+          fail(where, `${label} emits redundant CLI default flag "${redundant}"`);
         }
       }
       return resolved;
