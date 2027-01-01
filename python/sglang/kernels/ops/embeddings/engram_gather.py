@@ -220,11 +220,17 @@ def _gather_kernel() -> triton.JITFunction:
     return _engram_gather_kernel
 
 
-def _gather_rows_per_program() -> int:
-    """Rows per program of the local gather: 16 on SM103 and SM107, where one row
-    per program is bound by its chain of dependent loads; 1 on GPUs not measured."""
+def _gather_config(dim: int, mxfp4: bool) -> tuple[int, int]:
+    """Return rows per program and warps per program for the local gather."""
     cuda = current_arch().cuda
-    return 16 if cuda is not None and cuda.capability in ((10, 3), (10, 7)) else 1
+    if cuda is not None:
+        # Overlap dependent loads from different rows on SM103 and SM107.
+        if cuda.capability in ((10, 3), (10, 7)):
+            return 16, 4
+        # Two warps suffice for a single narrow FP8 row on SM100.
+        if cuda.capability == (10, 0) and not mxfp4 and dim <= 256:
+            return 1, 2
+    return 1, 4
 
 
 def engram_gather(
@@ -263,7 +269,7 @@ def engram_gather(
         dst = None
         if sort_ids:
             ids, dst = torch.sort(ids)
-        rows = _gather_rows_per_program()
+        rows, num_warps = _gather_config(dim, mxfp4)
         _gather_kernel()[(triton.cdiv(n, rows),)](
             weight_ptr,
             scale_ptr,
@@ -279,6 +285,7 @@ def engram_gather(
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,
+            num_warps=num_warps,
         )
     return out
 
