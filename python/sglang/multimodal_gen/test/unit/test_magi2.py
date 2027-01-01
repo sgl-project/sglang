@@ -1270,13 +1270,21 @@ class _AudioVae(_M):
 
 
 def _validate_args(**overrides):
+    num_gpus = overrides.get("num_gpus", 4)
+    dp_size = overrides.get("dp_size", 1)
+    tp_size = overrides.get("tp_size", 1)
+    ring_degree = overrides.get("ring_degree", 1)
+    sp_degree = overrides.get("sp_degree", max(1, num_gpus // (dp_size * tp_size)))
     args = dict(
         enable_cfg_parallel=False,
         attention_backend=None,
-        dp_size=1,
-        tp_size=1,
-        ring_degree=1,
-        num_gpus=4,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        sp_degree=sp_degree,
+        ulysses_degree=sp_degree // ring_degree if ring_degree == 1 else 1,
+        ring_degree=ring_degree,
+        kv_gather_degree=1,
+        num_gpus=num_gpus,
         layerwise_offload_components=None,
         explicit_residency_mode=lambda component: None,
     )
