@@ -4,6 +4,7 @@
 
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/vec.cuh>
 
 #include <cstdint>
 #include <limits>
@@ -68,6 +69,71 @@ __global__ void reduce(
   }
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+template <
+    typename scalar_t,
+    typename weight_t,
+    typename index_t,
+    int64_t kTopK,
+    int kVecThreads,
+    bool kCastWeightsToInputDType>
+__global__ void __launch_bounds__(kVecThreads) reduce_v16(
+    const scalar_t* __restrict__ inputs,
+    scalar_t* __restrict__ output,
+    const index_t* __restrict__ permutation,
+    const weight_t* __restrict__ weights,
+    int64_t width,
+    int64_t rows,
+    int64_t input_stride,
+    int64_t output_stride,
+    int64_t weight_stride0,
+    int64_t weight_stride1) {
+  constexpr int kVec = 16;  // 16 x 2B = 32B (LDG.E.256 / STG.E.256)
+  using VecT = device::AlignedVector<scalar_t, kVec>;
+
+  const int64_t token = blockIdx.x;
+  const int64_t col = (static_cast<int64_t>(blockIdx.y) * kVecThreads + threadIdx.x) * kVec;
+  if (col >= width) return;
+
+  float totals[kVec];
+#pragma unroll
+  for (int i = 0; i < kVec; ++i) {
+    totals[i] = 0.0f;
+  }
+
+  for (int64_t slot = 0; slot < kTopK; ++slot) {
+    const int64_t row = permutation[token * kTopK + slot];
+    const bool active = row >= 0 && row < rows;
+    if (active) {
+      float factor = device::cast<float>(weights[token * weight_stride0 + slot * weight_stride1]);
+      if constexpr (kCastWeightsToInputDType && !std::is_same_v<scalar_t, weight_t>) {
+        // Match scores.to(inputs.dtype) before the FP32 slot-order FMA.
+        factor = device::cast<float>(device::cast<scalar_t>(factor));
+      }
+      VecT vec;
+      vec.load(inputs + row * input_stride + col);
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        totals[i] = accumulate(device::cast<float>(vec[i]), factor, totals[i]);
+      }
+    } else {
+      // Preserve slot-order FMA semantics (including +0 * +0 for -0.0 totals).
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        totals[i] = accumulate(0.0f, 0.0f, totals[i]);
+      }
+    }
+  }
+
+  VecT out_vec;
+#pragma unroll
+  for (int i = 0; i < kVec; ++i) {
+    out_vec[i] = device::cast<scalar_t>(totals[i]);
+  }
+  out_vec.store(output + token * output_stride + col);
+}
+#endif
+
 }  // namespace shuffle_weighted_sum
 
 /// \brief Reduce mapped rows in slot order without reading inactive payloads/scores.
@@ -121,6 +187,38 @@ void shuffle_weighted_sum_cuda(
   device.verify(permutation.device());
   CHECK_HOST(permutation.is_contiguous() && permutation.numel() == weights.numel());
   if (tokens.unwrap() == 0 || width.unwrap() == 0) return;
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  {
+    constexpr int kVec = 16;
+    constexpr int kVecThreads = 64;
+    constexpr int64_t kVecTile = static_cast<int64_t>(kVecThreads) * kVec;
+    const int64_t vec_tiles = div_ceil(width.unwrap(), kVecTile);
+    const bool use_v16 = (width.unwrap() >= 512) && (width.unwrap() % kVec == 0) &&
+                         (input_stride.unwrap() % kVec == 0) && (output_stride.unwrap() % kVec == 0) &&
+                         (reinterpret_cast<uintptr_t>(inputs.data_ptr()) % 32u == 0u) &&
+                         (reinterpret_cast<uintptr_t>(output.data_ptr()) % 32u == 0u) &&
+                         (tokens.unwrap() <= std::numeric_limits<int32_t>::max()) && (vec_tiles <= 65535) &&
+                         (tokens.unwrap() * vec_tiles >= 512);
+    if (use_v16) {
+      LaunchKernel(
+          dim3(static_cast<uint32_t>(tokens.unwrap()), static_cast<uint32_t>(vec_tiles)), kVecThreads, device.unwrap())(
+          shuffle_weighted_sum::reduce_v16<scalar_t, weight_t, index_t, kTopK, kVecThreads, kCastWeightsToInputDType>,
+          static_cast<const scalar_t*>(inputs.data_ptr()),
+          static_cast<scalar_t*>(output.data_ptr()),
+          static_cast<const index_t*>(permutation.data_ptr()),
+          static_cast<const weight_t*>(weights.data_ptr()),
+          width.unwrap(),
+          rows.unwrap(),
+          input_stride.unwrap(),
+          output_stride.unwrap(),
+          weight_stride0.unwrap(),
+          weight_stride1.unwrap());
+      return;
+    }
+  }
+#endif
+
   constexpr int64_t kTile = kThreads * 2;
   const int64_t tiles = div_ceil(width.unwrap(), kTile);
   // These are the same x/y grid limits as the Triton fallback.
