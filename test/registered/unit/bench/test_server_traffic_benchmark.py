@@ -141,6 +141,22 @@ class TestServerTrafficTraceTimestamps(_BenchmarkRunTestCase):
         )
 
 
+class TestServerTrafficGoodput(_BenchmarkRunTestCase):
+    def test_uses_strictest_slo_per_metric(self):
+        """Reordering repeated SLOs must not change the effective latency limit."""
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+        expected_slos = {"ttft": 50.5, "e2el": 200.0}
+        cases = (
+            [("ttft", 50.5), ("e2el", 200.0), ("ttft", 100.0)],
+            [("ttft", 100.0), ("e2el", 200.0), ("ttft", 50.5)],
+            expected_slos.copy(),
+        )
+        for slos in cases:
+            with self.subTest(slos=slos):
+                result = self._run([row], backend="vllm-chat", goodput=slos)
+                self.assertEqual(result["goodput_slos_ms"], expected_slos)
+
+
 class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
     def test_ci_flag_is_read_as_the_declared_boolean(self):
         """In CI an sglang backend's cache is flushed before the measured run;
