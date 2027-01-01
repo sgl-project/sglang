@@ -27,8 +27,8 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput, TopKOutputChecker
 from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
+    has_per_rank_fused_shared_slots,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
-    uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.device import get_device, is_hip
@@ -175,7 +175,7 @@ class StandardDispatcher(BaseDispatcher):
         device = get_device()
         routed = self.num_local_routed_experts
         mapping = torch.full((self.num_experts,), -1, dtype=torch.int32, device=device)
-        if self.num_local_shared_experts > 0 and uses_per_rank_fused_shared_slots():
+        if has_per_rank_fused_shared_slots(self.num_local_shared_experts):
             # Same per-rank predicate as FusedMoE's expert-count sizing
             # (layer.py): when the layer sizes per-rank shared slots, the
             # router emits rank-major ids r*(L+S)+j with the shared expert
