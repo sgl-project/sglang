@@ -1316,6 +1316,69 @@ class ToolArgCoercionTest(unittest.TestCase):
         parsed = parse_response(raw_text, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools)
         self.assertEqual(_first_tool_args(parsed), {"label": 123})
 
+    def test_non_finite_numbers_keep_xml_container_args_as_text(self):
+        """Tool arguments must serialize as strict JSON, so array/object values
+        containing NaN, Infinity or an overflowing float stay raw text."""
+        tools = _set_alarm_tools(
+            vals={"type": "array"},
+            obj={"type": "object"},
+            union={"type": ["string", "array"]},
+        )
+        model_out = (
+            "<tool_call>\n<function=set_alarm>\n"
+            "<parameter=vals>\n[NaN, 1e999]\n</parameter>\n"
+            '<parameter=obj>\n{"x": Infinity}\n</parameter>\n'
+            "<parameter=union>\n[NaN]\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        arguments = _first_tool_args(parse_response(model_out, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools))
+        self.assertEqual(
+            arguments,
+            {"vals": "[NaN, 1e999]", "obj": '{"x": Infinity}', "union": "[NaN]"},
+        )
+        json.dumps(arguments, allow_nan=False)
+        finite = (
+            "<tool_call>\n<function=set_alarm>\n"
+            "<parameter=vals>\n[1, 2]\n</parameter>\n"
+            '<parameter=obj>\n{"x": 1.5}\n</parameter>\n'
+            "</function>\n</tool_call>"
+        )
+        self.assertEqual(
+            _first_tool_args(parse_response(finite, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=tools)),
+            {"vals": [1, 2], "obj": {"x": 1.5}},
+        )
+
+    def test_non_finite_numbers_make_json_tool_body_malformed(self):
+        """A JSON tool-call body containing NaN, Infinity or an overflowing
+        float is malformed instead of producing non-serializable arguments."""
+        template = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<assistant>",
+            "fields": {
+                "tool_calls": {
+                    "open_pattern": r"<call:(?P<name>\w+)>",
+                    "close": "</call>",
+                    "repeats": True,
+                    "content": "json",
+                    "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}},
+                },
+            },
+        }
+        for body in ('{"x": NaN}', '{"x": Infinity}', '{"vals": [1e999]}', '{"vals": {"x": -Infinity}}'):
+            with self.subTest(body=body):
+                with self.assertRaisesRegex(ValueError, "non-finite number"):
+                    parse_response(f"<call:set_alarm>{body}</call>", template, prefix="")
+                stream = ResponseParser(template, prefix="")
+                events = stream.feed(f"<call:set_alarm>{body}</call>")
+                self.assertEqual(events[-1]["type"], "region_malformed")
+                self.assertIsInstance(events[-1]["error"], ValueError)
+        self.assertEqual(
+            parse_response('<call:set_alarm>{"x": 1.5}</call>', template, prefix="")["tool_calls"][0]["function"][
+                "arguments"
+            ],
+            {"x": 1.5},
+        )
+
 
 _CALL_TRANSFORM = {"type": "function", "function": {"name": "{name}", "arguments": "{content}"}}
 _JSON_BODY_TEMPLATE = {
