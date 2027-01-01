@@ -487,7 +487,10 @@ def _ll_build(tp_group, device):
     import torch.distributed as dist
     import torch.distributed._symmetric_memory as symm_mem
 
+    from sglang.srt.utils.cuda_vmm_utils import all_ranks_ok
+
     world = tp_group.world_size
+    hdl = None
     try:
         with torch.inference_mode(False), torch.no_grad():
             buf = symm_mem.empty(
@@ -498,9 +501,16 @@ def _ll_build(tp_group, device):
         hdl = symm_mem.rendezvous(buf, group=tp_group.device_group)
     except Exception as e:
         logger.warning("Sharded verify LL setup failed; trying other exchanges: %s", e)
-        return False
-    if hdl.multicast_ptr == 0:
+    if hdl is not None and hdl.multicast_ptr == 0:
         logger.warning("Sharded verify LL exchange has no multicast mapping")
+    # A rank-local failure must disable LL on every rank: one rank returning
+    # early while peers enter the barrier below deadlocks the TP group.
+    ok = hdl is not None and hdl.multicast_ptr != 0
+    if not all_ranks_ok(tp_group.cpu_group, ok):
+        if ok:
+            logger.warning(
+                "Sharded verify LL setup failed on a peer rank; trying other exchanges"
+            )
         return False
     buf.zero_()
     torch.cuda.synchronize(device)
