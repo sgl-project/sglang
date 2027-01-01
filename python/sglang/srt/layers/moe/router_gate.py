@@ -21,13 +21,13 @@ from sglang.kernels.ops.gemm.bf16_fp32 import (
     linear_bf16_fp32,
     mark_hpc_bf16xfp32_gemm_enabled,
 )
+from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16, tiny_router_gemm_max_tokens
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_device_sm,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
@@ -35,21 +35,15 @@ from sglang.srt.utils import (
     is_npu,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
-_device_sm = get_device_sm()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_gfx95_supported = _is_hip and is_gfx95_supported()
-
-if _is_cuda:
-    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm, tiny_gemm_bf16
-else:
-    can_use_tiny_gemm = None
-    tiny_gemm_bf16 = None
 
 if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
@@ -69,17 +63,6 @@ ROUTER_HPC_GEMM_MIN_M: dict[tuple[int, int], int] = {
     (6144, 768): 64,
     (3072, 384): 128,
 }
-
-
-def tiny_router_gemm_max_tokens(
-    *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
-) -> int:
-    """Rows up to which the tiny GEMM beats cuBLAS for the router, or -1."""
-    if not _is_cuda or _device_sm < 90 or weight_dtype != torch.bfloat16:
-        return -1
-    if can_use_tiny_gemm is None or not can_use_tiny_gemm(num_experts, hidden_size):
-        return -1
-    return 16
 
 
 def _is_deterministic_inference() -> bool:
@@ -235,7 +218,8 @@ class RouterGate(nn.Module):
                 self.weight,
                 self.bias,
                 True,  # is_vnni
-            ).float()
+                torch.float32,
+            )
 
         if deterministic:
             if (

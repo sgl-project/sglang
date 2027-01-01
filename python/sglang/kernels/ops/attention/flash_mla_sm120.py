@@ -329,39 +329,15 @@ def flash_mla_with_kvcache_sm120(**kwargs):
                 extra_indices,
                 extra_topk_length,
             )
-        return _flash_mla_flashinfer(
-            q,
-            k_cache,
-            indices,
-            topk_length,
-            attn_sink,
-            head_dim_v,
-            softmax_scale,
-            extra_k_cache,
-            extra_indices,
-            extra_topk_length,
-        )
-
-    if _sm120_default_backend == "triton":
+        decode = _flash_mla_flashinfer
+    elif _sm120_default_backend == "triton":
         from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
-            flash_mla_sparse_decode_triton,
+            flash_mla_sparse_decode_triton as decode,
         )
+    else:
+        decode = _sm120_sparse_decode_fwd
 
-        out, lse = flash_mla_sparse_decode_triton(
-            q,
-            k_cache,
-            indices,
-            topk_length,
-            attn_sink,
-            head_dim_v,
-            softmax_scale,
-            extra_k_cache,
-            extra_indices,
-            extra_topk_length,
-        )
-        return (out, lse)
-
-    out, lse = _sm120_sparse_decode_fwd(
+    return decode(
         q,
         k_cache,
         indices,
@@ -373,7 +349,6 @@ def flash_mla_with_kvcache_sm120(**kwargs):
         extra_indices,
         extra_topk_length,
     )
-    return (out, lse)
 
 
 # --- Page-split utilities: pbs=256 → pbs=64 ---
@@ -684,6 +659,7 @@ def _validate_flashinfer_sparse_mla_backend(
     kv_cache_dtype: torch.dtype,
     prefill_impl: str,
     decode_impl: str,
+    index_kpool: int = 1,
 ) -> bool:
     selected = {prefill_impl, decode_impl}
     uses_flashinfer_sparse_mla = "flashinfer_sparse_mla" in selected
@@ -702,6 +678,10 @@ def _validate_flashinfer_sparse_mla_backend(
             f"decode_impl={decode_impl!r}."
         )
     if is_glm_sm12_fp8:
+        # HiSparse KPool tails require raw FP8 rows in both phases, including
+        # a separate prefill worker configured to match the decode layout.
+        if index_kpool > 1 and selected == {"tilelang"}:
+            return False
         # flashinfer_sparse_mla stays the auto-selected default on this
         # platform; triton_sparse_mla is a validated alternative prefill
         # implementation that the user may select explicitly.
@@ -710,7 +690,8 @@ def _validate_flashinfer_sparse_mla_backend(
             raise ValueError(
                 "GLM DSA with FP8 KV cache on NVIDIA SM120/SM121 supports "
                 "only flashinfer_sparse_mla (default) or triton_sparse_mla "
-                f"(prefill), but got {sorted(unsupported)}."
+                "(prefill), or tilelang in both phases for KPool, "
+                f"but got {sorted(unsupported)}."
             )
     return uses_flashinfer_sparse_mla
 

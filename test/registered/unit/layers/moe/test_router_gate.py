@@ -11,6 +11,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.kernels.ops.gemm import tiny_gemm
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import RouterGate
 from sglang.srt.layers.moe import router_gate as rg_mod
@@ -162,12 +163,14 @@ class TestRouterGate(CustomTestCase):
         self.assertIsNone(no_bias_gate.expert_bias)
 
     def test_tiny_router_gemm_threshold_guards_device_sm_and_dtype(self):
-        """Small-batch threshold enables M<=16 only for SM90+ CUDA BF16 supported shapes."""
+        """The shared kernel policy allows more rows for SM100 MMA shapes."""
         with (
-            patch.object(rg_mod, "_is_cuda", True),
-            patch.object(rg_mod, "_device_sm", 90),
-            patch.object(rg_mod, "can_use_tiny_gemm", return_value=True),
+            patch.object(tiny_gemm, "current_arch") as arch,
+            patch.object(tiny_gemm, "can_use_tiny_gemm", return_value=True),
+            patch.object(tiny_gemm, "_supports_mma", return_value=True),
+            patch.object(tiny_gemm, "_mma_min_m", return_value=16),
         ):
+            arch.return_value.cuda.sm_version = 90
             self.assertEqual(
                 tiny_router_gemm_max_tokens(
                     num_experts=256, hidden_size=7168, weight_dtype=torch.bfloat16
@@ -180,12 +183,14 @@ class TestRouterGate(CustomTestCase):
                 ),
                 -1,
             )
-
-        with (
-            patch.object(rg_mod, "_is_cuda", True),
-            patch.object(rg_mod, "_device_sm", 80),
-            patch.object(rg_mod, "can_use_tiny_gemm", return_value=True),
-        ):
+            arch.return_value.cuda.sm_version = 100
+            self.assertEqual(
+                tiny_router_gemm_max_tokens(
+                    num_experts=256, hidden_size=7168, weight_dtype=torch.bfloat16
+                ),
+                128,
+            )
+            arch.return_value.cuda.sm_version = 80
             self.assertEqual(
                 tiny_router_gemm_max_tokens(
                     num_experts=256, hidden_size=7168, weight_dtype=torch.bfloat16

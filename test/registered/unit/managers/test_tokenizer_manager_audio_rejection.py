@@ -36,7 +36,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ABSENT = object()
 
@@ -45,6 +45,7 @@ def _make_mm_processor(declares_audio: bool):
     return SimpleNamespace(
         mm_tokens=SimpleNamespace(audio_token="<|audio|>" if declares_audio else None),
         prefer_tokenized_input=False,
+        generates_input_ids_from_raw_prompt=False,
     )
 
 
