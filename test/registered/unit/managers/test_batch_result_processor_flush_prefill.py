@@ -487,5 +487,134 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(_checkpoints_after_releases(lease=True), per_request)
 
 
+class _AcceptAllGrammar:
+    """Grammar stub that accepts every token ID (including fallback token 0)."""
+
+    def __init__(self):
+        self.accepted = []
+        self.finished = False
+
+    def accept_token(self, token_id: int) -> None:
+        self.accepted.append(token_id)
+
+    def is_terminated(self) -> bool:
+        return False
+
+
+class TestEmptySamplingRowAbort(CustomTestCase):
+    """All-masked rows abort before emitting any token even when return_sampling_mask
+    is off and the active grammar would have accepted fallback token 0."""
+
+    def _make_processor_and_log(self):
+        log = []
+        allocator = Mock()
+        streamer = Mock()
+        kwargs = _processor_kwargs(
+            token_to_kv_pool_allocator=allocator,
+            tree_cache=SimpleNamespace(
+                lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+                supports_swa=lambda: False,
+                supports_prefix_sharing=lambda: False,
+            ),
+            hisparse_coordinator=None,
+            request_retirer=release_only_retirer(
+                tree_cache=Mock(), hisparse_coordinator=None
+            ),
+            output_streamer=streamer,
+            beam_coordinator=Mock(),
+            metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
+        )
+        return SchedulerBatchResultProcessor(**kwargs), log
+
+    def test_prefill_aborts_empty_row_without_emitting_fallback_token(self):
+        req_empty = _req("r_empty", max_new_tokens=8, mask=False)
+        req_empty.grammar = _AcceptAllGrammar()
+        req_ok = _req("r_ok", max_new_tokens=8, mask=False)
+        req_ok.grammar = _AcceptAllGrammar()
+        batch = ScheduleBatch(
+            reqs=[req_empty, req_ok],
+            forward_mode=ForwardMode.EXTEND,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        batch.has_grammar = True
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
+                empty_sampling_rows=torch.tensor([1, 0], dtype=torch.uint8),
+            ),
+            next_token_ids=torch.tensor([0, 9], dtype=torch.int32),
+        )
+        processor, log = self._make_processor_and_log()
+
+        with (
+            published_topology(),
+            patch(
+                f"{RETIRER}.release_kv_cache",
+                lambda req, tree, *, checkpoint: log.append(
+                    ("release", req.rid, checkpoint)
+                ),
+            ),
+            patch(
+                f"{BRP}.checkpoint_kv_cache",
+                lambda req, tree: log.append(("checkpoint", req.rid)),
+            ),
+            patch(f"{BRP}.get_memory", lambda: SimpleNamespace(enable_hisparse=False)),
+        ):
+            resolved = processor.resolve_output_ids(result, batch)
+            processor.process_batch_result_prefill(batch, result)
+
+        self.assertEqual(resolved, [[], [9]])
+        self.assertEqual(req_empty.output_ids, [])
+        self.assertEqual(req_empty.grammar.accepted, [])
+        self.assertIsInstance(req_empty.finished_reason, FINISH_ABORT)
+        self.assertEqual(req_empty.finished_reason.status_code, 500)
+        self.assertEqual(req_ok.output_ids, [9])
+        self.assertEqual(req_ok.grammar.accepted, [9])
+        self.assertIn(("release", "r_empty", False), log)
+        self.assertIn(("checkpoint", "r_ok"), log)
+
+    def test_decode_aborts_empty_row_without_emitting_fallback_token(self):
+        req_empty = _decode_req("r_empty", max_new_tokens=8)
+        req_empty.grammar = _AcceptAllGrammar()
+        req_ok = _decode_req("r_ok", max_new_tokens=8)
+        req_ok.grammar = _AcceptAllGrammar()
+        batch = ScheduleBatch(
+            reqs=[req_empty, req_ok],
+            forward_mode=ForwardMode.DECODE,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        batch.has_grammar = True
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None,
+                empty_sampling_rows=torch.tensor([1, 0], dtype=torch.uint8),
+            ),
+            next_token_ids=torch.tensor([0, 9], dtype=torch.int32),
+        )
+        processor, log = self._make_processor_and_log()
+
+        with (
+            published_topology(),
+            patch(
+                f"{RETIRER}.release_kv_cache",
+                lambda req, tree, *, checkpoint: log.append(
+                    ("release", req.rid, checkpoint)
+                ),
+            ),
+        ):
+            resolved = processor.resolve_output_ids(result, batch)
+            processor.process_batch_result_decode(batch, result)
+
+        self.assertEqual(resolved, [[], [9]])
+        self.assertEqual(req_empty.output_ids, [7])
+        self.assertEqual(req_empty.grammar.accepted, [])
+        self.assertTrue(req_empty.grammar.finished)
+        self.assertIsInstance(req_empty.finished_reason, FINISH_ABORT)
+        self.assertEqual(req_empty.finished_reason.status_code, 500)
+        self.assertEqual(req_ok.output_ids, [7, 9])
+        self.assertEqual(req_ok.grammar.accepted, [9])
+        self.assertIn(("release", "r_empty", False), log)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -264,6 +264,7 @@ class GenerationBatchResult:
     # what this result adds to req.output_ids, grammar rejection, spec accept lens.
     output_ids: Optional[List[List[int]]] = None
     grammar_rejected_rows: Optional[List[bool]] = None
+    empty_sampling_rows: Optional[List[bool]] = None
     accept_lens_cpu: Optional[List[int]] = None
 
     # Set by emit_decode_output, which streams a decode result before its retire;
@@ -437,6 +438,13 @@ class GenerationBatchResult:
             if self.logits_output is not None
             else None
         )
+        if (
+            self.logits_output is not None
+            and self.logits_output.empty_sampling_rows is not None
+        ):
+            self.logits_output.empty_sampling_rows = _async_d2h(
+                self.logits_output.empty_sampling_rows
+            )
         for holder in (
             sampling_mask_output,
             self.routed_experts_output,
@@ -644,6 +652,7 @@ def get_logprob_dict_from_result(result: GenerationBatchResult) -> dict:
             if sampling_mask_output is None
             else sampling_mask_output.num_accept_tokens
         ),
+        "empty_sampling_rows": logits_output.empty_sampling_rows,
         "input_token_logprobs": result.logits_output.input_token_logprobs,
         "input_top_logprobs_val": result.logits_output.input_top_logprobs_val,
         "input_top_logprobs_idx": result.logits_output.input_top_logprobs_idx,
@@ -731,6 +740,7 @@ def get_logprob_from_pp_outputs(
             "next_token_token_ids_logprobs_idx"
         ],
         sampling_mask_output=sampling_mask_output,
+        empty_sampling_rows=next_pp_outputs.tensors.get("empty_sampling_rows"),
         input_token_logprobs=next_pp_outputs["input_token_logprobs"],
         input_top_logprobs_val=next_pp_outputs["input_top_logprobs_val"],
         input_top_logprobs_idx=next_pp_outputs["input_top_logprobs_idx"],

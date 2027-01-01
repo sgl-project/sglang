@@ -1665,9 +1665,9 @@ class SchedulerPPMixin:
                     draft_input.dsa_topk_indices.contiguous()
                 )
 
-        has_sampling_mask_output = (
-            result.logits_output is not None
-            and result.logits_output.sampling_mask_output is not None
+        has_sampling_mask_output = result.logits_output is not None and (
+            result.logits_output.sampling_mask_output is not None
+            or result.logits_output.empty_sampling_rows is not None
         )
         if batch.return_logprob or has_sampling_mask_output:
             logits_output_dict = get_logprob_dict_from_result(result)
@@ -2446,9 +2446,9 @@ class SchedulerPPMixin:
                         and any(req is not target.chunked_req for req in target.reqs),
                     )
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
-                if (
-                    batch_result.logits_output is not None
-                    and batch_result.logits_output.sampling_mask_output is not None
+                if batch_result.logits_output is not None and (
+                    batch_result.logits_output.sampling_mask_output is not None
+                    or batch_result.logits_output.empty_sampling_rows is not None
                 ):
                     # `copy_to_cpu` records it again behind its copies.
                     batch_result.copy_done = d2h_event

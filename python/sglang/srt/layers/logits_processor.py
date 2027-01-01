@@ -32,9 +32,7 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
-from sglang.kernels.ops.activation.softcap import (
-    softcap_to_float32_logits,
-)
+from sglang.kernels.ops.activation.softcap import softcap_to_float32_logits
 from sglang.kernels.ops.gemm import bf16_fp32
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
@@ -288,6 +286,9 @@ class LogitsProcessorOutput:
         List[Optional[Union[np.ndarray, List[np.ndarray]]]]
     ] = None
     next_token_sampling_mask_status: Optional[List[Optional[int]]] = None
+    # Per-row uint8 mask (1 where every token in the row was masked to -inf/NaN
+    # before sampling); None when no logit-editing stage ran.
+    empty_sampling_rows: Optional[torch.Tensor] = None
 
     ## Part 3: Prefill-only. This part will be assigned in python/sglang/srt/layers/logits_processor.py::LogitsProcessor
     # The logprobs of input tokens.        shape: [#token]
