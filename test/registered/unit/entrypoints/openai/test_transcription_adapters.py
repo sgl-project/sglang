@@ -17,7 +17,9 @@ from sglang.srt.entrypoints.openai.protocol import TranscriptionRequest
 from sglang.srt.entrypoints.openai.transcription_adapters import (
     GlmAsrAdapter,
     GraniteSpeechAdapter,
+    MiMoV2ASRAdapter,
     Qwen2AudioAdapter,
+    resolve_adapter,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -78,6 +80,75 @@ class TestSpeechLMAdapterContract(CustomTestCase):
                     self._request(language="fr"), "bonjour", {}, None, None
                 )
                 self.assertIsNone(resp.language)
+
+
+class TestMiMoV2ASRAdapter(CustomTestCase):
+    def _request(self, language=None):
+        return TranscriptionRequest(
+            model="m",
+            audio_duration_s=3.0,
+            language=language,
+        )
+
+    def test_prompt_matches_asr_sft_template(self):
+        adapter = MiMoV2ASRAdapter()
+        prefix = (
+            "<|im_start|>user\n"
+            "<|sosp|><|empty|><|eosp|>Please transcribe this audio file"
+            "<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "<think>\n\n</think>\n"
+        )
+        self.assertEqual(
+            adapter.build_prompt(self._request(language="en"), None),
+            prefix + "<english>",
+        )
+        self.assertEqual(
+            adapter.build_prompt(self._request(language="zh"), None),
+            "<|im_start|>user\n"
+            "<|sosp|><|empty|><|eosp|>请将这段语音转换为文字"
+            "<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "<think>\n\n</think>\n"
+            "<chinese>",
+        )
+        # Unspecified language keeps the deterministic English template and
+        # does not force a language tag.
+        self.assertEqual(adapter.build_prompt(self._request(), None), prefix)
+
+    def test_language_aliases(self):
+        adapter = MiMoV2ASRAdapter()
+        for language in ("en-US", "English", " english "):
+            with self.subTest(language=language):
+                self.assertTrue(
+                    adapter.build_prompt(self._request(language), None).endswith(
+                        "<english>"
+                    )
+                )
+        for language in ("zh-CN", "Chinese", " chinese "):
+            with self.subTest(language=language):
+                self.assertTrue(
+                    adapter.build_prompt(self._request(language), None).endswith(
+                        "<chinese>"
+                    )
+                )
+        self.assertFalse(
+            adapter.build_prompt(self._request("fr"), None).endswith("<english>")
+        )
+
+    def test_postprocess_and_contract(self):
+        adapter = MiMoV2ASRAdapter()
+        self.assertEqual(adapter.model_sample_rate, 24000)
+        self.assertEqual(
+            adapter.postprocess_text(" <english> hello world <chinese> "),
+            "hello world",
+        )
+        self.assertEqual(
+            adapter.build_sampling_params(self._request())["max_new_tokens"], 448
+        )
+        self.assertIsInstance(
+            resolve_adapter(["MiMoV2ASRForCausalLM"]), MiMoV2ASRAdapter
+        )
 
 
 if __name__ == "__main__":
