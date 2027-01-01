@@ -140,8 +140,18 @@ class MuseGlimmerDetector(BaseFormatDetector):
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
+        segments = self.parse_streaming_segments(new_text, tools)
+        return StreamingParseResult(
+            normal_text="".join(segment.normal_text for segment in segments),
+            calls=[call for segment in segments for call in segment.calls],
+        )
+
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
         self._buffer += new_text
         registered = self._registered_names(tools)
+        segments = []
         calls: List[ToolCallItem] = []
         normal_parts: List[str] = []
 
@@ -207,8 +217,18 @@ class MuseGlimmerDetector(BaseFormatDetector):
             self._in_body = False
             self._recipient = None
             self._open_invoke = None
+            # Each segment sends text before calls. Commentary in the next
+            # channel must follow any calls we just finished.
+            if calls and self._buffer:
+                segments.append(
+                    StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+                )
+                normal_parts, calls = [], []
 
-        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+        segments.append(
+            StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+        )
+        return segments
 
     def _consume_body(
         self,

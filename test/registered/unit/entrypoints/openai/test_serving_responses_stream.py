@@ -27,6 +27,118 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class NonHarmonyStreamTestCase(CustomTestCase):
+    def test_muse_commentary_is_separate_from_the_final_answer(self):
+        serving = make_serving()
+        serving.reasoning_parser = serving.tool_call_parser = "muse"
+        text = (
+            " to=commentary<|message|>Checking.<|eom|>"
+            "<|start|>assistant to=user<|message|>Done."
+        )
+        for tools in ([], [{"type": "function", "name": "lookup"}]):
+            for split in (0, text.index("<|eom|>") + 3):
+                with self.subTest(tools=tools, split=split):
+                    request = ResponsesRequest(
+                        model="x", input="hi", stream=True, store=False, tools=tools
+                    )
+                    chunks = [engine_chunk(text[:split])] if split else []
+                    chunks.append(engine_chunk(text, 12, finish=True))
+                    events = event_payloads(StreamFixture(serving, request).run(chunks))
+                    output = events[-1]["response"]["output"]
+                    self.assertEqual(
+                        [item["content"][0]["text"] for item in output],
+                        ["Checking.", "Done."],
+                    )
+                    for kind in ("added", "done"):
+                        self.assertEqual(
+                            [
+                                e["item"]["phase"]
+                                for e in events
+                                if e["type"] == f"response.output_item.{kind}"
+                            ],
+                            ["commentary", "final_answer"],
+                        )
+
+    def test_muse_stream_and_buffered_output_agree(self):
+        """Phases and the split of thoughts used to depend on ``stream``."""
+        serving = make_serving()
+        serving.reasoning_parser = serving.tool_call_parser = "muse"
+        request_args = dict(
+            model="x",
+            input="hi",
+            store=False,
+            tools=[{"type": "function", "name": "lookup"}],
+        )
+        call = (
+            ' to=lookup<|message|><atem:function_calls><atem:invoke name="lookup">'
+            "</atem:invoke></atem:function_calls>"
+        )
+        think = " to=self<|message|>"
+        update = " to=commentary<|message|>Checking."
+        answer = " to=user<|message|>Done."
+        nonempty = {"force_nonempty_content": True}
+        for messages, expected, *template_kwargs in (
+            ([update], [("commentary", "Checking.")]),
+            ([think + "A"], [("reasoning", "A"), ("final_answer", "A")], nonempty),
+            (
+                [update, answer],
+                [("commentary", "Checking."), ("final_answer", "Done.")],
+                nonempty,
+            ),
+            (
+                [call, think + "A", call],
+                [("function_call", None), ("reasoning", "A"), ("function_call", None)],
+                nonempty,
+            ),
+            ([answer, call], [("commentary", "Done."), ("function_call", None)]),
+            (
+                [answer, think + "A", call, answer],
+                [
+                    ("commentary", "Done."),
+                    ("reasoning", "A"),
+                    ("function_call", None),
+                    ("final_answer", "Done."),
+                ],
+            ),
+            (
+                [think + "A", think, think + "B"],
+                [("reasoning", "A"), ("reasoning", "B")],
+            ),
+        ):
+            text = "<|eom|><|start|>assistant".join(messages)
+            request_args["chat_template_kwargs"] = (
+                template_kwargs[0] if template_kwargs else None
+            )
+            buffered = serving._make_response_output_items(
+                ResponsesRequest(**request_args),
+                text,
+                serving.tokenizer_manager.tokenizer,
+                require_reasoning=True,
+            )
+            outputs = [[item.model_dump() for item in buffered]]
+            for width in (1, len(text)):
+                ends = range(width, len(text) + 1, width)
+                chunks = [
+                    engine_chunk(text[:end], end, finish=end == len(text))
+                    for end in ends
+                ]
+                request = ResponsesRequest(stream=True, **request_args)
+                events = event_payloads(StreamFixture(serving, request).run(chunks))
+                outputs.append(events[-1]["response"]["output"])
+            for mode, output in zip(("buffered", "by character", "at once"), outputs):
+                with self.subTest(expected=expected, mode=mode):
+                    self.assertEqual(
+                        [
+                            (
+                                item.get("phase") or item["type"],
+                                item["content"][0]["text"]
+                                if item.get("content")
+                                else None,
+                            )
+                            for item in output
+                        ],
+                        expected,
+                    )
+
     def test_reasoning_content_part_lifecycle_matches_terminal_output(self):
         for finish_reason, status, suffix in (
             ({"type": "stop"}, "completed", "</think>answer"),
@@ -573,6 +685,25 @@ class MultiToolCallStreamingOrderTestCase(CustomTestCase):
             if t == "response.output_item.done"
             and p["item"].get("type") == "function_call"
         ]
+
+    def test_muse_reasoning_between_calls(self):
+        """A single delta used to move the thought ahead of the first call."""
+        self.serving.reasoning_parser = self.serving.tool_call_parser = "muse"
+        call = (
+            ' to=lookup<|message|><atem:function_calls><atem:invoke name="lookup">'
+            "</atem:invoke></atem:function_calls>"
+        )
+        turn = (
+            call
+            + "<|eom|><|start|>assistant to=self<|message|>Next city"
+            + "<|eom|><|start|>assistant"
+            + call
+        )
+        seq = self._seq([turn], "lookup")
+        self.assertEqual(
+            self._added(seq),
+            [(0, "function_call"), (1, "reasoning"), (2, "function_call")],
+        )
 
     def test_prior_tool_call_done_before_next_added(self):
         full = self.weather + "\n" + self.time
