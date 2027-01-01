@@ -18,7 +18,7 @@ class InklingBatchDenseMLPWithLoRA(InklingBatchDenseMLP):
     def initialize_lora(self, lora_backend: BaseLoRABackend) -> None:
         problems = []
         if (
-            lora_backend.max_loras_per_batch > 1
+            lora_backend.max_device_loras > 1
             and getattr(lora_backend, "name", None) != "triton"
         ):
             problems.append("multi-slot dense LoRA requires the Triton backend")

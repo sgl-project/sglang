@@ -20,8 +20,9 @@ from sglang.srt.configs.deepseek_ocr import (
     MlpProjectorConfig,
     VisionEncoderConfig,
     VLChatProcessorOutput,
-    crop_image,
-    find_closest_aspect_ratio,
+)
+from sglang.srt.configs.deepseek_ocr import dynamic_preprocess as _dynamic_preprocess
+from sglang.srt.configs.deepseek_ocr import (
     get_image_size,
     pad_image,
     resize_image,
@@ -52,42 +53,7 @@ def dynamic_preprocess(
     image, min_num=2, max_num=32, image_size=640, use_thumbnail=False
 ):
     """Split a PIL image or CHW tensor into checkpoint-compatible tiles."""
-    orig_width, orig_height = get_image_size(image)
-    aspect_ratio = orig_width / orig_height
-
-    target_ratios = set(
-        (i, j)
-        for n in range(min_num, max_num + 1)
-        for i in range(1, n + 1)
-        for j in range(1, n + 1)
-        if i * j <= max_num and i * j >= min_num
-    )
-    target_ratios = sorted(target_ratios, key=lambda x: x[0] * x[1])
-
-    target_aspect_ratio = find_closest_aspect_ratio(
-        aspect_ratio, target_ratios, orig_width, orig_height, image_size
-    )
-
-    target_width = image_size * target_aspect_ratio[0]
-    target_height = image_size * target_aspect_ratio[1]
-    blocks = target_aspect_ratio[0] * target_aspect_ratio[1]
-
-    resized_img = resize_image(image, (target_width, target_height))
-    processed_images = []
-    for i in range(blocks):
-        box = (
-            (i % (target_width // image_size)) * image_size,
-            (i // (target_width // image_size)) * image_size,
-            ((i % (target_width // image_size)) + 1) * image_size,
-            ((i // (target_width // image_size)) + 1) * image_size,
-        )
-        split_img = crop_image(resized_img, box)
-        processed_images.append(split_img)
-    assert len(processed_images) == blocks
-    if use_thumbnail and len(processed_images) != 1:
-        thumbnail_img = resize_image(image, (image_size, image_size))
-        processed_images.append(thumbnail_img)
-    return processed_images, target_aspect_ratio
+    return _dynamic_preprocess(image, min_num, max_num, image_size, use_thumbnail)
 
 
 # Per tokenizer-worker memo of preprocessed pages (see _preprocess_page). Every
@@ -308,9 +274,13 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
 
         has_images = len(images_list) > 0
         has_local_crops = []
-        if len(images_spatial_crop) > 0:
+        spatial_crop_shapes: List[Tuple[int, int]] = []
+        if len(images_spatial_crop) > 0 and images_spatial_crop.shape[-1] >= 2:
+            spatial_crop_shapes = [
+                (int(crop[0]), int(crop[1])) for crop in images_spatial_crop
+            ]
             has_local_crops = [
-                (crop[0] > 1 or crop[1] > 1).item() for crop in images_spatial_crop
+                cols > 1 or rows > 1 for cols, rows in spatial_crop_shapes
             ]
 
         if len(images_list) == 0:
@@ -318,11 +288,8 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         else:
             images = torch.stack(images_list, dim=0)
 
-        if v2_layout:
-            # Bundled tensors split on dim 0; one crop-shape row per image.
-            images_spatial_crop = images_spatial_crop.unsqueeze(1)
-        else:
-            images_spatial_crop = torch.stack([images_spatial_crop], dim=0)
+        # Split crop shapes on the same page axis as pixel_values.
+        images_spatial_crop = images_spatial_crop.unsqueeze(1)
 
         prepare = VLChatProcessorOutput(
             input_ids=input_ids,
@@ -334,6 +301,7 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         )
         prepare.has_images = has_images
         prepare.has_local_crops = has_local_crops
+        prepare.spatial_crop_shapes = spatial_crop_shapes
 
         return prepare
 

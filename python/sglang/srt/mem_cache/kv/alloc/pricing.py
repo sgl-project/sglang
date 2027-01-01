@@ -587,6 +587,27 @@ def feasible(snapshot: ChainSnapshot, demands: Dict[str, int]) -> bool:
     return _place_fixed_bands(snapshot, demands, RELAYOUT, frozenset()) is not None
 
 
+def flush_ends_plan(
+    snapshot: ChainSnapshot,
+    demands: Dict[str, int],
+    *,
+    growth: Optional[Dict[str, int]] = None,
+) -> Optional[TakePlan]:
+    """A layout serving ``demands`` by compacting only the ends it needs, or
+    None when no such layout serves."""
+    found = plan(snapshot, demands, FLUSH_ENDS, growth=growth)
+    if found is None:
+        return None
+    keep: FrozenSet[str] = frozenset()
+    for name in found.flush:
+        fewer = plan(
+            snapshot, demands, FLUSH_ENDS, growth=growth, keep_ends=keep | {name}
+        )
+        if fewer is not None:
+            keep, found = keep | {name}, fewer
+    return found
+
+
 def first_plan(
     snapshot: ChainSnapshot,
     demands: Dict[str, int],
@@ -597,19 +618,13 @@ def first_plan(
     only the ends it needs, then relocating floats with every end compacted
     so they get the most room. None exactly when not `feasible`."""
     for step in PLAN_STEPS:
-        found = plan(snapshot, demands, step, growth=growth)
-        if found is None:
-            continue
-        if step == RELAYOUT:
+        found = (
+            flush_ends_plan(snapshot, demands, growth=growth)
+            if step == FLUSH_ENDS
+            else plan(snapshot, demands, step, growth=growth)
+        )
+        if found is not None:
             return found
-        keep: FrozenSet[str] = frozenset()
-        for name in found.flush:
-            fewer = plan(
-                snapshot, demands, step, growth=growth, keep_ends=keep | {name}
-            )
-            if fewer is not None:
-                keep, found = keep | {name}, fewer
-        return found
     return None
 
 

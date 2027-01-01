@@ -58,11 +58,10 @@ class LTX25SamplingParams(LTX2SamplingParams):
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
-        return frozenset(
+        return super().video_request_extra_fields() | frozenset(
             {
                 "auto_duration",
                 "auto_duration_max_seconds",
                 "auto_duration_min_seconds",
-                "use_diffusion_decoder",
             }
         )
