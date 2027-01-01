@@ -69,6 +69,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
+    block_fp8_mxfp8_k_alignment,
     block_fp8_scale_to_e8m0_128,
     block_fp8_scale_to_mxfp8_e8m0,
     can_auto_enable_marlin_fp8,
@@ -546,8 +547,11 @@ class Fp8Config(QuantizationConfig):
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
+                    NPUMXFP8SerializedMoEMethod,
                 )
 
+                if self.is_checkpoint_fp8_serialized:
+                    return NPUMXFP8SerializedMoEMethod(self)
                 return NPUMXFP8OnlineMoEMethod(self)
 
             if (
@@ -585,6 +589,13 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return Mxfp8CuteDslMoEMethod(self)
+
+            if _is_sail and self.is_fp4_experts and get_moe_a2a_backend().is_megamoe():
+                from sglang.srt.hardware_backend.sail.quantization.mixed_fp8 import (
+                    SailFp8MoEMethod,
+                )
+
+                return SailFp8MoEMethod(self)
 
             fp8_method = Fp8MoEMethod(self)
 
@@ -627,8 +638,19 @@ class Fp8Config(QuantizationConfig):
                 return Mxfp4HummingMoEMethod(fp8_method, prefix=prefix)
 
             if self.is_fp4_experts and get_moe_runner_backend().is_flashinfer_mxfp4():
-                # SM100 uses TRT-LLM; SM90 uses W4A16 and SM120 uses MXFP8xMXFP4.
-                if get_platform().is_sm90 or get_platform().is_sm120:
+                # TRT-LLM rejects SwigluStep for MXFP4, and the native CUDA
+                # kernels clamp before SiLU. Select CUTLASS before packing weights.
+                platform = get_platform()
+                cfg = layer.moe_runner_config
+                if (
+                    platform.is_sm90
+                    or platform.is_sm120
+                    or (
+                        platform.is_sm100
+                        and cfg.gemm1_clamp_limit is not None
+                        and cfg.gemm1_alpha is None
+                    )
+                ):
                     from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
                         Mxfp4FlashinferCutlassMoEMethod,
                     )
@@ -1190,7 +1212,10 @@ class Fp8LinearMethod(LinearMethodBase):
             if (
                 not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
                 if _use_aiter_bpreshuffle_gfx95
-                else use_aiter_bpreshuffle_gemm(n)
+                else (
+                    k % self.weight_block_size[1] == 0
+                    and use_aiter_bpreshuffle_gemm(n, k)
+                )
             ):
                 # TODO(1am9trash), to deal with case that this branch chance
                 # drops as use_aiter_triton_gemm_w8a8_tuned_gfx950() expands
@@ -1275,7 +1300,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # The model reads .weight / .weight_scale_inv directly.
             return
         n, k = layer.weight.shape
-        if k % 32 != 0:
+        if k % block_fp8_mxfp8_k_alignment(self.mxfp8_dense_backend) != 0:
             return
         try:
             scale_u8 = block_fp8_scale_to_mxfp8_e8m0(
@@ -1626,8 +1651,12 @@ class Fp8LinearMethod(LinearMethodBase):
                     weight_scale = weight_scale.t().contiguous()
                     if _use_aiter and self.use_aiter_fp8_per_token:
                         self.use_per_token_if_dynamic = True
-                        if use_aiter_bpreshuffle_gemm(qweight.shape[0]):
+                        if use_aiter_bpreshuffle_gemm(*qweight.shape):
                             qweight = shuffle_weight(qweight.contiguous(), (16, 16))
+                        else:
+                            # The rowwise fallback reshapes weight scales to [1, N]
+                            # before calling torch._scaled_mm.
+                            weight_scale = weight_scale.reshape(-1, 1)
                 else:
                     # per-tensor quantization
                     qweight, weight_scale = input_to_float8(layer.weight)
@@ -1692,7 +1721,7 @@ class Fp8LinearMethod(LinearMethodBase):
                                 weight=weight,
                                 weight_scale=weight_scale,
                             )
-                        if use_aiter_bpreshuffle_gemm(weight.shape[0]):
+                        if use_aiter_bpreshuffle_gemm(*weight.shape):
                             weight = shuffle_weight(weight.contiguous(), (16, 16))
                 else:
                     # Dequant -> Quant with max scale so we can run per tensor.

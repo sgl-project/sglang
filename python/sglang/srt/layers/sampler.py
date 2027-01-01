@@ -99,18 +99,6 @@ SGLANG_RETURN_ORIGINAL_LOGPROB = get_bool_env_var("SGLANG_RETURN_ORIGINAL_LOGPRO
 _CUSTOM_SAMPLER_FACTORIES: Dict[str, Callable[[], Sampler]] = {}
 
 
-def _trace_e2e_sampler(stage: str, **fields) -> None:
-    if not envs.SGLANG_TRACE_SAMPLER_E2E.get():
-        return
-    try:
-        parallel = get_parallel()
-        rank = f"dp={parallel.attn_dp_rank} tp={parallel.tp_rank}"
-    except Exception:
-        rank = "rank=unknown"
-    details = " ".join(f"{key}={value}" for key, value in fields.items())
-    print(f"SGLANG_TRACE_SAMPLER_E2E {rank} stage={stage} {details}", flush=True)
-
-
 class _SamplingMaskCapture(NamedTuple):
     """Compact post-filter weights and their original batch-row mapping."""
 
@@ -182,11 +170,6 @@ class Sampler(nn.Module):
             logprob_logits: Optional pre-watermark logits for returned log probabilities.
         """
         logits = logits_output.next_token_logits
-        _trace_e2e_sampler(
-            "forward_enter",
-            logits_shape=tuple(logits.shape),
-            all_greedy=sampling_info.facts.all_greedy,
-        )
 
         if _is_hip and logits.shape[0] == 0:
             return torch.empty((0,), dtype=torch.int64, device=logits.device)
@@ -210,7 +193,6 @@ class Sampler(nn.Module):
         sampling_mask_capture = None
 
         if sampling_info.facts.all_greedy:
-            _trace_e2e_sampler("greedy_enter")
             if _use_aiter and not _disable_aiter_greedy_sample:
                 batch_next_token_ids = torch.empty(
                     logits.shape[0], device=logits.device, dtype=torch.int32
@@ -218,9 +200,6 @@ class Sampler(nn.Module):
                 _aiter_greedy_sample(batch_next_token_ids, logits)
             else:
                 batch_next_token_ids = sampler_argmax(logits)
-            _trace_e2e_sampler(
-                "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
-            )
             if return_logprob:
                 original_logprobs = logprobs = torch.nn.functional.log_softmax(
                     logits, dim=-1
@@ -354,9 +333,7 @@ class Sampler(nn.Module):
             )
             logprob_result.write_output_to(logits_output)
 
-        _trace_e2e_sampler("token_sync_enter")
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
-        _trace_e2e_sampler("token_sync_returned")
 
         if return_sampling_mask:
             assert sampling_mask_batch_indices is not None
@@ -381,7 +358,6 @@ class Sampler(nn.Module):
                     sampling_support_logprobs_capture_indices,
                 )
 
-        _trace_e2e_sampler("forward_returned")
         return batch_next_token_ids
 
     def _sample_from_probs(

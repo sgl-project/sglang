@@ -194,7 +194,7 @@ def test_fp8_prefill_resets_only_the_current_layer_resident_extent():
 
 def test_fp8_kv_manager_scopes_stub_mocks_per_fixture():
     package = "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload"
-    stub_module_name = "sgl_kernel_npu.sparsity_driven_kv_offload"
+    stub_module_name = "sgl_kernel_npu.operators.mem_cache"
     manager_modules = (
         f"{package}.fp8_kv_manager",
         f"{package}.fused_manager",

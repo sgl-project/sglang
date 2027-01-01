@@ -69,10 +69,9 @@ def _supports_common(
     ):
         return False
 
-    m, k = input.shape
+    _, k = input.shape
     if weight.ndim != 2:
         return False
-    n = weight.shape[1]
     if (
         weight.dtype != torch.float8_e4m3fn
         or weight.shape[0] != k
