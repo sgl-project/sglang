@@ -2856,6 +2856,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     physical_budget_bytes,
                     target_workload_measured=not warmup_oom and bool(target_records),
                 )
+                + allocator_headroom_bytes
                 if estimated_peak_bytes is not None or minimum_device_need_bytes > 0
                 else 0
             )

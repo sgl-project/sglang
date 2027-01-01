@@ -992,14 +992,23 @@ class MappedRegions:
     def __init__(self) -> None:
         self._maps = _read_process_mappings()
 
-    def holds_pointer(self, pointer: int) -> bool:
+    @property
+    def available(self) -> bool:
+        return self._maps is not None
+
+    def range_for_pointer(self, pointer: int) -> tuple[int, int, bool] | None:
+        """Return ``(start, end, is_file_backed)`` for the VMA holding ``pointer``."""
         if self._maps is None or pointer == 0:
-            return False
+            return None
         starts, ends, backed = self._maps
         index = bisect.bisect_right(starts, pointer) - 1
         if index < 0 or pointer >= ends[index]:
-            return False
-        return backed[index]
+            return None
+        return starts[index], ends[index], backed[index]
+
+    def holds_pointer(self, pointer: int) -> bool:
+        region = self.range_for_pointer(pointer)
+        return region is not None and region[2]
 
     def holds(self, tensor: torch.Tensor) -> bool:
         if tensor.device.type != "cpu":

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
     MiniMaxH3ImagePipelineConfig,
 )
+from sglang.multimodal_gen.runtime.loader import utils as loader_utils_mod
 from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_mod
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
@@ -61,6 +63,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
     collect_residency_targets,
     shared_pool_device_budget_bytes,
     shared_pool_mapped_stream_cost_multiplier,
+    shared_pool_reserve_streamed_cache,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     DISK_MISS_COST_MULTIPLIER,
@@ -191,8 +194,8 @@ class _GB10Platform(Platform):
 
 def _make_mapped_offload_manager(
     monkeypatch, *, num_layers: int
-) -> tuple[LayerwiseOffloadManager, int]:
-    """Build a real LayerwiseOffloadManager whose initial blocks are file-backed."""
+) -> tuple[LayerwiseOffloadManager, int, list[tuple[int, int, bool]], list[int]]:
+    """Build a real LayerwiseOffloadManager backed by a controllable VMA table."""
     _patch_fake_device(monkeypatch)
     monkeypatch.setattr(
         layerwise_manager_mod, "host_copies_are_redundant", lambda: True
@@ -201,14 +204,24 @@ def _make_mapped_offload_manager(
     model.blocks = torch.nn.ModuleList(
         [torch.nn.Linear(8, 8, bias=False) for _ in range(num_layers)]
     )
-    mapped_ptrs = {block.weight.untyped_storage().data_ptr() for block in model.blocks}
+    block_bytes = 8 * 8 * 4
+    vma_rows: list[tuple[int, int, bool]] = [
+        (
+            block.weight.untyped_storage().data_ptr(),
+            block.weight.untyped_storage().data_ptr() + block_bytes,
+            True,
+        )
+        for block in model.blocks
+    ]
+    read_count = [0]
+
+    def _fake_read_process_mappings():
+        read_count[0] += 1
+        rows = sorted(vma_rows)
+        return [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows]
+
     monkeypatch.setattr(
-        layerwise_manager_mod.MappedRegions,
-        "holds",
-        lambda _self, tensor: (
-            tensor.device.type == "cpu"
-            and tensor.untyped_storage().data_ptr() in mapped_ptrs
-        ),
+        loader_utils_mod, "_read_process_mappings", _fake_read_process_mappings
     )
     mgr = LayerwiseOffloadManager(
         model=model,
@@ -219,7 +232,7 @@ def _make_mapped_offload_manager(
         pin_budget=HostPinBudget(available_bytes=0, reserve_bytes=0),
         prefetch_size=1,
     )
-    return mgr, 8 * 8 * 4
+    return mgr, block_bytes, vma_rows, read_count
 
 
 def _shared_pool_worker(
@@ -432,11 +445,14 @@ def test_worker_report_reconciles_cache_reservation_credit_and_gb10_promotion(
     assert (
         shared_pool_device_budget_bytes(
             available_host_bytes=93 * GIB_BYTES,
-            reserved_device_bytes=0,
-            streamed_mapped_bytes=50 * GIB_BYTES,
+            reserved_device_bytes=2 * GIB_BYTES,
         )
-        == 43 * GIB_BYTES
+        == 95 * GIB_BYTES
     )
+    assert shared_pool_reserve_streamed_cache(
+        physical_budget_bytes=93 * GIB_BYTES,
+        desirable_cache_bytes_by_component={"transformer": 50 * GIB_BYTES},
+    ) == (43 * GIB_BYTES, {"transformer": 50 * GIB_BYTES})
     assert (
         shared_pool_mapped_stream_cost_multiplier(
             mapped_total_bytes=99 * GIB_BYTES,
@@ -585,29 +601,62 @@ def test_shared_pool_direct_read_vs_page_cache_fallback(monkeypatch):
     """Active O_DIRECT mapped layers bypass page-cache reservations and credits
     and always pay disk I/O cost even when total mappings fit in RAM; falling
     back to page-cache mode restores cache reservation, credits, and hit pricing."""
-    # 1. Real LayerwiseOffloadManager effective direct-read mode + runtime fallback.
-    mgr, block_bytes = _make_mapped_offload_manager(monkeypatch, num_layers=1)
-    assert mgr.mapped_layer_bytes() == {0: block_bytes}
+    # 1. Real LayerwiseOffloadManager effective direct-read mode, runtime fallback,
+    #    and dirty-store invalidation after a partial refit crosses the 8 GiB floor.
+    mgr, block_bytes, _, _ = _make_mapped_offload_manager(monkeypatch, num_layers=3)
+    assert mgr.mapped_layer_bytes() == {0: block_bytes, 1: block_bytes, 2: block_bytes}
     # Active O_DIRECT courier -> direct-read bucket, empty cache-backed bucket.
     mgr._mapped_courier = SimpleNamespace(
-        direct_read=True, _direct_read_always=True, _broken=False
+        direct_read=True,
+        _direct_read_always=True,
+        _broken=False,
+        _ready=threading.Condition(),
+        _results={},
     )
     assert mgr.mapped_layers_use_direct_read() is True
-    assert mgr.direct_read_mapped_layer_bytes() == {0: block_bytes}
+    assert mgr.direct_read_mapped_layer_bytes() == {
+        0: block_bytes,
+        1: block_bytes,
+        2: block_bytes,
+    }
     assert mgr.cache_backed_mapped_layer_bytes() == {}
     # Runtime O_DIRECT failure sets courier.direct_read = False -> page-cache fallback.
     mgr._mapped_courier.direct_read = False
     assert mgr.mapped_layers_use_direct_read() is False
     assert mgr.direct_read_mapped_layer_bytes() == {}
-    assert mgr.cache_backed_mapped_layer_bytes() == {0: block_bytes}
-    # Pre-courier eligibility respects MAPPED_DIRECT_READ_MIN_BYTES and env disable.
-    mgr._mapped_courier = None
-    mgr._mapped_bytes = mapped_weights_mod.MAPPED_DIRECT_READ_MIN_BYTES
+    assert mgr.cache_backed_mapped_layer_bytes() == {
+        0: block_bytes,
+        1: block_bytes,
+        2: block_bytes,
+    }
+    # Partial refit crossing the direct-read size floor (10 GiB -> 6 GiB scaled
+    # to 3 blocks -> 2 blocks against a 2.5-block floor) must immediately flip
+    # mapped_layers_use_direct_read() to False even while the old O_DIRECT
+    # courier is still attached before the next prefetch resets it.
     monkeypatch.setattr(layerwise_manager_mod.os, "O_DIRECT", 0x4000, raising=False)
     monkeypatch.setattr(
         layerwise_manager_mod.envs,
         "SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ",
         False,
+    )
+    monkeypatch.setattr(
+        mapped_weights_mod, "MAPPED_DIRECT_READ_MIN_BYTES", int(2.5 * block_bytes)
+    )
+    mgr._mapped_courier.direct_read = True
+    assert mgr.mapped_layers_use_direct_read() is True
+    assert mgr.update_cpu_weights({"blocks.0.weight": torch.full((8, 8), 5.0)}) == {
+        "blocks.0.weight"
+    }
+    assert mgr._mapped_store_dirty is True
+    assert mgr._mapped_courier is not None and mgr._mapped_courier.direct_read is True
+    assert mgr.mapped_layers_use_direct_read() is False
+    assert mgr.direct_read_mapped_layer_bytes() == {}
+    assert mgr.cache_backed_mapped_layer_bytes() == {1: block_bytes, 2: block_bytes}
+    # Pre-courier eligibility respects MAPPED_DIRECT_READ_MIN_BYTES and env disable.
+    mgr._mapped_courier = None
+    mgr._mapped_store_dirty = False
+    monkeypatch.setattr(
+        mapped_weights_mod, "MAPPED_DIRECT_READ_MIN_BYTES", 2 * block_bytes
     )
     assert mgr.mapped_layers_use_direct_read() is True
     monkeypatch.setattr(
@@ -819,6 +868,75 @@ def test_shared_pool_oversized_mapping_recovery_keeps_disk_streaming_feasible(
         >= 6 * GIB_BYTES
     )
 
+    # 3. Optional cache reservation must also protect measured allocator
+    #    headroom (peak_reserved - peak_allocated = 5 GiB). With 44 GiB pool,
+    #    36 GiB measured need, 4 GiB VRAM reserve, and 5 GiB allocator overhead,
+    #    a 4 GiB VAE cache fits only before the allocator correction; reserving
+    #    it would shrink budget to 40 GiB and reject a feasible 2 GiB demotion.
+    alloc_modules = {
+        "transformer": _PoolModule(
+            {i: GIB_BYTES for i in range(10)},
+            10 * GIB_BYTES,
+            direct_read=True,
+            resident_layers=2,
+        ),
+        "video_vae": _PoolModule(
+            {i: GIB_BYTES // 2 for i in range(8)},
+            4 * GIB_BYTES,
+            direct_read=False,
+            resident_layers=0,
+        ),
+    }
+    alloc_phases = {"denoise": ("transformer",), "decode": ("video_vae",)}
+    alloc_record = WarmupMemoryRecord(
+        width=1344,
+        height=768,
+        num_frames=124,
+        baseline_allocated_bytes=2 * GIB_BYTES,
+        peak_allocated_bytes=30 * GIB_BYTES,
+        peak_reserved_bytes=35 * GIB_BYTES,
+        succeeded=True,
+        phase_peak_allocated_bytes={"denoise": 30 * GIB_BYTES, "decode": 6 * GIB_BYTES},
+        phase_active_components=alloc_phases,
+        phase_used_components=alloc_phases,
+        layerwise_layer_uses={
+            "transformer": {"layers": (50,) * 10},
+            "video_vae": {"layers": (16,) * 8},
+        },
+        num_inference_steps=50,
+    )
+    raw_alloc = _shared_pool_worker(alloc_modules)._build_auto_residency_report(
+        workload=workload,
+        records=[alloc_record],
+        minimum_device_need_bytes=36 * GIB_BYTES,
+    )
+    assert raw_alloc.planning_headroom_correction_bytes == 5 * GIB_BYTES
+    assert raw_alloc.budget_bytes == 44 * GIB_BYTES
+    vae_perm = next(
+        c
+        for c in raw_alloc.candidates
+        if c.component_name == "video_vae" and c.permanent_residency
+    )
+    assert vae_perm.released_cache_bytes == 0
+    alloc_recovery = prepare_runtime_report(
+        raw_alloc,
+        calibrated_residents=frozenset(),
+        measured_need_bytes=36 * GIB_BYTES,
+        required_savings_bytes=1 * GIB_BYTES,
+        constrained_phases=frozenset({"denoise"}),
+    )
+    alloc_plan = plan_auto_residency(reports=[alloc_recovery])
+    assert alloc_plan.skip_reason is None
+    assert len(alloc_plan.changes) == 1
+    assert alloc_plan.changes[0].component_name == "transformer"
+    assert alloc_plan.changes[0].target_layerwise_resident_layers == (0,)
+    assert (
+        plan_peak_vram_savings_bytes(
+            alloc_recovery, alloc_plan, constrained_phases=frozenset({"denoise"})
+        )
+        >= 1 * GIB_BYTES
+    )
+
 
 def test_shared_pool_demoting_resident_without_managers_reports_no_fake_savings(
     monkeypatch,
@@ -930,17 +1048,24 @@ def test_shared_pool_demoting_resident_without_managers_reports_no_fake_savings(
 
 
 def test_refitting_mapped_weights_drops_file_backed_accounting(monkeypatch):
-    """Refitting mapped layer weights with an anonymous CPU tensor or a
-    manager-owned host buffer removes them from mapped_layer_bytes()."""
-    mgr, block_bytes = _make_mapped_offload_manager(monkeypatch, num_layers=2)
+    """Refitting mapped weights removes anonymous/owned replacements from
+    mapped_layer_bytes(), preserves asynchronous courier streaming after the
+    last mapping is replaced, prevents stale VMA positive hits on VA reuse, and
+    avoids reparsing /proc/self/maps per parameter during streaming refits."""
+    mgr, block_bytes, vma_rows, read_count = _make_mapped_offload_manager(
+        monkeypatch, num_layers=2
+    )
     assert mgr.mapped_layer_bytes() == {0: block_bytes, 1: block_bytes}
 
     # Anonymous CPU replacement drops layer 0 from file-backed accounting.
     anon = torch.full((8, 8), 2.0)
+    anon_ptr = anon.untyped_storage().data_ptr()
+    vma_rows.append((anon_ptr, anon_ptr + block_bytes, False))
     assert mgr.update_cpu_weights({"blocks.0.weight": anon}) == {"blocks.0.weight"}
     assert mgr.mapped_layer_bytes() == {1: block_bytes}
 
-    # Non-CPU update allocates a manager-owned host buffer and drops layer 1.
+    # Non-CPU update allocates a manager-owned host buffer and drops layer 1
+    # without reparsing /proc/self/maps.
     class _FakeGpuWeight:
         def __init__(self, data: torch.Tensor) -> None:
             self._data = data
@@ -954,32 +1079,98 @@ def test_refitting_mapped_weights_drops_file_backed_accounting(monkeypatch):
         def is_contiguous(self) -> bool:
             return True
 
+    reads_before_gpu = read_count[0]
     gpu_src = torch.full((8, 8), 3.0)
     monkeypatch.setattr(mgr, "_issue_host_copy", lambda dst, src: dst.copy_(src._data))
     assert mgr.update_cpu_weights({"blocks.1.weight": _FakeGpuWeight(gpu_src)}) == {
         "blocks.1.weight"
     }
+    assert read_count[0] == reads_before_gpu
     assert mgr.cpu_weight_is_writable("blocks.1.weight")
     assert mgr.mapped_layer_bytes() == {}
+    assert mgr._file_backed_mapped_bytes == 0
     assert mgr.cache_backed_mapped_layer_bytes() == {}
     assert mgr.direct_read_mapped_layer_bytes() == {}
+
+    # Even after the last file-backed mapping is replaced by anonymous/owned
+    # tensors, nonblocking prefetch still ships asynchronously through the
+    # courier thread (with direct_read disabled).
+    try:
+        mgr.release_layer(0, force=True)
+        mgr.prefetch_layer(0, non_blocking=True)
+        assert mgr._mapped_courier is not None
+        assert mgr._mapped_courier.direct_read is False
+        assert 0 in mgr._courier_inflight
+        mgr._collect_mapped_layer(0)
+        assert torch.equal(mgr.model.blocks[0].weight.data, anon)
+    finally:
+        if mgr._mapped_courier is not None:
+            mgr._mapped_courier.close()
+            mgr._mapped_courier = None
+
+    # Stale VMA reuse: simulate the kernel unmapping a released checkpoint VMA
+    # and handing that exact address range to an anonymous CPU allocation while
+    # _mapped_store_dirty is already True (no prefetch between refits).
+    fresh_mgr, fresh_bytes, fresh_vmas, fresh_reads = _make_mapped_offload_manager(
+        monkeypatch, num_layers=1
+    )
+    old_start, old_end, _ = fresh_vmas[0]
+    shared_vma = (old_start, old_end)
+    # Keep a view into the exact same address before the GPU refit releases the
+    # manager's reference; after flipping the VMA to anonymous this models VA
+    # reuse without spanning unrelated heap allocations.
+    reused_anon = fresh_mgr._mapped_cpu_weights[0]["blocks.0.weight"].view(8, 8)
+    monkeypatch.setattr(
+        fresh_mgr, "_issue_host_copy", lambda dst, src: dst.copy_(src._data)
+    )
+    # GPU refit drops the file-backed mapping and marks its VMA range stale.
+    assert fresh_mgr.update_cpu_weights(
+        {"blocks.0.weight": _FakeGpuWeight(torch.full((8, 8), 4.0))}
+    ) == {"blocks.0.weight"}
+    assert fresh_mgr._mapped_store_dirty is True
+    assert shared_vma in fresh_mgr._stale_mapped_ranges
+    # Kernel unmaps the shard VMA and reuses its range for an anonymous tensor.
+    fresh_vmas[0] = (shared_vma[0], shared_vma[1], False)
+    reads_before_reuse = fresh_reads[0]
+    assert fresh_mgr.update_cpu_weights({"blocks.0.weight": reused_anon}) == {
+        "blocks.0.weight"
+    }
+    assert fresh_reads[0] == reads_before_reuse + 1
+    assert fresh_mgr.mapped_layer_bytes() == {}
+    assert fresh_mgr._file_backed_mapped_bytes == 0
+
+    # Streaming anonymous single-parameter updates inside a known anonymous VMA
+    # must not reparse /proc/self/maps on every parameter.
+    arena = torch.full((20, 8, 8), 6.0)
+    arena_ptr = arena.untyped_storage().data_ptr()
+    fresh_vmas.append((arena_ptr, arena_ptr + arena.numel() * 4, False))
+    assert fresh_mgr.update_cpu_weights({"blocks.0.weight": arena[0]}) == {
+        "blocks.0.weight"
+    }
+    reads_after_arena = fresh_reads[0]
+    for i in range(1, 20):
+        assert fresh_mgr.update_cpu_weights({"blocks.0.weight": arena[i]}) == {
+            "blocks.0.weight"
+        }
+    assert fresh_reads[0] == reads_after_arena
+    assert fresh_mgr.mapped_layer_bytes() == {}
+
+    # A brand-new checkpoint shard mmapped at an unseen VMA refreshes once and
+    # restores file-backed accounting.
+    new_shard = torch.full((8, 8), 7.0)
+    shard_ptr = new_shard.untyped_storage().data_ptr()
+    fresh_vmas.append((shard_ptr, shard_ptr + fresh_bytes, True))
+    assert fresh_mgr.update_cpu_weights({"blocks.0.weight": new_shard}) == {
+        "blocks.0.weight"
+    }
+    assert fresh_reads[0] == reads_after_arena + 1
+    assert fresh_mgr.mapped_layer_bytes() == {0: fresh_bytes}
+    assert fresh_mgr._file_backed_mapped_bytes == fresh_bytes
 
 
 def test_shared_pool_stage_resident_cap_and_discrete_invariance(monkeypatch):
     """Shared-pool stage residency is limited to small (<=16 GiB), heavily
     reused (>=4 uses) components; discrete GPUs retain the full frontier."""
-    monkeypatch.setattr(
-        gpu_worker_mod,
-        "peek_global_component_residency_manager",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        gpu_worker_mod,
-        "get_global_component_residency_manager",
-        lambda *_a, **_kw: SimpleNamespace(
-            components_with_mixed_use_dtypes=lambda *_a, **_kw: set()
-        ),
-    )
     monkeypatch.setattr(
         targets_mod, "_module_weight_bytes", lambda module: module.full_weight_bytes
     )

@@ -400,21 +400,9 @@ def shared_pool_device_budget_bytes(
     *,
     available_host_bytes: int,
     reserved_device_bytes: int,
-    streamed_mapped_bytes: int = 0,
-    reserved_device_headroom_bytes: int = 0,
 ) -> int:
-    """Spendable device budget on a shared host/device pool.
-
-    Reserves ``streamed_mapped_bytes`` only when that working set fits above
-    ``reserved_device_headroom_bytes`` so uncacheable mappings never clamp the
-    recovery budget to zero.
-    """
-    physical_budget = max(0, available_host_bytes + reserved_device_bytes)
-    cache_room = max(0, physical_budget - max(0, reserved_device_headroom_bytes))
-    reserved_cache = (
-        streamed_mapped_bytes if 0 < streamed_mapped_bytes <= cache_room else 0
-    )
-    return physical_budget - reserved_cache
+    """Physical spendable pool budget on a shared host/device memory system."""
+    return max(0, available_host_bytes + reserved_device_bytes)
 
 
 def shared_pool_mapped_stream_cost_multiplier(

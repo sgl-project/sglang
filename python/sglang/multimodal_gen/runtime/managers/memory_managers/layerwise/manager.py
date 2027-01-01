@@ -373,6 +373,10 @@ class LayerwiseOffloadManager:
         # layer_idx -> names in _mapped_cpu_weights still backed by a file mapping
         self._file_backed_mapped_weights: Dict[int, Set[str]] = {}
         self._mapped_bytes = 0
+        self._file_backed_mapped_bytes = 0
+        # File-backed VMA ranges whose tensors were dropped since _mapped_regions
+        # was captured; a later CPU update landing here re-reads /proc/self/maps.
+        self._stale_mapped_ranges: Set[Tuple[int, int]] = set()
         # mps keeps the original CPU tensor for each layer instead of building a
         # second flattened host copy
         self._mps_cpu_weights: Dict[int, Dict[str, torch.Tensor]] = {}
@@ -815,6 +819,9 @@ class LayerwiseOffloadManager:
                             "mapped": True,
                         }
                         self._mapped_bytes += local_weight.untyped_storage().nbytes()
+                        self._file_backed_mapped_bytes += (
+                            local_weight.numel() * local_weight.element_size()
+                        )
                         weight.data = self._get_shared_empty_tensor_for_target(
                             weight, local_weight.dtype
                         )
@@ -1387,6 +1394,7 @@ class LayerwiseOffloadManager:
                     non_blocking
                     and not envs.SGLANG_DIFFUSION_DISABLE_MAPPED_WILLNEED
                     and not courier.direct_read
+                    and self._file_backed_mapped_weights.get(layer_idx)
                 ):
                     # Schedule the disk read for this layer's pages now, in
                     # one bulk request, so it overlaps the previous layer's
@@ -1510,14 +1518,17 @@ class LayerwiseOffloadManager:
 
     def _should_direct_read_mapped(self) -> bool:
         """Whether a newly constructed mapped courier should enable O_DIRECT."""
+        file_backed_bytes = self._file_backed_mapped_bytes
+        if not file_backed_bytes:
+            return False
         return (
-            (host_copies_are_redundant() or page_cache_cannot_hold(self._mapped_bytes))
+            (host_copies_are_redundant() or page_cache_cannot_hold(file_backed_bytes))
             and not envs.SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ
             # the size floor guards components re-streamed many times
             # per request; one armed once (every layer resident) has
             # no such pass to protect
             and (
-                self._mapped_bytes >= mapped_weights.MAPPED_DIRECT_READ_MIN_BYTES
+                file_backed_bytes >= mapped_weights.MAPPED_DIRECT_READ_MIN_BYTES
                 or not self._streamed_order
             )
         )
@@ -1533,7 +1544,7 @@ class LayerwiseOffloadManager:
             return None
         if self.copy_stream is None or self._synchronous_mps:
             return None
-        if not self._mapped_bytes:
+        if not any(self._mapped_cpu_weights.values()):
             return None
         try:
             self._mapped_courier = mapped_weights.MappedLayerCourier(
@@ -1781,6 +1792,8 @@ class LayerwiseOffloadManager:
         self._weight_metadata.clear()
         self._prefetch_events.clear()
         self._mapped_bytes = 0
+        self._file_backed_mapped_bytes = 0
+        self._stale_mapped_ranges.clear()
         self._configured = False
 
     @torch.compiler.disable
@@ -1838,6 +1851,47 @@ class LayerwiseOffloadManager:
             src = src.contiguous()
         dest.copy_(src)
 
+    def _refresh_mapped_regions(self) -> None:
+        self._mapped_regions = MappedRegions()
+        self._stale_mapped_ranges.clear()
+
+    def _mark_mapped_tensor_released(self, tensor: torch.Tensor | None) -> None:
+        if tensor is None:
+            return
+        try:
+            ptr = tensor.untyped_storage().data_ptr()
+        except Exception:
+            return
+        region = self._mapped_regions.range_for_pointer(ptr)
+        if region is not None and region[2]:
+            self._stale_mapped_ranges.add((region[0], region[1]))
+
+    def _is_file_backed_cpu_weight(self, src: torch.Tensor) -> bool:
+        if src.device.type != "cpu":
+            return False
+        try:
+            ptr = src.untyped_storage().data_ptr()
+        except Exception:
+            return False
+        if ptr == 0:
+            return False
+        if not self._mapped_store_dirty:
+            # First CPU replacement of a refit: take one fresh snapshot so
+            # mappings added or unmapped since load/serving are reflected across
+            # all subsequent single-parameter update_cpu_weights calls.
+            self._refresh_mapped_regions()
+        region = self._mapped_regions.range_for_pointer(ptr)
+        if region is not None:
+            start, end, is_file_backed = region
+            if is_file_backed and (start, end) in self._stale_mapped_ranges:
+                self._refresh_mapped_regions()
+                return self._mapped_regions.holds_pointer(ptr)
+            return is_file_backed
+        if not self._mapped_regions.available:
+            return False
+        self._refresh_mapped_regions()
+        return self._mapped_regions.holds_pointer(ptr)
+
     @torch.compiler.disable
     def update_cpu_weights(
         self, weight_dict: Dict[str, torch.Tensor]
@@ -1894,7 +1948,6 @@ class LayerwiseOffloadManager:
                 updated_names.add(name)
             return updated_names
 
-        refreshed_mapped_regions = False
         for name, loaded_weight in weight_dict.items():
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None:
@@ -1939,13 +1992,7 @@ class LayerwiseOffloadManager:
                     # kept as it is, as at load: a new checkpoint stays mapped
                     host_weight = src
                     owned.discard(name)
-                    if (
-                        not self._mapped_regions.holds(src)
-                        and not refreshed_mapped_regions
-                    ):
-                        self._mapped_regions = MappedRegions()
-                        refreshed_mapped_regions = True
-                    if self._mapped_regions.holds(src):
+                    if self._is_file_backed_cpu_weight(src):
                         file_backed.add(name)
                     else:
                         file_backed.discard(name)
@@ -1958,9 +2005,18 @@ class LayerwiseOffloadManager:
                     self._issue_host_copy(host_weight, src)
                     owned.add(name)
                     file_backed.discard(name)
+                if was_file_backed and host_weight is not existing:
+                    self._mark_mapped_tensor_released(existing)
                 self._mapped_cpu_weights[layer_idx][name] = host_weight
-                if (name in file_backed) != was_file_backed:
-                    self._mapped_bytes = sum(self.mapped_layer_bytes().values())
+                now_file_backed = name in file_backed
+                if now_file_backed != was_file_backed:
+                    nbytes = host_weight.numel() * host_weight.element_size()
+                    if now_file_backed:
+                        self._file_backed_mapped_bytes += nbytes
+                    else:
+                        self._file_backed_mapped_bytes = max(
+                            0, self._file_backed_mapped_bytes - nbytes
+                        )
                 self._mapped_store_dirty = True
                 self._courier_inflight.discard(layer_idx)
                 courier = self._mapped_courier
@@ -2041,10 +2097,10 @@ class LayerwiseOffloadManager:
 
     def mapped_layers_use_direct_read(self) -> bool:
         """Whether mapped layers currently bypass the OS page cache via O_DIRECT."""
-        if not self.enabled or not self.mapped_layer_bytes():
+        if not self.enabled or not self._file_backed_mapped_bytes:
             return False
         courier = self._mapped_courier
-        if courier is not None:
+        if courier is not None and not self._mapped_store_dirty:
             return bool(
                 not courier._broken
                 and courier.direct_read
