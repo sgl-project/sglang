@@ -43,6 +43,9 @@ from sglang.multimodal_gen.configs.models.vaes.flux3_video import (
     Flux3VideoVAEArchConfig,
     Flux3VideoVAEConfig,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -326,7 +329,31 @@ class Natten3D(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b, t, h, w, _ = x.shape
         qkv = self.qkv(x).reshape(b, t, h, w, 3, self.num_heads, self.head_dim)
-        if (
+        if qkv.device.type == "npu":
+            if (
+                self.qk_norm
+                and self.head_dim == 64
+                and self.q_norm.eps is not None
+                and self.q_norm.eps == self.k_norm.eps
+                and not self.q_norm.elementwise_affine
+                and not self.k_norm.elementwise_affine
+                and not torch.compiler.is_compiling()
+                and request_allows_lossless()
+            ):
+                from sglang.kernels.ops.diffusion.rope.flux3_video_qknorm_rope_npu_triton import (
+                    try_flux3_video_qknorm_rope_npu,
+                )
+
+                cos, sin = self.rope.cos_sin(
+                    t, h, w, qkv.dtype, qkv.device, temporal_offset=temporal_offset
+                )
+                packed = qkv if qkv.is_contiguous() else qkv.contiguous()
+                out = try_flux3_video_qknorm_rope_npu(
+                    packed, cos, sin, eps=self.q_norm.eps
+                )
+                if out is not None:
+                    return out
+        elif (
             self._fuse_qkv
             and b == 1
             and self.q_norm.eps == self.k_norm.eps
