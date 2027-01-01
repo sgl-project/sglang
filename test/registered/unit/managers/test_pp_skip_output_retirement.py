@@ -881,6 +881,7 @@ class TestLocalResultBootstrap(CustomTestCase):
         manager.is_mla_backend = False
         peer = mock.Mock()
         peer.layout.kv_layer_ids = list(range(8))
+        peer.layout.num_draft_entries = None
         info = SimpleNamespace(is_dummy=False)
         # A dummy rank takes neither KV nor aux from this stage.
         dummy = SimpleNamespace(is_dummy=True)

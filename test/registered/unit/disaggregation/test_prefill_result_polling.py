@@ -1090,9 +1090,12 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixi
         self.device_module = SimpleNamespace(
             Event=Event, current_stream=lambda: self.current_stream
         )
+        self.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
         self.disagg_metadata_buffers = SimpleNamespace(
-            set_first_token=lambda req, token: self.stream_ops.append(
-                ("write", req.rid, token.tolist(), self.current_stream)
+            queue_first_output=lambda req, token, draft_input, row: (
+                self.stream_ops.append(
+                    ("write", req.rid, token.tolist(), self.current_stream)
+                )
             )
         )
         self.disagg_prefill_early_sent_rids = set()
@@ -1211,28 +1214,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
         )
         self.assertEqual(last.stream_ops, [])
 
-    def test_result_sends_copy_their_rows_beside_the_schedule_stream(self):
-        # Only the unsent request with a finished row needs a copy.
-        stage = _PPEarlySendScheduler(is_last_rank=False)
-        ready, more, sent, gone = reqs = [
-            _early_req(rid, room)
-            for room, rid in enumerate(("ready", "more", "sent", "gone"))
-        ]
-        stage.disagg_prefill_early_sent_rids.add(sent.rid)
-        gone.to_finish = FINISH_ABORT("abort")
-        copied = []
-        with patch(
-            "sglang.srt.managers.scheduler_pp_mixin._prefetch_last_send_indices",
-            lambda _, reqs, rows_final: copied.append(
-                ([req.rid for req in reqs], stage.current_stream, rows_final)
-            ),
-        ):
-            stage._pp_pd_prefetch_result_sends(_launched(reqs, chunked_req=more))
-            self.assertEqual(copied, [([ready.rid], "copy", True)])
-            self.assertEqual(stage.stream_ops, [("wait for", "copy")])
-            stage._pp_pd_prefetch_result_sends(_launched([sent]))
-        self.assertEqual(len(copied), 1)
-
     def test_last_stage_keeps_auxiliary_output_on_the_result_path(self):
         self.enterContext(published_topology(pp_size=2))
         batch = _launched([_early_req("done", 1)])
@@ -1259,11 +1240,12 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(stage.sent, [])
         self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
 
-        def manager(*peer_layers, num_dst_ptrs=None):
+        def manager(*peer_layers, num_dst_ptrs=None, num_draft=None):
             infos = {}
             for layers in peer_layers:
                 peer = Mock()
                 peer.layout.kv_layer_ids = layers
+                peer.layout.num_draft_entries = num_draft
                 peer.keys.kv = [0] * (
                     2 * len(layers) if num_dst_ptrs is None else num_dst_ptrs
                 )
@@ -1288,14 +1270,16 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # Positional pairing (no layer ids): decode PP is 1 or matches prefill's,
         # so only a peer with exactly every layer's K and V pointers pulls the last
         # stage; any other count keeps the aux here (fails closed).
-        def positional(num_dst_ptrs):
-            peer = manager([], num_dst_ptrs=num_dst_ptrs)
+        def positional(num_dst_ptrs, num_draft=None):
+            peer = manager([], num_dst_ptrs=num_dst_ptrs, num_draft=num_draft)
             return MooncakeKVManager.decode_pulls_last_pp_stage(peer, 7, range(6, 8))
 
         self.assertTrue(positional(2 * 8))
         self.assertFalse(positional(2 * 2))  # a PP-matched rank's layers
         self.assertFalse(positional(3 * 8))  # an extra pointer per layer
-        self.assertFalse(positional(2 * 8 + 2))  # draft entries appended
+        self.assertFalse(positional(2 * 8 + 2))  # two entries nobody declared
+        self.assertTrue(positional(2 * 8 + 2, num_draft=2))  # a draft layer
+        self.assertFalse(positional(2 * 2 + 2, num_draft=2))
 
     def test_stage_asks_about_the_models_last_stage(self):
         # Layers 5 and 7 read layer 3's KV, so the model's last stage holds 3-7.
@@ -1379,15 +1363,28 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 self.assertFalse(enabled(tree_cache=cache))
         self.assertTrue(enabled(is_mla=True))
         # Layouts no token-exact check covered keep the result path: MLA KV beside
-        # Mamba state, and of the transferred state all but Mamba's.
+        # Mamba state, and of the transferred state all but Mamba's, DSA's and QSA's.
         self.assertFalse(enabled(is_hybrid_mla=True, state_types=[StateType.MAMBA]))
-        self.assertEqual(_PP_PD_EARLY_SEND_STATE_TYPES, {StateType.MAMBA})
+        self.assertEqual(
+            _PP_PD_EARLY_SEND_STATE_TYPES,
+            {
+                StateType.MAMBA,
+                StateType.DSA,
+                StateType.QSA_PENDING,
+                StateType.QSA_COMPRESSED,
+            },
+        )
         for state_types, expected in (
             ([StateType.MAMBA], True),
             ([StateType.SWA], False),
-            ([StateType.DSA], False),
+            ([StateType.DSA], True),
             ([StateType.MAMBA, StateType.SWA], False),
-            ([StateType.MAMBA, StateType.DSA], False),
+            ([StateType.MAMBA, StateType.DSA], True),
+            (
+                [StateType.MAMBA, StateType.QSA_PENDING, StateType.QSA_COMPRESSED],
+                True,
+            ),
+            ([StateType.QSA_PENDING, StateType.DSA_TAIL], False),
         ):
             with self.subTest(state_types=state_types):
                 self.assertEqual(enabled(state_types=state_types), expected)

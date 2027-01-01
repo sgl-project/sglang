@@ -969,12 +969,14 @@ class MetadataBuffers:
             if self.custom_mem_pool
             else nullcontext()
         ):
-            # RDMA requires 64-byte rows. Pin host rows for asynchronous first-token copies.
+            # RDMA requires 64-byte rows. Pin host rows for the asynchronous copies
+            # of a PP early send (queue_first_output).
+            pin_memory = device == "cpu" and is_pin_memory_available()
             self.output_ids = torch.zeros(
                 (size, 16),
                 dtype=torch.int32,
                 device=device,
-                pin_memory=device == "cpu" and is_pin_memory_available(),
+                pin_memory=pin_memory,
             )
             self.cached_tokens = torch.zeros(
                 (size, 16), dtype=torch.int32, device=device
@@ -1017,13 +1019,16 @@ class MetadataBuffers:
                 )
             # For PD + spec decode
             self.output_topk_p = torch.zeros(
-                (size, 16), dtype=torch.float32, device=device
+                (size, 16), dtype=torch.float32, device=device, pin_memory=pin_memory
             )
             self.output_topk_index = torch.zeros(
-                (size, 16), dtype=torch.int64, device=device
+                (size, 16), dtype=torch.int64, device=device, pin_memory=pin_memory
             )
             self.output_hidden_states = torch.zeros(
-                (size, hidden_size), dtype=hidden_states_dtype, device=device
+                (size, hidden_size),
+                dtype=hidden_states_dtype,
+                device=device,
+                pin_memory=pin_memory,
             )
             if self.output_dsa_topk_indices_dim > 0:
                 self.output_dsa_topk_indices = torch.full(
@@ -1031,6 +1036,7 @@ class MetadataBuffers:
                     -1,
                     dtype=torch.int32,
                     device=device,
+                    pin_memory=pin_memory,
                 )
             else:
                 self.output_dsa_topk_indices = None
@@ -1186,9 +1192,33 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_first_token(self, req: Req, token: torch.Tensor) -> None:
-        """Queue the sampled token on the forward stream before the early send."""
-        self.output_ids[req.metadata_buffer_index, :1].copy_(token, non_blocking=True)
+    def queue_first_output(
+        self, req: Req, token: torch.Tensor, draft_input=None, row: int = 0
+    ) -> None:
+        """Queue the sampled token and, when the forward drafted, row ``row`` of its
+        EAGLE draft input on the current stream before the early send."""
+        idx = req.metadata_buffer_index
+        self.output_ids[idx, :1].copy_(token, non_blocking=True)
+        if draft_input is None:
+            return
+        topk = draft_input.topk_p.size(1)
+        self.output_topk_p[idx, :topk].copy_(draft_input.topk_p[row], non_blocking=True)
+        self.output_topk_index[idx, :topk].copy_(
+            draft_input.topk_index[row], non_blocking=True
+        )
+        self.output_hidden_states[idx].copy_(
+            draft_input.hidden_states[row], non_blocking=True
+        )
+        if self.output_dsa_topk_indices is not None:
+            dst = self.output_dsa_topk_indices[idx]
+            dsa_topk_indices = draft_input.dsa_topk_indices
+            # Copied, not filled on the host, to stay behind queued writes to the row.
+            src = (
+                torch.full_like(dst, -1, device=token.device)
+                if dsa_topk_indices is None
+                else dsa_topk_indices[row]
+            )
+            dst.copy_(src, non_blocking=True)
 
     def set_buf(self, req: Req, first_token_queued: bool = False):
         self._set_customized_info(req)

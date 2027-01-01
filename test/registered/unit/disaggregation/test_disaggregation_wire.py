@@ -5325,7 +5325,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         buffers = self._make_buffers()
         req = self._make_req(None)
         req.output_ids = []
-        buffers.set_first_token(req, torch.tensor([7]))
+        buffers.queue_first_output(req, torch.tensor([7]))
         buffers.set_buf(req, first_token_queued=True)
         self.assertEqual(int(buffers.output_ids[0][0]), 7)
         req.output_ids = [101]

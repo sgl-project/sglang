@@ -13,10 +13,7 @@ import torch.distributed
 from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
-from sglang.srt.disaggregation.prefill import (
-    _may_send_last_chunk_early,
-    _prefetch_last_send_indices,
-)
+from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     all_reduce_flags,
@@ -76,6 +73,7 @@ from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
     returned_routed_experts_output,
@@ -109,11 +107,18 @@ if TYPE_CHECKING:
 _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
 _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 
-# Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
-# on: no transferred state but these, and no MLA beside them. Others keep the
-# result path.
-# Mamba's send reads the request's own slot, which only its release frees.
-_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
+# Layouts SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND takes: no transferred state but
+# these, and no MLA beside Mamba. Others keep the result path.
+# Mamba and pending QSA rows are the request's own, which only its release frees.
+# DSA and compressed QSA use the KV's own pages, written by the same forward.
+_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset(
+    {
+        StateType.MAMBA,
+        StateType.DSA,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+    }
+)
 
 
 def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
@@ -451,13 +456,20 @@ class SchedulerPPMixin:
             and self.kv_checksum_computer is None
             and not self.enable_staging
             and not self.enable_unified_cache_external_linker
-            and not self.spec_algorithm.is_eagle()
+            # Only EAGLE's draft rows are queued at launch; the PP spec relay and
+            # the other EAGLE-family drafts keep the result path.
+            and not self._pp_spec_relay
+            and (
+                not self.spec_algorithm.is_eagle()
+                or self.spec_algorithm == SpeculativeAlgorithm.EAGLE
+            )
             and not _is_npu
         )
 
     def _pp_pd_early_send_eligible(self: Scheduler, batch: ScheduleBatch, req: Req):
         """Whether req finishes its prefill in batch and its last chunk can leave
-        before the result: bootstrapped, not aborted, aux needs only the token."""
+        before the result: bootstrapped, not aborted, aux needs only the token and
+        draft rows."""
         return (
             req is not batch.chunked_req
             and req.extend_end >= len(req.origin_input_ids)
@@ -471,7 +483,8 @@ class SchedulerPPMixin:
     def _pp_pd_early_send_last_chunks(
         self: Scheduler, batch: ScheduleBatch, result, launch_event
     ) -> None:
-        """Queue final KV sends at launch. Only the last stage sends the first token."""
+        """Queue final KV sends at launch. Only the last stage sends the first token
+        and draft rows."""
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -510,34 +523,25 @@ class SchedulerPPMixin:
             )
         ):
             return
+        draft_input = None
+        if self.spec_algorithm.is_eagle():
+            from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+            # Row i of the draft extend's output belongs to batch.reqs[i].
+            draft_input = result.next_draft_input
+            if not isinstance(draft_input, EagleDraftInput):
+                return
         with self.forward_stream_ctx:
-            # An aborted request's write may land in a row already handed on. Rows are
-            # assigned before launch, so the next owner's token is written after it.
+            # An aborted request's writes may land in a row already handed on. Rows
+            # are assigned before launch, so the next owner's are queued after them.
             for i, req in reqs:
-                self.disagg_metadata_buffers.set_first_token(
-                    req, result.next_token_ids[i : i + 1]
+                self.disagg_metadata_buffers.queue_first_output(
+                    req, result.next_token_ids[i : i + 1], draft_input, i
                 )
             token_event = self.device_module.Event()
             token_event.record(self.device_module.current_stream())
         for _, req in reqs:
             self._pp_pd_send_last_chunk_early(req, token_event, send_aux=True)
-
-    def _pp_pd_prefetch_result_sends(self: Scheduler, batch: ScheduleBatch) -> None:
-        # This forward has ended, but the scheduler may already wait for a later one.
-        reqs = [
-            req
-            for req in batch.reqs
-            # A chunked request may have its last chunk in flight.
-            if req is not batch.chunked_req
-            and req.rid not in self.disagg_prefill_early_sent_rids
-            and not is_aborted(req)
-        ]
-        if not reqs:
-            return
-        with self.copy_stream_ctx:
-            _prefetch_last_send_indices(self, reqs, rows_final=True)
-        # Processing the result may rewrite the rows these copies read.
-        self.schedule_stream.wait_stream(self.copy_stream)
 
     def _pp_pd_send_last_chunk_early(
         self: Scheduler, req: Req, wait_event, send_aux: bool
@@ -785,7 +789,6 @@ class SchedulerPPMixin:
 
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
-                    self._pp_pd_prefetch_result_sends(self.mbs[next_mb_id])
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,

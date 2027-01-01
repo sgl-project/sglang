@@ -4322,10 +4322,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             else:
                 # Positional pairing: decode PP is 1 or matches prefill's, so a
-                # peer with exactly every layer's pointers runs no PP and pulls
-                # every stage. Any other count (extra per-layer or draft pointers)
-                # keeps the aux here.
-                pulls_last = len(peer.keys.kv) == _positional_kv_entries(
+                # peer with exactly every layer's pointers before its draft
+                # entries runs no PP and pulls every stage. Any other count keeps
+                # the aux here.
+                num_target = len(peer.keys.kv) - (peer.layout.num_draft_entries or 0)
+                pulls_last = num_target == _positional_kv_entries(
                     self.is_mla_backend, last_stage_layers.stop
                 )
             if not pulls_last:
