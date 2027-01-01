@@ -611,6 +611,35 @@ def test_grouped_batches_past_the_pass_limit_are_cut(grouped_experts, monkeypatc
     assert float((got.double() - want).norm() / want.norm()) < 6e-3
 
 
+def test_grouped_batches_at_the_pass_limit(grouped_experts):
+    limit = grouped.MAX_PASS_ROWS
+    ids, weights = _route(limit + 1, "rand", seed=11)
+    g = torch.Generator(device="cuda").manual_seed(11)
+    x = torch.randn((limit + 1, HIDDEN), generator=g, device="cuda").to(torch.bfloat16)
+
+    def run(rows):
+        return _grouped(grouped_experts, x[rows], ids[rows], weights[rows])
+
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    one_pass = run(slice(0, limit))
+    peak = torch.cuda.max_memory_allocated() - before
+    # The pairs' rows, their activations, one output; the sort's tables are small.
+    slots = limit * TOP_K + (grouped_experts.count + 1) * 64
+    buffers = 2 * (limit * TOP_K * HIDDEN + slots * grouped_experts.inter)
+    output = 2 * limit * HIDDEN
+    assert peak < buffers + output + output // 4
+
+    # One row more is a second pass, and changes nothing in the first.
+    two_passes = run(slice(0, limit + 1))
+    assert torch.equal(two_passes[:limit], one_pass)
+    assert torch.equal(two_passes[limit:], run(slice(limit, limit + 1)))
+    want = _exact(experts=grouped_experts, x=x, ids=ids, weights=weights)
+    assert float((two_passes.double() - want).norm() / want.norm()) < 6e-3
+    _assert_rows_match(two_passes, want)
+
+
 @pytest.mark.parametrize(
     "change",
     [

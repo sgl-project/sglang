@@ -611,9 +611,76 @@ class TestQuarkMxfp4MoeW4A16Preshuffled(TestQuarkMxfp4MoeW4A16SmallBatchKernel):
         batch["hidden_states"] = batch["hidden_states"].to(torch.float16)
         self.assertEqual(_run(scheme, layer, **batch).dtype, torch.float16)
 
+    def test_the_tables_survive_a_weights_resume_without_a_backup(self):
+        # As for the sigmoid table alone: the weights here stay, both tables are lost.
+        for intermediate in (self.COVERED_INTERMEDIATE, *self.OTHER_INTERMEDIATES):
+            weights = _random_weights(
+                seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+            )
+            first = self._covered(weights=weights)
+            second = self._covered(weights=weights)
+            model = torch.nn.ModuleList([first[1], second[1]])
+            tables = [
+                first[0]._w4a16_experts.sigmoid,
+                self.grouped.expert_mask(NUM_EXPERTS, torch.device("cuda", 0)),
+            ]
+            buffers = {t.data_ptr() for t in model.buffers()}
+            self.assertLessEqual({t.data_ptr() for t in tables}, buffers)
+            self.assertEqual(tables[1].tolist(), [1] * NUM_EXPERTS + [0])
+            for num_tokens in (8, self.LIMIT + 1, 300):
+                with self.subTest(intermediate=intermediate, num_tokens=num_tokens):
+                    batch = self._batch(num_tokens)
+                    want = _run(*first, **batch).clone()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        replayed = _run(*first, **batch)
+
+                    state = _export_static_state(model)
+                    for table in tables:
+                        table.zero_()
+                    # A masked pair's row is never written: leave NaN in its place.
+                    pairs = (num_tokens * self.COVERED_TOP_K, self.COVERED_HIDDEN)
+                    stale = torch.full(
+                        pairs, float("nan"), dtype=torch.bfloat16, device="cuda"
+                    )
+                    del stale
+                    self.assertFalse(torch.equal(_run(*first, **batch), want))
+                    _import_static_state(model, state)
+
+                    later = self._covered(weights=weights)  # prepared after the resume
+                    for scheme, layer in (first, second, later):
+                        self.assertTrue(torch.equal(_run(scheme, layer, **batch), want))
+                    replayed.zero_()
+                    graph.replay()
+                    self.assertTrue(torch.equal(replayed, want))
+
+    def test_a_weight_checker_reset_leaves_the_tables(self):
+        scheme, layer = self._covered()
+        tables = [
+            scheme._w4a16_experts.sigmoid.view(torch.int32),  # it holds NaNs
+            self.grouped.expert_mask(NUM_EXPERTS, torch.device("cuda", 0)),
+        ]
+        want = [table.clone() for table in tables]
+        parallel = SimpleNamespace(
+            tp_rank=0, tp_size=1, dp_rank=0, attn_dp_size=1, pp_rank=0, pp_size=1
+        )
+        module = "sglang.srt.model_executor.weight_checker"
+        with (
+            mock.patch(f"{module}.get_parallel", return_value=parallel),
+            mock.patch(f"{module}.assert_weight_cache_inactive"),
+        ):
+            WeightChecker(get_model=lambda: layer).handle(
+                "reset_tensors", role="target"
+            )
+        for table, before in zip(tables, want):
+            self.assertTrue(torch.equal(table, before))
+
     # The base class's cases about the choice between the kernel and triton_kernels.
     test_the_other_widths_take_the_kernel_and_match_triton_kernels = None
     test_a_row_with_one_low_weight_local_expert_is_not_lost = None
+    # Both tables are covered above.
+    test_the_sigmoid_table_survives_a_weights_resume_without_a_backup = None
+    test_a_weight_checker_reset_leaves_the_sigmoid_table = None
     test_only_batches_up_to_the_row_limit_take_the_kernel = None
     test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them = None
     test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does = None

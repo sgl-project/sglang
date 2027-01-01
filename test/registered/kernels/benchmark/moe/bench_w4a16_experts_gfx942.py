@@ -30,7 +30,7 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
 )
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=90, stage="base-a-jit-kernel-benchmark", runner_config="amd")
+register_amd_ci(est_time=180, stage="base-a-jit-kernel-benchmark", runner_config="amd")
 
 LAYERS = 10
 # MiniMax-M3.1 at TP8, TP4 and TP2, the shapes the kernel covers.
@@ -40,9 +40,10 @@ EXPERTS, HIDDEN, INTERMEDIATES, TOP_K = 128, 6144, (384, 768, 1536), 4
 POOLS = {1: 4, 2: 16, 4: 24, 8: 26, 16: 46, 32: 64, 64: 128}
 
 
-# LAYERS schemes over random weights of a covered shape: (scheme, layer module).
-@functools.lru_cache(maxsize=1)
-def _layers(intermediate: int):
+# LAYERS schemes over random weights of a covered shape: (scheme, layer module). A layer
+# on AITER's weight layout keeps nothing for triton_kernels, so each arm builds its own.
+@functools.lru_cache(maxsize=2)
+def _layers(intermediate: int, provider: str):
     config = MoeRunnerConfig(
         activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0, top_k=TOP_K
     )
@@ -76,7 +77,10 @@ def _layers(intermediate: int):
                 name, torch.nn.Parameter(tensor, requires_grad=False)
             )
         scheme.create_moe_runner(layer, config)
+        if provider == "triton":
+            scheme._prepare_w4a16_experts_gfx942 = lambda *args, **kwargs: None
         scheme.process_weights_after_loading(layer)
+        assert (scheme._w4a16_experts is None) == (provider == "triton")
         built.append((scheme, layer))
     return built
 
@@ -114,9 +118,7 @@ def benchmark(rows: int, intermediate: int, provider: str):
         import triton_kernels  # noqa: F401
     except ImportError:
         marker.skip("requires triton_kernels")
-    layers = _layers(intermediate)
-    kernels = [scheme._w4a16_experts for scheme, _ in layers]
-    assert all(kernel is not None for kernel in kernels)
+    layers = _layers(intermediate, provider)
     turns = EXPERTS // POOLS[rows]
     batches = [
         [_batch(rows, seed=1000 * rows + i, turn=turn) for i in range(LAYERS)]
@@ -128,13 +130,7 @@ def benchmark(rows: int, intermediate: int, provider: str):
         for (scheme, layer), batch in zip(layers, batches[next(calls) % turns]):
             scheme.apply_weights(layer, batch)
 
-    try:
-        for (scheme, _), kernel in zip(layers, kernels):
-            scheme._w4a16_experts = kernel if provider == "flydsl" else None
-        return marker.do_bench(step, disable_log_bandwidth=True)
-    finally:
-        for (scheme, _), kernel in zip(layers, kernels):
-            scheme._w4a16_experts = kernel
+    return marker.do_bench(step, disable_log_bandwidth=True)
 
 
 if __name__ == "__main__":

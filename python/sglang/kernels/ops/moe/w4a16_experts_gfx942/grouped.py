@@ -17,7 +17,13 @@ import torch
 
 from . import HIDDEN, MAX_ROWS, TOP_K, W4a16Experts
 
-__all__ = ["aiter_has_grouped_gemms", "build", "grouped_experts_gfx942", "preshuffle"]
+__all__ = [
+    "aiter_has_grouped_gemms",
+    "build",
+    "expert_mask",
+    "grouped_experts_gfx942",
+    "preshuffle",
+]
 
 # AITER's "swiglu" is SwiGLU-OAI at this slope alone; its clamp is an argument.
 SWIGLU_ALPHA = 1.702
@@ -81,9 +87,10 @@ def _sum_kernel(device):
 
 
 # Which experts AITER's sort keeps: all but one more, where the unrouted pairs go.
-# It reads this table at every index unchecked, so a -1 must not reach it.
+# It reads this table at every index unchecked, so a -1 must not reach it. One tensor a
+# process, first built while the weights load: the caller keeps it over a weights resume.
 @functools.lru_cache(maxsize=None)
-def _expert_mask(num_experts: int, device):
+def expert_mask(num_experts: int, device):
     mask = torch.ones(num_experts + 1, dtype=torch.int32, device=device)
     mask[num_experts] = 0
     return mask
@@ -142,9 +149,9 @@ def grouped_experts_gfx942(
     weights = topk_weights.to(torch.float32).contiguous()
     tile_m, (n1, k1), (n2, k2) = _tile(inter, rows)
     # The pairs in expert order, every expert's padded to a multiple of tile_m.
-    sorted_ids, sorted_weights, experts, valid, _ = moe_sorting(
+    sorted_ids, sorted_weights, experts, valid, out = moe_sorting(
         torch.where(ids < 0, num_experts, ids), weights, num_experts + 1, HIDDEN,
-        torch.bfloat16, tile_m, expert_mask=_expert_mask(num_experts, x.device),
+        torch.bfloat16, tile_m, expert_mask=expert_mask(num_experts, x.device),
     )  # fmt: skip
     common = dict(
         sorted_expert_ids=experts, cumsum_tensor=valid, NE=num_experts,
@@ -165,7 +172,10 @@ def grouped_experts_gfx942(
         M_logical=rows, max_sorted=act.shape[0], tile_n=n2, tile_k=k2,
         epilog="reduce", **common,
     )  # fmt: skip
-    out = torch.empty_like(x)
+    # Under a mask the sort allocates an output for that other epilogue, up to 384 MiB:
+    # the sum writes every element of it.
+    if out.shape != x.shape or out.dtype != x.dtype or not out.is_contiguous():
+        out = torch.empty_like(x)
     stream = torch.cuda.current_stream(x.device)
     _sum_kernel(x.device)(
         y.data_ptr(), ids.data_ptr(), weights.data_ptr(), out.data_ptr(), rows, stream

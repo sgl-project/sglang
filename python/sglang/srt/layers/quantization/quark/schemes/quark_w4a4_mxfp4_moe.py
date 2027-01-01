@@ -1632,7 +1632,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if experts is None:
             return False
         grouped.build(experts, self.num_experts, self._w4a16_clamp_limit)
-        self._register_w4a16_tables(layer, sigmoid=experts.sigmoid)
+        self._register_w4a16_tables(
+            layer,
+            sigmoid=experts.sigmoid,
+            expert_mask=grouped.expert_mask(self.num_experts, experts.sigmoid.device),
+        )
         self._w4a16_experts = experts
         return True
 
