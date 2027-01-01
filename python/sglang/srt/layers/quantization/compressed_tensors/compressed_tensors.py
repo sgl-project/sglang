@@ -82,12 +82,12 @@ from sglang.srt.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
     UnquantizedLinearMethod,
 )
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.platforms.device_mixin import DeviceCapability
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cpu, is_hip, is_npu, is_sail, is_xpu
@@ -119,10 +119,10 @@ _LAYER_MLP_PREFIX = re.compile(r"^(?!re:)(.*\.layers\.\d+\.mlp)\.")
 _FUSION_PROBE_LAYERS = 256
 _EXPERT_PROJS = ("gate_proj", "up_proj", "down_proj")
 _SHARED_EXPERT_NAMES = ("shared_experts", "shared_expert")
-_EXPERT_PROBE_TAILS = tuple(
+_EXPERT_PROBE_TAILS = ("mlp.experts",) + tuple(
     f"mlp.{expert}.{proj}"
     for expert in ("experts.0", *_SHARED_EXPERT_NAMES)
-    for proj in _EXPERT_PROJS
+    for proj in (*_EXPERT_PROJS, "gate_up_proj")
 )
 
 
@@ -173,14 +173,19 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.sparsity_scheme_map = sparsity_scheme_map
         self.sparsity_ignore_list = sparsity_ignore_list
         self.config = config
-        self.packed_modules_mapping = packed_modules_mapping or {}
         self.linear_fp8_config = linear_fp8_config
+        self.update_packed_modules_mapping(packed_modules_mapping or {})
         # Model adapters set these when their checkpoints name only quantized
         # modules in `targets`, when layer prefixes differ from those names, or
         # when every routed expert of a fused bank must resolve one scheme.
         self.ignore_unmatched_layers = False
         self.checkpoint_layer_name: Optional[Callable[[str], str]] = None
         self.check_all_experts = False
+
+    def update_packed_modules_mapping(self, mapping: dict[str, list[str]]) -> None:
+        super().update_packed_modules_mapping(mapping)
+        if self.linear_fp8_config is not None:
+            self.linear_fp8_config.update_packed_modules_mapping(mapping)
 
     @property
     def kv_cache_quant_algo(self) -> Optional[str]:
@@ -224,18 +229,30 @@ class CompressedTensorsConfig(QuantizationConfig):
         is resolved per MoE layer with should_ignore_layer, so names and
         regexes match alike.
         """
+        # Only shared linears use the nested FP8 config. Its ignore entries
+        # may name a parent module, unlike compressed-tensors' plain names.
+        fp8_ignore = (
+            self.linear_fp8_config.ignored_layers
+            if self.linear_fp8_config is not None
+            else []
+        )
         prefixes = set()
-        for name in self.ignore:
-            match = _LAYER_MLP_PREFIX.match(name)
+        probe_all = False
+        for name in (*self.ignore, *fp8_ignore):
+            path = f"model.{name}" if name.startswith("layers.") else name
+            match = _LAYER_MLP_PREFIX.match(path)
             if match is not None:
                 prefixes.add(match.group(1))
-            elif name.startswith("re:") or any(
-                f".{tail}".endswith(f".{name}") for tail in _EXPERT_PROBE_TAILS
+            elif (
+                name.startswith("re:")
+                or name in fp8_ignore
+                or any(f".{tail}".endswith(f".{name}") for tail in _EXPERT_PROBE_TAILS)
             ):
-                # Names no layer but may match expert modules: probe them all.
-                prefixes.update(
-                    f"model.layers.{i}.mlp" for i in range(_FUSION_PROBE_LAYERS)
-                )
+                probe_all = True
+        if probe_all:
+            prefixes.update(
+                f"model.layers.{i}.mlp" for i in range(_FUSION_PROBE_LAYERS)
+            )
 
         def ignored(layer_name: str) -> bool:
             return should_ignore_layer(
@@ -244,13 +261,31 @@ class CompressedTensorsConfig(QuantizationConfig):
                 fused_mapping=self.packed_modules_mapping,
             )
 
+        def shared_ignored(layer: str, proj: str) -> bool:
+            if ignored(f"{layer}.{proj}"):
+                return True
+            # Shared MLPs pack gate and up. Match the packed name directly
+            # so the per-projection comparison still handles partial lists.
+            linear = f"{layer}.{proj}"
+            if proj != "down_proj":
+                linear = f"{layer}.gate_up_proj"
+                if check_equal_or_regex_match(linear, self.ignore):
+                    return True
+            return bool(fp8_ignore) and is_layer_skipped(
+                linear,
+                fp8_ignore,
+                fused_mapping=self.packed_modules_mapping,
+            )
+
         for prefix in prefixes:
+            routed_layer_ignored = ignored(f"{prefix}.experts")
             for proj in _EXPERT_PROJS:
-                routed = ignored(f"{prefix}.experts.0.{proj}")
+                routed = routed_layer_ignored or ignored(f"{prefix}.experts.0.{proj}")
                 # A model names its shared expert one way, so an ignored
                 # projection under either name counts as ignored.
                 shared = any(
-                    ignored(f"{prefix}.{name}.{proj}") for name in _SHARED_EXPERT_NAMES
+                    shared_ignored(f"{prefix}.{name}", proj)
+                    for name in _SHARED_EXPERT_NAMES
                 )
                 if shared != routed:
                     return False
@@ -284,6 +319,14 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.ignore = [
             new for name in self.ignore if (new := map_target(name)) is not None
         ]
+        if self.linear_fp8_config is not None:
+            self.linear_fp8_config.ignored_layers = list(
+                dict.fromkeys(
+                    new
+                    for name in self.linear_fp8_config.ignored_layers
+                    if (new := map_target(name)) is not None
+                )
+            )
         self.sparsity_scheme_map = {
             new: value
             for name, value in self.sparsity_scheme_map.items()
@@ -312,7 +355,13 @@ class CompressedTensorsConfig(QuantizationConfig):
             # If linear_fp8_config is set, use FP8 for linear layers
             # This allows mixed quantization: experts with int4, linear layers with fp8
             if self.linear_fp8_config is not None:
-                return Fp8LinearMethod(self.linear_fp8_config)
+                if should_ignore_layer(
+                    prefix,
+                    ignore=self.ignore,
+                    fused_mapping=self.packed_modules_mapping,
+                ):
+                    return UnquantizedLinearMethod()
+                return self.linear_fp8_config.get_quant_method(layer, prefix)
             scheme = self.get_linear_scheme(layer=layer, layer_name=prefix)
             if scheme is None:
                 return UnquantizedLinearMethod()
@@ -1154,6 +1203,12 @@ class CompressedTensorsConfig(QuantizationConfig):
         use the quantization scheme corresponding to the matched target
         to select the CompressedTensorsMoEScheme used for infernece.
         """
+
+        # A checkpoint can name the fused layer itself or its projections.
+        if should_ignore_layer(
+            layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
+        ):
+            return None
 
         # FusedMoE was made by combining multiple Linears so need to
         # make sure quantization config for Linear can target it
