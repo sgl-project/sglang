@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sglang.srt.dllm.blocks import DllmStep, OutputBlocks
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    clipped_remaining_decode,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
-    CLIP_MAX_NEW_TOKENS,
     AddReqResult,
     BlockConstraint,
     PrefillAdder,
@@ -19,6 +21,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.prefill_match import MatchScope
 
 
 def block_quota(config: DllmConfig, *, input_tokens: int) -> int:
@@ -37,9 +40,8 @@ class DllmAdmission:
         self._separate = config.requires_separate_context_encoding
 
     def _output_span(self, req: Req) -> int:
-        remaining = max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
         return OutputBlocks.at_input(req.dllm_config, req.seqlen).span(
-            min(remaining, CLIP_MAX_NEW_TOKENS)
+            clipped_remaining_decode(req)
         )
 
     def _incoming_block(self, req: Req) -> BlockConstraint:
@@ -59,13 +61,18 @@ class DllmAdmission:
         )
 
     def add_incoming(
-        self, req: Req, *, truncation_align_size: int | None
+        self,
+        req: Req,
+        *,
+        truncation_align_size: int | None,
+        match: MatchScope | None = None,
     ) -> PrefillOutcome:
         return self.adder.add_one_req(
             req,
             has_chunked_req=True,
             truncation_align_size=truncation_align_size,
             block=self._incoming_block(req),
+            match=match,
         )
 
     def add_staged_reqs(self, reqs: list[Req]) -> AddReqResult:
@@ -99,6 +106,10 @@ class DllmAdmission:
         elif context:
             length = min(length, step.width)
         extend = min(length, limit)
+        if context and not self.adder.mm_patches_fit(
+            req, req.prefix_len, req.prefix_len + extend
+        ):
+            return AddReqResult.NO_TOKEN
         # Reserve only positions beyond this block. An unfinished context
         # will return for its next slice before any output can be generated.
         decode_tokens = (

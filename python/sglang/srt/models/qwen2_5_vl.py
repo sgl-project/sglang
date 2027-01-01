@@ -39,6 +39,11 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
     Qwen2_5_VLVisionConfig,
 )
 
+from sglang.media_input.vision_grid import (
+    permute_inv,
+    vision_position_ids,
+    vision_window_index,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
@@ -58,6 +63,10 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -71,12 +80,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import (
-    permute_inv,
-    vision_position_ids,
-    vision_window_index,
-)
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.packed_pixels import materialize_pixel_features
 from sglang.srt.multimodal.vision_geometry_cache import (
     BoundedVisionGeometryCache,
     tensor_version_token,
@@ -565,9 +570,6 @@ class Qwen2_5_VisionTransformer(nn.Module):
         x: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        if self.enable_cg:
-            return self.forward_with_cuda_graph(x, grid_thw)
-
         # patchify
         x = x.to(device=self.device, dtype=self.dtype)
         x = self.patch_embed(x)
@@ -580,6 +582,16 @@ class Qwen2_5_VisionTransformer(nn.Module):
         x = x.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
         x = x[geometry.window_index, :, :]
         x = x.reshape(seq_len, -1)
+
+        if self.enable_cg:
+            return self.cuda_graph_runner.run(
+                x=x,
+                position_embeddings=geometry.position_embeddings,
+                cu_seqlens=geometry.cu_seqlens,
+                cu_window_seqlens=geometry.cu_window_seqlens,
+                output_indices=geometry.reverse_indices,
+                attention_layout_key=(geometry.full_layout, geometry.cu_window_layout),
+            )
 
         # pre-compute attention metadata once for all layers (two variants)
         full_metadata = prepare_vision_attention_metadata(
@@ -593,12 +605,11 @@ class Qwen2_5_VisionTransformer(nn.Module):
             max_seqlen=geometry.max_window_seqlen,
         )
 
-        # transformers
+        fullatt_indexes = self.fullatt_block_indexes
+        if isinstance(fullatt_indexes, torch.Tensor):
+            fullatt_indexes = fullatt_indexes.tolist()
         x = x.unsqueeze(1)
         for layer_num, blk in enumerate(self.blocks):
-            fullatt_indexes = self.fullatt_block_indexes
-            if isinstance(fullatt_indexes, torch.Tensor):
-                fullatt_indexes = fullatt_indexes.tolist()
             if layer_num in fullatt_indexes:
                 cu_seqlens_now = geometry.cu_seqlens
                 metadata_now = full_metadata
@@ -612,39 +623,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
                 forward_metadata=metadata_now,
             )
 
-        # adapter
-        x = self.merger(x)
-        x = x[geometry.reverse_indices, :]
-
-        return x
-
-    def forward_with_cuda_graph(
-        self,
-        x: torch.Tensor,
-        grid_thw: torch.Tensor,
-    ) -> torch.Tensor:
-        # patchify
-        x = x.to(device=self.device, dtype=self.dtype)
-        x = self.patch_embed(x)
-
-        seq_len, _ = x.size()
-        geometry = _resolve_qwen2_5_vision_geometry(
-            self, grid_thw, seq_len, x.device, x.dtype
-        )
-
-        # [G, M, hidden]
-        x = x.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
-        x = x[geometry.window_index, :, :]
-        x = x.reshape(seq_len, -1)
-
-        return self.cuda_graph_runner.run(
-            x=x,
-            position_embeddings=geometry.position_embeddings,
-            cu_seqlens=geometry.cu_seqlens,
-            cu_window_seqlens=geometry.cu_window_seqlens,
-            output_indices=geometry.reverse_indices,
-            attention_layout_key=(geometry.full_layout, geometry.cu_window_layout),
-        )
+        return self.merger(x)[geometry.reverse_indices, :]
 
 
 class Qwen2_5_VLForConditionalGeneration(nn.Module):
@@ -680,15 +659,20 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
-            "attn.qkv": "attn.qkv_proj",
+            ".attn.qkv.": ".attn.qkv_proj.",
         },
         orig_to_new_prefix={
+            "attn.qkv.": "attn.qkv_proj.",
             # mapping for new names in checkpoint saved after transformers v4.52
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
             # mapping for original checkpoint
             "lm_head.": "language_model.lm_head.",
             "model.": "language_model.model.",
+        },
+        orig_to_new_suffix={
+            ".attn.qkv": ".attn.qkv_proj",
+            "attn.qkv": "attn.qkv_proj",
         },
     )
 
@@ -731,12 +715,16 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         if should_skip_vision_tower(config):
             self.visual = None
         else:
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                allow_serialized_fp8=True,
+                pass_through_other=True,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+            )
             self.visual = Qwen2_5_VisionTransformer(
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-                # NOTE: Qwen2_5-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
-                # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
-                quant_config=quant_config,
+                quant_config=vision_quant_config,
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
                 max_position_embeddings=self.config.max_position_embeddings,
@@ -765,8 +753,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
         # in qwen-vl, last dim is the same
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+        pixel_values = materialize_pixel_features(
+            items, device=self.visual.device, dtype=self.visual.dtype
         )
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
 
@@ -807,8 +795,8 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
         # in qwen-vl, last dim is the same
-        pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+        pixel_values = materialize_pixel_features(
+            items, device=self.visual.device, dtype=self.visual.dtype
         )
         video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
         assert pixel_values.dim() == 2, pixel_values.dim()

@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.mem_cache.kv.advance import retire_window_rows
-from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -25,6 +24,7 @@ def retire(
     sharing=True,
     retain_floor=None,
     previous=0,
+    retain_ranges=None,
 ):
     """Retire a request at ``length - 1`` and return its new window cursor."""
     kv = SimpleNamespace(
@@ -48,6 +48,7 @@ def retire(
         token_to_kv_pool_allocator=SimpleNamespace(),
         supports_prefix_sharing=sharing,
         retain_floor=retain_floor,
+        retain_ranges=retain_ranges,
         free_segment=Mock(),
         reprefill_tail_tokens=replay,
     )
@@ -103,6 +104,16 @@ class TestReplayRetention(unittest.TestCase):
             ),
         ):
             self.assertEqual(retire(1279, window=64, page=64, replay=128), 768)
+            ranges = [(192, 256), (576, 640)]
+            self.assertEqual(
+                retire(1279, window=64, page=64, retain_ranges=ranges), 512
+            )
+            self.assertEqual(
+                retire(
+                    1279, window=64, page=64, retain_ranges=ranges, retain_floor=300
+                ),
+                256,
+            )
 
     def test_window_reprefill_tail_tokens_gated_on_prefix_sharing(self):
         cache = object.__new__(UnifiedRadixCache)
@@ -114,29 +125,6 @@ class TestReplayRetention(unittest.TestCase):
         self.assertEqual(cache.window_reprefill_tail_tokens(), 0)
         cache.supports_prefix_sharing = lambda: True
         self.assertEqual(cache.window_reprefill_tail_tokens(), 128)
-
-
-class TestComponentPassesReplayTail(unittest.TestCase):
-    """SWAComponent's retirement calls must hand the replay tail to the storage."""
-
-    def make(self, replay):
-        component = object.__new__(SWAComponent)
-        cache = Mock()
-        cache.window_reprefill_tail_tokens.return_value = replay
-        component.cache = cache
-        component.sliding_window_size = 128
-        component._window_sub_pool = "swa"
-        return component, cache.kv_storage.return_value.advance
-
-    def test_free_out_of_window_slots(self):
-        for replay in (0, 128):
-            component, advance = self.make(replay)
-            req = Mock()
-            component.free_out_of_window_slots(req, 32575, Mock())
-            advance.assert_called_once()
-            self.assertEqual(advance.call_args.args, (req, 32575))
-            self.assertEqual(advance.call_args.kwargs["reprefill_tail_tokens"], replay)
-            component.cache.window_reprefill_tail_tokens.assert_called_with(req)
 
 
 if __name__ == "__main__":

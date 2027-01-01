@@ -58,7 +58,7 @@ import { config } from "/src/snippets/configs/zai-org/glm-45v.jsx";
 **Example with full multimodal optimizations:**
 ```bash Command
 SGLANG_VLM_CACHE_SIZE_MB=0 \
-python -m sglang.launch_server \
+sglang serve \
   --mm-feature-transport cuda_ipc \
   --model-path zai-org/GLM-4.5V \
   --host 0.0.0.0 \
@@ -262,7 +262,7 @@ Generated text: A person wearing blue gloves is using a microscope. They are adj
 GLM-4.5V supports thinking mode for enhanced reasoning. Enable thinking mode during deployment:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-4.5V \
   --reasoning-parser glm45 \
   --tp 4 \
@@ -338,7 +338,7 @@ response = client.chat.completions.create(
 GLM-4.5V supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path zai-org/GLM-4.5V \
   --reasoning-parser glm45 \
   --tool-call-parser glm \

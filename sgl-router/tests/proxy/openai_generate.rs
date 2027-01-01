@@ -13,7 +13,7 @@ use sgl_router::state::kv_events::HashTree;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::common::cache_aware_fixture::{openai_router, radix_router, radix_router_with, MODEL};
+use crate::common::cache_aware_fixture::{openai_router, radix_router_with, MODEL};
 use crate::common::mock_worker::MockWorker;
 use crate::common::streaming::{collect_body, parse_sse_data};
 
@@ -123,7 +123,12 @@ async fn a_finished_stream_sends_no_abort() {
 async fn completions_go_to_the_engine_route_when_unsupported() {
     let engine = MockWorker::start(vec![]).await;
     // Without OpenAI settings from `/server_info`, the router cannot match SGLang.
-    let app = radix_router(&[(&engine, WorkerMode::Plain)], HashTree::new());
+    let app = radix_router_with(
+        &[(&engine, WorkerMode::Plain)],
+        HashTree::new(),
+        None,
+        false,
+    );
     let request = json!({"model": MODEL, "prompt": "hi"});
     assert_eq!(complete(&app, request.clone()).await.0, StatusCode::OK);
     let mut sent = engine.captured_json().await;
@@ -153,6 +158,120 @@ async fn strict_lowering_returns_before_dispatch_and_still_serves_supported_requ
 
     assert_eq!(complete(&ready, request).await.0, StatusCode::OK);
     assert!(engine.captured_json().await["sampling_params"].is_object());
+}
+
+fn strict_router(
+    router_defaults: serde_json::Map<String, Value>,
+    workers: Vec<(
+        &str,
+        String,
+        Option<sglang_processor::openai::OpenAiSettings>,
+    )>,
+) -> (
+    std::sync::Arc<sgl_router::server::app_context::AppContext>,
+    Router,
+) {
+    use sgl_router::discovery::{ModelId, WorkerId, WorkerSpec};
+    use sgl_router::policies::factory::build_registry;
+    use sgl_router::proxy::Proxy;
+    use sgl_router::server::app::build_router;
+    use sgl_router::server::app_context::AppContext;
+    use sgl_router::state::kv_events::BlockSizeOracle;
+    use sgl_router::tokenizer::TokenizerRegistry;
+    use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
+    use std::sync::Arc;
+
+    let mut cfg = crate::common::cache_aware_fixture::config();
+    cfg.server.strict_openai_lowering = true;
+    cfg.model.default_chat_template_kwargs = router_defaults.into_iter().collect();
+    let registry = WorkerRegistry::default();
+    for (id, url, openai) in workers {
+        registry
+            .add_with_cb(
+                WorkerSpec {
+                    id: WorkerId(id.into()),
+                    url,
+                    mode: WorkerMode::Plain,
+                    model_ids: vec![ModelId(MODEL.into())],
+                    ..Default::default()
+                },
+                None,
+                EngineProfile {
+                    openai: openai.map(Arc::new),
+                    ..WireProtocol::default().into()
+                },
+            )
+            .unwrap();
+    }
+    let (tree, oracle) = (Arc::new(HashTree::new()), BlockSizeOracle::new());
+    oracle.try_set(1).unwrap();
+    let policies = build_registry(&cfg, tree, oracle).unwrap();
+    let ctx = Arc::new(AppContext::new(
+        cfg.clone(),
+        Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
+        Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
+        Arc::new(registry),
+        Arc::new(policies),
+    ));
+    let app = build_router(ctx.clone());
+    (ctx, app)
+}
+
+#[tokio::test]
+async fn strict_lowering_returns_service_unavailable_on_mixed_and_incompatible_scopes() {
+    use sglang_processor::openai::OpenAiSettings;
+
+    let (w1, w2) = (
+        MockWorker::start(vec![]).await,
+        MockWorker::start(vec![]).await,
+    );
+    let (_ctx, mixed) = strict_router(
+        serde_json::Map::new(),
+        vec![
+            ("w1", w1.url.clone(), Some(OpenAiSettings::default())),
+            ("w2", w2.url.clone(), None),
+        ],
+    );
+    let chat_req = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+    let comp_req = json!({"model": MODEL, "prompt": "hi"});
+    for (uri, body) in [
+        ("/v1/completions", comp_req.clone()),
+        ("/v1/chat/completions", chat_req.clone()),
+    ] {
+        let (status, resp) = post(&mixed, uri, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&resp).unwrap()["error"]["code"],
+            "openai_lowering_failed"
+        );
+    }
+    assert!(w1.captured.lock().unwrap().last_body.is_none());
+
+    // Incompatible chat template fails strict chat 503 while `/v1/completions` still succeeds 200.
+    let (ctx, incompatible) = strict_router(
+        serde_json::Map::new(),
+        vec![(
+            "w1",
+            w1.url.clone(),
+            Some(OpenAiSettings {
+                chat_template: Some("llama-2".into()),
+                ..Default::default()
+            }),
+        )],
+    );
+    let (status, resp) = post(&incompatible, "/v1/chat/completions", chat_req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resp).unwrap()["error"]["code"],
+        "openai_lowering_failed"
+    );
+    assert!(ctx
+        .metrics
+        .render()
+        .contains("outcome=\"worker_chat_template_override\""));
+    assert!(w1.captured.lock().unwrap().last_body.is_none());
+    assert_eq!(complete(&incompatible, comp_req).await.0, StatusCode::OK);
+    assert!(w1.captured_json().await["sampling_params"].is_object());
 }
 
 #[tokio::test]
