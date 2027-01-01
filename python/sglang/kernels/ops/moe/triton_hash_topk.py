@@ -10,6 +10,10 @@ import torch
 import triton
 import triton.language as tl
 
+# Mirrors kRenormalizeSumEpsilon in csrc/deepseek_v4/hash_topk.cuh and
+# _RENORMALIZE_SUM_EPSILON in sglang/srt/layers/moe/topk.py.
+_RENORMALIZE_SUM_EPSILON = tl.constexpr(1e-20)
+
 
 @triton.jit
 def _hash_topk_triton_kernel(
@@ -43,13 +47,27 @@ def _hash_topk_triton_kernel(
         other=0.0,
     ).to(tl.float32)
 
-    softplus = tl.maximum(logit, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(logit)))
-    weight = tl.sqrt(softplus)
+    # Compute sqrt(softplus(x)) accurately across the full fp32 range without a
+    # threshold jump. For z = exp(-|x|) and u = 1 + z, u - 1 is exact when u > 1
+    # (Sterbenz's lemma), so r = log1p(z) / z = (1 if u == 1 else log(u) / (u - 1))
+    # avoids catastrophic cancellation for small z. Then:
+    #   x <= 0: sqrt(log1p(exp(x))) = exp(0.5 * x) * sqrt(r)
+    #   x >  0: sqrt(x + log1p(exp(-x))) = sqrt(x + z * r)
+    z = tl.exp(-tl.abs(logit))
+    u = 1.0 + z
+    r = tl.where(u == 1.0, 1.0, tl.log(u) / (u - 1.0))
+    weight = tl.where(
+        logit <= 0.0,
+        tl.exp(0.5 * logit) * tl.sqrt(r),
+        tl.sqrt(logit + z * r),
+    )
     weight = tl.where(routed_mask, weight, 0.0)
     routed_sum = tl.sum(weight, axis=0)
 
     shared_weight = 1.0 / routed_scaling_factor
-    final_weight = tl.where(is_shared, shared_weight, weight / routed_sum)
+    final_weight = tl.where(
+        is_shared, shared_weight, weight / (routed_sum + _RENORMALIZE_SUM_EPSILON)
+    )
     shared_id = num_routed_experts + (k_off - topk_routed)
     final_id = tl.where(is_shared, shared_id, expert_id).to(tl.int32)
 
