@@ -682,7 +682,9 @@ class Flux3ActionObservationEncodingStage(PipelineStage):
             action_ids.to(device),
             torch.zeros(1, device=device),
         )
-        forward_context = set_forward_context(current_timestep=0, attn_metadata=None)
+        forward_context = set_forward_context(
+            current_timestep=0, attn_metadata=None, forward_batch=batch
+        )
         if self._graph.enabled:
             # Both components are resident whenever graphs are enabled.
             with self._vae_use(), self._transformer_use(), forward_context:
@@ -690,10 +692,11 @@ class Flux3ActionObservationEncodingStage(PipelineStage):
                 # Replays overwrite the outputs; the states outlive this request.
                 tensors = tuple(t.clone() for t in captured)
         else:
-            with self._vae_use():
-                video = self._encode_frame(frame)
-            with self._transformer_use(), forward_context:
-                tensors = self._encode_streams(video, *stream_inputs)
+            with forward_context:
+                with self._vae_use():
+                    video = self._encode_frame(frame)
+                with self._transformer_use():
+                    tensors = self._encode_streams(video, *stream_inputs)
         state["flux3_conditioning"] = _states_from_tensors(
             ["video_cond", f"{cfg.action_modality}_cond"], tensors
         )

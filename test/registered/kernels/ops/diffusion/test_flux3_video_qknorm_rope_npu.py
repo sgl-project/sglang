@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import types
 from unittest import mock
 
 import pytest
@@ -289,6 +290,105 @@ def test_guards_autograd_compile_dispatch_format_and_shapes():
     with torch.enable_grad():
         with pytest.raises(ValueError):
             flux3_video_qknorm_rope(qkv.clone().requires_grad_(True), cos, sin)
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+def test_flux3_observation_stage_propagates_request_quality_to_vae(
+    use_cuda_graph: bool,
+):
+    import sglang.multimodal_gen.runtime.models.vaes.flux3_video_vae as vae_mod
+    import sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.flux3_action as action_mod
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        request_allows_lossless,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.flux3 import Flux3SegmentState
+
+    dev = torch.device("npu:0")
+    torch.manual_seed(42)
+    attn = (
+        vae_mod.Natten3D(
+            dim=256, window_size=[3, 3, 3], num_heads=4, causal=True, qk_norm=True
+        )
+        .to(device=dev, dtype=torch.bfloat16)
+        .eval()
+    )
+    x = torch.randn(1, 2, 4, 4, 256, device=dev, dtype=torch.bfloat16)
+    with torch.no_grad():
+        qkv_eager = attn.qkv(x).reshape(1, 2, 4, 4, 3, 4, 64)
+        ref_q, ref_k, ref_v = attn._eager_qkv(qkv_eager, temporal_offset=0)
+
+    seen_lossless: list[bool] = []
+    seen_qkv: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    class _StubVAE:
+        def encode_frame(self, frame: torch.Tensor) -> torch.Tensor:
+            seen_lossless.append(request_allows_lossless())
+            with torch.no_grad():
+                seen_qkv.append(attn._prepare_qkv(x, temporal_offset=0))
+            return torch.zeros((1, 96, 1, 2, 2), device=frame.device, dtype=frame.dtype)
+
+    class _StubTransformer:
+        def encode_stream(self, *, name, x, ids, timesteps):
+            z = torch.zeros((1, 1), device=x.device, dtype=x.dtype)
+            return Flux3SegmentState(
+                name=name, hidden=x, rope=ids, vec=timesteps, joint_mod=(z, z, z)
+            )
+
+    cfg = types.SimpleNamespace(
+        latent_hw=(2, 2),
+        fps=15.0,
+        gripper_flip_dims=(),
+        state_normalization=None,
+        normalization_clip=6.0,
+        action_scale=1.0,
+        action_modality="action_prediction_droid",
+        cuda_graph_max_entries=4,
+    )
+    stage = action_mod.Flux3ActionObservationEncodingStage(
+        config=cfg,
+        transformer=_StubTransformer(),
+        vae=_StubVAE(),
+        use_cuda_graph=use_cuda_graph,
+    )
+    obs = action_mod.Flux3ActionObservation(
+        canvas=torch.zeros((3, 16, 16), dtype=torch.float32),
+        state=torch.zeros((8,), dtype=torch.float32),
+        prompt="pick",
+    )
+
+    for quality, expected_lossless, expected_launches in (
+        ("exact", False, 0),
+        ("lossless", True, 1),
+    ):
+        seen_lossless.clear()
+        seen_qkv.clear()
+        batch = types.SimpleNamespace(
+            sampling_params=types.SimpleNamespace(quality=quality),
+            extra={"vla": {"flux3_observation": obs}},
+        )
+        with (
+            mock.patch.object(action_mod, "get_local_torch_device", return_value=dev),
+            mock.patch.object(
+                npu_mod,
+                "_launch_flux3_video_qknorm_rope_npu",
+                wraps=npu_mod._launch_flux3_video_qknorm_rope_npu,
+            ) as spy,
+        ):
+            out_batch = stage.forward(batch, server_args=None)
+
+        assert out_batch is batch
+        assert seen_lossless == [expected_lossless]
+        assert spy.call_count == expected_launches
+        assert len(batch.extra["vla"]["flux3_conditioning"]) == 2
+        got_q, got_k, got_v = seen_qkv[0]
+        assert torch.equal(got_v, ref_v)
+        if expected_lossless:
+            torch.testing.assert_close(got_q, ref_q, atol=6.25e-2, rtol=1.6e-2)
+            torch.testing.assert_close(got_k, ref_k, atol=6.25e-2, rtol=1.6e-2)
+        else:
+            assert torch.equal(got_q, ref_q)
+            assert torch.equal(got_k, ref_k)
 
 
 if __name__ == "__main__":
