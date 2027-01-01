@@ -171,6 +171,24 @@ def set_request_reasoning_open(sampling_params: Dict, enabled: bool) -> None:
         _set_custom_param(sampling_params, REQUEST_REASONING_OPEN_KEY, True)
 
 
+# Tool choice is request-local even when two requests share a compiled tag.
+REQUEST_FORCED_TOOL_CALL_KEY = "__sglang_forced_tool_call"
+
+
+def get_request_forced_tool_call(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return _get_request_flag(custom_params, REQUEST_FORCED_TOOL_CALL_KEY)
+
+
+def set_request_forced_tool_call(sampling_params: Dict, enabled: bool) -> None:
+    # The rendered choice takes precedence over client-supplied custom params.
+    if enabled or REQUEST_FORCED_TOOL_CALL_KEY in (
+        sampling_params.get("custom_params") or {}
+    ):
+        _set_custom_param(sampling_params, REQUEST_FORCED_TOOL_CALL_KEY, enabled)
+
+
 # Private transport: how the reasoning format's answer frame (see
 # ``sglang.srt.parser.answer_frame``) shapes this request's grammar. Unset, the
 # frame constrains the answer alone.

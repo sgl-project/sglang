@@ -1015,6 +1015,55 @@ class TestContinuedReasoningGrammar(unittest.TestCase):
         token_id = token if isinstance(token, int) else ord(token)
         return _token_allowed(grammar, token_id, vocab_size=len(_MISTRAL_VOCAB))
 
+    def test_forced_call_masks_model_eos_only_while_thinking(self):
+        """Only forced calls defer model EOS, including when the grammar is reused."""
+        from array import array
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.managers.req import Req
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        mgr = _make_manager_without_tokenizer(self)
+        mgr.grammar_backend = _make_mistral_backend()
+        mgr.scheduler.model_config.vocab_size = len(_MISTRAL_VOCAB)
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 5
+        tag = '{"type":"structural_tag","format":{"type":"const_string","value":"{}"}}'
+        # Reuse one compiled grammar across forced, optional, and user-stop requests.
+        for choice, stops, allowed in [
+            ("required", [], False),
+            ("auto", [], True),
+            ("required", [_MISTRAL_EOS], True),
+            ({"type": "function", "function": {"name": "test"}}, [], False),
+        ]:
+            chat = ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "test"}],
+                tools=[{"type": "function", "function": {"name": "test"}}],
+                tool_choice=choice,
+                stop_token_ids=stops,
+                custom_params={REQUEST_REASONING_OPEN_KEY: True},
+            )
+            params = chat.to_sampling_params([], {}, ("structural_tag", tag))
+            req = Req(
+                rid="forced",
+                origin_input_text="test",
+                origin_input_ids=array("i", [1]),
+                require_reasoning=True,
+                sampling_params=SamplingParams(**params),
+                eos_token_ids={_MISTRAL_EOS},
+                vocab_size=len(_MISTRAL_VOCAB),
+            )
+            if mgr.process_req_with_grammar(req):
+                mgr.get_ready_grammar_requests()
+            grammar = req.grammar
+            self.assertEqual(self._allowed(grammar, _MISTRAL_EOS), allowed)
+            self.assertTrue(self._allowed(grammar, _MISTRAL_END_THINK))
+            for token in (_MISTRAL_END_THINK, ord("{"), ord("}")):
+                grammar.accept_token(token)
+            self.assertTrue(self._allowed(grammar, _MISTRAL_EOS))
+            grammar.accept_token(_MISTRAL_EOS)
+            self.assertTrue(grammar.is_terminated())
+
     def test_continued_reasoning_runs_until_its_closer(self):
         """Bug regression: continuing an assistant message whose [THINK] block is
         still open was constrained like a fresh turn, which must open reasoning or
