@@ -42,8 +42,10 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
+    CloseSessionReqInput,
     ElasticDrainClearReq,
     ElasticScaleUpdateReq,
+    OpenSessionReqInput,
     ProfileReq,
     ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
@@ -56,7 +58,12 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler import run_scheduler_process
+from sglang.srt.managers.session_affinity import (
+    DPRoutingUnavailable,
+    SessionAffinity,
+)
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.hicache_storage import merge_l3_layouts
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
@@ -96,10 +103,6 @@ from sglang.srt.utils.watchdog import Watchdog
 logger = logging.getLogger(__name__)
 
 SCHEDULER_PIDS_ARG = "scheduler_pids"
-
-
-class DPRoutingUnavailable(RuntimeError):
-    """No DP worker can take this request; the only failure the event loop absorbs."""
 
 
 class LoadBalanceMethod(Enum):
@@ -191,6 +194,7 @@ class DataParallelController:
         # Dispatch method
         self.round_robin_counter = 0
         self.health_round_robin_counter = 0
+        self.session_affinity = SessionAffinity()
         dispatch_lookup = {
             LoadBalanceMethod.ROUND_ROBIN: self.round_robin_scheduler,
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
@@ -355,6 +359,7 @@ class DataParallelController:
             )
         for slot in range(slot_offset, end):
             self.dp_active[slot] = self.status[slot] = False
+        self.session_affinity.remove_slots(range(slot_offset, end))
         self._refresh_active_workers()
 
     def _dispatch_elastic_scale_request(self, obj: ScaleElasticEPReqInput) -> None:
@@ -449,7 +454,7 @@ class DataParallelController:
                 self.dispatching_with_trace(req, refresh_load_budget=False)
             except DPRoutingUnavailable as exc:
                 logger.warning("[DPC] %s (%s)", exc, type(req).__name__)
-                self._abort_undispatchable(req, str(exc))
+                self._abort_undispatchable(req, exc)
 
     def init_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(
@@ -463,6 +468,8 @@ class DataParallelController:
                 # A scheduler ignores an abort for a rid it has not received yet,
                 # so every DP rank gets the abort on the socket its requests use.
                 (AbortReq, self.send_to_all_workers),
+                (OpenSessionReqInput, self._dispatch_open_session),
+                (CloseSessionReqInput, self._dispatch_close_session),
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
                 (ElasticDrainClearReq, lambda _: self._draining_slots.clear()),
@@ -470,6 +477,20 @@ class DataParallelController:
             ]
         )
         self._request_dispatcher.add_fallback_fn(self.send_control_message)
+
+    def _dispatch_open_session(self, obj: OpenSessionReqInput) -> None:
+        self.session_affinity.open(
+            session_id=obj.session_id,
+            slots=self._active_workers,
+            streaming=bool(obj.streaming),
+            timeout=obj.timeout,
+            now=time.monotonic(),
+        )
+        self.send_control_message(obj)
+
+    def _dispatch_close_session(self, obj: CloseSessionReqInput) -> None:
+        self.session_affinity.close(session_id=obj.session_id)
+        self.send_control_message(obj)
 
     def launch_dp_schedulers(self, server_args, port_args):
         base_gpu_id = 0
@@ -943,12 +964,47 @@ class DataParallelController:
             ):
                 raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
+            self._send_request(rank, req)
             return True
         return False
 
+    def _send_request(self, slot: int, req: Req) -> None:
+        session_id = self._native_session_id(req)
+        if session_id is not None:
+            self.session_affinity.claim(
+                session_id=session_id, slot=slot, now=time.monotonic()
+            )
+        sock_send(self.workers[slot], req)
+
+    @staticmethod
+    def _native_session_id(req: Req) -> str | None:
+        if isinstance(req, TokenizedGenerateReqInput) and req.session_params:
+            return req.session_params.id
+        return None
+
+    def _maybe_session_routing(self, req: Req) -> bool:
+        """Send a native session turn where its history is; False leaves the choice
+        of worker to the load balancer."""
+        session_id = self._native_session_id(req)
+        if session_id is None:
+            return False
+        slots = self.session_affinity.candidates(
+            session_id=session_id, routable=self._routable_workers()
+        )
+        if slots is None:
+            return False
+        # Following an owner is not a load-balancing decision.
+        slot = slots[0] if len(slots) == 1 else self._next_round_robin(slots)
+        self._send_request(slot, req)
+        return True
+
+    def _next_round_robin(self, slots: list[int]) -> int:
+        slot = slots[self.round_robin_counter % len(slots)]
+        self.round_robin_counter = (self.round_robin_counter + 1) % len(slots)
+        return slot
+
     def round_robin_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
+        if self.maybe_external_dp_rank_routing(req) or self._maybe_session_routing(req):
             return
 
         active = self._routable_workers()
@@ -957,10 +1013,9 @@ class DataParallelController:
                 "No active DP workers are available for routing."
             )
 
-        slot = active[self.round_robin_counter % len(active)]
-        self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
+        slot = self._next_round_robin(active)
         logger.debug(f"Choose worker {slot}")
-        sock_send(self.workers[slot], req)
+        self._send_request(slot, req)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -972,16 +1027,16 @@ class DataParallelController:
             self.round_robin_scheduler(req)
             return
         target_rank = req.bootstrap_room % len(self.workers)
-        sock_send(self.workers[self._redirect_if_draining(target_rank)], req)
+        self._send_request(self._redirect_if_draining(target_rank), req)
 
     def total_requests_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
+        if self.maybe_external_dp_rank_routing(req) or self._maybe_session_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        self._send_request(self._redirect_if_draining(target_worker), req)
 
     def total_tokens_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
+        if self.maybe_external_dp_rank_routing(req) or self._maybe_session_routing(req):
             return
         # input_embeds requests carry input_ids=None.
         estimated_tokens = (
@@ -990,7 +1045,7 @@ class DataParallelController:
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
-        sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+        self._send_request(self._redirect_if_draining(target_worker), req)
 
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""
@@ -1001,17 +1056,20 @@ class DataParallelController:
             raise DPRoutingUnavailable(
                 "No active DP workers are available for routing."
             )
-        chosen = routable[self.round_robin_counter % len(routable)]
-        self.round_robin_counter = (self.round_robin_counter + 1) % len(routable)
-        return chosen
+        return self._next_round_robin(routable)
 
-    def _abort_undispatchable(self, recv_req, message: str) -> None:
+    def _abort_undispatchable(self, recv_req, exc: DPRoutingUnavailable) -> None:
         """Fail the request back to the tokenizer; dropped, its client waits forever."""
         rid = getattr(recv_req, "rid", None)
         if not rid or self.send_to_tokenizer is None:
             return
+        message = str(exc)
+        reason = None
+        if exc.status_code is not None:
+            reason = FINISH_ABORT(message, status_code=exc.status_code).to_json()
+        abort = AbortReq(rid=rid, abort_message=message, finished_reason=reason)
         try:
-            sock_send(self.send_to_tokenizer, AbortReq(rid=rid, abort_message=message))
+            sock_send(self.send_to_tokenizer, abort)
         except Exception:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
 
@@ -1039,7 +1097,7 @@ class DataParallelController:
                 except DPRoutingUnavailable as exc:
                     # Per-request, e.g. a retired-slot pin; other errors still raise.
                     logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
-                    self._abort_undispatchable(recv_req, str(exc))
+                    self._abort_undispatchable(recv_req, exc)
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):

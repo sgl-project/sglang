@@ -5,7 +5,7 @@ test/registered/disaggregation/test_disaggregation_dp_attention.py.
 
 Fragility: scheduler tests bypass `DataParallelController.__init__` via `__new__` and
 inject only the attrs the schedulers read (`workers`, `_active_workers`, `_draining_slots`,
-`round_robin_counter`, `dp_budget`). `status` / `dp_active` / `max_dp_size` are for
+`round_robin_counter`, `dp_budget`, `session_affinity`). `status` / `dp_active` / `max_dp_size` are for
 `update_active_ranks`. Update `_make_controller` if a scheduler starts reading another
 attr. `maybe_external_dp_rank_routing` is exercised as the real method, no mock. The
 refresh-throttle tests inject `load_snapshot_reader` and `_last_refresh_time` on top of
@@ -17,6 +17,7 @@ import importlib
 import threading
 import time
 import unittest
+from array import array
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -38,15 +39,24 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    BatchTokenizedGenerateReqInput,
+    CloseSessionReqInput,
+    ElasticScaleUpdateReq,
+    OpenSessionReqInput,
+    ScaleElasticEPReqInput,
+    SessionParams,
     TokenizedGenerateReqInput,
     WorkerPortHandshake,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.managers.session_affinity import EXPIRY_GRACE_S, SessionAffinity
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.session_controller import SessionController
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -94,6 +104,7 @@ def _make_controller(
     ctl.round_robin_counter = 0
     ctl.health_round_robin_counter = 0
     ctl.dp_budget = DPBudget(num_dp_ranks=num_dp_ranks)
+    ctl.session_affinity = SessionAffinity()
     return ctl
 
 
@@ -832,6 +843,233 @@ class TestDPAttentionAbortRoute(CustomTestCase):
 
                 self.assertEqual(first[1] + second[1], [gen, abort])
                 self.assertEqual((first[0] + second[0]).count(abort), 1)
+
+
+class _SessionReplica:
+    """A worker socket whose scheduler answers session turns with a real
+    `SessionController`; every turn generates the single token `OUTPUT`."""
+
+    OUTPUT = 7
+
+    def __init__(self):
+        self.sessions = SessionController(MagicMock())
+        self.prompts = {}
+        self.rejections = {}
+
+    def send_pyobj(self, obj, **_):
+        if isinstance(obj, OpenSessionReqInput):
+            self.sessions.open(obj)
+        elif isinstance(obj, CloseSessionReqInput):
+            self.sessions.close(obj)
+        elif isinstance(obj, TokenizedGenerateReqInput):
+            self._generate(obj)
+
+    def _generate(self, obj):
+        if obj.session_params is None:
+            self.prompts[obj.rid] = list(obj.input_ids)
+            return
+        session = self.sessions.get(obj.session_params.id)
+        if session is None:
+            self.rejections[obj.rid] = "session does not exist"
+            return
+        req = session.create_req(obj, tokenizer=None, vocab_size=1 << 20)
+        if req.to_finish is not None:
+            self.rejections[obj.rid] = req.to_finish.message
+            return
+        self.prompts[obj.rid] = list(req.origin_input_ids)
+        req.output_ids.append(self.OUTPUT)
+        req.finish_outside_step(FINISH_LENGTH(length=1))
+        session.finish_req(req)
+
+
+class TestNativeSessionRouting(CustomTestCase):
+    """A turn of a native session runs on the replica that holds the earlier turns,
+    or fails; it is never answered from part of its history."""
+
+    def setUp(self):
+        self.enterContext(get_parallel().override(tp_rank=0))
+
+    def _start(self, *, method=LoadBalanceMethod.ROUND_ROBIN, dp=2, max_dp=None):
+        ctl = _make_controller(num_dp_ranks=dp, max_dp_size=max_dp)
+        ctl.workers = [_SessionReplica() for _ in ctl.workers]
+        ctl.control_message_step = 1
+        ctl.load_balance_method = method
+        ctl.refresh_load_budget_on_dispatch = False
+        ctl.dispatching = {
+            LoadBalanceMethod.ROUND_ROBIN: ctl.round_robin_scheduler,
+            LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: (
+                ctl.follow_bootstrap_room_scheduler
+            ),
+            LoadBalanceMethod.TOTAL_REQUESTS: ctl.total_requests_scheduler,
+            LoadBalanceMethod.TOTAL_TOKENS: ctl.total_tokens_scheduler,
+        }[method]
+        self.aborts = {}
+        ctl.send_to_tokenizer = SimpleNamespace(
+            send_pyobj=lambda obj, **_: self.aborts.update({obj.rid: obj})
+        )
+        ctl.init_dispatcher()
+        self.ctl = ctl
+
+    def _open(self, session_id="s", streaming=True):
+        self.ctl._request_dispatcher(
+            OpenSessionReqInput(
+                capacity_of_str_len=0, session_id=session_id, streaming=streaming
+            )
+        )
+
+    def _close(self, session_id="s"):
+        self.ctl._request_dispatcher(CloseSessionReqInput(session_id=session_id))
+
+    def _generate(self, rid, token, session=None, parent=None, pin=None, room=None):
+        """Dispatch one request; returns the rank that ran it, or None."""
+        params = None if session is None else SessionParams(id=session, rid=parent)
+        req = TokenizedGenerateReqInput(
+            rid=rid,
+            routed_dp_rank=pin,
+            bootstrap_room=room,
+            session_params=params,
+            input_text="",
+            input_ids=array("q", [token]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        self.ctl._request_dispatcher(BatchTokenizedGenerateReqInput(batch=[req]))
+        ranks = [i for i, w in enumerate(self.ctl.workers) if rid in w.prompts]
+        return ranks[0] if ranks else None
+
+    def _prompt(self, rid):
+        return next(w.prompts[rid] for w in self.ctl.workers if rid in w.prompts)
+
+    def _abort_status(self, rid):
+        return self.aborts[rid].finished_reason["status_code"]
+
+    def test_every_turn_sees_the_full_history(self):
+        for method in (
+            LoadBalanceMethod.ROUND_ROBIN,
+            LoadBalanceMethod.TOTAL_REQUESTS,
+            LoadBalanceMethod.TOTAL_TOKENS,
+        ):
+            for streaming in (True, False):
+                with self.subTest(method=method, streaming=streaming):
+                    self._start(method=method)
+                    owners = {}
+                    for sid in ("a", "b"):
+                        self._open(session_id=sid, streaming=streaming)
+                        owners[sid] = self._generate(f"{sid}0", 100, session=sid)
+                    # The load balancer, not the session id, places each session.
+                    self.assertEqual(set(owners.values()), {0, 1})
+                    for turn in range(1, 5):
+                        self._generate(f"plain{turn}", 1)
+                        for sid in ("a", "b"):
+                            self._generate(
+                                f"{sid}{turn}",
+                                100 + turn,
+                                session=sid,
+                                parent=None if streaming else f"{sid}{turn - 1}",
+                            )
+                    history = [100, 7, 101, 7, 102, 7, 103, 7, 104]
+                    self.assertEqual(self._prompt("a4"), history)
+                    self.assertEqual(self._prompt("b4"), history)
+
+    def test_streaming_turn_selecting_another_rank_is_a_client_error(self):
+        """`routed_dp_rank` and `bootstrap_room` cannot move a streaming session."""
+        for method, field in (
+            (LoadBalanceMethod.ROUND_ROBIN, "pin"),
+            (LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM, "room"),
+        ):
+            with self.subTest(field=field):
+                self._start(method=method)
+                self._open()
+                self.assertEqual(self._generate("t0", 1, session="s", **{field: 1}), 1)
+                self.assertIsNone(self._generate("moved", 2, session="s", **{field: 0}))
+                self.assertEqual(self._abort_status("moved"), 400)
+                self._generate("t1", 2, session="s", **{field: 1})
+                self.assertEqual(self._prompt("t1"), [1, 7, 2])
+
+    def test_session_does_not_move_when_its_rank_leaves(self):
+        """Losing the owner fails the turns, also after a new worker takes its slot;
+        reopening the session recovers."""
+        self._start()
+        self._open()
+        self.assertEqual(self._generate("t0", 1, session="s", pin=1), 1)
+
+        self.ctl._request_dispatcher(ScaleElasticEPReqInput(new_ep_size=1))
+        self.assertIsNone(self._generate("draining", 2, session="s"))
+        self.assertEqual(self._abort_status("draining"), 503)
+
+        for direction in ("shrink", "grow"):
+            if direction == "grow":
+                self.ctl.workers[1] = _SessionReplica()
+            self.ctl._request_dispatcher(
+                ElasticScaleUpdateReq(
+                    success=True,
+                    effective_ep_size=1 if direction == "shrink" else 2,
+                    slot_offset=1,
+                    slot_count=1,
+                    direction=direction,
+                )
+            )
+            self.assertIsNone(self._generate(direction, 2, session="s"))
+            self.assertEqual(self._abort_status(direction), 400)
+
+        self._close()
+        self._open()
+        self._generate("new0", 3, session="s")
+        self._generate("new1", 4, session="s")
+        self.assertEqual(self._prompt("new1"), [3, 7, 4])
+
+    def test_first_turn_skips_a_rank_added_after_the_open(self):
+        """A worker that joined later never received the open."""
+        self._start(dp=1, max_dp=2)
+        self._open()
+        self.ctl.add_elastic_workers(slot_offset=1, slot_count=1)
+        self._generate("plain", 1)
+        self.assertEqual(self._generate("t0", 1, session="s"), 0)
+        self._generate("t1", 2, session="s")
+        self.assertEqual(self._prompt("t1"), [1, 7, 2])
+
+    def test_reopening_a_live_session_keeps_its_history(self):
+        self._start()
+        self._open()
+        self._generate("t0", 1, session="s")
+        self._generate("plain", 1, pin=0)
+        self._open()
+        self._generate("t1", 2, session="s")
+        self.assertEqual(self._prompt("t1"), [1, 7, 2])
+
+    def test_only_expired_sessions_are_forgotten(self):
+        """Sessions that time out on the schedulers do not accumulate here."""
+        affinity = SessionAffinity()
+
+        def open_session(session_id, timeout, now):
+            affinity.open(
+                session_id=session_id,
+                slots=[0, 1],
+                streaming=True,
+                timeout=timeout,
+                now=now,
+            )
+
+        for session_id, timeout in (("idle", 10.0), ("used", 10.0), ("forever", None)):
+            open_session(session_id, timeout, now=0.0)
+            affinity.claim(session_id=session_id, slot=1, now=0.0)
+        expiry = EXPIRY_GRACE_S + 11.0
+        affinity.claim(session_id="used", slot=1, now=expiry - 5.0)
+        open_session("new", None, now=expiry)
+
+        owners = {
+            session_id: affinity.candidates(session_id=session_id, routable=[0, 1])
+            for session_id in ("idle", "used", "forever")
+        }
+        self.assertEqual(owners, {"idle": None, "used": [1], "forever": [1]})
+        self.assertEqual(len(affinity), 3)
 
 
 if __name__ == "__main__":
