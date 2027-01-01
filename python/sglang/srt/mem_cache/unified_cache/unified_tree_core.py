@@ -3914,17 +3914,26 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 # hold Full KV for a running request while its SWA slots are unused.
                 lock_ct = window_slot if swa_filter else BASE_COMPONENT_TYPE
                 emit = emit and node.component_data[lock_ct].lock_ref == 0
+            swa_resident = (
+                (not swa_filter)
+                or node is self.root_node
+                or node.component_data[window_slot].value is not None
+            )
             if swa_filter:
-                emit = emit and node.component_data[window_slot].value is not None
+                emit = emit and swa_resident
 
-            # Skipped nodes still advance the chain/depth so descendants stay consistent.
-            chain_last_slot = parent_last_slot
+            # Skipped nodes still advance depth; when filtering on SWA
+            # residency, a tombstoned parent has no window mapping so its
+            # children see an explicit -1 eviction boundary rather than a stale
+            # FULL predecessor slot.
+            chain_last_slot = parent_last_slot if swa_resident else -1
             for j, slot in enumerate(node_slots):
                 if emit:
                     slots.append(slot)
                     positions.append(depth + j)
                     prev_slots.append(parent_last_slot if j == 0 else node_slots[j - 1])
-                chain_last_slot = slot
+                if swa_resident:
+                    chain_last_slot = slot
 
             # Device-evicted nodes hold no slots but still span their key length.
             if node is self.root_node or node.key is None:

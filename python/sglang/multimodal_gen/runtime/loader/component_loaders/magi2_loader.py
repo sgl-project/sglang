@@ -41,6 +41,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_sp_group,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+    resolve_magi2_base_dense_dir,
+    resolve_magi2_base_transformer_dir,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -1910,7 +1914,6 @@ def _load_base_mx(model, path, shard, description, device):
 
     schemes = {
         "W8A8_MXFP8": "mxfp8",
-        "W4A8_MXFP": "w4a8_mxfp",
         "W4A4_MXFP4": "mxfp4_npu",
     }
     files = _read_weight_map(path)
@@ -2029,6 +2032,8 @@ def _load_npu_blocks(
     quantization,
     hybrid_residency,
     num_threads,
+    *,
+    use_striped_prefetch: bool,
 ):
     t0 = time.perf_counter()
     model.pre_adapter.to_empty(device=device)
@@ -2063,6 +2068,8 @@ def _load_npu_blocks(
             len(permanent_blocks),
             total - len(permanent_blocks),
         )
+    if quantizer is not None:
+        quantizer.configure_w4a4_blocks(list(model.config.moe_layers))
     reader = None
     try:
 
@@ -2130,7 +2137,7 @@ def _load_npu_blocks(
             and broadcast_group is not None
             and hasattr(os, "preadv")
             and envs.SGLANG_MAGI2_CPU_PARALLEL_LOAD
-            and envs.SGLANG_MAGI2_STRIPED_PREFETCH
+            and use_striped_prefetch
         )
         if stage_block and (broadcast_group is None or striped_prefetch):
             reader = ThreadPoolExecutor(max_workers=1)
@@ -2263,6 +2270,8 @@ def load_magi2_base_dit(
     config: Magi2BaseConfig,
     device: torch.device,
     ep_group: dist.ProcessGroup | None = None,
+    ring_group: dist.ProcessGroup | None = None,
+    sp_group: dist.ProcessGroup | None = None,
     pack_experts: bool = False,
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
@@ -2293,7 +2302,8 @@ def load_magi2_base_dit(
         raise ValueError(
             "MAGI-2 Base --quantization and SGLANG_MAGI2_BASE_TIER are exclusive"
         )
-    if quantization is None and envs.SGLANG_MAGI2_EXPERT_MXFP4 != "off":
+    expert_mxfp4 = envs.SGLANG_MAGI2_EXPERT_MXFP4.strip().lower() or "off"
+    if expert_mxfp4 != "off" and quantization != "mxfp8":
         raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 requires --quantization mxfp8")
     quantizer = None
     if quantization is not None:
@@ -2303,10 +2313,13 @@ def load_magi2_base_dit(
 
         if pack_experts:
             raise ValueError("MAGI-2 NPU quantization cannot use packed CUDA experts")
-        quantizer = Magi2NpuQuantizer(quantization, "Magi2BaseDiT", device)
+        quantizer = Magi2NpuQuantizer(
+            quantization, "Magi2BaseDiT", device, policy=expert_mxfp4
+        )
+    resolved_transformer_dir = resolve_magi2_base_transformer_dir(component_path)
     path = (
-        os.path.join(component_path, "base")
-        if os.path.isdir(os.path.join(component_path, "base"))
+        str(resolved_transformer_dir)
+        if resolved_transformer_dir is not None
         else component_path
     )
     from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -2315,7 +2328,7 @@ def load_magi2_base_dit(
     if current_platform.is_npu():
         if resolved_tier is not None and resolved_tier.quantizes_weights:
             raise ValueError(
-                "Use --quantization mxfp8, mxfp4_npu or w4a8_mxfp on Ascend 950 instead of a GPU tier."
+                "Use --quantization mxfp8 or mxfp4_npu on Ascend 950 instead of a GPU tier."
             )
         offline = _load_offline_quant_description(component_path)
         if offline is None and path != component_path:
@@ -2330,9 +2343,7 @@ def load_magi2_base_dit(
         num_heads=arch.moe_num_heads,
         num_experts=arch.moe_num_experts,
     )
-    projection_prefetch = (
-        current_platform.is_npu() and envs.SGLANG_MAGI2_PROJECTION_PREFETCH
-    )
+    projection_prefetch = current_platform.is_npu() and config.npu_projection_prefetch
     if projection_prefetch and (
         quantizer is not None
         or resolved_tier is not None
@@ -2357,7 +2368,9 @@ def load_magi2_base_dit(
     if resolved_tier is not None:
         resolved_tier.validate(quant_device, shard.ep_size, arch.moe_top_k)
     with torch.device("meta"):
-        model = Magi2BaseDiT(config, ep_group=ep_group)
+        model = Magi2BaseDiT(
+            config, ep_group=ep_group, ring_group=ring_group, sp_group=sp_group
+        )
     if offline is not None:
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
@@ -2435,7 +2448,8 @@ def load_magi2_base_dit(
             if gptq:
                 reader.stream_heads = stream_heads
             if comfy and dense_dir:
-                reader.use_bf16_dense(_read_weight_map(dense_dir))
+                resolved_dense_dir = resolve_magi2_base_dense_dir(dense_dir)
+                reader.use_bf16_dense(_read_weight_map(resolved_dense_dir))
             prefetch = (
                 expert_prefetch
                 and reader.stream_heads
@@ -2510,6 +2524,7 @@ def load_magi2_base_dit(
             quantization,
             hybrid_residency,
             num_threads,
+            use_striped_prefetch=config.npu_striped_prefetch,
         )
     if resolved_tier is not None and resolved_tier.quantizes_weights:
         # Convert a block before reading the next one, including for host offload.
@@ -2641,7 +2656,16 @@ def load_magi2_base_dit(
                             if i in arch.moe_layers:
                                 block.mlp.moe_mlp.experts.prepare_grouped_fp8_offload()
                         if device.type == "cuda" and (i + 1) % 8 == 0:
-                            torch.cuda.empty_cache()
+                            next_bytes = (
+                                block_bytes(i + 1) if i + 1 < len(model.blocks) else 0
+                            )
+                            low_mem_thresh = max(8 << 30, 2 * next_bytes + (4 << 30))
+                            try:
+                                free_b, _ = torch.cuda.mem_get_info(quant_device)
+                            except Exception:
+                                free_b = 0
+                            if free_b < low_mem_thresh:
+                                torch.cuda.empty_cache()
             finally:
                 if pending is not None:
                     pool.abort_pending(pending)
@@ -2969,7 +2993,16 @@ def load_magi2_turbo_vae(
     }
     _assert_full_coverage(vae, set(state))
     vae.load_state_dict(state, strict=True, assign=True)
-    return vae.eval()
+    vae = vae.eval()
+    if torch.cuda.is_available():
+        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
+            should_warmup_magi2_vae_on_load,
+        )
+
+        vae.enable_gpu_ndhwc_fast_path()
+        if should_warmup_magi2_vae_on_load(device):
+            vae.warmup_gpu()
+    return vae
 
 
 def load_magi2_audio_vae(
@@ -2994,7 +3027,11 @@ def load_magi2_audio_vae(
 
     # The module remaps and loads strict, so key drift either way raises there.
     audio_vae.load_weights(raw.items())
-    return audio_vae.to(device=device, dtype=param_dtype).eval()
+    audio_vae = audio_vae.to(device=device, dtype=param_dtype).eval()
+    audio_vae.fold_weight_norm()
+    if torch.cuda.is_available():
+        audio_vae.enable_gpu_fast_path()
+    return audio_vae
 
 
 # MAGI-2 trained with each of these split into its own pre-token; Qwen's grouping
@@ -3152,10 +3189,10 @@ def _magi2_quantization(server_args: ServerArgs, component_name: str) -> str | N
         return None
     if quantization == "mxfp4":
         quantization = "mxfp4_npu"
-    if quantization not in ("mxfp8", "mxfp4_npu", "w4a8_mxfp"):
+    if quantization not in ("mxfp8", "mxfp4_npu"):
         raise ValueError(
             f"MAGI-2 Base supports --quantization mxfp8 or "
-            f"mxfp4_npu or w4a8_mxfp on Ascend; got {quantization!r}"
+            f"mxfp4_npu on Ascend; got {quantization!r}"
         )
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -3204,6 +3241,14 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             )
         sp = get_sp_group()
         tp = server_args.tp_size
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if sp.ring_world_size > 1 and current_platform.is_npu():
+            raise ValueError(
+                "MAGI-2 base does not support ring_degree > 1 on Ascend NPU"
+            )
+        if tp > 1 and sp.ring_world_size > 1:
+            raise ValueError("MAGI-2 base cannot combine TP > 1 with ring_degree > 1")
         ep_group = get_tp_sp_group().device_group if tp > 1 else sp.ulysses_group
         if getattr(server_args.pipeline_config, "ep_size", None) not in (
             None,
@@ -3213,7 +3258,6 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
         if tp > 1 and tier is not None:
             raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
-        from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
         gptq = tier is not None and tier.expert_fmt == "gptq_int4"
@@ -3293,6 +3337,8 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,
             ep_group=ep_group,
+            ring_group=sp.ring_group if sp.ring_world_size > 1 else None,
+            sp_group=sp.device_group if sp.ring_world_size > 1 else sp.ulysses_group,
             device=self.target_device(
                 not auto_gptq
                 and server_args.should_start_component_on_cpu(component_name)

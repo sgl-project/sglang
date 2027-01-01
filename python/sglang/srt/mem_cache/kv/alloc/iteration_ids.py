@@ -48,6 +48,7 @@ import torch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
     from sglang.srt.mem_cache.kv.alloc.runner_ids import (
         ReadTable,
         RunnerIds,
@@ -210,8 +211,8 @@ class IterationIds:
             return torch.where(cols >= 0, ids[cols.clamp(min=0)], 0)
         bs = int(self.req_pool_indices.numel())
         if bs == 1:
-            return ids[cols]
-        return ids.view(bs, -1)[:, cols].reshape(-1)
+            return ids[cols].contiguous()
+        return ids.view(bs, -1)[:, cols].reshape(-1).contiguous()
 
     def cols_slice(self, cols: Optional[Cols], tokens: slice) -> Cols:
         """The ``tokens`` of a forward that writes ``cols``: the columns of
@@ -261,6 +262,47 @@ class IterationIds:
         return plan
 
     # -- reads -----------------------------------------------------------------
+
+    def prepared_rows(
+        self, batch, backend, *, sub_pool: str = IdSpaceKind.FULL
+    ) -> PhysicalRows:
+        """Borrow the final IDs of this launch after attention prepares metadata.
+
+        A target and its draft can share this plan but pack different rows.
+        Ask the active backend on each launch and never cache its views here.
+
+        We check the batch binding and reject aliases of this plan's
+        req_to_token, including slices. The backend must return the current
+        launch's rows, exclude other mutable scheduler storage and keep the
+        buffers stable through the last reader (ordinarily canary TAIL), even
+        after read_done. Same-stream refill on the forward stream satisfies
+        this via CUDA stream FIFO; cross-stream or host refill must wait on
+        the last reader or use dedicated scratch.
+        """
+        if batch.iteration_ids is not self:
+            raise ValueError("Batch belongs to a different KV iteration")
+        rows = backend.physical_rows(batch, sub_pool=sub_pool)
+        if rows is None:
+            raise ValueError("No stable physical rows for this attention launch")
+        shared = self._source.req_to_token.untyped_storage()
+        start = shared.data_ptr()
+        end = start + shared.nbytes()
+        for tensor in (rows.ids, rows.indptr, rows.origin, rows.stores):
+            if not isinstance(tensor, torch.Tensor) or tensor.device != shared.device:
+                continue
+            # Separate Storage wrappers can cover the same memory (frombuffer).
+            storage = tensor.untyped_storage()
+            address = storage.data_ptr()
+            if (
+                start
+                and address
+                and address < end
+                and start < address + storage.nbytes()
+            ):
+                raise ValueError(
+                    "Prepared rows still borrow the scheduler's req_to_token"
+                )
+        return rows
 
     def has_read_table(
         self,
