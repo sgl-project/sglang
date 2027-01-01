@@ -171,6 +171,18 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_scale_shift_per_token": "norm.rmsnorm_scale_shift_triton",
     "h3_vae_rmsnorm": "norm.h3_vae_fused_norm",
     "h3_vae_scale_add_rmsnorm": "norm.h3_vae_fused_norm",
+    "can_use_hy3d_fast_obj_export": "norm.hy3d_volume_decoder_jit",
+    "can_use_hy3d_grid_fourier": "norm.hy3d_volume_decoder_jit",
+    "can_use_hy3d_head_layernorm": "norm.hy3d_volume_decoder_jit",
+    "can_use_hy3d_layernorm": "norm.hy3d_volume_decoder_jit",
+    "can_use_hy3d_res_layernorm": "norm.hy3d_volume_decoder_jit",
+    "can_use_hy3d_res_ln_proj1": "norm.hy3d_volume_decoder_jit",
+    "hy3d_export_obj_fast": "norm.hy3d_volume_decoder_jit",
+    "hy3d_grid_fourier_embed": "norm.hy3d_volume_decoder_jit",
+    "hy3d_head_layernorm": "norm.hy3d_volume_decoder_jit",
+    "hy3d_layernorm": "norm.hy3d_volume_decoder_jit",
+    "hy3d_res_layernorm": "norm.hy3d_volume_decoder_jit",
+    "hy3d_res_ln_proj1": "norm.hy3d_volume_decoder_jit",
     "magi2_base_rmsnorm": "norm.magi2_modality_rmsnorm_triton",
     "magi2_modality_rmsnorm": "norm.magi2_modality_rmsnorm_triton",
     "magi2_prenorm_bypass": "norm.magi2_modality_rmsnorm_triton",
@@ -780,6 +792,18 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+_HY3D_CUDA_CAPABILITIES = frozenset(
+    CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+    for sm in ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0))
+)
+for _symbol in (
+    "hy3d_grid_fourier_embed",
+    "hy3d_head_layernorm",
+    "hy3d_layernorm",
+    "hy3d_res_layernorm",
+    "hy3d_res_ln_proj1",
+):
+    _register(_symbol, KernelBackend.JIT, _HY3D_CUDA_CAPABILITIES)
 
 
 def __getattr__(name: str) -> Any:
