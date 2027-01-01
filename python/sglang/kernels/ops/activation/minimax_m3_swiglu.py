@@ -29,9 +29,11 @@ def _swiglu_oai_kernel(
     HAS_LIMIT: tl.constexpr,
     BLOCK_I: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    pid_i = tl.program_id(1)
-    cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+    # program_id is int32; row * stride overflows signed 32-bit once the
+    # flattened token/expert axis is large (issue #58181).
+    row = tl.program_id(0).to(tl.int64)
+    pid_i = tl.program_id(1).to(tl.int64)
+    cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I).to(tl.int64)
     mask = cols < n_inter
     gate = tl.load(g_ptr + row * stride_gm + cols * stride_gn, mask=mask, other=0.0).to(
         tl.float32
@@ -112,9 +114,10 @@ def _swiglu_oai_mxfp8_quant_kernel(
     HAS_LIMIT: tl.constexpr,
     BLOCK_I: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    pid_i = tl.program_id(1)
-    cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+    # Same int32 row-offset overflow as _swiglu_oai_kernel (issue #58181).
+    row = tl.program_id(0).to(tl.int64)
+    pid_i = tl.program_id(1).to(tl.int64)
+    cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I).to(tl.int64)
     mask = cols < n_inter
 
     gate = tl.load(g_ptr + row * stride_gm + cols * stride_gn, mask=mask, other=0.0)
@@ -136,7 +139,8 @@ def _swiglu_oai_mxfp8_quant_kernel(
 
     groups: tl.constexpr = BLOCK_I // 32
     activated_2d = tl.reshape(activated, (groups, 32))
-    valid_groups = pid_i * groups + tl.arange(0, groups) < (n_inter // 32)
+    scale_cols = pid_i * groups + tl.arange(0, groups).to(tl.int64)
+    valid_groups = scale_cols < (n_inter // 32)
 
     amax = tl.maximum(tl.max(tl.abs(activated_2d), axis=1), 1e-30)
     # Round the E8M0 exponent up (ceil(log2(amax / e4m3_max))) so the block amax
@@ -150,9 +154,7 @@ def _swiglu_oai_mxfp8_quant_kernel(
 
     tl.store(q_ptr + row * stride_qm + cols * stride_qn, q, mask=mask)
     tl.store(
-        scale_ptr
-        + row * stride_sm
-        + (pid_i * groups + tl.arange(0, groups)) * stride_sn,
+        scale_ptr + row * stride_sm + scale_cols * stride_sn,
         scale_biased.to(tl.uint8),
         mask=valid_groups,
     )
