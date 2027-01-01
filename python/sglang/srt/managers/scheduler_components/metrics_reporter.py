@@ -153,7 +153,7 @@ class PrefillStats:
             log_device_hit_tokens=adder.log_device_hit_tokens,
             log_host_hit_tokens=adder.log_host_hit_tokens,
             log_storage_hit_tokens=adder.log_storage_hit_tokens,
-            new_token_ratio=adder.new_token_ratio,
+            new_token_ratio=adder.estimator.new_token_ratio,
             num_running_reqs=QueueCount.from_reqs(
                 running_reqs, enable_priority_scheduling
             ),
@@ -363,13 +363,9 @@ class SchedulerMetricsReporter:
             return
         timer = self.forward_pass_device_timer
         self.scheduler.tp_worker.model_runner.device_timer = timer
-        if self.scheduler.draft_worker is not None:
-            dw = getattr(self.scheduler.draft_worker, "draft_worker", None)
-            if dw is not None:
-                if hasattr(dw, "draft_runner"):
-                    dw.draft_runner.device_timer = timer
-                for r in getattr(dw, "draft_runner_list", []):
-                    r.device_timer = timer
+        if self.scheduler.spec_worker is not None:
+            for runner in self.scheduler.spec_worker.draft_model_runners():
+                runner.device_timer = timer
 
     def _init_fpm(self):
         """Initialize Forward Pass Metrics (FPM) publisher if configured."""
@@ -526,20 +522,20 @@ class SchedulerMetricsReporter:
 
     def _active_spec_config_snapshot(self) -> dict[str, int]:
         """Read the currently active speculative decoding configuration."""
-        draft_worker = self.scheduler.draft_worker
-        if draft_worker is None:
+        spec_worker = self.scheduler.spec_worker
+        if spec_worker is None:
             return {
                 "num_steps": 0,
                 "num_draft_tokens": 0,
             }
 
-        # Fallback to the published `spec` bag if draft_worker does not have
+        # Fallback to the published `spec` bag if spec_worker does not have
         # the attributes.
         num_steps = getattr(
-            draft_worker, "speculative_num_steps", get_spec().speculative_num_steps
+            spec_worker, "speculative_num_steps", get_spec().speculative_num_steps
         )
         num_draft_tokens = getattr(
-            draft_worker,
+            spec_worker,
             "speculative_num_draft_tokens",
             get_spec().speculative_num_draft_tokens,
         )
@@ -1036,12 +1032,11 @@ class SchedulerMetricsReporter:
                 msg += f"cap len: {spec_cap_length:.2f}, "
             if spec_block_accept_length > 0:
                 msg += f"block accept len: {spec_block_accept_length:.2f}, "
-            if self.scheduler.spec_algorithm.is_dspark():
-                draft_worker = self.scheduler.draft_worker
-                if draft_worker is not None:
-                    estimate_suffix = draft_worker.block_accept_estimate_log_suffix()
-                    if estimate_suffix:
-                        msg += f"{estimate_suffix}, "
+            spec_worker = self.scheduler.spec_worker
+            if spec_worker is not None:
+                spec_suffix = spec_worker.spec_metrics_log_suffix()
+                if spec_suffix:
+                    msg += f"{spec_suffix}, "
 
             if self.current_scheduler_metrics_enabled:
                 spec_snapshot = self._active_spec_config_snapshot()

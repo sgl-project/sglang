@@ -11,12 +11,12 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import (
     RoleType,
     filter_modules_for_role,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.adapter_loader import (
-    AdapterLoader,
-)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
     PipelineComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.plain_state_dict_loaders import (
+    AdapterLoader,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
     TransformerLoader,

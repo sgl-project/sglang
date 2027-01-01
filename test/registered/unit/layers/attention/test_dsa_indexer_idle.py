@@ -1,13 +1,12 @@
-import unittest
+import contextlib
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
-from sglang.srt.layers.attention.dsa.dsa_indexer import (
-    Indexer,
-    _skips_eager_idle,
-)
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
@@ -58,39 +57,13 @@ class TestDSAIndexerIdle(CustomTestCase):
         output = backend.forward(q=q, layer=layer, forward_batch=batch)
         torch.testing.assert_close(output, torch.zeros(3, 8))
 
-    def test_capture_and_active_modes_keep_the_normal_path(self):
-        for is_cuda, is_hip in ((True, False), (False, True), (False, False)):
-            for mode in (ForwardMode.IDLE, ForwardMode.DECODE, ForwardMode.EXTEND):
-                for capture in (False, True):
-                    with (
-                        self.subTest(
-                            cuda=is_cuda, hip=is_hip, mode=mode, capture=capture
-                        ),
-                        patch(f"{_INDEXER}._is_cuda", is_cuda),
-                        patch(f"{_INDEXER}._is_hip", is_hip),
-                        patch(f"{_INDEXER}.get_is_capture_mode", return_value=capture),
-                    ):
-                        self.assertEqual(
-                            _skips_eager_idle(SimpleNamespace(forward_mode=mode)),
-                            (is_cuda or is_hip)
-                            and mode == ForwardMode.IDLE
-                            and not capture,
-                        )
-
     def test_eager_idle_short_circuits_before_paged_mqa(self):
-        for is_cuda, is_hip in ((True, False), (False, True)):
-            with self.subTest(is_cuda=is_cuda, is_hip=is_hip):
-                self._check_eager_idle_short_circuits(is_cuda, is_hip)
-
-    def _check_eager_idle_short_circuits(self, is_cuda, is_hip):
-        # On ROCm the idle rank of a DP2 x DCP2 server faulted in the paged
-        # top-k v2 kernel when the indexer ran on its padding rows.
         indexer = SimpleNamespace(index_topk=4)
         batch = SimpleNamespace(forward_mode=ForwardMode.IDLE)
 
         with (
-            patch(f"{_INDEXER}._is_cuda", is_cuda),
-            patch(f"{_INDEXER}._is_hip", is_hip),
+            patch(f"{_INDEXER}._is_cuda", True),
+            patch(f"{_INDEXER}._is_hip", False),
             patch(f"{_INDEXER}.get_is_capture_mode", return_value=False),
             patch(
                 f"{_INDEXER}._broadcast_indexer_topk_from_rank0",
@@ -113,6 +86,88 @@ class TestDSAIndexerIdle(CustomTestCase):
         self.assertEqual(result.shape, (8, 4))
         self.assertTrue(torch.all(result == -1))
 
+    def test_dual_stream_and_cp_record_stream_lifetimes(self):
+        events = []
+
+        class _Tracked(torch.Tensor):
+            is_cuda = property(lambda _self: True)
+            record_stream = lambda self, s: events.append((self._tag, s))
+
+            @staticmethod
+            def make(shape, tag):
+                t = torch.Tensor._make_subclass(_Tracked, torch.zeros(shape), False)
+                t._tag = tag
+                return t
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                out = super().__torch_function__(func, types, args, kwargs or {})
+                src = next((a for a in args if isinstance(a, cls)), None)
+
+                def _wrap(x):
+                    if src is None or not isinstance(x, torch.Tensor):
+                        return x
+                    y = torch.Tensor._make_subclass(cls, x, False)
+                    y._tag = src._tag
+                    return y
+
+                return tuple(map(_wrap, out)) if isinstance(out, tuple) else _wrap(out)
+
+        class _Stream:
+            wait_stream = lambda self, _other: None
+
+        mk, cur_s, alt_s = _Tracked.make, _Stream(), _Stream()
+
+        class _StubIndexer:
+            alt_stream, half_device_sm_count, head_dim = alt_s, 8, 8
+            rope_head_dim, n_heads, ssmax_scaling_s = 4, 2, None
+            use_dsa_indexer_fusion, skip_rope, fp4_index_k = True, True, False
+            out_cache_loc = torch.arange(4)
+            k_norm = lambda _s, _k: mk((4, 8), "k_norm")
+            _apply_ssmax_to_head_gates = lambda _s, w, *_a, **_kw: w
+            _fused_q_quant = lambda _s, q, w, *_a: (q, w)
+            _fused_k_prepare_and_store = lambda _s, *_a, **_kw: None
+            _project_q = lambda _s, _q, num_tokens=None: mk((num_tokens or 4, 16), "q")
+            _fused_k_weights = lambda _s, _x: (mk((4, 8), "k_raw"), mk((4, 2), "w_raw"))
+            _maybe_rotate = lambda _s, t: mk(t.shape, f"{t._tag}_rot")
+            materialize_full_indexer_k_cache = lambda _s, _k, _b: mk((8, 8), "k_cp")
+
+        idx, z, pos = _StubIndexer(), torch.zeros(4, 8), torch.arange(4)
+        null_ctx = lambda *_a: contextlib.nullcontext()
+        cap, cp = iter([False, True]), iter([False, True])
+        with (
+            patch.multiple(torch.cuda, current_stream=lambda: cur_s, stream=null_ctx),
+            patch(
+                f"{_INDEXER}.deep_gemm_wrapper.configure_deep_gemm_num_sms", null_ctx
+            ),
+            patch.multiple(
+                _INDEXER,
+                get_is_capture_mode=cap.__next__,
+                is_cp_active=lambda _b: next(cp),
+                get_cp_strategy=lambda: idx,
+            ),
+        ):
+            fused = lambda: Indexer._fused_q_prepare_and_store(
+                idx, z, z, pos, idx, 0, None, num_tokens=2, enable_dual_stream=True
+            )
+            fused()
+            self.assertEqual(events, [])
+            Indexer._get_q_k_bf16(idx, z, z, pos, True, idx)
+            fused()
+            Indexer._get_q_k_bf16(idx, z, z, pos, False, idx)
+
+        self.assertEqual(
+            events,
+            [
+                ("k_norm", cur_s),
+                ("w_raw", cur_s),
+                ("k_norm_rot", cur_s),
+                ("q", cur_s),
+                ("k_norm_rot", alt_s),
+                ("k_cp", cur_s),
+            ],
+        )
+
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

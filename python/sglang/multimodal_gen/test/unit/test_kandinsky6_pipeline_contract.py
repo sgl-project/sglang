@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs.kandinsky6 import (
     Kandinsky6TI2VAPipelineConfig,
 )
@@ -16,7 +17,6 @@ from sglang.multimodal_gen.configs.sample.kandinsky6 import (
     Kandinsky6TI2VASamplingParams,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     strategies as component_residency_strategies,
 )

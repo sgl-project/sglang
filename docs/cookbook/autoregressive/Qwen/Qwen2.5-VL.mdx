@@ -206,7 +206,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation wit
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen2.5-VL-72B-Instruct \
   --tp 8 \
   --host 0.0.0.0 \
@@ -235,7 +235,7 @@ python3 -m sglang.benchmark.server_traffic \
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen2.5-VL-72B-Instruct \
   --tp 8 \
   --host 0.0.0.0 \

@@ -78,7 +78,7 @@ export const config = (() => {
 
     const modelName = `Qwen/Qwen2.5-VL-${modelSizeConfig.baseName}-Instruct`;
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
     if (hardware === 'arc_b') {
       cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;

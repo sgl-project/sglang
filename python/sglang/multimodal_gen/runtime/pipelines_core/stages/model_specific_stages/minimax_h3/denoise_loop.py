@@ -11,6 +11,7 @@ Euler update on the target rows; see ``minimax_h3_image_denoise_loop``.
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -192,11 +193,157 @@ def _build_local_embedding_layout(
     }
 
 
+def _contiguous_span_host(pos_host: torch.Tensor) -> tuple[int, int] | None:
+    n = int(pos_host.numel())
+    if n == 0:
+        return (0, 0)
+    start = int(pos_host[0].item())
+    stop = int(pos_host[-1].item()) + 1
+    if stop - start == n and torch.equal(
+        pos_host, torch.arange(start, stop, dtype=pos_host.dtype)
+    ):
+        return (start, stop)
+    return None
+
+
+def _build_modality_sp_plan(
+    *,
+    pos_host: torch.Tensor,
+    local_seq_len: int,
+    world_size: int,
+    rank: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Precompute per-SP-rank valid row indices and gather/restore plan on CPU."""
+    pos_host = pos_host.view(-1).to(dtype=torch.long)
+    total = int(pos_host.numel())
+    global_slice = _contiguous_span_host(pos_host)
+    if total == 0:
+        return {
+            "total": 0,
+            "global_slice": (0, 0),
+            "single_owner": None,
+            "per_rank_counts": (0,) * world_size,
+            "max_rows": 0,
+        }
+    per_rank_local: list[torch.Tensor] = []
+    per_rank_out: list[torch.Tensor] = []
+    per_rank_counts: list[int] = []
+    owners: list[int] = []
+    for r in range(world_size):
+        rs = r * local_seq_len
+        re = rs + local_seq_len
+        oi = torch.nonzero((pos_host >= rs) & (pos_host < re), as_tuple=False).view(-1)
+        li = pos_host.index_select(0, oi) - rs
+        cnt = int(oi.numel())
+        per_rank_local.append(li)
+        per_rank_out.append(oi)
+        per_rank_counts.append(cnt)
+        if cnt:
+            owners.append(r)
+
+    my_li_host = per_rank_local[rank]
+    my_local_slice = _contiguous_span_host(my_li_host)
+    out_order_host = torch.cat(per_rank_out, dim=0)
+    is_identity_order = torch.equal(
+        out_order_host, torch.arange(total, dtype=torch.long)
+    )
+    single_owner = owners[0] if len(owners) == 1 else None
+    plan: dict[str, Any] = {
+        "total": total,
+        "global_slice": global_slice,
+        "single_owner": single_owner,
+        "per_rank_counts": tuple(per_rank_counts),
+        "max_rows": max(per_rank_counts),
+        "my_count": per_rank_counts[rank],
+        "my_local_slice": my_local_slice,
+        "my_local_idx": None if my_local_slice is not None else my_li_host.to(device),
+        "is_identity_order": is_identity_order,
+        "out_order": None if is_identity_order else out_order_host.to(device),
+    }
+    return plan
+
+
+def _build_local_logits_layout(
+    *,
+    seq_len: int,
+    infer_out_pos: torch.Tensor,
+    audio_pos: torch.Tensor,
+    world_size: int,
+    rank: int,
+    device: torch.device,
+) -> dict[str, Any] | None:
+    if world_size <= 1:
+        return None
+    if seq_len % world_size:
+        raise ValueError(
+            f"packed seq_len {seq_len} not divisible by the combined "
+            f"sequence-parallel world size {world_size}"
+        )
+    local_seq_len = seq_len // world_size
+    video_plan = _build_modality_sp_plan(
+        pos_host=infer_out_pos,
+        local_seq_len=local_seq_len,
+        world_size=world_size,
+        rank=rank,
+        device=device,
+    )
+    audio_plan = _build_modality_sp_plan(
+        pos_host=audio_pos,
+        local_seq_len=local_seq_len,
+        world_size=world_size,
+        rank=rank,
+        device=device,
+    )
+    # Only pack video rows before all_gather when dead rows are both large
+    # enough in absolute size (>= 16K saved rows, >= 6 MiB in FP32) and >25% of
+    # the sequence; otherwise direct all_gather on contiguous video_logits avoids
+    # pack copy overhead while still skipping all audio columns and dead audio rows.
+    saved_video_rows = seq_len - world_size * video_plan["max_rows"]
+    video_plan["pack_before_gather"] = (
+        video_plan["total"] > 0
+        and video_plan["single_owner"] is None
+        and saved_video_rows >= 16384
+        and world_size * video_plan["max_rows"] * 100 < seq_len * 75
+    )
+    return {
+        "seq_len": seq_len,
+        "world_size": world_size,
+        "rank": rank,
+        "video": video_plan,
+        "audio": audio_plan,
+    }
+
+
 class _StepTimesteps(NamedTuple):
     unique: torch.Tensor
     inverse_indices: torch.Tensor
     block_combined_indices: torch.Tensor
     fp32_bits: tuple[int, ...]
+
+
+def _contiguous_index_runs(
+    indices_cpu: torch.Tensor, *, max_runs: int = 8
+) -> tuple[tuple[int, int, int], ...] | None:
+    """Compress a 1D CPU integer index tensor into (start, stop, value) runs.
+
+    Returns ``None`` if the sequence is empty or splits into more than
+    ``max_runs`` contiguous segments so callers can fall back to index_select.
+    """
+    n = int(indices_cpu.numel())
+    if n == 0:
+        return None
+    flat = indices_cpu.view(-1)
+    if n == 1:
+        return ((0, 1, int(flat[0].item())),)
+    changes = torch.nonzero(flat[1:] != flat[:-1], as_tuple=False).view(-1)
+    if int(changes.numel()) + 1 > max_runs:
+        return None
+    boundaries = [0, *(int(pos) + 1 for pos in changes.tolist()), n]
+    return tuple(
+        (start, stop, int(flat[start].item()))
+        for start, stop in zip(boundaries[:-1], boundaries[1:])
+    )
 
 
 class MiniMaxH3DenoiseBranch:
@@ -217,6 +364,7 @@ class MiniMaxH3DenoiseBranch:
         token_tags: torch.Tensor,
         device: torch.device,
         video_query_indices: torch.Tensor | None = None,
+        include_condition_rows: bool = False,
     ) -> None:
         seq_len = int(packed["seq_len"])
         self.seq_len = seq_len
@@ -258,8 +406,17 @@ class MiniMaxH3DenoiseBranch:
         self.audio_update_mask_dev = self.audio_update_mask.to(device)
         # Resolve the remaining step-static packed-sequence and anchor row
         # sets once, keeping nonzero-driven work out of the hot loop.
+        self.img_cond_seq_idx_host = self.img_pos[~self.update_mask]
+        self.audio_target_seq_idx_host = self.audio_pos[self.audio_update_mask]
+        self.audio_ref_seq_idx_host = self.audio_pos[~self.audio_update_mask]
         self.img_cond_seq_idx = self.img_pos_dev[~self.update_mask_dev]
-        self.img_target_seq_idx = self.img_pos_dev[self.update_mask_dev]
+        img_target_pos = self.img_pos[self.update_mask]
+        self.img_target_seq_idx = img_target_pos.to(device)
+        # Image editing masks reference rows after gathering; video only returns targets.
+        if include_condition_rows:
+            infer_out_pos, infer_out_pos_dev = self.img_pos, self.img_pos_dev
+        else:
+            infer_out_pos, infer_out_pos_dev = img_target_pos, self.img_target_seq_idx
         self.audio_target_seq_idx = self.audio_pos_dev[self.audio_update_mask_dev]
         self.audio_ref_seq_idx = self.audio_pos_dev[~self.audio_update_mask_dev]
         self.cond_row_idx = torch.nonzero(~self.update_mask_dev).view(-1)
@@ -307,9 +464,17 @@ class MiniMaxH3DenoiseBranch:
         local_row_start = sp_rank * local_seq_len
         local_row_stop = local_row_start + local_seq_len
         self.local_row_slice = slice(local_row_start, local_row_stop)
-        self.block_token_tags = (
-            token_tags_host[local_row_start:local_row_stop].clamp(min=0).to(device)
-        )
+        self.block_token_tags_host = token_tags_host[
+            local_row_start:local_row_stop
+        ].clamp(min=0)
+        self.block_token_tags = self.block_token_tags_host.to(device)
+        self._block_combined_runs_by_id: dict[
+            int,
+            tuple[
+                weakref.ReferenceType[torch.Tensor],
+                tuple[tuple[int, int, int], ...] | None,
+            ],
+        ] = {}
         self.static_kwargs: dict[str, Any] = {
             # Cast the fp64 position grid on the host. MiniMaxH3Rope casts it to
             # fp32 as its first op anyway, so the values are identical; doing the
@@ -320,16 +485,24 @@ class MiniMaxH3DenoiseBranch:
             .to(device),
             "update_mask": self.update_mask_dev,
             "block_token_tags": self.block_token_tags,
-            "skip_mask_out_condition": True,
+            "skip_mask_out_condition": not include_condition_rows,
             "prompt_embeds": text_embeddings.to(device),
             "img_pos_info": {"position_ids": self.img_pos_dev},
             "audio_pos_info": {"position_ids": self.audio_pos_dev},
             "text_pos_info": {"position_ids": text_pos_dev},
-            "img_pos_for_infer_output_info": {"position_ids": self.img_target_seq_idx},
+            "img_pos_for_infer_output_info": {"position_ids": infer_out_pos_dev},
             "local_embedding_layout": _build_local_embedding_layout(
                 seq_len=seq_len,
                 text_pos=text_pos,
                 img_pos=self.img_pos,
+                audio_pos=self.audio_pos,
+                world_size=sp_world_size,
+                rank=sp_rank,
+                device=device,
+            ),
+            "local_logits_layout": _build_local_logits_layout(
+                seq_len=seq_len,
+                infer_out_pos=infer_out_pos,
                 audio_pos=self.audio_pos,
                 world_size=sp_world_size,
                 rank=sp_rank,
@@ -396,6 +569,15 @@ class MiniMaxH3DenoiseBranch:
             "inverse_indices": step_timesteps.inverse_indices,
             "block_combined_indices": step_timesteps.block_combined_indices,
         }
+        block_combined_indices = step_timesteps.block_combined_indices
+        cached_runs = self._block_combined_runs_by_id.get(id(block_combined_indices))
+        block_combined_runs = (
+            cached_runs[1]
+            if cached_runs is not None and cached_runs[0]() is block_combined_indices
+            else None
+        )
+        if block_combined_runs is not None:
+            kwargs["block_combined_runs"] = block_combined_runs
         if adaln_slot is not None:
             # Device scalar, never a Python int: an int would key one breakable
             # CUDA graph per slot value and go stale when LRU reuses the slot.
@@ -425,17 +607,24 @@ class MiniMaxH3DenoiseBranch:
         """
         candidates: list[float] = []
         fill_groups: list[tuple[torch.Tensor, int]] = []
+        fill_groups_host: list[tuple[torch.Tensor, int]] = []
         base_slot = -1
         if self.n_video_timestep_rows > 0:
             base_slot = len(candidates)
             candidates.append(float(t_video))
-        for seq_idx, value in (
-            (self.img_cond_seq_idx, imgvid_cond_timestep),
-            (self.audio_target_seq_idx, t_audio),
-            (self.audio_ref_seq_idx, audio_ref_cond_timestep),
+        for seq_idx, seq_idx_host, value in (
+            (self.img_cond_seq_idx, self.img_cond_seq_idx_host, imgvid_cond_timestep),
+            (self.audio_target_seq_idx, self.audio_target_seq_idx_host, t_audio),
+            (
+                self.audio_ref_seq_idx,
+                self.audio_ref_seq_idx_host,
+                audio_ref_cond_timestep,
+            ),
         ):
             if seq_idx.numel() > 0:
-                fill_groups.append((seq_idx, len(candidates)))
+                slot = len(candidates)
+                fill_groups.append((seq_idx, slot))
+                fill_groups_host.append((seq_idx_host, slot))
                 candidates.append(float(value))
         unique_cpu, slot_to_unique = torch.unique(
             torch.tensor(candidates, dtype=torch.float32, device="cpu"),
@@ -461,6 +650,19 @@ class MiniMaxH3DenoiseBranch:
                 alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
             )
             block_combined_by_pattern[pattern] = block_combined
+            if device.type == "npu":
+                inverse_host = torch.full((self.seq_len,), base_index, dtype=torch.long)
+                for seq_idx_host, slot in fill_groups_host:
+                    inverse_host.index_fill_(0, seq_idx_host, int(slot_to_unique[slot]))
+                combined_host = torch.add(
+                    self.block_token_tags_host,
+                    inverse_host[self.local_row_slice],
+                    alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
+                )
+                self._block_combined_runs_by_id[id(block_combined)] = (
+                    weakref.ref(block_combined),
+                    _contiguous_index_runs(combined_host),
+                )
         return _StepTimesteps(
             unique_cpu.to(device),
             inverse_indices,
@@ -482,6 +684,7 @@ class MiniMaxH3DenoiseBranch:
         """Stage every step's packed timestep state before denoising."""
         if len(video_timesteps) != len(audio_timesteps):
             raise ValueError("video/audio timestep plans must have equal length")
+        self._block_combined_runs_by_id.clear()
         inverse_indices_by_pattern: dict[tuple[int, ...], torch.Tensor] = {}
         block_combined_by_pattern: dict[tuple[int, ...], torch.Tensor] = {}
         return [
@@ -836,6 +1039,7 @@ def minimax_h3_image_denoise_loop(
         text_embeddings=positive.text_embeddings,
         token_tags=positive.token_tags,
         device=device,
+        include_condition_rows=n_cond > 0,
     )
     if prepare_branch is not None:
         prepare_branch(branch)
@@ -900,8 +1104,6 @@ def minimax_h3_image_denoise_loop(
         # The image loop forwards and returns every image row, references
         # included; the video helper forwards target rows only.
         kwargs["x"][0].index_copy_(0, branch.img_pos_dev, video_rows)
-        kwargs["img_pos_for_infer_output_info"] = {"position_ids": branch.img_pos_dev}
-        kwargs["skip_mask_out_condition"] = n_cond == 0
         metadata = positive.attn_metadata
         if metadata is not None:
             metadata.current_timestep = step
