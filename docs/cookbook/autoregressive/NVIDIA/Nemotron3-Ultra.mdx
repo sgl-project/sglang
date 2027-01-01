@@ -385,7 +385,12 @@ class ThinkingBudgetClient:
         )
 
         response_data = {
-            "reasoning_content": reasoning_content.strip().strip("</think>").strip(),
+            "reasoning_content": (
+                reasoning_content.strip()
+                .removeprefix("<think>")
+                .removesuffix("</think>")
+                .strip()
+            ),
             "content": response.choices[0].text,
             "finish_reason": response.choices[0].finish_reason,
         }
