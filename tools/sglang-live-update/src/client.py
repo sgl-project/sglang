@@ -48,6 +48,10 @@ class ForwardSession:
                 raise TimeoutError(reply.message)
             time.sleep(0.05)
 
+    def finish_warmup(self) -> LiveUpdateReply:
+        """Seal startup observations before timing the original workload."""
+        return self._run(ForwardEdit(operation="seal"))
+
     def check(
         self,
         files: Mapping[str, str | None],

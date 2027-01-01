@@ -58,6 +58,8 @@ def test_qwen3_forward_recapture_and_undo():
 
     try:
         session = ForwardSession(engine)
+        generate()
+        assert session.finish_warmup().success
         baseline = generate()
         assert baseline != [43, 42, 42, 42]
         preview = session.check(files)

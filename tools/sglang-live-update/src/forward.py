@@ -17,6 +17,7 @@ from sglang.srt.live_update.lifecycle import ProcessRole
 from . import monitor, swap
 from .kernels import TritonKernelAdapter
 from .plan import FileChange, plan
+from .records import has_complete_coverage
 from .source_tree import validate_rel_path
 from .transactions import LiveUpdateReply
 
@@ -24,7 +25,7 @@ from .transactions import LiveUpdateReply
 class ForwardEdit(
     msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True
 ):
-    operation: Literal["check", "apply", "undo"]
+    operation: Literal["check", "apply", "undo", "seal"]
     files: dict[str, str | None] = {}
     capability_epoch: str = ""
     tx_id: str = ""
@@ -102,6 +103,8 @@ class ForwardUpdater:
                 error_code="stale_capability",
                 message="Engine epoch changed",
             )
+        if edit.operation == "seal" and edit.files:
+            raise ValueError("Sealing warmup takes no edits")
         changes = []
         for path, text in sorted(edit.files.items()):
             validate_rel_path(path)
@@ -112,6 +115,16 @@ class ForwardUpdater:
         # using observations collected while a different candidate was installed.
         if self.record is None:
             self.record = monitor.serving_snapshot()
+        if edit.operation == "seal":
+            complete = has_complete_coverage(
+                self.record,
+                base_digest=self.base_digest,
+                capability_epoch=self.capability_epoch,
+            )
+            return LiveUpdateReply(
+                success=complete,
+                message="" if complete else "Incomplete warmup coverage",
+            )
         preview = plan(
             changes,
             [self.record],

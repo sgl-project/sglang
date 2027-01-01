@@ -27,6 +27,10 @@ or `kernels/ops/`. The engine does not write the checkout.
 from sglang_live_update.client import ForwardSession
 
 session = ForwardSession(engine)
+# After representative warmup requests, stop monitoring before timing the baseline.
+ready = session.finish_warmup()
+if not ready.success:
+    raise RuntimeError(ready.message)
 preview = session.check(files)
 if not preview.success:
     raise RuntimeError(preview.message)
