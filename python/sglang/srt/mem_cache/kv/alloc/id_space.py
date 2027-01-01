@@ -293,7 +293,7 @@ class WindowRead(msgspec.Struct, frozen=True, kw_only=True):
         t = torch.arange(total, device=device)
         req = torch.searchsorted(read_end, t, right=True).clamp(max=bs - 1)
         local = t - (read_end - read_row * width)[req]
-        row = local // read_row[req]
+        row = (local // read_row[req]).clamp(max=width - 1)
         col = local % read_row[req]
         prefix = col < lens[req]
         tree_col = (col - lens[req]).clamp(min=0, max=width - 1)
