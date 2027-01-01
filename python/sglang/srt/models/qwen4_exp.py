@@ -269,7 +269,17 @@ def _ple_table_is_fp8(
     if quant_config is None:
         return False
     if quant_config.get_name() == "fp8":
-        return True
+        # Checkpoint shards share one table, so they must agree on precision.
+        return not is_layer_skipped(
+            prefix,
+            quant_config.ignored_layers,
+            fused_mapping={
+                "ngram_embedding": [
+                    f"ngram_embedding.shard_{i}"
+                    for i in range(int(getattr(config, "split_ngram_parts", 512)))
+                ]
+            },
+        )
     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
         return quant_config.resolve_quant_algo(prefix) == "FP8"
     return False
