@@ -15,7 +15,7 @@ import msgspec.msgpack
 import zmq
 import zmq.asyncio
 
-from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+from sglang.srt.managers.io_struct import GenerateReqInput, TokenizedGenerateReqInput
 from sglang.srt.managers.load_snapshot import (
     HEADER_STRUCT,
     MAGIC,
@@ -246,7 +246,19 @@ class TestGetLoads(CustomTestCase):
                 # The DP controller picks its rank: not counted for any.
                 send(_generation(9, None))
                 send(_generation(30, 1))
+                # Embedding rows already have a known length at acceptance.
+                # Rank 1 should report the same load before and after dispatch.
+                held_embeds = SimpleNamespace(
+                    obj=GenerateReqInput(
+                        input_embeds=[[0.0, 1.0]] * 4, routed_dp_rank=1
+                    ),
+                    unsent_dp_rank=None,
+                    unsent_tokens=0,
+                )
+                TokenizerManager._count_unsent(manager, [held_embeds])
+                self.assertEqual(unreceived(), [(2, 150), (2, 8)])
                 send(_generation(4, 1, embeds=True))
+                TokenizerManager._release_unsent(manager, held_embeds)
                 # Nor is anything but a generation, or a send that raises.
                 send(SimpleNamespace(routed_dp_rank=0))
                 sock_send.side_effect = OSError("send failed")
