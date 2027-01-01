@@ -805,7 +805,7 @@ class QwenImageCrossAttention(nn.Module):
             quant_config is None
             and current_platform.is_cuda()
             and capability is not None
-            and capability.major == 9
+            and capability.major >= 9
             and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
         )
         self.use_fused_qkv = isinstance(quant_config, NunchakuConfig) or (
