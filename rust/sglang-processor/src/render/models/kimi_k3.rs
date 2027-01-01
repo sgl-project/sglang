@@ -29,6 +29,16 @@ pub(in crate::render) fn render(
     defaults: &HashMap<String, Value>,
     input: ChatInput,
 ) -> Result<PreparedChat, RenderError> {
+    render_with_placement(is_k31, request, defaults, input, false)
+}
+
+pub(in crate::render) fn render_with_placement(
+    is_k31: bool,
+    request: &Value,
+    defaults: &HashMap<String, Value>,
+    input: ChatInput,
+    placement_only: bool,
+) -> Result<PreparedChat, RenderError> {
     validate_request(request)?;
     if let Some(message) = request_chat_template_error(request, Some(defaults)) {
         return Err(RenderError::Failed(message.into()));
@@ -39,7 +49,7 @@ pub(in crate::render) fn render(
     };
     let mut messages = messages
         .iter()
-        .map(|message| prepare_message(engine_message(message)?, input))
+        .map(|message| prepare_message(engine_message(message)?, input, placement_only))
         .collect::<Result<Vec<_>, _>>()?;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
     let mut prefix = String::new();
@@ -406,14 +416,19 @@ pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String>
 
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
-fn prepare_message(mut message: Value, input: ChatInput) -> Result<Value, RenderError> {
+fn prepare_message(
+    mut message: Value,
+    input: ChatInput,
+    placement_only: bool,
+) -> Result<Value, RenderError> {
+    let allow_images = placement_only && message["role"] == "user";
     validate_tool_call_names(&message)?;
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
-        if parts
-            .iter()
-            .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
-        {
+        if parts.iter().any(|part| {
+            part["type"].as_str().is_some_and(is_media_part_type)
+                && !(allow_images && part["type"] == "image_url")
+        }) {
             return Err(RenderError::Declined("Kimi K3 media".into()));
         }
         if parts
@@ -422,7 +437,8 @@ fn prepare_message(mut message: Value, input: ChatInput) -> Result<Value, Render
         {
             return Err(RenderError::Declined("thinking content parts".into()));
         }
-        parts.retain(|part| part["type"] == "text");
+        parts
+            .retain(|part| part["type"] == "text" || (allow_images && part["type"] == "image_url"));
     }
     neutralize(&mut message["content"]);
     if let Some(reasoning) = message.get_mut("reasoning_content") {

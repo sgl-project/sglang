@@ -22,9 +22,9 @@ use crate::server::metrics::{
 };
 use crate::server::spans::attr;
 use crate::server::spans::stage_span;
-use crate::state::kv_events::prefix_provider::RankDepths;
+use crate::state::kv_events::prefix_provider::{RadixTreePrefixProvider, RankDepths};
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
-use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
+use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker, WorkerRegistry};
 use axum::body::Body;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
@@ -55,6 +55,7 @@ pub(super) struct SelectedWorkers {
     pub(super) prefill: Arc<Worker>,
     pub(super) decode: Option<Arc<Worker>>,
     pub(super) track_dispatch_timestamps: bool,
+    pub(super) kimi_media_key: Option<i64>,
 }
 
 /// PD sends to both workers and returns the decode response.
@@ -198,6 +199,7 @@ async fn dispatch<T: Transport>(
         prefill: Arc::clone(&workers.prefill),
         decode: workers.decode.clone(),
         track_dispatch_timestamps: workers.track_dispatch_timestamps,
+        kimi_media_key: workers.kimi_media_key,
     };
     let first = dispatch_once(
         transport.clone(),
@@ -296,6 +298,7 @@ async fn dispatch_attempt<T: Transport>(
         prefill,
         decode,
         track_dispatch_timestamps,
+        kimi_media_key,
     } = workers;
     let decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
     let path = request.path;
@@ -424,6 +427,7 @@ async fn dispatch_attempt<T: Transport>(
                 bootstrap.room,
                 stream_abort.clone(),
                 decode_slot.clone(),
+                KimiPlacement::new(ctx, &prefill, kimi_media_key),
             )));
             // Counted from arrival, so decode selection sees requests waiting here.
             let decode_load = decode.pending_decode_load_guard();
@@ -699,6 +703,32 @@ trait Transport: Clone + Send + Sync + 'static {
         leg: Leg,
         engine_rid: Option<&str>,
     ) -> impl Future<Output = PrefillOutcome<Self::Response>> + Send;
+}
+
+/// Record placement for the same registration that processed the request.
+struct KimiPlacement {
+    key: i64,
+    provider: RadixTreePrefixProvider,
+    registry: Arc<WorkerRegistry>,
+    worker: Arc<Worker>,
+}
+
+impl KimiPlacement {
+    fn new(ctx: &AppContext, worker: &Arc<Worker>, key: Option<i64>) -> Option<Self> {
+        Some(Self {
+            key: key?,
+            provider: ctx.radix_tree_prefix_provider.as_ref()?.clone(),
+            registry: Arc::clone(&ctx.registry),
+            worker: Arc::clone(worker),
+        })
+    }
+
+    fn record(self) {
+        self.registry.with_current_worker(&self.worker, || {
+            self.provider
+                .record_kimi_placement(self.key, &self.worker.url);
+        });
+    }
 }
 
 /// What a call to a worker ended with, as the client span of that call records
@@ -1403,9 +1433,11 @@ fn spawn_prefill_request<T: Transport>(
     bootstrap_room: u64,
     stream_abort: CancellationToken,
     slot: Option<DecodeSlot>,
+    placement: Option<KimiPlacement>,
 ) -> tokio::task::JoinHandle<PrefillOutcome<T::Response>> {
     let proxy = Arc::clone(&ctx.proxy);
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
+    let streaming = metrics.streaming;
     let span = stage_span!("router.prefill", "client", 1);
     if !span.is_none() {
         for attribute in T::client_span_attributes(&prefill_worker, path) {
@@ -1431,6 +1463,17 @@ fn spawn_prefill_request<T: Transport>(
                     engine_rid.as_deref(),
                 )
                 .await;
+            if let (
+                Some(placement),
+                PrefillOutcome::Completed {
+                    body: Some(body), ..
+                },
+            ) = (placement, &prefill)
+            {
+                if !streaming || sse::has_done_event(body) {
+                    placement.record();
+                }
+            }
             if let Some(slot) = &slot {
                 slot.release();
             }

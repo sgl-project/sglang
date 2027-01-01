@@ -648,6 +648,7 @@ async fn select_workers(
         cold_reservation: None,
         prefill,
         decode,
+        kimi_media_key: None,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
     })
 }

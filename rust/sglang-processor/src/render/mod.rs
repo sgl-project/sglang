@@ -1168,6 +1168,20 @@ impl ChatFormatter {
         Some(encoded.map_err(|message| TemplateError::Renderer { message }))
     }
 
+    /// Render a validated image chat for placement, never for engine tokenization.
+    pub fn render_kimi_chat_for_placement(
+        &self,
+        request: Value,
+        defaults: &HashMap<String, Value>,
+    ) -> Option<RenderedPrompt> {
+        if !matches!(self, Self::KimiK3) {
+            return None;
+        }
+        models::render_kimi_for_placement(false, &request, defaults, ChatInput::Chat, true)
+            .ok()
+            .map(|prepared| prepared.prompt)
+    }
+
     /// The template's stop strings — Python `Conversation.stop_str`
     /// (`str | list[str] | None`). Legacy/builtin templates define them (e.g.
     /// chatml's `<|im_end|>`); the HuggingFace renderer carries none, matching

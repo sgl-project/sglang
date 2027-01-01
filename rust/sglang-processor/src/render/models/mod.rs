@@ -31,7 +31,8 @@ pub(super) use self::hunyuan::matches_template as is_hunyuan_template;
 #[cfg(feature = "tokenizer")]
 pub use self::kimi_k3::kimi_k3_chunks;
 pub(super) use self::kimi_k3::{
-    render as render_kimi_k3, validate_request as validate_kimi_request,
+    render as render_kimi_k3, render_with_placement as render_kimi_for_placement,
+    validate_request as validate_kimi_request,
 };
 pub(super) use self::kimi_k25::{deep_sort, encode_tools_to_typescript};
 pub(super) use self::minimax_m3::{

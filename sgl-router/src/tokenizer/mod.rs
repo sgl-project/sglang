@@ -3,6 +3,7 @@
 
 pub mod adapter;
 pub mod chat_formatter;
+mod kimi;
 pub mod prompt;
 pub mod stats;
 
@@ -424,6 +425,17 @@ impl TokenizerRegistry {
     ) -> Option<Vec<u32>> {
         self.chat_tokens(model_id, request, true, false)
             .map(|tokens| tokens.ids)
+    }
+
+    /// Router-local Kimi placement, not a token sequence or a KV hash.
+    pub fn kimi_image_key(
+        &self,
+        model: &str,
+        request: &serde_json::Value,
+        namespace: &crate::state::kv_events::CacheNamespace,
+    ) -> Option<i64> {
+        let entry = Arc::clone(&*self.formatters.get(model)?);
+        crate::off_worker::run(|| entry.formatter.kimi_image_key(model, request, namespace))
     }
 
     /// Local-only token count (`/v1/messages/count_tokens`) where no worker
