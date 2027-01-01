@@ -77,5 +77,6 @@ def dequantize_nvfp4(
     scale = w_s.to(torch.float32)
     if w_s2 is not None:
         scale = scale * w_s2.to(torch.float32)
-    scale = scale.repeat_interleave(NVFP4_BLOCK_SIZE, dim=-1)
-    return (deq * scale).to(out_dtype)
+    # Scale the freshly decoded buffer in place, one scale per 16 values.
+    deq.unflatten(-1, (-1, NVFP4_BLOCK_SIZE)).mul_(scale.unsqueeze(-1))
+    return deq.to(out_dtype)
