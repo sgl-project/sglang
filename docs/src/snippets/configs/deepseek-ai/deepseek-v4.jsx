@@ -1090,6 +1090,7 @@ sgl-eval run mmmu_pro \\
           (base.variant === "flash-official" || base.variant === "pro-official") &&
           base.specAlgorithm === "DSPARK",
         control: "slider",
+        resolvedDefault: 5,
         stripPrefixes: ["--speculative-dspark-block-size"],
         options: [
           { id: "auto", label: "Checkpoint default" },
@@ -4079,7 +4080,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization modelslim",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--cuda-graph-bs-decode 1 2 4 8 10",
         "--host {{HOST_IP}}",
@@ -4156,7 +4156,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization modelslim",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -4211,7 +4210,6 @@ sgl-eval run mmmu_pro \\
         "--speculative-draft-model-path {{MODEL_NAME}}",
         "--speculative-draft-model-quantization fp8",
         "--speculative-draft-attention-backend ascend",
-        "--speculative-num-draft-tokens 6",
         "--speculative-dspark-block-size 5",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

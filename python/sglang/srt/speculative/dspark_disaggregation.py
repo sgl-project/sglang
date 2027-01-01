@@ -24,10 +24,10 @@ def build_dspark_disagg_draft_input(
         new_seq_lens=batch.seq_lens,
     )
     if get_schedule().launches_before_result:
-        spec_info.future_dsa_topk_indices_available = False
-        spec_info.future_indices = batch.req_pool_indices
-        future_map.publish(spec_info.future_indices, batch.seq_lens)
-        future_map.stash(
-            spec_info.future_indices, RelayPayload.from_draft_input(spec_info)
-        )
+        future_map.publish(batch.req_pool_indices, batch.seq_lens)
+    future_map.stash(
+        batch.req_pool_indices,
+        RelayPayload.from_draft_input(spec_info),
+        indices_cpu=batch.req_pool_indices_cpu,
+    )
     return spec_info

@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
@@ -723,6 +724,16 @@ class Resources(_FlagGroupBase):
     # Accessors with bespoke semantics (grow-only, per-device keys) manage
     # their entries directly.
     buffers: dict = msgspec.field(default_factory=dict)
+    cpu_video_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="sglang-cpu-video"
+        )
+    )
+    cpu_video_admission_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="sglang-cpu-video-admission"
+        )
+    )
     # Persistent reusable CUDA events for non-EP DP TBO, keyed by
     # (kind, subbatch) — see dp_attention._tbo_event for why reuse matters.
     tbo_event_pool: dict = msgspec.field(default_factory=dict)
@@ -743,6 +754,12 @@ class Resources(_FlagGroupBase):
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
     attn_tp_push_comm: Any = None
+    # Persistent-kernel side-stream SM reservations: name -> SM count.
+    # Subsystems register before CUDA graph capture via reserve_side_stream_sms();
+    # side_stream_reserved_sms() caches the sum in side_stream_sm_total on first
+    # read, freezing the registry so late registrations fail loudly.
+    side_stream_sm_reservations: dict[str, int] = msgspec.field(default_factory=dict)
+    side_stream_sm_total: int | None = None
 
 
 class LoRABatchLayout(Enum):
@@ -1126,6 +1143,37 @@ class RuntimeContext:
             buf = factory()
             self.resources.buffers[name] = buf
         return buf
+
+    def reserve_side_stream_sms(self, name: str, num_sms: int) -> None:
+        """Register (or overwrite) ``num_sms`` SMs for concurrent side stream ``name``.
+
+        Must be called before the first ``side_stream_reserved_sms()`` read
+        (typically before CUDA graph capture). Passing ``0`` removes any prior
+        reservation for ``name``.
+        """
+        if isinstance(num_sms, bool) or not isinstance(num_sms, int) or num_sms < 0:
+            raise ValueError(
+                f"side-stream SM reservation for {name!r} must be a non-negative "
+                f"int, got {num_sms!r}"
+            )
+        if self.resources.side_stream_sm_total is not None:
+            raise RuntimeError(
+                f"cannot reserve {num_sms} side-stream SMs for {name!r}: "
+                "side-stream SM reservations are already frozen"
+            )
+        if num_sms == 0:
+            self.resources.side_stream_sm_reservations.pop(name, None)
+        else:
+            self.resources.side_stream_sm_reservations[name] = num_sms
+
+    def side_stream_reserved_sms(self) -> int:
+        """Freeze and return the total SMs reserved by concurrent side streams."""
+        resources = self.resources
+        if resources.side_stream_sm_total is None:
+            resources.side_stream_sm_total = sum(
+                resources.side_stream_sm_reservations.values()
+            )
+        return resources.side_stream_sm_total
 
     @property
     def server_args(self) -> ServerArgs:
@@ -1813,6 +1861,14 @@ def set_stream(name: str, stream: Any) -> Any:
 
 def get_buffer(name: str, factory: Any) -> Any:
     return _CONTEXT.get_buffer(name, factory)
+
+
+def reserve_side_stream_sms(name: str, num_sms: int) -> None:
+    _CONTEXT.reserve_side_stream_sms(name, num_sms)
+
+
+def side_stream_reserved_sms() -> int:
+    return _CONTEXT.side_stream_reserved_sms()
 
 
 # Named streams that CUDA graph kernels are captured on: the shared capture

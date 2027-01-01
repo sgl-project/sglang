@@ -292,6 +292,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             width = _router_top_k(layer)
             self.store = fill_store(step, cache, width)
             step.finish(self.store)
+            self.contract.prepare_store(layer, self.store)
         self.loads.drop()  # the checkpoint views the loads held
         self.loads = None
         if not self.auto_size:
@@ -347,7 +348,9 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             param = getattr(layer, name)
             nbytes = num_resident * _row_bytes(host)
             table = slab[offset : offset + nbytes].view(host.dtype)
-            param.data = table.view(num_resident, *host.shape[1:])
+            param.data = table.as_strided(
+                (num_resident, *host.shape[1:]), host.stride()
+            )
             if not self.tiered:
                 param.data.copy_(host[:num_resident])
             offset += -(-nbytes // _ALIGN) * _ALIGN
