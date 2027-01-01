@@ -7,6 +7,7 @@ from unittest.mock import patch
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
+from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -436,6 +437,40 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
         )
 
         self.assertEqual(len(result.calls), 2)
+
+    def test_block_end_tag_inside_argument_keeps_the_call(self):
+        """An argument that quotes the block end tag must not end the block:
+        one-shot parsing returns the same calls as streaming."""
+        for detector_cls in (
+            DeepSeekV32Detector,
+            DeepSeekV4Detector,
+            DeepSeekV41Detector,
+        ):
+            detector = detector_cls()
+            city = f"a {detector.eot_token} b"
+            parameter = f"{detector.dsml_token}{detector.parameter_tag_name}"
+            bodies = {
+                "json": json.dumps({"city": city}, ensure_ascii=False),
+                "xml": f'<{parameter} name="city" string="true">{city}</{parameter}>',
+            }
+            for fmt, body in bodies.items():
+                with self.subTest(detector=detector_cls.__name__, fmt=fmt):
+                    block = (
+                        f"{detector.bot_token}\n"
+                        f'{detector.invoke_start_token} name="get_weather">\n{body}\n'
+                        f"{detector.invoke_end_token}\n{detector.eot_token}"
+                    )
+                    text = f"Checking.\n\n{block}\n{block}"
+                    one_shot = detector_cls().detect_and_parse(text, self.tools)
+                    streamed = detector_cls().parse_streaming_increment(
+                        text, self.tools
+                    )
+                    for result in (one_shot, streamed):
+                        self.assertEqual(result.normal_text, "Checking.")
+                        self.assertEqual(
+                            [json.loads(call.parameters) for call in result.calls],
+                            [{"city": city}] * 2,
+                        )
 
     def test_unexpected_parse_error_fails_closed(self):
         """An unexpected parse error keeps the prose, drops the DSML and the
