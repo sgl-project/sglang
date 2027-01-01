@@ -718,6 +718,73 @@ def test_adapter_events_become_half_second_chunks():
         _event(session, "audio", {"pcm": b"\x00\x00"})
 
 
+@pytest.mark.parametrize(
+    "available_gb,reserved_gb,overrides,device,expected",
+    [
+        (78.8, 15.6, {}, "cuda:0", True),
+        # On a 48 GiB card, the text encoder only fits with DiT offload.
+        (31.0, 15.6, {}, "cuda:0", False),
+        (46.6, 0.0, {"dit_cpu_offload": True}, "cuda:0", True),
+        (31.0, 0.0, {"dit_cpu_offload": True}, "cuda:0", False),
+        (78.8, 15.6, {"performance_mode": "memory"}, "cuda:0", False),
+        (78.8, 15.6, {"encoder_parallel": "none"}, "cuda:0", False),
+        (78.8, 15.6, {"text_encoder_cpu_offload": True}, "cuda:0", False),
+        (
+            78.8,
+            15.6,
+            {"component_residency": ["text_encoder=resident"]},
+            "cuda:0",
+            False,
+        ),
+        (78.8, 15.6, {"num_gpus": 2}, "cuda:0", False),
+        (120.0, 15.6, {"enable_breakable_cuda_graph": True}, "cuda:0", False),
+        (78.8, 15.6, {"model_variant": "avatar-mini"}, "cuda:0", False),
+        (120.0, 15.6, {"model_variant": "editing-pro"}, "cuda:0", False),
+        (78.8, 15.6, {}, "cpu", False),
+    ],
+)
+def test_unfolded_text_encoder_placement(
+    tmp_path, monkeypatch, available_gb, reserved_gb, overrides, device, expected
+):
+    from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+        keep_unfolded_text_encoder_on_gpu,
+    )
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    gib = 1 << 30
+    total_gb = max(96, available_gb + reserved_gb)
+    with mock_cuda_platform(
+        memory_gb=total_gb, available_memory_gb=available_gb + reserved_gb
+    ):
+        args = ServerArgs.from_dict(
+            {
+                "model_path": str(tmp_path),
+                "model_variant": "editing-mini",
+                **overrides,
+            }
+        )
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda _dev=None: (int(available_gb * gib), int(total_gb * gib)),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_reserved",
+        lambda _dev=None: int(reserved_gb * gib),
+    )
+    assert keep_unfolded_text_encoder_on_gpu(args, device) is expected
+    budget = args.pipeline_config.resident_component_gb(args)["text_encoder"]
+    if expected:
+        assert budget == pytest.approx(17.21)
+    elif args.model_variant != "editing-mini" or args.enable_breakable_cuda_graph:
+        assert budget == 0
+
+
 def test_vidu_s3_vae_uint8_gpu_normalization_accuracy():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")

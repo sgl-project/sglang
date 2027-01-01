@@ -8,6 +8,11 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 VIDU_S3_HF_ID = "GensPI/Vidu-S3"
 
+# BF16 T5Gemma-9B encoder footprint: 1.71 GiB shared embedding + 15.5 GiB projections.
+_T5GEMMA_EMBEDDING_GB = 1.71
+_T5GEMMA_PROJECTIONS_GB = 15.5
+_T5GEMMA_TOTAL_GB = _T5GEMMA_EMBEDDING_GB + _T5GEMMA_PROJECTIONS_GB
+
 
 def fold_text_encoder(server_args) -> bool:
     """Shard T5Gemma across a multi-GPU replica unless the user chose otherwise.
@@ -19,6 +24,47 @@ def fold_text_encoder(server_args) -> bool:
         "auto",
         "fold",
     )
+
+
+def _auto_place_unfolded_encoder(server_args) -> bool:
+    # GPU and CPU BF16 embeddings can produce different Avatar frames.
+    return (
+        server_args.model_variant == "editing-mini"
+        and server_args.num_gpus == 1
+        and not server_args.enable_breakable_cuda_graph
+        and server_args.performance_mode != "memory"
+        and server_args.encoder_parallel == "auto"
+        and server_args.text_encoder_cpu_offload is not True
+        and server_args.explicit_residency_mode("text_encoder") is None
+        and not server_args.should_configure_layerwise_offload_for_lazy_component(
+            "text_encoder"
+        )
+    )
+
+
+def keep_unfolded_text_encoder_on_gpu(server_args, device) -> bool:
+    """Check the live device budget before moving T5Gemma next to the DiTs."""
+    import torch
+
+    device = torch.device(device)
+    if device.type != "cuda" or not _auto_place_unfolded_encoder(server_args):
+        return False
+    deployment = server_args.pipeline_config.get_model_deployment_config()
+    one_dit_gb = deployment.keep_resident_min_available_gb
+    if one_dit_gb is None:
+        return False
+    pipeline_gb = one_dit_gb
+    if not server_args.dit_cpu_offload:
+        extra_dits = server_args.pipeline_config.extra_dit_components(server_args)
+        pipeline_gb += (
+            len(extra_dits)
+            * (deployment.dit_weight_gb or 0.0)
+            / (server_args.tp_size or 1)
+        )
+    required_gb = pipeline_gb + _T5GEMMA_TOTAL_GB
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    available_gb = (free_bytes + torch.cuda.memory_reserved(device)) / (1024**3)
+    return available_gb >= required_gb
 
 
 def is_vidu_s3_model(model_path: str) -> bool:
@@ -151,12 +197,16 @@ class ViduS3PipelineConfig(PipelineConfig):
         return ("transformer_2",)
 
     def resident_component_gb(self, server_args):
-        if not fold_text_encoder(server_args):
-            # the loader keeps an unfolded T5Gemma on the CPU
-            return {"text_encoder": 0.0}
-        # bf16 T5Gemma-9B encoder: folding splits its 15.5 GiB of projections,
-        # and every GPU keeps the 1.71 GiB embedding whole
-        return {"text_encoder": 1.71 + 15.5 / server_args.num_gpus}
+        if fold_text_encoder(server_args):
+            # Every GPU keeps the embedding and a shard of the projections.
+            size = (
+                _T5GEMMA_EMBEDDING_GB + _T5GEMMA_PROJECTIONS_GB / server_args.num_gpus
+            )
+        elif _auto_place_unfolded_encoder(server_args):
+            size = _T5GEMMA_TOTAL_GB
+        else:
+            size = 0.0
+        return {"text_encoder": size}
 
     def supports_disaggregation(self):
         return False
