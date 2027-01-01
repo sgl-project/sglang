@@ -329,8 +329,14 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         self.seen_mask.zero_()
         torch.cuda.synchronize(self.device)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            self.static_logits = self._decode_and_select_eager()
+        # The graph context flushes the host allocator, which is expensive
+        # just after restoring a sleeping encoder from pinned memory.
+        with torch.cuda.stream(torch.cuda.Stream(device=self.device)):
+            graph.capture_begin()
+            try:
+                self.static_logits = self._decode_and_select_eager()
+            finally:
+                graph.capture_end()
         torch.cuda.synchronize(self.device)
         self.graph = graph
 
