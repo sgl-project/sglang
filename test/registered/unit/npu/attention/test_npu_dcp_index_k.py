@@ -6,7 +6,12 @@ import torch
 
 from sglang.srt.hardware_backend.npu import disaggregation
 from sglang.srt.hardware_backend.npu.attention import dsa_index_k
-from sglang.srt.mem_cache import kv_cache_configurator, kv_pool_setup
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    configurator as kv_cache_configurator,
+)
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    sizing_helpers,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.pool_configurator_fixtures import make_model_runner
@@ -15,7 +20,7 @@ register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 class TestNpuDcpIndexK(unittest.TestCase):
-    @patch.object(kv_cache_configurator, "_is_npu", True)
+    @patch.object(sizing_helpers, "_is_npu", True)
     def _pool(self, dcp_size, *, rank=0, is_draft=False):
         runner = make_model_runner(
             self, num_layers=2, page_size=128, use_mla_backend=True
@@ -32,10 +37,10 @@ class TestNpuDcpIndexK(unittest.TestCase):
                 enable_dsa_cache_layer_split=False,
             ),
             patch.object(
-                kv_pool_setup, "is_post_capture_kv_active", return_value=False
+                kv_cache_configurator, "is_post_capture_kv_active", return_value=False
             ),
         ):
-            configurator = kv_pool_setup.build_kv_cache_configurator(runner)
+            configurator = kv_cache_configurator.build_kv_cache_configurator(runner)
             pool_class = configurator._hybrid_full_attention_pool_class(
                 mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
             )

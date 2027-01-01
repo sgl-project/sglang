@@ -21,11 +21,13 @@ It is recommended to use Docker for setting up the SGLang environment.
 
 Pull the prebuilt docker image of SGLang package releases from the [`lmsysorg/sglang-cpu`](https://hub.docker.com/r/lmsysorg/sglang-cpu/tags) repository.
 The Xeon image tags end with `xeon` suffix, e.g. `lmsysorg/sglang-cpu:vX.Y.Z-xeon`.
-Releases earlier than v1.0.1 stay in `lmsysorg/sglang` (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)), so v1.0.0 is pulled with:
+For example, pull [v1.0.1](https://hub.docker.com/r/lmsysorg/sglang-cpu/tags?name=v1.0.1-xeon) with:
 
 ```bash Command
-docker pull lmsysorg/sglang:v1.0.0-xeon
+docker pull lmsysorg/sglang-cpu:v1.0.1-xeon
 ```
+
+Releases earlier than v1.0.1 stay in `lmsysorg/sglang` (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)).
 
 #### Build from Dockerfile
 

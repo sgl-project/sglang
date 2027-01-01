@@ -308,6 +308,9 @@ class GatedResidual(nn.Module):
             if self._opt_hc_ok
             else None
         )
+        # Set by paged-experts ``precopy.install`` on a layer whose MoE predicts the next
+        # layer's routing from the streams this read mixes; ``mix`` hands them over.
+        self.precopy = None
 
         self._use_combine = use_combine
         self._gate_stream = None
@@ -444,12 +447,13 @@ class GatedResidual(nn.Module):
     def _sm120_boundary_mix(
         self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
     ):
-        """Fused SM120 mix for one Qwen request's rows (<= 16), applying a pending combine first;
+        """Fused SM120 mix for up to 16 rows of a Qwen model, applying a pending combine first;
         None when the operands do not fit it."""
         if not (
             self._sm120_mix_ok
             and hyper_input.ndim == 2
-            and 1 <= hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
+            and _sm120_qwen_request_rows() > 0
+            and 1 <= hyper_input.shape[0] <= 16
             and not is_batch_invariant_mode_enabled()
         ):
             return None
@@ -570,6 +574,50 @@ class GatedResidual(nn.Module):
         partials = None if inject is None else _HcCombineLogits(inject)
         return mixed, (hyper_input, normed, partials)
 
+    def _normalize(self, hyper_input: torch.Tensor) -> torch.Tensor:
+        if self.config.hc_per_branch_norm:
+            return self.hc_norm(hyper_input)
+        return self.hc_norm(
+            hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
+        ).flatten(-2)
+
+    def predict_mix(self, hyper_input: torch.Tensor) -> torch.Tensor:
+        """``mix``'s output, safe on a side stream beside another ``mix``: never by hc_mix.py's
+        kernel, whose grid barrier and counters are device-wide."""
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        if self._sm120_mix_ok:
+            from sglang.kernels.ops.gemm.hc_mix_sm120 import (
+                can_use_hc_mix_sm120,
+                hc_norm_mix_sm120,
+            )
+
+            if can_use_hc_mix_sm120(
+                hyper_input=hyper_input,
+                down=down,
+                up=up,
+                hc_count=self.hc_count,
+                hidden_size=self.hidden_size,
+                norm_weight=self.hc_norm.weight,
+            ):
+                # Without PDL: faster on the pre-copy side stream (measured on an RTX 5080).
+                mixed, _ = hc_norm_mix_sm120(
+                    hyper_input=hyper_input,
+                    norm_weight=self.hc_norm.weight,
+                    down=down,
+                    up=up,
+                    eps=self.hc_norm.variance_epsilon,
+                    pdl=False,
+                )
+                return mixed
+        return self._mix_compute(
+            hyper_input_normed=self._normalize(hyper_input),
+            input_mix_weight_down=down,
+            input_mix_weight_up=up,
+            hc=self.hc_count,
+            hs=self.hidden_size,
+        ).to(self.params_dtype)
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -586,6 +634,8 @@ class GatedResidual(nn.Module):
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
             )
             return mixed_input, (hyper_input, hyper_input, None)
+        if self.precopy is not None and hyper_input.shape[0] <= self.precopy.max_rows:
+            self.precopy.streams = hyper_input
         if self._opt_hc_ok:
             opt_result = self._try_opt_hc_mix(hyper_input, prepared_norm)
             if opt_result is not None:
@@ -611,12 +661,13 @@ class GatedResidual(nn.Module):
             if fused is not None:
                 return fused
 
-        # One request's rows on SM120 Qwen (at most the kernel's 16). Past 16 rows
-        # the generic mix rounds differently, so batch-invariant mode stays on it.
+        # Qwen on SM120, up to the kernel's 16 rows. Past 16 rows the generic mix
+        # rounds differently, so batch-invariant mode stays on it.
         if (
             self._sm120_mix_ok
             and hyper_input.ndim == 2
-            and hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
+            and _sm120_qwen_request_rows() > 0
+            and hyper_input.shape[0] <= 16
             and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.gemm.hc_mix_sm120 import (
@@ -661,12 +712,8 @@ class GatedResidual(nn.Module):
             assert self.config.hc_per_branch_norm
             assert prepared_norm.shape == hyper_input.shape
             hyper_input_normed = prepared_norm
-        elif self.config.hc_per_branch_norm:
-            hyper_input_normed = self.hc_norm(hyper_input)
         else:
-            hyper_input_normed = self.hc_norm(
-                hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
-            ).flatten(-2)
+            hyper_input_normed = self._normalize(hyper_input)
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 

@@ -97,7 +97,13 @@ class DFlashAuxGraphRunner:
                 self._run(bs)
             current.wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool, stream=stream):
+            with torch.cuda.graph(
+                graph,
+                pool=self._pool,
+                stream=stream,
+                # Background CUDA threads may use CUDA concurrently during capture.
+                capture_error_mode="thread_local",
+            ):
                 self._run(bs)
             current.wait_stream(stream)
             self.graphs[bs] = graph

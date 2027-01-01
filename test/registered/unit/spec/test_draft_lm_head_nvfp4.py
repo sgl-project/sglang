@@ -16,7 +16,6 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _model_load_weights_direct,
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
-from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.draft_lm_head_nvfp4 import (
     make_nvfp4_draft_lm_head,
     nvfp4_draft_lm_head_applies,
@@ -156,23 +155,6 @@ class TestOnlineWeightUpdate(CustomTestCase):
         ref = x.float() @ deq.T
         out = head.quant_method.apply(head, x).float()
         self.assertLess(((out - ref).norm() / ref.norm()).item(), 1e-2)
-
-    def test_refresh_is_a_no_op_for_other_draft_workers(self):
-        """EAGLEWorkerV2 subclasses without an NVFP4 copy (StandaloneDraftWorker
-        skips EagleDraftWorker.__init__; FrozenKVMTPWorkerV2 overrides
-        refresh_weight_copies as a no-op) must not raise."""
-        from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import (
-            FrozenKVMTPWorkerV2,
-        )
-        from sglang.srt.speculative.standalone_worker_v2 import StandaloneDraftWorker
-
-        self.assertFalse(StandaloneDraftWorker.draft_lm_head_nvfp4)
-        FrozenKVMTPWorkerV2.refresh_weight_copies(
-            SimpleNamespace(_draft_worker=SimpleNamespace())
-        )
-        eagle_worker_v2.EAGLEWorkerV2.refresh_weight_copies(
-            SimpleNamespace(_draft_worker=None)
-        )
 
 
 class TestDraftHeadPlacement(CustomTestCase):

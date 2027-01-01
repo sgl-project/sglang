@@ -12,9 +12,9 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count w
 
 ### Low Latency
 
-| Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| GLM-5.3 | A3 Series Products | 32 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | W8A8 INT8 | [Optimal Configuration](#glm-5-3-w8a8-1p1d-32cards-in128k-out1k-prefix90-20ms) |
+| Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| GLM-5.3 | A3 Series Products | 32 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 10s | W8A8 INT8 | [Optimal Configuration](#glm-5-3-w8a8-1p1d-32cards-in128k-out1k-prefix90-20ms) |
 
 ## Optimal Configuration
 
@@ -23,6 +23,8 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count w
 ### GLM-5.3 W8A8 1P1D 32Cards IN128K OUT1K PREFIX90 20ms
 
 **Model**: GLM-5.3
+
+**Model ID**: Eco-Tech/GLM-5.3-w8a8
 
 **Hardware**: A3 Series Products
 
@@ -36,14 +38,20 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count w
 
 **TPOT**: 20ms
 
+**TTFT**: 10s
+
 #### Model Deployment
+
+Save the Prefill and Decode scripts on the corresponding nodes, and set `MC_TENT_CONF` in both to the path of `memfabric_tent.json`. The file is needed only on the prefill and decode nodes; the Router does not use it.
+
+<Tabs>
+  <Tab title="Prefill">
 
 ```bash Command
 # ============================================================
 # Before running, update the following variables:
 #   P_IP: prefill node IP address
-#   D_IP: decode node IP address
-#   ASCEND_MF_STORE_URL: prefill node IP with port
+#   MC_TENT_CONF: path to the memfabric_tent.json configuration file
 #   MODEL_PATH: path to the model weights directory
 #   HCCL_SOCKET_IFNAME: network interface name for HCCL
 #   GLOO_SOCKET_IFNAME: network interface name for Gloo
@@ -64,38 +72,44 @@ unset ASCEND_LAUNCH_BLOCKING
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
+export ASCEND_MF_TRANSFER_PROTOCOL=sdma
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+export MC_TENT_CONF=/path/to/memfabric_tent.json
+export MC_USE_TENT=1
+export MF_PROTOCOL=device_sdma
+export MF_TRANSFER_TIMEOUT=10000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200
 export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1200
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
 P_IP=('<your prefill ip1>' '<your prefill ip2>')
-D_IP=('<your decode ip1>' '<your decode ip2>')
 
-export ASCEND_MF_STORE_URL="tcp://<your prefill ip1>:24670"
 
 MODEL_PATH=/path/to/model-weights
+
+MEMFABRIC_HYBRID_PACKAGE_DIR="$(python3 -c 'import pathlib, memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
+MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib, mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
+export LD_LIBRARY_PATH="${MEMFABRIC_HYBRID_PACKAGE_DIR}/lib:${MOONCAKE_PACKAGE_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
 LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
 echo "${LOCAL_HOST1}"
 echo "${LOCAL_HOST2}"
+
 # prefill
 for i in "${!P_IP[@]}";
 do
     if [[ "$LOCAL_HOST1" == "${P_IP[$i]}" || "$LOCAL_HOST2" == "${P_IP[$i]}" ]];
     then
         echo "${P_IP[$i]}"
-        export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1
-        export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=1024
-        export DEEPEP_NORMAL_LONG_SEQ_ROUND=72
+        export DEEPEP_HCCL_BUFFSIZE=1024
         export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
         export GLOO_SOCKET_IFNAME=<network-interface>
-        export HCCL_BUFFSIZE=1200
         export HCCL_SOCKET_IFNAME=<network-interface>
-        export SGLANG_PP_LAYER_PARTITION=18,20,24,16
-        export TASK_QUEUE_ENABLE=2
+        export SGLANG_PP_LAYER_PARTITION=42,36
 
         sglang serve \
         --model-path ${MODEL_PATH} \
@@ -103,40 +117,97 @@ do
         --host ${P_IP[$i]} \
         --port 8000 \
         --dist-init-addr ${P_IP[0]}:5000 \
-        --disaggregation-bootstrap-port 8998 \
+        --disaggregation-bootstrap-port 8995 \
         --node-rank $i \
         --trust-remote-code \
+        --attention-backend ascend \
+        --disaggregation-transfer-backend mooncake \
+        --device npu \
         --nnodes 2 \
-        --tp-size 8 \
-        --pp-size 4 \
-        --attn-dp-size 1 \
-        --attn-cp-size 8 \
+        --tp-size 16 \
+        --pp-size 2 \
         --enable-prefill-cp \
         --cp-strategy interleave \
-        --enable-dp-lm-head \
-        --moe-dense-tp-size 1 \
-        --load-balance-method round_robin \
-        --disaggregation-transfer-backend ascend \
-        --max-running-requests 64 \
+        --attn-cp-size 16 \
+        --chunked-prefill-size 16384 \
+        --mem-fraction-static 0.86 \
+        --context-length 200000 \
         --served-model-name glm-5 \
-        --chunked-prefill-size 4096 \
-        --max-prefill-tokens 180000 \
-        --moe-a2a-backend deepep \
-        --deepep-mode normal \
-        --disable-shared-experts-fusion \
         --disable-decode-cuda-graph \
         --disable-prefill-cuda-graph \
-        --dtype bfloat16 \
+        --max-running-requests 640 \
         --quantization modelslim \
+        --moe-a2a-backend ascend_ops \
+        --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
+        --kv-cache-dtype int8 \
         --speculative-algorithm NEXTN \
-        --speculative-num-steps 1 \
+        --speculative-num-steps 3 \
         --speculative-eagle-topk 1 \
-        --speculative-num-draft-tokens 2 \
-        --attention-backend ascend \
-        --device npu
+        --speculative-num-draft-tokens 4 \
+        --disable-shared-experts-fusion \
+        --load-balance-method round_robin \
+        --reasoning-parser glm45 \
+        --tool-call-parser glm47 \
+        --enable-metrics
         break
     fi
 done
+```
+
+  </Tab>
+  <Tab title="Decode">
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   D_IP: decode node IP address
+#   MC_TENT_CONF: path to the memfabric_tent.json configuration file
+#   MODEL_PATH: path to the model weights directory
+#   HCCL_SOCKET_IFNAME: network interface name for HCCL
+#   GLOO_SOCKET_IFNAME: network interface name for Gloo
+# ============================================================
+
+
+echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+sysctl -w kernel.sched_migration_cost_ns=50000
+
+unset https_proxy
+unset http_proxy
+unset HTTPS_PROXY
+unset HTTP_PROXY
+unset ASCEND_LAUNCH_BLOCKING
+
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+
+export ASCEND_MF_TRANSFER_PROTOCOL=sdma
+export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+export MC_TENT_CONF=/path/to/memfabric_tent.json
+export MC_USE_TENT=1
+export MF_PROTOCOL=device_sdma
+export MF_TRANSFER_TIMEOUT=10000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1200
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export SGLANG_SET_CPU_AFFINITY=1
+export STREAMS_PER_DEVICE=32
+
+D_IP=('<your decode ip1>' '<your decode ip2>')
+
+
+MODEL_PATH=/path/to/model-weights
+
+MEMFABRIC_HYBRID_PACKAGE_DIR="$(python3 -c 'import pathlib, memfabric_hybrid; print(pathlib.Path(memfabric_hybrid.__file__).parent)' | tail -1)"
+MOONCAKE_PACKAGE_DIR="$(python3 -c 'import pathlib, mooncake; print(pathlib.Path(mooncake.__file__).parent)' | tail -1)"
+export LD_LIBRARY_PATH="${MEMFABRIC_HYBRID_PACKAGE_DIR}/lib:${MOONCAKE_PACKAGE_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
+LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
+echo "${LOCAL_HOST1}"
+echo "${LOCAL_HOST2}"
 
 # decode
 for i in "${!D_IP[@]}";
@@ -144,11 +215,11 @@ do
     if [[ "$LOCAL_HOST1" == "${D_IP[$i]}" || "$LOCAL_HOST2" == "${D_IP[$i]}" ]];
     then
         echo "${D_IP[$i]}"
-        export DEEPEP_HCCL_BUFFSIZE=200
+        export DEEPEP_HCCL_BUFFSIZE=1000
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
-        export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=16
-        export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+        export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=80
+        export SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0
         export SGLANG_NPU_USE_MULTI_STREAM=1
         export TASK_QUEUE_ENABLE=0
 
@@ -160,71 +231,136 @@ do
         --dist-init-addr ${D_IP[0]}:5000 \
         --node-rank $i \
         --trust-remote-code \
-        --nnodes 2 \
-        --tp-size 32 \
-        --attn-dp-size 32 \
-        --ep-size 32 \
-        --mem-fraction-static 0.97 \
-        --max-running-requests 32 \
         --attention-backend ascend \
         --device npu \
+        --nnodes 2 \
+        --tp-size 32 \
+        --attn-dp-size 16 \
+        --ep-size 32 \
+        --mem-fraction-static 0.9 \
+        --max-running-requests 640 \
         --quantization modelslim \
         --served-model-name glm-5 \
-        --moe-a2a-backend deepep \
-        --deepep-mode low_latency \
-        --cuda-graph-bs-decode 1 2 3 \
-        --disaggregation-transfer-backend ascend \
+        --moe-a2a-backend ascend_ops \
+        --moe-ascend-ops-config '{"prefill": "alltoallv", "decode": "low_latency"}' \
+        --cuda-graph-max-bs-decode 20 \
+        --disaggregation-transfer-backend mooncake \
         --watchdog-timeout 9000 \
-        --context-length 180000 \
-        --tokenizer-worker-num 4 \
+        --context-length 220000 \
         --disable-shared-experts-fusion \
         --dtype bfloat16 \
+        --kv-cache-dtype int8 \
         --load-balance-method round_robin \
         --speculative-algorithm NEXTN \
-        --speculative-num-steps 4 \
+        --speculative-num-steps 5 \
         --speculative-eagle-topk 1 \
-        --speculative-num-draft-tokens 5
+        --speculative-num-draft-tokens 6 \
+        --reasoning-parser glm45 \
+        --tool-call-parser glm47 \
+        --enable-metrics
         break
     fi
 done
 ```
 
+  </Tab>
+  <Tab title="Router">
+
 ```bash Command
 # ============================================================
 # Before running, replace the following placeholders:
-#   <your prefill ip>: prefill node IP address
+#   <your prefill ip1>: first prefill node IP address (prefill may have distributed nodes)
 #   <your decode ip1>: first decode node IP address (decode may have distributed nodes)
 # ============================================================
 
 sgl-router \
     --model-id glm-5 \
     --no-tokenizer \
-    --worker-urls http://<your prefill ip>:8000 http://<your decode ip1>:8001 \
+    --worker-urls http://<your prefill ip1>:8000 http://<your decode ip1>:8001 \
     --host 127.0.0.1 \
     --port 6688 \
     --request-timeout-secs 1800 \
     --stale-request-timeout-secs 1800
 ```
 
+  </Tab>
+  <Tab title="memfabric_tent.json">
+
+Save this file as `memfabric_tent.json` on every prefill and decode node, and set `MC_TENT_CONF` in the Prefill and Decode scripts to its path.
+
+The copies are identical except for `rpc_server_hostname`: set it to each node's own IP address.
+
+```json
+{
+  "metadata_type": "p2p",
+  "rpc_server_hostname": "<your node ip>",
+  "rpc_server_port": 0,
+  "log_level": "info",
+  "transports": {
+    "memfabric": {
+      "enable": true
+    },
+    "ascend_direct": {
+      "enable": false
+    },
+    "rdma": {
+      "enable": false
+    },
+    "tcp": {
+      "enable": false
+    },
+    "shm": {
+      "enable": false
+    },
+    "gds": {
+      "enable": false
+    },
+    "hp_tcp": {
+      "enable": false
+    },
+    "fabric": {
+      "enable": false
+    },
+    "mnnvl": {
+      "enable": false
+    },
+    "nvlink": {
+      "enable": false
+    }
+  },
+  "policy": [
+    {
+      "name": "default_memory",
+      "segment_type": "memory",
+      "transports": [
+        "memfabric"
+      ]
+    }
+  ]
+}
+```
+
+  </Tab>
+</Tabs>
+
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode; the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
-
--`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
--`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
--`--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
+Use the following command to reproduce the 128k+1k workload with a 90% shared prefix:
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \
     --port 6688 \
     --gsp-num-groups 1 \
-    --gsp-prompts-per-group 256 \
+    --gsp-prompts-per-group 152 \
     --gsp-system-prompt-len 117964 \
     --gsp-question-len 13107 \
     --gsp-output-len 1024 \
-    --max-concurrency 64 \
-    --num-prompts 256
+    --max-concurrency 34 \
+    --num-prompts 152
 ```
