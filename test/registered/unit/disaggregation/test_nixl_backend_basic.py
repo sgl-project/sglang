@@ -21,6 +21,7 @@ from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVSender,
+    PrefillServerInfo,
     _new_success_times,
 )
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG, WATERMARK_TAG
@@ -238,7 +239,10 @@ class TestNixlDraftRingTransfer(CustomTestCase):
             gpu_id=0,
             prefill_start_layer=0,
             kv_data_ptrs=[],
+            engine_rank=0,
             draft_kv_ring_paged=paged,
+            draft_kv_ring_whole_heads=False,
+            draft_kv_ring_head_num=0,
             state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
             state_sub_pools=[None, None],
             state_data_ptrs=[[0x10000, 0x20000], [0x30000]],
@@ -307,6 +311,197 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 ):
                     self._send(mgr, **send_args)
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+    def _sharded_manager(self, tp, rank, heads, *, replicated=False):
+        mgr = self._manager()
+        mgr.attn_tp_size = tp
+        mgr.attn_tp_rank = rank
+        mgr.aux_writer_tp = (tp, rank)
+        mgr.kv_args.engine_rank = rank
+        mgr.kv_args.draft_kv_ring_head_num = heads
+        mgr.kv_args.draft_kv_ring_whole_heads = replicated
+        return mgr
+
+    def _apply_copies(self, agent, memory, writes):
+        calls = agent.get_xfer_descs_calls
+        for (src, _), (dst, _) in zip(calls[::2], calls[1::2], strict=True):
+            for (addr, size, _), (target, length, _) in zip(src, dst, strict=True):
+                self.assertEqual(size, length)
+                start, end = int(target), int(target + length)
+                memory[start:end] = memory[int(addr) : int(addr + size)]
+                writes[start:end] += 1
+
+    def _check_ring(self, prefill_tp, decode_tp, *, layers, head_bytes, mla=False):
+        heads, rows = 8, 16
+        buffers = 2 * layers
+        src_heads, dst_heads = heads // prefill_tp, heads // decode_tp
+        src_rows = [13, 14, 15, 1, 2]
+        dst_rows = [4, 5, 6, 7, 8]
+        rng = np.random.default_rng(42)
+        # Source and destination are disjoint regions of the fake agent's address space.
+        count = buffers * rows * heads * head_bytes
+        arena = rng.integers(
+            256, size=1 + 2 * count + (prefill_tp + decode_tp) * 32, dtype=np.uint8
+        )
+        memory = arena[1:]
+        src = memory[:count].reshape(prefill_tp, buffers, rows, src_heads, head_bytes)
+        dst = memory[count : 2 * count].reshape(
+            decode_tp, buffers, rows, dst_heads, head_bytes
+        )
+        floors = memory[2 * count :].view(np.int32).reshape(-1, 8)
+        src_floor, dst_floor = floors[:prefill_tp], floors[prefill_tp:]
+
+        def address(view):
+            return view.ctypes.data - arena.ctypes.data
+
+        # Reuse the same destination slots with new values and reversed arrival order.
+        for request in range(2):
+            window = rng.integers(
+                256, size=(buffers, len(src_rows), heads, head_bytes), dtype=np.uint8
+            )
+            for rank, shard in enumerate(np.split(window, prefill_tp, axis=2)):
+                src[rank][:, src_rows] = shard
+            src_floor[:, 1] = 100 + request
+            expected = dst.copy()
+            expected_floor = dst_floor.copy()
+            expected_floor[:, 2] = 100 + request
+            writes = np.zeros_like(arena)
+            for dr, shard in enumerate(np.split(window, decode_tp, axis=2)):
+                expected[dr][:, dst_rows] = shard
+                first = dr * prefill_tp // decode_tp
+                ranks = range(first, first + max(1, prefill_tp // decode_tp))
+                for sr in reversed(ranks) if request else ranks:
+                    mgr = self._sharded_manager(prefill_tp, sr, src_heads)
+                    mgr.is_mla_backend = mla
+                    mgr.is_hybrid_mla_backend = not mla
+                    mgr.kv_args.state_data_ptrs = [
+                        [address(pool) for pool in src[sr]],
+                        [address(src_floor[sr])],
+                    ]
+                    mgr.kv_args.state_item_lens = [
+                        [src_heads * head_bytes] * buffers,
+                        [4],
+                    ]
+                    attach_nixl_transport(
+                        mgr,
+                        mgr.agent,
+                        state=mgr.kv_args.state_data_ptrs,
+                        peers=("decode",),
+                        peer_gpu_id=1,
+                        peer_state=[
+                            [address(pool) for pool in dst[dr]],
+                            [address(dst_floor[dr])],
+                        ],
+                        peer_layout=nixl_peer_layout(
+                            attn_tp_size=decode_tp,
+                            tp_rank=dr,
+                            state_item_lens=[[dst_heads * head_bytes] * buffers, [4]],
+                        ),
+                    )
+                    mgr.maybe_send_extra(
+                        mgr._peers["decode"], [src_rows, [1]], [dst_rows, [2]]
+                    )
+                    self._apply_copies(mgr.agent, arena, writes)
+            np.testing.assert_array_equal(dst, expected)
+            np.testing.assert_array_equal(dst_floor, expected_floor)
+            self.assertEqual(writes.max(), 1)
+            self.assertEqual(writes.sum(), window.nbytes + 4 * decode_tp)
+
+    def test_wrapped_heads_and_floor_across_tp_sizes(self):
+        with get_context().override_server_args():
+            self._check_ring(4, 1, layers=5, head_bytes=16, mla=True)
+            for source, target in ((4, 2), (2, 1), (1, 4)):
+                with self.subTest(source=source, target=target):
+                    self._check_ring(source, target, layers=2, head_bytes=8)
+
+    def test_replicated_ring_and_floor_have_one_writer(self):
+        with get_context().override_server_args():
+            for rank in range(4):
+                mgr = self._sharded_manager(4, rank, 1, replicated=True)
+                self._send(mgr, [5, 6], [9, 10], decode_tp_size=1)
+                calls = mgr.agent.get_xfer_descs_calls
+                if rank == 0:
+                    _, ring, _, floor = calls
+                    np.testing.assert_array_equal(
+                        ring[0], [[0x40090, 32, 1], [0x50090, 32, 1]]
+                    )
+                    np.testing.assert_array_equal(floor[0], [[0x60008, 4, 1]])
+                else:
+                    self.assertEqual(calls, [])
+
+    def test_invalid_head_layout_does_not_post_writes(self):
+        for tp, lengths, rows, error in (
+            (1, [16, 16], [9, 10], "buffer layout mismatch"),
+            (1, [64, 48], [9, 10], "buffer layout mismatch"),
+            (3, [32, 32], [9, 10], "incompatible TP sizes"),
+            (1, [64, 64], [9], "State index length mismatch"),
+        ):
+            with (
+                self.subTest(tp=tp, lengths=lengths, rows=rows),
+                get_context().override_server_args(),
+            ):
+                mgr = self._sharded_manager(4, 0, 2)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self._send(
+                        mgr, [5, 6], rows, decode_tp_size=tp, dst_lens=[lengths, [4]]
+                    )
+                self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+    def test_mla_waits_for_each_draft_shard_unless_cancelled(self):
+        mgr = self._sharded_manager(1, 0, 8)
+        mgr.is_mla_backend = True
+        mgr.pp_rank = 0
+        info = PrefillServerInfo(
+            attn_tp_size=4,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=64,
+            kv_cache_dtype="bfloat16",
+            follow_bootstrap_room=False,
+        )
+        mgr._resolve_rank_mapping(info)
+        self.assertEqual(info.required_prefill_response_num, 4)
+        self.assertEqual(info.target_tp_ranks, [0, 1, 2, 3])
+
+        mgr.request_status = dict.fromkeys((42, 43), KVPoll.WaitingForInput)
+        mgr.prefill_response_tracker = {42: set(), 43: set()}
+        mgr.required_prefill_response_num_table = dict.fromkeys(
+            (42, 43), info.required_prefill_response_num
+        )
+        mgr.enable_staging = False
+
+        def complete(room, rank):
+            mgr.apply_prefill_status(
+                bootstrap_room=room, status=KVPoll.Success, prefill_rank=rank
+            )
+
+        for rank in (3, 1, 1, 0):
+            complete(42, rank)
+            self.assertEqual(mgr.request_status[42], KVPoll.WaitingForInput)
+        complete(42, 2)
+        self.assertEqual(mgr.request_status[42], KVPoll.Success)
+
+        complete(43, 0)
+        mgr.update_status(43, KVPoll.Failed)
+        for rank in (1, 2, 3):
+            complete(43, rank)
+        self.assertEqual(mgr.request_status[43], KVPoll.Failed)
+
+    def test_heterogeneous_ring_is_not_a_whole_slot_transfer(self):
+        mgr = self._sharded_manager(4, 0, 2)
+        with get_context().override_server_args():
+            for state in (StateType.DRAFT_RING, StateType.REQUEST_ROW):
+                self.assertFalse(
+                    mgr._state_component_is_whole_slot(
+                        state_type=state, decode_tp_size=1
+                    )
+                )
+                self.assertTrue(
+                    mgr._state_component_is_whole_slot(
+                        state_type=state, decode_tp_size=4
+                    )
+                )
 
 
 def _transfer_info(room, agent, *, port=5555, kv_index=2, required=1):
