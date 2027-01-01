@@ -43,12 +43,12 @@ def _lookup(x: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
 
 
 def try_gelu_erf_lookup(x: torch.Tensor) -> torch.Tensor | None:
-    """Return None for non-SM103, short, non-dense or incomplete-tile inputs."""
+    """Return None for pre-SM100, short, non-dense or incomplete-tile inputs."""
     if (
         torch.compiler.is_compiling()
         or x.dtype != torch.bfloat16
         or not x.is_cuda
-        or not current_arch().is_sm(10, 3)
+        or not current_arch().is_sm_at_least(10)
         or x.numel() < _MIN_ELEMENTS
         or x.numel() % _BLOCK
         or not x.is_contiguous()
