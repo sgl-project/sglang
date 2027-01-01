@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
 from sglang.srt.layers.cp.interleave import (
@@ -22,6 +24,7 @@ from sglang.srt.layers.cp.utils import (
     prepare_cp_forward,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.runtime_context import get_parallel, get_platform
 
 if TYPE_CHECKING:
@@ -31,10 +34,38 @@ if TYPE_CHECKING:
     )
 
 
+def _extends_mm_span(forward_batch: ForwardBatch) -> bool:
+    """Whether some multimodal span reaches into this step's extend rows; a
+    span the prefix already covers needs no encoder pass."""
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    mm_inputs = forward_batch.mm_inputs
+    if prefix_lens is None or extend_lens is None:
+        return True
+    for mm_input, prefix, length in zip(mm_inputs, prefix_lens, extend_lens):
+        if mm_input is None:
+            continue
+        items = [item for item in mm_input.mm_items if item is not None]
+        if not items:
+            return True
+        start, end = int(prefix), int(prefix) + int(length)
+        for item in items:
+            if not item.offsets:
+                return True
+            # Offsets are inclusive [first, last] token positions.
+            if any(
+                max(first, start) < min(last + 1, end) for first, last in item.offsets
+            ):
+                return True
+    return False
+
+
 @dataclass
 class DSV4CPBCGInput(PrefillCPBCGInput):
     input_ids: Optional[torch.Tensor] = None
     global_input_ids: Optional[torch.Tensor] = None
+    # An image replay's model IDs (image hashes remapped), for the logits step.
+    model_global_input_ids: Optional[torch.Tensor] = None
     num_token_non_padded: Optional[torch.Tensor] = None
     supports_max_context_size = True
 
@@ -57,6 +88,14 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
         if forward_batch.cp_input_ids is None:
             raise RuntimeError("CP BCG token IDs must be prepared before capture")
         return forward_batch.cp_input_ids
+
+    def supports_image_inputs(self) -> bool:
+        return envs.SGLANG_OPT_DSV41_CP_BCG_IMAGE_REPLAY.get()
+
+    def logits_input_ids(self, forward_batch):
+        if self.model_global_input_ids is not None:
+            return self.model_global_input_ids
+        return forward_batch.input_ids
 
     @classmethod
     def create(cls, runner: PrefillCudaGraphRunner) -> PrefillCPBCGInput:
@@ -143,10 +182,24 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
         raw_tokens = int(forward_batch.extend_num_tokens)
         global_input_ids = forward_batch.input_ids[:raw_tokens]
         global_positions = forward_batch.positions[:raw_tokens]
+        model = runner.model_runner.model
+        global_input_embeds = None
+        self.model_global_input_ids = None
+        mm_inputs = forward_batch.mm_inputs
+        if not capture and mm_inputs and any(x is not None for x in mm_inputs):
+            # As the eager CP runner does: image embeddings and model IDs in
+            # global token order. Scheduler hash IDs stay in input_ids.
+            prep_batch = forward_batch
+            if not _extends_mm_span(forward_batch):
+                prep_batch = copy.copy(forward_batch)
+                prep_batch.mm_inputs = None
+            global_input_ids, global_input_embeds = prepare_language_model_inputs(
+                model, global_input_ids, prep_batch
+            )
+            self.model_global_input_ids = global_input_ids
         local_input_ids = cp_shard_hidden_states(global_input_ids, forward_batch)
-        global_input_embeds = runner.model_runner.model.get_input_embeddings()(
-            global_input_ids
-        )
+        if global_input_embeds is None:
+            global_input_embeds = model.get_input_embeddings()(global_input_ids)
         local_input_embeds, local_positions = cp_split_before_forward(
             global_input_embeds,
             global_positions,
