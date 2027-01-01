@@ -4,7 +4,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_schedule,
 )
-from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
+from sglang.srt.utils.common import flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
@@ -67,7 +67,7 @@ from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
 )
-from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+from sglang.srt.mem_cache.allocation_sizing import decode_required_tokens
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
@@ -1274,13 +1274,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             else [self.reqs[i] for i in selected_indices]
         )
 
-        allocated_lens, target_lens, _ = decode_alloc_targets(
-            requests, page_size=page_size
-        )
-        return sum(
-            ceil_align(target, page_size) - ceil_align(allocated, page_size)
-            for allocated, target in zip(allocated_lens, target_lens)
-        ) + num_beam_member_rows(requests)
+        num_tokens = decode_required_tokens(requests, page_size=page_size)
+        return num_tokens + num_beam_member_rows(requests)
 
     @capacity_decision
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):

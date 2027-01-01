@@ -1,15 +1,21 @@
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
 
+from sglang.srt.beam_search.beam_group import BeamGroup
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import (
     decode_alloc_targets,
     get_req_to_token_row_width,
 )
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.runtime_context import get_schedule, get_spec, reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -31,6 +37,60 @@ class TestRowHoldsDecodeAllocation(CustomTestCase):
         super().setUp()
         setup_allocator_context()
         self.addCleanup(reset_context)
+
+    def _batch(self, lengths, *, page_size):
+        reqs = []
+        for i, (committed, allocated) in enumerate(lengths):
+            req = Req(str(i), "", array("q", [1]), SamplingParams())
+            req.kv.set_row_len(committed)
+            req.kv.allocate_spec_decode(allocated)
+            reqs.append(req)
+        return ScheduleBatch(
+            reqs=reqs, token_to_kv_pool_allocator=SimpleNamespace(page_size=page_size)
+        )
+
+    def test_decode_demand_matches_physical_page_growth(self):
+        page_size = 16
+        batch = self._batch(
+            [(0, 0), (15, 15), (16, 16), (17, 17), (15, 32), (16, 2048)],
+            page_size=page_size,
+        )
+        for algorithm, steps, topk, draft in _DECODE_CONFIGS:
+            with (
+                self.subTest(algorithm=algorithm, topk=topk),
+                get_spec().override(
+                    speculative_algorithm=algorithm,
+                    speculative_num_steps=steps,
+                    speculative_eagle_topk=topk,
+                    speculative_num_draft_tokens=draft,
+                ),
+                # The allocator can page smaller than the configured upper bound.
+                get_schedule().override(page_size=32),
+            ):
+                allocated, targets, _ = decode_alloc_targets(
+                    batch.reqs, page_size=page_size
+                )
+                pages = get_num_new_pages(
+                    seq_lens=torch.tensor(targets),
+                    prefix_lens=torch.tensor(allocated),
+                    page_size=page_size,
+                )
+                self.assertEqual(
+                    batch.new_tokens_required_next_decode(), pages * page_size
+                )
+
+    def test_decode_demand_counts_only_selected_beam_members(self):
+        batch = self._batch([(8, 8), (9, 9)], page_size=1)
+        group = BeamGroup(beam_width=4, max_new_tokens=10)
+        group.member_rows = torch.arange(3)
+        batch.reqs[1].beam_group = group
+
+        for indices, expected in ((None, 5), ([0], 1), ([1], 4), ([], 0)):
+            with self.subTest(indices=indices):
+                self.assertEqual(
+                    batch.new_tokens_required_next_decode(selected_indices=indices),
+                    expected,
+                )
 
     def test_decode_allocation_fits_the_row(self):
         for algorithm, steps, topk, draft in _DECODE_CONFIGS:
