@@ -1272,16 +1272,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 # head-of-iteration draft always sees None (the scheduler
                 # clears it), so mirror that state.
                 batch.input_ids = None
-                needs_cpu = getattr(self, "_tail_draft_needs_cpu_seq_lens", None)
-                if needs_cpu is None:
-                    attn_backends = getattr(self, "spec_v2_attn_backends", None)
-                    needs_cpu = (
-                        decide_needs_cpu_seq_lens(attn_backends)
-                        if attn_backends is not None
-                        else True
+                if self._tail_draft_needs_cpu_seq_lens is None:
+                    self._tail_draft_needs_cpu_seq_lens = decide_needs_cpu_seq_lens(
+                        self.spec_v2_attn_backends
                     )
-                    self._tail_draft_needs_cpu_seq_lens = needs_cpu
-                if needs_cpu:
+                if self._tail_draft_needs_cpu_seq_lens:
                     batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
                     batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
                 else:
