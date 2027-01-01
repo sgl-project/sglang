@@ -147,3 +147,17 @@ for (const calledJob of ['', ` / ${prefix}`]) {
     assert.deepEqual(await check({ jobs }), { result: 'success', failures: [], jobReads: 1 });
   });
 }
+
+test('non-blocking jobs do not fail the stage ordering gate', async () => {
+  const h20 = 'base-c-test-8-gpu-h20';
+  assert.deepEqual(await check({
+    specs: [
+      { prefix, expected_count: 1 },
+      { prefix: h20, expected_count: 1 },
+    ],
+    jobs: [
+      shard(0, 'success'),
+      job(`${h20} / ${h20} (0)`, 'failure'),
+    ],
+  }), { result: 'success', failures: [], jobReads: 1 });
+});

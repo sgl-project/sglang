@@ -344,6 +344,7 @@ sgl-eval run gsm8k \\
         title: "DSpark Proposed Draft Tokens",
         showWhen: (base) => base.spec === "dspark",
         control: "slider",
+        resolvedDefault: 8,
         stripPrefixes: ["--speculative-dspark-block-size"],
         options: [
           { id: "auto", label: "Checkpoint default (8)" },
