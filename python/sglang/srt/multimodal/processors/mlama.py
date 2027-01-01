@@ -35,4 +35,6 @@ class MllamaImageProcessor(BaseMultimodalProcessor):
             mm_items=mm_items,
             input_ids=input_ids.tolist(),
             im_token_id=self.mm_tokens.image_token_id,
+            # Every text token cross-attends to one encoder prefix of all images.
+            has_causal_image_positions=False,
         )

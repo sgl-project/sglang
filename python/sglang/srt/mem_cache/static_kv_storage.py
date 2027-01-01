@@ -11,13 +11,19 @@ entries each static pool family registers. All of it goes when those pools do.
 
 from __future__ import annotations
 
+import enum
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.page_interleave import (
+    PageInterleavePoolAllocator,
+    new_chain_rotation_base,
+    page_interleave_shard_size,
+)
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.advance import (
     TrackingAdvance,
@@ -41,7 +47,8 @@ from sglang.srt.utils import is_npu
 _WINDOW = BaseSWAKVPool.WINDOW_SUB_POOL
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
@@ -151,6 +158,7 @@ class StaticKVStorage:
         self._num_hidden_layers = num_hidden_layers
         self._owner_region: Optional[Region] = None
         self._state_entries: Optional[_StaticStateEntries] = None
+        self._label_entries: Tuple[LabelStateEntry, ...] = ()
         # A window pool's kept tail, by the window pool's name, bound once at
         # startup (`bind_window_retention`).
         self._window_retention: Optional[Dict[str, int]] = None
@@ -183,14 +191,34 @@ class StaticKVStorage:
             self._num_hidden_layers = num_hidden_layers
             self._state_entries = None
 
+    def bind_label_entries(self, entries: Tuple[LabelStateEntry, ...]) -> None:
+        """Label rows a PD peer registers after the pools' own state entries:
+        the KV canary's, one entry per band."""
+        if entries != self._label_entries:
+            self._label_entries = entries
+            self._state_entries = None
+
+    def label_entries(self) -> Tuple[LabelStateEntry, ...]:
+        return self._label_entries
+
+    def prompt_rows(self, req: Req) -> Tuple[torch.Tensor, Mapping[str, int]]:
+        """Return the prompt's full slots and each window's first retained position."""
+        slots = self.requests.req_to_token[
+            req.kv.req_pool_idx, : len(req.origin_input_ids)
+        ]
+        return slots, req.kv.evicted_seqlens()
+
     def adopt_bindings(self, other: StaticKVStorage) -> None:
         """Keep what ``other``, the same pools' storage over another request
         table, was told at startup."""
         self._shape = other._shape
         self._window_retention = other._window_retention
+        # The rows index the same allocator state: a pending reset survives the swap.
+        self._row_resets = other._row_resets
         self.bind_transfer_draft(
             other._draft_token_to_kv_pool, other._num_hidden_layers
         )
+        self.bind_label_entries(other._label_entries)
 
     def resume_units(
         self,
@@ -258,13 +286,14 @@ class StaticKVStorage:
 
     def reset_new_rows(self) -> None:
         """Reset the request-scoped state of the rows handed out since the last
-        call, on the current stream (`RowResets`)."""
+        call, the KV pool's included, on the current stream (`RowResets`)."""
         self._row_resets.apply()
 
     def _reset_request_rows(self, rows: List[int]) -> None:
         state = self._allocator.state
         if state is not None:
             state.reset_request_rows(rows, device=self.requests.device)
+        self._allocator.get_kvcache().reset_request_rows(rows)
 
     def take_tokens(
         self,
@@ -375,8 +404,9 @@ class StaticKVStorage:
         rows: Optional[torch.Tensor],
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
-        last_loc: torch.Tensor,
+        last_loc: Optional[torch.Tensor],
         make_room: Callable[[int], Any],
+        req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         tree_cache: Optional[BasePrefixCache] = None,
         batch: Optional[ScheduleBatch] = None,
     ) -> Optional[torch.Tensor]:
@@ -388,6 +418,8 @@ class StaticKVStorage:
         # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
         extra_alloc_kwargs = {}
+        if req_to_token_write is not None:
+            extra_alloc_kwargs["req_to_token_write"] = req_to_token_write
         if is_dsv4:
             c128_num_pages = allocator.c128_num_pages_needed(
                 (seq_lens_cpu - 1).clamp(min=0), seq_lens_cpu
@@ -422,6 +454,8 @@ class StaticKVStorage:
         eviction_interval: int = 1,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
+        reprefill_tail_tokens: int = 0,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -440,8 +474,16 @@ class StaticKVStorage:
             supports_prefix_sharing=shares_prefixes,
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
+            reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=window_sub_pool or _WINDOW,
+            retain_ranges=retain_ranges,
         )
+
+    def free_window_rows(
+        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """See `KVStorage.free_window_rows`: a static pool has one window."""
+        self._allocator.free_swa_segment(ids, start_pos=start_pos)
 
     def record_forward(
         self,
@@ -547,14 +589,29 @@ class StaticKVStorage:
     def release_taken(self, sub_pool: str, ids: torch.Tensor) -> None:
         self._band(sub_pool).free(ids)
 
-    def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
+    def free_units(
+        self, sub_pool: str, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
+        # ``rotation_base``: the first page's rotation phase under logical-page
+        # KV sharding; only the page-interleaved pool frees by it.
         if sub_pool == _WINDOW:
             self._allocator.free_swa_segment(ids, start_pos=0)
+        elif rotation_base is not None and isinstance(
+            self._allocator, PageInterleavePoolAllocator
+        ):
+            self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
-    def free_token_rows(self, ids: torch.Tensor) -> None:
-        self._allocator.free_segment(ids, start_pos=0)
+    def free_token_rows(
+        self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
+        if rotation_base is not None and isinstance(
+            self._allocator, PageInterleavePoolAllocator
+        ):
+            self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
+        else:
+            self._allocator.free_segment(ids, start_pos=0)
 
     def free_owner_rows(self, ids: torch.Tensor) -> None:
         self._allocator.free_full_segment(ids, start_pos=0)
@@ -710,11 +767,16 @@ class StaticKVStorage:
                 ),
             ]
         else:
+            # Admission also checks the hot pool; occupancy counts logical KV.
+            is_hisparse = isinstance(allocator, HiSparseTokenToKVPoolAllocator)
+            token_allocator = (
+                allocator.logical_attn_allocator if is_hisparse else allocator
+            )
             # A state model's token capacity is what its requests can schedule.
             capacity = (
-                self.requests.schedulable_token_capacity(allocator.size)
+                self.requests.schedulable_token_capacity(token_allocator.size)
                 if shape.has_state
-                else shape.token_capacity
+                else (token_allocator.size if is_hisparse else shape.token_capacity)
             )
             usage = [
                 SubPoolUsage(
@@ -722,7 +784,7 @@ class StaticKVStorage:
                     metrics="full",
                     label="full",
                     capacity=capacity,
-                    available=allocator.available_size(),
+                    available=token_allocator.available_size(),
                 )
             ]
         if shape.has_state:
@@ -736,6 +798,10 @@ class StaticKVStorage:
                 )
             )
         return tuple(usage)
+
+    def kv_bytes_usage(self, full_tokens: int, swa_tokens: int) -> None:
+        # Static pools are sized one by one, not out of one byte budget.
+        return None
 
     # -- what a PD peer registers --
 
@@ -759,6 +825,49 @@ class StaticKVStorage:
     def wire_entries(self) -> Tuple[WireEntry, ...]:
         return self._states().wire_entries
 
+    def reject_untransferred_kv_scales(self, *, draft_token_to_kv_pool) -> None:
+        """Raise before PD sends KV in the per token (FP4) or paged
+        per-token, per-head (MLU int8) scale layout without
+        its scales. MXFP8 and ModelSlim layouts are not checked."""
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+
+        def views_of(pool):
+            # A plain pool is its own only view; another wraps at most one.
+            router = pool.layer_router
+            if isinstance(router, PlainPoolRouter):
+                return [pool]
+            wrapped = router.wrapped_view()
+            return [pool] if wrapped is None else [pool, wrapped]
+
+        if draft_token_to_kv_pool is not None and any(
+            has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
+        ):
+            raise ValueError(
+                "PD disaggregation does not transfer the FP4 or MLU int8 "
+                "KV scales of a speculative draft pool. "
+                "Set --speculative-draft-kv-cache-dtype "
+                "to auto, bf16, fp8_e4m3 or fp8_e5m2."
+            )
+        states = self._states()
+        registered = {
+            ptr
+            for entry in states.wire_entries
+            if entry.state_type in (StateType.BLOCK_SCALE, StateType.BLOCK_SCALE_SWA)
+            for ptr in states.regions[entry.sub_pool].ptrs
+        }
+        pool = self._allocator.get_kvcache()
+        for view in views_of(pool):
+            if has_per_token_kv_scales(view) and not registered.issuperset(
+                view.get_kv_scale_buf_infos()[0]
+            ):
+                raise ValueError(
+                    "PD disaggregation does not transfer the FP4 or MLU int8 "
+                    f"KV scales of {type(pool).__name__}"
+                    + ("" if view is pool else f" (its {type(view).__name__} layers)")
+                    + "; the decode server would read the KV without them."
+                )
+
     def entry_sub_pool(self, entry: WireEntry) -> Optional[str]:
         """See `KVStorage.entry_sub_pool`: a static pool's entries are slices
         of its pools, not sub-pools."""
@@ -770,8 +879,23 @@ class StaticKVStorage:
         return ()
 
     def entry_wire_key(self, entry: WireEntry) -> Optional[str]:
-        """See `KVStorage.entry_wire_key`: none for a static pool's entries."""
-        return None
+        """See `KVStorage.entry_wire_key`: none for a static pool's own
+        entries; a label entry's names the label format, so peers with
+        another format refuse to pair."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.wire_key if label is not None else None
+
+    def entry_page_scope(self, entry: WireEntry) -> Optional[LabelPageScope]:
+        """See `KVStorage.entry_page_scope`: local page-selection rule for a
+        registered label entry, or None to dispatch by state type."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.page_scope if label is not None else None
+
+    def entry_page_sub_pool(self, entry: WireEntry) -> Optional[str]:
+        """See `KVStorage.entry_page_sub_pool`: window sub-pool name for a
+        window-scoped label entry, or None."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.window_sub_pool if label is not None else None
 
     def sub_pool_names(self) -> Tuple[str, ...]:
         return (self.owner,)
@@ -857,8 +981,29 @@ class StaticKVStorage:
                 draft_token_to_kv_pool=self._draft_token_to_kv_pool,
                 total_kv_layers=self._num_hidden_layers,
                 state_pool=None if state is None else state.pool,
+                label_entries=self._label_entries,
             )
         return self._state_entries
+
+
+class LabelPageScope(str, enum.Enum):
+    """Which logical KV pages a label entry's rows follow on PD transfer."""
+
+    SUFFIX = "suffix"
+    WINDOW = "window"
+
+
+class LabelStateEntry(msgspec.Struct, frozen=True, kw_only=True):
+    """One band's label rows, registered as a PD state entry."""
+
+    state_type: Any  # disaggregation.base.conn.StateType
+    region: Region
+    # The label format and fingerprint recipe the rows are written in.
+    wire_key: str
+    # Which logical KV pages these label rows follow on PD transfer.
+    page_scope: LabelPageScope = LabelPageScope.SUFFIX
+    # Optional window sub-pool identity for window-scoped entries.
+    window_sub_pool: Optional[str] = None
 
 
 class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
@@ -867,25 +1012,25 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
     # A state entry's view, for the entries that have one, read when asked.
     views: Dict[str, Callable[[], Any]]
     wire_entries: Tuple[WireEntry, ...]
+    labels: Dict[str, LabelStateEntry]
 
 
 def _static_owner_region(token_to_kv_pool) -> Region:
     """The KV entries a static pool registers."""
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 
     if isinstance(token_to_kv_pool, MiniMaxSparseKVPool):
         ptrs, lens, item_lens = token_to_kv_pool.get_sparse_kv_buf_infos()
     else:
         ptrs, lens, item_lens = token_to_kv_pool.get_contiguous_buf_infos()
-    from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
-
-    # A pool wrapping one token KV view (its other layers hold state), or one
-    # whose main page rows pair by layer id, reports per-entry layer ids for the
-    # peers to pair by.
+    # Wrapped pools, MiniMax sparse pools, and NPU MLA/DSV4 pools report
+    # per-entry layer ids for the peers to pair by.
     layer_ids = (
         token_to_kv_pool.get_kv_layer_ids()
         if token_to_kv_pool.layer_router.wrapped_view() is not None
-        or isinstance(token_to_kv_pool, MiniMaxM3Nvfp4KVPool)
+        or isinstance(token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool))
+        or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
         else ()
     )
     return Region(
@@ -904,16 +1049,54 @@ def _is_dsv4_npu(pool) -> bool:
     return isinstance(pool, DSV4NPUTokenToKVPool)
 
 
+def has_per_token_kv_scales(kv_cache) -> bool:
+    """Whether an MHA pool keeps its KV scales in the per token (FP4) or
+    paged per-token, per-head (MLU int8) layout."""
+    from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    if not isinstance(kv_cache, MHATokenToKVPool):
+        return False
+    # Read the layout the host pool validates; a subclass such as the NPU
+    # ModelSlim pool reports it here, not in _mha_scale_buffers().
+    scales = kv_cache._mha_buffer_info().scales
+    return scales is not None and scales.layout in (
+        KVScaleLayout.TOKEN,
+        KVScaleLayout.PAGED_PER_TOKEN_HEAD,
+    )
+
+
+def registers_plain_block_scales(token_to_kv_pool) -> bool:
+    """Whether a plain MHA pool registers its scales as one BLOCK_SCALE entry,
+    sent and checksummed as the pages past the decode prefix."""
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
+
+    return isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8) or (
+        type(token_to_kv_pool) is MHATokenToKVPool
+        and token_to_kv_pool.k_scale_buffer is not None
+    )
+
+
+def _dsa_index_layer_ids(pool, layer_ids, ptrs):
+    # FP4 registers all key pages followed by all scale pages in the same order.
+    groups = 2 if pool.index_k_fp4 else 1
+    if pool.layer_shard_enabled:
+        start = pool.layer_shard_start - pool.start_layer
+        layer_ids = layer_ids[start : start + len(ptrs) // groups]
+    return list(layer_ids) * groups
+
+
 def _static_state_entries(
     token_to_kv_pool,
     *,
     draft_token_to_kv_pool,
     total_kv_layers: Optional[int],
     state_pool,
+    label_entries: Tuple[LabelStateEntry, ...] = (),
 ) -> _StaticStateEntries:
     """A static pool's state entries in the order PD peers register them; a
     draft's state rides in the target's entries where the pool family shares
-    them."""
+    them. Label entries come last."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.disaggregation.utils import remap_draft_layer_ids
     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
@@ -924,6 +1107,7 @@ def _static_state_entries(
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
+        HybridLinearKVPool,
         MHATokenToKVPool,
         MHATokenToKVPoolMXFP8,
         MiniMaxSparseKVPool,
@@ -965,19 +1149,9 @@ def _static_state_entries(
             )
         )
 
-    def append_dsa_tail(pool) -> None:
-        if not pool.kpool_use_compress:
-            return
-        tail_ptrs, tail_lens, tail_item_lens = pool.get_compress_tail_buf_infos()
-        if tail_ptrs:
-            add(
-                StateType.DSA_TAIL,
-                tail_ptrs,
-                tail_lens,
-                tail_item_lens,
-            )
-
-    if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8):
+    if registers_plain_block_scales(token_to_kv_pool):
+        # Block scales travel with the quantized payload they describe
+        # (MXFP8 and the per-token FP4 recipes).
         add(
             StateType.BLOCK_SCALE,
             *token_to_kv_pool.get_kv_scale_buf_infos(),
@@ -989,16 +1163,30 @@ def _static_state_entries(
                 "PD disaggregation for MiniMax sparse layers with index value "
                 "(index_kv_pool) is not yet supported; only K-only sparse layers are."
             )
+        # Both components hold only this PP stage's layers, so publish global
+        # layer ids for the peers to pair entries by.
         if token_to_kv_pool.index_k_pool is not None:
             dp, dl, il = token_to_kv_pool.get_index_k_state_buf_infos()
-            add(StateType.MINIMAX_INDEX_K, dp, dl, il)
+            add(
+                StateType.MINIMAX_INDEX_K,
+                dp,
+                dl,
+                il,
+                layer_ids=token_to_kv_pool.get_index_k_state_layer_ids(),
+            )
         dense_ptrs, dense_lens, dense_item_lens = (
             token_to_kv_pool.get_dense_kv_state_buf_infos()
         )
         # An all-sparse pool has no dense layers; registering an empty component
         # would make every transfer carry a state with nothing to move.
         if dense_ptrs:
-            add(StateType.MINIMAX_DENSE_KV, dense_ptrs, dense_lens, dense_item_lens)
+            add(
+                StateType.MINIMAX_DENSE_KV,
+                dense_ptrs,
+                dense_lens,
+                dense_item_lens,
+                layer_ids=token_to_kv_pool.get_dense_kv_state_layer_ids(),
+            )
     elif hasattr(token_to_kv_pool, "get_state_buf_infos"):
         data_ptrs, data_lens, item_lens = token_to_kv_pool.get_state_buf_infos()
 
@@ -1012,11 +1200,15 @@ def _static_state_entries(
                 router.view(IdSpaceKind.SLIDING_WINDOW), MHATokenToKVPool
             ):
                 swa_kv_layout = router.view(IdSpaceKind.SLIDING_WINDOW).kv_cache_layout
+            swa_layer_ids = None
+            if is_npu() and _is_dsv4_npu(token_to_kv_pool):
+                swa_layer_ids = token_to_kv_pool.get_swa_state_layer_ids()
             add(
                 StateType.SWA,
                 data_ptrs,
                 data_lens,
                 item_lens,
+                layer_ids=swa_layer_ids,
                 kv_layout=swa_kv_layout,
                 # Read when asked, as the window's view was: not every pool
                 # with window state keeps a window pool of its own.
@@ -1053,12 +1245,20 @@ def _static_state_entries(
                 c128_ptrs, c128_lens, c128_item_lens = (
                     token_to_kv_pool.get_request_state_buf_infos()
                 )
+                # Layer ids pair a split prefill's rings with the full decode
+                # peer's; request rings are unsharded, so ptrs stay non-empty
+                # for split ranks too.
                 if c128_ptrs:
                     add(
                         StateType.DSV4_REQUEST_STATE,
                         c128_ptrs,
                         c128_lens,
                         c128_item_lens,
+                        layer_ids=(
+                            token_to_kv_pool.get_request_state_layer_ids()
+                            if hasattr(token_to_kv_pool, "get_request_state_layer_ids")
+                            else None
+                        ),
                     )
         elif router.wrapped_view() is not None:
             dim = (
@@ -1095,14 +1295,56 @@ def _static_state_entries(
             # full-attention sub-pool rather than in the Mamba state above.
             if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
-                dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
-                add(
-                    StateType.DSA,
-                    dsa_ptrs,
-                    dsa_lens,
-                    dsa_item_lens,
-                )
-                append_dsa_tail(dsa_pool)
+                if isinstance(dsa_pool, NPUMLATokenToKVPool):
+                    from sglang.srt.hardware_backend.npu.disaggregation import (
+                        register_npu_indexer_state,
+                    )
+
+                    register_npu_indexer_state(
+                        add,
+                        dsa_pool,
+                        draft_token_to_kv_pool,
+                        total_kv_layers,
+                    )
+                else:
+                    dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    ids = _dsa_index_layer_ids(
+                        dsa_pool, token_to_kv_pool.get_kv_layer_ids(), dsa_ptrs
+                    )
+                    tail_ptrs, tail_lens, tail_item_lens = (
+                        dsa_pool.get_compress_tail_buf_infos()
+                    )
+                    # The draft's index cache and tail follow the target's in the
+                    # same components, as in the plain DSA branch below.
+                    draft_dsa = draft_token_to_kv_pool
+                    if isinstance(draft_dsa, HybridLinearKVPool):
+                        draft_dsa = draft_dsa.full_kv_pool
+                    if isinstance(draft_dsa, DSATokenToKVPool):
+                        draft_ptrs, draft_lens, draft_item_lens = (
+                            draft_dsa.get_state_buf_infos()
+                        )
+                        dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
+                        dsa_lens = list(dsa_lens) + list(draft_lens)
+                        dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
+                        draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
+                            draft_dsa.get_compress_tail_buf_infos()
+                        )
+                        tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
+                        tail_lens = list(tail_lens) + list(draft_tail_lens)
+                        tail_item_lens = list(tail_item_lens) + list(
+                            draft_tail_item_lens
+                        )
+                        if total_kv_layers is None:
+                            ids = []
+                        else:
+                            end = total_kv_layers + draft_dsa.layer_num
+                            draft_ids = range(total_kv_layers, end)
+                            ids += _dsa_index_layer_ids(
+                                draft_dsa, draft_ids, draft_ptrs
+                            )
+                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens, layer_ids=ids)
+                    if tail_ptrs:
+                        add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
@@ -1158,12 +1400,18 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
-        elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
-            tail_ptrs, tail_lens, tail_item_lens = [], [], []
-            if isinstance(token_to_kv_pool, DSATokenToKVPool):
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    token_to_kv_pool.get_compress_tail_buf_infos()
-                )
+        elif isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
+            from sglang.srt.hardware_backend.npu.disaggregation import (
+                register_npu_indexer_state,
+            )
+
+            register_npu_indexer_state(
+                add, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
+            )
+        elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            tail_ptrs, tail_lens, tail_item_lens = (
+                token_to_kv_pool.get_compress_tail_buf_infos()
+            )
             if draft_token_to_kv_pool is not None and isinstance(
                 draft_token_to_kv_pool, DSATokenToKVPool
             ):
@@ -1181,35 +1429,43 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            # An NPU MLA pool sends its index and tail with the KV (PD reads
-            # its buffer groups from the pool), so it adds no state entry.
-            if not isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
-                add(StateType.DSA, data_ptrs, data_lens, item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            add(StateType.DSA, data_ptrs, data_lens, item_lens)
+            if tail_ptrs:
+                add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            req_row_ptrs, req_row_lens, req_row_item_lens = (
+                token_to_kv_pool.get_request_row_buf_infos()
+            )
+            if req_row_ptrs:
+                add(
+                    StateType.REQUEST_ROW,
+                    req_row_ptrs,
+                    req_row_lens,
+                    req_row_item_lens,
+                )
+
+    if (
+        isinstance(owner_view, DSATokenToKVPool)
+        and owner_view.request_tail_cache is not None
+    ):
+        ptrs, lens, item_lens, layer_ids = (
+            owner_view.request_tail_cache.qsa_pending_state_entries()
+        )
+        if ptrs:
+            add(StateType.QSA_PENDING, ptrs, lens, item_lens, layer_ids=layer_ids)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
-        from sglang.srt.disaggregation.ascend.conn import AscendStateType
-
+        # Register unconditionally: under layer split a rank may own no
+        # ratio-128 layers, and the bootstrap requires every rank of one
+        # pipeline stage to publish an identical state wire. The empty
+        # component pairs with the peer's span by layer ids.
         c128_ptrs, c128_lens, c128_item_lens = token_to_kv_pool.get_c128_kv_buf_infos()
-        if c128_ptrs:
-            add(
-                AscendStateType.DSV4_C128,
-                c128_ptrs,
-                c128_lens,
-                c128_item_lens,
-            )
-
-        # Register C4 state by row on both A3 and Ascend 950 so prefill and
-        # decode can pair logical positions even when their ring sizes differ.
-        c4_ptrs, c4_lens, c4_item_lens = token_to_kv_pool.get_c4_state_buf_infos()
-        if c4_ptrs:
-            add(
-                AscendStateType.DSV4_C4_STATE,
-                c4_ptrs,
-                c4_lens,
-                c4_item_lens,
-            )
+        add(
+            StateType.DSV4_C128,
+            c128_ptrs,
+            c128_lens,
+            c128_item_lens,
+            layer_ids=token_to_kv_pool.get_c128_layer_ids(),
+        )
 
     # DSV4 NextN shares the target allocator, so target and draft use the same
     # local SWA indices. Keep draft buffers in a separate positional component
@@ -1318,6 +1574,10 @@ def _static_state_entries(
             layer_ids=owner_view.model_layer_ids,
         )
 
+    first_label = len(entries)
+    labels = {}
+    entries.extend((label.state_type, label.region, None) for label in label_entries)
+
     regions = {}
     views = {}
     wire_entries = []
@@ -1326,12 +1586,15 @@ def _static_state_entries(
         regions[key] = region
         if view is not None:
             views[key] = view
+        if i >= first_label:
+            labels[key] = label_entries[i - first_label]
         wire_entries.append(WireEntry(sub_pool=key, part="", state_type=state_type))
     return _StaticStateEntries(
         owner_view=owner_view,
         regions=regions,
         views=views,
         wire_entries=tuple(wire_entries),
+        labels=labels,
     )
 
 
@@ -1347,7 +1610,8 @@ def _kv_shard_rotation_bases(
       another chain's canonical locs between chunks, changing the base. The
       read goes through ``tree_cache.rotation_base_of`` because the node
       handle is tree-specific (a NodeId on the unified tree).
-    - A request without a cached prefix starts a new chain: None here — the
+    - A request without a cached prefix starts a new chain: the registered
+      rule's base (new_chain_rotation_base), else None here — the
       allocator draws from the least-full class at that request's turn (so
       the draw sees earlier requests' pops in the same batch) and resolves
       the entry in place.
@@ -1360,7 +1624,7 @@ def _kv_shard_rotation_bases(
     bases = []
     for i, req in enumerate(batch.reqs):
         if int(prefix_lens_cpu[i]) == 0:
-            bases.append(None)
+            bases.append(new_chain_rotation_base(req.origin_input_ids))
             continue
         node_base = tree_cache.rotation_base_of(req.last_node)
         if node_base is not None:

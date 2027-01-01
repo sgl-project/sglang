@@ -258,7 +258,7 @@ class GenerateSampler(SamplerBase):
     """
     Sample from SGLang's native ``/generate`` endpoint (not the OpenAI-compatible
     API). Sends raw text prompts with `sampling_params`, so it exercises the same
-    path as `bench_serving` rather than the `/v1/completions` wrapper.
+    path as `server_traffic` rather than the `/v1/completions` wrapper.
 
     `base_url` is the OpenAI-style URL the eval harness builds (``.../v1``); the
     trailing ``/v1`` is stripped to reach the server root's ``/generate``.
@@ -282,10 +282,10 @@ class GenerateSampler(SamplerBase):
         self.generate_url = f"{root}/generate"
 
         # `/generate` serves the loaded model and ignores a model field, so `model`
-        # is informational only; fill it from `/get_model_info` when unset.
+        # is informational only; fill it from `/model_info` when unset.
         if model is None:
             try:
-                info = self.client.get(f"{root}/get_model_info").json()
+                info = self.client.get(f"{root}/model_info").json()
                 model = info.get("model_path")
             except Exception:
                 model = None

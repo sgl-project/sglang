@@ -3,16 +3,19 @@ from typing import Optional, Union
 
 import torch
 import triton
-from sgl_kernel_npu.mamba.mamba_state_update_triton import (
+from sgl_kernel_npu.operators.mamba import (
     conv_state_rollback,
     move_intermediate_cache,
 )
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
+    Mamba2AttnBackend,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.utils import verify_scratch_source_rows
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
 )
@@ -56,6 +59,12 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.state_indices_list_gdn = []
+        if envs.SGLANG_NPU_USE_CANN_FLASH_ATTN.get():
+            # The full-attention child runs cann flash_attn with device-side
+            # seq lengths, and GDN/hybrid linear attention never reads the host
+            # seq_lens mirror. Without this, the base AttentionBackend default
+            # (True) keeps the per-step seq_lens D2H alive.
+            self.needs_cpu_seq_lens = False
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         assert max_num_tokens % max_bs == 0, (
@@ -247,7 +256,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         return 0  # Mamba attn does not use seq lens to index kv cache
 
 
-class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):
+class AscendMamba2AttnBackend(AscendMambaAttnBackendBase, Mamba2AttnBackend):
     pass
 
 
@@ -278,7 +287,6 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         - index_select kernel launches
         - nonzero kernel launches
         """
-        del req_pool_indices  # accepted for hook parity
         request_number = last_correct_step_indices.shape[0]
 
         if state_slots is None:
@@ -350,7 +358,19 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 draft_token_num,
             )
 
-        return
+        ple_src_indices_raw = verify_scratch_source_rows(
+            by_request_unit=False,
+            state_slots=state_slots,
+            request_rows=req_pool_indices,
+            num_requests=request_number,
+        )
+        self._update_ple_state_after_mtp_verify(
+            state_indices_tensor,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            ple_src_indices_raw,
+        )
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]

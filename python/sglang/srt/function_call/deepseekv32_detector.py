@@ -10,12 +10,9 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.utils import _parse_finite_float
 
 logger = logging.getLogger(__name__)
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
 
 
 class DeepSeekV32Detector(BaseFormatDetector):
@@ -75,7 +72,6 @@ class DeepSeekV32Detector(BaseFormatDetector):
     tool_calls_block_name = "function_calls"
     invoke_tag_name = "invoke"
     parameter_tag_name = "parameter"
-    strip_string_param_value: bool = True
 
     def __init__(self):
         super().__init__()
@@ -130,6 +126,13 @@ class DeepSeekV32Detector(BaseFormatDetector):
             return name, "", True
         return name, m.group("body"), bool(m.group("end"))
 
+    @staticmethod
+    def _check_utf8(text: str) -> None:
+        # Lone surrogates like "\ud800" parse fine but can't be encoded as UTF-8.
+        # UnicodeEncodeError is a ValueError, so the caller drops the invoke.
+        if not text.isascii():
+            text.encode("utf-8")
+
     def _parse_parameters_from_xml(self, invoke_content: str) -> str:
         """
         Parse parameters from either XML-like format or JSON format to str.
@@ -142,10 +145,18 @@ class DeepSeekV32Detector(BaseFormatDetector):
         invoke_content_stripped = invoke_content.strip()
         if invoke_content_stripped.startswith("{"):
             parsed = json.loads(
-                invoke_content_stripped, parse_constant=_reject_json_constant
+                invoke_content_stripped,
+                parse_constant=_parse_finite_float,
+                parse_float=_parse_finite_float,
             )
             if not isinstance(parsed, dict):
                 raise ValueError("DeepSeek tool arguments must be a JSON object")
+            # Streaming returns the original escapes, so check the decoded strings.
+            self._check_utf8(
+                json.dumps(parsed, ensure_ascii=False)
+                if "\\u" in invoke_content_stripped
+                else invoke_content_stripped
+            )
             return invoke_content_stripped
 
         # Fall back to XML parameter tag parsing (original format)
@@ -169,16 +180,15 @@ class DeepSeekV32Detector(BaseFormatDetector):
             last_match_end = match.end()
             # Convert value based on type
             if param_type == "true":  # string type
-                parameters[param_name] = (
-                    param_value.strip()
-                    if self.strip_string_param_value
-                    else param_value
-                )
+                # DeepSeek's reference parser preserves string values verbatim.
+                parameters[param_name] = param_value
             else:
                 # Try to parse as JSON for other types
                 try:
                     parameters[param_name] = json.loads(
-                        param_value.strip(), parse_constant=_reject_json_constant
+                        param_value.strip(),
+                        parse_constant=_parse_finite_float,
+                        parse_float=_parse_finite_float,
                     )
                 except (json.JSONDecodeError, ValueError):
                     parameters[param_name] = param_value.strip()
@@ -190,7 +200,9 @@ class DeepSeekV32Detector(BaseFormatDetector):
         ):
             raise ValueError("Malformed DeepSeek tool parameter")
 
-        return json.dumps(parameters, ensure_ascii=False)
+        arguments = json.dumps(parameters, ensure_ascii=False)
+        self._check_utf8(arguments)
+        return arguments
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:
         """
@@ -198,7 +210,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
         :param text: The complete text to parse.
         :param tools: List of available tools.
-        :return: ParseResult indicating success or failure, consumed text, leftover text, and parsed calls.
+        :return: StreamingParseResult with normal text and parsed tool calls.
         """
         idx = text.find(self.bot_token)
         if idx != -1:
@@ -233,15 +245,13 @@ class DeepSeekV32Detector(BaseFormatDetector):
                         continue
                     try:
                         func_args = self._parse_parameters_from_xml(invoke_content)
-                    except ValueError as e:
+                        match_result = {
+                            "name": func_name,
+                            "parameters": json.loads(func_args),
+                        }
+                        calls.extend(self.parse_base_json(match_result, tools))
+                    except (ValueError, RecursionError) as e:
                         logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
-                        continue
-                    # construct match_result for parse_base_json
-                    match_result = {
-                        "name": func_name,
-                        "parameters": json.loads(func_args),
-                    }
-                    calls.extend(self.parse_base_json(match_result, tools))
 
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
@@ -326,7 +336,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
                 try:
                     current_params = self._parse_parameters_from_xml(invoke_content)
-                except ValueError as e:
+                except (ValueError, RecursionError) as e:
                     # Fail closed: drop this invoke, keep going for the next one.
                     logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
                     self._buffer = current_text[invoke_match.end() :]
