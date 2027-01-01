@@ -1,6 +1,7 @@
 """The overlap scheduler skips the decode of requests whose queued result
-already carries their max_new_tokens-th token."""
+will finish them by length or abort."""
 
+import json
 import re
 import unittest
 
@@ -51,7 +52,7 @@ class TestOverlapSkipFinishingDecode(CustomTestCase):
     def tearDownClass(cls):
         kill_process_tree(cls.process.pid)
 
-    def _generate(self, batch_size: int) -> list:
+    def _generate(self, batch_size: int, max_new_tokens: int = MAX_NEW_TOKENS) -> list:
         # Pre-tokenized input reaches the scheduler as one batched request.
         resp = requests.post(
             self.base_url + "/generate",
@@ -59,7 +60,7 @@ class TestOverlapSkipFinishingDecode(CustomTestCase):
                 "input_ids": [[1000 + i] * 16 for i in range(batch_size)],
                 "sampling_params": {
                     "temperature": 0,
-                    "max_new_tokens": MAX_NEW_TOKENS,
+                    "max_new_tokens": max_new_tokens,
                     "ignore_eos": True,
                 },
             },
@@ -67,6 +68,37 @@ class TestOverlapSkipFinishingDecode(CustomTestCase):
         )
         resp.raise_for_status()
         return resp.json()
+
+    def test_abort_skips_trailing_decode(self):
+        self._generate(1)
+        before = _forward_pass_count(self.base_url, "decode")
+        with requests.post(
+            self.base_url + "/generate",
+            json={
+                "input_ids": [1234] * 16,
+                "sampling_params": {"max_new_tokens": 512, "ignore_eos": True},
+                "stream": True,
+            },
+            stream=True,
+            timeout=60,
+        ) as response:
+            response.raise_for_status()
+            lines = response.iter_lines(chunk_size=1)
+            last = json.loads(next(lines).removeprefix(b"data: "))["meta_info"]
+            requests.post(
+                self.base_url + "/abort_request",
+                json={"rid": last["id"]},
+                timeout=30,
+            ).raise_for_status()
+            for line in lines:
+                if line.startswith(b"data: ") and not line.endswith(b"[DONE]"):
+                    last = json.loads(line[6:])["meta_info"]
+
+        self.assertEqual(last["finish_reason"]["type"], "abort")
+        # Drain any trailing step before reading the decode counter.
+        self._generate(1, max_new_tokens=1)
+        passes = _forward_pass_count(self.base_url, "decode") - before
+        self.assertEqual(passes, last["completion_tokens"] - 1)
 
     def test_batch_decodes_once_per_non_prefill_token(self):
         self._generate(1)
