@@ -440,6 +440,18 @@ class RadixCache(BasePrefixCache):
     ##### Public API #####
 
     def reset(self):
+        # Break parent/child cycles on the old tree before replacing root_node
+        # so a frozen root (after gc.freeze()) cannot pin the flushed tree.
+        old_root = getattr(self, "root_node", None)
+        if old_root is not None:
+            stack = [old_root]
+            while stack:
+                node = stack.pop()
+                if node.children:
+                    stack.extend(node.children.values())
+                    node.children.clear()
+                node.parent = None
+
         # Initialize root with minimum priority so any real priority overrides it
         self.root_node = TreeNode(priority=-sys.maxsize)
         self.root_node.key = RadixKey(token_ids=array("q"), extra_key=None)
