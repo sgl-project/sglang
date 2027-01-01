@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING
 
 from sglang.srt.utils import (
@@ -64,11 +65,10 @@ def get_num_heads_padding_size(tp_size, weight_block_size, head_dim=None):
     pad_size = tp_size
 
     if weight_block_size is not None and head_dim % weight_block_size[0] != 0:
-        import math
-
-        pad_size = tp_size * (
-            math.lcm(head_dim, weight_block_size[0]) // weight_block_size[0]
-        )
+        # Each rank's padded head count must be a multiple of block_n / gcd(head_dim, block_n)
+        # so that (heads / tp) * head_dim stays divisible by block_n.
+        block = weight_block_size[0]
+        pad_size = tp_size * (block // math.gcd(head_dim, block))
 
     return pad_size
 
