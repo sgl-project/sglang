@@ -439,13 +439,11 @@ class VmmWeightStorage:
                 self._reservation.map(offsets[alloc_index], size, retain_handle=True)
             )
             alloc_base = self._reservation.base + offsets[alloc_index]
+            allocation = tensor_from_pointer(
+                alloc_base, size, device_id=self._device.index
+            ).untyped_storage()
             for slot in slots:
-                dst = tensor_from_pointer(
-                    alloc_base + slot.offset,
-                    slot.nbytes,
-                    device_id=self._device.index,
-                )
-                pack_slot(slot, dst)
+                pack_slot(slot, allocation[slot.offset : slot.offset + slot.nbytes])
             # Wait for the copies, then hand the replaced originals back to
             # the driver so that they can back the next allocation.
             torch.cuda.synchronize(self._device)
