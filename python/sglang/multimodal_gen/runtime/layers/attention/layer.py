@@ -1840,7 +1840,13 @@ class USPAttention(nn.Module):
             # the gathered sequence the attention below runs over
             gathered_seq = q.shape[1] * (sp_size if exchange else 1)
             tail_fa = (
-                self._supports_cuda_varlen_unpad()
+                (
+                    self._supports_cuda_varlen_unpad()
+                    or (
+                        meta_only_pad
+                        and self.backend == AttentionBackendEnum.TORCH_SDPA
+                    )
+                )
                 and meta_pad_start is not None
                 and meta_pad_end is not None
                 and meta_pad_end > meta_pad_start
@@ -2709,6 +2715,40 @@ class USPAttention(nn.Module):
             ).transpose(1, 2)
         return out * query_mask[:, :, None, None]
 
+    def _maybe_attend_kv_gather_tail_pad(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        attn_mask_meta: dict,
+        outer_rank: int,
+        ctx_attn_metadata,
+    ) -> torch.Tensor | None:
+        pad_start = attn_mask_meta.get("pad_start", attn_mask_meta.get("gap_start"))
+        pad_end = attn_mask_meta.get("pad_end", attn_mask_meta.get("gap_end"))
+        if pad_start is None or pad_end is None or int(pad_end) != k.shape[1]:
+            return None
+        pad_start_i = int(pad_start)
+        q_len = q.shape[1]
+        pad_from = pad_start_i - outer_rank * q_len
+        if pad_start_i <= 0 or pad_from <= 0:
+            return q.new_zeros((*q.shape[:-1], v.shape[-1]))
+        k_live = k[:, :pad_start_i]
+        v_live = v[:, :pad_start_i]
+        if q.shape[0] > 1:
+            k_live = k_live.contiguous()
+            v_live = v_live.contiguous()
+        if pad_from >= q_len:
+            return self.attn_impl.forward(q, k_live, v_live, ctx_attn_metadata)
+        q_live = q[:, :pad_from]
+        if q.shape[0] > 1:
+            q_live = q_live.contiguous()
+        out_live = self.attn_impl.forward(q_live, k_live, v_live, ctx_attn_metadata)
+        out = out_live.new_zeros((*q.shape[:2], out_live.shape[2], out_live.shape[3]))
+        out[:, :pad_from].copy_(out_live)
+        return out
+
     def _forward_with_kv_gather(
         self,
         q: torch.Tensor,
@@ -2747,6 +2787,23 @@ class USPAttention(nn.Module):
 
         if attn_mask is None and attn_mask_meta is None:
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+
+        if (
+            attn_mask is None
+            and attn_mask_meta is not None
+            and not kv_prefix
+            and not num_replicated_suffix
+        ):
+            out = self._maybe_attend_kv_gather_tail_pad(
+                q,
+                k,
+                v,
+                attn_mask_meta=attn_mask_meta,
+                outer_rank=get_sp_parallel_rank(),
+                ctx_attn_metadata=ctx_attn_metadata,
+            )
+            if out is not None:
+                return out
 
         attn_mask, explicit_mask = _normalize_kv_gather_mask(
             attn_mask,
@@ -2933,38 +2990,16 @@ class USPAttention(nn.Module):
             and not num_replicated_prefix
             and not num_replicated_suffix
         ):
-            pad_start = attn_mask_meta.get("pad_start", attn_mask_meta.get("gap_start"))
-            pad_end = attn_mask_meta.get("pad_end", attn_mask_meta.get("gap_end"))
-            if (
-                pad_start is not None
-                and pad_end is not None
-                and int(pad_end) == k_cat.shape[1]
-            ):
-                pad_start_i = int(pad_start)
-                q_len = q_cat.shape[1]
-                pad_from = pad_start_i - kv_rank * q_len
-                if pad_start_i <= 0 or pad_from <= 0:
-                    return q_cat.new_zeros((*q_cat.shape[:-1], v_cat.shape[-1]))
-                k_live = k_cat[:, :pad_start_i]
-                v_live = v_cat[:, :pad_start_i]
-                if q_cat.shape[0] > 1:
-                    k_live = k_live.contiguous()
-                    v_live = v_live.contiguous()
-                if pad_from >= q_len:
-                    return self.attn_impl.forward(
-                        q_cat, k_live, v_live, ctx_attn_metadata
-                    )
-                q_live = q_cat[:, :pad_from]
-                if q_cat.shape[0] > 1:
-                    q_live = q_live.contiguous()
-                out_live = self.attn_impl.forward(
-                    q_live, k_live, v_live, ctx_attn_metadata
-                )
-                out_cat = out_live.new_zeros(
-                    (*q_cat.shape[:2], out_live.shape[2], out_live.shape[3])
-                )
-                out_cat[:, :pad_from].copy_(out_live)
-                return out_cat
+            out = self._maybe_attend_kv_gather_tail_pad(
+                q_cat,
+                k_cat,
+                v_cat,
+                attn_mask_meta=attn_mask_meta,
+                outer_rank=kv_rank,
+                ctx_attn_metadata=ctx_attn_metadata,
+            )
+            if out is not None:
+                return out
 
         attn_mask, explicit_mask = _normalize_kv_gather_mask(
             attn_mask,

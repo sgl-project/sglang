@@ -44,9 +44,8 @@ const DIFFUSION_DEFAULT_FLAG_PATTERNS = [
   /^--encoder-parallel(?:=|\s+)auto$/,
   /^--backend(?:=|\s+)sglang$/,
 ];
-// Configs updated in parallel PRs; remove once those land.
+// Config updated in a parallel PR; remove once it lands.
 const DIFFUSION_DEFAULT_FLAG_SKIP = new Set([
-  "snippets/configs/Ideogram/ideogram4.jsx",
   "snippets/configs/SandAI/magi-2-base.jsx",
 ]);
 const LEGACY_DIMS = ["variants", "quantizations", "strategies", "nodesOptions"];
@@ -313,6 +312,7 @@ for (const path of walk(CONFIGS)) {
       const selection = selectionOf({ ...recipe, topology_mode: "auto" });
       const signature = [recipe.hw, recipe.nodes, recipe.gpus_per_node, recipe.placement,
         recipe.tp_size, recipe.ulysses_degree, recipe.ring_degree,
+        ...(recipe.kv_gather_degree !== undefined ? [recipe.kv_gather_degree] : []),
         ...baseDims.map((dim) => selection[dim.id])].join("|");
       if (recipeSignatures.has(signature)) fail(where, `verifiedRecipes[${index}] duplicates ${signature}`);
       recipeSignatures.add(signature);
