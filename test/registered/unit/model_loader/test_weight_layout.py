@@ -249,7 +249,7 @@ class TestWeightLayout(CustomTestCase):
 
         model.norm.weight.weight_loader = store_slowly
         plan = _plan(model, _checkpoint())
-        with patch.object(plan_module, "_MAX_WAITING", 1):
+        with patch.object(plan_module, "_MAX_UNFINISHED", 1):
             loading = threading.Thread(target=plan.load, args=(read(),))
             loading.start()
             try:

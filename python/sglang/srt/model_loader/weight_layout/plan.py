@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import fnmatch
 import re
+import threading
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Set
 
@@ -26,8 +27,8 @@ from sglang.srt.model_loader.weight_layout.steps import LoadStep, Mismatch, Mode
 from sglang.srt.model_loader.weight_layout.table import LayoutTable
 
 _MAX_LISTED = 20
-# Steps that may wait for a worker, each with the tensors it read.
-_MAX_WAITING = 64
+# Steps that a worker has or that wait for one, each with the tensors it read.
+_MAX_UNFINISHED = 64
 _OTHER_STAGE = "belong to other pipeline stages"
 
 
@@ -173,22 +174,25 @@ class LoadPlan:
         A tensor must stay valid after the iterator moves on.
         """
         futures: list[concurrent.futures.Future] = []
-        done = 0
+        # A step keeps its tensors until it has run, so the reader must not run ahead.
+        room = threading.BoundedSemaphore(_MAX_UNFINISHED)
         with concurrent.futures.ThreadPoolExecutor() as executor:
             for step, tensors in self._ready(weights):
+                use_async = not step.alone and all(
+                    map(should_async_load, tensors.values())
+                )
+                if use_async:
+                    room.acquire()
                 maybe_executor_submit(
                     executor=executor,
                     futures=futures,
-                    use_async=not step.alone
-                    and all(map(should_async_load, tensors.values())),
+                    use_async=use_async,
                     func=step.run,
                     func_args=(tensors,),
                 )
-                # A step that waits keeps its tensors, so the reader must not run ahead.
-                while len(futures) - done > _MAX_WAITING:
-                    futures[done].result()
-                    done += 1
-            for future in futures[done:]:
+                if use_async:
+                    futures[-1].add_done_callback(lambda _: room.release())
+            for future in concurrent.futures.as_completed(futures):
                 future.result()
 
     def _ready(
