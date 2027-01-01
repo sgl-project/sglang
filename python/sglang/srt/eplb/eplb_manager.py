@@ -170,6 +170,10 @@ class EPLBManager:
                 yield
             if failure is None:
                 try:
+                    if len(update_layer_ids_chunks) > 1:
+                        get_global_expert_distribution_recorder().before_layer_rebalance(
+                            chunk_layer_ids
+                        )
                     self._update_chunk(
                         expert_location_metadata,
                         chunk_layer_ids,
