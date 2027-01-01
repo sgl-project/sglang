@@ -13,13 +13,14 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.utils import MultiprocessingSerializer
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_HYBRID_GDN_SMALL_MODEL_NAME_FOR_TEST,
     CustomTestCase,
 )
 
 register_cuda_ci(est_time=102, stage="extra-a", runner_config="1-gpu-large")
+register_amd_ci(est_time=102, stage="extra-a", runner_config="1-gpu-large-amd")
 
 PARAMS = (
     [

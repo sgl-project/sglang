@@ -32,7 +32,7 @@ from sglang.srt.mem_cache.unified_draft_pool import bind_fused_draft
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods import (
     dense_attention as _kit,
 )
@@ -52,6 +52,7 @@ from sglang.test.unified_allocator_fixtures import (
 _kit._parallel_override.__exit__(None, None, None)
 
 register_cuda_ci(est_time=26, stage="base-b", runner_config="1-gpu-large")
+register_amd_ci(est_time=26, stage="base-b", runner_config="1-gpu-large-amd")
 
 _HEADS, _KV_HEADS, _HEAD_DIM = 4, 2, 64
 _DTYPE = torch.float16

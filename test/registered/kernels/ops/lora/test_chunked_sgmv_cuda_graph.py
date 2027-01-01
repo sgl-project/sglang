@@ -40,7 +40,7 @@ from sglang.srt.lora.backend.chunked_backend import ChunkedSgmvLoRABackend
 from sglang.srt.lora.utils import LoRABatchInfo, csgmv_segment_grid_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.chunked_sgmv import (
     BS,
     MAX_RANK,
@@ -51,6 +51,7 @@ from sglang.test.kernels.chunked_sgmv import (
 )
 
 register_cuda_ci(est_time=37, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=37, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 

@@ -53,9 +53,10 @@ from sglang.kernels.ops.diffusion.rope.nomas_qk_norm_mrope_triton import (
 from sglang.kernels.ops.diffusion.rope.rope_rotate_half_fp32 import (
     fused_rope_rotate_half_fp32,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
 HIDDEN = 512

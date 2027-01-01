@@ -12,7 +12,7 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.kv.alloc.signals import NetworkTransfer
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     FakeKVCache,
@@ -25,6 +25,7 @@ from sglang.test.unified_allocator_fixtures import (
 )
 
 register_cuda_ci(est_time=17, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=17, stage="extra-a", runner_config="1-gpu-small-amd")
 
 _ROLES = ChainRoles(owner="full", window="swa", state="mamba")
 

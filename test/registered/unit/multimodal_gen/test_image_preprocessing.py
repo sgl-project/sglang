@@ -30,12 +30,13 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
 )
 from sglang.multimodal_gen.runtime.utils.vision import preprocess_image
 from sglang.srt.environ import envs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(
     est_time=30, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
 )
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class TestImagePreprocessing(CustomTestCase):

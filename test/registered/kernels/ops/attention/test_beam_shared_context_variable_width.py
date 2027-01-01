@@ -48,7 +48,7 @@ from sglang.srt.beam_search.shared_context_backend import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.beam_shared_context_variable_width import (
     ALWAYS_SPLIT,
     NEVER_SPLIT,
@@ -61,6 +61,7 @@ from sglang.test.kernels.beam_shared_context_variable_width import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=90, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # Fixed so that a case's plan does not depend on the GPU.
 TUNED_NUM_CTAS = 188

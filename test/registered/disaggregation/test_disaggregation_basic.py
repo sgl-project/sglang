@@ -13,7 +13,7 @@ from transformers import AutoTokenizer
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.environ import envs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.eventually import eventually
 from sglang.test.kits.pause_generation_kit import PauseResumeInPlaceMixin
 from sglang.test.kits.spec_server_kits import SpecGrammarKit
@@ -30,6 +30,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=684, stage="base-b", runner_config="2-gpu-large")
+register_amd_ci(est_time=684, stage="base-b", runner_config="2-gpu-large-amd")
 
 
 class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServerBase):

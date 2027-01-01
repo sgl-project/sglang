@@ -14,9 +14,10 @@ from sglang.kernels.ops.layernorm.hy4_ihc import (
     ihc_fuses_out_norm,
 )
 from sglang.srt.models import hunyuan_v4, hunyuan_v4_flash
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=120, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def _reference_post_pre_norm(

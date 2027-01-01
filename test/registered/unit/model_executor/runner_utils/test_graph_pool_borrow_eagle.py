@@ -10,7 +10,7 @@ from sglang.srt.model_executor.runner_utils import pool
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import eagle_utils
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.graph_pool_borrow_fixture import (
     setup_graph_pool_borrow,
     teardown_graph_pool_borrow,
@@ -18,6 +18,7 @@ from sglang.test.graph_pool_borrow_fixture import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=16, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=16, stage="extra-a", runner_config="1-gpu-small-amd")
 
 
 class TestGraphPoolBorrow(CustomTestCase):

@@ -19,7 +19,7 @@ from sglang.kernels.ops.attention.dsv4 import dequant_k_cache
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.embeddings import engram_gather as engram_gather_module
 from sglang.kernels.ops.quantization.fp8_bytes import e4m3_from_byte
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
 from sglang.test.kernels.deepseek_v4.k_cache_reference import (
     dequantize_k_cache_paged_ref,
@@ -27,6 +27,7 @@ from sglang.test.kernels.deepseek_v4.k_cache_reference import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _HAS_CUDA = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
 _HAS_FP8 = _HAS_CUDA and torch.cuda.get_device_capability() >= (8, 9)

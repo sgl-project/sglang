@@ -19,11 +19,12 @@ from sglang.srt.layers.logprob_processor import (
     get_token_ids_logprobs_chunk,
 )
 from sglang.srt.utils.device import is_pin_memory_available
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase, cuda_sync_error
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 VOCAB = 11
 # Heterogeneous per-sequence parameters; uniform ones hide misalignment.

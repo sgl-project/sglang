@@ -24,9 +24,10 @@ from sglang.kernels.ops.attention.fla.chunk import (
 from sglang.kernels.ops.attention.fla.chunk_o import chunk_fwd_o
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.wy_fast import recompute_w_u_fwd
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd")
 
 BT = CHUNK_SIZE
 HG, H, K, V = 16, 32, 128, 128

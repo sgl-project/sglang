@@ -8,12 +8,13 @@ import torch
 from sglang.kernels.jit.benchmark import marker
 from sglang.srt.sampling.watermarking.synthid.algorithm import SynthIDConfig
 from sglang.srt.sampling.watermarking.synthid.watermark import SynthIDWatermark
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.synthid_utils import SYNTHID_TEST_KEYS
 
 register_cuda_ci(
     est_time=20, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
 )
+register_amd_ci(est_time=20, stage="base-a-jit-kernel-benchmark", runner_config="amd")
 
 BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
 CI_BATCH_SIZES = [1, 16, 64]

@@ -6,9 +6,10 @@ import torch
 from sglang.kernels.ops.quantization.groupwise_int8_dequant import (
     groupwise_int8_dequant,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=12, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=12, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 @pytest.mark.parametrize(

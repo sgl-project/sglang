@@ -37,7 +37,11 @@ from sglang.srt.mem_cache.kv.alloc import chain
 from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.token_demand import token_demand
 from sglang.test.unified_allocator_fixtures import (
@@ -50,6 +54,7 @@ from sglang.test.unified_allocator_fixtures import (
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=13, stage="base-b", runner_config="1-gpu-small-amd")
 
 PAGE_SIZE = 8
 

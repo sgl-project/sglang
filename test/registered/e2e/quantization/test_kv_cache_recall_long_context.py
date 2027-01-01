@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 from transformers import AutoTokenizer
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -25,6 +25,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-large")
+register_amd_ci(est_time=240, stage="extra-a", runner_config="1-gpu-large-amd")
 
 MODEL = "Qwen/Qwen3-4B"
 LENGTHS = (8192, 32768)

@@ -15,10 +15,11 @@ from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=55, stage="base-b", runner_config="2-gpu-large")
+register_amd_ci(est_time=55, stage="base-b", runner_config="2-gpu-large-amd")
 
 WORLD_SIZE = 2
 VOCAB = 129280

@@ -20,7 +20,7 @@ from transformers import (
 
 from sglang.srt.hf_transformers import _fix_added_tokens_encoding
 from sglang.srt.parser.conversation import generate_chat_conv
-from sglang.test.ci.ci_register import declare_models, register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.vlm_utils import IMAGE_MAN_IRONING_URL, IMAGE_SGL_LOGO_URL
 
@@ -30,6 +30,7 @@ if _VLM_TEST_DIR not in sys.path:
 from _vlm_input_format_utils import VLMInputTestBase  # noqa: E402
 
 register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=240, stage="extra-a", runner_config="1-gpu-small-amd")
 # Skip prefetching weights for the temporarily skipped MiniCPM-V test class.
 declare_models(skip_models=["openbmb/MiniCPM-V-4"])
 

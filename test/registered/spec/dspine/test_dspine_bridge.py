@@ -10,12 +10,13 @@ from sglang.srt.speculative.dspine_components import (
     DSpineCodeBridge,
     score_dspine_transitions,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.dspine_test_utils import (
     check_refinement_with_nearly_cancelled_residual,
 )
 
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class TestDSpineFusedBridge(unittest.TestCase):

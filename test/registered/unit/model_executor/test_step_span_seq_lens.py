@@ -10,9 +10,10 @@ from torch.profiler import ProfilerActivity, profile
 from sglang.srt.model_executor import step_span_utils
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.profile_utils import build_step_span_name
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=6, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=6, stage="extra-a", runner_config="1-gpu-small-amd")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 

@@ -8,10 +8,11 @@ import torch
 
 from sglang.kernels.ops.attention.rotary_triton import native_bf16_rope
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 class TestDMTPNativeRope(CustomTestCase):

@@ -11,11 +11,12 @@ from sglang.kernels.ops.speculative.dspark_mla_qkv_rope_pad import (
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.utils import assert_max_ulp
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEV = "cuda"
 # Mistral Large 4 draft at TP4: 16 local heads, qk_nope 64, qk_rope 64, v 128.

@@ -6,10 +6,11 @@ import unittest
 import torch
 
 from sglang.kernels.ops.attention.dsa.kpool_metadata import decode, draft_extend, verify
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=40, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 WIDTH, PAGE, TOPK, KPOOL, NEXT_N, MAX_EXTEND = 8192, 64, 2048, 4, 6, 6
 BATCH_SIZES = [1, 2, 3, 5, 8, 13, 16, 17, 31, 32, 33, 48, 63, 64]

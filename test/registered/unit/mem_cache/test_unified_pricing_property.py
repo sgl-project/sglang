@@ -22,7 +22,7 @@ import random
 import unittest
 from typing import Dict, List, Tuple
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.token_demand import token_demand
 from sglang.test.unified_allocator_fixtures import chain_snapshot
@@ -36,6 +36,7 @@ from sglang.test.unified_allocator_trace import (
 )
 
 register_cuda_ci(est_time=22, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=22, stage="extra-a", runner_config="1-gpu-small-amd")
 
 _SEEDS = (0, 1, 2, 3)
 _STEPS = 60

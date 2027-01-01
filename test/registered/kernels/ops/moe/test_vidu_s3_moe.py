@@ -6,12 +6,13 @@ import torch
 from sglang.kernels.ops.gemm.vidu_s3_w4a8 import unpack_w4a8_weight, w4a8_linear
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
 from sglang.kernels.ops.moe.vidu_s3_moe import dispatch, grouped_w4a8_linear
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # Exercise the SM90-specific grouped W4A8 tile size and pipeline stages.
 register_cuda_ci(est_time=5, stage="nightly", runner_config="1-gpu-large")
+register_amd_ci(est_time=5, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 class TestViduS3MoE(CustomTestCase):

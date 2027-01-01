@@ -9,9 +9,10 @@ from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNo
 from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import fused_fp8_qkv_kv_cache
 from sglang.kernels.spec import KernelBackend
 from sglang.srt.mem_cache.memory_pool import _set_mha_kv_buffer_prefix_valid
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 FP8 = torch.float8_e4m3fn
 NUM_PAGES = 32

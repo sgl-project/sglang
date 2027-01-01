@@ -12,7 +12,7 @@ import unittest
 import openai
 from PIL import Image
 
-from sglang.test.ci.ci_register import declare_models, register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -31,6 +31,7 @@ from sglang.test.vlm_utils import (
 from sglang.utils import encode_image_base64
 
 register_cuda_ci(est_time=683, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=683, stage="extra-a", runner_config="1-gpu-small-amd")
 # Skip prefetching weights for temporarily skipped test classes below.
 declare_models(
     skip_models=[

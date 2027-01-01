@@ -49,9 +49,10 @@ import numpy as np
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import declare_models, register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=1097, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=1097, stage="base-b", runner_config="1-gpu-small-amd")
 # Only config/tokenizer files are downloaded via snapshot_download(allow_patterns=...);
 # no model weights are loaded.
 declare_models(

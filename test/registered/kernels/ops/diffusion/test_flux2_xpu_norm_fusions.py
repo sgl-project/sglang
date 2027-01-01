@@ -21,12 +21,17 @@ from sglang.kernels.ops.diffusion import (
     xpu_gated_resnorm,
     xpu_layernorm_modulate,
 )
-from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(
     est_time=30, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
 )
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 _HIDDEN = 6144

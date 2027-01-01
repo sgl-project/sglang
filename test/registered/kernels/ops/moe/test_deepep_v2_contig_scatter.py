@@ -5,10 +5,11 @@ import unittest
 import torch
 
 from sglang.kernels.ops.moe.ep_moe_kernels import ep_scatter_from_psum
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
 HIDDEN = 256

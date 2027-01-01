@@ -24,9 +24,10 @@ from sglang.srt.speculative.dflash_utils import (
     _dflash_top_p_renorm_prob,
     build_speculative_verify_target_probs,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=45, stage="base-b", runner_config="1-gpu-small-amd")
 from sglang.test.verify_probs_utils import (
     _random_logits,
     _sampler_min_p,

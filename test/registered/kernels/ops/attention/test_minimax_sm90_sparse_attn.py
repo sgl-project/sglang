@@ -29,9 +29,10 @@ from sglang.srt.layers.attention.minimax_sparse_ops.sm90_sparse_attn import (
     Sm90Fp8PrefillWorkspace,
     resolve_sm90_sparse_attn,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=195, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=195, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 BLOCK, TOPK, HQ, D, NUM_DRAFT = 128, 16, 8, 128, 8
 # Each kernel is within atol 8e-3 / rtol 1.6e-2 of an fp32 reference (the kernels'

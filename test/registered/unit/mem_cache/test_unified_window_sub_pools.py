@@ -32,12 +32,17 @@ from sglang.srt.mem_cache.kv.plan import (
     plan_kv_storage,
 )
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="extra-a", runner_config="1-gpu-small-amd")
 
 _MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16)
 _MLA = MLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16)

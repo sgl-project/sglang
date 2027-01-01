@@ -8,12 +8,13 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import flashinfer_comm_fusion as fusion
 from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.srt.utils.device import is_confidential_compute
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 # Collectives are mocked and world_size is a plain int, so the world_size=4
 # cases need one real CUDA device.
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=13, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @contextlib.contextmanager

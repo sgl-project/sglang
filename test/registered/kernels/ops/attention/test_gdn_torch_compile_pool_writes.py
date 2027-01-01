@@ -14,9 +14,10 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=35, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 LAYERS, LAYER = 4, 2  # a clone through layer 2 spans three layers
 BATCH, SLOTS = 4, 257  # enough slots that one layer dwarfs the step's own outputs

@@ -7,10 +7,11 @@ import unittest
 import torch
 
 from sglang.srt.speculative.dflash_utils import apply_dflash_simulated_acceptance
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd")
 
 POISON = -7
 OUTPUT_NAMES = (

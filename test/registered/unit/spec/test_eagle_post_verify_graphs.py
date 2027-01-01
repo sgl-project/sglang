@@ -45,10 +45,11 @@ from sglang.srt.speculative.eagle_post_verify_graphs import (
 )
 from sglang.srt.speculative.eagle_utils import eagle_sample
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=60, stage="extra-a", runner_config="1-gpu-small-amd")
 
 TOKENS = 7
 VOCAB = 257

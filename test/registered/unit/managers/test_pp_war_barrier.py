@@ -13,10 +13,11 @@ from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
 register_cuda_ci(est_time=8, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=8, stage="base-b", runner_config="1-gpu-small-amd")
 
 # Ids of the aborted request (A) and of the request that reuses its row (B).
 OLD_OWNER, NEW_OWNER = 1, 2

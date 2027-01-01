@@ -8,10 +8,11 @@ import triton
 
 from sglang.kernels.ops.gemm.fp8_kernel import w8a8_block_fp8_matmul_triton
 from sglang.srt.layers.quantization.int8_utils import apply_w8a8_block_int8_linear
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 BLOCK = [128, 128]
 # One row past 2^15, so with 2^16 columns the last row starts beyond 2^31 elements

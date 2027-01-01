@@ -13,10 +13,11 @@ from sglang.kernels.ops.memory.gpu_tensor_hash_blake3 import (
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=45, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # Two equal salt deltas exchange contributions in the legacy diagnostic checksum.
 PAIRS = (

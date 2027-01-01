@@ -11,10 +11,11 @@ import numpy as np
 import requests
 from transformers import AutoConfig, AutoTokenizer
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
 register_cuda_ci(est_time=116, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=116, stage="extra-a", runner_config="1-gpu-small-amd")
 
 
 class MambaCacheKLMixin:

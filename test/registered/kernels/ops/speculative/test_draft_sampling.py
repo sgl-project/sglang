@@ -11,10 +11,11 @@ from sglang.kernels.ops.sampling.argmax_jit import can_argmax
 from sglang.kernels.ops.speculative.row_argmax import div_argmax
 from sglang.srt.speculative import spec_utils
 from sglang.srt.speculative.spec_utils import fast_sample, sample_draft_proposal
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _TINY = torch.finfo(torch.float32).tiny
 _SPECIALS = [

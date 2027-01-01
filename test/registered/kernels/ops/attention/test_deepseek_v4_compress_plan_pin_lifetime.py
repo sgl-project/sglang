@@ -16,7 +16,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4 import CompressorPrefillPlan
 from sglang.kernels.ops.attention.dsv4.compress import _PIN_PENDING, _retain_pin_buffer
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.deepseek_v4.common import (
     make_legacy_context,
     make_paged_context,
@@ -25,6 +25,7 @@ from sglang.test.kernels.deepseek_v4.common import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # Four calls with identical num_q_tokens (= 8192) hit the same caching host
 # allocator size class (256 KiB for 8192 * 24 B) while carrying distinct plans.

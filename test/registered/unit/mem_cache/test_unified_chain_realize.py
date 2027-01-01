@@ -30,7 +30,11 @@ from sglang.srt.mem_cache.kv.decl import (
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.runtime_context import mamba_cache_chunk_size
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.token_demand import demand_windows, token_demand
 from sglang.test.unified_allocator_fixtures import (
@@ -42,6 +46,7 @@ from sglang.test.unified_allocator_fixtures import (
 
 register_cpu_ci(est_time=76, suite="base-a-test-cpu")
 register_cuda_ci(est_time=54, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=54, stage="extra-a", runner_config="1-gpu-small-amd")
 
 
 def _allocator(device, chain, lazy):

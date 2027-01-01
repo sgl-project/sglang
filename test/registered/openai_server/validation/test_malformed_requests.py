@@ -23,7 +23,7 @@ from pydantic.fields import FieldInfo
 
 from sglang.api.v1 import api_types
 from sglang.srt.entrypoints.openai import protocol
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -34,6 +34,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=360, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=360, stage="base-b", runner_config="1-gpu-small-amd")
 
 COMPLETIONS = "/v1/completions"
 CHAT = "/v1/chat/completions"

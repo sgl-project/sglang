@@ -4,7 +4,7 @@ import requests
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
@@ -15,6 +15,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=94, stage="extra-a", runner_config="2-gpu-large")
+register_amd_ci(est_time=94, stage="extra-a", runner_config="2-gpu-large-amd")
 
 QWEN35_MODEL = "Qwen/Qwen3.5-9B"
 SERVER_LAUNCH_TIMEOUT = 600

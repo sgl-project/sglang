@@ -22,7 +22,7 @@ from contextlib import contextmanager
 import requests
 from test_hicache_storage_mooncake_unified import l3_loaded_tokens, run_gsm8k
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.mooncake_utils import MooncakeTestServices
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
@@ -35,6 +35,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=262, stage="extra-a", runner_config="2-gpu-large")
+register_amd_ci(est_time=262, stage="extra-a", runner_config="2-gpu-large-amd")
 
 PAGE_SIZE = 64
 PROMPT_PAGES = 12

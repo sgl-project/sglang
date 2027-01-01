@@ -12,10 +12,11 @@ from sglang.srt.models.unlimited_ocr_v2 import UnlimitedOCRV2Attention
 from sglang.srt.models.unlimited_ocr_v2_support.packed_projections import (
     pack_projections,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd")
 
 HIDDEN, HEAD_DIM, HEADS, KV_HEADS, IDX_DIM = 256, 64, 4, 2, 128
 # Q, K, V, router Q, router K, as in UnlimitedOCRV2Attention.

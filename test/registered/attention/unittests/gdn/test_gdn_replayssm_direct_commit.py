@@ -39,10 +39,11 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=38, stage="base-b", runner_config="1-gpu-large")
+register_amd_ci(est_time=38, stage="base-b", runner_config="1-gpu-large-amd")
 
 # Qwen3.5/3.8 GDN head shape (HV / H = 3); DFlash block 8 and the default
 # --linear-replayssm-cache-len.

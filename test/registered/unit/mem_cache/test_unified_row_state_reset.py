@@ -27,11 +27,12 @@ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import mamba_cache_chunk_size
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small-amd")
 
 _CURSORS = ("replayssm_spec_write_pos", "replayssm_cache_base", "replayssm_is_flush")
 # Long enough for the scheduling side of the test to run while it sleeps.

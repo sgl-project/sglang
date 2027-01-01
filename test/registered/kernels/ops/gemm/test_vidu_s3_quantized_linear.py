@@ -21,12 +21,13 @@ from sglang.kernels.ops.gemm.vidu_s3_w4a8 import (
     w4a8_linear,
     w4a8_quantize_rows,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 # Cover SM90 WGMMA (1-gpu-large) and SM120 group-major/TP SwiGLU (1-gpu-small).
 register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=5, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 class TestViduS3QuantizedLinear(CustomTestCase):
