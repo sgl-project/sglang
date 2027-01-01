@@ -171,12 +171,13 @@ def prepare_request(
 
 
 def _sample_to_uint8_frames(sample: Any) -> list[Any]:
-    """return numpy frames in THCW format"""
+    """return numpy frames in THWC format"""
     if isinstance(sample, torch.Tensor):
-        # sample is raw tensor
+        # sample is raw tensor [C, H, W] or [C, T, H, W] in [0, 1]
         if sample.dim() == 3:
             sample = sample.unsqueeze(1)
-        sample = (sample * 255).clamp(0, 255).to(torch.uint8)
+        if sample.dtype != torch.uint8:
+            sample = (sample * 255).clamp(0, 255).to(torch.uint8)
         videos = sample.permute(1, 2, 3, 0).contiguous()
         if videos.device.type == "cuda":
             try:
@@ -199,23 +200,20 @@ def _sample_to_uint8_frames(sample: Any) -> list[Any]:
     if not isinstance(sample, np.ndarray):
         raise TypeError(f"Unsupported sample type: {type(sample)}")
 
-    # sample is numpy frames
+    # sample is numpy frames: HWC/THWC or channel-first CHW/CTHW
     arr = sample
     if arr.ndim == 3:
         if arr.shape[-1] in (1, 3, 4):
             arr = arr[None, ...]
+        elif arr.shape[0] in (1, 3, 4):
+            arr = np.moveaxis(arr, 0, -1)[None, ...]
         else:
             arr = arr[..., None]
     if arr.ndim != 4:
         raise ValueError(f"Unexpected numpy sample shape: {tuple(arr.shape)}")
 
     if arr.shape[-1] not in (1, 3, 4) and arr.shape[0] in (1, 3, 4):
-        t = torch.from_numpy(arr)
-        if t.dim() == 3:
-            t = t.unsqueeze(1)
-        t = (t * 255).clamp(0, 255).to(torch.uint8)
-        videos = t.permute(1, 2, 3, 0).contiguous().cpu().numpy()
-        return list(videos)
+        arr = np.moveaxis(arr, 0, -1)
 
     if arr.dtype != np.uint8:
         arr = (np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
