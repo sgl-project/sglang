@@ -821,7 +821,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if get_parallel().pp_size != 1:
             return False
         widths = [proj.weight.shape[1] for proj in projections]
-        if projections[0].weight.shape[0] != projections[1].weight.shape[0]:
+        input_size = projections[0].weight.shape[0]
+        if input_size % 32 != 0 or input_size != projections[1].weight.shape[0]:
             return False
         # CK's bpreshuffle GEMM requires N % 64 == 0. TP4 has BA=32,
         # so pad only the packed result, preserving the original Linear sizes.
@@ -835,7 +836,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         offset = 0
         for proj, width in zip(projections, widths):
             source = proj.weight.t()
-            if not use_aiter_bpreshuffle_gemm(width):
+            if not use_aiter_bpreshuffle_gemm(width, input_size):
                 source = shuffle_weight(source, (16, 16))
             # AITER's shuffle is local to 16 output rows; concatenating aligned
             # shuffled blocks is identical to shuffling their concatenation.
@@ -1525,13 +1526,14 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             self.rotary_emb.rotary_dim,
             has_gate=self.attn_output_gate,
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
+            # fused_sigmoid_mul reads the gate heads in place from q_gate.
+            copy_gate=False,
         )
         # hidden_states may be an (fp8, scale) tuple on the fused AR quant path.
         seq_len = q_out.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)
-        gate = gate_out.view(seq_len, -1) if gate_out is not None else None
-        return q, k, v, gate
+        return q, k, v, gate_out
 
     def forward_prepare_native(self, positions, hidden_states):
         if _use_aiter and isinstance(hidden_states, tuple):
