@@ -17,7 +17,8 @@ from __future__ import annotations
 import json
 import logging
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, List, Optional
 
@@ -34,6 +35,7 @@ from sglang.srt.runtime_context import (
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.eplb.resident_state import ResidentState
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +94,8 @@ class ExpertLocationMetadata:
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
-    _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
+    _mega_gate_maps: dict = dc_field(default_factory=dict, init=False, repr=False)
+    resident: ResidentState | None = dc_field(default=None, init=False, repr=False)
 
     # -------------------------------- properties ------------------------------------
 
@@ -968,7 +971,15 @@ def compute_initial_expert_location_metadata(
     model_config: ModelConfig,
     moe_ep_rank: int,
 ) -> Optional[ExpertLocationMetadata]:
-    data = get_exec().moe.init_expert_location
+    moe = get_exec().moe
+    if moe.enable_eplb and moe.eplb_algorithm == "resident":
+        from sglang.srt.eplb.resident_state import ResidentState
+
+        return ResidentState.initialize(
+            ExpertLocationMetadata._init_common(model_config), moe_ep_rank
+        )
+
+    data = moe.init_expert_location
     if data == "trivial":
         return ExpertLocationMetadata.init_trivial(model_config, moe_ep_rank)
 

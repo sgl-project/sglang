@@ -45,6 +45,68 @@ class ExpertLocationUpdater:
     def __init__(self):
         self._first_execution = True
 
+    def update_resident(self, weights, current, new, mask, rank, chunk_size):
+        from sglang.srt.eplb.expert_distribution import (
+            get_global_expert_distribution_recorder,
+        )
+        from sglang.srt.eplb.resident_state import plan_resident_transfer
+
+        assert_weight_cache_inactive("moving resident experts")
+        layers = sorted(weights.keys())
+        local = current.num_local_physical_experts
+        old_map = current.resident.host_map[layers]
+        new_map = new.physical_to_logical_map_cpu[layers]
+        if torch.equal(old_map, new_map):
+            current.resident.publish(current, new, mask, layers)
+            return
+
+        buffers = [
+            torch.empty_like(w, memory_format=torch.contiguous_format)
+            for w in weights[layers[0]]
+        ]
+        start = 0
+        while start < len(layers):
+            end = start + chunk_size if chunk_size else len(layers)
+            plan = plan_resident_transfer(
+                old_map[:end], new_map[:end], start, rank, local
+            )
+            ops = []
+            for layer, src, peer, dst in plan.sends:
+                for w, buf in zip(weights[layers[layer]], buffers, strict=True):
+                    if peer == rank:
+                        buf[dst].copy_(w[src])
+                    else:
+                        ops.append(
+                            P2POp(
+                                torch.distributed.isend,
+                                _p2p_tensor_view(w[src].contiguous()),
+                                peer,
+                            )
+                        )
+            for peer, dst in plan.recvs:
+                for buf in buffers:
+                    ops.append(
+                        P2POp(torch.distributed.irecv, _p2p_tensor_view(buf[dst]), peer)
+                    )
+
+            pending = torch.distributed.batch_isend_irecv(ops) if ops else ()
+            if chunk_size:
+                yield
+            for work in pending:
+                work.wait()
+            # Stage every source before overwriting any row, including local swaps.
+            for layer, (rows, staged) in plan.rows.items():
+                for w, buf in zip(weights[layers[layer]], buffers, strict=True):
+                    for dst, src in zip(rows, staged):
+                        w[dst].copy_(buf[src])
+            chunk = layers[start : plan.end]
+            if chunk_size:
+                get_global_expert_distribution_recorder().remap_resident_counts(
+                    new, chunk
+                )
+            current.resident.publish(current, new, mask, chunk)
+            start = plan.end
+
     def update(
         self,
         routed_experts_weights_of_layer: Dict[int, List[torch.Tensor]],

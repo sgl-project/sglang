@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_platform,
+    get_resources,
     get_schedule,
     logs_expert_balancedness_to_server_log,
     reports_expert_balancedness,
@@ -85,6 +86,9 @@ def megamoe_prefill_only_recorder_enabled() -> bool:
 # non-hip platform always return True
 def should_record_forward_pass(forward_batch: ForwardBatch) -> bool:
     if not megamoe_prefill_only_recorder_enabled():
+        metadata = get_resources().expert_location_metadata
+        if metadata is not None and metadata.resident is not None:
+            return metadata.resident.keep_step(forward_batch)
         return True
     if _is_model_capture_mode():
         return False
@@ -102,6 +106,9 @@ def should_advance_eplb_counter(forward_batch: ForwardBatch) -> bool:
     synchronized `is_extend_in_batch` rather than this rank's forward mode.
     """
     if not megamoe_prefill_only_recorder_enabled():
+        metadata = get_resources().expert_location_metadata
+        if metadata is not None and metadata.resident is not None:
+            return get_global_expert_distribution_recorder()._record_current_pass
         return True
     return forward_batch.is_extend_in_batch
 
@@ -325,6 +332,17 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         num_local = num_experts // ep_size
         return counts[ep_rank * num_local : (ep_rank + 1) * num_local]
 
+    def remap_resident_counts(self, new, layers):
+        # Passes since the dump still refer to the slots being replaced. Fold
+        # all old replicas onto one new active slot per logical expert.
+        counts = self._accumulator._global_physical_count_of_buffered_step.get_all()
+        old = self._expert_location_metadata.physical_to_logical_map[layers]
+        dst = new.logical_to_all_physical_map[..., 0][layers].gather(1, old)
+        rows = counts[:, layers]
+        counts[:, layers] = torch.zeros_like(rows).scatter_add_(
+            2, dst.expand_as(rows), rows
+        )
+
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -406,8 +424,6 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
 
 def get_global_expert_distribution_recorder():
-    from sglang.srt.runtime_context import get_resources
-
     resources = get_resources()
     if resources.expert_distribution_recorder is None:
         # Call sites expect a recorder unconditionally; default to the noop.
@@ -416,8 +432,6 @@ def get_global_expert_distribution_recorder():
 
 
 def set_global_expert_distribution_recorder(value):
-    from sglang.srt.runtime_context import get_resources
-
     get_resources().expert_distribution_recorder = value
 
 

@@ -211,6 +211,9 @@ register_op("moe.moe_align_small_numel", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("moe.shuffle_rows_with_scales", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("moe.eplb_copy_rows", KernelBackend.TRITON, spec.CUDA_ONLY)
 
+_SM100 = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0))})
+register_op("moe.eplb_symm_split_dispatch", KernelBackend.JIT, _SM100)
+
 # EPLB logical->physical expert id remap fused with the per-expert count.
 for _op in ("moe.eplb_map_and_record", "moe.record_physical_counts"):
     register_op(_op, KernelBackend.TRITON, module="eplb_map_record")

@@ -109,6 +109,23 @@ class EPLBManager:
                 self._rebalance_disabled_logged = True
             return
 
+        if get_exec().moe.eplb_algorithm == "resident":
+            current = get_global_expert_location_metadata()
+            rank = get_parallel().moe_ep_rank
+            history = get_global_expert_distribution_recorder().dump_record(
+                output_mode="object"
+            )["logical_count"]
+            new, mask = current.resident.plan(history, rank)
+            yield from self._get_expert_location_updater().update_resident(
+                self._get_model().routed_experts_weights_of_layer,
+                current,
+                new,
+                mask,
+                rank,
+                self._rebalance_layers_per_chunk,
+            )
+            return
+
         elastic_state = ElasticEPStateManager.instance()
         # dump_record's WORLD collectives would miss ranks arriving or leaving.
         if ElasticEPStateManager.is_scale_pending():
@@ -194,7 +211,7 @@ class EPLBManager:
 
         self._log_rebalance_layout_after_update(update_layer_ids=all_update_layer_ids)
 
-        msg = f"[EPLBManager] rebalance end"
+        msg = "[EPLBManager] rebalance end"
         if enable_timing:
             torch.get_device_module().synchronize()
             time_end = time.time()
