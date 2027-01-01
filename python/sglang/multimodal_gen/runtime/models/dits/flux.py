@@ -212,6 +212,8 @@ def _is_unquantized_plain_linear(
         or (isinstance(layer, BaseLayerWithLoRA) and layer.lora_active)
         or layer._forward_hooks
         or layer._forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
         or (layer.tp_size > 1 and (split_output or layer.gather_output))
     ):
         return False
@@ -1934,27 +1936,21 @@ class FluxTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         ):
             return
         packed_any = False
-        for block in self.transformer_blocks:
+        for block in (*self.transformer_blocks, *self.single_transformer_blocks):
+            if type(block) not in (FluxTransformerBlock, FluxSingleTransformerBlock):
+                continue
             attn = block.attn
             if attn.use_fused_qkv or attn.use_offline_qk_rotation:
                 continue
-            qkv = (attn.to_q, attn.to_k, attn.to_v)
-            if rows_of_one_buffer([l.weight.data for l in qkv]) is None:
-                if _get_or_pack_rows(qkv, device) is not None:
-                    packed_any = True
-            if attn.added_kv_proj_dim is not None and not attn.use_fused_added_qkv:
-                aqkv = (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj)
-                if rows_of_one_buffer([l.weight.data for l in aqkv]) is None:
-                    if _get_or_pack_rows(aqkv, device) is not None:
-                        packed_any = True
-        for block in self.single_transformer_blocks:
-            attn = block.attn
-            if attn.use_fused_qkv or attn.use_offline_qk_rotation:
-                continue
-            qkv = (attn.to_q, attn.to_k, attn.to_v)
-            if rows_of_one_buffer([l.weight.data for l in qkv]) is None:
-                if _get_or_pack_rows(qkv, device) is not None:
-                    packed_any = True
+            projections = [(attn.to_q, attn.to_k, attn.to_v)]
+            if (
+                type(block) is FluxTransformerBlock
+                and attn.added_kv_proj_dim is not None
+                and not attn.use_fused_added_qkv
+            ):
+                projections.append((attn.add_q_proj, attn.add_k_proj, attn.add_v_proj))
+            for layers in projections:
+                packed_any |= _get_or_pack_rows(layers, device) is not None
         self._flux_qkv_packed_device = device
         if packed_any:
             # Release the freed per-projection weight blocks from the caching

@@ -853,7 +853,7 @@ def _flash_attn_fwd(
     )
     
     arch = _get_device_arch() if _arch is None else _arch
-    # SM90 has no FP8 MMA path: an fp8 KV cache is cast to fp16 in-kernel, and bf16 Q is
+    # On the SM90 cast path, an fp8 KV cache is widened to fp16 and bf16 Q is
     # narrowed to fp16, so |q| above 65504 overflows to inf.
     fp8_kv_dequant = (
         arch // 10 == 9
@@ -1434,9 +1434,19 @@ def _flash_attn_fwd(
     if batch_invariant:
         compile_key += ("batch_invariant",)
 
+    # The e4m3 + e5m2 pair can round distinct fp16 values to the same Q.
+    # The cast path preserves all 11 significant bits for cancellation in QK.
+    fp8_kv_mma = (
+        fp8_kv_dequant
+        and q_dtype == torch.bfloat16
+        and head_dim == 512
+        and config.tile_m == config.tile_n == 64
+        and config.intra_wg_overlap
+        and paged_kv_tma
+    )
     if fp8_kv_dequant:
-        # dtype is the MMA dtype; FP8-KV also varies the Q/O and K/V tensor dtypes.
-        compile_key += ("fp8_kv_dequant", q_dtype, v.dtype)
+        # FP8-KV uses the same nominal dtype for both kernel variants.
+        compile_key += ("fp8_kv_dequant", q_dtype, v.dtype, fp8_kv_mma)
 
     if qk_blockscaled:
         compile_key += ("mxfp8_qk", v.dtype, pv_blockscaled,
@@ -1556,7 +1566,7 @@ def _flash_attn_fwd(
                 tile_m=config.tile_m,
                 tile_n=config.tile_n,
                 # One K/V stage at hdim 512 (shared memory).
-                # FP8-KV casts into slot 0 of sK/sV behind one fp8 staging slot.
+                # FP8 MMA has a separate two-slot K pipeline.
                 num_stages=1 if max(head_dim, head_dim_v) > 256 or fp8_kv_dequant else 2,
                 Q_in_regs=False,
                 intra_wg_overlap=config.intra_wg_overlap,
@@ -1569,6 +1579,7 @@ def _flash_attn_fwd(
                 is_split_kv=is_split_kv,
                 registers=config.registers,
                 fp8_kv_dequant=fp8_kv_dequant,
+                fp8_kv_mma=fp8_kv_mma,
             )
         elif arch // 10 in [10, 11]:
             if qv is not None:

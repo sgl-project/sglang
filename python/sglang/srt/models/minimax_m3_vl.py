@@ -29,6 +29,7 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
@@ -54,6 +55,7 @@ from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorCon
 from sglang.srt.runtime_context import (
     get_mm,
     get_parallel,
+    get_platform,
     should_skip_vision_tower,
 )
 from sglang.srt.utils import (
@@ -465,6 +467,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 continue
             is_expert_weight = True
             new_name = name.replace(weight_name, param_name)
+            if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                new_name = resolve_expert_param_name(new_name, params_dict) or new_name
             if new_name not in params_dict:
                 continue
             param = params_dict[new_name]

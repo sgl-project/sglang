@@ -80,8 +80,7 @@ export const config = (() => {
   supportedHardware: hardware.map(([id]) => id),
   hardware: hardware.map(([id, label, vram]) => ({ id, label,
     vram: `${vram}GB${id === "dgx-spark" ? " unified" : isNpu(id) ? " / NPU" : ""}`,
-    vendor: isNpu(id) ? "npu" : isAmd(id) ? "amd" : id.startsWith("rtx") ? "consumer" : ["h200", "h100", "h800", "h20-3e"].includes(id) ? "hopper" : "blackwell" })),
-  groupHardware: false,
+    vendor: isNpu(id) ? "npu" : isAmd(id) ? "amd" : id === "rtxpro6000" ? "blackwell" : id.startsWith("rtx") ? "consumer" : ["h200", "h100", "h800", "h20-3e"].includes(id) ? "hopper" : "blackwell" })),
   matchDims: [],
   overlayDims: [
     {
