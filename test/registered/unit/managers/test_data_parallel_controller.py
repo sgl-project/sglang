@@ -637,6 +637,47 @@ class TestTotalRequestsScheduler(CustomTestCase):
 
 
 class TestUpdateActiveRanks(CustomTestCase):
+    def test_unavailable_room_owner_does_not_block_the_next_batch_item(self):
+        """A room must reach its owner or fail back to the tokenizer."""
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.load_balance_method = LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+        ctl.dispatching = ctl.follow_bootstrap_room_scheduler
+        ctl.refresh_load_budget_on_dispatch = False
+        aborts = []
+        ctl.send_to_tokenizer = SimpleNamespace(
+            send_pyobj=lambda obj, **_: aborts.append(obj)
+        )
+        ctl.update_active_ranks(ActiveRanksOutput(status=[False, True]))
+        live = _req(rid="live", bootstrap_room=3)
+        ctl.dispatch_batch_generate([_req(rid="lost", bootstrap_room=2), live])
+
+        ctl.workers[0].send_pyobj.assert_not_called()
+        self.assertEqual(
+            [c.args[0] for c in ctl.workers[1].send_pyobj.call_args_list], [live]
+        )
+        (abort,) = aborts
+        self.assertIsInstance(abort, AbortReq)
+        self.assertEqual(abort.rid, "lost")
+
+    def test_health_probe_survives_an_empty_active_set(self):
+        """An unroutable probe fails individually so the controller can handle recovery."""
+        ctl = _make_controller(num_dp_ranks=2)
+        aborts = []
+        ctl.send_to_tokenizer = SimpleNamespace(
+            send_pyobj=lambda obj, **_: aborts.append(obj)
+        )
+        ctl.update_active_ranks(ActiveRanksOutput(status=[False, False]))
+        ctl.dispatch_batch_generate([_req(rid="HEALTH_CHECK_1")])
+        ctl.update_active_ranks(ActiveRanksOutput(status=[False, True]))
+        ctl.dispatch_batch_generate([_req(rid="HEALTH_CHECK_2")])
+
+        (abort,) = aborts
+        self.assertIsInstance(abort, AbortReq)
+        self.assertEqual(abort.rid, "HEALTH_CHECK_1")
+        self.assertEqual(
+            ctl.workers[1].send_pyobj.call_args.args[0].rid, "HEALTH_CHECK_2"
+        )
+
     def test_refreshes_active_workers_and_masks_unprovisioned_slots(self):
         """Verify that status updates refresh the worker cache and preserve masking of
         unprovisioned slots."""
