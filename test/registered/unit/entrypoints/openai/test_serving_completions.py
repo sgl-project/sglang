@@ -340,6 +340,41 @@ class ServingCompletionTestCase(unittest.TestCase):
         self.assertEqual(response.choices[0].logprobs.token_logprobs, [-0.1])
         self.assertEqual(response.choices[0].logprobs.top_logprobs, [])
 
+    def test_streaming_echo_handles_empty_first_token_ids_row(self):
+        """Streaming echo decodes row 0 even when an earlier batch row is an empty token list."""
+
+        async def _mock_generate(*args, **kwargs):
+            yield {
+                "text": " world",
+                "meta_info": {
+                    "id": "cmpl-test",
+                    "prompt_tokens": 2,
+                    "completion_tokens": 1,
+                    "cached_tokens": 0,
+                    "finish_reason": {"type": "stop"},
+                },
+                "index": 0,
+            }
+
+        self.sc.tokenizer_manager.generate_request = _mock_generate
+        self.sc.tokenizer_manager.tokenizer.decode.side_effect = (
+            lambda ids, **kwargs: f"decoded:{ids}"
+        )
+        req = CompletionRequest(
+            model="x",
+            prompt=[[], [1, 2]],
+            max_tokens=10,
+            stream=True,
+            echo=True,
+        )
+        adapted_request, _ = self.sc._convert_to_internal_request(req)
+
+        chunks = self._collect_stream(adapted_request, req)
+
+        self.assertEqual(chunks[-1], "data: [DONE]\n\n")
+        first = json.loads(chunks[0][len("data: ") :])
+        self.assertEqual(first["choices"][0]["text"], "decoded:[] world")
+
     def test_streaming_token_ids_deltas_cover_output_exactly(self):
         req = CompletionRequest(
             model="x",

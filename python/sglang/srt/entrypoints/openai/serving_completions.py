@@ -692,10 +692,8 @@ class OpenAIServingCompletion(OpenAIServingBase):
                 return self.tokenizer_manager.tokenizer.decode(
                     request.prompt, skip_special_tokens=True
                 )
-            elif isinstance(request.prompt[0], list) and isinstance(
-                request.prompt[0][0], int
-            ):
-                # for the case of multiple token ids prompts
+            elif isinstance(request.prompt[0], list):
+                # for the case of multiple token ids prompts; a row may be empty
                 return self.tokenizer_manager.tokenizer.decode(
                     request.prompt[index // request.n],
                     skip_special_tokens=True,
