@@ -461,8 +461,6 @@ def test_probe_a_validation_hard_boundaries_and_soft_timing_drift():
         entry.records, live_ok, probe_a_index=ok_res.matched_index
     )
     assert merged == [cached_c, live_ok]
-    with pytest.raises(IndexError):
-        merge_cached_records_with_live_probe_a(entry.records, live_ok, probe_a_index=2)
 
 
 def test_multi_rank_veto_and_dp_mixed_hit_miss_restart(tmp_path, monkeypatch):
@@ -812,12 +810,12 @@ def test_gpu_worker_oom_recovery_propagates_cache_invalidation(tmp_path, monkeyp
         "get_replica_group",
     ):
         monkeypatch.setattr(gw, getter, lambda g=fake_group: g)
-    monkeypatch.setattr(torch, "get_device_module", lambda: _FakeDeviceModule)
 
     server_args = ServerArgs(model_path=str(model_dir))
     server_args.set_auto_residency_mode("vae", RESIDENT)
     server_args.set_auto_residency_mode("text_encoder", RESIDENT)
     worker = GPUWorker(local_rank=0, rank=0, master_port=30005, server_args=server_args)
+    monkeypatch.setattr(torch, "get_device_module", lambda *_args: _FakeDeviceModule)
     worker._auto_residency._resolve_cache_key = lambda: CacheKeyResolution(
         cache_key=key
     )

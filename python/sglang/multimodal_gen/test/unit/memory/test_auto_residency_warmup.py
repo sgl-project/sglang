@@ -188,9 +188,7 @@ def _warmup_args(
     )
 
 
-def _vae_promotion_report(
-    *, include_savings: bool = True, rank: int = 0
-) -> RankResidencyReport:
+def _vae_promotion_report(*, include_savings: bool = True) -> RankResidencyReport:
     candidate = ResidencyTarget(
         component_name="vae",
         residency_mode=COMPONENT_OFFLOAD,
@@ -217,7 +215,7 @@ def _vae_promotion_report(
         else {}
     )
     return RankResidencyReport(
-        rank=rank,
+        rank=0,
         budget_bytes=30 * GIB_BYTES,
         estimated_peak_bytes=10 * GIB_BYTES,
         target_workload_measured=True,

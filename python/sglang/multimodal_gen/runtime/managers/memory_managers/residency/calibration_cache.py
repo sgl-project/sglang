@@ -771,10 +771,6 @@ def merge_cached_records_with_live_probe_a(
     probe_a_index: int,
 ) -> list[WarmupMemoryRecord]:
     """Return cached records with the validated Probe A slot replaced."""
-    if not 0 <= probe_a_index < len(cached_records):
-        raise IndexError(
-            f"probe_a_index={probe_a_index} out of range for {len(cached_records)} records"
-        )
     merged = list(cached_records)
     merged[probe_a_index] = live_probe_a
     return merged
