@@ -73,6 +73,7 @@ class ReasoningToggleConfig:
     default_effort: Optional[str] = None
     # Whether the template also applies default_effort to an explicit None.
     default_effort_covers_null: bool = False
+    supports_low_effort: bool = True
 
     @property
     def always_on(self) -> bool:
@@ -101,6 +102,27 @@ def _parse_template(template: str) -> Optional[jinja2.nodes.Template]:
     except Exception:
         # Malformed or pathologically nested templates must not abort startup.
         return None
+
+
+def _hunyuan_supports_low_effort(template: str) -> bool:
+    # Preserve Hy3 behavior unless the template explicitly restricts effort.
+    tree = _parse_template(template)
+    if tree is None:
+        return True
+    for test in tree.find_all(jinja2.nodes.Compare):
+        if (
+            isinstance(test.expr, jinja2.nodes.Name)
+            and test.expr.name == "reasoning_effort"
+            and len(test.ops) == 1
+            and test.ops[0].op == "notin"
+            and isinstance(test.ops[0].expr, jinja2.nodes.List)
+        ):
+            items = test.ops[0].expr.items
+            if all(isinstance(item, jinja2.nodes.Const) for item in items):
+                allowed = [item.value for item in items]
+                if "high" in allowed and "no_think" in allowed:
+                    return "low" in allowed
+    return True
 
 
 def _unset_guard_covers_none(test: jinja2.nodes.Node, param: str) -> Optional[bool]:
@@ -518,8 +540,8 @@ def _is_hunyuan(ctx):
         (tc and sep)
         or (
             tc
-            and ctx.reasoning_config
-            == ReasoningToggleConfig(special_case="hunyuan_effort")
+            and ctx.reasoning_config is not None
+            and ctx.reasoning_config.special_case == "hunyuan_effort"
             and ctx.has_vocab_pattern(r"^<arg_key(?::[^>]+)?>$")
             and ctx.has_vocab_pattern(r"^<arg_value(?::[^>]+)?>$")
         )
@@ -819,7 +841,11 @@ def detect_reasoning_pattern(
     for rule in REASONING_MODE_RULES:
         if rule.predicate(ctx):
             config = rule.value
-            if config.special_case == "mistral":
+            if config.special_case == "hunyuan_effort":
+                config = replace(
+                    config, supports_low_effort=_hunyuan_supports_low_effort(template)
+                )
+            elif config.special_case == "mistral":
                 omission = _template_omission_default(template, "reasoning_effort")
                 if omission is not None:
                     config = replace(

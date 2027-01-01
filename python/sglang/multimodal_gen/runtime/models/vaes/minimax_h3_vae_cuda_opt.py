@@ -179,62 +179,15 @@ def _fast_attention_modules(decoder: nn.Module) -> list[nn.Module]:
     return eligible
 
 
-def _optimize_minimax_h3_audio_vae(
-    vae: nn.Module, *, fast_resample: bool = True
-) -> nn.Module:
-    """Fold inference weight_norm parametrizations (bit-exact at all quality
-    tiers) and mount a shared quality gate on alias-free resampling layers."""
-    from torch.nn.utils.parametrize import is_parametrized, remove_parametrizations
-
-    from sglang.multimodal_gen.runtime.models.vaes.alias_free import (
-        LowPassFilter1d,
-        UpSample1d,
-    )
-
-    folded = 0
-    for module in vae.modules():
-        if not is_parametrized(module, "weight"):
-            continue
-        if any(p.device.type == "meta" for p in module.parameters(recurse=False)):
-            continue
-        remove_parametrizations(module, "weight", leave_parametrized=True)
-        folded += 1
-
-    bound = 0
-    if fast_resample:
-        gate = getattr(vae, "_sgl_gate", None)
-        if gate is None:
-            gate = VaeFastPathGate()
-            vae._sgl_gate = gate
-        register_vae_fast_path_gate(vae, gate)
-        for module in vae.modules():
-            if isinstance(module, (UpSample1d, LowPassFilter1d)):
-                module._sgl_gate = gate
-                bound += 1
-
-    logger.info(
-        "MiniMax-H3 Audio VAE: folded %d weight_norm layers and mounted %d "
-        "quality-gated alias-free resampling kernels.",
-        folded,
-        bound,
-    )
-    return vae
-
-
 def maybe_optimize_minimax_h3_vae(
     vae: nn.Module, *, fast_attention: bool = True
 ) -> nn.Module:
-    """Install the quality-gated MiniMax-H3 video/audio VAE decoder fast paths.
+    """Install the quality-gated MiniMax-H3 VAE decoder fast path.
 
     ``fast_attention=False`` (ROCm) keeps the attention blocks' own forward:
     the cuDNN SDPA and the CUDA QK RMSNorm+RoPE fusion do not apply there."""
-    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
-        MiniMaxH3AudioVAE,
-        MiniMaxH3VideoVAE,
-    )
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
 
-    if isinstance(vae, MiniMaxH3AudioVAE):
-        return _optimize_minimax_h3_audio_vae(vae, fast_resample=fast_attention)
     if not isinstance(vae, MiniMaxH3VideoVAE):
         return vae
     # One gate drives the model's batched decode and the attention fusion;

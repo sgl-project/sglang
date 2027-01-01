@@ -154,6 +154,11 @@ def test_scale_shift_3d_tiling_is_bit_exact(shape, scale_constant):
     scale = torch.randn((1, 1, hidden), device=DEVICE, dtype=torch.float32)
     shift = torch.randn_like(x)
     actual = fuse_scale_shift_kernel(x, scale, shift, scale_constant)
+    if _is_gfx1250():
+        # Its bf16 path has no FMA contraction, so it matches torch instead.
+        assert actual.dtype == x.dtype
+        assert torch.equal(actual, (x * (scale_constant + scale) + shift).to(x.dtype))
+        return
 
     expected = torch.empty_like(x)
     scale_exp = scale.expand(batch, seq_len, hidden)

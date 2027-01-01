@@ -55,7 +55,11 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
     publish,
     publish_role,
+    reserve_side_stream_sms,
     reset_context,
+    restore_context,
+    side_stream_reserved_sms,
+    snapshot_context,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
@@ -108,6 +112,7 @@ GROUP_STAMPS = {
     "moe_dp_group": "_MOE_DP",
     "moe_tp_group": "_MOE_TP",
     "attn_tp_group": "_ATTN_TP",
+    "dp_lane_group": "_DP_LANE",
     "attn_cp_group": "_ATTN_CP",
     "shared_experts_tp_group": "_SHARED_EXPERTS_TP",
     "lm_head_vp_group": "_LM_HEAD_VP",
@@ -1096,6 +1101,45 @@ class TestResources(_IsolatedServerArgs):
         reset_context()
         self.assertIsNone(get_global_expert_location_metadata())
 
+    def test_side_stream_sm_reservations_lifecycle(self):
+        reset_context()
+        self.assertEqual(get_context().resources.side_stream_sm_reservations, {})
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
+
+        reserve_side_stream_sms("l2_transfer", 4)
+        reserve_side_stream_sms("hisparse_prefetch", 4)
+        # Overwriting by name replaces rather than stacking; 0 removes the entry.
+        reserve_side_stream_sms("l2_transfer", 6)
+        reserve_side_stream_sms("hisparse_prefetch", 0)
+        self.assertEqual(
+            get_context().resources.side_stream_sm_reservations, {"l2_transfer": 6}
+        )
+        for bad in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                reserve_side_stream_sms("bad", bad)
+
+        snap = snapshot_context()
+        with patch("builtins.sum", wraps=sum) as mock_sum:
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(mock_sum.call_count, 1)
+        self.assertEqual(get_context().resources.side_stream_sm_total, 6)
+        with self.assertRaises(RuntimeError):
+            reserve_side_stream_sms("late", 2)
+        with self.assertRaises(RuntimeError):
+            reserve_side_stream_sms("l2_transfer", 0)
+
+        # snapshot/restore preserves unfrozen state; reset_context clears & unfreezes.
+        restore_context(snap)
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
+        reserve_side_stream_sms("hisparse_staging", 4)
+        self.assertEqual(side_stream_reserved_sms(), 10)
+
+        reset_context()
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
+        self.assertEqual(side_stream_reserved_sms(), 0)
+
 
 class TestNamedStreams(_IsolatedServerArgs):
     """ctx.get_stream(name): keyed get-or-create (the persistent-buffer
@@ -1999,6 +2043,7 @@ class TestDerivedWidths(_IsolatedOverrides):
         ):
             mock_world_group.return_value = Mock(device_group=Mock(), local_rank=0)
             parallel_state.initialize_model_parallel()
+            self.assertIsNone(get_parallel().dp_lane_group)
             for name, global_name in GROUP_STAMPS.items():
                 built = getattr(parallel_state, global_name)
                 if built is not None:
@@ -2468,6 +2513,8 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
         self.assertEqual(get_parallel().attn_dp_size, 2)
         self.assertEqual(get_parallel().attn_tp_size, 2)
 
+        lane = self._group(world_size=2, rank=0)
+        get_parallel().override_permanently(dp_lane_group=lane)
         group = self._group(world_size=2, rank=1)
         with parallel_state.patch_tensor_parallel_group(group, owns_attention=True):
             parallel = get_parallel()
@@ -2478,6 +2525,7 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
             self.assertEqual(parallel.attn_dp_rank, 0)
             self.assertEqual(parallel.attn_cp_size, 1)
             self.assertEqual(parallel.attn_cp_rank, 0)
+            self.assertIsNone(parallel.dp_lane_group)
             # The scope leaves the deployment's DP rank count alone.
             self.assertEqual(parallel.num_dp_ranks, 2)
             self.assertEqual(
@@ -2486,6 +2534,7 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
             )
         self.assertEqual(get_parallel().attn_dp_size, 2)
         self.assertEqual(get_parallel().num_dp_ranks, 2)
+        self.assertIs(get_parallel().dp_lane_group, lane)
 
     def test_a_full_width_swap_leaves_the_attention_layout_alone(self):
         from sglang.srt.distributed import parallel_state

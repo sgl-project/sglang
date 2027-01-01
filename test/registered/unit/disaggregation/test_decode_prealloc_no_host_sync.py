@@ -19,26 +19,12 @@ from sglang.srt.mem_cache.decode_allocation import (
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, cuda_sync_error
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 PAGE_SIZE = 4
-
-
-def _sync_error(fn):
-    """The RuntimeError torch raises if `fn` synchronizes, or None."""
-    torch.cuda.synchronize()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        fn()
-    except RuntimeError as exc:
-        return exc
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-        torch.cuda.synchronize()
-    return None
 
 
 def _req():
@@ -120,7 +106,7 @@ class TestDecodePreallocNoHostSync(CustomTestCase):
         # Gate on the pre-fix form: a detector blind to pageable H2D copies
         # would pass every assert below no matter how the arguments are staged.
         if (
-            _sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
+            cuda_sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
             is None
         ):
             self.skipTest("sync debug mode does not flag a pageable H2D copy here")
@@ -134,7 +120,7 @@ class TestDecodePreallocNoHostSync(CustomTestCase):
                 # Warm up outside the window: a first-time cudaMalloc / pinned
                 # block can synchronize on its own.
                 prealloc()
-                self.assertIsNone(_sync_error(prealloc))
+                self.assertIsNone(cuda_sync_error(prealloc))
 
 
 if __name__ == "__main__":
