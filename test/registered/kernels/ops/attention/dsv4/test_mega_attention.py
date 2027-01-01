@@ -611,7 +611,7 @@ class TestDSparkMegaAttention(CustomTestCase):
         )
         config.head_dim = head_dim
         with (
-            get_context().override_server_args(),
+            get_context().override_server_args(page_size=page_size),
             get_parallel().override(attn_tp_rank=0, attn_tp_group=None),
             patch(
                 "sglang.srt.models.deepseek_v4.deepseek_v2.DeepseekV2MoE",

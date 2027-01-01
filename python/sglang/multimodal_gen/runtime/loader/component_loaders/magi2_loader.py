@@ -2266,6 +2266,8 @@ def load_magi2_base_dit(
     config: Magi2BaseConfig,
     device: torch.device,
     ep_group: dist.ProcessGroup | None = None,
+    ring_group: dist.ProcessGroup | None = None,
+    sp_group: dist.ProcessGroup | None = None,
     pack_experts: bool = False,
     quant_tier: str | None = None,
     tier_spec: Magi2BaseTierSpec | None = None,
@@ -2361,7 +2363,9 @@ def load_magi2_base_dit(
     if resolved_tier is not None:
         resolved_tier.validate(quant_device, shard.ep_size, arch.moe_top_k)
     with torch.device("meta"):
-        model = Magi2BaseDiT(config, ep_group=ep_group)
+        model = Magi2BaseDiT(
+            config, ep_group=ep_group, ring_group=ring_group, sp_group=sp_group
+        )
     if offline is not None:
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
@@ -3209,6 +3213,14 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             )
         sp = get_sp_group()
         tp = server_args.tp_size
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if sp.ring_world_size > 1 and current_platform.is_npu():
+            raise ValueError(
+                "MAGI-2 base does not support ring_degree > 1 on Ascend NPU"
+            )
+        if tp > 1 and sp.ring_world_size > 1:
+            raise ValueError("MAGI-2 base cannot combine TP > 1 with ring_degree > 1")
         ep_group = get_tp_sp_group().device_group if tp > 1 else sp.ulysses_group
         if getattr(server_args.pipeline_config, "ep_size", None) not in (
             None,
@@ -3218,7 +3230,6 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
         tier = resolve_magi2_base_tier(envs.SGLANG_MAGI2_BASE_TIER)
         if tp > 1 and tier is not None:
             raise ValueError("MAGI-2 DiT TP currently supports BF16 only")
-        from sglang.multimodal_gen.runtime.platforms import current_platform
 
         layerwise = server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
         gptq = tier is not None and tier.expert_fmt == "gptq_int4"
@@ -3298,6 +3309,8 @@ class Magi2BaseDiTLoader(_Magi2WeightsLoader):
             component_path=component_model_path,
             config=server_args.pipeline_config.dit_config,
             ep_group=ep_group,
+            ring_group=sp.ring_group if sp.ring_world_size > 1 else None,
+            sp_group=sp.device_group if sp.ring_world_size > 1 else sp.ulysses_group,
             device=self.target_device(
                 not auto_gptq
                 and server_args.should_start_component_on_cpu(component_name)

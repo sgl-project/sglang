@@ -32,6 +32,7 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
+from sglang.srt.layers.attention.hip_flash_mla import hip_attention_needs_head_pad
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -72,7 +73,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
-from sglang.srt.models.deepseek_common.utils import _is_cuda
+from sglang.srt.models.deepseek_common.utils import _is_cuda, _is_hip
 from sglang.srt.models.deepseek_v4 import (
     DEEPSEEK_V4_STACKED_PARAMS_MAPPING,
     DeepseekV4CudaDecoderLayer,
@@ -576,7 +577,9 @@ class DSparkAttention(MqaAttentionBase):
         if self.use_mega_attention:
             mhc.run_deferred_attn_stats_fork()
 
-        local_q_heads = getattr(attn_backend, "supports_unpadded_dsv41_q", False)
+        local_q_heads = getattr(attn_backend, "supports_unpadded_dsv41_q", False) or (
+            _is_hip and not hip_attention_needs_head_pad()
+        )
         q_padded: Optional[torch.Tensor] = None
         q_out: Optional[torch.Tensor] = None
         if (
