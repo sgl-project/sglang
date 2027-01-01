@@ -1080,38 +1080,32 @@ def test_prefill_diagonal_uses_midpoint_gate_anchor(is_varlen: bool) -> None:
 
 
 @pytest.mark.parametrize("is_varlen", [False, True])
-def test_prefill_diagonal_unbounded_gate_strong_decay(is_varlen: bool) -> None:
-    """Spans beyond +/-126 on both sides of the anchor must not cancel to one."""
+def test_prefill_unbounded_gate_strong_decay(is_varlen: bool) -> None:
+    """Decay past +/-126 within a diagonal block must still forget old keys."""
     torch.manual_seed(0)
-    tokens, heads, key_dim = 16, 1, 32
-    q = torch.randn(1, tokens, heads, key_dim, device="cuda", dtype=torch.bfloat16)
+    tokens, heads, dim = 32, 1, 32
+    q = torch.randn(1, tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
-    cumulative_gate = -40.0 * torch.arange(tokens, device="cuda", dtype=torch.float32)
-    gate = cumulative_gate.view(1, tokens, 1, 1).expand_as(q).float()
-    beta = torch.ones(1, tokens, heads, device="cuda")
-    if is_varlen:
-        metadata = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
-        chunk_indices = torch.tensor([[0, 0]], device="cuda", dtype=torch.int32)
-    else:
-        metadata = torch.empty(0, device="cuda", dtype=torch.int32)
-        chunk_indices = torch.empty(0, 2, device="cuda", dtype=torch.int32)
-
-    aqk, _ = _intra_matrices_wide(
-        q,
-        k,
-        gate,
-        beta,
-        metadata,
-        chunk_indices,
-        1.0,
-        is_varlen=is_varlen,
+    v = torch.randn_like(q)
+    gate = torch.full((1, tokens, heads, dim), -40.0, device="cuda")
+    beta = torch.rand(1, tokens, heads, device="cuda")
+    state = torch.zeros(1, heads, dim, dim, device="cuda")
+    cu_seqlens = (
+        torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+        if is_varlen
+        else None
     )
 
-    qk = q[0, :, 0].float() @ k[0, :, 0].float().T
-    gate_delta = cumulative_gate[:, None] - cumulative_gate[None, :]
-    expected = torch.tril(qk * torch.exp2(gate_delta.clamp(max=0.0)))
-    torch.testing.assert_close(
-        aqk[0, :, 0, :tokens].float(), expected, atol=5e-2, rtol=5e-3
+    _compare_prefill(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state,
+        torch.zeros(1, device="cuda", dtype=torch.int32),
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_seqlens,
     )
 
 
