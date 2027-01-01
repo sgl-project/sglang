@@ -44,6 +44,20 @@ def fused_topk_npu(
     num_shared = topk_config.num_shared_topk_slots
     k_routed = topk_config.top_k - num_shared
 
+    # Keep the router dtype when the gate can consume it directly: the vendor
+    # op supports bf16/fp16/fp32 x and emits weights in x's dtype, which is
+    # also the dtype the MoE finalize consumes. Casting x to fp32 and weights
+    # back to fp32 costs two elementwise kernels per layer and changes nothing
+    # downstream (the runner casts weights to the hidden dtype anyway).
+    # A correction bias must match x's dtype, so keep the fp32 path when one
+    # exists to preserve its resolution.
+    if correction_bias is not None:
+        gate_input = router_logits.to(torch.float32)
+        gate_bias = correction_bias.to(torch.float32)
+    else:
+        gate_input = router_logits
+        gate_bias = None
+
     # sqrtsoftplus (DSV4 noaux_tc): top-k over (scores + bias); weights from
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
@@ -53,17 +67,12 @@ def fused_topk_npu(
             else 1.0
         )
         topk_weights, topk_ids, _ = moe_gating_top_k(
-            x=router_logits.to(torch.float32),
+            x=gate_input,
             k=k_routed,
-            bias=(
-                correction_bias.to(torch.float32)
-                if correction_bias is not None
-                else None
-            ),
+            bias=gate_bias,
             norm_type=2,
             routed_scaling_factor=float(routed_scaling_factor),
         )
-        topk_weights = topk_weights.to(torch.float32)
 
     # Fast path: simple top-k without grouped routing and bias. The op applies
     # softmax scoring, so it must not match other scoring functions (e.g.
@@ -82,7 +91,6 @@ def fused_topk_npu(
             from sgl_kernel_npu.operators.norm import l1_norm
 
             topk_weights = l1_norm(topk_weights)
-        topk_weights = topk_weights.to(torch.float32)
 
     # Support grouped top-k or correction bias or sigmoid or routed_scaling_factor
     elif (
@@ -91,13 +99,9 @@ def fused_topk_npu(
         or num_token_non_padded is not None
     ):
         topk_weights, topk_ids, _ = moe_gating_top_k(
-            x=router_logits.to(torch.float32),
+            x=gate_input,
             k=k_routed,
-            bias=(
-                correction_bias.to(torch.float32)
-                if correction_bias is not None
-                else None
-            ),
+            bias=gate_bias,
             # num_expert_group and topk_group in some topk_config without group is None, (not supported by this ops)
             k_group=topk_config.topk_group if use_grouped_topk else 1,
             group_count=topk_config.num_expert_group if use_grouped_topk else 1,
@@ -116,7 +120,6 @@ def fused_topk_npu(
             ),
             eps=float(1e-20),
         )
-        topk_weights = topk_weights.to(torch.float32)
 
     # torch native is not yet supported num_token_non_padded
     # Fallback to torch native implementation
