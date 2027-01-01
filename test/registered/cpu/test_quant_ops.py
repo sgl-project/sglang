@@ -62,25 +62,6 @@ def _reference_w8a8_int8_linear(
     return out.to(x.dtype)
 
 
-def _requantize_tensor_scale_int8(
-    weight: torch.Tensor, weight_scale: torch.Tensor, logical_widths: list[int]
-) -> tuple[torch.Tensor, torch.Tensor]:
-    max_w_scale = weight_scale.max()
-    int8_info = torch.iinfo(torch.int8)
-    requantized_weight = weight.clone()
-    start = 0
-    for idx, logical_width in enumerate(logical_widths):
-        end = start + logical_width
-        weight_dq = weight[start:end, :].float() * weight_scale[idx]
-        requantized_weight[start:end, :] = torch.clamp(
-            torch.round(weight_dq / max_w_scale),
-            int8_info.min,
-            int8_info.max,
-        ).to(torch.int8)
-        start = end
-    return requantized_weight, max_w_scale.expand(weight.size(0)).clone()
-
-
 class TestCPUFp8QuantOps(CustomTestCase):
     def setUp(self):
         torch.manual_seed(0)
@@ -348,15 +329,16 @@ class TestCPUInt8QuantOps(CustomTestCase):
         "Compressed-tensors W8A8 INT8 CPU path requires the Intel AMX backend.",
     )
     def test_compressed_tensors_w8a8_int8_cpu_tensor_scales(self):
+        """Fusing unequal projections must preserve each checkpoint scale."""
         x = torch.linspace(-0.7, 0.8, steps=3 * 64, dtype=torch.float32).reshape(3, 64)
         x = x.to(torch.bfloat16)
         weight = (torch.arange(64 * 64).reshape(64, 64) % 41 - 20).to(torch.int8)
         weight_scale = torch.tensor([0.01, 0.04], dtype=torch.float32)
+        # Rescaling to 0.04 would round every weight in the first row to zero.
+        x[0].fill_(1)
+        weight[0].fill_(1)
         bias = torch.linspace(-0.05, 0.05, steps=64, dtype=torch.float32)
-        logical_widths = [32, 32]
-        ref_weight, ref_weight_scale = _requantize_tensor_scale_int8(
-            weight, weight_scale, logical_widths
-        )
+        logical_widths = [48, 16]
         layer = SimpleNamespace(
             weight=torch.nn.Parameter(weight, requires_grad=False),
             weight_scale=torch.nn.Parameter(weight_scale, requires_grad=False),
@@ -368,7 +350,8 @@ class TestCPUInt8QuantOps(CustomTestCase):
         self.assertEqual(layer.weight_scale.numel(), weight.size(0))
 
         out = scheme.apply_weights(layer, x, bias)
-        ref = _reference_w8a8_int8_linear(x, ref_weight, ref_weight_scale, bias)
+        ref_scales = weight_scale.repeat_interleave(torch.tensor(logical_widths))
+        ref = _reference_w8a8_int8_linear(x, weight, ref_scales, bias)
 
         torch.testing.assert_close(out, ref, atol=0.16, rtol=0.06)
 
