@@ -36,7 +36,11 @@ def validate_config(num_experts: int, num_groups: int | None) -> None:
 
 
 def _tile_size() -> int:
-    return 16 if get_moe_a2a_backend().is_megamoe() else _DEFAULT_TILE_M
+    backend = get_moe_a2a_backend()
+    if backend.is_none():
+        # Each attention TP rank records the same routes before the count reduction.
+        return _DEFAULT_TILE_M * get_parallel().attn_tp_size
+    return 16 if backend.is_megamoe() else _DEFAULT_TILE_M
 
 
 def _load_gram(

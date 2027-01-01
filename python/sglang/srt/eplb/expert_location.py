@@ -17,7 +17,8 @@ from __future__ import annotations
 import json
 import logging
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, List, Optional
 
@@ -92,7 +93,7 @@ class ExpertLocationMetadata:
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
-    _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
+    _mega_gate_maps: dict = dc_field(default_factory=dict, init=False, repr=False)
 
     # -------------------------------- properties ------------------------------------
 

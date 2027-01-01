@@ -273,6 +273,9 @@ def _run_cutovers(rank, config, meta, recorder):
                         num_experts=4, ep_rank=rank, ep_size=2
                     )
                     row.add_(physical[layer, slots])
+        if step == 3:
+            # The new sample spans both layouts until the second chunk commits.
+            assert torch.equal(recorder.snapshot_logical_count(), history)
         if should_advance_eplb_counter(normal):
             manager.on_forward_pass_end()
         if step == 1:
@@ -307,6 +310,9 @@ def _run_cutovers(rank, config, meta, recorder):
 
 
 class TestCovarianceEPLB(CustomTestCase):
+    def setUp(self):
+        self.enterContext(_config(attn_dp_size=2))
+
     def _check_pass(self, batch, active):
         self.assertIs(should_record_forward_pass(batch), active)
         self.assertIs(should_advance_eplb_counter(batch), active)
@@ -363,13 +369,18 @@ class TestCovarianceEPLB(CustomTestCase):
             ring.append(torch.tensor([[16, 17, 0], [0, 0, 0]]))
             ring.append(torch.tensor([[0, 0, 1], [0, 0, 0]]))
         self.assertFalse(ring.get_all()[64:].any())
-        for backend, cost in (
-            (MoeA2ABackend.MEGAMOE, [2, 3, 0]),
-            (MoeA2ABackend.NONE, [2, 2, 0]),
+        for backend, tp, replicas, cost in (
+            (MoeA2ABackend.MEGAMOE, 8, 1, [2, 3, 0]),
+            (MoeA2ABackend.NONE, 1, 1, [2, 2, 0]),
+            (MoeA2ABackend.NONE, 8, 8, [2, 2, 0]),
         ):
-            with get_flags().moe.override(a2a_backend=backend):
+            with (
+                _config(tp_size=tp, ep_size=tp),
+                get_flags().moe.override(a2a_backend=backend),
+            ):
+                window = ring.get_all() * replicas
                 gram, threshold = covariance._load_gram(
-                    ring.get_all(), 2, 2, slice(None), covariance._tile_size()
+                    window, 2, 2, slice(None), covariance._tile_size()
                 )
             p = torch.tensor(cost)
             expected = torch.outer(p, p) / sum(cost)
