@@ -699,6 +699,28 @@ class TestMetaInfoFromSchedulerArrays(CustomTestCase):
 
 
 class TestTokenizerManagerLogprobs(CustomTestCase):
+    def test_streamed_frames_keep_their_reported_logprobs(self):
+        """Earlier streamed frames keep the cumulative logprob rows they reported."""
+        state = _make_state(return_logprob=True, top_logprobs_num=2, stream=True)
+        state.output_token_logprobs_val.append(-0.5)
+        state.output_token_logprobs_idx.append(7)
+        state.output_top_logprobs_val.append([-0.5, -1.5])
+        state.output_top_logprobs_idx.append([7, 8])
+        first = _add_logprob_meta_info(state)
+
+        state.output_token_logprobs_val.append(-1.0)
+        state.output_token_logprobs_idx.append(9)
+        state.output_top_logprobs_val.append([-1.0, -2.0])
+        state.output_top_logprobs_idx.append([9, 10])
+        second = _add_logprob_meta_info(state)
+
+        self.assertEqual(second["output_token_logprobs_length"], 2)
+        self.assertEqual(len(second["output_token_logprobs"]), 2)
+        self.assertEqual(len(second["output_top_logprobs"]), 2)
+        self.assertEqual(first["output_token_logprobs_length"], 1)
+        self.assertEqual(len(first["output_token_logprobs"]), 1)
+        self.assertEqual(len(first["output_top_logprobs"]), 1)
+
     def test_selector_columns_preserve_existing_and_optional_metadata(self):
         state = _make_state(return_logprob=True, top_logprobs_num=2)
         values = np.array([17], dtype=np.int32)
