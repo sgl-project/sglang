@@ -1278,6 +1278,8 @@ class Envs:
     # FlyDSL. Output can differ from FlyDSL by bf16 rounding.
     SGLANG_ROCM_GFX950_QSA_ATTN = EnvBool(False)
     SGLANG_USE_AITER_AG = EnvBool(True)
+    # gfx950 DSA prefill logits: aiter's Triton fp8_mqa_logits (Gluon on Triton >= 3.6), not FlyDSL
+    SGLANG_USE_GLUON_DSA_PREFILL_LOGITS = EnvBool(False)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
