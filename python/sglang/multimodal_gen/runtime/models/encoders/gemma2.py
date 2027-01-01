@@ -46,6 +46,17 @@ from sglang.multimodal_gen.runtime.models.encoders.base import (
 logger = logging.getLogger(__name__)
 
 
+def _causal_attention_mask(
+    seq_len: int, sliding_window: int | None, device: torch.device
+) -> torch.Tensor:
+    idx = torch.arange(seq_len, device=device)
+    causal = idx[None, :] <= idx[:, None]
+    if sliding_window is None:
+        return causal
+    # Match HF: query i attends to keys j with i - j < sliding_window.
+    return causal & (idx[None, :] > idx[:, None] - sliding_window)
+
+
 class Gemma2RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -144,10 +155,10 @@ class Gemma2Attention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
-        # Gemma2 interleaves global (even layers) and sliding-window (odd layers)
+        # Gemma2 interleaves sliding-window (even layers) and global (odd layers)
         # attention. This pattern reduces memory for long sequences while
         # maintaining global context every other layer.
-        self.is_sliding = (layer_id % 2) == 1
+        self.is_sliding = (layer_id % 2) == 0
         if self.is_sliding:
             self.sliding_window = arch.sliding_window
         else:
@@ -166,6 +177,8 @@ class Gemma2Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        *,
+        precomputed_attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -181,22 +194,20 @@ class Gemma2Attention(nn.Module):
         key = k.transpose(1, 2)
         value = v.transpose(1, 2)
 
-        attn_mask = torch.tril(
-            torch.ones(
-                (seq_len, seq_len), device=hidden_states.device, dtype=torch.bool
+        if precomputed_attn_mask is not None:
+            attn_mask = precomputed_attn_mask
+        else:
+            attn_mask = _causal_attention_mask(
+                seq_len,
+                self.sliding_window if self.is_sliding else None,
+                hidden_states.device,
             )
-        )
-        if self.is_sliding and self.sliding_window is not None:
-            idx = torch.arange(seq_len, device=hidden_states.device)
-            dist = idx[None, :] - idx[:, None]
-            too_far = dist > self.sliding_window
-            attn_mask = attn_mask.masked_fill(too_far, False)
-
-        if attention_mask is not None:
-            attn_mask = attn_mask[None, None, :, :].expand(
-                batch_size, 1, seq_len, seq_len
-            )
-            attn_mask = attn_mask & attention_mask.to(torch.bool)[:, None, None, :]
+            if attention_mask is not None:
+                attn_mask = attn_mask[None, None, :, :].expand(
+                    batch_size, 1, seq_len, seq_len
+                )
+                padded_keys = attention_mask.to(torch.bool)[:, None, None, :]
+                attn_mask = attn_mask & padded_keys
 
         attn_kwargs = {
             "attn_mask": attn_mask,
@@ -267,10 +278,17 @@ class Gemma2DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        *,
+        precomputed_attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(positions, hidden_states, attention_mask)
+        hidden_states = self.self_attn(
+            positions,
+            hidden_states,
+            attention_mask,
+            precomputed_attn_mask=precomputed_attn_mask,
+        )
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = residual + hidden_states
 
@@ -324,6 +342,34 @@ class Gemma2Model(
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids) * self.embed_scale
 
+    def _build_attention_masks(
+        self, attention_mask: torch.Tensor | None, embeds: torch.Tensor
+    ) -> dict[int | None, torch.Tensor]:
+        batch_size, seq_len, _ = embeds.shape
+        padded_keys = (
+            None
+            if attention_mask is None
+            else attention_mask.to(torch.bool)[:, None, None, :]
+        )
+
+        def finalize(mask: torch.Tensor) -> torch.Tensor:
+            if padded_keys is None:
+                return mask
+            return (
+                mask[None, None].expand(batch_size, 1, seq_len, seq_len) & padded_keys
+            )
+
+        # Key None is full causal attention; sliding layers look up their window.
+        masks = {None: finalize(_causal_attention_mask(seq_len, None, embeds.device))}
+        for layer in self.layers:
+            attn = layer.self_attn
+            window = attn.sliding_window if attn.is_sliding else None
+            if window is not None and window not in masks:
+                masks[window] = finalize(
+                    _causal_attention_mask(seq_len, window, embeds.device)
+                )
+        return masks
+
     def forward(
         self,
         input_ids: torch.Tensor | None = None,
@@ -355,12 +401,21 @@ class Gemma2Model(
             ).unsqueeze(0)
 
         all_hidden_states: tuple[Any, ...] | None = () if output_hidden_states else None
+        attention_masks = self._build_attention_masks(attention_mask, hidden_states)
 
         for layer in self.layers:
             if all_hidden_states is not None:
                 all_hidden_states += (hidden_states,)
 
-            hidden_states = layer(position_ids, hidden_states, attention_mask)
+            attn = layer.self_attn
+            hidden_states = layer(
+                position_ids,
+                hidden_states,
+                attention_mask,
+                precomputed_attn_mask=attention_masks[
+                    attn.sliding_window if attn.is_sliding else None
+                ],
+            )
 
         hidden_states = self.norm(hidden_states)
 
