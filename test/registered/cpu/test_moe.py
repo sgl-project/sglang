@@ -141,6 +141,23 @@ def make_mxfp4_weights(e, out_dim, in_dim, dtype, with_bias=False):
 
 
 class TestFusedExperts:
+    @pytest.mark.parametrize("block_size", [[0, 128], [-1, 128], [128, 0], [128, -1]])
+    def test_fp8_invalid_block_size(self, block_size):
+        m, n, k, e = 2, 128, 128, 4
+        weights, ids = make_routing(m, e, 2, dtype)
+        with pytest.raises(RuntimeError, match="block_size_[NK] must be positive"):
+            run_fused_experts(
+                torch.zeros(m, k, dtype=dtype),
+                torch.zeros(e, 2 * n, k, dtype=torch.float8_e4m3fn),
+                torch.zeros(e, k, n, dtype=torch.float8_e4m3fn),
+                weights,
+                ids,
+                quant=CPUQuantMethod.FP8_W8A16,
+                w1_scale=torch.ones(e, 2, 1),
+                w2_scale=torch.ones(e, 1, 1),
+                block_size=block_size,
+            )
+
     def test_unsupported_activation_is_rejected(self):
         m, n, k, e, topk = 2, 32, 32, 4, 2
         a = torch.randn((m, k), dtype=dtype) / 10
