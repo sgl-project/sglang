@@ -1599,13 +1599,12 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
     def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
-        # The kernel has only the clamped SwiGLU-OAI and takes top_k routed columns
-        # alone; its sums follow the batch's routing, so deterministic inference
-        # skips it.
+        # The kernel has no clamped SiLU (a clamp without an alpha) and takes top_k
+        # routed columns alone; its sums follow the batch's routing, so deterministic
+        # inference skips it.
         if (
             _arch != "gfx942"
-            or not self._w4a16_clamp_limit
-            or self._w4a16_alpha is None
+            or (self._w4a16_clamp_limit and self._w4a16_alpha is None)
             or cfg.num_fused_shared_experts
             or batch_invariant_or_deterministic()
         ):
@@ -1613,6 +1612,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
 
         assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
+        # Without a clamp _apply_triton_w4a16 runs plain SwiGLU and ignores alpha.
+        clamped = bool(self._w4a16_clamp_limit)
         experts = prepare(
             w13=self.w13_triton_weight.storage.data,
             s13=self.w13_precision_config.b_mx_scale.storage.data,
@@ -1624,10 +1625,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             hidden_size=2 * layer.w13_weight.shape[2],
             intermediate_size=self.intermediate_size,
             top_k=cfg.top_k,
-            alpha=self._w4a16_alpha,
-            limit=self._w4a16_clamp_limit,
+            alpha=self._w4a16_alpha if clamped else None,
+            limit=self._w4a16_clamp_limit if clamped else None,
         )
         if experts is not None:
+            # The kernel reads this table by address. Released weights come back with
+            # other bytes, and only the model's buffers are saved and restored.
+            layer.register_buffer(
+                "w4a16_activation_table", experts.act_table, persistent=False
+            )
             logger.info_once(
                 "Quark MXFP4 W4A16 on gfx942: batches of up to "
                 f"{_W4A16_EXPERTS_GFX942_MAX_ROWS} rows run in "
