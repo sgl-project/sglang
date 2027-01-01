@@ -190,6 +190,8 @@ def _mqa_logits_row_chunks(
 
 
 class IndexerKPool(MultiPlatformOp):
+    # Read by the ROCm MLA forward for either indexer class; only Indexer has one.
+    rocm_nope_prologue = None
     # gfx942: the prefill logits inputs FlyDSL is built for at load; None: Triton
     _flydsl_logits_inputs: Optional[FlyDSLLogitsInputs] = None
 

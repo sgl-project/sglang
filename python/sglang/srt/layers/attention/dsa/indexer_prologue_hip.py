@@ -63,6 +63,8 @@ class RocmNoPEPrologue:
         self.fp4_index_k = fp4_index_k
         self.allow_draft_extend_v2 = allow_draft_extend_v2
         self.lora_enabled = lora_enabled
+        # wq_b's output from the merged [q_b | wq_b] GEMM; the next forward takes it
+        self.front_query: Optional[torch.Tensor] = None
 
     def merge_k_gate(self, indexer) -> None:
         self.k_gate_weight = None
@@ -108,6 +110,7 @@ class RocmNoPEPrologue:
         act_quant,
         mla_rows: Optional[Fp8DsMlaRows] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        front_query, self.front_query = self.front_query, None
         fuse_k_norm = self.mono_k_norm and dsa_indexer_hip.fuse_index_k_norm(
             indexer, forward_batch
         )
@@ -128,7 +131,7 @@ class RocmNoPEPrologue:
                 key, gate = indexer.wk.quant_method.apply(layer, x).split(
                     [indexer.head_dim, indexer.n_heads], dim=-1
                 )
-            query = indexer.wq_b(q_lora)[0]
+            query = front_query if front_query is not None else indexer.wq_b(q_lora)[0]
         if self._fp4_front_static_ok is None:
             self._fp4_front_static_ok = dsa_indexer_hip.fp4_index_front_static_ok(
                 indexer

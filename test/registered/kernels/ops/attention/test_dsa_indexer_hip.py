@@ -458,6 +458,66 @@ class TestFp4IndexKHip(CustomTestCase):
         for row in out.cpu().tolist():
             self.assertEqual(set(row), expected_set)
 
+    def _assert_fused_front_reads(self, query, gate, scale, ref, ref_w):
+        """The fused k_norm + store + query pack reads the same strided query."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
+        kn = dsa_indexer_hip.Fp32LayerNormHip(HEAD_DIM).cuda()
+        tokens = query.shape[0]
+        got, got_w = fp4_index_hip.indexer_fp4_front_prenorm(
+            key=torch.randn(tokens, HEAD_DIM, dtype=torch.bfloat16, device="cuda"),
+            norm_weight=kn.weight,
+            norm_bias=kn.bias,
+            norm_eps=kn.variance_epsilon,
+            k_payload=torch.zeros((2, 4096), dtype=torch.uint8, device="cuda"),
+            k_scale=torch.zeros((2, 256), dtype=torch.uint8, device="cuda"),
+            loc=torch.arange(1, tokens + 1, device="cuda"),
+            query=query,
+            gate=gate,
+            softmax_scale=scale,
+        )
+        self.assertTrue(torch.equal(got.payload, ref.payload))
+        self.assertTrue(torch.equal(got.scale, ref.scale))
+        self.assertTrue(torch.equal(got_w, ref_w))
+
+    def test_fp4_strided_and_zero_stride_query_match_contiguous(self):
+        """wq_b's columns of the merged [q_b | wq_b] output are a row-strided query."""
+        from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
+        scale = 128**-0.5
+        queries = [
+            torch.randn(t, 22528, dtype=torch.bfloat16, device="cuda")[:, 18432:].view(
+                -1, 32, 128
+            )
+            for t in (1, 8, 24)
+        ]
+        # One backing row broadcast to 8 tokens must not read out of bounds.
+        queries.append(
+            torch.randn(1, 32, 128, dtype=torch.bfloat16, device="cuda").expand(
+                8, 32, 128
+            )
+        )
+        for query in queries:
+            with self.subTest(tokens=query.shape[0], stride=query.stride(0)):
+                # The gate is likewise a column slice, of [wk | weights_proj]'s output.
+                gate = torch.randn(
+                    query.shape[0], 160, dtype=torch.bfloat16, device="cuda"
+                )[:, 128:]
+                got, got_w = fp4_index_hip.indexer_q_fp4_head_gate(query, gate, scale)
+                ref, _ = fp4_index_hip.indexer_q_fp4_head_gate(
+                    query.clone(memory_format=torch.contiguous_format), gate, scale
+                )
+                self.assertTrue(torch.equal(got.payload, ref.payload))
+                self.assertTrue(torch.equal(got.scale, ref.scale))
+                ref_w = (gate.float() * 32**-0.5).bfloat16().float() * scale
+                torch.testing.assert_close(got_w, ref_w.unsqueeze(-1))
+                self._assert_fused_front_reads(query, gate, scale, ref, got_w)
+        empty = torch.empty((0, 32, 256), dtype=torch.bfloat16, device="cuda")
+        got, got_w = fp4_index_hip.indexer_q_fp4_head_gate(
+            empty[..., :128], empty.new_empty(0, 32), scale
+        )
+        self.assertEqual((got.payload.shape[0], got_w.shape[0]), (0, 0))
+
 
 class TestDsaDecodeFusionsGfx950(CustomTestCase):
     """Parity and edge-case contracts for gfx950 DSA decode kernels."""

@@ -35,6 +35,7 @@ from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
     is_mla_dcp_lse_base_on_e,
 )
+from sglang.srt.layers.dcp.merged_q_proj import merged_q_proj_weight
 from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
@@ -970,7 +971,27 @@ class DeepseekMLARocmForwardMixin:
             else:
                 k_nope_2d = k_nope
                 k_nope = k_nope.unsqueeze(1)
-                if q_replicate_active:
+                run_indexer = q_lora is not None and self.should_run_indexer(
+                    prev_topk_indices
+                )
+                merged_q_wq = (
+                    merged_q_proj_weight(
+                        attn=self,
+                        q_lora=q,
+                        x=hidden_states,
+                        forward_batch=forward_batch,
+                    )
+                    if q_replicate_active and run_indexer
+                    else None
+                )
+                if merged_q_wq is not None:
+                    merged_out = a16w16_linear(q, merged_q_wq)
+                    n_qb = self.q_b_proj_qrep_weight.shape[0]
+                    q = merged_out[:, :n_qb].unflatten(
+                        -1, (self.num_local_heads * self.dcp_size, self.qk_head_dim)
+                    )
+                    self.indexer.rocm_nope_prologue.front_query = merged_out[:, n_qb:]
+                elif q_replicate_active:
                     q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
                         -1,
                         self.num_local_heads * self.dcp_size,
@@ -981,7 +1002,7 @@ class DeepseekMLARocmForwardMixin:
                 pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
 
                 if q_lora is not None:
-                    if self.should_run_indexer(prev_topk_indices):
+                    if run_indexer:
                         mla_rows = _indexer_front_mla_rows(
                             self,
                             forward_batch,
@@ -989,14 +1010,18 @@ class DeepseekMLARocmForwardMixin:
                             latent_cache,
                             pack_q8_for_asm,
                         )
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
-                            **({} if mla_rows is None else {"mla_rows": mla_rows}),
-                        )
+                        try:
+                            topk_indices = self.indexer(
+                                x=hidden_states,
+                                q_lora=q_lora,
+                                positions=positions,
+                                forward_batch=forward_batch,
+                                layer_id=self.layer_id,
+                                **({} if mla_rows is None else {"mla_rows": mla_rows}),
+                            )
+                        finally:
+                            if merged_q_wq is not None:
+                                self.indexer.rocm_nope_prologue.front_query = None
                     else:
                         topk_indices = maybe_capture_indexer_topk(
                             self.layer_id, prev_topk_indices
@@ -1584,6 +1609,14 @@ class DeepseekMLARocmForwardMixin:
         projected = attn_output.new_empty(
             attn_output.shape[0], attn_output.shape[1], self.v_head_dim
         )
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+        if (
+            _use_aiter_gfx95
+            and not is_in_tc_piecewise_cuda_graph()
+            and _vab.covered(attn_output, self.w_vc_qrep)
+        ):
+            return _vab.mla_v_absorb(attn_output, self.w_vc_qrep, projected)
         a16w16_bmm(
             attn_output.transpose(0, 1), self.w_vc_qrep, out=projected.transpose(0, 1)
         )

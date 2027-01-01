@@ -1,5 +1,8 @@
 """ROCm tests for the decode-sized MLA v absorb."""
 
+from types import SimpleNamespace
+from unittest import mock
+
 import pytest
 import torch
 
@@ -34,6 +37,31 @@ def test_matches_bmm(layout, tokens):
     out = torch.empty(tokens, _H, _N, device="cuda", dtype=torch.bfloat16)
     mla_v_absorb.mla_v_absorb(x, w_vc, out)
 
+    ref = torch.bmm(x.float().transpose(0, 1), w_vc.float()).transpose(0, 1)
+    torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("tokens", [8, 64, 65])
+def test_dcp_replicated_v_projection(tokens):
+    """The full-head projection before the DCP merge: past MAX_TOKENS it is the bmm."""
+    from sglang.srt.models.deepseek_common.attention_forward_methods import (
+        forward_mla_rocm,
+    )
+
+    torch.manual_seed(0)
+    w_vc = torch.randn(96, _K, _N, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(tokens, 96, _K, device="cuda", dtype=torch.bfloat16)
+    attn = SimpleNamespace(w_vc_qrep=w_vc, v_head_dim=_N)
+    with (
+        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True),
+        mock.patch.object(
+            mla_v_absorb, "mla_v_absorb", side_effect=mla_v_absorb.mla_v_absorb
+        ) as kernel,
+    ):
+        out = forward_mla_rocm.DeepseekMLARocmForwardMixin._dcp_project_partials(
+            attn, x
+        )
+    assert kernel.called == (tokens <= mla_v_absorb.MAX_TOKENS)
     ref = torch.bmm(x.float().transpose(0, 1), w_vc.float()).transpose(0, 1)
     torch.testing.assert_close(out.float(), ref, rtol=1e-2, atol=5e-2)
 

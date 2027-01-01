@@ -107,28 +107,30 @@ def _pack_q_fp4_head_gate_block(
     GATE_SCALE: tl.constexpr,
     SOFTMAX_SCALE: tl.constexpr,
     HB: tl.constexpr,
+    Q_STRIDE: tl.constexpr,
 ):
     # HB of a token's heads, as quantize_fp4_indexer_row quantizes each of them; the
     # scale tile spans 64 heads and AITER reads the unused slots, which get 0
     h = g * HB + tl.arange(0, HB)
+    t64 = t.to(tl.int64)
     values = tl.load(
-        Q + (t * HEADS + h)[:, None] * 128 + tl.arange(0, 128)[None, :],
+        Q + t64 * Q_STRIDE + h[:, None] * 128 + tl.arange(0, 128)[None, :],
     ).to(tl.float32)
     packed, exp = _pack_fp4_groups(values, HB)
     tl.store(
-        QP + (t * HEADS + h)[:, None] * 64 + tl.arange(0, 64)[None, :],
+        QP + (t64 * HEADS + h)[:, None] * 64 + tl.arange(0, 64)[None, :],
         packed,
     )
     chunks = tl.arange(0, 4)
     tl.store(
-        QS + t * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16)[:, None],
+        QS + t64 * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16)[:, None],
         exp.to(tl.uint8),
     )
     # Real-head programs also zero the unused 16-head scale tiles so no padding-only
     # programs are launched.
     if HEADS == 32:
         tl.store(
-            QS + t * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16 + 2)[:, None],
+            QS + t64 * 256 + chunks[None, :] * 64 + (h % 16 * 4 + h // 16 + 2)[:, None],
             tl.zeros((HB, 4), dtype=tl.uint8),
         )
     elif HEADS < 64:
@@ -137,15 +139,15 @@ def _pack_q_fp4_head_gate_block(
             for pad_tile in tl.static_range(HEADS // 16, 4):
                 tl.store(
                     QS
-                    + t * 256
+                    + t64 * 256
                     + chunks[None, :] * 64
                     + (pad_h * 4 + pad_tile)[:, None],
                     tl.zeros((HB, 4), dtype=tl.uint8),
                 )
     # the FP8 path's BF16 rounding point of the gate, without a query scale
-    gate = tl.load(G + t * GATE_STRIDE + h).to(tl.float32)
+    gate = tl.load(G + t64 * GATE_STRIDE + h).to(tl.float32)
     gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
-    tl.store(W + t * HEADS + h, (gate * SOFTMAX_SCALE).to(W.dtype.element_ty))
+    tl.store(W + t64 * HEADS + h, (gate * SOFTMAX_SCALE).to(W.dtype.element_ty))
 
 
 @triton.jit
@@ -176,6 +178,7 @@ def _q_fp4_head_gate_kernel(
     GATE_SCALE: tl.constexpr,
     SOFTMAX_SCALE: tl.constexpr,
     HB: tl.constexpr,
+    Q_STRIDE: tl.constexpr,
 ):
     _pack_q_fp4_head_gate_block(
         tl.program_id(0),
@@ -190,6 +193,7 @@ def _q_fp4_head_gate_kernel(
         GATE_SCALE,
         SOFTMAX_SCALE,
         HB,
+        Q_STRIDE,
     )
 
 
@@ -204,8 +208,10 @@ def indexer_q_fp4_head_gate(
     them but without a query scale (the kernels apply the group scales). The prefill kernel reads
     bf16 weights: pass softmax_scale 1 and apply it as its weight_scale."""
     assert query.is_cuda and query.dtype == torch.bfloat16
-    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
+    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM
     tokens, heads, _ = query.shape
+    # Only the token stride is free.
+    assert tokens == 0 or query.stride()[1:] == (HEAD_DIM, 1)
     assert heads % 16 == 0 and heads <= 64, (
         f"{heads} heads: AITER takes 16-head groups up to 64"
     )
@@ -228,6 +234,7 @@ def indexer_q_fp4_head_gate(
             heads**-0.5,
             softmax_scale,
             hb,
+            Q_STRIDE=query.stride(0),
         )
     return Fp4IndexQuery(payload, scale), weights
 
@@ -292,6 +299,7 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
     SOFTMAX_SCALE: tl.constexpr,
     HB: tl.constexpr,
     Q_GROUPS: tl.constexpr,
+    Q_STRIDE: tl.constexpr,
     K_DCP_RANK: tl.constexpr,
     K_DCP_WORLD_SIZE: tl.constexpr,
     MLA_DCP_RANK: tl.constexpr,
@@ -382,6 +390,7 @@ def _fp4_k_norm_store_and_q_head_gate_kernel(
         GATE_SCALE,
         SOFTMAX_SCALE,
         HB,
+        Q_STRIDE,
     )
 
 
@@ -437,7 +446,8 @@ def front_operands_covered(
         and k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,)
         and k_scale.shape[1:] == (SCALE_PAGE_BYTES,)
         and query.shape[-1] == HEAD_DIM
-        and query.is_contiguous()
+        # only the token stride is free: a merged [q_b | wq_b] GEMM hands over a row slice
+        and (query.shape[0] == 0 or query.stride()[1:] == (HEAD_DIM, 1))
         and gate.shape == query.shape[:2]
         and gate.stride(-1) == 1
     )
@@ -585,6 +595,7 @@ def indexer_fp4_front_prenorm(
             softmax_scale,
             hb,
             q_groups,
+            query.stride(0),
             k_dcp_rank,
             k_dcp_world_size,
             mla_dcp_rank,
