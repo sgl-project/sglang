@@ -320,7 +320,7 @@ class TestSamplingParamsNormalize(CustomTestCase):
 
         sp = SamplingParams(stop=["hello", "world!!"])
         sp.normalize(tokenizer=tokenizer)
-        self.assertEqual((sp.stop_strs, sp.stop_str_max_len), (["hello", "world!!"], 3))
+        self.assertEqual((sp.stop_strs, sp.stop_str_max_len), (["hello", "world!!"], 7))
 
     def test_stop_count_byte_length_and_nesting_limits(self):
         tokenizer = _tokenizer()
@@ -529,7 +529,7 @@ class TestSamplingParamsMsgspecStruct(CustomTestCase):
         self.assertIsInstance(rebuilt, SamplingParams)
         self.assertTrue(rebuilt.is_normalized)
         self.assertEqual(rebuilt.stop_strs, ["hello", "world"])
-        self.assertEqual(rebuilt.stop_str_max_len, 2)
+        self.assertEqual(rebuilt.stop_str_max_len, 5)
         self.assertEqual(rebuilt.stop_regex_strs, [r"[a-z]{3}"])
         self.assertEqual(rebuilt.stop_regex_max_len, 3)
         self.assertEqual(rebuilt.stop_token_ids, {1, 2})

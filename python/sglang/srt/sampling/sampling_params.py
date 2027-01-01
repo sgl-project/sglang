@@ -471,11 +471,12 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
 
             stop_str_max_len = 0
             for stop_str in self.stop_strs:
-                if tokenizer is not None:
-                    stop_str_ids = tokenizer.encode(stop_str, add_special_tokens=False)
-                    stop_str_max_len = max(stop_str_max_len, len(stop_str_ids))
-                else:
-                    stop_str_max_len = max(stop_str_max_len, len(stop_str))
+                # The model can emit the stop text with more, smaller tokens
+                # than tokenizer.encode() yields, so the encoded token count
+                # underestimates the token search window. Each token decodes
+                # to at least one byte, so the UTF-8 byte count is a safe
+                # bound.
+                stop_str_max_len = max(stop_str_max_len, len(stop_str.encode("utf-8")))
             self.stop_str_max_len = stop_str_max_len
 
         # Process stop regex strings
