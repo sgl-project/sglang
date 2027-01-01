@@ -369,6 +369,316 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+
+namespace qsa_blackwell {
+
+// Bit-exact flashinfer RMSNorm sum-of-squares layout (thread t < kHeadDim / 8
+// sequentially sums elements [8t, 8t+8), inactive lanes contribute 0, then
+// warp::reduce_sum) computed purely in registers via warp shuffles (zero
+// second global read and zero shared memory).
+template <int kHeadDim>
+SGL_DEVICE float exact_warp_ss(const float (&xf)[kHeadDim / device::kWarpThreads]) {
+  using namespace device;
+  const uint32_t lane = threadIdx.x & 31u;
+  float ss = 0.0f;
+  if constexpr (kHeadDim == 256) {
+    // kPerLane == 8: every lane already owns [8 * lane, 8 * lane + 8).
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ss += xf[i] * xf[i];
+    }
+  } else if constexpr (kHeadDim == 128) {
+    // kPerLane == 4: lane l < 16 gathers [8l, 8l+4) from 2l and [8l+4, 8l+8) from 2l+1.
+    const uint32_t even_src = (lane & 15u) << 1;
+    const uint32_t odd_src = even_src | 1u;
+    const float e0 = __shfl_sync(0xffffffffu, xf[0], even_src);
+    const float e1 = __shfl_sync(0xffffffffu, xf[1], even_src);
+    const float e2 = __shfl_sync(0xffffffffu, xf[2], even_src);
+    const float e3 = __shfl_sync(0xffffffffu, xf[3], even_src);
+    const float o0 = __shfl_sync(0xffffffffu, xf[0], odd_src);
+    const float o1 = __shfl_sync(0xffffffffu, xf[1], odd_src);
+    const float o2 = __shfl_sync(0xffffffffu, xf[2], odd_src);
+    const float o3 = __shfl_sync(0xffffffffu, xf[3], odd_src);
+    if (lane < 16u) {
+      ss = e0 * e0;
+      ss += e1 * e1;
+      ss += e2 * e2;
+      ss += e3 * e3;
+      ss += o0 * o0;
+      ss += o1 * o1;
+      ss += o2 * o2;
+      ss += o3 * o3;
+    }
+  } else {
+    static_assert(kHeadDim == 64);
+    // kPerLane == 2: lane l < 8 gathers 4 consecutive lanes [4l .. 4l+3].
+    const uint32_t base_src = (lane & 7u) << 2;
+    const float a0 = __shfl_sync(0xffffffffu, xf[0], base_src + 0u);
+    const float a1 = __shfl_sync(0xffffffffu, xf[1], base_src + 0u);
+    const float b0 = __shfl_sync(0xffffffffu, xf[0], base_src + 1u);
+    const float b1 = __shfl_sync(0xffffffffu, xf[1], base_src + 1u);
+    const float c0 = __shfl_sync(0xffffffffu, xf[0], base_src + 2u);
+    const float c1 = __shfl_sync(0xffffffffu, xf[1], base_src + 2u);
+    const float d0 = __shfl_sync(0xffffffffu, xf[0], base_src + 3u);
+    const float d1 = __shfl_sync(0xffffffffu, xf[1], base_src + 3u);
+    if (lane < 8u) {
+      ss = a0 * a0;
+      ss += a1 * a1;
+      ss += b0 * b0;
+      ss += b1 * b1;
+      ss += c0 * c0;
+      ss += c1 * c1;
+      ss += d0 * d0;
+      ss += d1 * d1;
+    }
+  }
+  return warp::reduce_sum(ss);
+}
+
+// Preload rounded cos/sin factors for this lane's kPerLane elements.
+template <typename T, int kHeadDim, bool kIsNeox>
+SGL_DEVICE void load_mrope_cos_sin(
+    const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ axis_map,
+    const int64_t* pos,
+    const int32_t rotary_dim,
+    float (&rc)[kHeadDim / device::kWarpThreads],
+    float (&rs)[kHeadDim / device::kWarpThreads]) {
+  constexpr int kPerLane = kHeadDim / device::kWarpThreads;
+  const uint32_t lane = threadIdx.x & 31u;
+  const int32_t half = rotary_dim >> 1;
+  if constexpr (kIsNeox) {
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+      if (d < rotary_dim) {
+        const int32_t p = (d < half) ? d : (d - half);
+        const float* row = cos_sin_cache + pos[axis_map[p]] * rotary_dim;
+        rc[i] = eager_round<T>(row[p]);
+        rs[i] = eager_round<T>(row[half + p]);
+      } else {
+        rc[i] = 0.0f;
+        rs[i] = 0.0f;
+      }
+    }
+  } else {
+    static_assert(kPerLane % 2 == 0);
+#pragma unroll
+    for (int i = 0; i < kPerLane; i += 2) {
+      const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+      if (d < rotary_dim) {
+        const int32_t p = d >> 1;
+        const float* row = cos_sin_cache + pos[axis_map[p]] * rotary_dim;
+        const float c = eager_round<T>(row[p]);
+        const float s = eager_round<T>(row[half + p]);
+        rc[i] = c;
+        rs[i] = s;
+        rc[i + 1] = c;
+        rs[i + 1] = s;
+      } else {
+        rc[i] = 0.0f;
+        rs[i] = 0.0f;
+        rc[i + 1] = 0.0f;
+        rs[i + 1] = 0.0f;
+      }
+    }
+  }
+}
+
+// Register-only MRoPE apply + storage cast (requires !kIsNeox || (half % kPerLane == 0)).
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox>
+SGL_DEVICE void apply_mrope_reg_and_store(
+    const float (&norm_val)[kHeadDim / device::kWarpThreads],
+    const float (&rc)[kHeadDim / device::kWarpThreads],
+    const float (&rs)[kHeadDim / device::kWarpThreads],
+    const int32_t rotary_dim,
+    TOut* __restrict__ out_row) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  using out_vec_t = AlignedVector<TOut, kPerLane>;
+  const uint32_t lane = threadIdx.x & 31u;
+  const int32_t half = rotary_dim >> 1;
+
+  out_vec_t ov;
+  if constexpr (kIsNeox) {
+    const uint32_t half_lanes = static_cast<uint32_t>(half / kPerLane);
+    const uint32_t partner_lane =
+        (lane < half_lanes) ? (lane + half_lanes) : ((lane < 2u * half_lanes) ? (lane - half_lanes) : lane);
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+      const float np = __shfl_sync(0xffffffffu, norm_val[i], partner_lane);
+      T o;
+      if (d < half) {
+        o = DTypeTrait<T>::from(eager_round<T>(norm_val[i] * rc[i]) - eager_round<T>(np * rs[i]));
+      } else if (d < rotary_dim) {
+        o = DTypeTrait<T>::from(eager_round<T>(norm_val[i] * rc[i]) + eager_round<T>(np * rs[i]));
+      } else {
+        o = DTypeTrait<T>::from(norm_val[i]);
+      }
+      ov[i] = qsa_storage_cast<TOut>(o);
+    }
+  } else {
+    static_assert(kPerLane % 2 == 0);
+#pragma unroll
+    for (int i = 0; i < kPerLane; i += 2) {
+      const int32_t d = static_cast<int32_t>(lane * kPerLane) + i;
+      if (d < rotary_dim) {
+        const float n0 = norm_val[i];
+        const float n1 = norm_val[i + 1];
+        const float c = rc[i];
+        const float s = rs[i];
+        const T o0 = DTypeTrait<T>::from(eager_round<T>(n0 * c) - eager_round<T>(n1 * s));
+        const T o1 = DTypeTrait<T>::from(eager_round<T>(n1 * c) + eager_round<T>(n0 * s));
+        ov[i] = qsa_storage_cast<TOut>(o0);
+        ov[i + 1] = qsa_storage_cast<TOut>(o1);
+      } else {
+        ov[i] = qsa_storage_cast<TOut>(DTypeTrait<T>::from(norm_val[i]));
+        ov[i + 1] = qsa_storage_cast<TOut>(DTypeTrait<T>::from(norm_val[i + 1]));
+      }
+    }
+  }
+  ov.store(out_row, lane);
+}
+
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL, int kWarps>
+__global__
+__launch_bounds__(kWarps * 32) void qsa_index_q_prep_reg_kernel(const QsaIndexQPrepParams __grid_constant__ params) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  using vec_t = AlignedVector<T, kPerLane>;
+  using out_vec_t = AlignedVector<TOut, kPerLane>;
+
+  const uint32_t token = blockIdx.x;
+  const uint32_t warp = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+
+  device::PDLWaitPrimary<kUsePDL>();
+
+  const int64_t qk_row = static_cast<int64_t>(token) * (params.num_q_heads + 1) * kHeadDim;
+  const int64_t loc = params.cache_loc[token];
+  int64_t pos[3];
+#pragma unroll
+  for (int a = 0; a < 3; ++a) {
+    const int64_t ax = a < params.num_axes ? a : 0;
+    pos[a] = params.positions[ax * params.positions_stride + token];
+  }
+
+  // Hoist Gemma norm weights and rounded cos/sin once per warp across all heads.
+  vec_t wv;
+  wv.load(static_cast<const T*>(params.weight), lane);
+  float wf[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    wf[i] = 1.0f + static_cast<float>(wv[i]);
+  }
+  float rc[kPerLane], rs[kPerLane];
+  load_mrope_cos_sin<T, kHeadDim, kIsNeox>(params.cos_sin_cache, params.axis_map, pos, params.rotary_dim, rc, rs);
+
+  for (int32_t h = static_cast<int32_t>(warp); h < params.q_heads_padded; h += kWarps) {
+    TOut* out_row =
+        static_cast<TOut*>(params.q_out) + (static_cast<int64_t>(token) * params.q_heads_padded + h) * kHeadDim;
+    if (h < params.num_q_heads) {
+      vec_t xv;
+      xv.load(static_cast<const T*>(params.qk) + qk_row + h * kHeadDim, lane);
+      float xf[kPerLane];
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        xf[i] = static_cast<float>(xv[i]);
+      }
+      const float ss = exact_warp_ss<kHeadDim>(xf);
+      const float nf = math::rsqrt(ss / kHeadDim + params.eps);
+      float norm_val[kPerLane];
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        norm_val[i] = static_cast<float>(DTypeTrait<T>::from(xf[i] * nf * wf[i]));
+      }
+      apply_mrope_reg_and_store<T, TOut, kHeadDim, kIsNeox>(norm_val, rc, rs, params.rotary_dim, out_row);
+    } else {
+      out_vec_t zv;
+      zv.fill(DTypeTrait<TOut>::from(0.0f));
+      zv.store(out_row, lane);
+    }
+  }
+
+  if (warp == 0) {
+    vec_t kv;
+    kv.load(static_cast<const T*>(params.qk) + qk_row + params.num_q_heads * kHeadDim, lane);
+    kv.store(static_cast<T*>(params.key_state_buffer) + loc * kHeadDim, lane);
+  }
+  if (warp == 1 && lane < 3u) {
+    params.rope_position_buffer[loc * 3 + lane] = pos[lane];
+  }
+
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+__global__
+__launch_bounds__(256) void qsa_index_k_compress_reg_kernel(const QsaIndexKCompressParams __grid_constant__ params) {
+  using namespace device;
+  constexpr int kPerLane = kHeadDim / kWarpThreads;
+  using vec_t = AlignedVector<T, kPerLane>;
+  const uint32_t warp = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t group = blockIdx.x * 8u + warp;
+  if (group >= static_cast<uint32_t>(params.num_groups)) {
+    return;
+  }
+
+  device::PDLWaitPrimary<kUsePDL>();
+
+  const int32_t* locs = params.group_locs + static_cast<int64_t>(group) * params.compress_ratio;
+  const int32_t loc0 = locs[0];
+
+  float acc[kPerLane];
+  for (int32_t r = 0; r < params.compress_ratio; ++r) {
+    vec_t v;
+    v.load(static_cast<const T*>(params.key_state_buffer) + static_cast<int64_t>(locs[r]) * kHeadDim, lane);
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const float f = static_cast<float>(v[i]);
+      acc[i] = (r == 0) ? f : acc[i] + f;
+    }
+  }
+  const float inv_ratio = 1.0f / static_cast<float>(params.compress_ratio);
+  float mf[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    mf[i] = static_cast<float>(DTypeTrait<T>::from(acc[i] * inv_ratio));
+  }
+
+  const float ss = exact_warp_ss<kHeadDim>(mf);
+  const float nf = math::rsqrt(ss / kHeadDim + params.eps);
+
+  vec_t wv;
+  wv.load(static_cast<const T*>(params.weight), lane);
+  float norm_val[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
+    norm_val[i] = static_cast<float>(DTypeTrait<T>::from(mf[i] * nf * (1.0f + static_cast<float>(wv[i]))));
+  }
+
+  int64_t pos[3];
+#pragma unroll
+  for (int a = 0; a < 3; ++a) {
+    pos[a] = params.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+  }
+  float rc[kPerLane], rs[kPerLane];
+  load_mrope_cos_sin<T, kHeadDim, kIsNeox>(params.cos_sin_cache, params.axis_map, pos, params.rotary_dim, rc, rs);
+
+  TOut* out_row =
+      static_cast<TOut*>(params.compressed_k_buffer) + static_cast<int64_t>(params.write_locs[group]) * kHeadDim;
+  apply_mrope_reg_and_store<T, TOut, kHeadDim, kIsNeox>(norm_val, rc, rs, params.rotary_dim, out_row);
+
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
+}  // namespace qsa_blackwell
+
+#endif  // SGL_ARCH_BLACKWELL_OR_GREATER
+
 /**
  * \brief Validate inputs and launch `qsa_index_q_prep_kernel` (one CTA per token).
  *
@@ -438,6 +748,21 @@ void qsa_index_q_prep(
       .rotary_dim = static_cast<int32_t>(rotary_dim),
       .eps = eps,
   };
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  constexpr int kPerLane = kHeadDim / device::kWarpThreads;
+  if (!kIsNeox || ((rotary_dim / 2) % kPerLane == 0)) {
+    if (q_heads_padded >= 8) {
+      LaunchKernel(static_cast<uint32_t>(num_tokens), 256, device.unwrap())
+          .enable_pdl(kUsePDL)(
+              qsa_blackwell::qsa_index_q_prep_reg_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL, 8>, params);
+    } else {
+      LaunchKernel(static_cast<uint32_t>(num_tokens), 128, device.unwrap())
+          .enable_pdl(kUsePDL)(
+              qsa_blackwell::qsa_index_q_prep_reg_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL, 4>, params);
+    }
+    return;
+  }
+#endif
   LaunchKernel(static_cast<uint32_t>(num_tokens), 128, device.unwrap())
       .enable_pdl(kUsePDL)(qsa_index_q_prep_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
 }
@@ -497,6 +822,15 @@ void qsa_index_k_compress(
       .num_groups = static_cast<int32_t>(num_groups),
       .eps = eps,
   };
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  constexpr int kPerLane = kHeadDim / device::kWarpThreads;
+  if (!kIsNeox || ((rotary_dim / 2) % kPerLane == 0)) {
+    LaunchKernel(static_cast<uint32_t>(div_ceil(num_groups, 8)), 256, device.unwrap())
+        .enable_pdl(kUsePDL)(
+            qsa_blackwell::qsa_index_k_compress_reg_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
+    return;
+  }
+#endif
   LaunchKernel(static_cast<uint32_t>(div_ceil(num_groups, 4)), 128, device.unwrap())
       .enable_pdl(kUsePDL)(qsa_index_k_compress_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
 }
