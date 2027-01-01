@@ -2369,6 +2369,28 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             f"{_PAGE_TREE_SPEC_BACKENDS}; got attention_backend="
             f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
         )
+    # The guard above reads the base backend; a split backend can still put tlx on verify.
+    reason = _tlx_tree_verify_reason(view, cfg.speculative_eagle_topk)
+    if reason is not None:
+        raise ValueError(reason)
+
+
+def _tlx_tree_verify_reason(view, topk: int) -> Optional[str]:
+    """Why target verify cannot run a branching EAGLE draft on tlx, or None. tlx verifies
+    through AITER, which takes speculative_eagle_topk > 1 only with page size 1, and tlx
+    needs page size 16, 64 or 128."""
+    if topk <= 1:
+        return None
+    prefill_backend, decode_backend = attention_backends_of(view)
+    mode = view.speculative_attention_mode
+    if (decode_backend if mode == "decode" else prefill_backend) != "tlx":
+        return None
+    return (
+        f"speculative_eagle_topk={topk} is not supported when target verify runs on the "
+        f"tlx attention backend, which verifies through AITER with page size 16, 64 or "
+        f"128; with speculative_attention_mode={mode!r} target verify runs on tlx. Use "
+        "--speculative-eagle-topk 1 or run target verify on another backend."
+    )
 
     _declare_speculative_max_running_requests(server_args, "_handle_eagle_family")
 
