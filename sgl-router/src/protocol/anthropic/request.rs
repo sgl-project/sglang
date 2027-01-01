@@ -70,11 +70,16 @@ pub fn to_chat(
         return Err("messages: at least one message is required".into());
     }
     let (merged, lifted) = merge_turns(turns, inline_system)?;
+    // Tools a system turn's `tool_addition` block loads, with where it named
+    // each, for the error if `tools` does not declare it.
+    let mut loaded: Vec<(String, String)> = Vec::new();
     // Lifted text joins the first system message, and later system turns are
     // placed where they are, as the engine's own Messages adapter
     // (`AnthropicServing`) places them; keep the two in step.
     for turn in lifted {
-        if let Some(s) = system_turn_text(turn)? {
+        let (text, additions) = system_turn(turn)?;
+        loaded.extend(additions);
+        if let Some(s) = text {
             system = Some(match system {
                 Some(acc) => acc + "\n" + &s,
                 None => s,
@@ -90,7 +95,9 @@ pub fn to_chat(
             "user" => convert_user(&turn.blocks, turn.at, &mut messages)?,
             "assistant" => convert_assistant(&turn.blocks, turn.at, &mut messages)?,
             _ => {
-                if let Some(s) = system_turn_text(turn)? {
+                let (text, additions) = system_turn(turn)?;
+                loaded.extend(additions);
+                if let Some(s) = text {
                     if inline_system {
                         messages.push(json!({"role": "system", "content": s}));
                     } else {
@@ -201,10 +208,29 @@ pub fn to_chat(
         chat.insert("response_format".into(), convert_format(format)?);
     }
 
-    let tools = match req.get("tools").filter(|v| !v.is_null()) {
+    let mut tools = match req.get("tools").filter(|v| !v.is_null()) {
         Some(t) => convert_tools(t)?,
         None => Vec::new(),
     };
+    // A `tool_addition` block loads a tool declared in `tools`, as the
+    // engine's own Messages adapter does. The chat conversion has no
+    // `tool_addition` block for a template to interpret, so loading is
+    // clearing `defer_loading` on the tool itself; a tool already offered
+    // is unchanged, and naming one twice loads it once.
+    for (name, at) in &loaded {
+        let Some(tool) = tools
+            .iter_mut()
+            .find(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name))
+        else {
+            return Err(format!(
+                "{at}: tool_addition references tool `{name}`, which is not \
+                 a custom tool in `tools`"
+            ));
+        };
+        if let Value::Object(tool) = tool {
+            tool.remove("defer_loading");
+        }
+    }
     if let Some(tc) = req.get("tool_choice").filter(|v| !v.is_null()) {
         let (choice, parallel) = convert_tool_choice(tc, &tools)?;
         if let Some(c) = choice {
@@ -265,12 +291,25 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
 
 /// `field` is where the text sits in the request, for error messages.
 fn system_text(system: Option<&Value>, field: impl Display) -> Result<Option<String>, String> {
+    Ok(system_blocks(system, field, false)?.0)
+}
+
+/// The text of a system value and the tools its `tool_addition` blocks load
+/// (name, and where the block sits, for error messages). Only a system turn
+/// in `messages` may carry one, as in the engine's own Messages adapter; the
+/// top-level `system` holds text only.
+fn system_blocks(
+    system: Option<&Value>,
+    field: impl Display,
+    additions: bool,
+) -> Result<(Option<String>, Vec<(String, String)>), String> {
+    let mut loaded = Vec::new();
     let text = match system {
-        None | Some(Value::Null) => return Ok(None),
+        None | Some(Value::Null) => return Ok((None, loaded)),
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(blocks)) => {
             let mut parts = Vec::new();
-            for b in blocks {
+            for (j, b) in blocks.iter().enumerate() {
                 match b.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(t) = b.get("text").and_then(Value::as_str) {
@@ -279,10 +318,17 @@ fn system_text(system: Option<&Value>, field: impl Display) -> Result<Option<Str
                             }
                         }
                     }
+                    Some("tool_addition") if additions => {
+                        loaded.push((
+                            added_tool_name(b, &format!("{field}.{j}"))?,
+                            format!("{field}.{j}"),
+                        ));
+                    }
                     other => {
                         return Err(format!(
-                            "{field}: block type `{}` is not supported; only text",
-                            other.unwrap_or("<missing>")
+                            "{field}: block type `{}` is not supported; only text{}",
+                            other.unwrap_or("<missing>"),
+                            if additions { " and tool_addition" } else { "" }
                         ))
                     }
                 }
@@ -295,14 +341,42 @@ fn system_text(system: Option<&Value>, field: impl Display) -> Result<Option<Str
             ))
         }
     };
-    Ok((!text.trim().is_empty()).then_some(text))
+    Ok(((!text.trim().is_empty()).then_some(text), loaded))
 }
 
-/// A system turn holds text only, as the top-level `system` does.
-fn system_turn_text(turn: Turn) -> Result<Option<String>, String> {
-    system_text(
+/// The tool a `tool_addition` block loads. Only the `tool_reference` form,
+/// naming a tool declared in `tools`, is supported; a definition by value
+/// (`tool_definition`) or an MCP reference is rejected, as this conversion
+/// declares no tools of its own.
+fn added_tool_name(block: &Value, at: &str) -> Result<String, String> {
+    let tool = block
+        .get("tool")
+        .filter(|t| t.is_object())
+        .ok_or_else(|| format!("{at}.tool: field required"))?;
+    match tool.get("type").and_then(Value::as_str) {
+        Some("tool_reference") => ["name", "tool_name"]
+            .iter()
+            .find_map(|k| {
+                tool.get(k)
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty())
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{at}.tool.name: field required")),
+        Some(other) => Err(format!(
+            "{at}: tool_addition with a `{other}` is not supported; declare \
+             the tool in `tools` with defer_loading and add it by tool_reference"
+        )),
+        None => Err(format!("{at}.tool.type: field required")),
+    }
+}
+
+/// A system turn holds text and `tool_addition` blocks.
+fn system_turn(turn: Turn) -> Result<(Option<String>, Vec<(String, String)>), String> {
+    system_blocks(
         Some(&Value::Array(turn.blocks)),
         format_args!("messages.{}.content", turn.at),
+        true,
     )
 }
 
@@ -543,6 +617,11 @@ fn convert_block(block: &Value, at: &str) -> Result<Option<Value>, String> {
         "image" => json!({"type": "image_url", "image_url": {"url": source_url(block, at)?}}),
         "search_result" => json!({"type": "text", "text": search_result_text(block)}),
         "thinking" | "redacted_thinking" => return Ok(None),
+        "tool_addition" => {
+            return Err(format!(
+                "messages.{at}: tool_addition blocks can only be in system messages"
+            ))
+        }
         "" => return Err(format!("messages.{at}.type: field required")),
         other => {
             return Err(format!(
@@ -1173,6 +1252,182 @@ mod tests {
                 "name": "f", "parameters": {"type": "object", "properties": {}}}})
         );
         assert_eq!(c["tool_choice"]["function"]["name"], "f");
+    }
+
+    /// Claude Code adding an MCP server mid-session: a system turn names a
+    /// tool declared in `tools` with `defer_loading`, which loads it.
+    #[test]
+    fn tool_addition_loads_a_deferred_tool() {
+        let c = chat(json!({"model": "m", "max_tokens": 8,
+        "tools": [
+            {"name": "list_files", "input_schema": {"type": "object"}},
+            {"name": "heavy_analysis", "input_schema": {"type": "object"},
+             "defer_loading": true},
+            {"name": "still_deferred", "input_schema": {"type": "object"},
+             "defer_loading": true},
+        ],
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "env"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "call heavy_analysis now"},
+            {"role": "system", "content": [
+                {"type": "text", "text": "<added>"},
+                {"type": "tool_addition",
+                 "tool": {"type": "tool_reference", "name": "heavy_analysis"},
+                 "cache_control": {"type": "ephemeral"}},
+            ]},
+        ]}));
+        let tools = c["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        // The referenced tool is loaded; the unreferenced one stays deferred.
+        assert!(tools[1].get("defer_loading").is_none(), "{}", tools[1]);
+        assert_eq!(tools[2]["defer_loading"], true);
+        // The text block beside it is kept, in place.
+        assert_eq!(
+            c["messages"].as_array().unwrap().last().unwrap()["content"],
+            "call heavy_analysis now\n\n<system><added></system>"
+        );
+    }
+
+    #[test]
+    fn tool_addition_variants() {
+        // `tool_name` alias, a tool already offered, a duplicate addition,
+        // and an addition in a system turn before the first user turn.
+        let c = chat(json!({"model": "m", "max_tokens": 8,
+        "tools": [
+            {"name": "offered", "input_schema": {"type": "object"}},
+            {"name": "deferred", "input_schema": {"type": "object"},
+             "defer_loading": true},
+        ],
+        "messages": [
+            {"role": "system", "content": [
+                {"type": "tool_addition",
+                 "tool": {"type": "tool_reference", "tool_name": "deferred"}},
+                {"type": "tool_addition",
+                 "tool": {"type": "tool_reference", "name": "offered"}},
+            ]},
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": [
+                {"type": "tool_addition",
+                 "tool": {"type": "tool_reference", "name": "deferred"}},
+            ]},
+        ]}));
+        for tool in c["tools"].as_array().unwrap() {
+            assert!(tool.get("defer_loading").is_none(), "{tool}");
+        }
+        // No text anywhere: no system message is invented for the additions.
+        assert_eq!(c["messages"], json!([{"role": "user", "content": "hi"}]));
+
+        // The same under `inline_system`: a textless addition adds no turn,
+        // and a final system turn is not a prefill.
+        let c = to_chat(
+            json!({"model": "m", "max_tokens": 8,
+            "tools": [{"name": "deferred", "input_schema": {"type": "object"},
+                       "defer_loading": true}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "system", "content": [
+                    {"type": "tool_addition",
+                     "tool": {"type": "tool_reference", "name": "deferred"}},
+                ]},
+            ]}),
+            false,
+            true,
+            false,
+        )
+        .unwrap()
+        .chat;
+        assert_eq!(
+            c["messages"],
+            json!([{"role": "user", "content": "hi"},
+                   {"role": "assistant", "content": "hello"}])
+        );
+        assert!(c.get("continue_final_message").is_none());
+        assert!(c["tools"][0].get("defer_loading").is_none());
+    }
+
+    #[test]
+    fn tool_addition_rejections() {
+        let tools = json!([{"name": "deferred", "input_schema": {"type": "object"},
+                            "defer_loading": true}]);
+        let addition = |tool: Value| {
+            json!({"model": "m", "max_tokens": 8, "tools": tools, "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [{"type": "tool_addition", "tool": tool}]},
+            ]})
+        };
+        for (req, needle) in [
+            // A reference `tools` does not declare.
+            (
+                addition(json!({"type": "tool_reference", "name": "missing"})),
+                "`missing`, which is not a custom tool in `tools`",
+            ),
+            // Forms other than a reference to a declared tool.
+            (
+                addition(json!({"type": "tool_definition",
+                                "definition": {"name": "x"}})),
+                "tool_addition with a `tool_definition` is not supported",
+            ),
+            (
+                addition(json!({"type": "mcp_tool_reference", "name": "x"})),
+                "tool_addition with a `mcp_tool_reference` is not supported",
+            ),
+            (
+                addition(json!({"type": "mcp_toolset_reference", "name": "x"})),
+                "tool_addition with a `mcp_toolset_reference` is not supported",
+            ),
+            (
+                addition(json!({"type": "tool_reference"})),
+                "messages.1.content.0.tool.name: field required",
+            ),
+            (
+                json!({"model": "m", "max_tokens": 8, "tools": tools, "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "system", "content": [{"type": "tool_addition"}]},
+                ]}),
+                "messages.1.content.0.tool: field required",
+            ),
+            // Only a system turn in `messages` may carry one.
+            (
+                json!({"model": "m", "max_tokens": 8, "tools": tools,
+                    "system": [{"type": "tool_addition",
+                                "tool": {"type": "tool_reference", "name": "deferred"}}],
+                    "messages": [{"role": "user", "content": "hi"}]}),
+                "system: block type `tool_addition` is not supported; only text",
+            ),
+            (
+                json!({"model": "m", "max_tokens": 8, "tools": tools, "messages": [
+                    {"role": "user", "content": [
+                        {"type": "tool_addition",
+                         "tool": {"type": "tool_reference", "name": "deferred"}}]},
+                ]}),
+                "tool_addition blocks can only be in system messages",
+            ),
+            (
+                json!({"model": "m", "max_tokens": 8, "tools": tools, "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_addition",
+                         "tool": {"type": "tool_reference", "name": "deferred"}}]},
+                ]}),
+                "`tool_addition` is not supported in an assistant turn",
+            ),
+            // Other block types in a system turn are still rejected.
+            (
+                json!({"model": "m", "max_tokens": 8, "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "system", "content": [
+                        {"type": "image", "source": {"type": "url", "url": "u"}}]},
+                ]}),
+                "messages.1.content: block type `image` is not supported; only text \
+                 and tool_addition",
+            ),
+        ] {
+            let err = to_chat(req.clone(), false, false, false).expect_err(&req.to_string());
+            assert!(err.contains(needle), "{req}: {err}");
+        }
     }
 
     #[test]
