@@ -27,7 +27,13 @@ from sglang.kernels.ops.layernorm.norm import (
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_current_device_stream_fast, is_cpu, is_cuda, is_hip
+from sglang.srt.utils import (
+    get_current_device_stream_fast,
+    is_cpu,
+    is_cuda,
+    is_gfx1250_supported,
+    is_hip,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -379,6 +385,42 @@ def _fused_qk_gemma_rmsnorm_gate_kernel(
         tl.store(K_out_ptr + k_out_off, k_normed, mask=mask)
 
 
+# gfx1250: the q-row count (tokens x heads) from which a Gluon kernel taking 8
+# rows per CTA replaces the one above (24 heads: 256 tokens 3.5 -> 3.8 us, 384
+# tokens 4.2 -> 4.0 us, 16000 tokens 183 -> 57 us). Bitwise the same outputs.
+_QK_NORM_GATE_ROWS_MIN_Q_ROWS = 9216
+
+
+@lru_cache(maxsize=None)
+def _qk_norm_gate_rows_launcher():
+    if not (_is_hip and is_gfx1250_supported()):
+        return None
+    try:
+        from sglang.srt.layers.qk_norm_gate_rows import (
+            fused_qk_gemma_rmsnorm_gate_rows,
+        )
+    except ImportError:  # Triton without Gluon
+        return None
+    return fused_qk_gemma_rmsnorm_gate_rows
+
+
+def _use_qk_norm_gate_rows(qg_3d, k_3d, q_weight, k_weight) -> bool:
+    num_heads, num_kv_heads, head_dim = qg_3d.shape[1], k_3d.shape[1], k_3d.shape[2]
+    return (
+        qg_3d.shape[0] * num_heads >= _QK_NORM_GATE_ROWS_MIN_Q_ROWS
+        and _qk_norm_gate_rows_launcher() is not None
+        and head_dim == 256
+        and qg_3d.shape[2] == 2 * head_dim
+        and num_kv_heads <= num_heads
+        and qg_3d.dtype == torch.bfloat16
+        and k_3d.dtype == torch.bfloat16
+        and qg_3d.stride(2) == 1
+        and k_3d.stride(2) == 1
+        and q_weight.shape == k_weight.shape == (head_dim,)
+        and q_weight.stride(0) == k_weight.stride(0) == 1
+    )
+
+
 def fused_qk_gemma_rmsnorm_with_gate(
     q_gate: torch.Tensor,
     k: torch.Tensor,
@@ -403,6 +445,12 @@ def fused_qk_gemma_rmsnorm_with_gate(
     gate_out = torch.empty(q_rows, head_dim, dtype=q_gate.dtype, device=q_gate.device)
 
     if _is_hip and q_rows == 0:
+        return q_out, k_out, gate_out
+
+    if _use_qk_norm_gate_rows(qg_3d, k_3d, q_weight, k_weight):
+        _qk_norm_gate_rows_launcher()(
+            qg_3d, k_3d, q_out, k_out, gate_out, q_weight, k_weight, eps
+        )
         return q_out, k_out, gate_out
 
     BLOCK_HD = triton.next_power_of_2(head_dim)
