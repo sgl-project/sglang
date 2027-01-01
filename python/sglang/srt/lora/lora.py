@@ -530,6 +530,14 @@ class LoRAAdapter(nn.Module):
         # Models with non-gated MLP/shared-experts declare up_proj in
         # supported_lora_modules so they get their own buffer and wrapping.
 
+    def _fused_qkv_a_out_dims(self) -> tuple[int, int]:
+        cfg = self.base_hf_config
+        if hasattr(cfg, "get_text_config"):
+            cfg = cfg.get_text_config()
+        return (getattr(cfg, "q_lora_rank", None) or 0), (
+            cfg.kv_lora_rank + cfg.qk_rope_head_dim
+        )
+
     def normalize_fused_qkv_a_proj(
         self, weight_names: List[str], weights: Dict[str, torch.Tensor]
     ):
@@ -537,22 +545,44 @@ class LoRAAdapter(nn.Module):
         a single fused_qkv_a_proj_with_mqa entry (concat along dim 0 for
         both A and B), matching the DeepSeek MLA fused projection layout."""
         for weight_name in weight_names:
-            if "q_a_proj" not in weight_name:
-                continue
             if "fused_qkv_a_proj_with_mqa" in weight_name:
                 continue
+            if "q_a_proj" in weight_name:
+                q_a_name = weight_name
+                kv_a_name = weight_name.replace("q_a_proj", "kv_a_proj_with_mqa")
+            elif "kv_a_proj_with_mqa" in weight_name:
+                kv_a_name = weight_name
+                q_a_name = weight_name.replace("kv_a_proj_with_mqa", "q_a_proj")
+            else:
+                continue
+            if q_a_name not in weights and kv_a_name not in weights:
+                continue
 
-            q_a_name = weight_name
-            kv_a_name = weight_name.replace("q_a_proj", "kv_a_proj_with_mqa")
-            fused_name = weight_name.replace("q_a_proj", "fused_qkv_a_proj_with_mqa")
+            fused_name = q_a_name.replace("q_a_proj", "fused_qkv_a_proj_with_mqa")
+            q_a_weight = weights.get(q_a_name)
+            kv_a_weight = weights.get(kv_a_name)
+            if "lora_A" in weight_name:
+                # Both halves map hidden_size -> rank, so the missing one is
+                # zero rows of the same shape.
+                if q_a_weight is None:
+                    q_a_weight = torch.zeros_like(kv_a_weight)
+                if kv_a_weight is None:
+                    kv_a_weight = torch.zeros_like(q_a_weight)
+            else:
+                # B rows are the two halves' output dims, which differ: q_lora_rank
+                # versus kv_lora_rank + qk_rope_head_dim. An untargeted projection
+                # contributes zero rows of its own width.
+                if q_a_weight is None or kv_a_weight is None:
+                    q_out, kv_out = self._fused_qkv_a_out_dims()
+                    if q_a_weight is None:
+                        q_a_weight = kv_a_weight.new_zeros(
+                            (q_out, *kv_a_weight.shape[1:])
+                        )
+                    if kv_a_weight is None:
+                        kv_a_weight = q_a_weight.new_zeros(
+                            (kv_out, *q_a_weight.shape[1:])
+                        )
 
-            kv_a_weight = (
-                weights[kv_a_name]
-                if kv_a_name in weights
-                else torch.zeros_like(weights[q_a_name])
-            )
-
-            weights[fused_name] = torch.cat((weights[q_a_name], kv_a_weight), dim=0)
-            weights.pop(q_a_name)
-            if kv_a_name in weights:
-                weights.pop(kv_a_name)
+            weights[fused_name] = torch.cat((q_a_weight, kv_a_weight), dim=0)
+            weights.pop(q_a_name, None)
+            weights.pop(kv_a_name, None)
