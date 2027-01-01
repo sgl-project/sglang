@@ -8,49 +8,61 @@
 
 # ruff: noqa: E501,SIM102
 
+from typing import Mapping
+
 import torch
 import triton
 import triton.language as tl
 from packaging import version
 
-from sglang.kernels.arch import current_arch
-
-from .autotune import autotune_cache_kwargs, prune_oversized_tiles
+from .autotune import (
+    autotune_cache_kwargs,
+    pipelined_dot_shared_mem_bytes,
+    prune_oversized_tiles,
+)
 
 TRITON_22 = version.parse(triton.__version__) >= version.parse("2.2.0")
 
-_prune_chunk_scan_tiles = prune_oversized_tiles(
-    {
-        "BLOCK_SIZE_M": ("chunk_size",),
-        "BLOCK_SIZE_N": ("hdim",),
-        "BLOCK_SIZE_K": ("chunk_size",),
-    }
-)
 
+def _chunk_scan_shared_mem_bytes(
+    config: triton.Config, args: Mapping[str, object]
+) -> int:
+    # State dot and cb@x scan do not overlap; Triton 3.9 buffers (num_stages - 1)
+    # CB tiles and num_stages X tiles in the scan loop.
+    block_m = config.kwargs["BLOCK_SIZE_M"]
+    block_n = config.kwargs["BLOCK_SIZE_N"]
+    block_k = config.kwargs["BLOCK_SIZE_K"]
+    num_stages = config.num_stages
+    c_elem_bytes = args["C_ptr"].element_size()
+    states_elem_bytes = max(c_elem_bytes, args["states_ptr"].element_size())
+    initstates_ptr = args.get("initstates_ptr")
+    if isinstance(initstates_ptr, torch.Tensor):
+        states_elem_bytes = max(states_elem_bytes, initstates_ptr.element_size())
+    cb_elem_bytes = args["cb_ptr"].element_size()
+    x_elem_bytes = args["x_ptr"].element_size()
+    block_dstate = args["BLOCK_SIZE_DSTATE"]
 
-def _prune_chunk_scan_configs(configs, named_args, **kwargs):
-    configs = _prune_chunk_scan_tiles(configs, named_args, **kwargs)
-    cuda = current_arch().cuda
-    if cuda is None:
-        return configs
-
-    args = {**kwargs, **named_args}
-    cb_bytes = args["cb_ptr"].element_size()
-    x_bytes = args["x_ptr"].element_size()
-    limit = cuda.smem_per_block_optin
-
-    def fits(config):
-        tile = config.kwargs
-        stages = config.num_stages
-        # Triton 3.9 buffers one fewer CB tile than X in the scan loop.
-        # The earlier state dot can reuse the same shared memory.
-        scan_bytes = tile["BLOCK_SIZE_K"] * (
-            (stages - 1) * tile["BLOCK_SIZE_M"] * cb_bytes
-            + stages * tile["BLOCK_SIZE_N"] * x_bytes
+    if block_dstate <= 128:
+        state_bytes = (
+            max(block_m * c_elem_bytes, block_n * states_elem_bytes) * block_dstate
         )
-        return scan_bytes <= limit
-
-    return [config for config in configs if fits(config)] or configs
+    else:
+        state_bytes = pipelined_dot_shared_mem_bytes(
+            block_m,
+            block_n,
+            block_k,
+            c_elem_bytes,
+            num_stages,
+            elem_bytes_b=states_elem_bytes,
+        )
+    if num_stages <= 1:
+        scan_bytes = max(block_m * cb_elem_bytes, block_n * x_elem_bytes) * block_k
+    else:
+        scan_bytes = block_k * (
+            (num_stages - 1) * block_m * cb_elem_bytes
+            + num_stages * block_n * x_elem_bytes
+        )
+    return max(state_bytes, scan_bytes)
 
 
 @triton.autotune(
@@ -182,7 +194,16 @@ def _prune_chunk_scan_configs(configs, named_args, **kwargs):
         ),
     ],
     key=["chunk_size", "hdim", "dstate", "IS_CAUSAL"],
-    prune_configs_by={"early_config_prune": _prune_chunk_scan_configs},
+    prune_configs_by={
+        "early_config_prune": prune_oversized_tiles(
+            {
+                "BLOCK_SIZE_M": ("chunk_size",),
+                "BLOCK_SIZE_N": ("hdim",),
+                "BLOCK_SIZE_K": ("chunk_size",),
+            },
+            shared_mem_bytes=_chunk_scan_shared_mem_bytes,
+        )
+    },
     **autotune_cache_kwargs,
 )
 @triton.jit
