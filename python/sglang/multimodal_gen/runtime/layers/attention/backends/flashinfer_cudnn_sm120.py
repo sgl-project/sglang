@@ -190,15 +190,17 @@ def _get_varlen_metadata(
     entry = _PINNED_METADATA.get(key)
     if entry is not None:
         return entry
+    capturing = _is_stream_capturing()
+    pin = capturing or is_in_breakable_cuda_graph()
+    if pin and len(_PINNED_METADATA) >= _MAX_PINNED_METADATA:
+        raise RuntimeError("SM120 graph metadata cache is full")
     entry = _METADATA_CACHE.get(key)
     if entry is not None:
         _METADATA_CACHE.move_to_end(key)
-        if (_is_stream_capturing() or is_in_breakable_cuda_graph()) and len(
-            _PINNED_METADATA
-        ) < _MAX_PINNED_METADATA:
+        if pin:
             _PINNED_METADATA[key] = entry
         return entry
-    if _is_stream_capturing():
+    if capturing:
         raise RuntimeError(
             f"Uncached FlashInfer SM120 cuDNN varlen metadata for {seg_lens} during CUDA graph capture."
         )
@@ -215,7 +217,7 @@ def _get_varlen_metadata(
     _METADATA_CACHE[key] = entry
     while len(_METADATA_CACHE) > _MAX_CACHED_METADATA:
         _METADATA_CACHE.popitem(last=False)
-    if is_in_breakable_cuda_graph() and len(_PINNED_METADATA) < _MAX_PINNED_METADATA:
+    if pin:
         _PINNED_METADATA[key] = entry
     return entry
 

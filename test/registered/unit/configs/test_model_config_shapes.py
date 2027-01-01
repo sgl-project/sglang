@@ -47,6 +47,35 @@ class TestModelConfigShapes(CustomTestCase):
         model_config._derive_model_shapes()
         return model_config
 
+    def test_expanded_attention_depth_is_counted_once(self):
+        """A full-stack target needs one KV slot per step with either wrapper range."""
+        from sglang.srt.model_executor.model_runner_components.layer_setup import (
+            resolve_layer_indices,
+        )
+
+        for arch, counts, wrapper in (
+            ("IQuestLoopCoderForCausalLM", {}, SimpleNamespace()),
+            ("IQuestLoopCoderForCausalLM", {"loop_num": 2}, SimpleNamespace()),
+            (
+                "NanbeigeForCausalLM",
+                {"num_loops": 2},
+                SimpleNamespace(start_layer=0, end_layer=3),
+            ),
+            ("NanbeigeForSequenceClassification", {"num_loops": 2}, SimpleNamespace()),
+        ):
+            with self.subTest(arch=arch, counts=counts):
+                config = self._derive_shapes(
+                    _make_text_config(
+                        architectures=[arch], num_hidden_layers=3, **counts
+                    )
+                )
+                self.assertEqual(config.num_attention_layers, 6)
+                config.swa_attention_layer_ids = None
+                info = resolve_layer_indices(
+                    model=wrapper, model_config=config, is_draft_worker=False
+                )
+                self.assertEqual(info.num_effective_layers, 6)
+
     def test_external_model_requires_explicit_mla_opt_in(self):
         for use_mla in (False, None):
             with self.subTest(use_mla=use_mla):

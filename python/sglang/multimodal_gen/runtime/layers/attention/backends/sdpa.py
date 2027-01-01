@@ -568,8 +568,8 @@ def _use_cudnn_sdpa_for_shape(
     return head_dim == 64 and sq == 1024 and batch >= 4
 
 
-def _quality_allows_lossless() -> bool:
-    """Whether the current forward pass allows lossless fast paths (rejects exact).
+def _request_allows_quality(tier: str) -> bool:
+    """Whether the current forward pass allows a given quality tier.
 
     Reads ``forward_batch.sampling_params.quality`` when present (MiniMax-H3
     sets ``forward_batch`` without passing ``quality=`` to ``set_forward_context``),
@@ -581,8 +581,8 @@ def _quality_allows_lossless() -> bool:
     sampling_params = getattr(context.forward_batch, "sampling_params", None)
     req_quality = getattr(sampling_params, "quality", None)
     if req_quality is not None:
-        return quality_allows(req_quality, "lossless")
-    return quality_allows(context.quality, "lossless")
+        return quality_allows(req_quality, tier)
+    return quality_allows(context.quality, tier)
 
 
 def _build_sm100_flashinfer_cute_dsl_impl(
@@ -792,7 +792,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             or not envs.SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL
         ):
             return False
-        if not _quality_allows_lossless():
+        if not _request_allows_quality("lossless"):
             return False
         from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
             effective_routing_heads,
@@ -870,7 +870,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             return False
         if q_dtype != kv_dtype or (v_dtype is not None and v_dtype != q_dtype):
             return False
-        if not _quality_allows_lossless():
+        if not _request_allows_quality("high"):
             return False
         if check_failed_plans and self._flashinfer_failed_plans:
             plan_key = _flashinfer_plan_key(
@@ -944,7 +944,7 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             return False
         if q_dtype != kv_dtype or v_dtype != q_dtype:
             return False
-        if not _quality_allows_lossless():
+        if not _request_allows_quality("high"):
             return False
         if self._flashinfer_failed_plans:
             min_seg = min(seg_lens)

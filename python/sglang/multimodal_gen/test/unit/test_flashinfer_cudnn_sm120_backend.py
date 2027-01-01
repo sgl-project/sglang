@@ -119,11 +119,12 @@ class TestFlashInferCudnnSM120Guardrails(unittest.TestCase):
             dtype=q.dtype,
             device=device,
         )
-        with set_forward_context(0, None, quality="exact"):
-            self.assertFalse(impl._use_flashinfer_cudnn_sm120(q, q, q))
-            self.assertEqual(impl.pipeline_routing_decision(**shape), "cudnn")
+        for quality in ("exact", "lossless"):
+            with set_forward_context(0, None, quality=quality):
+                self.assertFalse(impl._use_flashinfer_cudnn_sm120(q, q, q))
+                self.assertEqual(impl.pipeline_routing_decision(**shape), "cudnn")
 
-        with set_forward_context(0, None, quality="lossless"):
+        with set_forward_context(0, None, quality="high"):
             self.assertTrue(impl._use_flashinfer_cudnn_sm120(q, q, q))
             self.assertEqual(
                 impl.pipeline_routing_decision(**shape), "flashinfer_cudnn_sm120"
@@ -207,7 +208,7 @@ class TestFlashInferCudnnSM120Cuda:
                 max_seqlen=max(n_pos, n_neg),
                 cu_seqlens_host=(0, n_pos, total),
             )
-            with set_forward_context(0, None, quality="lossless"):
+            with set_forward_context(0, None, quality="high"):
                 ref_out = impl.forward_varlen(q, k, v, **layout).clone()
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
@@ -232,7 +233,7 @@ class TestFlashInferCudnnSM120Cuda:
         # Interleaved eager call with a different shape must not corrupt captured graphs.
         q_e = torch.randn(1200, h, d, device=dev, dtype=torch.bfloat16)
         cu_e = torch.tensor([0, 620, 1200], device=dev, dtype=torch.int32)
-        with set_forward_context(0, None, quality="lossless"):
+        with set_forward_context(0, None, quality="high"):
             _ = impl.forward_varlen(
                 q_e,
                 q_e,
@@ -284,7 +285,7 @@ class TestFlashInferCudnnSM120Cuda:
         neg_txt = torch.randn(1, 8, 32, device=dev, dtype=torch.bfloat16)
         t = torch.tensor([500.0], device=dev)
 
-        with set_forward_context(0, None, quality="lossless"):
+        with set_forward_context(0, None, quality="high"):
             pos_cond = model.prepare_conditioning(pos_txt, None, 24, 24, torch.bfloat16)
             neg_cond = model.prepare_conditioning(neg_txt, None, 24, 24, torch.bfloat16)
             kwargs = dict(
@@ -326,7 +327,7 @@ class TestFlashInferCudnnSM120Cuda:
         neg_txt = torch.randn(1, 12, 32, device=dev, dtype=torch.bfloat16)
         t = torch.tensor([400.0], device=dev)
 
-        with set_forward_context(0, None, quality="lossless"):
+        with set_forward_context(0, None, quality="high"):
             pos_cond = model.prepare_conditioning(pos_txt, None, 24, 24, torch.bfloat16)
             neg_cond = model.prepare_conditioning(neg_txt, None, 24, 24, torch.bfloat16)
             paired = dict(
@@ -359,7 +360,7 @@ class TestFlashInferCudnnSM120Cuda:
         qkv = torch.randn(total, 3 * h, d, device=dev, dtype=torch.bfloat16)
         q, k, v = qkv.split(h, dim=1)
         cu = torch.tensor([0, used, total], device=dev, dtype=torch.int32)
-        with set_forward_context(0, None, quality="lossless"):
+        with set_forward_context(0, None, quality="high"):
             out = impl.forward_varlen(
                 q,
                 k,

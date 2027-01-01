@@ -16,6 +16,7 @@ import threading
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -48,6 +49,41 @@ class TestBadInputIsClientError(CustomTestCase):
     def _assert_client_error(self, data, modality):
         with self.assertRaises(ValueError):
             _StubProcessor._load_single_item(data, modality)
+
+    def test_image_only_processor_rejects_video_without_a_placeholder(self):
+        """A video request must not silently produce only the prompt tokens."""
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import PreTrainedTokenizerFast
+
+        from sglang.srt.multimodal.processors.step3_vl import Step3VLImageProcessor
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        reset_context()
+        self.addCleanup(reset_context)
+        args = ServerArgs(model_path="dummy", mm_process_config={})
+        publish(args, role="tokenizer")
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"<im_patch>": 0, "describe": 1}))
+        )
+        processor = Step3VLImageProcessor(
+            SimpleNamespace(), args, tokenizer, "default", skip_mm_pool=True
+        )
+        self.addCleanup(processor.shutdown)
+
+        def process(video_data):
+            return asyncio.run(
+                processor.process_mm_data_async(
+                    image_data=[],
+                    input_text="describe",
+                    request_obj=SimpleNamespace(video_data=video_data),
+                )
+            )
+
+        self.assertEqual(process(None).input_ids, [1])
+        with self.assertRaisesRegex(ValueError, "does not support video"):
+            process(["v.mp4"])
 
     def test_unfetchable_url_every_modality(self):
         # All three loaders fetch through get_mm_http_session(); HTTPError,

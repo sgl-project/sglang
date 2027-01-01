@@ -26,6 +26,7 @@ from sglang.srt.layers.quantization.expert_pack import (
     ExpertPackConfig,
     _clamped_swiglu,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_loader.deepseek4_gguf import (
     build_deepseek4_checkpoint_name_map,
     routed_expert_tensor,
@@ -170,6 +171,7 @@ class ExpertPackModelLoader(BaseModelLoader):
                 "expert_pack model_path must be the verified tokenizer/config directory"
             )
 
+    @mark_stage(Stage.WEIGHTS)
     def load_model(self, *, model_config, device_config) -> nn.Module:
         hf_config = model_config.hf_config
         model_kind, model_errors = validate_expert_pack_model_config(hf_config)

@@ -74,7 +74,9 @@ from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.attention.layer import LocalAttention
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -124,24 +126,23 @@ def _get_pair_cu_seqlens(
     cached = _PINNED_PAIR_CU_SEQLENS.get(key)
     if cached is not None:
         return cached
+    capturing = _is_cuda_stream_capturing(device)
+    pin = capturing or is_in_breakable_cuda_graph()
+    if pin and len(_PINNED_PAIR_CU_SEQLENS) >= _MAX_PINNED_PAIR_CU_SEQLENS:
+        return None
     cached = _PAIR_CU_SEQLENS_CACHE.get(key)
     if cached is not None:
         _PAIR_CU_SEQLENS_CACHE.move_to_end(key)
-        if (_is_cuda_stream_capturing(device) or is_in_breakable_cuda_graph()) and len(
-            _PINNED_PAIR_CU_SEQLENS
-        ) < _MAX_PINNED_PAIR_CU_SEQLENS:
+        if pin:
             _PINNED_PAIR_CU_SEQLENS[key] = cached
         return cached
-    if _is_cuda_stream_capturing(device):
+    if capturing:
         return None
     tensor = torch.tensor([0, n_pos, n_total], device=device, dtype=torch.int32)
     _PAIR_CU_SEQLENS_CACHE[key] = tensor
     while len(_PAIR_CU_SEQLENS_CACHE) > _MAX_PAIR_CU_SEQLENS_CACHE:
         _PAIR_CU_SEQLENS_CACHE.popitem(last=False)
-    if (
-        is_in_breakable_cuda_graph()
-        and len(_PINNED_PAIR_CU_SEQLENS) < _MAX_PINNED_PAIR_CU_SEQLENS
-    ):
+    if pin:
         _PINNED_PAIR_CU_SEQLENS[key] = tensor
     return tensor
 
@@ -471,11 +472,10 @@ class _Block(nn.Module):
         n_total = q4_pair.shape[1]
         n_neg = n_total - n_pos
         if (
-            type(self.attention) is LocalAttention
+            pair_cu_seqlens is not None
+            and type(self.attention) is LocalAttention
             and not self.attention._forward_pre_hooks
             and not self.attention._forward_hooks
-            and not nn.modules.module._global_forward_pre_hooks
-            and not nn.modules.module._global_forward_hooks
             and n_pos > 0
             and n_neg > 0
             and (
@@ -488,22 +488,15 @@ class _Block(nn.Module):
                 )
             )
         ):
-            if get_forward_context().attn_metadata is None:
-                cu_seqlens = (
-                    pair_cu_seqlens
-                    if pair_cu_seqlens is not None
-                    else _get_pair_cu_seqlens(q4_pair.device, n_pos, n_total)
-                )
-                if cu_seqlens is not None:
-                    v4_pair = v_pair.unflatten(-1, (self.heads, -1))
-                    return self.attention.attn_impl.forward_varlen(
-                        q4_pair[0].to(v4_pair.dtype),
-                        k4_pair[0].to(v4_pair.dtype),
-                        v4_pair[0],
-                        cu_seqlens=cu_seqlens,
-                        max_seqlen=max(n_pos, n_neg),
-                        cu_seqlens_host=(0, n_pos, n_total),
-                    ).reshape(1, n_total, -1)
+            v4_pair = v_pair.unflatten(-1, (self.heads, -1))
+            return self.attention.attn_impl.forward_varlen(
+                q4_pair[0].to(v4_pair.dtype),
+                k4_pair[0].to(v4_pair.dtype),
+                v4_pair[0],
+                cu_seqlens=pair_cu_seqlens,
+                max_seqlen=max(n_pos, n_neg),
+                cu_seqlens_host=(0, n_pos, n_total),
+            ).reshape(1, n_total, -1)
         out_pos = self._attend_heads(
             q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
         )
@@ -937,7 +930,19 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
                     torch.cat((rope[0], other.rope[0]), dim=1),
                     torch.cat((rope[1], other.rope[1]), dim=1),
                 )
-                pair_cu_seqlens = _get_pair_cu_seqlens(x.device, n_pos, n_pos + n_neg)
+                pair_cu_seqlens = None
+                context = get_forward_context_or_none()
+                if (
+                    defer_boundary
+                    and context is not None
+                    and context.attn_metadata is None
+                ):
+                    params = getattr(context.forward_batch, "sampling_params", None)
+                    quality = params.quality if params is not None else context.quality
+                    if quality == "high":
+                        pair_cu_seqlens = _get_pair_cu_seqlens(
+                            x.device, n_pos, n_pos + n_neg
+                        )
                 paired_state = None
                 for layer_index, layer in enumerate(self.layers):
                     if layer_index in skip_layers:
