@@ -36,9 +36,14 @@ async def generate_stream(request):
     # init the response
     response = await request.respond()
 
-    # result is an async generator
+    # Engine streaming returns cumulative text by default.
+    last_len = 0
     async for chunk in result:
-        await response.send(chunk["text"])
+        text = chunk["text"]
+        delta = text[last_len:]
+        last_len = len(text)
+        if delta:
+            await response.send(delta)
 
     await response.eof()
 
