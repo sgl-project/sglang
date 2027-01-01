@@ -1085,6 +1085,13 @@ def get_report_summary(
         "output cost ($/1M)",
         "cache hit rate",
     ]
+    if bench_args.enable_multi_batch:
+        headers.append("overall throughput (tok/s)")
+        summary += (
+            "Use overall throughput (input + output tokens per wall-clock second) "
+            "for multi-batch comparisons. Split rates, ITL and derived costs are "
+            "informational because requests can queue between batches.\n"
+        )
     if bench_args.disable_ignore_eos:
         headers += [
             "steady output throughput (tok/s)",
@@ -1120,6 +1127,8 @@ def get_report_summary(
             output_cost,
             cache_hit_rate,
         ]
+        if bench_args.enable_multi_batch:
+            row.append(f"{res.overall_throughput:.2f}")
         if bench_args.disable_ignore_eos:
             if res.steady_state_output_throughput is not None:
                 steady_tput = f"{res.steady_state_output_throughput:.2f}"
