@@ -488,7 +488,7 @@ return {
         {
           id: "platform",
           label: "Automatic",
-          flags: (s) => ["mi300x", "mi355x"].includes(s.hw) ? ["--attention-backend aiter"] : [],
+          flags: [],
           env: (s) => ["mi300x", "mi355x"].includes(s.hw) ? ["SGLANG_USE_AITER=1"] : [],
           recommended: true,
           description: "Applies the verified backend policy for the selected hardware.",
@@ -552,7 +552,7 @@ return {
         {
           id: "auto",
           label: "Auto",
-          flags: (s) => s.hw === "xeon" ? ["--encoder-parallel auto"] : (s.nodes > 1 ? ["--encoder-parallel replicate"] : []),
+          flags: (s) => s.hw !== "xeon" && s.nodes > 1 ? ["--encoder-parallel replicate"] : [],
           recommended: true,
           description: "Folds on verified single-host P2P systems and resolves to replicate across nodes.",
         },
@@ -812,7 +812,8 @@ return {
           verificationStatus: "unverified",
           env: ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"],
           flags: [
-            `--model-path MiniMaxAI/MiniMax-H3 \\\n  --tp-size ${s.nodes}`,
+            "--model-path MiniMaxAI/MiniMax-H3",
+            ...(Number(s.nodes) > 1 ? [`--tp-size ${s.nodes}`] : []),
             "--host {{HOST_IP}}",
             "--port {{PORT}}",
           ],

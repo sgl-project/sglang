@@ -15,12 +15,13 @@ export const config = (() => {
       sp = 1;
     const flags = ["--model-path " + modelOf(s)];
     if (ascend) {
-      if (small && s.hw === "a2" && !fast) flags.push("--num-gpus 1");
-      else {
+      if (!(small && s.hw === "a2" && !fast)) {
         tp = small ? (fast ? 4 : 1) : 2;
         sp = !small && fast ? 4 : 1;
         gpus = fast ? 8 : s.hw === "a3" ? 2 : 4;
-        flags.push("--tp-size " + tp, "--sp-degree " + sp, "--num-gpus " + gpus);
+        if (tp > 1) flags.push("--tp-size " + tp);
+        if (sp > 1) flags.push("--sp-degree " + sp);
+        if (gpus > 1) flags.push("--num-gpus " + gpus);
       }
       if (fast) flags.push("--attention-backend laser_attn");
     } else if (xeon) {

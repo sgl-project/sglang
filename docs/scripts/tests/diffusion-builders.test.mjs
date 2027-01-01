@@ -1358,3 +1358,116 @@ test("Qwen-Image 2.1 multi-GPU consumer autoTopology shards weights with TP2", (
     assert.equal(resolve(qwen21, { hw, gpus_per_node: 1, placement: "offload" }).verified, true);
   }
 });
+
+const createCommandEngine = (() => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const start = shared.indexOf("// ==== COMMAND ENGINE ====");
+  const end = shared.indexOf("// ==== end COMMAND ENGINE ====");
+  assert.ok(start >= 0 && end > start);
+  return new Function("config", `${shared.slice(start, end)}\nreturn { renderCommand };`);
+})();
+
+test("commandBuilder header omits bogus Python badge and uses Shell for multi-mode tabs", () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const builderStart = shared.indexOf("\n  if (commandBuilder) {\n");
+  assert.ok(builderStart >= 0);
+  const builderSrc = shared.slice(builderStart, shared.indexOf("\n  const selectedHwDesc =", builderStart));
+  const cmdStart = builderSrc.indexOf('className="sg-cmd-head"');
+  const preStart = builderSrc.indexOf('className="sg-cmd-pre"', cmdStart);
+  assert.ok(cmdStart >= 0 && preStart > cmdStart);
+  const headSrc = builderSrc.slice(cmdStart, preStart);
+
+  assert.doesNotMatch(headSrc, /"Python"/);
+  assert.match(headSrc, /mode === "docker" \? "Docker" : "Shell"/);
+  assert.match(headSrc, /activeRunMode === "docker" \?\s*\(?\s*<span style=\{s\.commandFormatLabel\}>Docker<\/span>\s*\)?\s*:\s*null/);
+});
+
+test("commandBuilder renderCommand omits default host/port and restores them on Env override", () => {
+  const mockConfig = {
+    modelName: "TestModel",
+    modelNames: { default: "org/test-model" },
+    commandBuilder: { defaultSelection: { hw: "h200", nodes: 1, gpus_per_node: 1 } },
+    placeholders: {
+      HOST_IP: { target: "command", label: "Bind host", default: "127.0.0.1" },
+      PORT: { target: "command", label: "Bind port", default: "30000" },
+    },
+    dockerImages: { h200: "lmsysorg/sglang:latest" },
+  };
+  const engine = createCommandEngine(mockConfig);
+  const cell = {
+    match: { hw: "h200" },
+    nnodes: 1,
+    flags: ["--model-path {{MODEL_NAME}}", "--host {{HOST_IP}}", "--port {{PORT}}"],
+  };
+  const sel = { hw: "h200", nodes: 1, gpus_per_node: 1 };
+
+  // Default host (127.0.0.1) and port (30000) are omitted from rendered shell command.
+  const defaultCmd = engine.renderCommand(cell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "python");
+  assert.doesNotMatch(defaultCmd, /--host\b/);
+  assert.doesNotMatch(defaultCmd, /--port\b/);
+  assert.match(defaultCmd, /--model-path org\/test-model/);
+
+  // Non-default overrides in Env immediately re-emit --host and --port.
+  const customCmd = engine.renderCommand(cell, sel, { HOST_IP: "0.0.0.0", PORT: "30010" }, "python");
+  assert.match(customCmd, /--host 0\.0\.0\.0/);
+  assert.match(customCmd, /--port 30010/);
+
+  // Equals-syntax defaults are also omitted.
+  const eqCell = { ...cell, flags: ["--model-path {{MODEL_NAME}}", "--host={{HOST_IP}}", "--port={{PORT}}"] };
+  const eqCmd = engine.renderCommand(eqCell, sel, { HOST_IP: "127.0.0.1", PORT: "30000" }, "python");
+  assert.doesNotMatch(eqCmd, /--host\b/);
+  assert.doesNotMatch(eqCmd, /--port\b/);
+
+  // Docker mode still publishes -p 30000:30000 while omitting redundant --port 30000 on sglang serve.
+  const dockerCmd = engine.renderCommand(cell, sel, { HOST_IP: "0.0.0.0", PORT: "30000" }, "docker");
+  assert.match(dockerCmd, /-p 30000:30000/);
+  assert.match(dockerCmd, /--host 0\.0\.0\.0/);
+  assert.doesNotMatch(dockerCmd, /--port 30000/);
+});
+
+test("diffusion commandBuilder configs omit trivial CLI defaults across default and verified recipes", () => {
+  const TRIVIAL_DEFAULTS = [
+    /^--host(?:=|\s+)127\.0\.0\.1$/,
+    /^--port(?:=|\s+)30000$/,
+    /^--num-gpus(?:=|\s+)1$/,
+    /^--tp-size(?:=|\s+)1$/,
+    /^--ulysses-degree(?:=|\s+)1$/,
+    /^--ring-degree(?:=|\s+)1$/,
+    /^--sp-degree(?:=|\s+)1$/,
+    /^--kv-gather-degree(?:=|\s+)1$/,
+    /^--performance-mode(?:=|\s+)auto$/,
+    /^--warmup-mode(?:=|\s+)server$/,
+    /^--encoder-parallel(?:=|\s+)auto$/,
+    /^--backend(?:=|\s+)sglang$/,
+  ];
+  const SKIP_PAGES = new Set(["SandAI/MAGI-2.mdx", "Ideogram/Ideogram4.mdx"]);
+  const RECIPE_META = new Set(["id", "default", "unverified", "label", "description"]);
+
+  for (const [page, cfg] of configs) {
+    if (!cfg?.commandBuilder) continue;
+    if ([...SKIP_PAGES].some((suffix) => page.endsWith(join(...suffix.split("/"))))) continue;
+    const engine = createCommandEngine(cfg);
+    const env = Object.fromEntries(
+      Object.entries(cfg.placeholders || {}).map(([key, spec]) => [key, spec.default ?? ""]),
+    );
+    const recipes = [{}, ...(cfg.commandBuilder.resource?.verifiedRecipes || [])];
+    for (const recipe of recipes) {
+      const picks = Object.fromEntries(
+        Object.entries(recipe).filter(([k, v]) => !RECIPE_META.has(k) && typeof v !== "function"),
+      );
+      const sel = selection(cfg, picks);
+      const resolved = cfg.commandBuilder.resolveDeployment(sel);
+      const cmd = engine.renderCommand(resolved, sel, env, "python");
+      for (const rawLine of cmd.split("\n")) {
+        const line = rawLine.replace(/\s*\\$/, "").trim();
+        for (const pattern of TRIVIAL_DEFAULTS) {
+          assert.doesNotMatch(
+            line,
+            pattern,
+            `${cfg.modelName} (${recipe.id || "default"}) emitted redundant CLI default: ${line}`,
+          );
+        }
+      }
+    }
+  }
+});

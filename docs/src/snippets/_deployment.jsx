@@ -1174,6 +1174,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }
     }
 
+    const isDefaultDiffusionFlag = (flag) => {
+      const resolved = interpolate(flag, envValues || {}, modelName).trim();
+      return /^--host(?:=|\s+)127\.0\.0\.1$/.test(resolved)
+        || /^--port(?:=|\s+)30000$/.test(resolved);
+    };
+    const serveFlags = commandBuilder
+      ? flags.filter((f) => !isDefaultDiffusionFlag(f))
+      : flags;
+
     let cmd;
     if (mode === "docker") {
       // Image keyed by `hw|variant|quant` (most specific), then `variant|quant`,
@@ -1302,11 +1311,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         "  --ipc=host",
         `  ${image}`,
         `  ${dockerRunCommand}`,
-        ...flags.map((f) => "    " + f),
+        ...serveFlags.map((f) => "    " + f),
       ];
       cmd = dockerLines.join(" \\\n");
     } else {
-      const flagBlock = flags.map((f) => "  " + f).join(" \\\n");
+      const flagBlock = serveFlags.map((f) => "  " + f).join(" \\\n");
       const envBlock = cellEnv.length ? cellEnv.join(" \\\n") + " \\\n" : "";
       const pythonSetupCommand = typeof config.pythonSetupCommand === "function"
         ? config.pythonSetupCommand(sel)
@@ -5361,15 +5370,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
                           aria-selected={activeRunMode === mode}
                         >
-                          <span>{mode === "docker" ? "Docker" : "Python"}</span>
+                          <span>{mode === "docker" ? "Docker" : "Shell"}</span>
                         </button>
                       ))}
                     </div>
-                  ) : (
-                    <span style={s.commandFormatLabel}>
-                      {activeRunMode === "docker" ? "Docker" : "Python"}
-                    </span>
-                  )}
+                  ) : activeRunMode === "docker" ? (
+                    <span style={s.commandFormatLabel}>Docker</span>
+                  ) : null}
                 </div>
                 <div className="sg-cmd-head-actions" style={s.iconRow}>
                   <button
