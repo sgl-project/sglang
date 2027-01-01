@@ -1,5 +1,6 @@
 // Loaded globally by Mintlify: fades the floating assistant bar at the page-end feedback
-// boundary with hysteresis and closes an open mobile nav drawer when resizing past 1024px.
+// boundary with hysteresis, closes an open mobile nav drawer when resizing past 1024px, and
+// keeps the assistant sheet and dialogs above the on-screen keyboard.
 (() => {
   if (typeof window === "undefined" || window.__sgDocsRuntimeInit) return;
   window.__sgDocsRuntimeInit = true;
@@ -12,6 +13,20 @@
     if (bar.contains(document.activeElement)) return true;
     const inp = bar.querySelector("input.chat-assistant-input, textarea.chat-assistant-input");
     return Boolean(inp && inp.value && inp.value.trim().length > 0);
+  };
+
+  // iOS Safari changes innerHeight as its toolbars move. Touch devices use the tallest height seen at
+  // the current width, so toolbar movement alone cannot toggle the bar.
+  let barWidth = 0;
+  let barHeight = 0;
+  const viewportHeight = () => {
+    if (!window.matchMedia("(pointer: coarse)").matches) return window.innerHeight;
+    if (window.innerWidth !== barWidth) {
+      barWidth = window.innerWidth;
+      barHeight = 0;
+    }
+    barHeight = Math.max(barHeight, window.innerHeight);
+    return barHeight;
   };
 
   const updateAssistantBar = (reset) => {
@@ -33,7 +48,7 @@
       return;
     }
     const top = boundary.getBoundingClientRect().top;
-    const vh = window.innerHeight;
+    const vh = viewportHeight();
     const narrow = window.innerWidth < 640;
     const hideLine = narrow ? vh - 108 : vh - 112;
     const showLine = narrow ? vh - 28 : vh - 32;
@@ -59,6 +74,34 @@
     }
   };
 
+  // The iOS keyboard shrinks and pans the visual viewport and leaves fixed boxes at full height.
+  // custom.css insets the assistant sheet and dialogs by these two values. The probe measures the
+  // box that position: fixed resolves against.
+  let probe = null;
+  const syncKeyboardInset = () => {
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+    if (!probe) {
+      probe = document.createElement("div");
+      probe.setAttribute("aria-hidden", "true");
+      Object.assign(probe.style, {
+        position: "fixed",
+        inset: "0",
+        visibility: "hidden",
+        pointerEvents: "none",
+      });
+      root.appendChild(probe);
+    }
+    const box = probe.getBoundingClientRect();
+    if (Math.abs(vv.scale - 1) > 0.01 || box.height - vv.height < 120) {
+      root.style.removeProperty("--sg-vv-top");
+      root.style.removeProperty("--sg-vv-bottom");
+      return;
+    }
+    root.style.setProperty("--sg-vv-top", `${Math.max(0, Math.round(vv.offsetTop - box.top))}px`);
+    root.style.setProperty("--sg-vv-bottom", `${Math.max(0, Math.round(box.bottom - vv.offsetTop - vv.height))}px`);
+  };
+
   const scheduleUpdate = (reset = false) => {
     if (rafId && !reset) return;
     if (rafId) cancelAnimationFrame(rafId);
@@ -78,6 +121,11 @@
     setTimeout(() => updateAssistantBar(true), 120);
   });
   document.addEventListener("focusout", () => scheduleUpdate(false), true);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncKeyboardInset);
+    window.visualViewport.addEventListener("scroll", syncKeyboardInset);
+    document.addEventListener("focusin", syncKeyboardInset);
+  }
 
   // Sync once Mintlify hydrates [data-assistant-bar], then disconnect the observer.
   const ensureInit = () => {
@@ -95,4 +143,81 @@
     obs.observe(document.body, { childList: true, subtree: true });
     setTimeout(() => obs.disconnect(), 10000);
   }
+
+  const PROVIDER_MARKS =
+    /* BEGIN GENERATED: provider-mark-urls */
+    {"autoregressive":[["/cards/providers/glm-light.svg","/cards/providers/glm-dark.svg"],["/cards/providers/inclusionai.png"],["/cards/providers/qwen-light.svg","/cards/providers/qwen-dark.svg"],["/cards/providers/deepseek.svg"],["/cards/providers/nvidia.svg"],["/cards/providers/moonshotai-light.svg","/cards/providers/moonshotai-dark.svg"],["/cards/providers/baidu-light.svg","/cards/providers/baidu-dark.svg"],["/cards/providers/meta.svg"],["/cards/providers/mistral.svg"],["/cards/providers/tencent.svg"],["/cards/providers/minimax.svg"],["/cards/providers/google.svg"],["/cards/providers/poolside-light.svg","/cards/providers/poolside-dark.svg"],["/cards/providers/stepfun-light.svg","/cards/providers/stepfun-dark.svg"],["/cards/providers/thinkingmachines-light.svg","/cards/providers/thinkingmachines-dark.svg"],["/cards/providers/gigachat-light.svg","/cards/providers/gigachat-dark.svg"],["/cards/providers/internlm-light.svg","/cards/providers/internlm-dark.svg"],["/cards/providers/openbmb.svg"],["/cards/providers/xiaomi.png"],["/cards/providers/amazon.svg"],["/cards/providers/cloudflare.svg"],["/cards/providers/deepreinforce.png"],["/cards/providers/ifm-light.svg","/cards/providers/ifm-dark.svg"],["/cards/providers/liquidai-light.svg","/cards/providers/liquidai-dark.svg"],["/cards/providers/perplexity-light.svg","/cards/providers/perplexity-dark.svg"],["/cards/providers/answerai.png"],["/cards/providers/diffuspace.png"],["/cards/providers/flashlabs.png"],["/cards/providers/ibm-light.svg","/cards/providers/ibm-dark.svg"],["/cards/providers/internvl.png"],["/cards/providers/iquestlab-light.png","/cards/providers/iquestlab-dark.png"],["/cards/providers/jina.svg"],["/cards/providers/meituan.png"],["/cards/providers/openai-light.svg","/cards/providers/openai-dark.svg"],["/cards/providers/radixark.svg"],["/cards/providers/recursive-light.svg","/cards/providers/recursive-dark.svg"],["/cards/providers/rednote.svg"],["/cards/providers/reflection-light.svg","/cards/providers/reflection-dark.svg"],["/cards/providers/zyphra-light.svg","/cards/providers/zyphra-dark.svg"]],"diffusion":[["/cards/providers/nvidia.svg"],["/cards/providers/robbyant-light.svg","/cards/providers/robbyant-dark.svg"],["/cards/providers/tencent.svg"],["/cards/providers/blackforestlabs-light.svg","/cards/providers/blackforestlabs-dark.svg"],["/cards/providers/qwen-light.svg","/cards/providers/qwen-dark.svg"],["/cards/providers/wan.png"],["/cards/providers/genspi-light.png","/cards/providers/genspi-dark.png"],["/cards/providers/jd.png"],["/cards/providers/kandinsky.svg"],["/cards/providers/lightricks-light.svg","/cards/providers/lightricks-dark.svg"],["/cards/providers/minimax.svg"],["/cards/providers/openmoss-light.svg","/cards/providers/openmoss-dark.png"],["/cards/providers/magi-light.svg","/cards/providers/magi-dark.svg"],["/cards/providers/baidu-light.svg","/cards/providers/baidu-dark.svg"],["/cards/providers/fireredteam.png"],["/cards/providers/hidream.png"],["/cards/providers/ideogram-light.svg","/cards/providers/ideogram-dark.svg"],["/cards/providers/inclusionai.png"],["/cards/providers/krea-light.svg","/cards/providers/krea-dark.svg"],["/cards/providers/meituan.png"],["/cards/providers/openpi-light.png","/cards/providers/openpi-dark.png"],["/cards/providers/runway-light.svg","/cards/providers/runway-dark.svg"],["/cards/providers/sensenova.png"]]}
+    /* END GENERATED: provider-mark-urls */
+  ;
+
+  const DIFFUSION_LOGO_PAIR = [
+    "https://raw.githubusercontent.com/sgl-project/sglang/main/assets/sglang-diffusion/logo.svg",
+    "https://raw.githubusercontent.com/sgl-project/sglang/main/assets/sglang-diffusion/logo-dark.svg",
+  ];
+
+  // Warm provider marks for the active theme, a few at a time, so an overview opened later paints
+  // them at once. A pointer or focus on a Diffusion or Autoregressive entry moves that section to the
+  // front of the queue. The Diffusion logo loads only for a Diffusion target.
+  const MAX_CONCURRENT = 4;
+  const OVERVIEW_SETTLE_MS = 2500;
+  const preloadedMarks = (window.__sgPreloadedMarks = window.__sgPreloadedMarks || new Map());
+  const markQueue = [];
+  let activeMarkLoads = 0;
+  const loadMark = (url) =>
+    new Promise((resolve) => {
+      const img = new Image();
+      preloadedMarks.set(url, img);
+      img.decoding = "async";
+      img.onload = () => {
+        if (typeof img.decode === "function") img.decode().catch(() => {}).then(resolve);
+        else resolve();
+      };
+      img.onerror = resolve;
+      img.src = url;
+    });
+  const drainMarkQueue = () => {
+    while (activeMarkLoads < MAX_CONCURRENT && markQueue.length) {
+      const url = markQueue.shift();
+      if (preloadedMarks.has(url)) continue;
+      activeMarkLoads += 1;
+      loadMark(url).then(() => {
+        activeMarkLoads -= 1;
+        drainMarkQueue();
+      });
+    }
+  };
+  const prebufferProviderMarks = (sections, withLogo = false) => {
+    const root = document.documentElement;
+    const dark = root.classList.contains("dark") || root.getAttribute("data-theme") === "dark" ? 1 : 0;
+    const urls = sections.flatMap((section) => PROVIDER_MARKS[section].map((pair) => pair[dark] || pair[0]));
+    if (withLogo) urls.unshift(DIFFUSION_LOGO_PAIR[dark]);
+    markQueue.unshift(...urls.filter((url) => !preloadedMarks.has(url)));
+    drainMarkQueue();
+  };
+
+  const warmOnCookbookIntent = (event) => {
+    const target = event.target && event.target.closest
+      ? event.target.closest('a[href*="/cookbook/"], a[href*="/docs/sglang-diffusion"], #navbar button, #sidebar button, #mobile-nav button')
+      : null;
+    if (!target) return;
+    const hint = target.getAttribute("href") || target.textContent || "";
+    if (/diffusion/i.test(hint)) prebufferProviderMarks(["diffusion"], true);
+    else if (/autoregressive/i.test(hint)) prebufferProviderMarks(["autoregressive"]);
+  };
+
+  const scheduleMarkPrebuffer = () => {
+    const conn = navigator.connection;
+    if (conn && (conn.saveData || conn.effectiveType === "slow-2g" || conn.effectiveType === "2g")) return;
+    const warm = () => prebufferProviderMarks(["autoregressive", "diffusion"]);
+    // An overview requests its own marks, so the rest wait until it has settled.
+    if (/\/cookbook\/(autoregressive|diffusion)\/intro\/?$/.test(window.location.pathname)) setTimeout(warm, OVERVIEW_SETTLE_MS);
+    else if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(warm, { timeout: 600 });
+    else setTimeout(warm, 150);
+  };
+  if (document.readyState === "complete") scheduleMarkPrebuffer();
+  else window.addEventListener("load", scheduleMarkPrebuffer, { once: true });
+
+  document.addEventListener("pointerover", warmOnCookbookIntent, { passive: true, capture: true });
+  document.addEventListener("touchstart", warmOnCookbookIntent, { passive: true, capture: true });
+  document.addEventListener("focusin", warmOnCookbookIntent, { passive: true, capture: true });
 })();

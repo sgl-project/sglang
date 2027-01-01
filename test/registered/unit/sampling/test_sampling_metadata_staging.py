@@ -8,19 +8,15 @@ import numpy as np
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from sglang.srt.sampling.logit_bias import (
-    LogitBiasEntries,
-    LogitBiasStore,
-    apply_logit_bias,
-)
+from sglang.srt.sampling.logit_bias import LogitBiasStore, apply_logit_bias
 from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
 )
-from sglang.test.sampling_test_utils import build_penalty_rows
+from sglang.test.sampling_test_utils import build_penalty_rows, make_sampling_req
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -28,24 +24,6 @@ register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 VOCAB_SIZE = 32
-
-
-def _req(**sampling_params):
-    params = SamplingParams(**sampling_params)
-    return SimpleNamespace(
-        penalty_index=None,
-        output_ids=[],
-        sampling_params=params,
-        logit_bias_entries=(
-            None
-            if params.logit_bias is None
-            else LogitBiasEntries.parse(params.logit_bias)
-        ),
-        eos_token_ids=None,
-        tokenizer=SimpleNamespace(eos_token_id=None, additional_stop_token_ids=None),
-        custom_logit_processor=None,
-        return_sampling_mask=False,
-    )
 
 
 class _H2DCopies(TorchDispatchMode):
@@ -93,7 +71,10 @@ def _applied_logit_bias(store, slots, offsets, counts):
     """The gathered entries added to zero logits."""
     rows = store.gather(slots, offsets, counts)
     logits = torch.zeros(len(counts), VOCAB_SIZE, device=counts.device)
-    apply_logit_bias(logits, SimpleNamespace(logit_bias=rows))
+    apply_logit_bias(
+        logits,
+        SamplingBatchInfo(vocab_size=VOCAB_SIZE, device=counts.device, logit_bias=rows),
+    )
     return logits
 
 
@@ -115,15 +96,16 @@ class _SamplingMetadataTestBase(CustomTestCase):
 class TestSamplingMetadataCPU(_SamplingMetadataTestBase):
     def test_min_tokens_pads_ragged_stop_sets(self):
         reqs = [
-            _req(min_new_tokens=2, stop_token_ids=[3]),
-            _req(min_new_tokens=0, stop_token_ids=[5]),
-            _req(min_new_tokens=1),
+            make_sampling_req(min_new_tokens=2, stop_token_ids=[3]),
+            make_sampling_req(min_new_tokens=0, stop_token_ids=[5]),
+            make_sampling_req(min_new_tokens=1),
         ]
         # Row 0 unions four stop sources and must drop the None entries.
         reqs[0].sampling_params.stop_token_ids.add(None)
         reqs[0].eos_token_ids = {2}
-        reqs[0].tokenizer.additional_stop_token_ids = {4, None}
-        reqs[0].tokenizer.eos_token_id = 1
+        reqs[0].tokenizer = SimpleNamespace(
+            eos_token_id=1, additional_stop_token_ids={4, None}
+        )
         pool = _admitted_pool(reqs, self.device)
         penalty_indices = build_penalty_rows(reqs, pool).penalty_indices
         self.assert_device_tensor(
@@ -142,16 +124,16 @@ class TestSamplingMetadataCPU(_SamplingMetadataTestBase):
             penalties.commit(torch.ones(3, dtype=torch.long, device=self.device))
 
     def test_min_tokens_without_any_stop_tokens(self):
-        penalties = _penalty_rows([_req(min_new_tokens=1)], self.device)
+        penalties = _penalty_rows([make_sampling_req(min_new_tokens=1)], self.device)
         additive, _ = penalties.logit_penalties()
         self.assert_device_tensor(additive, torch.zeros(1, VOCAB_SIZE))
 
     def test_sparse_logit_bias_keeps_last_value_for_colliding_keys(self):
         reqs = [
-            _req(logit_bias={"0": -100, "31": 100, "1": 2, "01": 3}),
-            _req(),
-            _req(logit_bias={}),
-            _req(logit_bias={"0": 0, "2": -1.25}),
+            make_sampling_req(logit_bias={"0": -100, "31": 100, "1": 2, "01": 3}),
+            make_sampling_req(),
+            make_sampling_req(logit_bias={}),
+            make_sampling_req(logit_bias={"0": 0, "2": -1.25}),
         ]
         logit_bias = _logit_bias(reqs, self.device)
         expected = torch.zeros(len(reqs), VOCAB_SIZE)
@@ -168,7 +150,7 @@ class TestSamplingMetadataCPU(_SamplingMetadataTestBase):
             expected = torch.zeros(rng.randint(1, 8), VOCAB_SIZE)
             for row in range(len(expected)):
                 if rng.random() < 0.3:
-                    reqs.append(_req())
+                    reqs.append(make_sampling_req())
                     continue
                 # Distinct ids, so no two keys scatter to one element; negative keys wrap.
                 bias = {
@@ -177,13 +159,15 @@ class TestSamplingMetadataCPU(_SamplingMetadataTestBase):
                     )
                     for key in rng.sample(range(VOCAB_SIZE), rng.randint(0, 6))
                 }
-                reqs.append(_req(logit_bias=bias))
+                reqs.append(make_sampling_req(logit_bias=bias))
                 for key, value in bias.items():
                     expected[row, int(key)] = value
             logit_bias = _logit_bias(reqs, self.device, store)
             self.assert_device_tensor(logit_bias, expected, torch.float32)
         with self.assertRaises(IndexError):
-            _logit_bias([_req(logit_bias={str(VOCAB_SIZE): 1.0})], self.device)
+            _logit_bias(
+                [make_sampling_req(logit_bias={str(VOCAB_SIZE): 1.0})], self.device
+            )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -194,7 +178,8 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
         copy_counts = {}
         for batch_size in (1, 16):
             reqs = [
-                _req(min_new_tokens=2, stop_token_ids=[2, 3]) for _ in range(batch_size)
+                make_sampling_req(min_new_tokens=2, stop_token_ids=[2, 3])
+                for _ in range(batch_size)
             ]
             with _H2DCopies() as copies:
                 additive, _ = _penalty_rows(reqs, self.device).logit_penalties()
@@ -206,9 +191,11 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
     def test_step_build_copies_nothing(self):
         """The step reads its penalty indices from the pool's gathered field."""
         reqs = [
-            _req(min_new_tokens=2, stop_token_ids=[2, 3], frequency_penalty=0.5),
-            _req(),
-            _req(repetition_penalty=1.2),
+            make_sampling_req(
+                min_new_tokens=2, stop_token_ids=[2, 3], frequency_penalty=0.5
+            ),
+            make_sampling_req(),
+            make_sampling_req(repetition_penalty=1.2),
         ]
         pool = _admitted_pool(reqs, self.device)
         pool.live_tables()
@@ -221,7 +208,11 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
         self.assertEqual(step.rows.tolist(), [0, 2])
 
     def test_logit_bias_admission_copies_only_the_entries(self):
-        reqs = [_req(logit_bias={"1": 2, "31": -1}), _req(), _req(logit_bias={})]
+        reqs = [
+            make_sampling_req(logit_bias={"1": 2, "31": -1}),
+            make_sampling_req(),
+            make_sampling_req(logit_bias={}),
+        ]
         store = LogitBiasStore(len(reqs), self.device)
         with _H2DCopies() as copies:
             store.write([0, 1, 2], [r.logit_bias_entries for r in reqs])
@@ -230,7 +221,11 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
         self.assertEqual(copies.numels, [4])
 
     def test_logit_bias_step_copies_nothing(self):
-        reqs = [_req(logit_bias={"1": 2, "31": -1}), _req(), _req(logit_bias={})]
+        reqs = [
+            make_sampling_req(logit_bias={"1": 2, "31": -1}),
+            make_sampling_req(),
+            make_sampling_req(logit_bias={}),
+        ]
         store = LogitBiasStore(len(reqs), self.device)
         gather_inputs = _write_logit_bias(reqs, store)
         with _H2DCopies() as copies:
