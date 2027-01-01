@@ -71,8 +71,7 @@ export const config = (() => {
   const config = {
     modelName: "MAGI-2-preview",
     supportedHardware: ["h200"],
-    hardware: [{ id: "h200", label: "H200", vram: "141GB", vendor: "nvidia" }],
-    groupHardware: false,
+    hardware: [{ id: "h200", label: "H200", vram: "141GB", vendor: "hopper" }],
     matchDims: [],
     overlayDims: [],
     commandBuilder: {

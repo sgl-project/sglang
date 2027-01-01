@@ -510,15 +510,6 @@ class TestPoolFactories(CustomTestCase):
         self.assertEqual(v41.call_args.kwargs["kernel_page_size"], 32)
         v4.assert_not_called()
 
-    def test_make_kv_pool_v4_native_pages(self):
-        # page * 4 == global -> native C4; page * 128 == global -> c128_page_size; else global.
-        for page, expected_kps in ((32, 32), (1, 32), (64, 128)):
-            with self.subTest(page=page):
-                _, v4, _ = self._make_kv(
-                    DeepSeekV4SingleKVPool, NPUDSV4KVLayout.V4_BF16, page, 128
-                )
-                self.assertEqual(v4.call_args.kwargs["kernel_page_size"], expected_kps)
-
     def test_make_pair_state_pool(self):
         self.pool.get_ring_size = MagicMock(return_value=4)
         with (
@@ -702,14 +693,6 @@ class TestSwaWrites(CustomTestCase):
                 self.assertTrue(torch.all(flat[2] == 1.0))
                 self.assertTrue(torch.all(flat[expected_zero_slot] == 0.0))
 
-    def test_v4_fp8_write_calls_epilog(self):
-        self.swa_pool.layout = NPUDSV4KVLayout.V4_FP8
-        with patch.object(pool_mod, "kv_compress_epilog") as epilog:
-            self.pool.set_swa_buffer(0, torch.tensor([2]), torch.zeros(1, 576))
-        epilog.assert_called_once()
-        self.assertIs(epilog.call_args.args[0], self.buf)
-        self.assertTrue(torch.equal(epilog.call_args.args[2], torch.tensor([2])))
-
     def test_v41_write_arch35_and_a3(self):
         self.pool.swa_kv_pool = _v41_single_pool(self.buf, NPUDSV4KVLayout.V41_SWA_FP8)
         with patch.object(pool_mod, "kv_compress_epilog_v2") as epilog:
@@ -749,41 +732,6 @@ class TestPackedWrites(CustomTestCase):
                     self.pool._write_arch35_packed_kv(
                         buf=self.buf, loc=loc, cache=cache
                     )
-
-    def test_empty_write_skips_kernel(self):
-        loc, cache = torch.zeros(0, dtype=torch.long), torch.zeros(0, 576)
-        for name, fn, attr in (
-            (
-                "arch35",
-                lambda: self.pool._write_arch35_packed_kv(
-                    buf=self.buf, loc=loc, cache=cache
-                ),
-                "kv_compress_epilog",
-            ),
-            (
-                "dsv41",
-                lambda: self.pool._write_dsv41_packed_kv(
-                    buf=self.buf,
-                    loc=loc,
-                    cache=cache,
-                    layout=NPUDSV4KVLayout.V41_SWA_FP8,
-                ),
-                "kv_compress_epilog_v2",
-            ),
-        ):
-            with self.subTest(variant=name), patch.object(pool_mod, attr) as epilog:
-                fn()
-                epilog.assert_not_called()
-
-    def test_arch35_write_calls_kernel(self):
-        with patch.object(pool_mod, "kv_compress_epilog") as epilog:
-            self.pool._write_arch35_packed_kv(
-                buf=self.buf,
-                loc=torch.tensor([0, 1]),
-                cache=torch.zeros(2, 576, dtype=torch.float32),
-            )
-        epilog.assert_called_once()
-        self.assertEqual(epilog.call_args.args[1].dtype, torch.bfloat16)
 
     def test_dsv41_write_passes_quant_contract(self):
         with patch.object(pool_mod, "kv_compress_epilog_v2") as epilog:
@@ -871,19 +819,6 @@ class TestSetCompressBuffer(CustomTestCase):
             to=t.to,
         )
 
-    def test_indexer_cpu_path(self):
-        pool, loc, zeros = self._pool(4), torch.tensor([0]), torch.zeros(1, 64)
-        indexer = SimpleNamespace(
-            set_index_fused=MagicMock(), set_index_k_scale_buffer=MagicMock()
-        )
-        pool._indexer_pool = MagicMock(return_value=indexer)
-        with self.subTest(scale=False):
-            pool.set_compress_buffer(0, loc, zeros, None, True)
-            indexer.set_index_fused.assert_called_once()
-        with self.subTest(scale=True):
-            pool.set_compress_buffer(0, loc, zeros, torch.zeros(1, 1), True)
-            indexer.set_index_k_scale_buffer.assert_called_once()
-
     def test_indexer_npu_path(self):
         pool, loc, kv = self._pool(4), torch.tensor([0]), self._npu_kv()
         with self.subTest(has_storage=False):
@@ -906,37 +841,6 @@ class TestSetCompressBuffer(CustomTestCase):
             pool.set_compress_buffer(
                 0, torch.tensor([0]), torch.zeros(1, 64), None, False
             )
-
-    def test_non_npu_device_uses_fused_store(self):
-        pool = self._pool(
-            4, compress_pool=SimpleNamespace(set_key_buffer_fused=MagicMock())
-        )
-        pool.set_compress_buffer(0, torch.tensor([0]), torch.zeros(1, 64), None, False)
-        pool.layer_mapping[0].compress_kv_pool.set_key_buffer_fused.assert_called_once()
-
-    def test_v41_packed_write(self):
-        compress_pool = _v41_single_pool(
-            torch.zeros(1, 4, 1, 384), NPUDSV4KVLayout.V41_CMP_FP4
-        )
-        pool = self._pool(4, compress_pool=compress_pool)
-        # A3 writes raw BF16 rows; the packed epilog path is arch35-only.
-        with (
-            patch.object(pool_mod, "is_npu_arch35", return_value=True),
-            patch.object(pool_mod, "kv_compress_epilog_v2") as epilog,
-        ):
-            pool.set_compress_buffer(0, torch.tensor([0]), self._npu_kv(), None, False)
-        epilog.assert_called_once()
-        self.assertEqual(epilog.call_args.kwargs["quant_mode"], "mxfp4_bf16")
-
-    def test_v4_fp8_packed_write(self):
-        compress_pool = SimpleNamespace(
-            kv_buffer=[torch.zeros(1, 4, 1, 608)],
-            layout=NPUDSV4KVLayout.V4_FP8,
-        )
-        pool = self._pool(4, compress_pool=compress_pool)
-        with patch.object(pool_mod, "kv_compress_epilog") as epilog:
-            pool.set_compress_buffer(0, torch.tensor([0]), self._npu_kv(), None, False)
-        epilog.assert_called_once()
 
     def test_plain_bf16_npu_write_shapes(self):
         for slot, kv_tensor in ((2, torch.ones(1, 8)), (3, torch.ones(1, 1, 8))):

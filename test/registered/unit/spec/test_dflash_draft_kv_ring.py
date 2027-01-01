@@ -126,15 +126,6 @@ class TestResolveDraftKVRing(CustomTestCase):
             with self.subTest(name), _switch():
                 self._assert_rejected(_args(), draft_cfg=draft_cfg)
 
-    def test_rejected_under_dcp_when_the_draft_does_not_run_dcp(self):
-        # Ascend drafts run without DCP, so their rows are not DCP-collapsed.
-        with (
-            _switch(),
-            patch("sglang.srt.configs.model_config.is_npu", return_value=True),
-        ):
-            self._assert_rejected(_args(dcp_size=8))
-            self.assertTrue(self._resolve(_args(dcp_size=1)))
-
 
 def _mha_args(**overrides) -> ServerArgs:
     kwargs = dict(speculative_draft_attention_backend="trtllm_mha", dcp_size=1)

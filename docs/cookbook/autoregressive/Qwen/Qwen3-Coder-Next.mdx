@@ -60,7 +60,7 @@ This section provides a progressive guide from quick deployment to performance o
 **Deployment Command:**
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-Coder-Next \
   --tp 2 \
   --tool-call-parser qwen3_coder \
@@ -274,7 +274,7 @@ Arguments: {"code": "import math\nmath.factorial(10)"}
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-Coder-Next \
   --tp 2 \
   --host 0.0.0.0 \
@@ -457,7 +457,7 @@ Max ITL (ms):                            993.20
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-Coder-Next \
   --tp 2 \
   --host 0.0.0.0 \

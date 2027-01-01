@@ -206,7 +206,11 @@ def _server_args(**overrides) -> SimpleNamespace:
         attention_backend=None,
         component_attention_backends={},
         attention_backend_config=None,
+        sp_degree=1,
+        ulysses_degree=1,
         ring_degree=1,
+        kv_gather_degree=1,
+        sp_split_auto=False,
         enable_torch_compile=False,
         enable_breakable_cuda_graph=False,
         quantization=None,
@@ -244,6 +248,33 @@ def test_vdn_h3_pipeline_config_rejections() -> None:
     args = _server_args()
     config.validate_server_args(args)
     assert args.attention_backend == "hybrid_window_attn_h3"
+
+
+def test_rocm_vdn_h3_backend_path_resolves(monkeypatch) -> None:
+    """ROCm hybrid_window_attn_h3 resolution must point to the relocated h3 module."""
+    import pkgutil
+    import sys
+    import types
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window import (
+        HybridWindowAttentionH3Backend,
+    )
+    from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
+
+    fake_aiter = types.ModuleType("aiter")
+    fake_aiter.flash_attn_varlen_func = object()
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+
+    backend_path = RocmPlatform.get_attn_backend_cls_str(
+        AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert (
+        backend_path
+        == "sglang.multimodal_gen.runtime.layers.attention.backends.h3.hybrid_window.HybridWindowAttentionH3Backend"
+    )
+    assert pkgutil.resolve_name(backend_path) is HybridWindowAttentionH3Backend
 
 
 @requires_cuda_backend

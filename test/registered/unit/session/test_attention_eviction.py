@@ -475,11 +475,12 @@ def test_eviction_rope_bounds_backend_gate_skip_radix_retract_and_queue_tracking
         hi.priority = 1
         adder = NS(
             chunked_req_waits=False,
+            mm_patches_fit=lambda req: True,
             running_batch=NS(reqs=[built]),
             preempt_list=[],
             priority_scheduling_preemption_threshold=0,
             memory_budget=NS(remaining_for_preemption=lambda r: 0),
-            _get_running_request_total_token_offset=lambda r: 100,
+            estimator=NS(admitted_decode=lambda r: 4, running_decode=lambda r: 100),
         )
         assert PrefillAdder.preempt_to_schedule(adder, hi, None) is False
 
