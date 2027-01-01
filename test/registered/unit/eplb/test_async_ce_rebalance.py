@@ -95,6 +95,26 @@ class TestAsyncRebalance(CustomTestCase):
         sources = source_slots_for_dst(before, after, np.array([2, 5]), 2)
         self.assertEqual(sources.tolist(), [3, 0])
 
+        pinned = [[0, 1, 2, 3, 0, 4]]
+        swapped = [[0, 3, 2, 1, 0, 4]]
+        for rank, send in enumerate(((0, 1, 1, 0), (0, 0, 0, 0))):
+            (batch,) = plan_all_packed_transfers(pinned, swapped, [0], rank, 3)
+            self.assertEqual(batch.sends, [send])
+
+    def test_discontiguous_batches_own_their_indices(self):
+        old = np.tile(np.arange(8), (2, 1))
+        new = old.copy()
+        new[0, [0, 2, 4, 6]] = [4, 6, 0, 2]
+        new[1, [1, 3, 5, 7]] = [5, 7, 1, 3]
+        first, second = plan_all_packed_transfers(old, new, [0, 1], 0, 4, 1)
+        weights = [[torch.arange(4)] for _ in range(2)]
+        comm = SimpleNamespace(local_views=weights[0], scatter=[None])
+        first.prepare_indices(weights, comm)
+        second.prepare_indices(weights, comm)
+        self.assertNotEqual(first.indices.data_ptr(), second.indices.data_ptr())
+        self.assertEqual(first.indices.tolist(), [0, 2, 0, 1])
+        self.assertEqual(second.indices.tolist(), [1, 3, 0, 1])
+
     def test_storage_order_and_packed_offsets(self):
         old = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 0, 1]])
         new = torch.tensor([[4, 1, 6, 3, 0, 5, 2, 7], [3, 0, 2, 3, 4, 5, 1, 2]])
