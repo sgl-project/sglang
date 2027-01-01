@@ -25,10 +25,13 @@ from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     BitExactFusionGate,
     can_defer_flux2_gated_residual,
+    can_defer_npu_gated_residual,
     can_defer_xpu_gated_residual,
     can_use_flux2_gated_resnorm,
     can_use_flux2_strided_qknorm_rope,
     can_use_fused_layernorm_modulate,
+    can_use_npu_gated_resnorm,
+    can_use_npu_layernorm_modulate,
     can_use_xpu_layernorm_modulate,
     flux2_gated_resnorm_raw,
     flux2_strided_qknorm_rope,
@@ -36,6 +39,8 @@ from sglang.kernels.ops.diffusion import (
     fused_layernorm_modulate_raw,
     fused_packed_silu_mul_bitexact,
     is_plain_layer_norm,
+    npu_gated_resnorm,
+    npu_layernorm_modulate,
     residual_gate_add,
     tensors_equal,
     try_flux2_token_cat_fp8,
@@ -86,6 +91,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -242,11 +250,24 @@ def _materialize_gated_residual(pending: PendingGatedResidual) -> torch.Tensor:
 def _defer_gated_residual(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor | PendingGatedResidual:
-    if can_defer_flux2_gated_residual(residual, update, gate) or _can_defer_xpu(
-        residual, update, gate
+    if (
+        can_defer_flux2_gated_residual(residual, update, gate)
+        or _can_defer_xpu(residual, update, gate)
+        or _can_defer_npu(residual, update, gate)
     ):
         return residual, update, gate
     return residual_gate_add(residual, update, gate)
+
+
+def _can_defer_npu(
+    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
+) -> bool:
+    return (
+        residual.device.type == "npu"
+        and residual.dtype != torch.float16
+        and request_allows_lossless()
+        and can_defer_npu_gated_residual(residual, update, gate)
+    )
 
 
 def _can_defer_xpu(
@@ -302,6 +323,13 @@ def _flux2_gated_resnorm(
         fused = _xpu_gated_resnorm(norm, residual, update, gate, scale, shift)
         if fused is not None:
             return fused
+    if (
+        residual.device.type == "npu"
+        and request_allows_lossless()
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and can_use_npu_gated_resnorm(residual, update, gate, scale, shift)
+    ):
+        return npu_gated_resnorm(residual, update, gate, scale, shift, norm.eps)
 
     residual = residual_gate_add(residual, update, gate)
     return _flux2_norm_modulate(norm, residual, scale, shift), residual
@@ -398,6 +426,13 @@ def _flux2_norm_modulate(
 
     scale_row = scale.squeeze(1) if scale.dim() == 3 and scale.shape[1] == 1 else scale
     shift_row = shift.squeeze(1) if shift.dim() == 3 and shift.shape[1] == 1 else shift
+    if (
+        x.device.type == "npu"
+        and request_allows_lossless()
+        and is_plain_layer_norm(norm, x.shape[-1])
+        and can_use_npu_layernorm_modulate(x, scale_row, shift_row)
+    ):
+        return npu_layernorm_modulate(x, scale_row, shift_row, norm.eps)
     use_xpu = x.is_xpu and can_use_xpu_layernorm_modulate(x.dtype, x.shape[-1])
     use_cuda = x.is_cuda and can_use_fused_layernorm_modulate(x.dtype, x.shape[-1])
     if (
