@@ -10,6 +10,7 @@ python3 -m unittest test_xpu_rerank.TestXPUDecoderRerank
 python3 -m unittest test_xpu_rerank.TestXpuCrossEncoderReank
 """
 
+import gc
 import math
 import multiprocessing as mp
 import unittest
@@ -17,18 +18,22 @@ import unittest
 import torch
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.runners import TEST_RERANK_QUERY_DOCS, HFRunner, SRTRunner
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, empty_gpu_cache
 
-register_xpu_ci(est_time=180, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=180, suite="nightly-kernel-main-test-1-gpu-xpu", nightly=True)
+register_xpu_ci(est_time=180, suite="nightly-kernel-wheel-test-1-gpu-xpu", nightly=True)
 
 MODEL_PATH = "Qwen/Qwen3-Reranker-0.6B"
 TP_SIZE = 1
 SCORE_TOLERANCE = 1e-2
 ATTENTION_BACKEND = "intel_xpu"
 TORCH_DTYPE = torch.bfloat16
+# FP32 reference: a BF16 HF run is itself ~0.005-0.009 off the FP32 score on these prompts and moves with the torch
+# version (eager BF16 roundings), so it is not a stable reference for a 1e-2 tolerance.
+HF_TORCH_DTYPE = torch.float32
 # Prompt template mirrored from examples/chat_template/qwen3_reranker.jinja.
 QWEN3_RERANKER_TEMPLATE = r"""<|im_start|>system
 Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>
@@ -112,7 +117,7 @@ class TestXPUDecoderRerank(CustomTestCase):
         # --- HuggingFace reference (generation) ---
         with HFRunner(
             MODEL_PATH,
-            torch_dtype=TORCH_DTYPE,
+            torch_dtype=HF_TORCH_DTYPE,
             model_type="generation",
             output_str_only=False,
         ) as hf_runner:
@@ -156,16 +161,19 @@ class TestXPUDecoderRerank(CustomTestCase):
             self._assert_close_scores(prompts)
 
 
-# This cross-encoder test is ported from `test/manual/prefill_only/test_cross_encoder_models.py`,
-# which uses float32 with the triton backend. The `intel_xpu` attention backend currently only
-# supports the bfloat16 dtype, so we keep the triton backend here to preserve float32 parity.
 CROSS_ENCODER_MODEL_PATH = "BAAI/bge-reranker-v2-m3"
 CROSS_ENCODER_TP_SIZE = 1
 CROSS_ENCODER_SCORE_TOLERANCE = 1e-2
-CROSS_ENCODER_ATTENTION_BACKEND = "triton"
 CROSS_ENCODER_TORCH_DTYPE = torch.float32
+CROSS_ENCODER_ATTENTION_BACKEND = "triton"
+CROSS_ENCODER_MEM_FRACTION_STATIC = 0.65
 
 
+@unittest.skip(
+    "XPU store_cache supports only fp16/bf16/uint8 K/V; this fp32 cross-encoder "
+    "fails with 'store_cache only supports k/v dtype in {fp16, bf16, uint8}; got Float'. "
+    "Re-enable once more XPU KV cache dtypes are upstreamed."
+)
 class TestXPUCrossEncoderRerank(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -179,6 +187,7 @@ class TestXPUCrossEncoderRerank(CustomTestCase):
         torch_dtype,
         score_tolerance,
         attention_backend,
+        mem_fraction_static,
     ) -> None:
         with HFRunner(
             model_path,
@@ -186,6 +195,9 @@ class TestXPUCrossEncoderRerank(CustomTestCase):
             model_type="cross_encoder",
         ) as hf_runner:
             hf_scores = hf_runner.forward(prompts).scores
+
+        gc.collect()
+        empty_gpu_cache()
 
         with SRTRunner(
             model_path,
@@ -195,6 +207,7 @@ class TestXPUCrossEncoderRerank(CustomTestCase):
             attention_backend=attention_backend,
             chunked_prefill_size=-1,
             disable_radix_cache=True,
+            mem_fraction_static=mem_fraction_static,
         ) as srt_runner:
             srt_scores = srt_runner.forward(prompts).scores
 
@@ -220,6 +233,7 @@ class TestXPUCrossEncoderRerank(CustomTestCase):
                 CROSS_ENCODER_TORCH_DTYPE,
                 CROSS_ENCODER_SCORE_TOLERANCE,
                 CROSS_ENCODER_ATTENTION_BACKEND,
+                CROSS_ENCODER_MEM_FRACTION_STATIC,
             )
 
 

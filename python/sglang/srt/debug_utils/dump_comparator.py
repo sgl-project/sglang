@@ -152,7 +152,7 @@ def check_tensor_pair(
         value_baseline = fn(x_baseline).item()
         value_target = fn(x_target).item()
         print(
-            f"[{name}] {value_baseline :.4f} vs {value_target:.4f} (diff: {value_target - value_baseline:.4f})"
+            f"[{name}] {value_baseline:.4f} vs {value_target:.4f} (diff: {value_target - value_baseline:.4f})"
         )
 
     if x_baseline.shape != x_target.shape:
@@ -244,7 +244,9 @@ def _calc_rel_diff(x: torch.Tensor, y: torch.Tensor):
     x, y = x.double(), y.double()
     denominator = (x * x + y * y).sum()
     sim = 2 * (x * y).sum() / denominator
-    return 1 - sim
+    # Both all-zero: identical, and 0 / 0 would make the diff NaN. torch.where
+    # keeps this free of a host sync, so it is safe under graph capture.
+    return torch.where(denominator == 0, torch.zeros_like(sim), 1 - sim)
 
 
 def _load_object(path):

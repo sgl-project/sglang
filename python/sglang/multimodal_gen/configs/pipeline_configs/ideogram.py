@@ -11,10 +11,8 @@ from sglang.multimodal_gen.configs.models.encoders.ideogram import (
     Ideogram4TextEncoderConfig,
 )
 from sglang.multimodal_gen.configs.models.vaes.flux import Flux2VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    ImagePipelineConfig,
-    ModelTaskType,
-)
+from sglang.multimodal_gen.configs.pipeline_configs.base import ImagePipelineConfig
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 LATENT_SHIFT = (
     0.01984364,
@@ -308,3 +306,86 @@ class Ideogram4PipelineConfig(ImagePipelineConfig):
 @dataclass
 class Ideogram4DistilledPipelineConfig(Ideogram4PipelineConfig):
     dit_config: DiTConfig = field(default_factory=Ideogram4DistilledDiTConfig)
+
+
+@dataclass
+class Ideogram46PipelineConfig(Ideogram4PipelineConfig):
+    task_type: ModelTaskType = ModelTaskType.TI2I
+    dit_config: DiTConfig = field(default_factory=Ideogram4DistilledDiTConfig)
+    text_encoder_configs: tuple[EncoderConfig, ...] = field(
+        default_factory=lambda: (Ideogram4TextEncoderConfig(default_fp8=False),)
+    )
+
+    @staticmethod
+    def validate_canvas(width, height):
+        if (
+            min(width, height) < 256
+            or max(width, height) > 8192
+            or width * height > 4096**2
+            or max(width, height) > 6 * min(width, height)
+            or width % 16
+            or height % 16
+        ):
+            raise ValueError(f"Unsupported Ideogram 4.6 canvas {width}x{height}")
+
+    @staticmethod
+    def reference_size(image):
+        scale = min(1.0, (4096**2 / (image.width * image.height)) ** 0.5)
+        return tuple(max(32, int(side * scale) // 32 * 32) for side in image.size)
+
+    def output_size_condition_image(self, images):
+        return images[0]
+
+    def calculate_condition_image_size(self, image, width, height):
+        # Keep the original for snapback. Resize for encoding on the VAE path.
+        return None
+
+    def prepare_calculated_size(self, image):
+        return self.reference_size(image)
+
+
+def register():
+    from sglang.multimodal_gen.configs.sample.ideogram import (
+        Ideogram4FastSamplingParams,
+        Ideogram4InstantSamplingParams,
+        Ideogram4SamplingParams,
+        Ideogram46SamplingParams,
+    )
+    from sglang.multimodal_gen.registry import register_configs
+
+    register_configs(
+        sampling_param_cls=Ideogram46SamplingParams,
+        pipeline_config_cls=Ideogram46PipelineConfig,
+        hf_model_paths=[
+            "ideogram-ai/Ideogram-4.6-dev",
+            "ideogram-ai/Ideogram-4.6-dev-fp8",
+            "ideogram-ai/Ideogram-4.6-dev-nf4",
+        ],
+        model_detectors=[lambda value: value.lower() == "ideogram46pipeline"],
+    )
+    register_configs(
+        sampling_param_cls=Ideogram4FastSamplingParams,
+        pipeline_config_cls=Ideogram4DistilledPipelineConfig,
+        hf_model_paths=["fal/ideogram-v4-fast"],
+    )
+    register_configs(
+        sampling_param_cls=Ideogram4InstantSamplingParams,
+        pipeline_config_cls=Ideogram4DistilledPipelineConfig,
+        hf_model_paths=["fal/ideogram-v4-instant"],
+    )
+    register_configs(
+        sampling_param_cls=Ideogram4SamplingParams,
+        pipeline_config_cls=Ideogram4PipelineConfig,
+        hf_model_paths=[
+            "ideogram-ai/ideogram-4-fp8",
+            "ideogram-ai/ideogram-4-nf4",
+            "Comfy-Org/Ideogram-4",
+        ],
+        model_detectors=[
+            lambda hf_id: "ideogram4pipeline" in hf_id.lower(),
+            lambda hf_id: "ideogram-4-fp8" in hf_id.lower(),
+            lambda hf_id: "ideogram-4-nf4" in hf_id.lower(),
+            lambda hf_id: "comfy-org/ideogram-4" in hf_id.lower(),
+            lambda hf_id: "comfy-org--ideogram-4" in hf_id.lower(),
+        ],
+    )

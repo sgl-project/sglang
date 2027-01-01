@@ -6,29 +6,55 @@ from typing import Any, Optional, Union
 
 import torch
 
+from sglang.srt.utils import is_device_stream_capturing
+
 _PayloadDict = dict[str, Any]
 _TensorOrDict = Union[torch.Tensor, _PayloadDict]
 
 _DUMMY_DICT_KEY = "__dummy_key__"
 
 
+class DelayedHostInts:
+    """Snapshot a persistent vector of device integers on its producing stream."""
+
+    def __init__(self, source: torch.Tensor) -> None:
+        self._source = source
+        self._module = torch.get_device_module(source.device)
+        self._host = torch.empty_like(
+            source, device="cpu", pin_memory=source.device.type != "cpu"
+        )
+        self._copy_done = self._module.Event()
+        self._pending = False
+
+    def drain(self) -> list[int] | None:
+        if not self._pending:
+            return None
+        self._copy_done.synchronize()
+        self._pending = False
+        return self._host.tolist()
+
+    def step(self) -> list[int] | None:
+        value = self.drain()
+
+        # The producing stream orders this read before the next forward's
+        # writes. Drain the event before the next use of the pinned slot.
+        self._host.copy_(self._source, non_blocking=True)
+        self._copy_done.record(self._module.current_stream(self._source.device))
+        self._pending = True
+        return value
+
+
 @dataclass(slots=True, kw_only=True)
 class FutureTensors:
     _data: Optional[_PayloadDict]
-    _event: Optional[torch.cuda.Event]
+    _event: Optional[torch.Event]
     # Device-source clones must outlive the async d2h copy.
     _retained_device_clones: Optional[dict[str, torch.Tensor]] = None
 
     @classmethod
     def device_to_host(
-        cls, xs_device: _TensorOrDict, *, d2h_stream: torch.cuda.Stream
+        cls, xs_device: _TensorOrDict, *, d2h_stream: torch.Stream
     ) -> FutureTensors:
-        assert not torch.cuda.is_current_stream_capturing(), (
-            "FutureTensors.device_to_host must not be called during cuda-graph "
-            "capture: the d2h side-stream copy + pinned-host alloc cannot be "
-            "captured. Upper-layer callers are responsible for placing the d2h "
-            "staging OUTSIDE the cuda graph (not inside it)."
-        )
         if not isinstance(xs_device, dict):
             xs_device = {_DUMMY_DICT_KEY: xs_device}
 
@@ -42,6 +68,13 @@ class FutureTensors:
             )
         device = first_tensor.device
         del first_tensor
+
+        assert not is_device_stream_capturing(device), (
+            "FutureTensors.device_to_host must not be called during cuda-graph "
+            "capture: the d2h side-stream copy + pinned-host alloc cannot be "
+            "captured. Upper-layer callers are responsible for placing the d2h "
+            "staging OUTSIDE the cuda graph (not inside it)."
+        )
 
         tensors_device = {
             k: v for k, v in xs_device.items() if isinstance(v, torch.Tensor)
@@ -61,11 +94,12 @@ class FutureTensors:
             for key, x in tensors_device.items()
         }
 
-        d2h_stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(d2h_stream):
+        device_module = torch.get_device_module(device)
+        d2h_stream.wait_stream(device_module.current_stream(device))
+        with device_module.stream(d2h_stream):
             for key in tensors_device_cloned:
                 tensors_host[key].copy_(tensors_device_cloned[key], non_blocking=True)
-            event = torch.cuda.Event()
+            event = device_module.Event()
             event.record()
 
         return cls(
@@ -100,8 +134,13 @@ class FutureTensors:
 class DelayedDeviceHostHandler:
     """Stage device-side compute at step T, drain + postprocess host copy at step T+1."""
 
-    d2h_stream: torch.cuda.Stream
+    d2h_stream: torch.Stream
     _future: Optional[FutureTensors] = field(default=None)
+
+    def drain(self, *, postprocess_on_host: Callable[[_TensorOrDict], None]) -> None:
+        pending, self._future = self._future, None
+        if pending is not None:
+            postprocess_on_host(pending.wait())
 
     def step(
         self,
@@ -109,9 +148,7 @@ class DelayedDeviceHostHandler:
         compute_on_device: Callable[[], Optional[_TensorOrDict]],
         postprocess_on_host: Callable[[_TensorOrDict], None],
     ) -> None:
-        if (pending := self._future) is not None:
-            postprocess_on_host(pending.wait())
-            self._future = None
+        self.drain(postprocess_on_host=postprocess_on_host)
 
         # Must run on current stream, not d2h stream
         device_data = compute_on_device()

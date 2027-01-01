@@ -1,6 +1,7 @@
 from transformers import AutoTokenizer
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
 )
@@ -241,3 +242,12 @@ class Dots3Config(PretrainedConfig):
             raise ValueError(
                 f"`rope_scaling`'s factor field must be a number > 1, got {rope_scaling_factor}"
             )
+
+
+def _configure_dots3_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = (
+        model_config.hf_text_config.configure_draft_model()
+    )
+
+
+register_draft_model_config(Dots3Config, _configure_dots3_draft)

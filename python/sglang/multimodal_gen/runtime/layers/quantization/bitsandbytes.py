@@ -132,19 +132,37 @@ class BitsAndBytesLinearMethod(LinearMethodBase):
         if x.ndim > 2:
             x = x.reshape(-1, x.size(-1))
 
-        out_dim = sum(
-            quant_state.shape[0]
-            for quant_state in layer.weight.bnb_quant_state.values()
-        )
-        out = torch.empty(x.shape[0], out_dim, dtype=torch.bfloat16, device=x.device)
-        apply_bnb_4bit(x.to(torch.bfloat16), layer.weight, out)
-        out = out.to(original_type)
+        x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+        weight = layer.weight
+        quant_states = weight.bnb_quant_state
+        if len(quant_states) == 1:
+            from bitsandbytes import matmul_4bit
+
+            offsets = weight.bnb_shard_offsets
+            start = int(offsets[0])
+            stop = int(offsets[1])
+            w_shard = (
+                weight if start == 0 and stop >= weight.shape[0] else weight[start:stop]
+            )
+            out = matmul_4bit(x_bf16, w_shard.t(), quant_states[0])
+        else:
+            out_dim = sum(quant_state.shape[0] for quant_state in quant_states.values())
+            out = torch.empty(
+                x.shape[0], out_dim, dtype=torch.bfloat16, device=x.device
+            )
+            apply_bnb_4bit(x_bf16, weight, out)
+
+        if original_type != torch.bfloat16:
+            out = out.to(original_type)
 
         if len(original_shape) > 2:
             out = out.view(*original_shape[:-1], out.size(-1))
 
         if bias is not None:
-            out = out + bias
+            if torch.result_type(out, bias) == out.dtype:
+                out.add_(bias)
+            else:
+                out = out + bias
         return out
 
 
@@ -160,89 +178,17 @@ def apply_bnb_4bit(
     current_index = 0
     for i in range(len(quant_states)):
         output_size = quant_states[i].shape[0]
+        start = int(offsets[i])
+        stop = int(offsets[i + 1])
+        w_shard = (
+            weight if start == 0 and stop >= weight.shape[0] else weight[start:stop]
+        )
         out[:, current_index : current_index + output_size] = matmul_4bit(
             x,
-            weight[offsets[i] : offsets[i + 1]].t(),
+            w_shard.t(),
             quant_states[i],
         )
         current_index += output_size
-
-
-class BitsAndBytes4BitLinear(nn.Module):
-    """Storage-only bitsandbytes 4-bit linear for nn.Linear-based encoders."""
-
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        bias: bool = True,
-        compute_dtype: torch.dtype | None = None,
-    ) -> None:
-        super().__init__()
-        require_bitsandbytes()
-        self.in_features = in_features
-        self.out_features = out_features
-        self.compute_dtype = compute_dtype
-        quant_ratio = calculate_quant_ratio(compute_dtype or torch.get_default_dtype())
-        total_size = in_features * out_features
-        if total_size % quant_ratio != 0:
-            raise ValueError(
-                "The input size is not aligned with the quantized weight shape."
-            )
-
-        self.weight = nn.Parameter(
-            torch.empty(total_size // quant_ratio, 1, dtype=torch.uint8),
-            requires_grad=False,
-        )
-        set_weight_attrs(
-            self.weight,
-            {
-                "pack_factor": quant_ratio,
-                "use_bitsandbytes_4bit": True,
-            },
-        )
-        if bias:
-            self.bias = nn.Parameter(
-                torch.empty(
-                    out_features, dtype=compute_dtype or torch.get_default_dtype()
-                ),
-                requires_grad=False,
-            )
-        else:
-            self.register_parameter("bias", None)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        original_type = x.dtype
-        original_shape = x.shape
-        if x.ndim > 2:
-            x = x.reshape(-1, x.size(-1))
-
-        out = torch.empty(
-            x.shape[0], self.out_features, dtype=torch.bfloat16, device=x.device
-        )
-        apply_bnb_4bit(x.to(torch.bfloat16), self.weight, out)
-        out = out.to(original_type)
-
-        if len(original_shape) > 2:
-            out = out.view(*original_shape[:-1], out.size(-1))
-
-        if self.bias is not None:
-            out = out + self.bias
-        return out
-
-
-def swap_linears_to_bitsandbytes_4bit(module: nn.Module) -> None:
-    for name, child in list(module.named_children()):
-        if isinstance(child, nn.Linear):
-            replacement = BitsAndBytes4BitLinear(
-                child.in_features,
-                child.out_features,
-                bias=child.bias is not None,
-                compute_dtype=child.weight.dtype,
-            )
-            setattr(module, name, replacement)
-        else:
-            swap_linears_to_bitsandbytes_4bit(child)
 
 
 _BNB_4BIT_STATE_SUFFIXES = {

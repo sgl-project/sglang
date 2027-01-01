@@ -28,6 +28,7 @@ from typing import List
 
 from sglang.kernels.jit.utils.compile import toolchain
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def generate(spec: BuildSpec) -> str:
     )
     cudaflags = _quote_path_flags(
         toolchain.base_cuda_flags()
-        + toolchain.target_flags()
+        + toolchain.target_flags(spec.compile_arch, with_device=with_device)
         + list(spec.cuda_cflags)
         + include_flags
     )
@@ -169,7 +170,36 @@ def build(*, spec: BuildSpec, build_dir: pathlib.Path, build_file: str) -> pathl
             f"Failed to build JIT module {spec.module_name} in {build_dir}\n"
             f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
         )
+    if envs.SGLANG_JIT_LOG_RESOURCE_USAGE.get():
+        _log_resource_usage(
+            spec.module_name, (completed.stdout or "") + (completed.stderr or "")
+        )
     return build_dir / f"{spec.module_name}.so"
+
+
+# What the two device compilers call their resource report. nvcc routes it
+# through ptxas; hipcc emits clang remarks naming the analysis pass.
+_RESOURCE_MARKERS = ("ptxas info", "spill", "kernel-resource-usage")
+
+
+def _log_resource_usage(module_name: str, output: str) -> None:
+    """Replay the compiler's per-kernel resource report.
+
+    The build runs with `capture_output=True` and replays only on failure, so
+    without this the report is produced and then dropped. Ninja forwards each
+    subcommand's diagnostics onto its own stdout, so that is where this lands
+    regardless of which stream the compiler wrote to.
+    """
+    report = [
+        line.rstrip()
+        for line in output.splitlines()
+        # The echoed compile command also contains the flag that asked for the
+        # report, so match on the output's own markers, not on the flag.
+        if not line.startswith("[") and any(m in line for m in _RESOURCE_MARKERS)
+    ]
+    if not report:
+        return
+    logger.info("JIT resource usage for %s:\n%s", module_name, "\n".join(report))
 
 
 def scan_dependencies(build_dir: pathlib.Path) -> List[pathlib.Path]:
@@ -197,8 +227,8 @@ def scan_dependencies(build_dir: pathlib.Path) -> List[pathlib.Path]:
 def _parse_depfile(text: str) -> List[str]:
     """Prerequisites from a make-style ``.d`` file.
 
-    Handles the escapes both producers emit: ``\\`` line continuations, and
-    ``\\ `` for spaces inside a path.
+    Handles the escapes both producers emit: ``\\`` line continuations,
+    ``\\ `` for spaces, ``\\#`` for ``#``, and ``$$`` for ``$``.
     """
     joined = text.replace("\\\r\n", " ").replace("\\\n", " ")
     tokens: List[str] = []
@@ -211,10 +241,18 @@ def _parse_depfile(text: str) -> List[str]:
         while index < len(prerequisites):
             char = prerequisites[index]
             if char == "\\" and index + 1 < len(prerequisites):
-                if prerequisites[index + 1] in " \\":
+                if prerequisites[index + 1] in " \\#":
                     current.append(prerequisites[index + 1])
                     index += 2
                     continue
+            if (
+                char == "$"
+                and index + 1 < len(prerequisites)
+                and prerequisites[index + 1] == "$"
+            ):
+                current.append("$")
+                index += 2
+                continue
             if char.isspace():
                 if current:
                     tokens.append("".join(current))
