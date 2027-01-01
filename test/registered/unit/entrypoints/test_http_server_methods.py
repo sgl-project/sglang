@@ -67,7 +67,7 @@ class TestStateChangingHttpMethods(CustomTestCase):
             with self.subTest(path=path):
                 self.assertIn("post", paths[path])
                 self.assertNotIn("get", paths[path])
-        for path in ("/ready", "/health", "/get_model_info", "/get_weights_by_name"):
+        for path in ("/ready", "/health", "/model_info", "/get_weights_by_name"):
             with self.subTest(path=path):
                 self.assertIn("get", paths[path])
 
