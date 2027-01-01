@@ -346,6 +346,8 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
             all(name.startswith(family) for name in device_names)
             for family in (
                 "NVIDIA B300",
+                "NVIDIA B200",
+                "NVIDIA GB200",
                 "NVIDIA H200",
                 "NVIDIA GB10",
                 "NVIDIA RTX PRO 6000 Blackwell",
@@ -362,7 +364,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         return self._matches_auto_online_adaln_devices(server_args)
 
     def _configure_online_adaln(self, server_args) -> None:
-        # Measured H200/B300, GB10 and RTX PRO 6000 Blackwell recipes avoid keeping
+        # Measured H200/B200/B300, GB10 and RTX PRO 6000 Blackwell recipes avoid keeping
         # 24.2 GiB of constant AdaLN projections resident. Explicit choices and
         # custom weights win.
         if (
