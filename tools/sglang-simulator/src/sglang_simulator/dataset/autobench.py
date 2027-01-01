@@ -171,28 +171,32 @@ def sample_autobench_requests(
                 continue
             try:
                 row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("expected a JSON object")
                 prompt, prompt_kind = _normalize_prompt(row)
                 prompt_len, text_prompt_len, vision_prompt_len = _prompt_lengths(
                     row, prompt, prompt_kind, tokenizer
                 )
+
+                output_len = fixed_output_len
+                for key in (
+                    "output_len",
+                    "max_tokens",
+                    "max_completion_tokens",
+                    "completion_tokens",
+                ):
+                    output_len = output_len or row.get(key)
+                output_len = int(output_len or 256)
             except (TypeError, ValueError, json.JSONDecodeError) as error:
                 raise ValueError(
                     f"Invalid Autobench row {line_number} in {dataset_path}: {error}"
                 ) from error
 
-            output_len = fixed_output_len
-            for key in (
-                "output_len",
-                "max_tokens",
-                "max_completion_tokens",
-                "completion_tokens",
-            ):
-                output_len = output_len or row.get(key)
             dataset.append(
                 DatasetRow(
                     prompt=prompt,
                     prompt_len=prompt_len,
-                    output_len=int(output_len or 256),
+                    output_len=output_len,
                     text_prompt_len=text_prompt_len,
                     vision_prompt_len=vision_prompt_len,
                     image_data=row.get("image_data"),
