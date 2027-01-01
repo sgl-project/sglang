@@ -11,22 +11,30 @@ import torch
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.utils.torch_utils import randn_tensor
 
+from sglang.kernels.arch import current_arch
 from sglang.multimodal_gen.configs.sample.glmimage import (
     GLM_IMAGE_RESOLUTION_ALIGNMENT,
     align_glm_image_resolution,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.conditioning import use_gpu_conditioning_hash
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.models.dits.glm_image import GlmImageKVCache
+from sglang.multimodal_gen.runtime.models.glm_image_ar_fast import (
+    maybe_generate_prior_tokens_fast,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
     StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.glm_image_ar_sm120 import (
+    try_generate_glm_image_ar_sm120,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -510,13 +518,34 @@ class GlmImageAR(PipelineStage):
                             int(source_w),
                         ).squeeze(0)
                     )
-            outputs = self.vision_language_encoder.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=True,
-            )
-            input_len = inputs["input_ids"].shape[-1]
-            generated_ids = outputs[0][input_len:]
+            active_quality = getattr(self, "_active_request_quality", "lossless")
+            generated_ids = None
+            if (
+                quality_allows(active_quality, "lossless")
+                and current_platform.is_cuda()
+            ):
+                arch = current_arch()
+                if arch.is_sm(9, 0):
+                    generated_ids = maybe_generate_prior_tokens_fast(
+                        model=self.vision_language_encoder,
+                        inputs=inputs,
+                        max_new_tokens=max_new_tokens,
+                        quality=active_quality,
+                    )
+                elif arch.is_sm(12, 0):
+                    generated_ids = try_generate_glm_image_ar_sm120(
+                        self.vision_language_encoder,
+                        inputs,
+                        max_new_tokens=max_new_tokens,
+                    )
+            if generated_ids is None:
+                outputs = self.vision_language_encoder.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=True,
+                )
+                input_len = inputs["input_ids"].shape[-1]
+                generated_ids = outputs[0][input_len:]
             usage = None
 
         prior_token_ids = self._extract_prior_token_ids(
@@ -803,25 +832,12 @@ class GlmImageAR(PipelineStage):
         else:
             prior_token_ids = []
             output_usages = []
-            for output_idx in range(num_outputs):
-                output_seed = _seed_for_output(seed, output_idx)
-                if output_seed is None:
-                    prior_token_id, output_prior_token_image_ids, output_usage = (
-                        self.generate_prior_tokens(
-                            prompt=prompt,
-                            image=ar_condition_images,
-                            height=height,
-                            width=width,
-                            server_args=server_args,
-                        )
-                    )
-                else:
-                    with torch.random.fork_rng(
-                        devices=rng_devices,
-                        enabled=True,
-                        device_type=rng_device_type,
-                    ):
-                        torch.manual_seed(output_seed)
+            prev_quality = getattr(self, "_active_request_quality", "lossless")
+            self._active_request_quality = getattr(batch, "quality", None) or "lossless"
+            try:
+                for output_idx in range(num_outputs):
+                    output_seed = _seed_for_output(seed, output_idx)
+                    if output_seed is None:
                         prior_token_id, output_prior_token_image_ids, output_usage = (
                             self.generate_prior_tokens(
                                 prompt=prompt,
@@ -829,13 +845,33 @@ class GlmImageAR(PipelineStage):
                                 height=height,
                                 width=width,
                                 server_args=server_args,
-                                seed=output_seed,
                             )
                         )
-                prior_token_ids.append(prior_token_id)
-                output_usages.append(output_usage)
-                if prior_token_image_ids is None:
-                    prior_token_image_ids = output_prior_token_image_ids
+                    else:
+                        with torch.random.fork_rng(
+                            devices=rng_devices,
+                            enabled=True,
+                            device_type=rng_device_type,
+                        ):
+                            torch.manual_seed(output_seed)
+                            (
+                                prior_token_id,
+                                output_prior_token_image_ids,
+                                output_usage,
+                            ) = self.generate_prior_tokens(
+                                prompt=prompt,
+                                image=ar_condition_images,
+                                height=height,
+                                width=width,
+                                server_args=server_args,
+                                seed=output_seed,
+                            )
+                    prior_token_ids.append(prior_token_id)
+                    output_usages.append(output_usage)
+                    if prior_token_image_ids is None:
+                        prior_token_image_ids = output_prior_token_image_ids
+            finally:
+                self._active_request_quality = prev_quality
 
         prior_token_id = torch.cat(prior_token_ids, dim=0)
         prior_token_id = prior_token_id.to(device=device)

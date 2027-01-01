@@ -18,16 +18,28 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
+    GLM_IMAGE_SM90_FUSIONS,
     BitExactFusionGate,
     can_use_fused_qk_head_layernorm,
+    can_use_glm_sm90_quack_linear_gelu,
+    can_use_glm_sm90_quack_packed_qkv,
     can_use_linear_gelu,
     fused_linear_gelu_tanh,
     fused_qk_head_layernorm,
+    glm_sm90_dual_stream_ln_modulate,
+    glm_sm90_dual_stream_resnorm_modulate,
+    glm_sm90_dual_stream_resnorm_modulate_split,
+    glm_sm90_packed_qkv_qknorm_rope,
+    glm_sm90_qknorm_rope_inplace,
+    glm_sm90_quack_linear_gelu,
+    glm_sm90_quack_packed_qkv,
     is_plain_layer_norm,
     residual_gate_add,
     tensors_equal,
+    unwrap_glm_sm90_linear_params,
 )
 from sglang.multimodal_gen.configs.models.dits.glmimage import GlmImageDitConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -43,6 +55,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
+    pack_rows_into_one_buffer,
+    rows_of_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import FeedForward
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -414,8 +429,14 @@ class GlmImageGELU(nn.Module):
         # lossless/high fusion site: up-proj GEMM + tanh-GELU in cublasLt
         # epilogue. Off by default; mounted per batch by the denoising stage.
         FUSED_LINEAR_GELU.mark(self, "proj")
+        GLM_IMAGE_SM90_FUSIONS.mark(self)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if GLM_IMAGE_SM90_FUSIONS.is_enabled(
+            self
+        ) and can_use_glm_sm90_quack_linear_gelu(self.proj, hidden_states):
+            w_proj, b_proj = unwrap_glm_sm90_linear_params(self.proj)
+            return glm_sm90_quack_linear_gelu(hidden_states, w_proj, b_proj)
         if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
             self.proj, hidden_states
         ):
@@ -569,7 +590,137 @@ class GlmImageAttention(torch.nn.Module):
             softmax_scale=None,
             causal=False,
             supported_attention_backends=supported_attention_backends,
+            capture_dense_attention=current_arch().is_sm(9, 0),
         )
+        self._qkv_packed = False
+        GLM_IMAGE_SM90_FUSIONS.mark(self)
+
+    def fuse_projection_weights(self) -> None:
+        """Pack to_q/to_k/to_v into consecutive rows of one buffer (zero extra VRAM)."""
+        layers = (self.to_q, self.to_k, self.to_v)
+        if not all(
+            type(layer) is ColumnParallelLinear
+            and isinstance(
+                getattr(layer, "quant_method", None), UnquantizedLinearMethod
+            )
+            and layer.weight.is_cuda
+            and layer.weight.dtype == torch.bfloat16
+            for layer in layers
+        ):
+            return
+        pack_rows_into_one_buffer([layer.weight for layer in layers])
+        if all(layer.bias is not None for layer in layers):
+            pack_rows_into_one_buffer([layer.bias for layer in layers])
+        self._qkv_packed = True
+
+    def _packed_qkv_params(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        layers = (self.to_q, self.to_k, self.to_v)
+        if (
+            not self._qkv_packed
+            or torch.compiler.is_compiling()
+            or not all(type(layer) is ColumnParallelLinear for layer in layers)
+            or any(layer._forward_hooks or layer._forward_pre_hooks for layer in layers)
+            or layers[0].weight.device != device
+        ):
+            return None
+        weight = rows_of_one_buffer([layer.weight for layer in layers])
+        if weight is None:
+            return None
+        if layers[0].bias is None:
+            if not all(layer.bias is None for layer in layers):
+                return None
+            return weight, None
+        if any(layer.bias is None for layer in layers):
+            return None
+        bias = rows_of_one_buffer([layer.bias for layer in layers])
+        if bias is None:
+            return None
+        return weight, bias
+
+    def forward_joint(
+        self,
+        joint_hidden_states: torch.Tensor,
+        text_seq_length: int,
+        image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        skip_txt_out: bool = False,
+    ) -> torch.Tensor:
+        """Unified [txt|img] SM90 fast path: packed QuACK QKV + fused QK-LN/RoPE."""
+        packed = self._packed_qkv_params(joint_hidden_states.device)
+        if (
+            packed is not None
+            and image_rotary_emb is not None
+            and self.norm_q is not None
+            and self.norm_k is not None
+            and is_plain_layer_norm(self.norm_q, 128)
+            and is_plain_layer_norm(self.norm_k, 128)
+            and self.norm_q.eps == self.norm_k.eps
+            and self.num_local_heads == self.num_local_kv_heads
+            and joint_hidden_states.dtype == torch.bfloat16
+        ):
+            w_qkv, b_qkv = packed
+            if can_use_glm_sm90_quack_packed_qkv(joint_hidden_states, w_qkv, b_qkv):
+                qkv = glm_sm90_quack_packed_qkv(joint_hidden_states, w_qkv, b_qkv)
+            else:
+                qkv = F.linear(joint_hidden_states, w_qkv, b_qkv)
+            cos, sin = image_rotary_emb
+            query, key, value = glm_sm90_packed_qkv_qknorm_rope(
+                qkv,
+                cos.contiguous(),
+                sin.contiguous(),
+                self.num_local_heads,
+                text_seq_length,
+                self.norm_q.eps,
+            )
+        else:
+            query, _ = self.to_q(joint_hidden_states)
+            key, _ = self.to_k(joint_hidden_states)
+            value, _ = self.to_v(joint_hidden_states)
+            query = query.unflatten(2, (self.num_local_heads, -1))
+            key = key.unflatten(2, (self.num_local_kv_heads, -1))
+            value = value.unflatten(2, (self.num_local_kv_heads, -1))
+            if (
+                image_rotary_emb is not None
+                and self.norm_q is not None
+                and self.norm_k is not None
+                and is_plain_layer_norm(self.norm_q, 128)
+                and is_plain_layer_norm(self.norm_k, 128)
+                and self.norm_q.eps == self.norm_k.eps
+                and query.dtype == torch.bfloat16
+            ):
+                cos, sin = image_rotary_emb
+                query, key = glm_sm90_qknorm_rope_inplace(
+                    query,
+                    key,
+                    cos.contiguous(),
+                    sin.contiguous(),
+                    text_seq_length,
+                    self.norm_q.eps,
+                )
+            else:
+                if self.norm_q is not None and self.norm_k is not None:
+                    query, key = _glm_qk_layernorm(
+                        self.norm_q, self.norm_k, query, key, query.dtype
+                    )
+                if image_rotary_emb is not None:
+                    cos, sin = image_rotary_emb
+                    q_img = query[:, text_seq_length:, :, :]
+                    k_img = key[:, text_seq_length:, :, :]
+                    q_rot, k_rot = self.rotary_emb(
+                        query=q_img, key=k_img, cos=cos, sin=sin
+                    )
+                    if q_rot.data_ptr() != q_img.data_ptr():
+                        q_img.copy_(q_rot)
+                    if k_rot.data_ptr() != k_img.data_ptr():
+                        k_img.copy_(k_rot)
+
+        attn_out = self.attn(query, key, value, num_replicated_prefix=text_seq_length)
+        attn_out = attn_out.flatten(2, 3).to(query.dtype)
+        if skip_txt_out:
+            attn_out = attn_out[:, text_seq_length:]
+        attn_out, _ = self.to_out[0](attn_out)
+        return attn_out
 
     def forward(
         self,
@@ -971,6 +1122,74 @@ class GlmImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             arch_config.patch_size * arch_config.patch_size * arch_config.out_channels,
             bias=True,
         )
+        self._adaln_pack_groups: tuple[tuple[int, int], ...] = ()
+        GLM_IMAGE_SM90_FUSIONS.mark(self)
+
+    @torch.no_grad()
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        if not current_arch().is_sm(9, 0):
+            return
+        for block in self.transformer_blocks:
+            block.attn1.fuse_projection_weights()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        adaln_linears = [block.norm1.linear for block in self.transformer_blocks]
+        if adaln_linears and all(
+            type(layer) is ReplicatedLinear
+            and isinstance(
+                getattr(layer, "quant_method", None), UnquantizedLinearMethod
+            )
+            and layer.weight.is_cuda
+            and layer.weight.dtype == torch.bfloat16
+            for layer in adaln_linears
+        ):
+            # Pack adaLN in 5-block chunks (~240 MiB transient instead of 1.44 GiB
+            # monolithic spike) so peak startup VRAM stays flat while eliminating
+            # 83% of per-step adaLN GEMV launches.
+            groups: list[tuple[int, int]] = []
+            chunk = 5
+            for start in range(0, len(adaln_linears), chunk):
+                end = min(start + chunk, len(adaln_linears))
+                sub = adaln_linears[start:end]
+                pack_rows_into_one_buffer([layer.weight for layer in sub])
+                if all(layer.bias is not None for layer in sub):
+                    pack_rows_into_one_buffer([layer.bias for layer in sub])
+                groups.append((start, end))
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            self._adaln_pack_groups = tuple(groups)
+
+    def _packed_adaln_groups(
+        self, device: torch.device
+    ) -> list[tuple[int, int, torch.Tensor, torch.Tensor | None]] | None:
+        if not self._adaln_pack_groups or torch.compiler.is_compiling():
+            return None
+        layers = [block.norm1.linear for block in self.transformer_blocks]
+        if (
+            not layers
+            or any(layer._forward_hooks or layer._forward_pre_hooks for layer in layers)
+            or layers[0].weight.device != device
+        ):
+            return None
+        out: list[tuple[int, int, torch.Tensor, torch.Tensor | None]] = []
+        for start, end in self._adaln_pack_groups:
+            sub = layers[start:end]
+            weight = rows_of_one_buffer([layer.weight for layer in sub])
+            if weight is None:
+                return None
+            if sub[0].bias is None:
+                if not all(layer.bias is None for layer in sub):
+                    return None
+                bias = None
+            else:
+                if any(layer.bias is None for layer in sub):
+                    return None
+                bias = rows_of_one_buffer([layer.bias for layer in sub])
+                if bias is None:
+                    return None
+            out.append((start, end, weight, bias))
+        return out
 
     def forward(
         self,
@@ -1087,16 +1306,180 @@ class GlmImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         temb = F.silu(temb)
 
         # 3. Transformer blocks
-        for idx, block in enumerate(self.transformer_blocks):
-            hidden_states, encoder_hidden_states = block(
-                hidden_states,
-                encoder_hidden_states,
-                temb,
-                image_rotary_emb,
-                attention_mask,
-                attention_kwargs,
-                kv_cache=kv_caches[idx] if kv_caches is not None else None,
+        use_sm90_joint = (
+            GLM_IMAGE_SM90_FUSIONS.is_enabled(self)
+            and kv_caches is None
+            and attention_mask is None
+            and not attention_kwargs
+            and not self.training
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[-1] == 4096
+            and len(self.transformer_blocks) > 0
+            and not any(
+                b._forward_hooks
+                or b._forward_pre_hooks
+                or b.norm1._forward_hooks
+                or b.attn1._forward_hooks
+                or b.norm2._forward_hooks
+                or b.norm2_context._forward_hooks
+                or b.ff._forward_hooks
+                for b in self.transformer_blocks
             )
+        )
+        if use_sm90_joint:
+            num_blocks = len(self.transformer_blocks)
+            dim = hidden_states.shape[-1]
+            text_seq_length = encoder_hidden_states.shape[1]
+            packed_groups = self._packed_adaln_groups(temb.device)
+            if packed_groups is not None:
+                group_embs = [
+                    F.linear(temb, gw, gb).view(temb.shape[0], end - start, 12, dim)
+                    for start, end, gw, gb in packed_groups
+                ]
+                all_embs = (
+                    group_embs[0]
+                    if len(group_embs) == 1
+                    else torch.cat(group_embs, dim=1)
+                )
+            else:
+                all_embs = None
+
+            x_joint = torch.cat([encoder_hidden_states, hidden_states], dim=1)
+            split_ff = (
+                hidden_states.shape[0] == 1
+                and hidden_states.shape[1] >= 2048
+                and hidden_states.shape[1] % 256 == 0
+                and text_seq_length < 128
+            )
+            pending_ff = None
+            pending_ff_txt = None
+            prev_gate_mlp = None
+            prev_c_gate_mlp = None
+            for idx, block in enumerate(self.transformer_blocks):
+                if all_embs is not None:
+                    emb = all_embs[:, idx]
+                    shift_msa = emb[:, 0]
+                    c_shift_msa = emb[:, 1]
+                    scale_msa = emb[:, 2]
+                    c_scale_msa = emb[:, 3]
+                    gate_msa = emb[:, 4]
+                    c_gate_msa = emb[:, 5]
+                    shift_mlp = emb[:, 6]
+                    c_shift_mlp = emb[:, 7]
+                    scale_mlp = emb[:, 8]
+                    c_scale_mlp = emb[:, 9]
+                    gate_mlp = emb[:, 10]
+                    c_gate_mlp = emb[:, 11]
+                else:
+                    emb, _ = block.norm1.linear(temb)
+                    (
+                        shift_msa,
+                        c_shift_msa,
+                        scale_msa,
+                        c_scale_msa,
+                        gate_msa,
+                        c_gate_msa,
+                        shift_mlp,
+                        c_shift_mlp,
+                        scale_mlp,
+                        c_scale_mlp,
+                        gate_mlp,
+                        c_gate_mlp,
+                    ) = emb.chunk(12, dim=1)
+
+                eps1 = block.norm1.norm.eps
+                if pending_ff is None:
+                    norm_attn_in = glm_sm90_dual_stream_ln_modulate(
+                        x_joint,
+                        scale_msa,
+                        shift_msa,
+                        c_scale_msa,
+                        c_shift_msa,
+                        text_seq_length,
+                        eps1,
+                    )
+                elif pending_ff_txt is not None:
+                    norm_attn_in, x_joint = glm_sm90_dual_stream_resnorm_modulate_split(
+                        pending_ff,
+                        pending_ff_txt,
+                        x_joint,
+                        prev_gate_mlp,
+                        scale_msa,
+                        shift_msa,
+                        prev_c_gate_mlp,
+                        c_scale_msa,
+                        c_shift_msa,
+                        text_seq_length,
+                        eps1,
+                    )
+                else:
+                    norm_attn_in, x_joint = glm_sm90_dual_stream_resnorm_modulate(
+                        pending_ff,
+                        x_joint,
+                        prev_gate_mlp,
+                        scale_msa,
+                        shift_msa,
+                        prev_c_gate_mlp,
+                        c_scale_msa,
+                        c_shift_msa,
+                        text_seq_length,
+                        eps1,
+                    )
+
+                is_last = idx == num_blocks - 1
+                attn_out = block.attn1.forward_joint(
+                    norm_attn_in,
+                    text_seq_length=text_seq_length,
+                    image_rotary_emb=image_rotary_emb,
+                    skip_txt_out=is_last,
+                )
+
+                if is_last:
+                    x_img = x_joint[:, text_seq_length:].contiguous()
+                    norm_img, x_img = block.norm2(
+                        x_img,
+                        attn_out,
+                        gate_msa.unsqueeze(1),
+                        shift_mlp.unsqueeze(1),
+                        scale_mlp.unsqueeze(1),
+                    )
+                    ff_img = block.ff(norm_img)
+                    hidden_states = residual_gate_add(
+                        x_img, ff_img, gate_mlp.unsqueeze(1)
+                    )
+                else:
+                    norm_ff_in, x_joint = glm_sm90_dual_stream_resnorm_modulate(
+                        attn_out,
+                        x_joint,
+                        gate_msa,
+                        scale_mlp,
+                        shift_mlp,
+                        c_gate_msa,
+                        c_scale_mlp,
+                        c_shift_mlp,
+                        text_seq_length,
+                        block.norm2.eps,
+                    )
+                    if split_ff:
+                        pending_ff = block.ff(norm_ff_in[:, text_seq_length:])
+                        pending_ff_txt = block.ff(norm_ff_in[:, :text_seq_length])
+                    else:
+                        pending_ff = block.ff(norm_ff_in)
+                        pending_ff_txt = None
+                    prev_gate_mlp = gate_mlp
+                    prev_c_gate_mlp = c_gate_mlp
+        else:
+            for idx, block in enumerate(self.transformer_blocks):
+                hidden_states, encoder_hidden_states = block(
+                    hidden_states,
+                    encoder_hidden_states,
+                    temb,
+                    image_rotary_emb,
+                    attention_mask,
+                    attention_kwargs,
+                    kv_cache=kv_caches[idx] if kv_caches is not None else None,
+                )
 
         # 4. Output norm & projection
         hidden_states = self.norm_out(hidden_states, temb)

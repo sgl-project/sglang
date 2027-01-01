@@ -26,6 +26,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
+    GLM_IMAGE_SM90_FUSIONS,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
     LINGBOT_VIDEO_GATED_RESIDUAL,
@@ -216,6 +217,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
     ("lossless", FUSED_LN_MODULATE),
+    ("lossless", GLM_IMAGE_SM90_FUSIONS),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
     # Ideogram's reference keeps the norm statistics in fp32; the

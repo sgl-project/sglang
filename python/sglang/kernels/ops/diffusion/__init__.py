@@ -358,6 +358,10 @@ _EXPORTS: dict[str, str] = {
     "nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "can_use_nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "try_flux2_token_cat_nvfp4": "layout.flux2_token_cat_nvfp4_jit",
+    "FLASH_DECODE_SPLITS": "gemm.glm_image_ar_sm120_jit",
+    "can_use_glm_image_ar_sm120": "gemm.glm_image_ar_sm120_jit",
+    "glm_image_ar_sm120_ops": "gemm.glm_image_ar_sm120_jit",
+    "is_glm_image_ar_sm120_supported": "gemm.glm_image_ar_sm120_jit",
     # Fusion-site policy: quality gate, first-sight verification, mount
     "BitExactFusionGate": "sites.bitexact_gate",
     "flashinfer_rmsnorm_diagnostic_hint": "sites.bitexact_gate",
@@ -368,6 +372,17 @@ _EXPORTS: dict[str, str] = {
     "fused_rmsnorm_scale": "sites.fused_gate_rmsnorm_site",
     "fused_rmsnorm_tanh_residual": "sites.fused_gate_rmsnorm_site",
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
+    "GLM_IMAGE_SM90_FUSIONS": "sites.glm_image_sm90_site",
+    "can_use_glm_sm90_quack_linear_gelu": "sites.glm_image_sm90_site",
+    "can_use_glm_sm90_quack_packed_qkv": "sites.glm_image_sm90_site",
+    "glm_sm90_dual_stream_ln_modulate": "sites.glm_image_sm90_site",
+    "glm_sm90_dual_stream_resnorm_modulate": "sites.glm_image_sm90_site",
+    "glm_sm90_dual_stream_resnorm_modulate_split": "sites.glm_image_sm90_site",
+    "glm_sm90_packed_qkv_qknorm_rope": "sites.glm_image_sm90_site",
+    "glm_sm90_qknorm_rope_inplace": "sites.glm_image_sm90_site",
+    "glm_sm90_quack_linear_gelu": "sites.glm_image_sm90_site",
+    "glm_sm90_quack_packed_qkv": "sites.glm_image_sm90_site",
+    "unwrap_glm_sm90_linear_params": "sites.glm_image_sm90_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
     "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
@@ -780,6 +795,12 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+_register(
+    "glm_image_ar_sm120_ops",
+    KernelBackend.JIT,
+    frozenset({spec.CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+    op="glm_image_ar_sm120",
+)
 
 
 def __getattr__(name: str) -> Any:
