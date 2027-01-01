@@ -498,7 +498,7 @@ class TestAcceptRoutingOnTargetShards(CustomTestCase):
         predict = torch.arange(BS * STRIDE)
         lens = torch.zeros(BS, dtype=torch.int64)
         sampled = mock.Mock(return_value=(lens, lens, lens))
-        greedy = mock.Mock(return_value=(lens, lens, lens))
+        greedy = mock.Mock(return_value=(lens, torch.ones_like(lens), lens))
         block = DraftBlockResult(
             draft_tokens=torch.zeros(BS, GAMMA, dtype=torch.int64),
             corrected_logits=torch.randn(BS, GAMMA, SHARD),
@@ -512,11 +512,12 @@ class TestAcceptRoutingOnTargetShards(CustomTestCase):
             mock.patch.object(dspark_verify, "accept_sampling_sharded", sampled),
             mock.patch.object(dspark_verify.AcceptGreedy, "execute", greedy),
         ):
-            self._accept(
+            _, bonus, _ = self._accept(
                 draft_block=block,
                 facts=SamplingFacts(any_greedy=True),
                 target_predict=predict,
             )
+        self.assertEqual(bonus.tolist(), [1, 0, 0])
         self.assertTrue(sampled.call_args.kwargs["target_sharded"])
         self.assertIs(greedy.call_args.kwargs["target_predict"], predict)
 

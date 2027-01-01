@@ -132,8 +132,8 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
-    is_gfx942_supported,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_hip,
     is_npu,
 )
