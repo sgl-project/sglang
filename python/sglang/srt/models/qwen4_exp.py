@@ -150,6 +150,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_npu,
+    is_sm120,
     logger,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -2256,11 +2257,14 @@ class Qwen4ExpLayerExtensionMixin:
     def hc_norms(self, prepared_norm, next_norm):
         norms = _HCNorms(prepared_norm, next_norm)
         # A prepared norm can only follow its residual without row movement.
+        # Under --ep-size > 1 with moe_a2a_backend=none (AllReduce EP), every
+        # rank holds identical token rows with zero row movement.
+        ep_no_row_movement = get_parallel().moe_ep_size == 1 or is_sm120()
         self._hc_norms = (
             norms
             if get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
-            and get_parallel().moe_ep_size == 1
+            and ep_no_row_movement
             and not get_attn_tp_context().input_scattered
             and get_moe_a2a_backend().is_none()
             else None

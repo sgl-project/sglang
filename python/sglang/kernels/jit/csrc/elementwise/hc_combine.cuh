@@ -10,6 +10,9 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <cmath>
+#include <limits>
+
 namespace sglang {
 
 struct HcCombineParams {
@@ -388,6 +391,221 @@ struct HcCombineSplitKernel {
     LaunchKernel(dim3(num_tokens, kSplit * kHcCount, 1), kGateThreads, device.unwrap())
         .enable_pdl(kUsePDL)(gate_kernel, params);
     LaunchKernel(dim3(num_tokens, kSplit, 1), kApplyThreads, device.unwrap()).enable_pdl(kUsePDL)(apply_kernel, params);
+  }
+};
+
+struct HcCombineNormParams {
+  const void* block_output;     // [M, H]
+  const void* residual;         // [M, HC * H]
+  const void* normed_residual;  // [M, HC * H]
+  const void* inject_weight;    // [HC, HC * H]
+  const void* norm_weight;      // [HC * H]
+  void* output;                 // [M, HC * H]
+  void* normalized;             // [M, HC * H]
+  float eps;
+};
+
+/**
+ * \brief Fused HyperConnection combine + per-branch grouped Gemma RMSNorm:
+ *
+ *   a[m, c] = 2 * sigmoid(dot(normed_residual[m], inject_weight[c]) / kHcCount)
+ *   output[m, c, i] = Float(residual[m, c, i] + a[m, c] * block_output[m, i])
+ *   normalized[m, c, i] = Float(output[m, c, i] * rsqrt(mean(output[m, c]^2) + eps) * (1 + norm_weight[c, i]))
+ *
+ * Grid is (M, kHcCount) so M uses CUDA's 2^31-1 grid.x limit (supporting long
+ * prefills >= 65536 rows) while kHcCount stays in grid.y.
+ */
+template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
+__global__ __launch_bounds__(
+    ((device::kWarpThreads == 32 && (kHiddenSize / 8) % 160 == 0)
+         ? 160
+         : 64)) void hc_combine_gemma_rmsnorm_kernel(const HcCombineNormParams __grid_constant__ params) {
+  using namespace device;
+  using Float2 = packed_t<Float>;
+  using Storage = AlignedVector<Float2, 4>;  // 8 elements, 16 bytes
+  constexpr uint32_t kVecLen = 8;
+  constexpr uint32_t kNumThreads = (kWarpThreads == 32 && (kHiddenSize / kVecLen) % 160 == 0) ? 160 : 64;
+  constexpr int64_t kRowSize = kHcCount * kHiddenSize;
+  constexpr uint32_t kVecsPerBranch = kHiddenSize / kVecLen;
+  constexpr uint32_t kVecsPerRow = kRowSize / kVecLen;
+  constexpr uint32_t kDotVecsPerThread = kVecsPerRow / kNumThreads;
+  constexpr uint32_t kBranchVecsPerThread = kVecsPerBranch / kNumThreads;
+  constexpr uint32_t kNumWarps = kNumThreads / kWarpThreads;
+
+  static_assert(kNumThreads % kWarpThreads == 0);
+  static_assert(kVecsPerBranch % kNumThreads == 0);
+  static_assert(kVecsPerRow % kNumThreads == 0);
+
+  const uint32_t m = blockIdx.x;
+  const uint32_t branch = blockIdx.y;
+  const uint32_t warp_id = threadIdx.x / kWarpThreads;
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+
+  const auto y_ptr = pointer::offset<Float>(params.block_output, static_cast<int64_t>(m) * kHiddenSize);
+  const auto r_branch = pointer::offset<Float>(
+      params.residual, static_cast<int64_t>(m) * kRowSize + static_cast<int64_t>(branch) * kHiddenSize);
+  const auto n_ptr = pointer::offset<Float>(params.normed_residual, static_cast<int64_t>(m) * kRowSize);
+  const auto wc_ptr = pointer::offset<Float>(params.inject_weight, static_cast<int64_t>(branch) * kRowSize);
+  const auto nw_branch = pointer::offset<Float>(params.norm_weight, static_cast<int64_t>(branch) * kHiddenSize);
+  const auto out_branch = pointer::offset<Float>(
+      params.output, static_cast<int64_t>(m) * kRowSize + static_cast<int64_t>(branch) * kHiddenSize);
+  const auto norm_branch = pointer::offset<Float>(
+      params.normalized, static_cast<int64_t>(m) * kRowSize + static_cast<int64_t>(branch) * kHiddenSize);
+
+  PDLWaitPrimary<kUsePDL>();
+
+  float sum = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < kDotVecsPerThread; ++j) {
+    const uint32_t vec_idx = threadIdx.x + j * kNumThreads;
+    Storage n_vec;
+    n_vec.load(n_ptr, vec_idx);
+    Storage w_vec;
+    w_vec.load(wc_ptr, vec_idx);
+#pragma unroll
+    for (uint32_t i = 0; i < kVecLen / 2; ++i) {
+      const auto [nx, ny] = cast<fp32x2_t>(n_vec[i]);
+      const auto [wx, wy] = cast<fp32x2_t>(w_vec[i]);
+      sum += nx * wx + ny * wy;
+    }
+  }
+  sum = warp::reduce_sum(sum);
+
+  __shared__ float smem[kNumWarps];
+  if (lane == 0) {
+    smem[warp_id] = sum;
+  }
+  __syncthreads();
+
+  float total = 0.0f;
+#pragma unroll
+  for (uint32_t w = 0; w < kNumWarps; ++w) {
+    total += smem[w];
+  }
+  const float a = 2.0f / (1.0f + math::exp(-total / kHcCount));
+
+  Storage out_vec[kBranchVecsPerThread];
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < kBranchVecsPerThread; ++j) {
+    const uint32_t vec_col = threadIdx.x + j * kNumThreads;
+    Storage r_vec;
+    r_vec.load(r_branch, vec_col);
+    Storage y_vec;
+    y_vec.load(y_ptr, vec_col);
+#pragma unroll
+    for (uint32_t i = 0; i < kVecLen / 2; ++i) {
+      const auto [rx, ry] = cast<fp32x2_t>(r_vec[i]);
+      const auto [yx, yy] = cast<fp32x2_t>(y_vec[i]);
+      out_vec[j][i] = cast<Float2>(fp32x2_t{rx + a * yx, ry + a * yy});
+      const auto [ox, oy] = cast<fp32x2_t>(out_vec[j][i]);
+      sum_sq += ox * ox + oy * oy;
+    }
+    out_vec[j].store(out_branch, vec_col);
+  }
+
+  sum_sq = warp::reduce_sum(sum_sq);
+  __syncthreads();
+  if (lane == 0) {
+    smem[warp_id] = sum_sq;
+  }
+  __syncthreads();
+
+  float branch_sq = 0.0f;
+#pragma unroll
+  for (uint32_t w = 0; w < kNumWarps; ++w) {
+    branch_sq += smem[w];
+  }
+  const float inv_rms = math::rsqrt(branch_sq / kHiddenSize + params.eps);
+
+#pragma unroll
+  for (uint32_t j = 0; j < kBranchVecsPerThread; ++j) {
+    const uint32_t vec_col = threadIdx.x + j * kNumThreads;
+    Storage nw_vec;
+    nw_vec.load(nw_branch, vec_col);
+    Storage normed_vec;
+#pragma unroll
+    for (uint32_t i = 0; i < kVecLen / 2; ++i) {
+      const auto [ox, oy] = cast<fp32x2_t>(out_vec[j][i]);
+      const auto [wx, wy] = cast<fp32x2_t>(nw_vec[i]);
+      normed_vec[i] = cast<Float2>(fp32x2_t{ox * inv_rms * (1.0f + wx), oy * inv_rms * (1.0f + wy)});
+    }
+    normed_vec.store(norm_branch, vec_col);
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename DType>
+struct HcCombineGemmaRMSNormKernel {
+  static_assert(sizeof(DType) == 2, "HcCombineGemmaRMSNorm only supports 2-byte dtypes");
+  static_assert(kHcCount > 0 && kHcCount <= 65535, "kHcCount must be in [1, 65535] to fit CUDA grid.y");
+  static_assert(kHiddenSize > 0 && kHiddenSize % 512 == 0, "kHiddenSize must be a multiple of 512");
+  static constexpr auto kernel = hc_combine_gemma_rmsnorm_kernel<kHcCount, kHiddenSize, kUsePDL, DType>;
+  static constexpr uint32_t kBlockSize = (device::kWarpThreads == 32 && (kHiddenSize / 8) % 160 == 0) ? 160 : 64;
+
+  static void
+  run(const tvm::ffi::TensorView block_output,
+      const tvm::ffi::TensorView residual,
+      const tvm::ffi::TensorView normed_residual,
+      const tvm::ffi::TensorView inject_weight,
+      const tvm::ffi::TensorView norm_weight,
+      const tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView normalized,
+      double eps) {
+    using namespace host;
+    auto M = SymbolicSize{"num_tokens"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+
+    TensorMatcher({M, kHiddenSize})  // block_output
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(block_output);
+    TensorMatcher({M, kHcCount * kHiddenSize})  // residual, normed_residual, output, normalized
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(residual)
+        .verify(normed_residual)
+        .verify(output)
+        .verify(normalized);
+    TensorMatcher({kHcCount, kHcCount * kHiddenSize})  // inject_weight
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(inject_weight);
+    TensorMatcher({kHcCount * kHiddenSize})  // norm_weight
+        .with_dtype<DType>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(norm_weight);
+
+    const float eps_f = static_cast<float>(eps);
+    CHECK_HOST(std::isnormal(eps_f) && eps_f > 0.0f)
+        << "eps (" << eps << ") must be a finite normal positive float32 value";
+
+    const auto num_tokens = M.unwrap();
+    if (num_tokens == 0) {
+      return;
+    }
+    CHECK_HOST(num_tokens <= std::numeric_limits<int32_t>::max())
+        << "num_tokens (" << num_tokens << ") exceeds CUDA grid.x limit";
+
+    const auto params = HcCombineNormParams{
+        .block_output = block_output.data_ptr(),
+        .residual = residual.data_ptr(),
+        .normed_residual = normed_residual.data_ptr(),
+        .inject_weight = inject_weight.data_ptr(),
+        .norm_weight = norm_weight.data_ptr(),
+        .output = output.data_ptr(),
+        .normalized = normalized.data_ptr(),
+        .eps = eps_f,
+    };
+    LaunchKernel(
+        dim3(static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(kHcCount), 1), kBlockSize, device.unwrap())
+        .enable_pdl(kUsePDL)(kernel, params);
   }
 };
 

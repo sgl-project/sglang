@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -141,3 +142,73 @@ def hc_combine_split(
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine_split(y, r, n, inject_weight, out, partials)
     return out.reshape(residual.shape)
+
+
+@cache_once
+def _jit_hc_combine_gemma_rmsnorm_module(
+    hc_count: int, hidden_size: int, dtype: torch.dtype
+) -> Module:
+    if dtype not in (torch.bfloat16, torch.float16):
+        raise RuntimeError(f"Unsupported dtype {dtype}. Supported: bfloat16, float16")
+    if hidden_size <= 0 or hidden_size % 512 != 0:
+        raise RuntimeError(
+            f"Unsupported hidden_size {hidden_size}. Must be a multiple of 512."
+        )
+    if not (1 <= hc_count <= 65535):
+        raise ValueError(f"hc_count must be in [1, 65535], got {hc_count}")
+    if (hc_count * hidden_size) % 2048 != 0:
+        raise RuntimeError(
+            f"Unsupported hc_count * hidden_size {hc_count * hidden_size}. "
+            "Must be a multiple of 2048."
+        )
+    args = make_cpp_args(hc_count, hidden_size, is_arch_support_pdl(), dtype)
+    return load_jit(
+        "hc_combine_gemma_rmsnorm",
+        *args,
+        cuda_files=["elementwise/hc_combine.cuh"],
+        cuda_wrappers=[
+            ("hc_combine_gemma_rmsnorm", f"HcCombineGemmaRMSNormKernel<{args}>::run"),
+        ],
+    )
+
+
+_FLOAT32_MIN_NORMAL = torch.finfo(torch.float32).tiny
+_FLOAT32_MAX = torch.finfo(torch.float32).max
+
+
+def hc_combine_gemma_rmsnorm(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    hidden_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused HyperConnection combine and per-branch grouped Gemma RMSNorm."""
+    if not (
+        isinstance(eps, (int, float))
+        and not isinstance(eps, bool)
+        and math.isfinite(eps)
+        and _FLOAT32_MIN_NORMAL <= eps <= _FLOAT32_MAX
+    ):
+        raise ValueError(
+            f"eps must be a finite normal positive float32 value, got {eps!r}"
+        )
+    if not (
+        isinstance(hc_count, int)
+        and not isinstance(hc_count, bool)
+        and 1 <= hc_count <= 65535
+    ):
+        raise ValueError(f"hc_count must be an integer in [1, 65535], got {hc_count!r}")
+    y = block_output.reshape(-1, hidden_size)
+    r = residual.reshape(-1, hc_count * hidden_size)
+    n = normed_residual.reshape(-1, hc_count * hidden_size)
+    out = torch.empty_like(r)
+    normed = torch.empty_like(r)
+    module = _jit_hc_combine_gemma_rmsnorm_module(hc_count, hidden_size, residual.dtype)
+    module.hc_combine_gemma_rmsnorm(
+        y, r, n, inject_weight, norm_weight, out, normed, float(eps)
+    )
+    return out.reshape(residual.shape), normed.reshape(residual.shape)
