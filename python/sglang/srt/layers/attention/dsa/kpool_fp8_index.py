@@ -1793,6 +1793,71 @@ def _scatter_kpool_tail_updates_kernel(
 
 
 @triton.jit
+def _kpool_rotate_quant_query_kernel(
+    q_ptr,
+    head_w_ptr,
+    q_fp8_ptr,
+    weights_ptr,
+    head_w_stride_0,
+    softmax_scale,
+    Q_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROUND_SCALE: tl.constexpr,
+):
+    i = tl.program_id(0)
+    offs = tl.arange(0, HEAD_DIM)
+    x = tl.load(q_ptr + i * HEAD_DIM + offs).to(tl.float32)
+    quantized, scale = _hadamard_quantize_fp8(x, 1.0, ROUND_SCALE)
+    tl.store(q_fp8_ptr + i * HEAD_DIM + offs, quantized)
+    w = tl.load(head_w_ptr + (i // Q_HEADS) * head_w_stride_0 + (i % Q_HEADS))
+    tl.store(weights_ptr + i, w * scale * softmax_scale)
+
+
+def kpool_rotate_quant_query_and_scale_gate(
+    query: torch.Tensor,
+    head_weights: torch.Tensor,
+    softmax_scale: float,
+    round_scale: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fuse 128-dim Hadamard rotation, blockwise FP8 quantization, and head-gate
+    scaling for non-RoPE KPool decode queries.
+
+    Matches ``act_quant(rotate_activation(query), 128, scale_fmt)`` followed by
+    ``head_weights.unsqueeze(-1) * q_scale * softmax_scale`` while preserving
+    the intermediate BF16 rounding and scale multiplication order.
+    """
+    assert query.dim() == 3 and query.shape[2] == INDEX_HEAD_DIM
+    assert query.dtype == torch.bfloat16
+    assert head_weights.shape == query.shape[:2]
+    assert head_weights.dtype == torch.float32
+
+    rows, heads = query.shape[:2]
+    if not query.is_contiguous():
+        query = query.contiguous()
+    if head_weights.stride(1) != 1:
+        head_weights = head_weights.contiguous()
+
+    q_fp8 = torch.empty_like(query, dtype=torch.float8_e4m3fn)
+    weights = query.new_empty((rows, heads, 1), dtype=torch.float32)
+    if rows == 0:
+        return q_fp8, weights
+
+    _kpool_rotate_quant_query_kernel[(rows * heads,)](
+        query,
+        head_weights,
+        q_fp8,
+        weights,
+        head_weights.stride(0),
+        float(softmax_scale),
+        Q_HEADS=heads,
+        HEAD_DIM=INDEX_HEAD_DIM,
+        ROUND_SCALE=round_scale,
+        num_warps=1,
+    )
+    return q_fp8, weights
+
+
+@triton.jit
 def _rotate_quant_query_head(
     i,
     q_ptr,
