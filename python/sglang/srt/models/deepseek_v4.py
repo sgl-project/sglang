@@ -239,12 +239,15 @@ from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
-    image_token_types,
     materialize_image_gpu,
     num_image_tokens,
     unpack_patches,
 )
-from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
+from sglang.srt.multimodal.mm_utils import (
+    finalize_dp_encoder_item_pins,
+    plan_dp_encoder_item_assignment,
+)
+from sglang.srt.multimodal.transport.cuda_ipc import DP_ENCODER_RANK_KEY
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -3688,6 +3691,19 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 # row count.
                 self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
                 self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
+                if get_platform().is_sm90:
+                    from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+                        pack_hc_weight_sm103,
+                    )
+
+                    self._hc_attn_sm103_packed = pack_hc_weight_sm103(
+                        self._hc_attn_bf16_parts[0],
+                        self._hc_attn_bf16_parts[1],
+                    )
+                    self._hc_ffn_sm103_packed = pack_hc_weight_sm103(
+                        self._hc_ffn_bf16_parts[0],
+                        self._hc_ffn_bf16_parts[1],
+                    )
             else:
                 from sglang.kernels.ops.layernorm.mhc import split_tf32_hc_weight
                 from sglang.srt.layers.deep_gemm_wrapper.configurer import (
@@ -5237,6 +5253,71 @@ def _v41_vision_a2a_supported() -> bool:
     )
 
 
+def _encode_dsv41_image_features(
+    model, item, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    item.reconstruct(device.index)
+    h, w = int(item.n_vit_h), int(item.n_vit_w)
+    feature = item.feature
+    if isinstance(feature, torch.Tensor):
+        pixels = (
+            feature
+            if feature.device == device
+            else feature.to(device, non_blocking=True)
+        )
+    else:
+        pixels = torch.as_tensor(feature, device=device)
+    plan = item.model_specific_data.get(GPU_PLAN_KEY)
+    if plan is not None:
+        patches = materialize_image_gpu(pixels, plan).to(dtype)
+    elif item.model_specific_data.get(PACKED_PATCHES_KEY):
+        patches = unpack_patches(pixels, dtype)
+    else:
+        patches = pixels.to(dtype)
+    return model.aligner(model.vision(patches, h, w), h, w).to(dtype)
+
+
+def _build_dsv41_image_span(
+    features: torch.Tensor,
+    lh: int,
+    lw: int,
+    image_start: torch.Tensor,
+    image_newline: torch.Tensor,
+    image_end: torch.Tensor,
+) -> torch.Tensor:
+    """Assemble [IMAGE_START] + ([IMAGE]*lw + [IMAGE_NEW_LINE])*lh + [IMAGE_END] without host sync."""
+    hidden_size = image_start.shape[0]
+    dtype = image_start.dtype
+    span = torch.empty(
+        (num_image_tokens(lh, lw), hidden_size),
+        device=image_start.device,
+        dtype=dtype,
+    )
+    span[0] = image_start
+    body = span[1:-1].view(lh, lw + 1, hidden_size)
+    body[:, :lw, :] = features.to(dtype).view(lh, lw, hidden_size)
+    body[:, lw, :] = image_newline
+    span[-1] = image_end
+    return span
+
+
+def _broadcast_dsv41_image_span(model, item, owner: int) -> torch.Tensor:
+    """Encode a pinned single image on its owner rank and broadcast its aligner features."""
+    parallel = get_parallel()
+    device, dtype = model.image_start.device, model.image_start.dtype
+    r = model.config.vision_downsample_ratio
+    lh = (int(item.n_vit_h) + r - 1) // r
+    lw = (int(item.n_vit_w) + r - 1) // r
+    if parallel.attn_tp_rank == owner:
+        feat = _encode_dsv41_image_features(model, item, device, dtype).contiguous()
+    else:
+        feat = model.image_start.new_empty((lh * lw, model.config.hidden_size))
+    parallel.attn_tp_group.broadcast(feat, src=owner)
+    return _build_dsv41_image_span(
+        feat, lh, lw, model.image_start, model.image_newline, model.image_end
+    )
+
+
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
@@ -5434,70 +5515,102 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
         require_vision_tower(self.vision, type(self).__name__)
-        # Attention TP ranks see the same items, so all of them enter the all-gather.
-        if (
-            self.use_data_parallel
-            and len(items) > 1
-            and get_parallel().attn_tp_size > 1
-        ):
-            return self._get_image_feature_dp(items)
+        if not items:
+            return []
+        # attention TP ranks see the same items, so all of them enter the collective;
+        # a single unpinned item stays local to avoid broadcast overhead, while a
+        # single item already pinned to an owner rank (deferred IPC/VMM re-encode
+        # after cache eviction or chunked prefill) broadcasts directly from its owner
+        if self.use_data_parallel and get_parallel().attn_tp_size > 1:
+            if len(items) == 1:
+                owner = items[0].model_specific_data.get(DP_ENCODER_RANK_KEY)
+                if owner is not None:
+                    return [_broadcast_dsv41_image_span(self, items[0], owner)]
+            else:
+                return self._get_image_feature_dp(items)
         return self._encode_spans(items)
 
     def _get_image_feature_dp(self, items):
         parallel = get_parallel()
+        device, dtype = self.image_start.device, self.image_start.dtype
         r = self.config.vision_downsample_ratio
+        hidden_size = self.config.hidden_size
         grids = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
-        lengths = [
-            num_image_tokens((h + r - 1) // r, (w + r - 1) // r) for h, w in grids
-        ]
-        order, counts, _ = get_dp_encoder_lb_assignment(
-            sizes=[h * w for h, w in grids], num_gpus=parallel.attn_tp_size
+        llm_grids = [((h + r - 1) // r, (w + r - 1) // r) for h, w in grids]
+        feat_lengths = [lh * lw for lh, lw in llm_grids]
+
+        lb_assignment, to_pin = plan_dp_encoder_item_assignment(
+            items,
+            [h * w for h, w in grids],
+            parallel.attn_tp_size,
         )
+        order, counts, _ = lb_assignment
         bounds = [0, *itertools.accumulate(counts)]
         shards = [order[a:b] for a, b in itertools.pairwise(bounds)]
-        capacity = max(sum(lengths[i] for i in shard) for shard in shards)
-        local = self.image_start.new_empty((capacity, self.config.hidden_size))
-        row = 0
-        for span in self._encode_spans(
-            [items[i] for i in shards[parallel.attn_tp_rank]]
+        local_features = [
+            _encode_dsv41_image_features(self, items[i], device, dtype)
+            for i in shards[parallel.attn_tp_rank]
+        ]
+
+        # gather aligner features (smaller than full spans) and assemble exact-owned spans locally
+        capacity = max(sum(feat_lengths[i] for i in shard) for shard in shards)
+        if (
+            len(local_features) == 1
+            and local_features[0].shape[0] == capacity
+            and local_features[0].is_contiguous()
         ):
-            local[row : row + len(span)] = span
-            row += len(span)
+            local = local_features[0]
+        else:
+            local = self.image_start.new_empty((capacity, hidden_size))
+            row = 0
+            for feat in local_features:
+                n = feat.shape[0]
+                local[row : row + n].copy_(feat)
+                row += n
+        # release per-image tensors before all_gather allocates the gathered buffer
+        local_features.clear()
         gathered = parallel.attn_tp_group.all_gather(local, dim=0)
-        # The embedding cache clones what it keeps, so views are enough here.
+        del local
+        finalize_dp_encoder_item_pins(
+            items, to_pin, lb_assignment, local_rank=parallel.attn_tp_rank
+        )
+
+        # each span owns its own storage so gathered is freed on return and
+        # embedding_cache never clones or pins the full batch buffer
         spans = [None] * len(items)
         for owner, shard in enumerate(shards):
             row = owner * capacity
             for i in shard:
-                spans[i] = gathered[row : row + lengths[i]]
-                row += lengths[i]
+                n = feat_lengths[i]
+                lh, lw = llm_grids[i]
+                spans[i] = _build_dsv41_image_span(
+                    gathered[row : row + n],
+                    lh,
+                    lw,
+                    self.image_start,
+                    self.image_newline,
+                    self.image_end,
+                )
+                row += n
         return spans
 
     def _encode_spans(self, items):
-        spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        r = self.config.vision_downsample_ratio
+        spans = []
         for item in items:
-            item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
-            pixels = torch.as_tensor(item.feature, device=device)
-            plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            if plan is not None:
-                patches = materialize_image_gpu(pixels, plan).to(dtype)
-            elif item.model_specific_data.get(PACKED_PATCHES_KEY):
-                patches = unpack_patches(pixels, dtype)
-            else:
-                patches = pixels.to(dtype)
-            features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
-            span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
+            features = _encode_dsv41_image_features(self, item, device, dtype)
+            spans.append(
+                _build_dsv41_image_span(
+                    features,
+                    (h + r - 1) // r,
+                    (w + r - 1) // r,
+                    self.image_start,
+                    self.image_newline,
+                    self.image_end,
+                )
             )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
-            spans.append(span)
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
@@ -5836,7 +5949,9 @@ class DeepseekV4ForCausalLM(
 
         # The only deployments whose fused-collective gates can fire; registration
         # must happen eagerly here, before graph capture.
-        if get_platform().is_blackwell and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
+        if (
+            get_platform().is_blackwell or get_platform().is_sm90
+        ) and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
             )
