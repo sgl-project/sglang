@@ -68,12 +68,23 @@ def is_registered_native_pipeline(pipeline_class_name: str | None) -> bool:
 
 
 def _is_diffusers_model_dir(model_dir: str) -> bool:
-    """Check for a standard or modular Diffusers pipeline index."""
+    """Check for a standard or modular Diffusers pipeline index.
+
+    Malformed, unreadable, or non-object indexes are not diffusion markers, so
+    the other index (and the non-diffusion fallback) still gets a chance.
+    """
     for filename in ("model_index.json", "modular_model_index.json"):
         config_path = os.path.join(model_dir, filename)
-        if os.path.isfile(config_path):
+        if not os.path.isfile(config_path):
+            continue
+        try:
             with open(config_path) as f:
-                return "_diffusers_version" in json.load(f)
+                config = json.load(f)
+        except (OSError, ValueError, RecursionError) as e:
+            logger.debug("Failed to read diffusion index %s: %s", config_path, e)
+            continue
+        if isinstance(config, dict) and "_diffusers_version" in config:
+            return True
     return False
 
 
