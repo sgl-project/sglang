@@ -1646,6 +1646,12 @@
                     ]
                   },
                   {
+                    "group": "River AI",
+                    "pages": [
+                      "cookbook/autoregressive/River/river-decider-v0"
+                    ]
+                  },
+                  {
                     "group": "StepFun",
                     "pages": [
                       "cookbook/autoregressive/StepFun/Step-5-Preview",
