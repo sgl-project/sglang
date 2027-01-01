@@ -735,6 +735,37 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         self.assertTrue(self._resolved(sa, "uses_mamba_radix_cache"))
 
+    def test_streaming_session_mamba_checkpoint_without_radix_cache(self):
+        from transformers import LlamaConfig
+
+        from sglang.srt.arg_groups.model_override_base import (
+            mamba_extra_buffer_of,
+            resolved_view,
+        )
+        from sglang.srt.configs import linear_attn_model_registry as registry
+
+        spec = registry.LinearAttnModelSpec(
+            config_class=LlamaConfig,
+            backend_class_name="pkg.mod.Backend",
+            config_predicate=lambda cfg: getattr(cfg, "linear_attn", False),
+            support_mamba_cache_extra_buffer=True,
+        )
+        with (
+            patch.object(registry, "_LINEAR_ATTN_MODEL_REGISTRY", [spec]),
+            override_platform(is_cuda=True),
+        ):
+            sa = self._construct(
+                "LlamaForCausalLM",
+                "llama",
+                config_extra={"linear_attn": True},
+                disable_radix_cache=True,
+                enable_streaming_session=True,
+                enable_streaming_session_mamba_checkpoint=True,
+            )
+        view = resolved_view(sa)
+        self.assertEqual(view.mamba_radix_cache_strategy, "extra_buffer")
+        self.assertTrue(mamba_extra_buffer_of(view))
+
     # ---- Command-A-Plus (Cohere2Moe) MoE runner gate ----
 
     _NVFP4_QUANT = {

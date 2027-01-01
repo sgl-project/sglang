@@ -341,6 +341,12 @@ class Serving(msgspec.Struct):
     enable_streaming_session: A[
         bool, "Enable streaming session mode and StreamingSession wrapper."
     ] = False
+    enable_streaming_session_mamba_checkpoint: A[
+        bool,
+        "Retain session-local Mamba checkpoints for streaming sessions even "
+        "when --disable-radix-cache is set, without publishing them to the "
+        "shared radix tree. Requires --enable-streaming-session.",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Constrained decoding

@@ -52,6 +52,7 @@ from sglang.srt.arg_groups.model_override_base import (
     register_model_override_predicate,
     resolved_view,
     resolving_view,
+    streaming_session_mamba_checkpoint_of,
     use_mla_backend,
 )
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
@@ -538,7 +539,12 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
         return {}
 
     if view.disable_radix_cache:
-        return {}
+        if not streaming_session_mamba_checkpoint_of(view):
+            return {}
+        declared: Dict[str, Any] = {"uses_mamba_radix_cache": True}
+        if view.mamba_radix_cache_strategy == "auto":
+            declared["mamba_radix_cache_strategy"] = "extra_buffer"
+        return declared
 
     declared: Dict[str, Any] = {"uses_mamba_radix_cache": True}
     if view.mamba_radix_cache_strategy == "auto":
