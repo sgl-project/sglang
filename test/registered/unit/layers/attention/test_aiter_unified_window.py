@@ -1,11 +1,8 @@
-import ast
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
-import sglang
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.attention.aiter_backend import unified_window
@@ -13,8 +10,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-_BACKEND_SOURCE = Path(sglang.__file__).parent / "srt/layers/attention/aiter_backend.py"
 
 
 def _triton_keys(q_pos, n_keys, sliding_window_size):
@@ -91,20 +86,23 @@ class TestAiterUnifiedWindow(CustomTestCase):
         bare = SimpleNamespace()
         self.assertEqual(backend_window(bare, muse_layer), (2047, 0))
 
-    def test_no_inline_window_arithmetic(self):
-        # Every unified_attention window must come from unified_window(); an
-        # inline `sliding_window_size - 1` reintroduces the one-key-short window.
-        tree = ast.parse(_BACKEND_SOURCE.read_text())
-        offenders = []
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.BinOp)
-                and isinstance(node.op, ast.Sub)
-                and isinstance(node.left, ast.Attribute)
-                and node.left.attr == "sliding_window_size"
-            ):
-                offenders.append(f"line {node.lineno}: {ast.unparse(node)}")
-        self.assertEqual(offenders, [])
+    def test_backend_oldest_visible_key(self):
+        backend = SimpleNamespace(use_muse_attention_paths=False)
+        for width in (127, 1023, 2047):
+            layer = SimpleNamespace(sliding_window_size=width)
+            for full in (False, True):
+                with self.subTest(width=width, full=full), (
+                    envs.SGLANG_AITER_FULL_SLIDING_WINDOW.override(full)
+                ):
+                    window = aiter_backend.AiterAttnBackend._unified_window(
+                        backend, layer
+                    )
+                    # For query width + 1, key 1 is at the inclusive boundary.
+                    keys = _unified_attention_keys(width + 1, width + 3, window)
+                    self.assertFalse(keys[0].item())
+                    self.assertEqual(keys[1].item(), full)
+                    self.assertTrue(keys[2].item())
+                    self.assertFalse(keys[-1].item())
 
 
 if __name__ == "__main__":
