@@ -124,8 +124,8 @@ def _decode_one_token_at_a_time(logits_row, req, path, device):
         facts=SamplingFacts(all_greedy=True, any_greedy=True),
         vocab_size=VOCAB_SIZE,
         device=device,
+        penalties=build_penalty_rows([decoded], pool),
     )
-    info.penalties = build_penalty_rows([decoded], pool)
     row = logits_row.to(device).clone()[None]
     _adjust_before_watermark(row, info, observer=None)
     return row[0]

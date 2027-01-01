@@ -10,10 +10,11 @@ from .halops_indexer_topk import (
     halops_indexer_topk_workspace_bytes,
     warmup_halops_indexer_topk,
 )
-from .indexer_topk import fp4_indexer_topk, fp8_indexer_topk
+from .indexer_topk import fp4_indexer_topk, fp8_indexer_exact_topk, fp8_indexer_topk
 
 __all__ = [
     "fp4_indexer_topk",
+    "fp8_indexer_exact_topk",
     "fp8_indexer_topk",
     "halops_fp4_indexer_topk",
     "halops_fp8_indexer_topk",

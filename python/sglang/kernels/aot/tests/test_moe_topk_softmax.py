@@ -2,8 +2,15 @@ import itertools
 import sys
 
 import pytest
+import sgl_kernel
 import torch
-from sgl_kernel import topk_softmax
+
+if not hasattr(sgl_kernel, "topk_softmax"):
+    pytest.skip(
+        "This wheel does not build native topk_softmax", allow_module_level=True
+    )
+
+topk_softmax = sgl_kernel.topk_softmax
 
 
 def compare_topk_values(gating_output, topk_indices_ref, topk_indices):

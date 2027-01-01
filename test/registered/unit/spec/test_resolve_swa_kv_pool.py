@@ -32,13 +32,13 @@ class TestResolveSwaKvPool(CustomTestCase):
         )
         self.assertIsNone(resolve_window_kv_pool(runner))
 
-    def test_draft_worker_frozen_kv_mtp_returns_allocator_pool(self):
+    def test_draft_worker_with_borrowed_window_pool_returns_active_pool(self):
         swa = _pool(window=True)
         runner = _mock_runner(
-            active_pool=_pool(window=False),
+            active_pool=swa,
             is_draft_worker=True,
             spec_algorithm=SpeculativeAlgorithm.FROZEN_KV_MTP,
-            allocator_kvcache=swa,
+            allocator_kvcache=_pool(window=False),
         )
         self.assertIs(resolve_window_kv_pool(runner), swa)
 

@@ -260,17 +260,8 @@ class DecodingStage(PipelineStage):
             Decoded video tensor with shape (batch, channels, frames, height, width),
             normalized to [0, 1] on the decode device.
         """
-        stream_without_return = (
-            not return_frames
-            and on_frames is not None
-            and getattr(self.vae, "supports_decode_streaming_without_return", False)
-        )
         normalized_on_frames = (
-            (
-                lambda frames: on_frames(
-                    _to_unit_range(frames, in_place=stream_without_return)
-                )
-            )
+            (lambda frames: on_frames(_to_unit_range(frames)))
             if on_frames is not None
             and getattr(self.vae, "supports_decode_on_frames", False)
             else None
@@ -283,10 +274,8 @@ class DecodingStage(PipelineStage):
             return_frames=return_frames,
         )
         # Safe in place: image is decode_raw's fresh output, with no other
-        # live reference to its pre-normalization values. Skip when streaming
-        # without return since frames were already normalized in-place for on_frames.
-        if not stream_without_return:
-            image = _to_unit_range(image, in_place=True)
+        # live reference to its pre-normalization values.
+        image = _to_unit_range(image, in_place=True)
         if (
             on_frames is not None
             and normalized_on_frames is None
