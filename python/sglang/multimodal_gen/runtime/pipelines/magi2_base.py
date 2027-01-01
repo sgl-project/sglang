@@ -3,6 +3,9 @@
 
 from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2BasePipelineConfig
 from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    resolve_magi2_lora_target_modules,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_text import (
     Magi2BaseProcessorLoader,
     Magi2BaseTextLoader,
@@ -16,9 +19,17 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
     Magi2BaseDiTLoader,
 )
 from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    SnapshotOffloadStrategy,
+    is_fsdp_managed_module,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_decoding import (
     Magi2BaseDecodingStage,
 )
@@ -32,9 +43,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_references import (
     Magi2BaseReferenceStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
-class Magi2BasePipeline(ComposedPipelineBase):
+class Magi2BasePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "Magi2BasePipeline"
     is_video_pipeline = True
     pipeline_config_cls = Magi2BasePipelineConfig
@@ -65,6 +77,11 @@ class Magi2BasePipeline(ComposedPipelineBase):
             "transformer": ["diffusers", "Magi2BaseDiT"],
         }
 
+    def _resolve_adapter_target_modules(self, nickname, target, candidate_modules):
+        return resolve_magi2_lora_target_modules(
+            self.lora_adapters[nickname], nickname, target, candidate_modules
+        )
+
     def _resolve_component_path(self, server_args, module_name, load_module_name):
         folder = {
             "tokenizer": "text_encoder",
@@ -74,6 +91,19 @@ class Magi2BasePipeline(ComposedPipelineBase):
         return super()._resolve_component_path(server_args, module_name, folder)
 
     def create_pipeline_stages(self, server_args):
+        if current_platform.is_npu() and not server_args.pin_cpu_memory:
+            # Async swap-out can exhaust pinned host memory even with pinning
+            # disabled. Layerwise offload already keeps its own CPU weights.
+            for name in self.component_loaders:
+                if (
+                    name == "tokenizer"
+                    or server_args.residency_mode(name) != COMPONENT_OFFLOAD
+                ):
+                    continue
+                if not is_fsdp_managed_module(self.get_module(name)):
+                    self.component_residency_strategies[name] = (
+                        SnapshotOffloadStrategy()
+                    )
         text_stage = Magi2BaseTextEncodingStage(
             text_encoder=self.get_module("text_encoder"),
             tokenizer=self.get_module("tokenizer"),

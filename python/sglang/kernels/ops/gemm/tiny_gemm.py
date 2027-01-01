@@ -280,6 +280,67 @@ def can_use_tiny_gemm(n: int, k: int) -> bool:
     return _supports_simt(n, k) or _supports_mma(n, k, torch.bfloat16)
 
 
+@cache_once
+def can_use_tiny_gemm_sigmoid_bias_packed(
+    n: int, k: int, weight_dtype: torch.dtype = torch.bfloat16
+) -> bool:
+    """Whether :func:`tiny_gemm_sigmoid_bias_packed` supports ``[m, k] @ [n, k].T``."""
+    return _supports_mma(n, k, weight_dtype) and (n, k) not in _TUNED_MMA_MIN_M
+
+
+@cache_once
+def _jit_sigmoid_bias_packed_module(n: int, k: int) -> Module:
+    schedule = _mma_schedule(n, k)
+    pdl = is_arch_support_pdl()
+    args = make_cpp_args(n, k, *schedule, pdl)
+    return load_jit(
+        "tiny_gemm_mma_sigbias_packed",
+        *args,
+        cuda_files=["gemm/tiny_gemm/mma.cuh"],
+        cuda_wrappers=[("run", f"TinyMMASigmoidBiasPackedKernel<{args}>::run")],
+        extra_cuda_cflags=["-O3"],
+    )
+
+
+@register_custom_op(
+    op_name="tiny_gemm_sigmoid_bias_packed",
+    mutates_args=["out_ka"],
+)
+def _tiny_gemm_sigmoid_bias_packed_custom_op(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    out_ka: torch.Tensor,
+) -> None:
+    if x.shape[0] == 0:
+        return
+    n, k = w.shape
+    _jit_sigmoid_bias_packed_module(n, k).run(x, w, bias, out_ka)
+
+
+@debug_kernel_api
+def tiny_gemm_sigmoid_bias_packed(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused BF16 MMA gate GEMM + AOT sigmoid + bias + radix key, packed as int64.
+
+    Each output cell packs ``(radix_key(sigmoid(logit) + bias) << 32) | float_bits(sigmoid(logit))``.
+    """
+    n = w.size(0)
+    if out is None:
+        out = torch.empty((x.shape[0], n), dtype=torch.int64, device=x.device)
+    bias_fp32 = (
+        bias
+        if bias.dtype == torch.float32 and bias.is_contiguous()
+        else bias.to(torch.float32).contiguous()
+    )
+    _tiny_gemm_sigmoid_bias_packed_custom_op(x, w, bias_fp32, out)
+    return out
+
+
 def tiny_router_gemm_max_tokens(
     *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
 ) -> int:
@@ -289,6 +350,12 @@ def tiny_router_gemm_max_tokens(
         return -1
     if not can_use_tiny_gemm(num_experts, hidden_size):
         return -1
+    if (
+        cuda.sm_version >= 100
+        and _supports_mma(num_experts, hidden_size, weight_dtype)
+        and _mma_min_m(num_experts, hidden_size, weight_dtype) < _NEVER
+    ):
+        return 128
     return 16
 
 
