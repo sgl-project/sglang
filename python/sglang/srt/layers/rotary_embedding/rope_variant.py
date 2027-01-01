@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.layers.rotary_embedding.base import (
     RotaryEmbedding,
 )
@@ -46,7 +47,7 @@ if _use_aiter_rope_gfx1250:
     import aiter
 
 
-class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
+class Phi3LongRoPEScaledRotaryEmbedding(BaseFusedOp):
     """Phi3 family of models scaled rotary embedding."""
 
     def __init__(
@@ -143,7 +144,32 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         return False
 
-    def forward(
+    def forward_cpu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # rotary_embedding_cpu only dispatches reduced floating types and needs
+        # query and the cache to share a dtype.
+        if not (
+            _is_cpu_amx_available
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and query.dtype == self.long_short_cos_sin_cache.dtype
+        ):
+            return self.forward_native(positions, query, key, offsets)
+
+        k = self.original_max_position_embeddings
+        # The whole batch switches to the long cache once any position exceeds k.
+        idx = positions + (positions > k).any().long() * k
+        if offsets is not None:
+            idx = idx + offsets
+        return rotary_embedding_cpu(
+            idx, query, key, self.head_size, self.long_short_cos_sin_cache, True
+        )
+
+    def forward_native(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
@@ -155,7 +181,7 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
 
         k = self.original_max_position_embeddings
         long_prompt_offset = (
-            torch.any(positions > k).float() * torch.full_like(positions, k)
+            torch.any(positions >= k).float() * torch.full_like(positions, k)
         ).long()
         idx = (
             torch.add(positions, long_prompt_offset)
@@ -240,6 +266,11 @@ class FourierRotaryEmbedding(nn.Module):
             "cos_sin_cache", self._compute_cos_sin_cache(), persistent=False
         )
         self.update_buffer = False
+        self.register_load_state_dict_post_hook(self._invalidate_cache)
+
+    @staticmethod
+    def _invalidate_cache(module: FourierRotaryEmbedding, _incompatible_keys) -> None:
+        module.update_buffer = False
 
     def _compute_inv_freq(self, base: Union[int, float]) -> torch.Tensor:
         inv_freq = 1.0 / (
@@ -762,7 +793,9 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
         base: float,
         is_neox_style: bool,
         dtype: torch.dtype,
+        scaling_factor: float = 1.0,
     ) -> None:
+        self.scaling_factor = scaling_factor
         # Store angles before calling super().__init__
         # rotary_dim is already scaled by partial_rotary_factor in get_rope
         # For Gemma4: head_size=512, partial_rotary_factor=0.25 -> rotary_dim=128
@@ -796,11 +829,12 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
                     torch.zeros(self.nope_angles, dtype=torch.float),
                 ]
             )
-        return inv_freq
+        return inv_freq / self.scaling_factor
 
     def extra_repr(self) -> str:
         s = f"head_size={self.head_size}, rotary_dim={self.rotary_dim}"
         s += f", rope_angles={self.rope_angles}, nope_angles={self.nope_angles}"
         s += f", max_position_embeddings={self.max_position_embeddings}"
         s += f", base={self.base}, is_neox_style={self.is_neox_style}"
+        s += f", scaling_factor={self.scaling_factor}"
         return s

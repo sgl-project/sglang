@@ -125,7 +125,7 @@ class TestSharedExpertsModelScope(CustomTestCase):
     def _runner(self, model, layout):
         runner = ModelRunner.__new__(ModelRunner)
         runner.model = model
-        runner._unresolved_role_config = ModelExecutionConfig(shared_experts=layout)
+        runner.execution_config = ModelExecutionConfig(shared_experts=layout)
         runner.device = "cpu"
         runner.attn_backend = None
         runner.decode_cuda_graph_runner = None

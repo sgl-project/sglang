@@ -3,7 +3,10 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.configs import deepseek_ocr, unlimited_ocr
 from sglang.srt.environ import envs
+from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
+from sglang.srt.models.unlimited_ocr_v2 import UnlimitedOCRV2ForCausalLM
 from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
     RetiredTransfer,
     UnlimitedOcrCropTransfer,
@@ -12,6 +15,52 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=13, suite="base-a-test-cpu")
+
+
+class TestUnlimitedOCRSpatialMetadata(CustomTestCase):
+    def test_crop_limits_and_reading_order(self):
+        image = (
+            torch.arange(32, dtype=torch.uint8).repeat_interleave(8).expand(3, 8, -1)
+        )
+        _, grid = deepseek_ocr.dynamic_preprocess(image, image_size=8)
+        self.assertEqual(grid, (6, 1))
+        tiles, grid = unlimited_ocr.dynamic_preprocess(image, image_size=8)
+        self.assertEqual(grid, (32, 1))
+        self.assertTrue(torch.equal(torch.cat(tiles, dim=2), image))
+
+
+class TestUnlimitedOCRWeights(CustomTestCase):
+    def test_only_v1_fuses_qkv(self):
+        config = unlimited_ocr.UnlimitedVLConfig(tile_tag="2D")
+        for cls, projection in (
+            (UnlimitedOCRForCausalLM, "qkv_proj"),
+            (UnlimitedOCRV2ForCausalLM, "q_proj"),
+        ):
+            with self.subTest(projection=projection):
+                with (
+                    torch.device("meta"),
+                    patch.object(
+                        cls, "_build_language_model", return_value=torch.nn.Identity()
+                    ),
+                ):
+                    model = cls(config=config)
+                if cls is UnlimitedOCRV2ForCausalLM:
+                    self.addCleanup(model.crop_transfer.close)
+                param = torch.nn.Parameter(torch.zeros(1))
+                param.weight_loader = Mock()
+                weight = torch.ones(1)
+                params = [(f"model.model.attn.{projection}.weight", param)]
+                with (
+                    patch.object(model, "named_parameters", return_value=params),
+                    patch.object(model, "post_load_weights"),
+                ):
+                    model.load_weights([("model.attn.q_proj.weight", weight)])
+                    with self.assertRaisesRegex(RuntimeError, "not initialized"):
+                        model.load_weights([])
+                if cls is UnlimitedOCRForCausalLM:
+                    param.weight_loader.assert_called_once_with(param, weight, "q")
+                else:
+                    param.weight_loader.assert_called_once_with(param, weight)
 
 
 class TestUnlimitedOCRCropTransfer(CustomTestCase):
@@ -90,6 +139,77 @@ class TestUnlimitedOCRCropTransfer(CustomTestCase):
         transfer.reap()
         self.assertEqual(entry.leases, 0)
         self.assertEqual(transfer.reserved_items, 1)
+
+
+class TestUnlimitedOCRPageLayout(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        config = unlimited_ocr.UnlimitedVLConfig(tile_tag="2D")
+        with (
+            torch.device("meta"),
+            patch.object(
+                UnlimitedOCRForCausalLM,
+                "_build_language_model",
+                return_value=torch.nn.Identity(),
+            ),
+        ):
+            self.model = UnlimitedOCRForCausalLM(config=config)
+        self.model.image_newline = torch.nn.Parameter(torch.full((4,), -1.0))
+        self.model.view_seperator = torch.nn.Parameter(torch.full((4,), -2.0))
+
+    def test_page_matches_separate_view_formatting(self):
+        model = self.model
+        global_features = torch.arange(16, dtype=torch.float32).view(1, 4, 4)
+        global_view = model._format_ocr1_global_features(global_features)
+        for cols, rows in ((1, 1), (3, 1), (1, 3), (3, 2)):
+            with self.subTest(cols=cols, rows=rows):
+                parts = [global_view, model.view_seperator[None]]
+                local = None
+                if cols * rows > 1:
+                    local = (
+                        torch.arange(16 * rows * cols, dtype=torch.float32).view(
+                            -1, 4, 4
+                        )
+                        + 100
+                    )
+                    parts.insert(
+                        0,
+                        model._format_ocr1_local_features(
+                            local, torch.tensor([cols, rows])
+                        ),
+                    )
+                actual = model._assemble_ocr1_page_features(
+                    global_features, local, (cols, rows)
+                )
+                torch.testing.assert_close(actual, torch.cat(parts), rtol=0, atol=0)
+
+    def test_host_shape_takes_precedence_over_tensor(self):
+        from sglang.srt.managers.req_types import MultimodalDataItem
+        from sglang.srt.multimodal.modality import Modality
+
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE, feature=torch.ones(1, 3, 4, 4)
+        )
+        item.set("images_crop", torch.ones(1, 6, 3, 4, 4))
+        item.set("images_spatial_crop", torch.tensor([[[3, 2]]]))
+
+        def encode(images):
+            self.assertEqual(images.dtype, self.model.vision_model.dtype)
+            return torch.arange(images.shape[0] * 16, dtype=torch.float32).view(
+                -1, 4, 4
+            )
+
+        with patch.object(self.model, "_encode_ocr1_features", side_effect=encode):
+            legacy = self.model._process_image_input([item])
+            item.set("has_local_crops", [True])
+            item.set("spatial_crop_shapes", [(3, 2)])
+            # A scalar read from the fallback tensor would fail on meta.
+            item.set(
+                "images_spatial_crop",
+                torch.empty(1, 1, 2, device="meta", dtype=torch.long),
+            )
+            actual = self.model._process_image_input([item])
+        torch.testing.assert_close(actual, legacy, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

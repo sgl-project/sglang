@@ -1,6 +1,6 @@
 ---
 name: ci-test-audit
-description: Audit the existing test tree and CI configuration for improvements, using a catalog of patterns previously applied in this repo. Use when asked to audit tests or CI, shrink CI time or cost, find redundant or misplaced tests, deduplicate test fixtures while preserving coverage, clean up a test group, or review whether a CI change follows established practice.
+description: Audit tests and CI config to cut CI time/cost, dedup fixtures, and drop redundant tests.
 ---
 
 # CI / Test Audit

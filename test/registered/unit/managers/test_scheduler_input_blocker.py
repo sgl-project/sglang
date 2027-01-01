@@ -28,16 +28,10 @@ from sglang.srt.managers.scheduler_components.flush_wrapper import (  # noqa: E4
 from sglang.srt.managers.scheduler_components.pause_state import (  # noqa: E402
     PauseState,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (  # noqa: E402
-    SchedulerRequestReceiver,
-)
 from sglang.srt.managers.scheduler_input_blocker import (  # noqa: E402
     SchedulerInputBlocker,
 )
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
-from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (  # noqa: E402
-    UocrRequestReceiver,
-)
 
 register_cpu_ci(est_time=45, suite="base-a-test-cpu")
 
@@ -139,25 +133,7 @@ class TestSchedulerInputBlocker(CustomTestCase):
 
 
 class TestSchedulerInputBlockerPending(CustomTestCase):
-    def _receiver(self, receiver_type, blocker, materializer=None):
-        kwargs = dict(
-            recv_from_tokenizer=None,
-            recv_skipper=None,
-            input_blocker=blocker,
-            mm_receiver=None,
-            model_config=None,
-            max_recv_per_poll=-1,
-            request_retirer=Mock(),
-            get_last_batch=lambda: None,
-            rust_server_mode=False,
-        )
-        if receiver_type is UocrRequestReceiver:
-            kwargs.update(
-                async_shm_materializer=materializer, submit_crop_prefetch=None
-            )
-        return receiver_type(**kwargs)
-
-    def _scheduler(self, receiver):
+    def _scheduler(self, blocker):
         enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
@@ -168,12 +144,11 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         )
         scheduler._pp_microbatches_drained = lambda: True
         scheduler.request_lists = lambda: {}
-        scheduler.request_receiver = receiver
         scheduler.uocr_runtime = None
         scheduler.enable_hierarchical_cache = False
         scheduler.enable_lmcache = False
         scheduler.enable_unified_cache_external_linker = False
-        scheduler.input_blocker = receiver.input_blocker
+        scheduler.input_blocker = blocker
         scheduler.idle_sleeper = Mock()
         return scheduler
 
@@ -181,126 +156,92 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
     def test_pending_input_keeps_polling_until_guards_and_deferred_tail_drain(
         self, sleep
     ):
-        quiet_materializer = SimpleNamespace(has_pending=Mock(return_value=False))
-        cases = (
-            (SchedulerRequestReceiver, None),
-            (UocrRequestReceiver, None),
-            (UocrRequestReceiver, quiet_materializer),
-        )
-        for receiver_type, materializer in cases:
-            with self.subTest(receiver=receiver_type, materializer=materializer):
-                blocker, control = _blocker(self, global_ready=False)
-                receiver = self._receiver(receiver_type, blocker, materializer)
-                scheduler = self._scheduler(receiver)
-                self.assertFalse(receiver.has_pending())
-                self.assertTrue(scheduler.is_fully_idle())
-                scheduler.maybe_sleep_on_idle()
-                scheduler.idle_sleeper.maybe_sleep.assert_called_once_with()
-                scheduler.idle_sleeper.maybe_sleep.reset_mock()
-
-                for packets in ([_block()], ["request"], [_unblock()]):
-                    self.assertEqual(blocker.handle(packets), [])
-                    self.assertTrue(blocker.has_pending())
-                    self.assertFalse(receiver.has_pending())
-                    self.assertTrue(scheduler.is_fully_idle())
-                    scheduler.maybe_sleep_on_idle()
-                    scheduler.idle_sleeper.maybe_sleep.assert_not_called()
-                    sleep.assert_called_with(
-                        0
-                        if isinstance(packets[0], BlockReqInput)
-                        and packets[0].req_type == BlockReqType.UNBLOCK
-                        else 0.001
-                    )
-
-                control.global_ready = True
-                self.assertEqual(blocker.handle(["tail"]), ["request"])
-                self.assertTrue(blocker.has_pending())
-                self.assertFalse(receiver.has_pending())
-                self.assertTrue(scheduler.is_fully_idle())
-                scheduler.maybe_sleep_on_idle()
-                scheduler.idle_sleeper.maybe_sleep.assert_not_called()
-
-                self.assertEqual(blocker.handle([]), ["tail"])
-                self.assertFalse(blocker.has_pending())
-                self.assertFalse(receiver.has_pending())
-                self.assertTrue(scheduler.is_fully_idle())
-                scheduler.maybe_sleep_on_idle()
-                scheduler.idle_sleeper.maybe_sleep.assert_called_once_with()
-
-    def test_uocr_materializer_pending_survives_blocker_completion(self):
-        blocker, _ = _blocker(self)
-        materializer = SimpleNamespace(has_pending=Mock(return_value=True))
-        receiver = self._receiver(UocrRequestReceiver, blocker, materializer)
-        scheduler = self._scheduler(receiver)
-
-        self.assertEqual(blocker.handle([_block(), "request", _unblock()]), ["request"])
-        blocker.handle([])
-        self.assertFalse(blocker.has_pending())
-        self.assertTrue(receiver.has_pending())
-        self.assertFalse(scheduler.is_fully_idle())
-
-        materializer.has_pending.return_value = False
-        self.assertFalse(receiver.has_pending())
+        blocker, control = _blocker(self, global_ready=False)
+        scheduler = self._scheduler(blocker)
         self.assertTrue(scheduler.is_fully_idle())
+        scheduler.maybe_sleep_on_idle()
+        scheduler.idle_sleeper.maybe_sleep.assert_called_once_with()
+        scheduler.idle_sleeper.maybe_sleep.reset_mock()
+
+        for packets in ([_block()], ["request"], [_unblock()]):
+            self.assertEqual(blocker.handle(packets), [])
+            self.assertTrue(blocker.has_pending())
+            self.assertTrue(scheduler.is_fully_idle())
+            scheduler.maybe_sleep_on_idle()
+            scheduler.idle_sleeper.maybe_sleep.assert_not_called()
+            sleep.assert_called_with(
+                0
+                if isinstance(packets[0], BlockReqInput)
+                and packets[0].req_type == BlockReqType.UNBLOCK
+                else 0.001
+            )
+
+        control.global_ready = True
+        self.assertEqual(blocker.handle(["tail"]), ["request"])
+        self.assertTrue(blocker.has_pending())
+        self.assertTrue(scheduler.is_fully_idle())
+        scheduler.maybe_sleep_on_idle()
+        scheduler.idle_sleeper.maybe_sleep.assert_not_called()
+
+        self.assertEqual(blocker.handle([]), ["tail"])
+        self.assertFalse(blocker.has_pending())
+        self.assertTrue(scheduler.is_fully_idle())
+        scheduler.maybe_sleep_on_idle()
+        scheduler.idle_sleeper.maybe_sleep.assert_called_once_with()
 
     def test_deferred_flush_clears_every_tp_rank_with_pending_guard(self):
-        for receiver_type in (SchedulerRequestReceiver, UocrRequestReceiver):
-            for stage in ("blocked", "barrier", "deferred"):
-                with self.subTest(receiver=receiver_type, stage=stage):
-                    schedulers = []
-                    replies = []
-                    wrappers = []
-                    for noop in (False, True):
-                        blocker, _ = _blocker(
-                            self, noop=noop, global_ready=stage == "deferred"
-                        )
-                        packets = [_block()]
-                        if stage != "blocked":
-                            packets.append(_unblock())
-                        if stage == "deferred":
-                            packets.append("tail")
-                        blocker.handle(None if noop else packets)
-                        self.assertEqual(blocker.has_pending(), not noop)
-                        scheduler = self._scheduler(
-                            self._receiver(receiver_type, blocker)
-                        )
-                        scheduler.running_batch = Mock()
-                        scheduler.running_batch.is_empty.return_value = False
-                        scheduler.pause_state = PauseState()
-                        scheduler.waiting_queue = []
-                        scheduler.tree_cache = Mock()
-                        scheduler.req_to_token_pool = Mock()
-                        scheduler.token_to_kv_pool_allocator = Mock()
-                        scheduler.grammar_manager = Mock()
-                        scheduler.metrics_reporter = Mock()
-                        scheduler.invariant_checker = Mock()
-                        scheduler.gc_controller = Mock()
-                        scheduler.draft_worker = None
-                        reply = Mock()
-                        wrapper = SchedulerFlushWrapper(
-                            flush_cache=lambda s=scheduler: s.flush_cache(
-                                empty_cache=False
-                            ),
-                            is_fully_idle=scheduler.is_fully_idle,
-                            send_output=reply,
-                        )
-                        self.assertIsNone(
-                            wrapper.handle(FlushCacheReqInput(timeout_s=30))
-                        )
-                        schedulers.append(scheduler)
-                        wrappers.append(wrapper)
-                        replies.append(reply)
-
-                    for scheduler, wrapper in zip(schedulers, wrappers):
-                        scheduler.running_batch.is_empty.return_value = True
-                        wrapper.check_pending()
-                    self.assertEqual(
-                        [s.tree_cache.reset.call_count for s in schedulers], [1, 1]
+        for stage in ("blocked", "barrier", "deferred"):
+            with self.subTest(stage=stage):
+                schedulers = []
+                replies = []
+                wrappers = []
+                for noop in (False, True):
+                    blocker, _ = _blocker(
+                        self, noop=noop, global_ready=stage == "deferred"
                     )
-                    for scheduler, reply in zip(schedulers, replies):
-                        scheduler.req_to_token_pool.clear.assert_called_once_with()
-                        scheduler.token_to_kv_pool_allocator.clear.assert_called_once_with()
-                        self.assertTrue(reply.call_args.args[0].success)
+                    packets = [_block()]
+                    if stage != "blocked":
+                        packets.append(_unblock())
+                    if stage == "deferred":
+                        packets.append("tail")
+                    blocker.handle(None if noop else packets)
+                    self.assertEqual(blocker.has_pending(), not noop)
+                    scheduler = self._scheduler(blocker)
+                    scheduler.running_batch = Mock()
+                    scheduler.running_batch.is_empty.return_value = False
+                    scheduler.pause_state = PauseState()
+                    scheduler.waiting_queue = []
+                    scheduler.tree_cache = Mock()
+                    scheduler.req_to_token_pool = Mock()
+                    scheduler.token_to_kv_pool_allocator = Mock()
+                    scheduler.grammar_manager = Mock()
+                    scheduler.metrics_reporter = Mock()
+                    scheduler.invariant_checker = Mock()
+                    scheduler.gc_controller = Mock()
+                    scheduler.spec_worker = None
+                    reply = Mock()
+                    wrapper = SchedulerFlushWrapper(
+                        flush_cache=lambda s=scheduler: s.flush_cache(
+                            empty_cache=False
+                        ),
+                        is_fully_idle=scheduler.is_fully_idle,
+                        send_output=reply,
+                    )
+                    self.assertIsNone(wrapper.handle(FlushCacheReqInput(timeout_s=30)))
+                    schedulers.append(scheduler)
+                    wrappers.append(wrapper)
+                    replies.append(reply)
+
+                for scheduler, wrapper in zip(schedulers, wrappers):
+                    scheduler.running_batch.is_empty.return_value = True
+                    wrapper.check_pending()
+                self.assertEqual(
+                    [s.tree_cache.reset.call_count for s in schedulers], [1, 1]
+                )
+                for scheduler, reply in zip(schedulers, replies):
+                    scheduler.req_to_token_pool.clear.assert_called_once_with()
+                    scheduler.token_to_kv_pool_allocator.clear.assert_called_once_with()
+                    self.assertTrue(reply.call_args.args[0].success)
 
 
 class TestColocatedHttpBatchGuards(CustomTestCase):

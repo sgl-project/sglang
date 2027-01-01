@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from collections.abc import Callable, Iterator
 from typing import Any
 
 from torch import nn
+
+from sglang.kernels.ops.diffusion.common.platform import platform_key
 
 logger = logging.getLogger(__name__)
 
@@ -90,3 +93,55 @@ class QualityGatedFusion:
     ) -> None:
         for site in sites:
             setattr(site, self.enabled_attr, enabled)
+
+
+def is_unquantized_linear(linear: Any) -> bool:
+    """True iff ``linear`` carries plain, unquantized weights."""
+    # Quantized checkpoints can leave selected layers unquantized via their
+    # exclude list; keep every layer of a quantized model on the reference
+    # path (all-or-nothing would reject the model anyway).
+    if getattr(linear, "quant_config", None) is not None:
+        return False
+    quant_method = getattr(linear, "quant_method", None)
+    if quant_method is None:
+        # Plain nn.Linear has no quant_method.
+        return True
+    from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
+
+    return isinstance(quant_method, UnquantizedLinearMethod)
+
+
+class LinearQualityGatedFusion(QualityGatedFusion):
+    """CUDA-only quality-gated fusion that caches per-linear static verdicts."""
+
+    __slots__ = ("verdicts",)
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        marker_attr: str,
+        enabled_attr: str,
+        verdicts: weakref.WeakKeyDictionary,
+        reject_reason: RejectReason | None = None,
+    ) -> None:
+        super().__init__(
+            name=name,
+            marker_attr=marker_attr,
+            enabled_attr=enabled_attr,
+            reject_reason=reject_reason,
+        )
+        self.verdicts = verdicts
+
+    def mark(self, module: nn.Module, metadata: Any = True) -> None:
+        if platform_key() in ("npu", "musa"):
+            return
+        super().mark(module, metadata)
+
+    def mount(self, root: nn.Module) -> bool:
+        self.verdicts.clear()
+        return super().mount(root)
+
+    def unmount(self, root: nn.Module) -> None:
+        self.verdicts.clear()
+        super().unmount(root)

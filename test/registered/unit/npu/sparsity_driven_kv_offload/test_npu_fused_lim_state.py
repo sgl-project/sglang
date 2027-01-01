@@ -170,7 +170,7 @@ class TestLIMState(CustomTestCase):
         )
 
     def test_pool_sizing_reserves_token_capacity_before_workspace(self):
-        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+        from sglang.srt.mem_cache.kv_cache_configurator import DefaultPoolConfigurator
 
         for cap, min_pool_tokens, fits in (
             (65536, 32768, True),
@@ -199,7 +199,7 @@ class TestLIMState(CustomTestCase):
             )
             with (
                 patch(
-                    "sglang.srt.model_executor.pool_configurator.get_schedule",
+                    "sglang.srt.mem_cache.kv_cache_configurator.pool_sizing.get_schedule",
                     return_value=SimpleNamespace(max_total_tokens=cap),
                 ),
                 patch(
@@ -320,7 +320,9 @@ class TestLIMState(CustomTestCase):
 
         native_package = ModuleType("sgl_kernel_npu")
         native_package.__path__ = []
-        native_api = ModuleType("sgl_kernel_npu.sparsity_driven_kv_offload")
+        operators_package = ModuleType("sgl_kernel_npu.operators")
+        operators_package.__path__ = []
+        native_api = ModuleType("sgl_kernel_npu.operators.mem_cache")
         native_api.unidex_copy_inplace = Mock()
         module_name = (
             "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager"
@@ -329,7 +331,8 @@ class TestLIMState(CustomTestCase):
             sys.modules,
             {
                 "sgl_kernel_npu": native_package,
-                "sgl_kernel_npu.sparsity_driven_kv_offload": native_api,
+                "sgl_kernel_npu.operators": operators_package,
+                "sgl_kernel_npu.operators.mem_cache": native_api,
             },
         ):
             fused_manager = importlib.import_module(module_name)
