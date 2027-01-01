@@ -85,6 +85,7 @@ def _fused_moe_lora_kernel(
     USE_GDC: tl.constexpr,
     launch_pdl: tl.constexpr,
     IS_PRIMARY: tl.constexpr,
+    ADD_TO_OUTPUT: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     slice_id = tl.program_id(axis=1)
@@ -190,10 +191,26 @@ def _fused_moe_lora_kernel(
     accumulator = accumulator.to(c_ptr.dtype.element_ty)
     # Write back the block of the output
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = cur_c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+    c_ptrs = (
+        cur_c_ptr
+        + stride_cm * offs_token[:, None].to(tl.int64)
+        + stride_cn * offs_cn[None, :]
+    )
     c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
 
-    if SPLIT_K == 1:
+    if ADD_TO_OUTPUT:
+        # Direct read-modify-write into the destination slice. This must stay
+        # bitwise identical to the old `output += bf16(acc)` path: round the
+        # accumulator to the output dtype first (the old path stored it to
+        # b_intermediate_cache1 in that dtype), then do the add in fp32 exactly
+        # like PyTorch's add_ opmath.
+        tl.static_assert(SPLIT_K == 1)
+        prev = tl.load(c_ptrs, mask=c_mask, other=0.0)
+        accumulator = (prev.to(tl.float32) + accumulator.to(tl.float32)).to(
+            c_ptr.dtype.element_ty
+        )
+        tl.store(c_ptrs, accumulator, mask=c_mask)
+    elif SPLIT_K == 1:
         tl.store(c_ptrs, accumulator, mask=c_mask)
     else:
         tl.atomic_add(c_ptrs, accumulator, mask=c_mask, sem="relaxed")
@@ -246,6 +263,7 @@ def _fused_moe_lora_shrink(
         "SPLIT_K": split_k,
         "USE_GDC": use_gdc,
         "launch_pdl": use_gdc,  # triton kernel metadata
+        "ADD_TO_OUTPUT": False,  # shrink stores a fresh a_intermediate_cache1
     }
 
     b_ptr = _get_ptr(lora_a_stacked, device)
@@ -297,11 +315,27 @@ def _fused_moe_lora_shrink(
     )
 
 
+def _assert_direct_add_output(
+    output: torch.Tensor,
+    num_tokens: int,
+    top_k_num: int,
+    offset: int,
+    num_slices: int,
+    slice_n: int,
+) -> None:
+    assert (
+        output.ndim == 3
+        and output.shape[0] >= num_tokens
+        and output.shape[1] == top_k_num
+    )
+    assert output.stride(2) == 1 and output.stride(0) == top_k_num * output.stride(1)
+    assert 0 <= offset and offset + num_slices * slice_n <= output.shape[2]
+
+
 @torch.inference_mode()
 def _fused_moe_lora_expand(
-    output: torch.Tensor,  # (num_tokens, top_k_num, N*len(lora_a_stacked),)
+    output: torch.Tensor,  # (num_tokens, top_k_num, dim); slice i goes to offset + i*N
     a_intermediate_cache1: torch.Tensor,  # (num_slices, M, top_k_num, max_lora_rank)
-    b_intermediate_cache1: torch.Tensor,  # (num_slices, M, top_k_num, output_dim_size)
     lora_b_stacked: list[
         torch.Tensor
     ],  # [(max_loras, num_experts, max_lora_rank, K,),...]
@@ -334,10 +368,16 @@ def _fused_moe_lora_expand(
     offset: int = 0,
 ) -> None:
 
-    b_ptr = _get_ptr(lora_b_stacked, device)
+    assert split_k == 1, (
+        "fused MoE LoRA expand accumulates directly into the caller's output, "
+        f"which is only correct for SPLIT_K == 1, got {split_k}"
+    )
+
     K = max_lora_rank
     N = w1_output_dim_size
+    _assert_direct_add_output(output, M, top_k_num, offset, num_slices, N)
 
+    b_ptr = _get_ptr(lora_b_stacked, device)
     w1_lora_b_stacked = lora_b_stacked[0]
 
     a_intermediate_cache1 = a_intermediate_cache1.view(
@@ -352,7 +392,7 @@ def _fused_moe_lora_expand(
         "GROUP_SIZE_M": group_size_m,
         "num_warps": num_warps,
         "num_stages": num_stages,
-        "SPLIT_K": split_k,  # Set split_k = 1 for expand calls
+        "SPLIT_K": split_k,  # direct-add output requires SPLIT_K == 1
         "USE_GDC": use_gdc,
         "launch_pdl": use_gdc,  # triton kernel metadata
     }
@@ -362,10 +402,14 @@ def _fused_moe_lora_expand(
         len(lora_b_stacked),
         lora_b_stacked[0].shape[0],
     )
+    # `output[:, :, offset:]` is a view whose base is the first accumulated
+    # column. Slice i starts i * N columns later, while every flattened route
+    # (token * top_k + k) advances by one output.stride(1) row.
+    c_ptr = output[:, :, offset:]
     _fused_moe_lora_kernel[grid](
         a_intermediate_cache1,
         b_ptr,
-        b_intermediate_cache1,
+        c_ptr,
         topk_weights,
         sorted_token_ids,
         expert_ids,
@@ -383,21 +427,20 @@ def _fused_moe_lora_expand(
         w1_lora_b_stacked.stride(1),
         w1_lora_b_stacked.stride(3),
         w1_lora_b_stacked.stride(2),
-        b_intermediate_cache1.stride(2),
-        b_intermediate_cache1.stride(3),
+        output.stride(1),
+        output.stride(2),
         sorted_token_ids.stride(0),
         expert_ids.stride(0),
         slice_a_size=a_intermediate_cache1.numel() // num_slices,
-        slice_c_size=b_intermediate_cache1.numel() // num_slices,
+        slice_c_size=N * output.stride(2),
         num_slice_a=num_slices,
         num_slice_c=num_slices,
         top_k=1,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         IS_PRIMARY=False,
+        ADD_TO_OUTPUT=True,
         **expand_config,
     )
-    for i in range(num_slices):
-        output[:, :, i * N + offset : (i + 1) * N + offset] += b_intermediate_cache1[i]
 
 
 @torch.inference_mode()
@@ -472,12 +515,6 @@ def _fused_moe_lora(
         device=device,
     )
 
-    b_intermediate_cache1 = torch.zeros(
-        (num_slices, M, top_k_num, w1_output_dim_size),
-        dtype=output.dtype,
-        device=device,
-    )
-
     _fused_moe_lora_shrink(
         a_intermediate_cache1,
         qcurr_hidden_states,
@@ -512,7 +549,6 @@ def _fused_moe_lora(
     _fused_moe_lora_expand(
         output,
         a_intermediate_cache1,
-        b_intermediate_cache1,
         lora_b_stacked,
         topk_weights,
         sorted_token_ids,

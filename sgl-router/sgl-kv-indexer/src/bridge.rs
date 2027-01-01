@@ -11,6 +11,8 @@
 //! heartbeat. A sequence gap is logged and ignored, and events produced while
 //! the bridge is disconnected are lost.
 
+mod mooncake_events;
+
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -27,6 +29,8 @@ use crate::pb::{
     ApplyExternalKvBatchRequest, ExternalKvAction, ExternalKvActionType, TierType, WorkerCacheSpec,
 };
 use crate::service::{component_bit, COMPONENT_SWA, MAX_ACTIONS_PER_BATCH, MAX_HASHES_PER_REQUEST};
+pub use mooncake_events::MooncakeEventConfig;
+use mooncake_events::MooncakeEvents;
 
 /// Backoff bounds for the reconnect supervisor loop.
 const RECONNECT_MIN_DELAY: Duration = Duration::from_millis(500);
@@ -47,6 +51,8 @@ pub struct BridgeConfig {
     /// The worker's component cache spec, forwarded on every apply batch. `None`
     /// for a legacy / full-only worker that reports no component metadata.
     pub cache_spec: Option<WorkerCacheSpec>,
+    /// Optional Mooncake Store object-event projection settings.
+    pub mooncake: Option<MooncakeEventConfig>,
 }
 
 impl BridgeConfig {
@@ -65,8 +71,9 @@ impl BridgeConfig {
             &std::env::var("KV_INDEXER_CLEAR_TIERS").unwrap_or_else(|_| "HBM,DRAM,SSD".to_string()),
         )?;
         let cache_spec = cache_spec_from_env()?;
+        let mooncake = MooncakeEventConfig::from_env()?;
 
-        Ok(Self {
+        let config = Self {
             worker_id,
             worker_address,
             event_endpoint,
@@ -74,7 +81,10 @@ impl BridgeConfig {
             indexer_endpoint,
             clear_tiers,
             cache_spec,
-        })
+            mooncake,
+        };
+        MooncakeEvents::from_config(&config)?;
+        Ok(config)
     }
 }
 
@@ -152,6 +162,7 @@ enum Action {
     Report {
         tier: i32,
         parent_block_hash: Option<i64>,
+        placement_only: bool,
         hashes: Vec<i64>,
         masks: Vec<Option<u32>>,
         block_sizes: Vec<Option<u32>>,
@@ -181,6 +192,18 @@ impl EventActions {
         mask: Option<u32>,
         block_size: Option<u32>,
     ) {
+        self.record_report(tier, parent_block_hash, hashes, mask, block_size, false);
+    }
+
+    fn record_report(
+        &mut self,
+        tier: i32,
+        parent_block_hash: Option<i64>,
+        hashes: Vec<i64>,
+        mask: Option<u32>,
+        block_size: Option<u32>,
+        placement_only: bool,
+    ) {
         if hashes.is_empty() {
             return;
         }
@@ -188,12 +211,16 @@ impl EventActions {
         if let Some(Action::Report {
             tier: last_tier,
             parent_block_hash: _,
+            placement_only: last_placement_only,
             hashes: last,
             masks,
             block_sizes,
         }) = self.actions.last_mut()
         {
-            if *last_tier == tier && parent_block_hash == last.last().copied() {
+            if *last_tier == tier
+                && *last_placement_only == placement_only
+                && (placement_only || parent_block_hash == last.last().copied())
+            {
                 last.extend(hashes);
                 masks.extend(std::iter::repeat_n(mask, n));
                 block_sizes.extend(std::iter::repeat_n(block_size, n));
@@ -203,6 +230,7 @@ impl EventActions {
         self.actions.push(Action::Report {
             tier,
             parent_block_hash,
+            placement_only,
             hashes,
             masks: vec![mask; n],
             block_sizes: vec![block_size; n],
@@ -321,8 +349,8 @@ async fn run_session(
     mut subscriber: SubSocket,
     lora: &mut LoraIndex,
 ) -> Result<(), BridgeError> {
-    // Tracked only to log a discontinuity. Nothing acts on it.
     let mut last_seq: Option<u64> = None;
+    let mut store = MooncakeEvents::from_config(config)?;
 
     loop {
         let message = tokio::select! {
@@ -350,9 +378,19 @@ async fn run_session(
                 );
             }
         }
+        let reset = last_seq.is_none_or(|previous| seq != previous.wrapping_add(1));
         last_seq = Some(seq);
 
-        forward_raw_batch(config, &mut client, seq, &payload, lora).await?;
+        forward_raw_batch(
+            config,
+            &mut client,
+            seq,
+            &payload,
+            lora,
+            store.as_mut(),
+            reset,
+        )
+        .await?;
     }
 }
 fn parse_zmq_frames(frames: &[bytes::Bytes]) -> Result<(u64, &[u8]), BridgeError> {
@@ -380,8 +418,14 @@ async fn forward_raw_batch(
     seq: u64,
     payload: &[u8],
     lora: &mut LoraIndex,
+    store: Option<&mut MooncakeEvents>,
+    reset: bool,
 ) -> Result<(), BridgeError> {
-    let actions = match decode_event_batch_with_lora(payload, true, lora) {
+    let decoded = match store {
+        Some(store) => store.decode(payload, reset),
+        None => decode_event_batch_with_lora(payload, true, lora),
+    };
+    let actions = match decoded {
         Ok(actions) => actions,
         Err(error) => {
             warn!(seq, %error, "skipping undecodable event batch");
@@ -416,11 +460,16 @@ fn build_apply_request(
             Action::Report {
                 tier,
                 parent_block_hash,
+                placement_only,
                 hashes,
                 masks,
                 block_sizes,
             } => actions.push(ExternalKvAction {
-                r#type: ExternalKvActionType::ActionReport as i32,
+                r#type: if placement_only {
+                    ExternalKvActionType::ActionReportPlacement as i32
+                } else {
+                    ExternalKvActionType::ActionReport as i32
+                },
                 tier,
                 hashes,
                 // Emit the per-hash arrays only when some hash carries
@@ -655,7 +704,7 @@ fn decode_event_map(
     };
 
     match event_type {
-        "BlockStored" => {
+        "BlockStored" | "BlockPlacement" => {
             let tier = medium_to_tier(medium("BlockStored.medium")?)?;
             let mask = match map_field(entries, "component_types") {
                 Some(value) => decode_component_mask(value)?,
@@ -673,6 +722,10 @@ fn decode_event_map(
                 None => None,
             };
             let hashes = decode_hashes(required_map_field(entries, "block_hashes")?)?;
+            if event_type == "BlockPlacement" {
+                actions.record_report(tier, None, hashes, mask, block_size, true);
+                return Ok(());
+            }
             let name = map_field(entries, "lora_name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
@@ -1036,6 +1089,7 @@ mod tests {
         Action::Report {
             tier,
             parent_block_hash,
+            placement_only: false,
             hashes: hashes.iter().map(|h| h.parse().unwrap()).collect(),
             masks: vec![None; hashes.len()],
             block_sizes: vec![None; hashes.len()],
@@ -1200,6 +1254,7 @@ mod tests {
             indexer_endpoint: "http://[::1]:50051".to_string(),
             clear_tiers,
             cache_spec: None,
+            mooncake: None,
         }
     }
 
@@ -1668,6 +1723,7 @@ mod tests {
             vec![Action::Report {
                 tier: hbm(),
                 parent_block_hash: None,
+                placement_only: false,
                 hashes: vec![1],
                 masks: vec![Some(
                     crate::service::COMPONENT_FULL | crate::service::COMPONENT_SWA

@@ -1,5 +1,4 @@
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -202,9 +201,7 @@ def handle_attention_dsa(attn, forward_batch):
     in init_forward_metadata. Read the decision from backend.use_mha.
     """
 
-    backend = get_attn_backend()
-    if isinstance(backend, TboAttnBackend):  # if enable tbo, get primary backend
-        backend = backend.primary
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
     if hasattr(backend, "use_mha") and backend.use_mha:
         return AttnForwardMethod.MHA_ONE_SHOT
     return AttnForwardMethod.MLA
@@ -253,6 +250,11 @@ def handle_attention_triton(attn, forward_batch):
 
 
 def handle_attention_intel_xpu(attn, forward_batch):
+    if get_parallel().dcp_enabled and forward_batch.forward_mode.is_extend():
+        # Absorbed MLA extend attends the DCP-sharded paged latent with no
+        # cross-rank merge here; chunked-KV gathers the prefix instead. The shared
+        # handler would pick absorbed MLA below chunked_prefix_cache_threshold.
+        return AttnForwardMethod.MHA_CHUNKED_KV
     return _handle_attention_backend(attn, forward_batch, "intel_xpu")
 
 
@@ -264,6 +266,10 @@ def _get_mlu_chunked_prefix_cache_threshold(attn):
 
 
 def handle_attention_mlu(attn, forward_batch):
+    if attn.use_dsa:
+        # Sparse selection addresses latent physical slots, not expanded MHA heads.
+        return AttnForwardMethod.MLA
+
     # BCG must capture one projection path regardless of the runtime prefix.
     if is_in_breakable_cuda_graph():
         return AttnForwardMethod.MLA

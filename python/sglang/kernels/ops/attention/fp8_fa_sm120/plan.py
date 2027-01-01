@@ -56,9 +56,9 @@ def validate_inputs(q, k, v, softmax_scale):
             or tensor.dtype != torch.bfloat16
         ):
             raise ValueError("Q/K/V must share a CUDA device and use BF16")
-        if tensor.stride(-1) != 1 or tensor.stride(-2) != HEAD_DIM:
+        if tensor.stride(-1) != 1 or tensor.stride(-2) not in (HEAD_DIM, 3 * HEAD_DIM):
             raise ValueError(
-                "Feature and head dimensions must be contiguous within each token"
+                f"Expected unit feature stride and head stride {HEAD_DIM} or {3 * HEAD_DIM}"
             )
         if tensor.data_ptr() % 16 or tensor.stride(0) % 8:
             raise ValueError("Token rows must be aligned to 16 bytes")

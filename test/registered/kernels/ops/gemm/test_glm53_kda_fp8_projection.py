@@ -493,7 +493,11 @@ class TestGlm53KdaFp8Projection(CustomTestCase):
         # and the weight-update and weight-export guards must refuse these projections.
         _, layer, _ = make_layer(*SHAPES["input_tp8"])
         weight, scale = layer.weight.clone(), layer.weight_scale.clone()
-        updater = SimpleNamespace(get_model=lambda: layer, device="cuda")
+        updater = SimpleNamespace(
+            get_model=lambda: layer,
+            device="cuda",
+            weight_scope=nullcontext,
+        )
         WeightUpdater.end_weight_update(updater, run_post_load=False)
         self.assertTrue(torch.equal(layer.weight, weight))
         self.assertTrue(torch.equal(layer.weight_scale, scale))

@@ -179,6 +179,36 @@ class TestPixtralProcessor(CustomTestCase):
         self.assertTrue(torch.equal(wrapped_features[0], bundled_item.feature[:1]))
         self.assertTrue(torch.equal(wrapped_features[1], bundled_item.feature[1:]))
 
+    def test_already_split_one_row_padded_images_are_cropped(self):
+        """One-row multi-image items split by generic expansion must still drop HF padding."""
+        processor = self._make_processor()
+        processor._feature_transport._wrap_tensor_for_cuda_ipc = MagicMock(
+            side_effect=[object(), object()]
+        )
+        feature = torch.arange(2 * 3 * 28 * 56, dtype=torch.float32).reshape(
+            2, 3, 28, 56
+        )
+        image_sizes = torch.tensor([[28, 28], [28, 56]])
+        bundled_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=feature,
+            offsets=[(0, 0), (2, 3)],
+            model_specific_data={"image_sizes": image_sizes},
+        )
+        items = get_new_expanded_mm_items([bundled_item])
+        images = [Image.new("RGB", (28, 28)), Image.new("RGB", (56, 28))]
+
+        processor._finalize_mm_items(items, images=images)
+
+        wrapped_features = [
+            call.args[0]
+            for call in processor._feature_transport._wrap_tensor_for_cuda_ipc.call_args_list
+        ]
+        self.assertEqual(tuple(wrapped_features[0].shape), (1, 3, 28, 28))
+        self.assertTrue(torch.equal(wrapped_features[0], feature[:1, :, :28, :28]))
+        self.assertEqual(tuple(wrapped_features[1].shape), (1, 3, 28, 56))
+        self.assertTrue(torch.equal(wrapped_features[1], feature[1:]))
+
     def test_mismatched_patch_rows_fail_loudly(self):
         """Derived row counts cannot silently leave image placeholders unassigned."""
         processor = self._make_processor()

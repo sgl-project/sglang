@@ -1,6 +1,6 @@
 ---
 title: Hardware Platforms
-description: Platform-specific guides for running SGLang on GPUs, TPUs, NPUs, CPUs, and more.
+description: Platform-specific guides for running SGLang on GPUs, TPUs, NPUs, CPUs, MLUs, and more.
 ---
 
 - [NVIDIA GPUs](./nvidia-gpus)
@@ -11,3 +11,4 @@ description: Platform-specific guides for running SGLang on GPUs, TPUs, NPUs, CP
 - [TPU](./tpu)
 - [XPU](./xpu)
 - [Moore Threads GPUs](./mthreads_gpu)
+- [Cambricon MLUs](./cambricon_mlu)

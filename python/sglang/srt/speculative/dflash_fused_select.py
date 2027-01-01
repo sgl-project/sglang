@@ -73,6 +73,8 @@ def _get_fused_select_blocker(
         return f"unsupported lm_head shard width {shard_width}"
     if lm_head.weight.shape[1] % _HIDDEN_ALIGN != 0:
         return f"unsupported hidden size {lm_head.weight.shape[1]}"
+    if not hasattr(selector, "hidden_projection"):
+        return "requires a learned selector head"
     tables = (
         selector.hidden_projection.weight,
         selector.predecessor_codebook,
