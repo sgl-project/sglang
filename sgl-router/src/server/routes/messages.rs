@@ -135,25 +135,6 @@ fn apply_deepseek_messages_effort(chat: &mut serde_json::Value, uses_deepseek_re
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::apply_deepseek_messages_effort;
-    use serde_json::json;
-
-    #[test]
-    fn applies_xhigh_alias_only_for_deepseek_messages() {
-        let mut request = json!({"reasoning_effort": "xhigh"});
-        apply_deepseek_messages_effort(&mut request, false);
-        assert_eq!(request["reasoning_effort"], "xhigh");
-        apply_deepseek_messages_effort(&mut request, true);
-        assert_eq!(request["reasoning_effort"], "max");
-
-        let mut low = json!({"reasoning_effort": "low"});
-        apply_deepseek_messages_effort(&mut low, true);
-        assert_eq!(low["reasoning_effort"], "low");
-    }
-}
-
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.
 async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Response<Body> {
     let (mut parts, body) = resp.into_parts();
@@ -223,4 +204,23 @@ pub(crate) async fn envelope_413(req: Request, next: Next) -> Response<Body> {
         parts,
         anthropic::error_body(413, "request body is too large"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_deepseek_messages_effort;
+    use serde_json::json;
+
+    #[test]
+    fn applies_xhigh_alias_only_for_deepseek_messages() {
+        let mut request = json!({"reasoning_effort": "xhigh"});
+        apply_deepseek_messages_effort(&mut request, false);
+        assert_eq!(request["reasoning_effort"], "xhigh");
+        apply_deepseek_messages_effort(&mut request, true);
+        assert_eq!(request["reasoning_effort"], "max");
+
+        let mut low = json!({"reasoning_effort": "low"});
+        apply_deepseek_messages_effort(&mut low, true);
+        assert_eq!(low["reasoning_effort"], "low");
+    }
 }

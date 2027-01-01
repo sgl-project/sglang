@@ -104,6 +104,7 @@ def _call_server_info_with(
     try:
         chat = SimpleNamespace(
             supports_inline_system=supports_inline_system,
+            chat_encoding_spec=None,
             supports_mistral_common_thinking=False,
         )
         request = SimpleNamespace(
@@ -178,6 +179,7 @@ class TestServerInfoTransportParity(CustomTestCase):
                     "version",
                     "frontend",
                     "supports_inline_system",
+                    "chat_encoding_spec",
                     "supports_mistral_common_thinking",
                 ):
                     self.assertIn(field, http_info)
