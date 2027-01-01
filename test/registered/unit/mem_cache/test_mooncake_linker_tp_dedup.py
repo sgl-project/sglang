@@ -8,12 +8,14 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     DevicePoolEntry,
     DevicePoolGroup,
     _build_dsa_device_pool_group,
 )
+from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
     _storage_sharing,
@@ -22,6 +24,8 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import TransferReady
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -353,18 +357,23 @@ class TestStorageSharing(CustomTestCase):
                 layer_mapping={0: 0},
                 page_size=2,
                 rows_are_pages=True,
+                cp_replicated=name == PoolName.KV,
             )
 
-        linker = object.__new__(MooncakeDirectLinker)
-        linker.pool_group = DevicePoolGroup(
-            [entry(PoolName.KV), entry(PoolName.SWA)], num_layers=1, page_size=2
+        group = DevicePoolGroup(
+            [entry(PoolName.KV), entry(PoolName.SWA)],
+            num_layers=1,
+            page_size=2,
+            rank_replicated=True,
         )
-        linker.page_size = 2
-        linker.offload_pools = {PoolName.SWA}
-        linker.gc_frozen = True
-        linker.offload_queue = Queue()
-        linker.offload_results = Queue()
-        linker.record_transfer_ready = lambda: SimpleNamespace(synchronize=lambda: None)
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: None),
+            page_size=2,
+            attn_cp_rank=1,
+            attn_cp_size=2,
+        )
         entered, release = threading.Event(), threading.Event()
 
         def failed_write(transfers, extra_info):
@@ -372,9 +381,32 @@ class TestStorageSharing(CustomTestCase):
             release.wait(timeout=5)
             return {PoolName.SWA: [False]}
 
-        linker.storage = SimpleNamespace(batch_set_v2=failed_write)
-        worker = threading.Thread(target=linker.offload_thread_func, daemon=True)
-        worker.start()
+        storage = SimpleNamespace(
+            store=SimpleNamespace(register_buffer=lambda ptr, size: 0),
+            batch_set_v2=failed_write,
+            close=lambda: None,
+        )
+        with (
+            get_context().override_server_args(hicache_storage_key_scheme="rank-suffix"),
+            patch.object(
+                mooncake_direct_linker,
+                "resolve_hybrid_device_pool_group",
+                return_value=group,
+            ),
+            patch.object(mooncake_direct_linker, "device_module"),
+        ):
+            linker = MooncakeDirectLinker(
+                SimpleNamespace(enable_linker_mla_dedup=False),
+                params,
+                components=(),
+                storage=storage,
+            )
+        self.addCleanup(linker.close)
+        linker.gc_frozen = True
+        linker.record_transfer_ready = lambda: TransferReady(
+            SimpleNamespace(synchronize=lambda: None)
+        )
+        self.assertEqual(linker.offload_pools, {PoolName.SWA})
 
         def transfer(name, key):
             return PoolTransfer(name=name, keys=[key], device_indices=torch.arange(2))
@@ -393,8 +425,6 @@ class TestStorageSharing(CustomTestCase):
             self.assertTrue(linker.offload_results.get(timeout=5))
         finally:
             release.set()
-            linker.offload_queue.put(None)
-            worker.join(timeout=5)
 
 
 if __name__ == "__main__":
