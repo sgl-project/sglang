@@ -781,7 +781,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
 
         async def _gen(req, _raw):
             seen_ids.append(req.input_ids)
-            yield {"text": "ok", "meta_info": {}}
+            yield {"text": "ok", "meta_info": {"finish_reason": {"type": "stop"}}}
 
         om = SimpleNamespace(served_model_name="m", tokenizer=et, generate_request=_gen)
         ms = [{"role": "user", "content": "x"}]
