@@ -158,5 +158,18 @@ def test_sampled_path_matches_the_reference(k):
     torch.testing.assert_close(q.cpu(), ref_q, atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.parametrize("k", [8, 16])
+def test_sampled_path_never_selects_zero_mass_tail(k):
+    # Roundoff can leave the final FP32 CDF below the largest uniform.
+    a = _sampled_inputs(256, 3, k, seed=42)
+    for scores in (a["log_start"], a["log_pair"]):
+        scores[..., 4:] = -120.0
+    a["temperatures"].fill_(1.0)
+    a["uniforms"].fill_(1.0 - 2**-24)
+    tokens, q = lilicorr_sample_path(**a)
+    indices = tokens % k  # _sampled_inputs uses consecutive candidate ids
+    assert (q.gather(-1, indices.unsqueeze(-1)) > 0).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
