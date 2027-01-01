@@ -13,6 +13,26 @@ External models can register themselves without modifying SGLang core files:
         uses_mamba_radix_cache=True,
         support_mamba_cache=True,
     ))
+
+Prefix caching of the linear attention state (``--mamba-radix-cache-strategy``):
+
+- ``no_buffer``: needs nothing from the backend, but not overlap scheduling,
+  since the cache copies a slot the next batch may already be advancing. An
+  explicit ``no_buffer`` requires ``--disable-overlap-schedule``; ``auto`` turns
+  overlap off when it picks ``no_buffer``.
+- ``extra_buffer`` and ``extra_buffer_lazy`` (``support_mamba_cache_extra_buffer=True``):
+  keep overlap scheduling and use the same hooks. For each row of
+  ``forward_batch.mamba_track_mask``, the backend must write the state at the
+  tracked position into the row's track slot, in the same forward.
+  ``MambaAttnBackendBase`` provides the hooks:
+
+  - Extend: ``track_conv_states_extend`` copies the conv state (set
+    ``conv_states_shape`` with the conv window length last). The recurrent
+    state after ``forward_batch.mamba_track_aligned_lens()`` new tokens goes to
+    the slot ``extend_track_slots`` returns.
+  - Decode: ``track_mamba_state_decode`` copies both states after the step.
+
+  A backend that skips this leaves stale states in the prefix cache.
 """
 
 from __future__ import annotations
@@ -35,10 +55,17 @@ class LinearAttnModelSpec:
     arch_names: list[str] = field(default_factory=list)
     uses_mamba_radix_cache: bool = True
     support_mamba_cache: bool = True
+    # The backend fills the extra_buffer track slots (see the module docstring).
     support_mamba_cache_extra_buffer: bool = False
     unwrap_text_config: bool = False  # call get_text_config() before isinstance check
     hybrid_backend_class_name: str | None = None
+    # Dotted name of ``fn(runner, full_attn_backend) -> AttentionBackend`` that may
+    # replace the full-attention side (e.g. with a sparse-attention backend).
+    full_attn_backend_factory_name: str | None = None
     config_predicate: Callable[[Any], bool] | None = None
+    # Wraps a matched config that lacks the hybrid bookkeeping (mamba2_cache_params,
+    # full_attention_layer_ids), e.g. a checkpoint's remote-code config.
+    config_view: Callable[[Any], Any] | None = None
 
 
 _LINEAR_ATTN_MODEL_REGISTRY: list[LinearAttnModelSpec] = []
@@ -46,7 +73,7 @@ _LINEAR_ATTN_MODEL_REGISTRY: list[LinearAttnModelSpec] = []
 
 def register_linear_attn_model(spec: LinearAttnModelSpec) -> None:
     _LINEAR_ATTN_MODEL_REGISTRY.append(spec)
-    logger.info(
+    logger.debug(
         "Registered linear attn model: config=%s, backend=%s, archs=%s",
         spec.config_class.__name__,
         spec.backend_class_name.rsplit(".", 1)[-1],
@@ -60,6 +87,8 @@ def get_linear_attn_config(hf_config: Any) -> Optional[tuple[LinearAttnModelSpec
         if isinstance(config, spec.config_class) and (
             spec.config_predicate is None or spec.config_predicate(config)
         ):
+            if spec.config_view is not None:
+                config = spec.config_view(config)
             return spec, config
     return None
 

@@ -1,5 +1,5 @@
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import torch
@@ -7,7 +7,14 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
-from sglang.srt.models.dspark import VanillaMarkov
+from sglang.srt.models.dspark import (
+    DSparkConfidenceHead,
+    DSparkDraftMixin,
+    VanillaMarkov,
+)
+from sglang.srt.sampling import sampling_params_pool as sp_pool
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftNoise,
     draft_markov_block,
@@ -16,10 +23,11 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     DsparkDraftSampler,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=25, stage="base-b", runner_config="1-gpu-small-amd")
 
 DEVICE = torch.device("cuda")
 VOCAB, RANK, BS, GAMMA = 10000, 16, 8, 5
@@ -127,14 +135,22 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
         weight = torch.randn(VOCAB, 64, device=DEVICE).to(torch.bfloat16)
         model = SimpleNamespace(
             markov_head=head,
+            confidence_head=DSparkConfidenceHead(hidden_size=64, markov_rank=RANK).to(
+                DEVICE
+            ),
             sample_from_anchor=True,
             lm_head=SimpleNamespace(org_vocab_size=VOCAB, weight=weight),
-            compute_base_logits=lambda hidden: (hidden @ weight.T, None),
+            compute_base_logits=lambda hidden: (hidden @ weight.T, hidden),
+        )
+        model.compute_confidence = MethodType(
+            DSparkDraftMixin.compute_confidence, model
         )
         tp_sync = SimpleNamespace(sync=lambda site, value: value)
         noise = DraftNoise(
             key=5, offset=torch.zeros(1, dtype=torch.int64, device=DEVICE)
         )
+        with mock.patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            table = SamplingParamsTable(2 * BS + 1, DEVICE)
         sampler = DsparkDraftSampler(
             model=model,
             gamma=GAMMA,
@@ -143,19 +159,25 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
             noise=noise,
             tp_sync=tp_sync,
             greedy_draft=False,
+            sampling_params_table=table,
         )
         hidden = torch.randn(BS * GAMMA, 64, device=DEVICE).to(torch.bfloat16)
         input_ids = torch.randint(0, VOCAB, (BS * GAMMA,), device=DEVICE)
         sampling_info = SimpleNamespace(
-            is_all_greedy=False,
+            facts=SamplingFacts(),
             temperatures=(torch.rand(BS, 1, device=DEVICE) + 0.3),
             top_ks=torch.tensor([1, 40] * (BS // 2), device=DEVICE),
         )
-        sampler.stage_sampling_params(bs=BS, sampling_info=sampling_info)
-        sampler(hidden, input_ids)  # warm up outside the capture
+        # The batch's requests sit in slots 1..BS, as admission writes them.
+        slots = torch.arange(1, BS + 1, device=DEVICE)
+        table.values.view(torch.float32)[table.TEMPERATURE, slots] = (
+            sampling_info.temperatures.view(-1)
+        )
+        table.values[table.TOP_K, slots] = sampling_info.top_ks.int()
+        sampler(hidden, input_ids, slots)  # warm up outside the capture
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            sampler(hidden, input_ids)
+            sampler(hidden, input_ids, slots)
         noise.offset.zero_()
         graph.replay()
         torch.cuda.synchronize()
@@ -179,6 +201,14 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
         )
         self.assertTrue(torch.equal(sampler.step_logits[:BS], eager.corrected_logits))
         self.assertEqual(noise.offset.item(), eager_noise.offset.item())
+        # Folded steps carry the confidence the eager proposal computes.
+        confidence, confidence_raw = model.compute_confidence(
+            anchor_tokens=input_ids.view(BS, GAMMA)[:, 0],
+            draft_tokens=eager.draft_tokens,
+            confidence_features=hidden,
+        )
+        self.assertTrue(torch.equal(sampler.confidence_out[:BS], confidence))
+        self.assertTrue(torch.equal(sampler.confidence_raw_out[:BS], confidence_raw))
 
 
 if __name__ == "__main__":

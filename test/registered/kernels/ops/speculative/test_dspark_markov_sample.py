@@ -1,11 +1,16 @@
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.speculative.dspark.draft_params import (
+    resolve_draft_params_by_slot_triton,
+)
 from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
 from sglang.test.test_utils import CustomTestCase
 
@@ -277,6 +282,174 @@ class TestMarkovSampleStep(CustomTestCase):
                 tokens, logits_out = run(rank, lambda _: stacked)
                 self.assertTrue(torch.equal(tokens, full))
                 self.assertTrue(torch.equal(logits_out, full_logits))
+
+    def test_resolve_draft_params_by_slot_triton_matches_torch(self):
+        num_slots = 8
+        # Non-contiguous row stride (backing columns > num_slots).
+        backing = torch.zeros((4, num_slots + 4), dtype=torch.int32, device=DEVICE)
+        table_vals = backing[:, :num_slots]
+        temps_in = torch.tensor(
+            [0.0, 1e-7, 1e-5, 0.7, 1.0, 2.5, -1.0, float("inf")],
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        topks_in = torch.tensor(
+            [1, 50, 0, 20, -1, 1 << 30, 1, 2], dtype=torch.int32, device=DEVICE
+        )
+        table_vals[0].copy_(temps_in.view(torch.int32))
+        table_vals[2].copy_(topks_in)
+
+        slot_cases = [
+            torch.empty((0,), dtype=torch.int64, device=DEVICE),
+            torch.tensor(
+                [0, 1, 2, 3, 4, 5, 6, 7, -1], dtype=torch.int64, device=DEVICE
+            ),
+            torch.tensor([0, 7, 1, 4, 4, 2], dtype=torch.int32, device=DEVICE),
+            torch.arange(300, dtype=torch.int64, device=DEVICE) % num_slots,
+        ]
+        fg_buf = torch.tensor([False, True], dtype=torch.bool, device=DEVICE)
+        for slots in slot_cases:
+            n = slots.numel()
+            for fg_idx in (0, 1):
+                fg = fg_buf[fg_idx : fg_idx + 1]
+                ref_t = torch.clamp(temps_in[slots.long()], min=1e-5).masked_fill(
+                    fg, 1.0
+                )
+                ref_g = (topks_in[slots.long()] <= 1) | fg
+                ref_st = torch.where(ref_g, torch.zeros_like(ref_t), ref_t)
+
+                got_t = torch.full((n,), -1.0, dtype=torch.float32, device=DEVICE)
+                got_g = torch.zeros((n,), dtype=torch.bool, device=DEVICE)
+                got_st = torch.full((n,), -1.0, dtype=torch.float32, device=DEVICE)
+                resolve_draft_params_by_slot_triton(
+                    table_vals,
+                    slots,
+                    force_greedy=fg,
+                    temperatures=got_t,
+                    greedy_mask=got_g,
+                    step_temperatures=got_st,
+                    temp_row=0,
+                    topk_row=2,
+                )
+                self.assertTrue(torch.equal(got_t, ref_t))
+                self.assertTrue(torch.equal(got_g, ref_g))
+                self.assertTrue(torch.equal(got_st, ref_st))
+
+                got_t2 = torch.full((n,), -1.0, dtype=torch.float32, device=DEVICE)
+                got_g2 = torch.zeros((n,), dtype=torch.bool, device=DEVICE)
+                resolve_draft_params_by_slot_triton(
+                    table_vals,
+                    slots,
+                    force_greedy=fg,
+                    temperatures=got_t2,
+                    greedy_mask=got_g2,
+                    step_temperatures=None,
+                    temp_row=0,
+                    topk_row=2,
+                )
+                self.assertTrue(torch.equal(got_t2, ref_t))
+                self.assertTrue(torch.equal(got_g2, ref_g))
+
+        # Out-of-range slots must stay in-bounds and resolve safely as greedy.
+        oob_slots = torch.tensor(
+            [num_slots + 3, -(num_slots + 2)], dtype=torch.int64, device=DEVICE
+        )
+        got_t = torch.full((2,), -1.0, dtype=torch.float32, device=DEVICE)
+        got_g = torch.zeros((2,), dtype=torch.bool, device=DEVICE)
+        got_st = torch.full((2,), -1.0, dtype=torch.float32, device=DEVICE)
+        resolve_draft_params_by_slot_triton(
+            table_vals,
+            oob_slots,
+            force_greedy=fg_buf[:1],
+            temperatures=got_t,
+            greedy_mask=got_g,
+            step_temperatures=got_st,
+            temp_row=0,
+            topk_row=2,
+        )
+        self.assertTrue(torch.equal(got_t, torch.full((2,), 1e-5, device=DEVICE)))
+        self.assertTrue(
+            torch.equal(got_g, torch.ones((2,), dtype=torch.bool, device=DEVICE))
+        )
+        self.assertTrue(torch.equal(got_st, torch.zeros((2,), device=DEVICE)))
+
+    def test_resolve_draft_params_by_slot_cuda_dispatch(self):
+        from sglang.srt.sampling import sampling_params_pool as sp_pool
+        from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            DraftParams,
+            resolve_draft_params_by_slot,
+            resolve_greedy_rows_by_slot,
+        )
+
+        with mock.patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            table = SamplingParamsTable(num_rows=8, device=DEVICE)
+        temps_in = torch.tensor(
+            [0.0, 1e-7, 0.5, 1.0, 2.0, 0.25, 0.75, 1.5],
+            dtype=torch.float32,
+            device=DEVICE,
+        )
+        topks_in = torch.tensor(
+            [1, 5, -1, 1, 20, 0, 2, 1], dtype=torch.int32, device=DEVICE
+        )
+        table.values[table.TEMPERATURE] = temps_in.view(torch.int32)
+        table.values[table.TOP_K] = topks_in
+
+        slots = torch.tensor([0, 2, 4, 6, 7], dtype=torch.int64, device=DEVICE)
+        bs = slots.numel()
+        fg = torch.zeros(1, dtype=torch.bool, device=DEVICE)
+
+        def guarded_outputs():
+            return DraftParams(
+                temperatures=torch.full(
+                    (bs + 2,), -1.0, dtype=torch.float32, device=DEVICE
+                ),
+                greedy_mask=torch.zeros((bs + 2,), dtype=torch.bool, device=DEVICE),
+                step_temperatures=torch.full(
+                    (bs + 2,), -1.0, dtype=torch.float32, device=DEVICE
+                ),
+            )
+
+        storage = guarded_outputs()
+        out = DraftParams(*(buf[1:] for buf in storage))
+        got_t = torch.full_like(storage.temperatures, -1.0)
+        got_g = torch.zeros_like(storage.greedy_mask)
+
+        def resolve():
+            resolve_draft_params_by_slot(table, slots, force_greedy=fg, out=out)
+            resolve_greedy_rows_by_slot(
+                table,
+                slots,
+                force_greedy=fg,
+                temperatures=got_t[1:-1],
+                greedy_mask=got_g[1:-1],
+            )
+
+        resolve()  # Warm both kernel variants before capture.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            resolve()
+
+        for fg_val in (False, True, False):
+            # Update the contents at the captured addresses between replays.
+            slots.add_(1).remainder_(temps_in.numel())
+            temps_in.add_(0.25)
+            topks_in.copy_(topks_in.roll(-1))
+            table.values[table.TEMPERATURE].copy_(temps_in.view(torch.int32))
+            table.values[table.TOP_K].copy_(topks_in)
+            fg.fill_(fg_val)
+            graph.replay()
+
+            ref_t = temps_in[slots].clamp_min(1e-5).masked_fill(fg, 1.0)
+            ref_g = (topks_in[slots] <= 1) | fg
+            expected = guarded_outputs()
+            expected.temperatures[1:-1].copy_(ref_t)
+            expected.greedy_mask[1:-1].copy_(ref_g)
+            expected.step_temperatures[1:-1].copy_(ref_t.masked_fill(ref_g, 0.0))
+            for actual, reference in zip(storage, expected):
+                self.assertTrue(torch.equal(actual, reference))
+            self.assertTrue(torch.equal(got_t, expected.temperatures))
+            self.assertTrue(torch.equal(got_g, expected.greedy_mask))
 
 
 if __name__ == "__main__":

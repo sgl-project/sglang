@@ -8,13 +8,15 @@ import torch
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
+from sglang.srt.mem_cache import memory_pool as memory_pool_module
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     HybridReqToTokenPool,
     MambaPool,
 )
+from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.utils import get_device
@@ -24,9 +26,9 @@ from sglang.test.ci.ci_register import (
     register_xpu_ci,
 )
 
-register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=9, suite="stage-b-test-1-gpu-small-amd")
-register_xpu_ci(est_time=20, suite="stage-b-test-1-gpu-xpu")
+register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=9, suite="base-b-test-1-gpu-small-amd")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 
 class TestMamba(unittest.TestCase):
@@ -68,6 +70,22 @@ class TestMamba(unittest.TestCase):
             "layer_id=1 not in full attention layers:", str(context.exception)
         )
 
+    def test_hybrid_linear_kv_pool_v_head_dim(self):
+        pool = HybridLinearKVPool(
+            size=16,
+            dtype=torch.bfloat16,
+            page_size=1,
+            head_num=4,
+            head_dim=192,
+            v_head_dim=128,
+            full_attention_layer_ids=[3],
+            device=get_device(),
+            enable_memory_saver=False,
+            mamba_pool=None,
+        )
+        self.assertEqual(pool.full_kv_pool.get_key_buffer(0).shape[-1], 192)
+        self.assertEqual(pool.get_v_head_dim(), 128)
+
     def test_hybrid_linear_kv_pool_npu_layer_ids_match_buffer_groups(self):
         pool = object.__new__(HybridLinearKVPool)
         pool.full_attention_layer_id_mapping = {3: 0, 7: 1}
@@ -80,11 +98,12 @@ class TestMamba(unittest.TestCase):
             for group_count in (2, 3):
                 with self.subTest(group_count=group_count):
                     pool.full_kv_pool = SimpleNamespace(
+                        get_kv_layer_ids=lambda count=group_count: [0, 1] * count,
                         get_contiguous_buf_infos=lambda: (
                             list(range(2 * group_count)),
                             [],
                             [],
-                        )
+                        ),
                     )
                     self.assertEqual(pool.get_kv_layer_ids(), [3, 7] * group_count)
 
@@ -118,7 +137,7 @@ class TestMamba(unittest.TestCase):
             size=max_num_reqs,
             mamba_size=mamba_cache_size,
             mamba_spec_state_size=max_num_reqs,
-            max_context_len=max_context_len,
+            row_width=max_context_len,
             device=device,
             enable_memory_saver=False,
             cache_params=mamba2_cache_params,
@@ -142,21 +161,21 @@ class TestMamba(unittest.TestCase):
         )
 
         # alloc req
-        req_to_token_pool.alloc([req])
+        acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
         assert req_to_token_pool.available_size() == max_num_reqs - 1
         assert (
             req_to_token_pool.mamba_allocator.available_size() == mamba_cache_size - 1
         )
 
         # free req
-        req_to_token_pool.free_mamba_cache(req)
+        req_to_token_pool.state.release(req_to_token_pool, req)
         req_to_token_pool.free(req)
         assert req_to_token_pool.available_size() == max_num_reqs
         assert req_to_token_pool.mamba_allocator.available_size() == mamba_cache_size
 
         # alloc req without free mamba cache
         req.kv.mamba_pool_idx = None
-        req_to_token_pool.alloc([req])
+        acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
         req_to_token_pool.free(req)
         assert req_to_token_pool.available_size() == max_num_reqs
         assert (
@@ -164,11 +183,54 @@ class TestMamba(unittest.TestCase):
         )
 
         # alloc again
-        req_to_token_pool.alloc([req])
+        acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
         assert req_to_token_pool.available_size() == max_num_reqs - 1
         assert (
             req_to_token_pool.mamba_allocator.available_size() == mamba_cache_size - 1
         )
+
+    def test_mamba_pool_without_intermediate_ssm(self):
+        from sglang.srt.disaggregation.decode import HybridMambaDecodeReqToTokenPool
+
+        shape = Mamba2StateShape.create(
+            tp_world_size=1,
+            intermediate_size=4096,
+            n_groups=16,
+            num_heads=32,
+            head_dim=128,
+            state_size=128,
+            conv_kernel=4,
+        )
+        with envs.SGLANG_MAMBA_SSM_DTYPE.override("bfloat16"):
+            cache_params = Mamba2CacheParams(shape=shape, layers=[0, 1])
+        common = dict(
+            size=4,
+            row_width=128,
+            device=get_device(),
+            enable_memory_saver=False,
+            cache_params=cache_params,
+            mamba_layer_ids=[0, 1],
+            enable_mamba_extra_buffer=False,
+            speculative_num_draft_tokens=3,
+        )
+        for allocate in (True, False):
+            for pool in (
+                HybridReqToTokenPool(
+                    mamba_size=8,
+                    mamba_spec_state_size=4,
+                    allocate_intermediate_ssm=allocate,
+                    **common,
+                ),
+                HybridMambaDecodeReqToTokenPool(
+                    pre_alloc_size=0,
+                    enable_overlap_schedule=False,
+                    allocate_intermediate_ssm=allocate,
+                    **common,
+                ),
+            ):
+                cache = pool.mamba_pool.mamba_cache
+                assert (cache.intermediate_ssm is not None) == allocate
+                assert cache.intermediate_conv_window[0].shape[2] == 3
 
     def test_mamba_pool_deduplicated_conv_window_axis(self):
         class WindowFirstMambaPool(MambaPool):
@@ -267,7 +329,7 @@ class TestMamba(unittest.TestCase):
             size=max_num_reqs,
             mamba_size=mamba_cache_size,
             mamba_spec_state_size=max_num_reqs,
-            max_context_len=max_context_len,
+            row_width=max_context_len,
             device=device,
             enable_memory_saver=False,
             cache_params=mamba2_cache_params,
@@ -305,7 +367,7 @@ class TestMamba(unittest.TestCase):
                 origin_input_ids=array("q"),
                 sampling_params=sampling_params,
             )
-            req_to_token_pool.alloc([req])
+            acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
             return req
 
         return allocator, req_to_token_pool, make_dummy_req
@@ -334,7 +396,7 @@ class TestMamba(unittest.TestCase):
             size=10,
             mamba_size=20,
             mamba_spec_state_size=10,
-            max_context_len=128,
+            row_width=128,
             device=get_device(),
             enable_memory_saver=False,
             cache_params=cache_params,
@@ -425,8 +487,8 @@ class TestMamba(unittest.TestCase):
         pool.mamba_pool.load_cpu_copy(payload, src)
 
     def test_mamba_track_aligned_lens_math(self):
-        """Floor division must swallow the scheduler's `aligned + 1` (_force_track_h),
-        or the PLE side states snapshot one token past the mamba state."""
+        """Floor division must undo the interior snapshot selector's +1 so the
+        PLE side state and Mamba state cover the same tokens."""
         from types import SimpleNamespace
 
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -447,7 +509,7 @@ class TestMamba(unittest.TestCase):
             aligned_for(64, [100 + 64, 100 + 100, 100 + 127], [100, 100, 100]),
             [64, 64, 64],
         )
-        # _force_track_h with chunk > 64: track_seqlens = aligned + 1
+        # An interior snapshot uses aligned + 1 even for chunks larger than 64.
         self.assertEqual(aligned_for(128, [100 + 128 + 1], [100]), [128])
         self.assertEqual(aligned_for(128, [100 + 256 + 1], [100]), [256])
         # branching point inside the chunk, also handed over as +1
@@ -460,6 +522,67 @@ class TestMamba(unittest.TestCase):
         server_args = ServerArgs(model_path="dummy", page_size=1)
         server_args._mamba_cache_chunk_size = FLA_CHUNK_SIZE
         set_global_server_args_for_scheduler(server_args)
+
+    def _temporal_slot_bytes(self, mamba_pool):
+        temporal = mamba_pool.mamba_cache.temporal
+        return temporal.element_size() * temporal.numel() // temporal.shape[1]
+
+    def test_mamba_pool_copy_from_chunk_boundaries(self):
+        """copy_from must copy every slot exactly once when the slot count is not a
+        multiple of the chunk size, on both the fused and the fallback path."""
+        _, req_to_token_pool, _ = self._setup_pools()
+        mamba_pool = req_to_token_pool.mamba_pool
+        temporal = mamba_pool.mamba_cache.temporal
+        slot_bytes = self._temporal_slot_bytes(mamba_pool)
+        num_slots = 5
+        src = req_to_token_pool.mamba_allocator.alloc(num_slots)
+        dst = req_to_token_pool.mamba_allocator.alloc(num_slots)
+        temporal[:, src] = torch.randn_like(temporal[:, src])
+        expected = temporal[:, src].clone()
+        untouched = temporal.clone()
+        untouched[:, dst] = expected
+
+        for disable_fused in (False, True):
+            with self.subTest(disable_fused=disable_fused):
+                temporal[:, dst] = 0
+                with (
+                    patch.object(
+                        mamba_pool,
+                        "_conv_fuse_ok",
+                        mamba_pool._conv_fuse_ok and not disable_fused,
+                    ),
+                    patch.object(
+                        memory_pool_module,
+                        "_MAMBA_TEMPORAL_COPY_CHUNK_BYTES",
+                        2 * slot_bytes,
+                    ),
+                ):
+                    mamba_pool.copy_from(src, dst)
+                torch.testing.assert_close(temporal[:, dst], expected)
+                torch.testing.assert_close(temporal, untouched)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA memory stats")
+    def test_mamba_pool_copy_from_peak_memory_is_chunked(self):
+        """A burst copy_from must not allocate one temporary for all source slots;
+        its peak extra memory stays near the chunk budget, not n * slot size."""
+        _, req_to_token_pool, _ = self._setup_pools()
+        mamba_pool = req_to_token_pool.mamba_pool
+        slot_bytes = self._temporal_slot_bytes(mamba_pool)
+        num_slots = 8
+        src = req_to_token_pool.mamba_allocator.alloc(num_slots)
+        dst = req_to_token_pool.mamba_allocator.alloc(num_slots)
+
+        with patch.object(
+            memory_pool_module, "_MAMBA_TEMPORAL_COPY_CHUNK_BYTES", 2 * slot_bytes
+        ):
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            baseline = torch.cuda.memory_allocated()
+            mamba_pool.copy_from(src, dst)
+            torch.cuda.synchronize()
+            extra = torch.cuda.max_memory_allocated() - baseline
+
+        self.assertLessEqual(extra, 3 * slot_bytes)
 
     def test_mamba_pool_cpu_offload(self):
         """MambaPool.get_cpu_copy / load_cpu_copy round-trips conv and temporal state."""

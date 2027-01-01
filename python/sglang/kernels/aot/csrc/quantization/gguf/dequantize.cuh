@@ -1,3 +1,24 @@
+// Utility function
+
+template <typename dst_t>
+static __device__ __forceinline__ dst_t convert_from_half(half val) {
+  return val;
+}
+
+template <>
+__device__ __forceinline__ c10::BFloat16 convert_from_half<c10::BFloat16>(half val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 || defined(USE_MUSA)
+  return __float2bfloat16(__half2float(val));
+#else
+  return __half2float(val);
+#endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 || defined(USE_MUSA)
+}
+
+template <>
+__device__ __forceinline__ float convert_from_half<float>(half val) {
+  return __half2float(val);
+}
+
 // copied from
 // https://github.com/vllm-project/vllm/blob/4492e3a55428e161ca8db381edc28263e5da4c8d/csrc/quantization/gguf/dequantize.cuh
 // copied and adapted from https://github.com/ggerganov/llama.cpp/blob/b2899/ggml-cuda/convert.cu
@@ -411,14 +432,18 @@ static __global__ void dequantize_block_iq1_m(const void* __restrict__ vx, dst_t
 }
 
 template <typename dst_t>
-static __global__ void dequantize_block_iq4_nl(const void* __restrict__ vx, dst_t* __restrict__ yy) {
-  const auto i = blockIdx.x;
+static __global__ void dequantize_block_iq4_nl(const void* __restrict__ vx, dst_t* __restrict__ yy, const int k) {
+  const int64_t i = blockIdx.x;
   const block_iq4_nl* x = (const block_iq4_nl*)vx + i * (QK_K / QK4_NL);
 
   const auto tid = threadIdx.x;
   const int il = tid / 8;  // 0...3
   const int ib = tid % 8;  // 0...7
-  dst_t* y = yy + i * QK_K + 32 * ib + 4 * il;
+  const int64_t base = i * QK_K + QK4_NL * ib;
+  if (base + QK4_NL > k) {
+    return;
+  }
+  dst_t* y = yy + base + 4 * il;
   const uint8_t* q4 = x[ib].qs + 4 * il;
   const float d = __half2float(x[ib].d);
   for (int j = 0; j < 4; ++j) {
@@ -526,8 +551,11 @@ static void dequantize_row_iq1_m_cuda(const void* vx, dst_t* y, const int k, cud
 
 template <typename dst_t>
 static void dequantize_row_iq4_nl_cuda(const void* vx, dst_t* y, const int k, cudaStream_t stream) {
-  const int nb = (k + QK_K - 1) / QK_K;
-  dequantize_block_iq4_nl<<<nb, 32, 0, stream>>>(vx, y);
+  if (k <= 0) {
+    return;
+  }
+  const int nb = (k - 1) / QK_K + 1;
+  dequantize_block_iq4_nl<<<nb, 32, 0, stream>>>(vx, y, k);
 }
 
 template <typename dst_t>

@@ -12,18 +12,18 @@ from typing import Callable, ContextManager, Iterator, Optional, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dflash import (
+    compute_dflash_correct_drafts_and_bonus,
+)
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.future_tensor import FutureTensors
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.speculative.dflash_utils import compute_dflash_correct_drafts_and_bonus
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     create_block_accept_estimate_recorder,
 )
 from sglang.srt.speculative.dspark_components.dspark_sts import StsDataRecorder
-from sglang.srt.speculative.dspark_components.dspark_verify import (
-    verify_logits_adjustments_are_noop,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -129,9 +129,9 @@ class DecodeStepObservation(msgspec.Struct):
     prefix_lens: torch.Tensor
     draft_tokens: torch.Tensor
     bonus_tokens: torch.Tensor
-    correct_len: torch.Tensor
+    num_correct_drafts: torch.Tensor
     cap_trim_lens: torch.Tensor
-    commit_lens: torch.Tensor
+    accept_lens: torch.Tensor
     rids: Optional[list[str]]
 
 
@@ -193,9 +193,10 @@ class DsparkInfoDumper:
         self._pending: Optional[_PendingStep] = None
         self._prev_stamp: Optional[float] = None
 
-        self._d2h_stream: Optional[torch.cuda.Stream] = None
+        self._device_module = torch.get_device_module(device)
+        self._d2h_stream = None
         if self.enabled and InfoComponent.REQS in self._components:
-            self._d2h_stream = torch.cuda.Stream(device=device)
+            self._d2h_stream = self._device_module.Stream(device=device)
 
         self._current_segments: dict[
             InfoSegment, tuple[torch.cuda.Event, torch.cuda.Event]
@@ -303,7 +304,7 @@ class DsparkInfoDumper:
         return False
 
     def _open_segment(self, segment: InfoSegment) -> None:
-        start = torch.cuda.Event(enable_timing=True)
+        start = self._device_module.Event(enable_timing=True)
         start.record()
         self._open_segments[segment] = start
 
@@ -311,7 +312,7 @@ class DsparkInfoDumper:
         start = self._open_segments.pop(segment, None)
         if start is None:
             return
-        end = torch.cuda.Event(enable_timing=True)
+        end = self._device_module.Event(enable_timing=True)
         end.record()
         self._current_segments[segment] = (start, end)
 
@@ -321,9 +322,9 @@ class DsparkInfoDumper:
             "prefix_lens": obs.prefix_lens,
             "draft_tokens": obs.draft_tokens,
             "bonus_tokens": obs.bonus_tokens,
-            "correct_len": obs.correct_len,
+            "num_correct_drafts": obs.num_correct_drafts,
             "cap_trim_lens": obs.cap_trim_lens,
-            "commit_lens": obs.commit_lens,
+            "accept_lens": obs.accept_lens,
         }
         if obs.verify_lens is not None:
             tensors["verify_lens"] = obs.verify_lens
@@ -439,9 +440,9 @@ class DsparkInfoDumper:
         prefixes = host["prefix_lens"].tolist()
         draft_rows = host["draft_tokens"].tolist()
         bonus = host["bonus_tokens"].tolist()
-        correct = host["correct_len"].tolist()
+        correct = host["num_correct_drafts"].tolist()
         cap_trim = host["cap_trim_lens"].tolist()
-        commit = host["commit_lens"].tolist()
+        accept = host["accept_lens"].tolist()
         verify_lens = host["verify_lens"].tolist() if "verify_lens" in host else None
         if "confidence" in host:
             conf_host = host["confidence"].float()
@@ -464,7 +465,7 @@ class DsparkInfoDumper:
                     req_pool_index=int(req_ids[row]),
                     prefix_len=int(prefixes[row]),
                     verify_len=verify_len,
-                    acc_len=int(commit[row]),
+                    acc_len=int(accept[row]),
                     correct_drafts=int(correct[row]),
                     cap_trim=int(cap_trim[row]),
                     bonus_token=int(bonus[row]),
@@ -740,7 +741,6 @@ class DsparkStepObservers:
     ) -> None:
         self._planner = planner
         self._gamma = int(gamma)
-        self._verify_num_draft_tokens = int(verify_num_draft_tokens)
         self._simulate_acc_len = float(simulate_acc_len)
 
         self._confidence_probe = ConfidenceMetricsProbe(
@@ -766,7 +766,13 @@ class DsparkStepObservers:
                 "SGLANG_SIMULATE_ACC_LEN (simulated correct_len breaks the "
                 "accept-probability bookkeeping of the estimator)."
             )
-        self._sts_collect_path = envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+        sts_collect_path = envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+        if sts_collect_path and self._simulate_acc_len > 0:
+            raise ValueError(
+                "SGLANG_DSPARK_STS_COLLECT_PATH requires real acceptance results. "
+                "Disable SGLANG_SIMULATE_ACC_LEN to collect STS data."
+            )
+        self._sts_collect_path = sts_collect_path if tp_rank == 0 else ""
         self._sts_recorder: Optional[StsDataRecorder] = None
 
     # --- step lifecycle -------------------------------------------------
@@ -824,61 +830,64 @@ class DsparkStepObservers:
         target_logits: Optional[torch.Tensor],
         layout,
         confidence: Optional[torch.Tensor],
+        confidence_raw: Optional[torch.Tensor],
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         draft_block,
         sampling_info,
-        correct_len: torch.Tensor,
+        facts: SamplingFacts,
+        num_correct_drafts: torch.Tensor,
         cap_trim_lens: torch.Tensor,
-        bonus: torch.Tensor,
-        commit_lens: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
         verify_token_budget: Optional[int],
         req_pool_indices: torch.Tensor,
         verify_tier_num_tokens: int,
         dp_tier_num_tokens: Optional[int],
     ) -> None:
         planner = self._planner
-        if not proposal_folded:
-            self._maybe_record_sts_collect(
-                verify_ids_2d=verify_ids_2d,
-                target_logits=target_logits,
-                bs=bs,
-            )
-            self._confidence_probe.maybe_observe(
-                carries_confidence=planner.carries_confidence,
-                is_compact_mode=planner.is_compact_mode,
-                confidence_raw=planner.last_confidence_raw,
-                verify_ids_2d=verify_ids_2d,
-                target_logits=target_logits,
-                bs=bs,
-            )
+        self._maybe_record_sts_collect(
+            confidence_raw=confidence_raw,
+            num_correct_drafts=num_correct_drafts,
+            cap_trim_lens=cap_trim_lens,
+            verify_lens=(
+                layout.verify_lens
+                if planner.is_compact_mode and layout is not None
+                else None
+            ),
+        )
+        self._confidence_probe.maybe_observe(
+            carries_confidence=planner.carries_confidence,
+            is_compact_mode=planner.is_compact_mode,
+            confidence_raw=confidence_raw,
+            verify_ids_2d=verify_ids_2d,
+            target_logits=target_logits,
+            bs=bs,
+        )
         if self._block_accept_recorder is not None and not proposal_folded:
             self._block_accept_recorder.observe_verify_step(
                 forward_ct=forward_ct,
                 rids=[req.rid for req in reqs],
                 draft_tokens=draft_tokens,
-                corrected_logits=draft_block.corrected_logits,
+                # Only rank 0 records, so it cannot gather a sharded vocab.
+                corrected_logits=(
+                    None
+                    if draft_block.vocab_shard is not None
+                    else draft_block.corrected_logits
+                ),
                 draft_temperatures=draft_block.temperatures,
                 greedy_mask=draft_block.greedy_mask,
                 target_logits=target_logits,
-                target_temperatures=(
-                    sampling_info.temperatures
-                    if sampling_info is not None
-                    else draft_block.temperatures
-                ),
+                target_temperatures=sampling_info.temperatures,
                 truncated_sampling_mask=(
                     (sampling_info.top_ks != TOP_K_ALL)
                     | (sampling_info.top_ps != 1.0)
                     | (sampling_info.min_ps > 0)
-                    if sampling_info is not None
-                    else None
                 ),
-                logits_adjustments_are_noop=verify_logits_adjustments_are_noop(
-                    sampling_info
-                ),
-                correct_len=correct_len,
+                logits_adjustments_are_noop=not facts.edits_logits,
+                correct_len=num_correct_drafts,
                 cap_trim_lens=cap_trim_lens,
-                bonus=bonus,
+                bonus=bonus_tokens,
                 prefix_lens=prefix_lens,
                 layout=layout,
             )
@@ -918,10 +927,10 @@ class DsparkStepObservers:
                     req_pool_indices=req_pool_indices,
                     prefix_lens=prefix_lens,
                     draft_tokens=draft_tokens,
-                    bonus_tokens=bonus,
-                    correct_len=correct_len,
+                    bonus_tokens=bonus_tokens,
+                    num_correct_drafts=num_correct_drafts,
                     cap_trim_lens=cap_trim_lens,
-                    commit_lens=commit_lens,
+                    accept_lens=accept_lens,
                     rids=[req.rid for req in reqs],
                 )
             )
@@ -929,16 +938,12 @@ class DsparkStepObservers:
     def _maybe_record_sts_collect(
         self,
         *,
-        verify_ids_2d: torch.Tensor,
-        target_logits: Optional[torch.Tensor],
-        bs: int,
+        confidence_raw: Optional[torch.Tensor],
+        num_correct_drafts: torch.Tensor,
+        cap_trim_lens: torch.Tensor,
+        verify_lens: Optional[torch.Tensor],
     ) -> None:
-        if not self._sts_collect_path:
-            return
-        if not self._planner.carries_confidence:
-            return
-        confidence_raw = self._planner.last_confidence_raw
-        if confidence_raw is None:
+        if not self._sts_collect_path or confidence_raw is None:
             return
         if self._sts_recorder is None:
             self._sts_recorder = StsDataRecorder(
@@ -946,14 +951,10 @@ class DsparkStepObservers:
                 gamma=self._gamma,
                 flush_every=_STS_COLLECT_FLUSH_EVERY,
             )
-        target_predict = torch.argmax(target_logits, dim=-1).view(
-            bs, self._verify_num_draft_tokens
-        )
-        num_correct_drafts, _ = compute_dflash_correct_drafts_and_bonus(
-            candidates=verify_ids_2d,
-            target_predict=target_predict,
-        )
         self._sts_recorder.record(
             confidence_raw=confidence_raw,
-            num_correct_drafts=num_correct_drafts,
+            # Cap-accept checks every draft and only then cuts the count, so the
+            # uncut count labels all of them; compact never checks past the window.
+            num_correct_drafts=num_correct_drafts + cap_trim_lens,
+            verify_lens=verify_lens,
         )

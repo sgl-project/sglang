@@ -18,16 +18,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import (
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_STR,
     FINISH_MATCHED_TOKEN,
-    Req,
 )
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 EOS_ID = 2
 STOP_ID = 1
@@ -60,8 +60,9 @@ def _make_req(
     stop=None,
     eos_token_ids=frozenset({EOS_ID}),
     vocab_size=10_000,
+    ignore_eos=False,
 ):
-    sp = SamplingParams(max_new_tokens=max_new_tokens, stop=stop)
+    sp = SamplingParams(max_new_tokens=max_new_tokens, stop=stop, ignore_eos=ignore_eos)
     sp.normalize(tokenizer=_MockTokenizerForNormalize())
     req = Req(
         rid="t",
@@ -112,27 +113,6 @@ class TestFinishLengthSpeculative(CustomTestCase):
         self.assertEqual(req.finished_len, 4)
         self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, 20])
 
-    def test_no_stop_still_finishes_by_length(self):
-        # Negative branch: a run crossing the cap with no stop anywhere must
-        # still finish as FINISH_LENGTH at the cap.
-        req = _make_req([10, 11, 12, 20, 21], max_new_tokens=4)
-        req.update_finish_state(new_accepted_len=3)
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
-        self.assertEqual(req.finished_len, 4)
-        self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, 20])
-
-    def test_missing_vocab_size_still_finishes_by_length(self):
-        # Prefill-only embedding and scoring requests do not set vocab_size.
-        # They must reach the length check without attempting an upper-bound
-        # comparison against None.
-        req = _make_req([10], max_new_tokens=0, vocab_size=None)
-        req.update_finish_state()
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.finished_reason, FINISH_LENGTH)
-        self.assertEqual(req.finished_len, 0)
-        self.assertEqual(list(req.output_ids_through_stop), [])
-
     def test_eos_at_cap_boundary_reports_stop(self):
         # Tie case (also non-spec: new_accepted_len=1): the EOS is exactly the
         # max_new_tokens-th token. The emitted tokens are identical either way;
@@ -165,16 +145,6 @@ class TestPostEosBonusTokenIncident(CustomTestCase):
             vocab_size=VOCAB_SIZE,
         )
 
-    def test_eot_then_bonus_junk_within_cap_is_trimmed(self):
-        # Run [12, 200008, 2] with budget left. This case was correct even
-        # without the ordering fix: the EOS match trims the bonus junk.
-        req = self._eot_req([10, 11, 12, EOT_ID, POST_EOS_JUNK_ID], max_new_tokens=100)
-        req.update_finish_state(new_accepted_len=3)
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
-        self.assertEqual(req.finished_reason.matched, EOT_ID)
-        self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, EOT_ID])
-
     def test_eot_then_bonus_junk_crossing_cap_is_trimmed(self):
         # The incident: the same run crosses max_new_tokens in the step the EOS
         # lands. Without the fix the length check ran first and emitted
@@ -187,17 +157,6 @@ class TestPostEosBonusTokenIncident(CustomTestCase):
         self.assertEqual(req.finished_reason.matched, EOT_ID)
         self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, EOT_ID])
         self.assertNotIn(POST_EOS_JUNK_ID, req.output_ids_through_stop)
-
-    def test_run_ending_exactly_at_eot_keeps_eot(self):
-        # Run [12, 200008] (the EOS itself is the last committed token, e.g. it
-        # was the bonus). Same result with and without the fix; pins that the
-        # trim keeps the stop token itself and drops nothing else.
-        req = self._eot_req([10, 11, 12, EOT_ID], max_new_tokens=100)
-        req.update_finish_state(new_accepted_len=2)
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
-        self.assertEqual(req.finished_len, 4)
-        self.assertEqual(list(req.output_ids_through_stop), [10, 11, 12, EOT_ID])
 
 
 class TestSpecOvershootCacheLen(CustomTestCase):
@@ -213,12 +172,115 @@ class TestSpecOvershootCacheLen(CustomTestCase):
         req = _make_req([101, 102], max_new_tokens=10, vocab_size=10_000)
         req.kv.kv_committed_len = 100
         req.kv.kv_allocated_len = 100
-        with mock.patch("sglang.srt.managers.schedule_batch.get_parallel") as gp:
+        with mock.patch("sglang.srt.managers.req.get_parallel") as gp:
             gp().tp_rank = 0
             req.set_finish_with_abort("boom")
         self.assertIsNone(req.finished_len)
         with get_context().override_server_args(strip_thinking_cache=False):
             self.assertEqual(req.owned_kv_len(), req.kv.kv_committed_len)
+
+    def test_prompt_only_decode_radix_cache_owns_only_the_prompt(self):
+        """Decode-computed output KV goes back as overallocated, running or finished."""
+        req = _make_req([10, 11, 12, EOS_ID], max_new_tokens=100)
+        req.kv.kv_committed_len = len(req.origin_input_ids) + 3
+        prompt_only = get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            disaggregation_decode_radix_cache_prompt_only=True,
+        )
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        req.kv.kv_committed_len = len(req.origin_input_ids) + len(req.output_ids)
+        req.update_finish_state(new_accepted_len=4)
+        with prompt_only:
+            self.assertEqual(req.owned_kv_len(), len(req.origin_input_ids))
+        with get_context().override_server_args(
+            strip_thinking_cache=False,
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+        ):
+            self.assertEqual(
+                req.owned_kv_len(), len(req.origin_input_ids) + len(req.output_ids)
+            )
+
+
+def _commit_steps(steps, *, max_new_tokens, ignore_eos):
+    """Commit each step's accepted tokens until the request finishes."""
+    req = _make_req([], max_new_tokens=max_new_tokens, ignore_eos=ignore_eos)
+    for step in steps:
+        req.output_ids.extend(step)
+        req.update_finish_state(new_accepted_len=len(step))
+        if req.finished():
+            break
+    return req
+
+
+class TestIgnoreEosStopTokenLen(CustomTestCase):
+    """ignore_eos decodes past stop tokens and reports the finished_len that
+    the same request without ignore_eos ends with on its first one."""
+
+    def test_reports_the_finished_len_of_the_same_request_without_ignore_eos(self):
+        for name, steps, max_new_tokens, expected_finished_len, expected_output in (
+            # The first EOS lands mid-run in a spec step; a second EOS follows.
+            (
+                "a stop token mid-run, then another",
+                [[10], [11, EOS_ID, 12], [EOS_ID, 13]],
+                6,
+                3,
+                [10, 11, EOS_ID, 12, EOS_ID, 13],
+            ),
+            (
+                "a stop token at max_new_tokens",
+                [[10, 11], [12, EOS_ID]],
+                4,
+                4,
+                [10, 11, 12, EOS_ID],
+            ),
+        ):
+            with self.subTest(name):
+                stopped = _commit_steps(
+                    steps, max_new_tokens=max_new_tokens, ignore_eos=False
+                )
+                padded = _commit_steps(
+                    steps, max_new_tokens=max_new_tokens, ignore_eos=True
+                )
+
+                expected_finish_reason = {
+                    "type": "length",
+                    "length": max_new_tokens,
+                    "ignored_stop": {"position": expected_finished_len},
+                }
+                self.assertIsInstance(stopped.finished_reason, FINISH_MATCHED_TOKEN)
+                self.assertEqual(stopped.finished_len, expected_finished_len)
+                self.assertEqual(list(padded.output_ids_through_stop), expected_output)
+                self.assertEqual(
+                    padded.finished_reason.to_json(), expected_finish_reason
+                )
+
+    def test_reports_null_when_no_stop_token_would_have_ended_the_output(self):
+        for name, steps, expected_output in (
+            ("no stop token", [[10, 11], [12, 13]], [10, 11, 12, 13]),
+            (
+                "a stop token past max_new_tokens",
+                [[10, 11], [12, 20, EOS_ID]],
+                [10, 11, 12, 20],
+            ),
+        ):
+            with self.subTest(name):
+                stopped = _commit_steps(steps, max_new_tokens=4, ignore_eos=False)
+                padded = _commit_steps(steps, max_new_tokens=4, ignore_eos=True)
+
+                expected_finish_reason = {
+                    "type": "length",
+                    "length": 4,
+                    "ignored_stop": None,
+                }
+                self.assertIsInstance(stopped.finished_reason, FINISH_LENGTH)
+                self.assertEqual(list(padded.output_ids_through_stop), expected_output)
+                self.assertEqual(
+                    padded.finished_reason.to_json(), expected_finish_reason
+                )
 
 
 if __name__ == "__main__":

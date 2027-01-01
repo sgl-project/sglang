@@ -13,11 +13,40 @@ _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
+
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import rope as npu_rope_ops
 
     NPU_ROTARY_MUL_MAX_NUM_HEADS = 1000
     NPU_ROTARY_MUL_MAX_HEAD_SIZE = 896
+
+
+def rotary_embedding_cpu(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    head_size: int,
+    cos_sin_cache: torch.Tensor,
+    is_neox: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if query.ndim == 3:
+        query = query.clone()
+        key = key.clone()
+    torch.ops.sgl_kernel.rotary_embedding_cpu(
+        positions, query, key, head_size, cos_sin_cache, is_neox
+    )
+    return query, key
+
+
+def apply_rotary_pos_emb_cpu(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    unsqueeze_dim: int = 1,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    torch.ops.sgl_kernel.apply_rotary_pos_emb_cpu(query, key, cos, sin, unsqueeze_dim)
+    return query, key
 
 
 def rotate_neox(x: torch.Tensor) -> torch.Tensor:
@@ -131,8 +160,9 @@ def apply_rotary_pos_emb_npu(
     sin = sin.unsqueeze(unsqueeze_dim).unsqueeze(0)
     q = q.unsqueeze(0)
     k = k.unsqueeze(0)
-    q_embed = torch_npu.npu_rotary_mul(q, cos, sin)
-    k_embed = torch_npu.npu_rotary_mul(k, cos, sin)
+    q_embed = npu_rope_ops.rotary_mul(q, cos, sin)
+
+    k_embed = npu_rope_ops.rotary_mul(k, cos, sin)
     q_embed = q_embed.squeeze(0)
     k_embed = k_embed.squeeze(0)
     return q_embed, k_embed
@@ -141,6 +171,6 @@ def apply_rotary_pos_emb_npu(
 if _is_npu:
     apply_rotary_pos_emb = apply_rotary_pos_emb_npu
 elif _is_cpu and _is_cpu_amx_available:
-    apply_rotary_pos_emb = torch.ops.sgl_kernel.apply_rotary_pos_emb_cpu
+    apply_rotary_pos_emb = apply_rotary_pos_emb_cpu
 else:
     apply_rotary_pos_emb = apply_rotary_pos_emb_native

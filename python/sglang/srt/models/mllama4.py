@@ -1,8 +1,8 @@
+import glob
 import json as json_lib
 import logging
 import math
 import os
-import re
 from array import array
 from collections.abc import Iterable
 from typing import List, Optional, Set, Tuple
@@ -25,25 +25,22 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
+    pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_mm
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
 
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -447,11 +444,6 @@ class Llama4ForConditionalGeneration(nn.Module):
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
-    # Pattern to match language model layers only (skip vision_model and multi_modal_projector)
-    lora_pattern = re.compile(
-        r"^language_model\.model\.layers\.(\d+)\.(?:self_attn|mlp)\.(?:qkv_proj|o_proj|down_proj|gate_up_proj)"
-    )
-
     def __init__(
         self,
         config: Llama4Config,
@@ -508,7 +500,6 @@ class Llama4ForConditionalGeneration(nn.Module):
         self.logits_processor = LogitsProcessor(
             config.text_config if hasattr(config, "text_config") else config
         )
-        self.padding_pattern = MultiModalityDataPaddingPatternMultimodalTokens()
 
     def _has_vision_weights(self, config) -> bool:
         """Check if the model has vision components by examining the checkpoint."""
@@ -521,6 +512,9 @@ class Llama4ForConditionalGeneration(nn.Module):
             index_file = os.path.join(model_path, "model.safetensors.index.json")
             if os.path.exists(index_file):
                 return self._check_vision_weights_in_index(index_file)
+            names = self._local_safetensors_names(model_path)
+            if names is not None:
+                return self._has_vision_weight_names(names)
 
         # For HuggingFace models, we need to check the actual checkpoint
         # The config might say it's multimodal, but the checkpoint might be text-only
@@ -534,34 +528,59 @@ class Llama4ForConditionalGeneration(nn.Module):
                 filename="model.safetensors.index.json",
                 cache_dir=None,
             )
-            if index_file_path and os.path.exists(index_file_path):
+            if isinstance(index_file_path, str) and os.path.exists(index_file_path):
                 return self._check_vision_weights_in_index(index_file_path)
 
+            # Cold cache or single-file checkpoint (no index): read only the
+            # safetensors headers from the Hub instead of assuming from config.
+            from huggingface_hub import get_safetensors_metadata
+
+            metadata = get_safetensors_metadata(
+                model_path, revision=getattr(config, "_commit_hash", None)
+            )
+            return self._has_vision_weight_names(metadata.weight_map.keys())
         except Exception:
-            # If we can't access the cache, fall back to config-based detection
+            # If we can't access the cache or the Hub, fall back to config-based detection
             pass
 
-        # Fallback, assume text-only
-        return False
+        # Fall back to the config until a full checkpoint load can verify it.
+        return getattr(config, "vision_config", None) is not None
+
+    @staticmethod
+    def _local_safetensors_names(model_path: str) -> Optional[List[str]]:
+        """Tensor names from local *.safetensors headers, or None if there are none."""
+        files = glob.glob(os.path.join(model_path, "*.safetensors"))
+        if not files:
+            return None
+        from safetensors import safe_open
+
+        names = []
+        try:
+            for f in files:
+                with safe_open(f, framework="pt") as st:
+                    names.extend(st.keys())
+        except Exception:
+            return None  # unreadable (e.g. partial) file: use the other checks
+        return names
+
+    @staticmethod
+    def _has_vision_weight_names(names: Iterable[str]) -> bool:
+        vision_patterns = ["vision_model", "vision_tower", "multi_modal_projector"]
+        return any(p in n for n in names for p in vision_patterns)
 
     def _check_vision_weights_in_index(self, index_file: str) -> bool:
         """Check if the model.safetensors.index.json contains vision weights."""
         try:
             with open(index_file, "r") as f:
                 index_data = json_lib.load(f)
-
-            vision_patterns = ["vision_model", "vision_tower", "multi_modal_projector"]
-            weight_names = index_data.get("weight_map", {}).keys()
-            return any(
-                pattern in weight_name
-                for weight_name in weight_names
-                for pattern in vision_patterns
+            return self._has_vision_weight_names(
+                index_data.get("weight_map", {}).keys()
             )
         except (OSError, json_lib.JSONDecodeError, KeyError):
             return False
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        return self.padding_pattern.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(
         self,
@@ -585,7 +604,7 @@ class Llama4ForConditionalGeneration(nn.Module):
 
     def should_apply_lora(self, module_name: str) -> bool:
         """Skip vision model and multi_modal_projector for LoRA."""
-        return bool(self.lora_pattern.match(module_name))
+        return module_name.startswith("language_model.model.layers.")
 
     def forward(
         self,
@@ -643,6 +662,19 @@ class Llama4ForConditionalGeneration(nn.Module):
             loaded_weight = permute(loaded_weight, dim)
 
         return name, loaded_weight
+
+    def begin_full_weight_load(self) -> None:
+        self._loaded_vision_weights = False
+
+    def validate_loaded_weights(self) -> None:
+        if self.has_vision and not self._loaded_vision_weights:
+            logger.warning(
+                "No vision weights in checkpoint; disabling image input (text-only)."
+            )
+            self.has_vision_weights = False
+            self.has_vision = False
+            self.vision_model = None
+            self.multi_modal_projector = None
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
         stacked_params_mapping = [
@@ -706,6 +738,9 @@ class Llama4ForConditionalGeneration(nn.Module):
 
             loaded_params.add(name)
             self._handle_default_weight(name, loaded_weight, params_dict)
+        # A language-only update can be followed by a separate vision bucket.
+        if self.has_vision and self._has_vision_weight_names(loaded_params):
+            self._loaded_vision_weights = True
         unloaded_params = params_dict.keys() - loaded_params
         if unloaded_params:
             logger.warning(
@@ -951,15 +986,13 @@ class Llama4ForConditionalGeneration(nn.Module):
                         expert_id=expert_id,
                     )
             else:
-                # Multiple experts case - load each expert's weights
-                for expert_id in range(num_experts):
-                    weight_loader(
-                        param,
-                        weight_chunk[expert_id].T,
-                        param_name,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                    )
+                # Multiple experts case
+                FusedMoE.load_stacked_expert_weights(
+                    param=param,
+                    loaded_weight=weight_chunk.transpose(-1, -2),
+                    weight_name=param_name,
+                    shard_id=shard_id,
+                )
 
         return True
 

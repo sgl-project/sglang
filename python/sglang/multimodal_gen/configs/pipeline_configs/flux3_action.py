@@ -26,10 +26,8 @@ from sglang.multimodal_gen.configs.models.dits.flux3 import (
     Flux3DiTConfig,
 )
 from sglang.multimodal_gen.configs.models.vaes.flux3_video import Flux3VideoVAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    ModelTaskType,
-    PipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 FLUX3_ACTION_POLICY_FILES = (
     "config.json",
@@ -61,7 +59,7 @@ def resolve_flux3_action_package(
 ) -> Path:
     """Local directory of a policy package, downloading it from the Hub if needed."""
     subfolder = flux3_action_variant_subfolder(variant)
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
         maybe_download_model,
     )
 
