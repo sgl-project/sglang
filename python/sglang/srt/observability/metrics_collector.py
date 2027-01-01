@@ -1920,7 +1920,7 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             name="sglang:received_prompt_tokens_total",
             documentation=(
                 "Number of prompt tokens received, counted once per request "
-                "when it is tokenized and dispatched. Unlike "
+                "after it is tokenized and validated. Unlike "
                 "sglang:prompt_tokens_total, which is only updated at request "
                 "completion, this counter tracks arrivals, so its rate is the "
                 "input token arrival rate even while requests are queued, "

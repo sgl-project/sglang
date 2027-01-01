@@ -2770,20 +2770,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         input_ids: Optional[List[int]],
+        input_embeds: Optional[List[List[float]]] = None,
     ) -> None:
-        """Count a request's prompt tokens at receipt time.
+        """Count a request's prompt tokens once, when it is ready to dispatch.
 
         The completion-time ``sglang:prompt_tokens_total`` only moves when
         a request finishes, so under load it lags arrivals. This counter
-        moves as soon as the request is tokenized and dispatched, making
-        ``rate(sglang:received_prompt_tokens_total)`` the input token
+        moves once the request is tokenized and has passed validation,
+        making ``rate(sglang:received_prompt_tokens_total)`` the input token
         arrival rate.
+
+        The prompt is counted once per request. With parallel sampling
+        (``n > 1``), ``sglang:prompt_tokens_total`` books it once more for
+        every sample and for the warmup request, so the two counters only
+        agree on ``n == 1`` traffic.
         """
         if not (self.enable_metrics and obj.log_metrics):
             return
+        if input_ids is not None:
+            prompt_tokens = len(input_ids)
+        elif input_embeds is not None:
+            # A request can carry embeddings only; each row is one token.
+            prompt_tokens = len(input_embeds)
+        else:
+            prompt_tokens = 0
         self.metrics_collector.observe_received_prompt_tokens(
             self._request_metric_labels(obj),
-            len(input_ids) if input_ids is not None else 0,
+            prompt_tokens,
             stream=bool(getattr(obj, "stream", False)),
         )
 
@@ -2797,7 +2810,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids: Optional[List[int]] = None,
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
-        self._observe_received_prompt_tokens(obj, input_ids)
         input_ids_arr: Optional[array[int]] = (
             array("q", input_ids) if input_ids is not None else None
         )
@@ -2961,6 +2973,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         tokenized_obj.time_stats = self.rid_to_state[obj.rid].time_stats
         self.rid_to_state[obj.rid].time_stats.set_tokenize_finish_time()
+        # Booked only once every check above has passed, so that a request
+        # rejected while being tokenized is not counted as received.
+        self._observe_received_prompt_tokens(obj, input_ids, input_embeds)
 
         return tokenized_obj
 

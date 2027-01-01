@@ -166,6 +166,7 @@ class TestEnableMetrics(CustomTestCase):
                 self.assertEqual(response.status_code, 200)
 
             self._verify_received_prompt_tokens_counted_at_arrival()
+            self._verify_received_prompt_tokens_counted_once_per_request()
 
             # Get metrics
             metrics_response = requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics")
@@ -181,21 +182,21 @@ class TestEnableMetrics(CustomTestCase):
         finally:
             kill_process_tree(process.pid)
 
+    @staticmethod
+    def _sum_tokens(metrics_text: str, name: str) -> float:
+        metrics = _parse_prometheus_metrics(metrics_text)
+        return sum(sample.value for sample in metrics.get(name, []))
+
     def _verify_received_prompt_tokens_counted_at_arrival(self):
         """sglang:received_prompt_tokens_total must count a request's prompt
         tokens at receipt, while sglang:prompt_tokens_total still waits for
         completion: with a request in flight, only the received counter has
         moved."""
-
-        def _sum_tokens(metrics_text: str, name: str) -> float:
-            metrics = _parse_prometheus_metrics(metrics_text)
-            return sum(sample.value for sample in metrics.get(name, []))
-
         metrics_text = requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics").text
-        received_before = _sum_tokens(
+        received_before = self._sum_tokens(
             metrics_text, "sglang:received_prompt_tokens_total"
         )
-        finished_before = _sum_tokens(metrics_text, "sglang:prompt_tokens_total")
+        finished_before = self._sum_tokens(metrics_text, "sglang:prompt_tokens_total")
 
         # A long-running request: its input has arrived, but it cannot
         # finish within this check, so only the arrival-time counter may
@@ -224,7 +225,7 @@ class TestEnableMetrics(CustomTestCase):
             received_after = -1
             while time.monotonic() < deadline:
                 metrics_text = requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics").text
-                received_after = _sum_tokens(
+                received_after = self._sum_tokens(
                     metrics_text, "sglang:received_prompt_tokens_total"
                 )
                 if received_after >= received_before + num_input_ids:
@@ -239,7 +240,7 @@ class TestEnableMetrics(CustomTestCase):
             # The request is still generating: the completion-time counter
             # must not have moved.
             self.assertEqual(
-                _sum_tokens(metrics_text, "sglang:prompt_tokens_total"),
+                self._sum_tokens(metrics_text, "sglang:prompt_tokens_total"),
                 finished_before,
                 "sglang:prompt_tokens_total moved for a request that has not finished",
             )
@@ -251,6 +252,46 @@ class TestEnableMetrics(CustomTestCase):
             )
             sender.join(timeout=120)
             self.assertFalse(sender.is_alive(), "the in-flight request hung")
+
+    def _verify_received_prompt_tokens_counted_once_per_request(self):
+        """With parallel sampling (n > 1) the prompt is still counted once per
+        request, while sglang:prompt_tokens_total books it for every sample and
+        for the warmup request, so only n == 1 traffic makes the two counters
+        directly comparable."""
+        num_input_ids = 64
+
+        def _scraped_tokens(name: str) -> float:
+            return self._sum_tokens(
+                requests.get(f"{DEFAULT_URL_FOR_TEST}/metrics").text, name
+            )
+
+        received_before = _scraped_tokens("sglang:received_prompt_tokens_total")
+        finished_before = _scraped_tokens("sglang:prompt_tokens_total")
+
+        response = requests.post(
+            f"{DEFAULT_URL_FOR_TEST}/generate",
+            json={
+                "input_ids": list(range(num_input_ids)),
+                "sampling_params": {"temperature": 0, "max_new_tokens": 4},
+                "n": 2,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+
+        # The response returns once every sample has finished, and the
+        # metrics of a finished request are booked before it is released.
+        self.assertEqual(
+            _scraped_tokens("sglang:received_prompt_tokens_total"),
+            received_before + num_input_ids,
+            "sglang:received_prompt_tokens_total must count the prompt of a "
+            "parallel sampling request once",
+        )
+        self.assertEqual(
+            _scraped_tokens("sglang:prompt_tokens_total"),
+            finished_before + 3 * num_input_ids,
+            "sglang:prompt_tokens_total is expected to book the prompt once "
+            "for each of the 2 samples and once for the warmup request",
+        )
 
     def _verify_metrics_common(self, metrics_text, metrics, expect_mfu_metrics: bool):
         essential_metrics = [
