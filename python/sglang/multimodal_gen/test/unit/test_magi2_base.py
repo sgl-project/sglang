@@ -4654,3 +4654,101 @@ def test_magi2_asym_triton_merge_and_partial_rope_bitexact(seq_len):
         assert _auto_split_kv_num_splits(q_short, k_long) > 1
     else:
         assert _auto_split_kv_num_splits(q_short, k_long) == 1
+
+
+def test_should_warmup_magi2_vae_on_load_isolates_rocm_env(monkeypatch):
+    """NVIDIA CUDA VAE load warmup must not consult SGLANG_MAGI2_ROCM_VAE_WARMUP."""
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
+        should_warmup_magi2_vae_on_load,
+    )
+
+    assert not should_warmup_magi2_vae_on_load(torch.device("cpu"))
+    with patch.object(torch.cuda, "is_available", return_value=True):
+        monkeypatch.setenv("SGLANG_MAGI2_ROCM_VAE_WARMUP", "0")
+        with patch.object(torch.version, "hip", None):
+            assert should_warmup_magi2_vae_on_load(torch.device("cuda", 0))
+        with patch.object(torch.version, "hip", "6.3.0"):
+            assert not should_warmup_magi2_vae_on_load(torch.device("cuda", 0))
+        monkeypatch.setenv("SGLANG_MAGI2_ROCM_VAE_WARMUP", "1")
+        with patch.object(torch.version, "hip", "6.3.0"):
+            assert should_warmup_magi2_vae_on_load(torch.device("cuda", 0))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+@torch.inference_mode()
+def test_magi2_refiner_sm90_plus_and_turbo_upsample_cuda_fold():
+    """Verify SM90+ refiner unlock and CUDA folded TurboVAE upsample parity + exact gate."""
+    from sglang.kernels.ops.diffusion.common.magi2_cuda import (
+        REFINER_CUDA_CAPS,
+        can_use_magi2_refiner_cuda,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+        VaeFastPathGate,
+        register_vae_fast_path_gate,
+        use_vae_decode_quality,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+        Magi2TurboUpsample,
+    )
+
+    x_ref = torch.empty((16, 4096), device="cuda", dtype=torch.bfloat16)
+    assert can_use_magi2_refiner_cuda(x_ref) is (
+        torch.cuda.get_device_capability() in REFINER_CUDA_CAPS
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(67)
+    up = (
+        Magi2TurboUpsample(dim=128, temporal=False)
+        .to(device="cuda", dtype=torch.bfloat16)
+        .eval()
+    )
+    up.resample[1].weight.copy_(
+        torch.randn(
+            up.resample[1].weight.shape,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        * 0.05
+    )
+    up.resample[1].bias.copy_(
+        torch.randn(
+            up.resample[1].bias.shape,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        * 0.1
+    )
+    x = torch.randn(
+        (1, 128, 2, 16, 16), device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    ref = up(x, is_first_chunk=True)
+
+    gate = VaeFastPathGate()
+    gate.enabled = True
+    gate.high = True
+    up._gpu_fast_gate = gate
+    register_vae_fast_path_gate(up, gate)
+    up.resample[1].weight.data = up.resample[1].weight.data.to(
+        memory_format=torch.channels_last
+    )
+    x_ndhwc = x.permute(0, 2, 3, 4, 1).contiguous().permute(0, 4, 1, 2, 3)
+
+    got = up(x_ndhwc, is_first_chunk=True)
+    assert up._sgl_folded is not None
+    mse = (got.float() - ref.float()).pow(2).mean().item()
+    assert mse < 1e-4
+
+    # _apply clears cached folded weights cleanly.
+    up.to(dtype=torch.bfloat16)
+    assert up._sgl_folded is None
+
+    # quality="exact" bypasses NHWC folded fast path without populating _sgl_folded.
+    with use_vae_decode_quality(up, "exact"):
+        got_exact = up(x_ndhwc, is_first_chunk=True)
+    assert up._sgl_folded is None
+    assert (got_exact.float() - ref.float()).abs().max().item() < 1e-2

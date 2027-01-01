@@ -38,7 +38,6 @@ from sglang.multimodal_gen.runtime.models.vaes.magi2_audio_vae import (
 from sglang.multimodal_gen.runtime.models.vaes.magi2_ear import Magi2EarVAE
 from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import Magi2TurboVAE
 from sglang.multimodal_gen.runtime.models.vaes.magi2_wan import Magi2WanEncoder
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision_override,
@@ -507,12 +506,8 @@ class Magi2BaseWanLoader(_BaseVAELoader):
         )
 
         maybe_optimize_wan_vae(model)
-        if (
-            current_platform.is_rocm()
-            and device.type == "cuda"
-            and envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
-        ):
-            # Pre-compile MIOpen conv plans and verify exact norm+SiLU post-ops
+        if should_warmup_magi2_vae_on_load(device):
+            # Pre-compile GPU conv plans and verify exact norm+SiLU post-ops
             # for the primary aspect buckets so the first multi-ref request is warm.
             with torch.no_grad():
                 for h, w in ((1024, 1024), (768, 1360), (1360, 768)):
@@ -576,11 +571,7 @@ class Magi2EarLoader(_BaseVAELoader):
             model.fold_weight_norm()
             if torch.cuda.is_available():
                 model.enable_gpu_fast_path()
-                if (
-                    current_platform.is_rocm()
-                    and device.type == "cuda"
-                    and envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
-                ):
+                if should_warmup_magi2_vae_on_load(device):
                     model.warmup_gpu()
 
 
@@ -640,9 +631,18 @@ class Magi2BaseTurboLoader(_BaseVAELoader):
     def _post_load_optimize(model: nn.Module, device: torch.device) -> None:
         if isinstance(model, Magi2TurboVAE) and torch.cuda.is_available():
             model.enable_gpu_ndhwc_fast_path()
-            if (
-                current_platform.is_rocm()
-                and device.type == "cuda"
-                and envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
-            ):
+            if should_warmup_magi2_vae_on_load(device):
                 model.warmup_gpu()
+
+
+def should_warmup_magi2_vae_on_load(device: torch.device) -> bool:
+    """Whether to warm GPU conv plans and Triton kernels when loading a resident VAE.
+
+    Keep ``SGLANG_MAGI2_ROCM_VAE_WARMUP`` strictly scoped to ROCm/HIP; NVIDIA CUDA
+    warms resident VAEs directly without consulting any ``ROCM_*`` knob.
+    """
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    if torch.version.hip is not None:
+        return envs.SGLANG_MAGI2_ROCM_VAE_WARMUP
+    return True
