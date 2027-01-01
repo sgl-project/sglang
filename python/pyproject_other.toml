@@ -163,6 +163,23 @@ srt_hip_rocm101 = [
   "wave-lang==3.8.2",
 ]
 
+# Wave32 RDNA3.5 iGPUs: gfx1151 (Strix Halo / Ryzen AI MAX+) and gfx1150
+# (Strix Point). These consume AMD's TheRock nightly device wheels, which pin
+# the matching torch and rocm-sdk-device-* builds. Install with:
+#   pip install --extra-index-url https://nightly.repo.amd.com/rocm/whl-next/ \
+#     -e "python[srt_hip_gfx1151]"
+# AITER and the CDNA-oriented srt_hip packages (monokernels_hip, petit_kernel,
+# wave-lang) are deliberately omitted; sgl-kernel has no gfx11xx AOT wheel yet.
+srt_hip_gfx1151 = [
+  "amd-torch-device-gfx1151",
+  "sglang[runtime_common]",
+]
+
+srt_hip_gfx1150 = [
+  "amd-torch-device-gfx1150",
+  "sglang[runtime_common]",
+]
+
 diffusion_hip = [
   "cache-dit==1.3.0",
   "peft>=0.18.0,<0.19.0", # Pin to <0.19.0 due to torchao incompatibility
