@@ -1666,7 +1666,7 @@ def _add_correction_bias(
 def biased_topk_impl(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,
-    correction_bias: torch.Tensor,
+    correction_bias: Optional[torch.Tensor],
     topk: int,
     renormalize: bool,
     scoring_func: str = "sigmoid",
@@ -1826,6 +1826,17 @@ def biased_topk_jit_kernel_impl(
     else:
         assert router_logits_partials is None
         from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+
+        # Sigmoid/sqrtsoftplus models without a correction bias (e.g.
+        # command-a-plus) reach here with correction_bias=None, but
+        # moe_fused_gate requires a bias for non-softmax routing.
+        # Mirror fused_topk's sigmoid branch: a zero bias is a no-op.
+        if correction_bias is None and scoring_func != "softmax":
+            correction_bias = torch.zeros(
+                gating_output.shape[1],
+                dtype=torch.float32,
+                device=gating_output.device,
+            )
 
         # DeepSeek-V4 stores e_score_correction_bias in bf16 (for the aiter
         # sqrtsoftplus topk path). moe_fused_gate upcasts the bias to fp32

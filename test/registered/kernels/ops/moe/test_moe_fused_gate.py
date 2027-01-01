@@ -630,5 +630,40 @@ def test_softmax_noaux_select_experts_keeps_the_bias() -> None:
     assert (weights[num_real:] == 0).all() and (ids[num_real:] <= 0).all()
 
 
+def test_biased_topk_jit_sigmoid_without_correction_bias() -> None:
+    """Sigmoid models with no correction bias must not trip the gate.
+
+    select_experts routes every sigmoid model through
+    biased_topk_jit_kernel_impl; command-a-plus has no correction
+    bias, so correction_bias=None reached moe_fused_gate and hit
+    "bias is required for non-softmax routing" at startup. A zero
+    bias is a no-op, so None must match an explicit zero bias.
+    """
+    from sglang.srt.layers.moe.topk import biased_topk_jit_kernel_impl
+
+    M, num_experts, topk = 64, 128, 8
+    torch.manual_seed(63967)
+    gating = torch.randn(M, num_experts, dtype=torch.float32, device=DEVICE)
+    hidden = torch.empty(M, 16, dtype=torch.float32, device=DEVICE)
+
+    none_w, none_i = biased_topk_jit_kernel_impl(
+        hidden, gating, None, topk, renormalize=True, scoring_func="sigmoid"
+    )
+    zero_w, zero_i = moe_fused_gate(
+        gating,
+        torch.zeros(num_experts, dtype=torch.float32, device=DEVICE),
+        topk=topk,
+        scoring_func="sigmoid",
+        renormalize=True,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(
+        _scatter_by_expert(none_w, none_i, num_experts),
+        _scatter_by_expert(zero_w, zero_i, num_experts),
+        rtol=0,
+        atol=0,
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
