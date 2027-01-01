@@ -786,24 +786,6 @@ def resolve_ergo_persistent_experts_runtime(
     return rt
 
 
-def can_use_ergo_persistent_experts(
-    *,
-    weights: Optional[ErgoPersistentExpertsWeights],
-    hidden_states: torch.Tensor,
-    forward_batch: ForwardBatch,
-    topk_config: TopKConfig,
-) -> bool:
-    return (
-        resolve_ergo_persistent_experts_runtime(
-            weights=weights,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-            topk_config=topk_config,
-        )
-        is not None
-    )
-
-
 def forward_ergo_persistent_experts(
     *,
     weights: ErgoPersistentExpertsWeights,

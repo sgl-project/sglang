@@ -150,7 +150,7 @@ class CausalVaeDecodingStage(DecodingStage):
             try:
                 if server_args.pipeline_config.vae_tiling:
                     self.vae.enable_tiling()
-            except Exception:
+            except AttributeError:
                 pass
 
             if not vae_autocast_enabled:

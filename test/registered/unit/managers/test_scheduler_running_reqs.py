@@ -240,7 +240,6 @@ class TestRunningReqsHooks(CustomTestCase):
             state_slots=None, pools_share_memory=False
         )
         s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
-        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False
         s.priority_scheduling_preemption_threshold = 0

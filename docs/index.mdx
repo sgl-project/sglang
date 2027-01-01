@@ -14,7 +14,9 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
 
 {/* One hero per model, rotating. The Cookbook landing page renders the same
     list as a compact strip. Edit the list, not this page. */}
-<PopularModels models={popularModels} variant="hero" />
+<div className="sg-pop-slot" data-variant="hero">
+  <PopularModels models={popularModels} variant="hero" />
+</div>
 
 <div className="not-prose sg-home-gh-row">
   <a
@@ -44,21 +46,31 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
 </div>
 
 <CardGroup cols={2}>
-  <Card title="Performance & Runtime" icon="arrow-trend-up">
+  <Card
+    title="Performance & Runtime"
+    icon="arrow-trend-up"
+    href="/docs/advanced_features/hyperparameter_tuning"
+  >
     Designed for low-latency, high-throughput inference with RadixAttention, prefix caching, and multi-GPU parallelism.
   </Card>
 
-<Card title="Models & Ecosystem" icon="hexagon-nodes">
-  Broad support for Llama, Qwen, DeepSeek, and more. Compatible with Hugging
-  Face and OpenAI APIs.
-</Card>
+  <Card title="Models & Ecosystem" icon="hexagon-nodes" href="/cookbook/intro">
+    Broad support for Llama, Qwen, DeepSeek, and more. Compatible with Hugging Face and OpenAI APIs.
+  </Card>
 
-<Card title="Extensive Hardware Support" icon="microchip">
-  Native support across <a href="./docs/hardware-platforms/overview">Hardware Platforms</a>
-  including NVIDIA, AMD, Intel Xeon, Google TPU, Ascend NPU, and Moore Threads MUSA accelerators.
-</Card>
+  <Card
+    title="Extensive Hardware Support"
+    icon="microchip"
+    href="/docs/hardware-platforms/overview"
+  >
+    Native support across hardware platforms including NVIDIA, AMD, Intel Xeon, Google TPU, Ascend NPU, and Moore Threads MUSA accelerators.
+  </Card>
 
-  <Card title="Community & Training" icon="users">
+  <Card
+    title="Community & Training"
+    icon="users"
+    href="/docs/advanced_features/sglang_for_rl"
+  >
     Open-source with widespread adoption, powering 400k+ GPUs and integrated with major RL frameworks.
   </Card>
 </CardGroup>
@@ -73,7 +85,7 @@ SGLang is an inference framework designed for production-grade serving.
 It is designed to deliver low-latency and high-throughput inference across a wide range of setups, from a single GPU to large distributed clusters.
 
 <CardGroup cols={2}>
-<Card title="Quickstart" icon="zap" href="./docs/get-started/quickstart">
+<Card title="Quickstart" icon="zap" href="/docs/get-started/quickstart">
   Start a model server and send a request to verify it is running.
 </Card>
 

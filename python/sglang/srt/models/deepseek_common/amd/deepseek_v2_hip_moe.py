@@ -201,3 +201,184 @@ def smallm_router_topk_output(moe, hidden_states: torch.Tensor):
     from sglang.kernels.ops.moe.smallm_router_gfx950 import glm_moe_topk_output
 
     return glm_moe_topk_output(moe, hidden_states)
+
+
+# ---- GLM-5.x MoE front (SGLANG_HIP_GLM5_MOE_FRONT) and striped shared slots ----
+
+_GLM_E, _GLM_TOPK, _GLM_HIDDEN = 288, 8, 4096
+
+
+def _glm_front_supported(moe) -> bool:
+    """GLM-5.x routing the front kernel reproduces bit-for-bit (sigmoid noaux_tc top-8 with
+    an fp32 bias, rsf folded into the weights as aiter's biased top-k does), on aiter experts
+    whose sort / quant it may hand over through moe_sorting_small's wrappers."""
+    from sglang.kernels.ops.moe import glm_moe_front_gfx950 as front
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+    from sglang.srt.layers.moe.topk import TopK, is_expert_remapping_enabled
+    from sglang.srt.runtime_context import get_parallel
+
+    if not (
+        _use_aiter
+        and is_gfx95_supported()
+        and isinstance(moe.topk, TopK)
+        and not moe.is_hash
+        and _experts_run_on_aiter(moe)
+        and get_moe_a2a_backend().is_none()
+        and not is_dp_attention_enabled()
+        and not is_expert_remapping_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+        and not envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+    ):
+        return False
+    cfg = moe.topk.topk_config
+    n_shared = moe.num_fused_shared_experts
+    ep_size = get_parallel().moe_ep_size
+    gw, bias = moe.gate.weight, cfg.correction_bias
+    if not (
+        n_shared in (0, 1)
+        # EP replicates a fused shared expert only as striped slots
+        and (n_shared == 0 or ep_size == 1 or moe._striped_shared_slots)
+        and moe.experts.num_experts == _GLM_E + ep_size * n_shared
+        and cfg.top_k == _GLM_TOPK + n_shared
+        and cfg.num_shared_topk_slots == n_shared
+        and cfg.scoring_func == "sigmoid"
+        and cfg.renormalize
+        and cfg.custom_routing_function is None
+        and not cfg.apply_routed_scaling_factor_on_output
+        and (cfg.num_expert_group or 1) == 1
+        and (cfg.topk_group or 1) == 1
+        and bias is not None
+        and bias.dtype == torch.float32
+        and bias.shape == (_GLM_E,)
+        and bias.is_contiguous()
+        and type(gw.data) is torch.Tensor
+        and gw.dtype == torch.bfloat16
+        and gw.shape == (_GLM_E, _GLM_HIDDEN)
+        and gw.is_contiguous()
+    ):
+        return False
+    from sglang.kernels.ops.moe.moe_sorting_small import (
+        apply_aiter_small_moe_sort_patch,
+    )
+
+    # the sort and the quant reach aiter's fused_moe through its wrappers
+    if not apply_aiter_small_moe_sort_patch():
+        return False
+    # build the kernel and its workspace before any graph capture
+    return front.prepare(gw.device)
+
+
+def _glm_front_quantizes(moe) -> bool:
+    """Experts whose stage1 aiter quantizes 1x128 to fp8 (block-FP8 weights), as the front does."""
+    w13 = getattr(moe.experts, "w13_weight", None)
+    return (
+        w13 is not None
+        and w13.dtype == torch.float8_e4m3fn
+        and getattr(moe.experts.quant_method, "block_quant", False)
+        and not getattr(moe.experts.quant_method, "use_mxfp8", False)
+    )
+
+
+def glm_moe_front_topk_output(moe, hidden_states: torch.Tensor):
+    """For 1..128 rows: GLM-5.x gate + top-k (+ striped / fused shared slot) + this rank's aiter
+    sort + stage1 quant + output zeroing in one launch, armed for the next aiter fused_moe on its
+    exact routes (call glm_moe_front_disarm after the experts). None when not covered."""
+    if not envs.SGLANG_HIP_GLM5_MOE_FRONT.get():
+        return None
+    ok = moe.__dict__.get("_glm_front_ok")
+    if ok is None:
+        ok = moe._glm_front_ok = _glm_front_supported(moe)
+        moe._glm_front_quant = ok and _glm_front_quantizes(moe)
+        # layers whose aiter MoE config (and so its sort tile per row count) is the same
+        w13 = getattr(moe.experts, "w13_weight", None)
+        moe._glm_front_key = (
+            None
+            if w13 is None
+            else (tuple(w13.shape), w13.dtype, moe.experts.num_experts)
+        )
+    if not ok:
+        return None
+    from sglang.kernels.ops.moe import glm_moe_front_gfx950 as front
+    from sglang.srt.eplb.expert_distribution import (
+        get_global_expert_distribution_recorder,
+    )
+    from sglang.srt.layers.moe.topk import (
+        StandardTopKOutput,
+        capture_routed_experts_if_allowed,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+        is_in_tc_piecewise_cuda_graph,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    if not front.supported(hidden_states) or is_in_tc_piecewise_cuda_graph():
+        return None
+    num_token_non_padded, dispatch_info = moe.topk.routing_inputs()
+    if dispatch_info is not None:
+        return None
+    cfg = moe.topk.topk_config
+    rsf = cfg.routed_scaling_factor if cfg.routed_scaling_factor is not None else 1.0
+    shared_w = cfg.fused_shared_experts_scaling_factor
+    parallel = get_parallel()
+    out = front.glm_moe_front(
+        hidden_states,
+        moe.gate.weight,
+        cfg.correction_bias,
+        rsf,
+        ep_rank=parallel.moe_ep_rank,
+        ep_size=parallel.moe_ep_size,
+        n_shared=moe.num_fused_shared_experts,
+        shared_weight=1.0 if shared_w is None else shared_w,
+        num_token_non_padded=num_token_non_padded,
+        quant=moe._glm_front_quant,
+        key=moe._glm_front_key,
+    )
+    if out is None:
+        return None
+    routed = out.topk_ids[:, :_GLM_TOPK]
+    capture_routed_experts_if_allowed(cfg, moe.layer_id, routed)
+    get_global_expert_distribution_recorder().on_select_experts(topk_ids=routed)
+    front.arm(out)
+    return StandardTopKOutput(out.topk_weights, out.topk_ids, None)
+
+
+def glm_moe_front_disarm() -> None:
+    from sglang.kernels.ops.moe import glm_moe_front_gfx950 as front
+
+    front.disarm()
+
+
+_stripe_offsets: dict = {}
+
+
+def stripe_shared_slots(moe, topk_output):
+    """Striped shared slots (SGLANG_HIP_GLM5_SHARED_EP_FUSION) for routes the stock top-k wrote:
+    its fused shared column (n_routed for every row) becomes n_routed + m % ep_size for row m."""
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+    from sglang.srt.runtime_context import get_parallel
+
+    if not TopKOutputChecker.format_is_standard(topk_output):
+        raise NotImplementedError(
+            "Striped shared-expert slots need the standard top-k output format."
+        )
+    ids = topk_output.topk_ids
+    m = ids.shape[0]
+    if m == 0:
+        return topk_output
+    ep_size = get_parallel().moe_ep_size
+    num_routed = moe.experts.num_experts - ep_size
+    key = (ids.device, ids.dtype, num_routed, ep_size)
+    slots = _stripe_offsets.get(key)
+    if slots is None or slots.shape[0] < m:
+        n = max(1 << 15, 1 << (m - 1).bit_length())
+        slots = (
+            num_routed + torch.arange(n, device=ids.device, dtype=ids.dtype) % ep_size
+        )
+        if not torch.cuda.is_current_stream_capturing():
+            _stripe_offsets[key] = slots
+    # padded rows keep a zero weight, so their slot only has to be in range
+    ids[:, -1].copy_(slots[:m])
+    return topk_output

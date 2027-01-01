@@ -58,12 +58,17 @@ def pad_qwen_prompt_kwargs(
                     out[key], dim=1, source=seq, target=bucket
                 )
 
-    if out.get("encoder_hidden_states_mask") is None:
+    orig_mask = out.get("encoder_hidden_states_mask")
+    if orig_mask is None:
         out["encoder_hidden_states_mask"] = torch.ones(
             ehs_tensor.shape[:2],
             device=ehs_tensor.device,
             dtype=torch.bool,
         )
+        if ehs_tensor.shape[0] == 1:
+            attn_kw = dict(out.get("attention_kwargs") or {})
+            attn_kw["_prefix_text_mask"] = True
+            out["attention_kwargs"] = attn_kw
     for key in ("encoder_hidden_states_mask", "encoder_attention_mask"):
         if out.get(key) is not None:
             out[key] = bcg_utils.pad_nested_dim(

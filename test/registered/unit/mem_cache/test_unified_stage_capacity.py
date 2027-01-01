@@ -210,6 +210,7 @@ def _request_stage(
         s._pp_checked_allocator = allocator
     s.page_size = allocator.page_size
     s.max_req_len, s.max_req_input_len = max_req_len, max_req_input_len
+    s.num_reserved_tokens = 0
     s.max_total_num_tokens = 1 << 14
     s.kv_shard_widening = 1
     s.max_new_tokens_limit = None
