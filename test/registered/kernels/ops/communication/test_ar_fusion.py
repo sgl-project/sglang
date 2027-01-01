@@ -15,15 +15,12 @@ Usage::
 
 from __future__ import annotations
 
-import atexit
-import logging
 import os
 
 import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once, get_ci_test_range
 from sglang.kernels.ops.communication import fused_all_reduce, kimi_k3_comm, nvlink_comm
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
@@ -33,8 +30,8 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
 from sglang.srt.layers.flashinfer_mnnvl_cutedsl import (
     FlashInferMNNVLCuteDSLARFusion,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(
@@ -86,37 +83,10 @@ def _precompile(num_gpus):
     nvlink_comm._jit_pull_module(torch.bfloat16, 4)
 
 
-@cache_once
-def _init_world():
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return coord.cpu_group
-
-
-@cache_once
-def _init_nccl_group():
-    _init_world()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    group = dist.new_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
-    assert isinstance(group, dist.ProcessGroup)
-    return group
-
-
 def _symm_alloc_mc(shape, dtype) -> tuple[torch.Tensor, int]:
     import torch.distributed._symmetric_memory as torch_symm_mem
 
-    cpu_group = _init_world()
+    cpu_group = init_world_group_once().cpu_group
     rank = dist.get_rank()
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     pool = torch_symm_mem.get_mem_pool(device)
@@ -130,7 +100,7 @@ def _symm_alloc_mc(shape, dtype) -> tuple[torch.Tensor, int]:
 
 @cache_once
 def _init_comm() -> CustomAllReduceV2:
-    cpu_group = _init_world()
+    cpu_group = init_world_group_once().cpu_group
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     comm = CustomAllReduceV2(
         cpu_group, device, max_pull_size=1 * MB, max_push_size=2 * MB
@@ -162,7 +132,7 @@ def _int_input(n: int, seed: int, per_rank: bool) -> torch.Tensor:
 
 def _nccl_ref(x: torch.Tensor, residual):
     ref = x.clone()
-    dist.all_reduce(ref, group=_init_nccl_group())
+    dist.all_reduce(ref, group=init_nccl_group_once())
     return ref if residual is None else ref + residual
 
 
@@ -334,7 +304,7 @@ def _finalize_norm_ref(gemm2, idx, weights, norm_w, eps: float) -> torch.Tensor:
     local = acc.to(torch.bfloat16)
     world = dist.get_world_size()
     gathered = [torch.empty_like(local) for _ in range(world)]
-    dist.all_gather(gathered, local, group=_init_nccl_group())
+    dist.all_gather(gathered, local, group=init_nccl_group_once())
     total = torch.zeros_like(acc)
     for r in range(world):
         total += gathered[r].float()
@@ -350,7 +320,7 @@ def _init_flashinfer_mnnvl_fusion() -> FlashInferMNNVLCuteDSLARFusion:
         max_m=704,
         rms_epsilon=FLASHINFER_EPS,
         weight_bias=0.0,
-        process_group=_init_nccl_group(),
+        process_group=init_nccl_group_once(),
         device=_device(),
         include_shared_expert=False,
     )
@@ -391,7 +361,7 @@ def _ep_finalize_reference(routed, weights, permuted, residual, gamma):
         )
         local += selected * weights[:, k, None].float()
     gathered = [torch.empty_like(residual) for _ in range(dist.get_world_size())]
-    dist.all_gather(gathered, local.bfloat16(), group=_init_nccl_group())
+    dist.all_gather(gathered, local.bfloat16(), group=init_nccl_group_once())
     residual_out = (sum(x.float() for x in gathered) + residual.float()).bfloat16()
     inverse_rms = torch.rsqrt(
         residual_out.float().square().mean(-1, keepdim=True) + FLASHINFER_EPS
@@ -407,7 +377,7 @@ def _ep_finalize_reference(routed, weights, permuted, residual, gamma):
 @torch.inference_mode()
 def test_flashinfer_ep_finalize_skips_nonlocal_routes(m: int):
     """The optimized EP finalize matches stock reduction and RMS normalization."""
-    _init_world()
+    init_world_group_once()
     fusion = _init_flashinfer_mnnvl_fusion()
     _, routed, weights, permuted, residual, gamma = _ep_finalize_inputs(m)
     expected = _ep_finalize_reference(routed, weights, permuted, residual, gamma)
@@ -553,7 +523,7 @@ def test_ar_fusion_stress_mixed():
 def test_ar_fusion_graph_capture():
     comm = _init_comm()
     buf, mc = _init_pool_buf()
-    cpu_group = _init_world()
+    cpu_group = init_world_group_once().cpu_group
     n = 64 * H
     gres = _int_input(n, 99, per_rank=False)
     gx = torch.zeros(n, dtype=torch.bfloat16, device=_device())

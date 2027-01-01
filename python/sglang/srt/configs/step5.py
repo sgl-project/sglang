@@ -6,6 +6,7 @@ from typing import Any
 import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.step3p7 import Step3p7Config, Step3p7VisionEncoderConfig
 
 
@@ -38,6 +39,7 @@ class Step5Config(PretrainedConfig):
         swiglu_limits: list[float] | None = None,
         swiglu_limits_shared: list[float] | None = None,
         sparse_config: dict[str, Any] | None = None,
+        num_nextn_predict_layers: int = 0,
         **kwargs: Any,
     ) -> None:
         self.hidden_size = hidden_size
@@ -52,9 +54,7 @@ class Step5Config(PretrainedConfig):
         self.rope_theta = rope_theta
         self.rope_scaling = rope_scaling
         self.partial_rotary_factors = partial_rotary_factors
-        self.layer_types = (
-            list(layer_types[:num_hidden_layers]) if layer_types else None
-        )
+        self.layer_types = list(layer_types) if layer_types else None
         self.sliding_window = sliding_window
         self.is_hybrid_swa = True
         self.moe_intermediate_size = moe_intermediate_size
@@ -71,7 +71,18 @@ class Step5Config(PretrainedConfig):
         self.swiglu_limits = swiglu_limits
         self.swiglu_limits_shared = swiglu_limits_shared
         self.sparse_config = sparse_config or {}
+        self.num_nextn_predict_layers = num_nextn_predict_layers
         super().__init__(**kwargs)
+
+    @property
+    def mtp_local_layer_ids(self) -> list[int]:
+        layer_types = self.layer_types or []
+        return [
+            depth
+            for depth in range(self.num_nextn_predict_layers)
+            if self.num_hidden_layers + depth < len(layer_types)
+            and layer_types[self.num_hidden_layers + depth] == "sliding_attention"
+        ]
 
     def wrap_attention_backend(self, runner, full_attn_backend):
         from sglang.srt.layers.attention.step5_backend import (
@@ -93,7 +104,6 @@ class Step5VLConfig(Step3p7Config):
     ) -> None:
         if text_config is None or isinstance(text_config, dict):
             text_config = Step5Config(**(text_config or {}))
-        kwargs.setdefault("language_model_only", True)
         super().__init__(vision_config=vision_config, text_config=text_config, **kwargs)
 
 
@@ -148,3 +158,21 @@ def parse_step5_attention_profile(config: Step5Config) -> Step5AttentionProfile:
     if unsupported:
         raise ValueError(f"Step5 kernels do not support {unsupported}")
     return profile
+
+
+def step5_verify_tokens(
+    *, speculative_algorithm: str | None, speculative_num_draft_tokens: int | None
+) -> int:
+    if speculative_algorithm is None:
+        return 1
+    return speculative_num_draft_tokens or 1
+
+
+def step5_ring_capacity(*, region_size: int, tokens_per_forward: int) -> int:
+    return -(-(region_size - 1 + tokens_per_forward) // region_size) * region_size
+
+
+for _arch in ("Step5ForCausalLM", "Step5ForConditionalGeneration"):
+    register_draft_model_arch(
+        _arch, "Step5MTP", promote_text_config=True, deepcopy_config=True
+    )

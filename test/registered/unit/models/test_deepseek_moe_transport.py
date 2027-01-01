@@ -18,6 +18,16 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestOverlappedTransport(unittest.TestCase):
+    def test_eager_skips_leader_lane_flag(self):
+        from sglang.srt.models import deepseek_v4_boundary as boundary
+
+        with (
+            patch.object(boundary, "get_is_capture_mode", return_value=False),
+            patch.object(boundary, "envs") as flags,
+        ):
+            self.assertFalse(boundary._use_moe_leader_lane(None, cp=False))
+            flags.SGLANG_DSV41_MOE_LEADER_LANE.get.assert_not_called()
+
     def test_interleaved_microbatches_keep_events_and_buffers_separate(self):
         trace = []
         compute = SimpleNamespace(
@@ -139,6 +149,12 @@ class TestV4ReductionPolicy(CustomTestCase):
             events.append(kind)
             output.copy_(value[:2] * tp)
 
+        def gather(
+            out, value, batch, cp_shard_counts=None, *, attn_tp_replicated=False
+        ):
+            self.assertFalse(attn_tp_replicated)
+            out.copy_(torch.cat((value, value + 10)))
+
         def scatter(output, value, batch):
             events.append("scatter")
             output.copy_(value[:2])
@@ -181,6 +197,7 @@ class TestV4ReductionPolicy(CustomTestCase):
                 tp_rank=0,
                 tp_group=group,
                 attn_dp_size=2,
+                dp_lane_group=None,
                 attn_tp_group=SimpleNamespace(world_size=tp // 2),
                 attn_tp_size=tp // 2,
                 attn_cp_size=1,
@@ -204,13 +221,7 @@ class TestV4ReductionPolicy(CustomTestCase):
             patch.object(
                 ops, "get_local_dp_buffer", side_effect=lambda _: torch.empty(2, 2)
             ),
-            patch.object(
-                ops,
-                "dp_gather_replicate",
-                side_effect=lambda out, value, batch, cp_shard_counts: out.copy_(
-                    torch.cat((value, value + 10))
-                ),
-            ),
+            patch.object(ops, "dp_gather_replicate", side_effect=gather),
             patch.object(
                 ops,
                 "dp_reduce_scatter_tensor",
@@ -303,12 +314,7 @@ class TestV4ReductionPolicy(CustomTestCase):
             patch.object(deepseek_v4, "_use_aiter", False),
             patch.object(deepseek_v4, "_is_hip", False),
             patch.object(deepseek_v4, "is_dsa_enable_prefill_cp", return_value=False),
-            patch.object(
-                deepseek_v4, "is_cross_layer_mhc_fusion_enabled", return_value=False
-            ),
-            patch.object(
-                deepseek_v4, "_is_fused_mhc_post_pre_enabled_xpu", return_value=False
-            ),
+            patch.object(deepseek_v4, "_use_fused_mhc_post_pre", return_value=False),
         ):
             install_model_execution_configs(
                 {

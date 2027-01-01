@@ -41,7 +41,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-MAX_LOADED_LORAS = 2
+MAX_HOST_LORAS = 2
 # Upper bound for steps that finish at once when correct; a broken counter or
 # notification fails here instead of hanging the CPU job.
 STEP_TIMEOUT_S = 5
@@ -95,7 +95,7 @@ async def _load(manager, name, from_tensors, pinned=False):
 class TestLoRALRUUnload(CustomTestCase):
     def _run(self, scenario):
         with get_context().override_server_args(
-            enable_lora=True, dp_size=1, max_loaded_loras=MAX_LOADED_LORAS
+            enable_lora=True, dp_size=1, max_host_loras=MAX_HOST_LORAS
         ):
             for from_tensors in (False, True):
                 with self.subTest(from_tensors=from_tensors):
