@@ -148,15 +148,19 @@ class TestDsv4DenseMxscale(CustomTestCase):
                     torch.manual_seed(m)
                     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
                     # fp32 route (current path)
-                    y_fp32 = fu.aiter_w8a8_block_fp8_linear(x, wsh, [128, 128], s32)
+                    y_fp32 = fu.aiter_w8a8_block_fp8_linear(
+                        x, wsh, [128, 128], s32, bpreshuffled=True
+                    )
                     # e8m0 route, bf16 input (the linear quantizes)
                     wsh._mxscale_w_scale = mx
                     try:
-                        y_mx = fu.aiter_w8a8_block_fp8_linear(x, wsh, [128, 128], s32)
+                        y_mx = fu.aiter_w8a8_block_fp8_linear(
+                            x, wsh, [128, 128], s32, bpreshuffled=True
+                        )
                         # e8m0 route, pre-quantized ue8m0 operand (fused producer)
                         q, sc = fu.quant_fp8_e8m0_128(x)
                         y_mx_pre = fu.aiter_w8a8_block_fp8_linear(
-                            q, wsh, [128, 128], s32, input_scale=sc
+                            q, wsh, [128, 128], s32, input_scale=sc, bpreshuffled=True
                         )
                     finally:
                         del wsh._mxscale_w_scale
@@ -186,8 +190,10 @@ class TestDsv4DenseMxscale(CustomTestCase):
         x = torch.randn(8, 7168, device="cuda", dtype=torch.bfloat16)
         q, sc = fu.quant_fp8_e8m0_128(x)
         # an e8m0 operand into a linear without an e8m0 weight scale is an error
-        with self.assertRaises(RuntimeError):
-            fu.aiter_w8a8_block_fp8_linear(q, wsh, [128, 128], s32, input_scale=sc)
+        with self.assertRaisesRegex(RuntimeError, "E8M0 weight scale"):
+            fu.aiter_w8a8_block_fp8_linear(
+                q, wsh, [128, 128], s32, input_scale=sc, bpreshuffled=True
+            )
         # an fp32 operand into an e8m0 linear keeps the fp32 GEMM
         wsh._mxscale_w_scale = fu.block_fp8_scale_to_e8m0_128(s32)
         try:
@@ -201,11 +207,11 @@ class TestDsv4DenseMxscale(CustomTestCase):
             )
             s32x = view_aiter_fused_rms_transposed_fp8_scale(s32x)
             y = fu.aiter_w8a8_block_fp8_linear(
-                q32, wsh, [128, 128], s32, input_scale=s32x
+                q32, wsh, [128, 128], s32, input_scale=s32x, bpreshuffled=True
             )
             del wsh._mxscale_w_scale
             y_ref = fu.aiter_w8a8_block_fp8_linear(
-                q32, wsh, [128, 128], s32, input_scale=s32x
+                q32, wsh, [128, 128], s32, input_scale=s32x, bpreshuffled=True
             )
             torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
         finally:
