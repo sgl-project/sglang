@@ -20,9 +20,8 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
-from sglang.srt.utils import is_gfx95_supported
-
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX
+from sglang.srt.utils import is_gfx95_supported
 
 # Rows from which the CK GEMM (+ the row quantization) beats hipBLASLt, measured cold on MI355X
 # (bench_prefill_fp8_dense.py): the per-rank TP4 / TP8 shapes only from 2048 rows (aiter's default a8w8 config is
