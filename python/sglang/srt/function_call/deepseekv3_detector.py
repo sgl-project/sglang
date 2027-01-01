@@ -106,6 +106,15 @@ class DeepSeekV3Detector(BaseFormatDetector):
                     new_text = new_text.replace(e_token, "")
             return StreamingParseResult(normal_text=new_text)
 
+        # Text before the tool-calls section is content; the parsing below
+        # trims the buffer past each call, so text left in front would be lost.
+        start = current_text.find(self.bot_token)
+        if start > 0:
+            self._buffer = ""
+            result = self.parse_streaming_increment(current_text[start:], tools)
+            result.normal_text = current_text[:start] + result.normal_text
+            return result
+
         calls: list[ToolCallItem] = []
         try:
             # Non-greedy, so a buffer holding several calls matches the first one.
