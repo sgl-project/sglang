@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import requests
 
-from sglang.srt.mem_cache.kv_cache_builder import BACKUP_ONLY_HICACHE_RATIO
+from sglang.srt.mem_cache.tree_cache_builder import BACKUP_ONLY_HICACHE_RATIO
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.json_constrained_kit import JSONConstrainedMixin
 from sglang.test.kits.spec_server_kits import SpecGrammarKit
@@ -100,7 +100,7 @@ class TestDisaggregationMooncakeSpec(
         # device pool, so a long enough request cannot be backed up. Derive the
         # length from the running server rather than pinning pool sizes, which
         # would change what the other cases in this class exercise.
-        info = requests.get(self.decode_url + "/get_server_info", timeout=30).json()
+        info = requests.get(self.decode_url + "/server_info", timeout=30).json()
         device_tokens = info["max_total_num_tokens"]
         host_slots = int(device_tokens * BACKUP_ONLY_HICACHE_RATIO)
         # Over the host pool, but still inside both the device pool and the model
