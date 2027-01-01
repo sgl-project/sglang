@@ -48,11 +48,14 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.scheduler_pp_mixin import (
+    SchedulerPPMixin,
+    pp_microbatches_drained,
+)
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context, get_parallel, publish, reset_context
+from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -957,23 +960,20 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertIsNone(req.kv.retraction_backup)
         retirer.send_abort_output.assert_called_once()
 
-    def test_pp_in_place_pause_keeps_prefill_busy(self):
-        """A paused prefill awaiting decode in another PP slot must prevent idle."""
-        scheduler = self._new_scheduler()
-        scheduler.request_lists = lambda: {}
-        scheduler.enable_hierarchical_cache = False
-        scheduler.enable_lmcache = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.running_mbs = [ScheduleBatch(reqs=[]), ScheduleBatch(reqs=[])]
-        scheduler.mbs = [None, None]
-        prefill = self._make_batch(scheduler, [self._make_req("a")], ForwardMode.EXTEND)
-        scheduler.last_mbs = [prefill, None]
+    def test_pp_paused_prefill_blocks_idle_until_finished(self):
+        """A paused prefill blocks idle only while its history holds a live request."""
+        req = self._make_req("paused")
+        prefill = ScheduleBatch(reqs=[req], forward_mode=ForwardMode.EXTEND)
+        running = [ScheduleBatch(reqs=[]), ScheduleBatch(reqs=[])]
 
-        with get_parallel().override(pp_size=2):
-            scheduler.pause_generation(PauseGenerationReqInput(mode="in_place"))
-            self.assertFalse(scheduler.is_fully_idle())
-            scheduler.last_mbs[0] = ScheduleBatch(reqs=[])
-            self.assertTrue(scheduler.is_fully_idle())
+        def drained():
+            return pp_microbatches_drained(
+                running_mbs=running, mbs=[None, None], last_mbs=[prefill, None]
+            )
+
+        self.assertFalse(drained())
+        req.finished_reason = FINISH_LENGTH(1)
+        self.assertTrue(drained())
 
     def test_pp_retract_waits_for_in_flight_then_retracts_every_micro_batch(self):
         class StopLoop(Exception):

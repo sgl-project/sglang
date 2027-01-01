@@ -403,7 +403,10 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
+from sglang.srt.managers.scheduler_pp_mixin import (
+    SchedulerPPMixin,
+    pp_microbatches_drained,
+)
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -7809,7 +7812,6 @@ class Scheduler(
         # Batch running status
         idle = (
             self.running_batch.is_empty()
-            and (self.last_batch is None or self.last_batch.is_empty())
             and (
                 not get_schedule().launches_before_result
                 or self._pending_results(ignore_idle_batches) == 0
@@ -7877,12 +7879,10 @@ class Scheduler(
 
     def _pp_microbatches_drained(self) -> bool:
         if get_parallel().pp_size == 1:
-            return True
-        # An in-place pause can leave a prefill only in last_mbs until resume.
-        return all(x.is_empty() for x in self.running_mbs) and all(
-            mb is None or mb.is_empty()
-            for batches in (self.mbs, self.last_mbs)
-            for mb in batches
+            return self.last_batch is None or self.last_batch.is_empty()
+        # In PP, last_batch is the current slot of last_mbs.
+        return pp_microbatches_drained(
+            running_mbs=self.running_mbs, mbs=self.mbs, last_mbs=self.last_mbs
         )
 
     def attach_hicache_storage_wrapped(
