@@ -154,13 +154,7 @@ def _resolve_default_sampling_size(
     explicit = vars(sampling_defaults).get("_explicit_fields") or set()
     if explicit & {"width", "height"}:
         return width, height
-    default_size = (
-        type(sampling_defaults).width,
-        type(sampling_defaults).height,
-    )
-    if (width, height) == default_size:
-        return sampling_defaults.two_stage_default_size
-    return width, height
+    return sampling_defaults.two_stage_default_size
 
 
 def _resolve_default_warmup_resolution(
