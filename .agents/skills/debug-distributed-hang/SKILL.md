@@ -123,6 +123,8 @@ if os.environ.get("SGLANG_DEBUG_HANG"):
     f.flush()
 ```
 
+> **Local debugging only:** Remove all temporary `SGLANG_DEBUG_*` checks, `print(..., flush=True)` calls, and ad-hoc `torch.cuda.synchronize()` barriers before committing. Never register one-off bringup or hang-triage trace flags in `python/sglang/srt/environ.py`.
+
 ### What to Log
 
 Log structured events at key state-mutation points:

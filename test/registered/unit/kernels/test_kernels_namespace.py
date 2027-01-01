@@ -74,6 +74,9 @@ def test_platform_detection_distinguishes_musa_cuda_alias(
     )
     if musa_available is not None:
         torch.musa = SimpleNamespace(is_available=lambda: musa_available)
+    # detect(use_cache=False) still publishes its result. Restore the real
+    # platform so a later JIT launch cannot pick the simulated toolchain.
+    monkeypatch.setattr("sglang.kernels.spec._DETECTED_PLATFORM", None)
     monkeypatch.setitem(sys.modules, "torch", torch)
     assert PlatformInfo.detect(use_cache=False).device_type == expected_device
 
@@ -296,10 +299,9 @@ def test_reclassified_public_entry_points_are_inventoried():
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",
-        "kv_canary.plan.api",
+        "kv_canary.plan.offsets_kernel",
         "kv_canary.write",
         "kv_canary.verify",
-        "kv_canary.scatter_req_token_ids",
         "mm.process.resize",
         "speculative.row_argmax",
         "speculative.domino_rollout_fused",
@@ -380,6 +382,19 @@ def test_deep_select_spec_matches_wrapper_architectures():
     assert spec.capabilities == frozenset(
         Cap.cuda(min_sm=sm, max_sm=sm) for sm in deep_select.SUPPORTED_CUDA_ARCHS
     )
+
+
+def test_ulysses_fp8_registered_as_sm89_plus():
+    sm86 = PlatformInfo("cuda", 8, 6)
+    sm89 = PlatformInfo("cuda", 8, 9)
+    for fn in ("quantize_records", "dequantize_records"):
+        spec = K.registry.get_backend(
+            f"quantization.ulysses_fp8_{fn}", KernelBackend.TRITON
+        )
+        assert not spec.is_available(sm86)
+        assert not spec.is_available(_HIP)
+        assert spec.is_available(sm89)
+        assert spec.is_available(_SM90)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import (
     attention_backends,
+    get_model,
     get_platform,
     get_schedule,
     get_spec,
@@ -26,6 +27,7 @@ from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.configs.model_execution import ModelExecutionConfig
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.kv_cache_configurator import MemoryPoolConfig
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
@@ -89,20 +91,35 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     )
 
 
-def _build_draft_model_config(
-    *,
+def build_draft_model_config(
     server_args: ServerArgs,
+    *,
     target_model_config: ModelConfig,
+    draft_model_path: Optional[str] = None,
+    draft_model_revision: Optional[str] = None,
 ) -> ModelConfig:
     from sglang.srt.configs.model_config import ModelConfig
 
     return ModelConfig.from_server_args(
         server_args,
-        model_path=get_spec().speculative_draft_model_path,
-        model_revision=get_spec().speculative_draft_model_revision,
+        model_path=draft_model_path,
+        model_revision=draft_model_revision,
         is_draft_model=True,
         # The draft runs at absolute target positions.
         context_length=target_model_config.context_len,
+    )
+
+
+def _build_draft_model_config(
+    *,
+    server_args: ServerArgs,
+    target_model_config: ModelConfig,
+) -> ModelConfig:
+    return build_draft_model_config(
+        server_args,
+        target_model_config=target_model_config,
+        draft_model_path=get_spec().speculative_draft_model_path,
+        draft_model_revision=get_spec().speculative_draft_model_revision,
     )
 
 
@@ -115,6 +132,7 @@ def _create_draft_model_runner(
     draft_attention_backend: Optional[str] = None,
     draft_model_idx: Optional[int] = None,
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+    execution_config: Optional[ModelExecutionConfig] = None,
 ) -> ModelRunner:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -128,6 +146,7 @@ def _create_draft_model_runner(
         draft_attention_backend=draft_attention_backend,
         draft_model_idx=draft_model_idx,
         load_group=load_group,
+        execution_config=execution_config,
     )
 
 
@@ -140,6 +159,7 @@ def build_draft_model_runner(
     algo_label: Optional[str] = None,
     attention_backend_override: Optional[str] = None,
     load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+    execution_config: Optional[ModelExecutionConfig] = None,
 ) -> ModelRunner:
     # None leaves backend selection to ModelRunner (--speculative-draft-attention-backend
     # or the target's hybrid prefill/decode pair); an override skips algo_label checks.
@@ -149,11 +169,19 @@ def build_draft_model_runner(
         draft_backend = resolve_draft_worker_attention_backend(algo_label=algo_label)
     else:
         draft_backend = None
-    from sglang.srt.configs.model_execution import draft_model_scope
+    from sglang.srt.configs.model_execution import (
+        draft_model_scope,
+        entry_leaf_values,
+    )
 
+    model_scope = (
+        get_model().override(**entry_leaf_values(execution_config))
+        if execution_config is not None
+        else draft_model_scope()
+    )
     # Draft construction runs under the draft role's MoE/execution config,
     # matching the scope its captures and forwards run with.
-    with draft_model_scope():
+    with model_scope:
         model_config = _build_draft_model_config(
             server_args=server_args,
             target_model_config=target_model_config,
@@ -165,6 +193,7 @@ def build_draft_model_runner(
             nccl_port=nccl_port,
             draft_attention_backend=draft_backend,
             load_group=load_group,
+            execution_config=execution_config,
         )
 
     # DFlash drafts have no vocab; borrow the target's.

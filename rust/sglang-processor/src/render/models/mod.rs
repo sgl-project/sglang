@@ -29,7 +29,7 @@ pub(super) use self::glm53::{
 };
 pub(super) use self::hunyuan::matches_template as is_hunyuan_template;
 #[cfg(feature = "tokenizer")]
-pub(crate) use self::kimi_k3::kimi_k3_chunks;
+pub use self::kimi_k3::kimi_k3_chunks;
 pub(super) use self::kimi_k3::{
     render as render_kimi_k3, validate_request as validate_kimi_request,
 };
