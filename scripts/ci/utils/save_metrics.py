@@ -26,7 +26,9 @@ def find_result_files(search_dirs: list[str]) -> list[str]:
     for search_dir in search_dirs:
         if os.path.exists(search_dir):
             pattern = os.path.join(search_dir, "**/results_*.json")
-            result_files.update(glob.glob(pattern, recursive=True))
+            result_files.update(
+                os.path.realpath(path) for path in glob.glob(pattern, recursive=True)
+            )
     return list(result_files)
 
 
