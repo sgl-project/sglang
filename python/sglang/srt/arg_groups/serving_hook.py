@@ -397,11 +397,12 @@ def handle_grpc_args(server_args: Any):
                 "--grpc-port is not supported with --encoder-only: "
                 "encoder disaggregation uses its own server."
             )
-        if cfg.api_key or cfg.admin_api_key:
+        # Native management methods check the admin key in the gRPC service.
+        # Generate does not authenticate an inference key.
+        if cfg.api_key:
             raise ValueError(
-                "--grpc-port is incompatible with --api-key/--admin-api-key "
-                "(or SGLANG_ADMIN_API_KEY): "
-                "the native gRPC listener bypasses HTTP auth middleware."
+                "--grpc-port is incompatible with --api-key: the native gRPC "
+                "listener does not implement inference-key authentication."
             )
         # Here rather than in `_validate_ssl_port`, which runs before
         # SGLANG_GRPC_PORT resolves into grpc_port above.
@@ -417,6 +418,22 @@ def handle_grpc_args(server_args: Any):
             raise ValueError(
                 "--grpc-port / SGLANG_GRPC_PORT requires the Rust server: set "
                 "SGLANG_RUST_SERVER=1. The Python server no longer serves gRPC."
+            )
+    if envs.SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING.get():
+        if cfg.grpc_port is None:
+            raise ValueError(
+                "SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING requires --grpc-port."
+            )
+        if not cfg.admin_api_key:
+            raise ValueError(
+                "SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING requires --admin-api-key: "
+                "only the admin key can transfer ownership."
+            )
+        # Warmups POST the listener's own HTTP /generate, which has no grant.
+        if cfg.warmups:
+            raise ValueError(
+                "SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING is incompatible with "
+                "--warmups: fenced listeners refuse HTTP generation."
             )
 
 

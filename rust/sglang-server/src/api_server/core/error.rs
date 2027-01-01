@@ -99,6 +99,11 @@ pub(crate) enum CoreError {
 
     #[error("{0}")]
     Internal(String),
+
+    /// Ownership fencing is on and the caller does not hold the current
+    /// owner's grant.
+    #[error("not the current owner of this listener")]
+    NotOwner,
 }
 
 /// The semantic category of a failure the scheduler or a processor reports
@@ -142,6 +147,7 @@ impl CoreError {
             Self::RuntimeRejected { kind, .. } => *kind,
             Self::Rejected(abort) => kind_from_http_status(abort.http_status().as_u16()),
             Self::InvalidResponse(_) | Self::Internal(_) => CoreErrorKind::Internal,
+            Self::NotOwner => CoreErrorKind::FailedPrecondition,
         }
     }
 

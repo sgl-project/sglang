@@ -231,7 +231,7 @@ fn decide(
 
 /// `Authorization: Bearer <key>`, the scheme case-insensitive and the token
 /// compared in constant time, as Python's `_check_bearer_token`.
-fn bearer_matches(authorization: Option<&str>, key: &str) -> bool {
+pub(in crate::api_server) fn bearer_matches(authorization: Option<&str>, key: &str) -> bool {
     let Some((scheme, token)) = authorization.and_then(|value| value.split_once(' ')) else {
         return false;
     };
@@ -239,7 +239,7 @@ fn bearer_matches(authorization: Option<&str>, key: &str) -> bool {
 }
 
 /// Whether `presented` is `secret`, compared in constant time.
-pub(super) fn secret_matches(presented: &[u8], secret: &str) -> bool {
+pub(in crate::api_server) fn secret_matches(presented: &[u8], secret: &str) -> bool {
     presented.len() == secret.len()
         && presented
             .iter()

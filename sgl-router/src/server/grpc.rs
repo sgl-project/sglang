@@ -195,6 +195,8 @@ sglang_service! {
     list_models(ListModelsRequest) -> ListModelsResponse;
     detokenize(DetokenizeRequest) -> DetokenizeResponse;
     abort(AbortRequest) -> AbortResponse;
+    shutdown(ShutdownRequest) -> ShutdownResponse;
+    transfer_ownership(TransferOwnershipRequest) -> TransferOwnershipResponse;
     set_internal_state(SetInternalStateRequest) -> SetInternalStateResponse;
     start_profile(StartProfileRequest) -> ProfileResponse;
     stop_profile(StopProfileRequest) -> ProfileResponse;
