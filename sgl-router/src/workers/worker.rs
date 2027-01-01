@@ -5,7 +5,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
 use sglang_processor::openai::OpenAiSettings;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -55,6 +55,29 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
+    pub media_url_policy: Option<MediaUrlPolicy>,
+    pub modality_support: ModalitySupport,
+    pub server_info_missing: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct MediaUrlPolicy {
+    pub allowed_domains: Vec<String>,
+    pub allow_private: bool,
+    pub max_file_bytes: Option<u64>,
+}
+
+/// Which media modalities the engine's model reads, from `/model_info`'s
+/// `has_image_understanding` / `has_audio_understanding` /
+/// `has_video_understanding`. `None` is "no claim" (an engine that predates
+/// a field, or whose `/model_info` did not answer) and never gates a request.
+/// Only `video` gates today; `image`/`audio` wait on an engine-side flag
+/// audit (see `unsupported_modality` in `server/routes/chat.rs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModalitySupport {
+    pub image: Option<bool>,
+    pub audio: Option<bool>,
+    pub video: Option<bool>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -66,6 +89,9 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_url_policy: None,
+            modality_support: ModalitySupport::default(),
+            server_info_missing: false,
         }
     }
 }
@@ -128,36 +154,202 @@ fn parse_bootstrap_host(url: &str) -> String {
     "localhost".to_string()
 }
 
+/// Retention window for recently released slot timestamps. Must exceed the
+/// live-decode freshness TTL (1,500 ms) so completion credits cover the full
+/// inter-snapshot interval while bounding per-rank history to O(QPS * 2s).
+const RELEASE_RETENTION: Duration = Duration::from_secs(2);
+
 /// Tracks each in-flight slot with an acquisition timestamp so a routing
 /// policy can ask how many slots were claimed recently
-/// ([`count_acquired_since`](SlotRegistry::count_acquired_since)). The
+/// ([`count_acquired_since`](SlotRegistry::count_acquired_since)) or completed
+/// recently ([`count_released_since`](SlotRegistry::count_released_since)). The
 /// registry is separate from [`Worker::active_requests`]: ordinary load
 /// tracking stays lock-free, while policies that correct an engine snapshot
 /// explicitly opt into timestamp tracking.
+#[derive(Debug, Clone, Copy)]
+struct SlotClaim {
+    at: Instant,
+    prompt_tokens: u64,
+    dp_rank: Option<u32>,
+    dispatched: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct SlotRegistry {
-    slots: Mutex<HashMap<u64, Instant>>,
+    slots: Mutex<HashMap<u64, SlotClaim>>,
+    /// `(acquired_at, released_at)` for slots released within [`RELEASE_RETENTION`].
+    released: Mutex<VecDeque<(Instant, Instant)>>,
     next_id: AtomicU64,
 }
 
 impl SlotRegistry {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            slots: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(0),
-        })
+        Arc::new(Self::default())
     }
 
     /// Records one timestamped slot and returns its identity.
     fn claim(&self) -> u64 {
+        self.claim_at(Instant::now(), 0)
+    }
+
+    fn claim_at(&self, at: Instant, prompt_tokens: u64) -> u64 {
+        self.claim_entry(SlotClaim {
+            at,
+            prompt_tokens,
+            dp_rank: None,
+            dispatched: true,
+        })
+    }
+
+    fn claim_pending(&self, at: Instant) -> u64 {
+        self.claim_entry(SlotClaim {
+            at,
+            prompt_tokens: 0,
+            dp_rank: None,
+            dispatched: false,
+        })
+    }
+
+    fn claim_entry(&self, claim: SlotClaim) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.slots.lock().unwrap().insert(id, Instant::now());
+        self.slots.lock().unwrap().insert(id, claim);
         id
     }
 
-    /// Releases timestamped slot `id`.
+    fn record_dispatch(&self, id: u64, dp_rank: Option<u32>, at: Instant) {
+        if let Some(slot) = self.slots.lock().unwrap().get_mut(&id) {
+            slot.at = at;
+            slot.dp_rank = dp_rank;
+            slot.dispatched = true;
+        }
+    }
+
+    /// Releases timestamped slot `id` and records its completion timestamp.
     fn release(&self, id: u64) {
-        self.slots.lock().unwrap().remove(&id);
+        let Some(claim) = self.slots.lock().unwrap().remove(&id) else {
+            return;
+        };
+        let mut released = self.released.lock().unwrap();
+        Self::record_release(&mut released, claim.at, Instant::now());
+    }
+
+    fn record_release(
+        released: &mut VecDeque<(Instant, Instant)>,
+        acquired_at: Instant,
+        now: Instant,
+    ) {
+        if let Some(cutoff) = now.checked_sub(RELEASE_RETENTION) {
+            while released.front().is_some_and(|&(_, rel)| rel < cutoff) {
+                released.pop_front();
+            }
+        }
+        released.push_back((acquired_at, now));
+    }
+
+    /// Partitions claimed slots relative to `reading_at`:
+    /// - `sent`: sum of `prompt_tokens.max(per_req)` for slots with `t >= reading_at`,
+    /// - `grace`: per-slot `prompt_tokens.max(per_req)` for slots in
+    ///   `[reading_at - grace, reading_at)`.
+    pub fn partition_charges(
+        &self,
+        reading_at: Instant,
+        grace: Duration,
+        per_req: u64,
+    ) -> (u64, Vec<u64>) {
+        let cutoff = reading_at.checked_sub(grace);
+        let slots = self.slots.lock().unwrap();
+        let mut sent = 0u64;
+        let mut in_grace = Vec::new();
+        for claim in slots.values() {
+            if claim.at >= reading_at {
+                sent = sent.saturating_add(claim.prompt_tokens.max(per_req));
+            } else if cutoff.is_none_or(|start| claim.at >= start) {
+                in_grace.push(claim.prompt_tokens.max(per_req));
+            }
+        }
+        (sent, in_grace)
+    }
+
+    pub fn count_recent(&self, reading_at: Instant, grace: Duration) -> (u64, u64) {
+        let cutoff = reading_at.checked_sub(grace);
+        let slots = self.slots.lock().unwrap();
+        let mut sent = 0u64;
+        let mut in_grace = 0u64;
+        for claim in slots.values() {
+            if claim.at >= reading_at {
+                sent += 1;
+            } else if cutoff.is_none_or(|start| claim.at >= start) {
+                in_grace += 1;
+            }
+        }
+        (sent, in_grace)
+    }
+
+    pub(crate) fn reconcile_decode(&self, ranks: &[(u32, u64, Instant)], grace: Duration) -> u64 {
+        let Some(oldest_at) = ranks.iter().map(|&(_, _, at)| at).min() else {
+            return 0;
+        };
+        let unranked_cutoff = oldest_at.checked_sub(grace);
+        let slots = self.slots.lock().unwrap();
+        let mut rank_counts = vec![(0u64, 0u64); ranks.len()];
+        let mut pending_admission = 0u64;
+        let mut unranked = Vec::new();
+        for claim in slots.values() {
+            if !claim.dispatched {
+                pending_admission += 1;
+                continue;
+            }
+            if let Some(idx) = claim
+                .dp_rank
+                .and_then(|r| ranks.iter().position(|&(rank, _, _)| rank == r))
+            {
+                let rank_at = ranks[idx].2;
+                if claim.at >= rank_at {
+                    rank_counts[idx].0 += 1;
+                } else if rank_at
+                    .checked_sub(grace)
+                    .is_none_or(|start| claim.at >= start)
+                {
+                    rank_counts[idx].1 += 1;
+                }
+            } else if unranked_cutoff.is_none_or(|start| claim.at >= start) {
+                unranked.push(claim.at);
+            }
+        }
+        drop(slots);
+
+        let mut rank_sum = 0u64;
+        let mut readings: Vec<(Instant, u64)> = Vec::with_capacity(ranks.len());
+        for (&(_, reported, at), &(sent, in_grace)) in ranks.iter().zip(&rank_counts) {
+            rank_sum = rank_sum.saturating_add(reported.max(in_grace).saturating_add(sent));
+            let spare = reported.saturating_sub(in_grace);
+            if spare > 0 {
+                readings.push((at, spare));
+            }
+        }
+        if unranked.is_empty() {
+            return rank_sum.saturating_add(pending_admission);
+        }
+        readings.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        unranked.sort_unstable_by(|a, b| b.cmp(a));
+
+        let mut reading_idx = 0;
+        let mut remaining_cover = 0u64;
+        let mut unmatched = 0u64;
+        for dispatch_at in unranked {
+            while reading_idx < readings.len() && readings[reading_idx].0 > dispatch_at {
+                remaining_cover = remaining_cover.saturating_add(readings[reading_idx].1);
+                reading_idx += 1;
+            }
+            if remaining_cover > 0 {
+                remaining_cover -= 1;
+            } else {
+                unmatched += 1;
+            }
+        }
+        rank_sum
+            .saturating_add(unmatched)
+            .saturating_add(pending_admission)
     }
 
     /// Count of currently-claimed slots acquired at or after `since`. Used to
@@ -172,7 +364,23 @@ impl SlotRegistry {
             .lock()
             .unwrap()
             .values()
-            .filter(|&&t| t >= since)
+            .filter(|claim| claim.at >= since)
+            .count()
+    }
+
+    /// Count of slots acquired before `since` that were released at or after
+    /// `since`. Pairs with [`Self::count_acquired_since`] when adjusting an
+    /// engine snapshot captured at `since`: requests already in flight before
+    /// `since` that finished afterward have left the engine since the snapshot,
+    /// whereas requests both acquired and released after `since` were never in
+    /// the snapshot (and are already absent from `count_acquired_since`).
+    pub fn count_released_since(&self, since: Instant) -> usize {
+        let released = self.released.lock().unwrap();
+        released
+            .iter()
+            .rev()
+            .take_while(|&&(_, rel)| rel >= since)
+            .filter(|&&(acq, _)| acq < since)
             .count()
     }
 }
@@ -188,6 +396,14 @@ impl SlotRegistry {
 pub struct LoadGuard {
     active_requests: Arc<AtomicUsize>,
     tracked_slot: Option<(Arc<SlotRegistry>, u64)>,
+}
+
+impl LoadGuard {
+    pub(crate) fn record_decode_dispatch(&self, dp_rank: Option<u32>) {
+        if let Some((registry, id)) = &self.tracked_slot {
+            registry.record_dispatch(*id, dp_rank, Instant::now());
+        }
+    }
 }
 
 impl Drop for LoadGuard {
@@ -234,12 +450,15 @@ pub struct Worker {
     protocol: WireProtocol,
     /// Reaches the engine's native gRPC server, for requests that arrived over gRPC.
     grpc: Option<SglangServiceClient<tonic::transport::Channel>>,
+    /// The port `grpc` dials, as the engine reported it.
+    grpc_port: Option<u16>,
     pub model_ids: Vec<ModelId>,
     pub breaker: Arc<CircuitBreaker>,
     pub active_requests: Arc<AtomicUsize>,
     /// Timestamped ledger for requests whose policy reads Engine Load;
     /// answers [`Worker::slots_acquired_since`].
     slots: Arc<SlotRegistry>,
+    last_prefill_spill: Arc<parking_lot::Mutex<Option<Instant>>>,
     /// Hostname parsed from `url` at construction time and cached.
     /// Used as the `bootstrap_host` field on PD-disagg requests so the
     /// prefill engine can match incoming KV-transfer requests from
@@ -263,11 +482,21 @@ pub struct Worker {
     /// Timestamped dispatches per DP rank, claimed only by
     /// [`Worker::dp_rank_timestamped_guard`].
     dp_rank_slots: Arc<[SlotRegistry]>,
-    /// Round-robin position over this worker's DP ranks.
+    /// Round-robin position over this worker's DP ranks, randomly seeded so
+    /// fresh router replicas do not synchronize onto the same starting rank.
     dp_rank_turn: AtomicUsize,
+    /// Randomly seeded tie-break position for load-based DP-rank policies so
+    /// fresh router replicas do not synchronize onto rank 0 at startup.
+    dp_rank_tie_turn: AtomicUsize,
+    /// Serializes the in-memory DP-rank scan + guard reservation so concurrent
+    /// burst arrivals never reserve the same tied rank from a stale scan.
+    dp_rank_select_lock: Mutex<()>,
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
+    media_url_policy: Option<MediaUrlPolicy>,
+    modality_support: ModalitySupport,
+    server_info_missing: bool,
 }
 
 impl Worker {
@@ -290,6 +519,9 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             prefill_answers_alone,
+            media_url_policy,
+            modality_support,
+            server_info_missing,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -305,10 +537,12 @@ impl Worker {
             mode: AtomicU8::new(spec.mode.as_u8()),
             protocol,
             grpc,
+            grpc_port,
             model_ids: spec.model_ids,
             breaker,
             active_requests,
             slots,
+            last_prefill_spill: Arc::default(),
             bootstrap_host,
             bootstrap_port: spec.bootstrap_port,
             pooled_at: tokio::time::Instant::now(),
@@ -318,10 +552,15 @@ impl Worker {
             dp_rank_slots: (0..dp_ranks.max(1))
                 .map(|_| SlotRegistry::default())
                 .collect(),
-            dp_rank_turn: AtomicUsize::new(0),
+            dp_rank_turn: AtomicUsize::new(rand::random()),
+            dp_rank_tie_turn: AtomicUsize::new(rand::random::<usize>()),
+            dp_rank_select_lock: Mutex::new(()),
             openai,
             supports_inline_system,
             prefill_answers_alone,
+            media_url_policy,
+            modality_support,
+            server_info_missing,
         }
     }
 
@@ -329,8 +568,28 @@ impl Worker {
         self.openai.as_ref()
     }
 
+    pub(crate) fn all_support_mistral_common_thinking(workers: &[Arc<Worker>]) -> bool {
+        !workers.is_empty()
+            && workers.iter().all(|w| {
+                w.openai_settings()
+                    .is_some_and(|s| s.supports_mistral_common_thinking)
+            })
+    }
+
     pub fn supports_inline_system(&self) -> bool {
         self.supports_inline_system
+    }
+
+    pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
+        self.media_url_policy.as_ref()
+    }
+
+    pub fn modality_support(&self) -> ModalitySupport {
+        self.modality_support
+    }
+
+    pub(crate) fn server_info_missing(&self) -> bool {
+        self.server_info_missing
     }
 
     /// Whether this prefill engine answers a request for at most one token by
@@ -377,6 +636,13 @@ impl Worker {
         }
         self.active_requests = Arc::clone(&prev.active_requests);
         self.slots = Arc::clone(&prev.slots);
+        self.last_prefill_spill = Arc::clone(&prev.last_prefill_spill);
+        // Per-rank counters too, while the engine has as many ranks: rank
+        // guards still in flight release into these arrays.
+        if prev.dp_ranks() == self.dp_ranks() {
+            self.dp_rank_inflight = Arc::clone(&prev.dp_rank_inflight);
+            self.dp_rank_slots = Arc::clone(&prev.dp_rank_slots);
+        }
     }
 
     /// A prefill whose bootstrap port `/server_info` has not reported.
@@ -420,6 +686,11 @@ impl Worker {
         self.grpc.clone()
     }
 
+    /// The engine's native gRPC port, when it reported one.
+    pub fn grpc_port(&self) -> Option<u16> {
+        self.grpc_port
+    }
+
     pub fn dp_ranks(&self) -> u32 {
         self.dp_rank_inflight.len() as u32
     }
@@ -433,21 +704,54 @@ impl Worker {
         self.dp_rank_turn.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Advances the randomly seeded tie-break position for load-based DP-rank policies.
+    pub fn next_dp_rank_tie_turn(&self) -> usize {
+        self.dp_rank_tie_turn.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Serializes in-memory DP-rank selection with its guard reservation.
+    /// Must never be held across `.await` or I/O.
+    pub(crate) fn lock_dp_rank_selection(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.dp_rank_select_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn dp_rank_guard(&self, rank: u32) -> DpRankGuard {
-        self.guard_rank(rank, false)
+        self.guard_rank(rank, None)
     }
 
     /// [`Self::dp_rank_guard`] that also stamps the dispatch, so
     /// [`Self::dp_rank_dispatched_since`] can correct an engine reading.
     pub fn dp_rank_timestamped_guard(&self, rank: u32) -> DpRankGuard {
-        self.guard_rank(rank, true)
+        self.guard_rank(rank, Some((Instant::now(), 0)))
     }
 
-    fn guard_rank(&self, rank: u32, stamped: bool) -> DpRankGuard {
+    /// [`Self::dp_rank_timestamped_guard`] carrying the request's prompt token
+    /// count so cold-burst dispatches charge their own KV before the engine reports them.
+    pub fn dp_rank_timestamped_guard_with_tokens(
+        &self,
+        rank: u32,
+        prompt_tokens: u64,
+    ) -> DpRankGuard {
+        self.guard_rank(rank, Some((Instant::now(), prompt_tokens)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dp_rank_timestamped_guard_at(
+        &self,
+        rank: u32,
+        prompt_tokens: u64,
+        at: Instant,
+    ) -> DpRankGuard {
+        self.guard_rank(rank, Some((at, prompt_tokens)))
+    }
+
+    fn guard_rank(&self, rank: u32, stamped: Option<(Instant, u64)>) -> DpRankGuard {
         let rank = rank as usize;
         self.dp_rank_inflight[rank].fetch_add(1, Ordering::Relaxed);
-        let stamp = stamped.then(|| {
-            let id = self.dp_rank_slots[rank].claim();
+        let stamp = stamped.map(|(at, prompt_tokens)| {
+            let id = self.dp_rank_slots[rank].claim_at(at, prompt_tokens);
             (Arc::clone(&self.dp_rank_slots), id)
         });
         DpRankGuard {
@@ -463,6 +767,39 @@ impl Worker {
         self.dp_rank_slots[rank as usize].count_acquired_since(since)
     }
 
+    /// Stamped requests on `rank` that were already in flight before `since`
+    /// and completed at or after `since`; 0 for a rank this worker does not
+    /// have. Pairs with [`Self::dp_rank_dispatched_since`] to credit local
+    /// completions not yet reflected in an engine snapshot.
+    pub fn dp_rank_completed_since(&self, rank: u32, since: Instant) -> usize {
+        self.dp_rank_slots
+            .get(rank as usize)
+            .map_or(0, |slots| slots.count_released_since(since))
+    }
+
+    /// Reserve at selection time so concurrent picks cannot all spill onto
+    /// the same queue before dispatch. Wait for every rank to report again.
+    pub(crate) fn try_prefill_spill(&self, captured_at: Instant) -> bool {
+        let mut last = self.last_prefill_spill.lock();
+        if last.is_some_and(|at| at >= captured_at) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    /// Partitions stamped dispatches on `rank` relative to `reading_at` into
+    /// post-reading charge sum and grace-window per-slot charges.
+    pub fn dp_rank_dispatched_charges(
+        &self,
+        rank: u32,
+        reading_at: Instant,
+        grace: Duration,
+        per_req: u64,
+    ) -> (u64, Vec<u64>) {
+        self.dp_rank_slots[rank as usize].partition_charges(reading_at, grace, per_req)
+    }
+
     pub fn router_inflight_load(&self) -> usize {
         self.active_requests.load(Ordering::Relaxed)
     }
@@ -471,6 +808,22 @@ impl Worker {
     /// after `since`. See [`SlotRegistry::count_acquired_since`].
     pub fn slots_acquired_since(&self, since: Instant) -> usize {
         self.slots.count_acquired_since(since)
+    }
+
+    pub(crate) fn slots_dispatched_around(
+        &self,
+        reading_at: Instant,
+        grace: Duration,
+    ) -> (u64, u64) {
+        self.slots.count_recent(reading_at, grace)
+    }
+
+    pub(crate) fn reconcile_decode_slots(
+        &self,
+        ranks: &[(u32, u64, Instant)],
+        grace: Duration,
+    ) -> u64 {
+        self.slots.reconcile_decode(ranks, grace)
     }
 
     /// Returns a RAII guard that increments `active_requests` now and
@@ -486,6 +839,40 @@ impl Worker {
     /// Returns a load guard that also records when the request was dispatched.
     pub(crate) fn timestamped_load_guard(&self) -> LoadGuard {
         let slot_id = self.slots.claim();
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        LoadGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            tracked_slot: Some((Arc::clone(&self.slots), slot_id)),
+        }
+    }
+
+    pub(crate) fn pending_decode_load_guard(&self) -> LoadGuard {
+        let slot_id = self.slots.claim_pending(Instant::now());
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        LoadGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            tracked_slot: Some((Arc::clone(&self.slots), slot_id)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timestamped_load_guard_at(&self, at: Instant) -> LoadGuard {
+        let slot_id = self.slots.claim_at(at, 0);
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        LoadGuard {
+            active_requests: Arc::clone(&self.active_requests),
+            tracked_slot: Some((Arc::clone(&self.slots), slot_id)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_dispatch_guard_at(&self, dp_rank: Option<u32>, at: Instant) -> LoadGuard {
+        let slot_id = self.slots.claim_entry(SlotClaim {
+            at,
+            prompt_tokens: 0,
+            dp_rank,
+            dispatched: true,
+        });
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         LoadGuard {
             active_requests: Arc::clone(&self.active_requests),
@@ -722,6 +1109,12 @@ mod tests {
     }
 
     #[test]
+    fn dp_rank_turn_starts_independently_per_worker() {
+        let first = test_worker().next_dp_rank_turn();
+        assert!((0..4).any(|_| test_worker().next_dp_rank_turn() != first));
+    }
+
+    #[test]
     fn slots_acquired_since_excludes_earlier_slots() {
         let w = test_worker();
         let _g_old = w.timestamped_load_guard();
@@ -758,5 +1151,92 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let cutoff = Instant::now();
         assert_eq!(w.slots_acquired_since(cutoff), 0);
+    }
+
+    #[test]
+    fn slot_registry_prunes_old_releases() {
+        let reg = SlotRegistry::default();
+        let t0 = Instant::now();
+        let since = t0 + Duration::from_millis(500);
+        {
+            let mut released = reg.released.lock().unwrap();
+            // Released before `since`: excluded from `count_released_since(since)`.
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_millis(200));
+            // Acquired before `since` and released after `since`: counted.
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_millis(800));
+            // Both acquired and released after `since`: excluded to avoid double-subtraction.
+            SlotRegistry::record_release(
+                &mut released,
+                t0 + Duration::from_millis(600),
+                t0 + Duration::from_millis(900),
+            );
+        }
+        assert_eq!(reg.count_released_since(since), 1);
+        assert_eq!(reg.released.lock().unwrap().len(), 3);
+
+        // Recording a release past the retention window prunes all three older entries.
+        {
+            let mut released = reg.released.lock().unwrap();
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_secs(3));
+        }
+        assert_eq!(reg.released.lock().unwrap().len(), 1);
+        assert_eq!(reg.count_released_since(since), 1);
+        assert_eq!(reg.count_released_since(t0 + Duration::from_secs(4)), 0);
+    }
+
+    #[test]
+    fn reconcile_decode_matches_unranked_dispatches_only_against_later_readings() {
+        let grace = Duration::from_millis(500);
+        let t0 = Instant::now() + Duration::from_secs(5);
+        let t10 = t0 + Duration::from_millis(10);
+        let t30 = t0 + Duration::from_millis(30);
+        let t40 = t0 + Duration::from_millis(40);
+
+        let w = test_worker();
+        let u1 = w.timestamped_load_guard_at(t10);
+        let u2 = w.timestamped_load_guard_at(t10);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 2, t0), (1, 0, t30)], grace),
+            4
+        );
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 0, t0), (1, 2, t30)], grace),
+            2
+        );
+        drop((u1, u2));
+
+        let d_mid = w.timestamped_load_guard_at(t10);
+        let d_post = w.timestamped_load_guard_at(t40);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 2, t0), (1, 1, t30)], grace),
+            4
+        );
+        drop((d_mid, d_post));
+
+        let old_drain = w.timestamped_load_guard_at(t0 - Duration::from_secs(2));
+        let pre1 = w.timestamped_load_guard_at(t0 - Duration::from_millis(10));
+        let pre2 = w.timestamped_load_guard_at(t0 - Duration::from_millis(5));
+        let pre3 = w.timestamped_load_guard_at(t0 - Duration::from_millis(1));
+        let eq = w.timestamped_load_guard_at(t0);
+        let post = w.timestamped_load_guard_at(t10);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 1, t0), (1, 1, t0)], grace),
+            5
+        );
+        drop((old_drain, pre1, pre2, pre3, eq, post));
+
+        let r1 = w.decode_dispatch_guard_at(Some(1), t10);
+        let ua = w.timestamped_load_guard_at(t10);
+        let ub = w.timestamped_load_guard_at(t10);
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 0, t0), (1, 2, t30)], grace),
+            3
+        );
+        let pending = w.pending_decode_load_guard();
+        assert_eq!(
+            w.reconcile_decode_slots(&[(0, 0, t0), (1, 2, t30)], grace),
+            4
+        );
+        drop((r1, ua, ub, pending));
     }
 }

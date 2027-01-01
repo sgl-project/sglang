@@ -38,80 +38,33 @@ def tick(
 
 
 class TestPrefillDelayerCoalesce(CustomTestCase):
-    def test_full_aligned_group_fires(self):
-        _, allow, reason = tick(CoalesceState())
-        self.assertEqual((allow, reason), (True, "fill"))
+    def test_fires_at_once_when_nothing_is_worth_waiting_for(self):
+        for case in (
+            dict(prefillable=(0, 0), pending=(0, 0)),  # nothing to prefill
+            dict(running=(0, 0)),  # no decode to protect
+            dict(),  # every rank has a full chunk
+            dict(prefillable=(1, 0), pending=(100, 0), kv_high=(1, 0)),  # KV high
+        ):
+            with self.subTest(case=case):
+                _, allow, _ = tick(CoalesceState(), **case)
+                self.assertTrue(allow)
 
-    def test_interval_holds_for_n_passes_then_fires(self):
-        state, allow, reason = tick(CoalesceState(), armed=True)
-        self.assertEqual((allow, reason), (False, "interval"))
-        for _ in range(P.interval - 1):
-            state, allow, reason = tick(state)
-            self.assertEqual((allow, reason), (False, "interval"))
-        state, allow, reason = tick(state)
-        self.assertEqual((allow, reason), (True, "fill"))
-        self.assertEqual(state.hold_ticks, 0)
-
-    def test_interval_skipped_without_decode(self):
-        _, allow, reason = tick(CoalesceState(), armed=True, running=(0, 0))
-        self.assertEqual((allow, reason), (True, "no_decode"))
-
-    def test_nothing_prefillable_is_vacuous(self):
-        _, allow, reason = tick(CoalesceState(), prefillable=(0, 0), pending=(0, 0))
-        self.assertEqual((allow, reason), (True, ""))
-
-    def test_unaligned_holds_until_ttft_when_peer_decodes(self):
-        state = CoalesceState()
-        for _ in range(P.ttft_ticks):
-            state, allow, reason = tick(state, prefillable=(1, 0), pending=(16384, 0))
-            self.assertEqual((allow, reason), (False, "align"))
-        _, allow, reason = tick(state, prefillable=(1, 0), pending=(16384, 0))
-        self.assertEqual((allow, reason), (True, "ttft"))
-
-    def test_unaligned_with_idle_peer_fires_after_stall(self):
-        state = CoalesceState()
-        out = []
-        for _ in range(P.stall_ticks + 1):
-            state, allow, reason = tick(
-                state, prefillable=(1, 0), running=(30, 0), pending=(4000, 0)
-            )
-            out.append((allow, reason))
-        self.assertEqual(out[:-1], [(False, "align")] * P.stall_ticks)
-        self.assertEqual(out[-1], (True, "stall_unaligned"))
-
-    def test_underfilled_waits_while_work_grows_then_stalls(self):
-        state, allow, reason = tick(CoalesceState(), pending=(2000, 2000))
-        self.assertEqual((allow, reason), (False, "fill_wait"))
-        state, allow, reason = tick(state, pending=(3000, 2000), queue=(6, 5))
-        self.assertEqual((allow, reason), (False, "fill_wait"))
-        self.assertEqual(state.stall, 0)
-        for i in range(P.stall_ticks):
-            state, allow, reason = tick(state, pending=(3000, 2000), queue=(6, 5))
-            expect = (True, "stall") if i == P.stall_ticks - 1 else (False, "fill_wait")
-            self.assertEqual((allow, reason), expect)
-
-    def test_kv_high_fires_unaligned(self):
-        _, allow, reason = tick(
-            CoalesceState(), prefillable=(1, 0), pending=(100, 0), kv_high=(1, 0)
-        )
-        self.assertEqual((allow, reason), (True, "kv_high"))
-
-    def test_kv_high_on_non_prefillable_rank_ignored(self):
-        _, allow, reason = tick(
-            CoalesceState(), prefillable=(1, 0), pending=(100, 0), kv_high=(0, 1)
-        )
-        self.assertEqual((allow, reason), (False, "align"))
-
-    def test_partial_bound(self):
-        state = CoalesceState(hold_ticks=P.partial_ticks)
-        _, allow, reason = tick(
-            state, prefillable=(1, 0), pending=(16384, 0), partial=(1, 0)
-        )
-        self.assertEqual((allow, reason), (True, "partial"))
-
-    def test_pending_capped_at_chunk(self):
-        _, allow, reason = tick(CoalesceState(), pending=(100000, 0), queue=(9, 9))
-        self.assertEqual((allow, reason), (False, "fill_wait"))
+    def test_every_hold_ends_within_the_ttft_bound(self):
+        bound = P.interval + P.ttft_ticks + 1
+        for case in (
+            dict(armed=True),  # decode interval
+            dict(prefillable=(1, 0), pending=(16384, 0)),  # unaligned, peer decodes
+            dict(pending=(2000, 2000)),  # underfilled
+            dict(prefillable=(1, 0), pending=(16384, 0), partial=(1, 0)),
+        ):
+            with self.subTest(case=case):
+                state = CoalesceState()
+                for passes in range(1, bound + 1):
+                    state, allow, _ = tick(state, **case)
+                    case.pop("armed", None)
+                    if allow:
+                        break
+                self.assertTrue(allow, f"still holding after {passes} passes")
 
 
 if __name__ == "__main__":

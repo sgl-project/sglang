@@ -89,7 +89,7 @@ def generate(spec: BuildSpec) -> str:
     )
     cudaflags = _quote_path_flags(
         toolchain.base_cuda_flags()
-        + toolchain.target_flags(spec.compile_arch)
+        + toolchain.target_flags(spec.compile_arch, with_device=with_device)
         + list(spec.cuda_cflags)
         + include_flags
     )
@@ -227,8 +227,8 @@ def scan_dependencies(build_dir: pathlib.Path) -> List[pathlib.Path]:
 def _parse_depfile(text: str) -> List[str]:
     """Prerequisites from a make-style ``.d`` file.
 
-    Handles the escapes both producers emit: ``\\`` line continuations, and
-    ``\\ `` for spaces inside a path.
+    Handles the escapes both producers emit: ``\\`` line continuations,
+    ``\\ `` for spaces, ``\\#`` for ``#``, and ``$$`` for ``$``.
     """
     joined = text.replace("\\\r\n", " ").replace("\\\n", " ")
     tokens: List[str] = []
@@ -241,10 +241,18 @@ def _parse_depfile(text: str) -> List[str]:
         while index < len(prerequisites):
             char = prerequisites[index]
             if char == "\\" and index + 1 < len(prerequisites):
-                if prerequisites[index + 1] in " \\":
+                if prerequisites[index + 1] in " \\#":
                     current.append(prerequisites[index + 1])
                     index += 2
                     continue
+            if (
+                char == "$"
+                and index + 1 < len(prerequisites)
+                and prerequisites[index + 1] == "$"
+            ):
+                current.append("$")
+                index += 2
+                continue
             if char.isspace():
                 if current:
                     tokens.append("".join(current))
