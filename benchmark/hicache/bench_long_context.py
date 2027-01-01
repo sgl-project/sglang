@@ -54,6 +54,7 @@ class ContextWorkloadGenerator(WorkloadGenerator):
         self.pbar = tqdm(total=num_requests)
         self.performance_metrics = {
             "ttft": [],
+            "tpot": [],
             "latency": [],
             "itl": [],
             "prompt_len": [],
@@ -74,6 +75,8 @@ class ContextWorkloadGenerator(WorkloadGenerator):
                 if not response.success:
                     raise ValueError(f"Request failed with error: {response.error}")
                 self.performance_metrics["ttft"].append(response.ttft)
+                if response.tpot is not None:
+                    self.performance_metrics["tpot"].append(response.tpot)
                 self.performance_metrics["itl"].extend(response.itl)
                 self.performance_metrics["latency"].append(response.latency)
                 self.performance_metrics["prompt_len"].append(response.prompt_len)
