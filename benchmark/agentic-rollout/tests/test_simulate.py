@@ -271,6 +271,38 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Streaming sessions are disabled", manifest["error"])
             self.assertIn("HTTP 400", manifest["error"])
 
+    async def test_timeout_records_are_counted_by_explorer(self):
+        """A timeout without a message must still count as a recording error."""
+        from unittest.mock import patch
+
+        import explore
+
+        post = bench.aiohttp.ClientSession.post
+
+        def timeout_on_close(client, url, **kwargs):
+            if url.endswith("/close_session"):
+                raise TimeoutError
+            return post(client, url, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(bench.aiohttp.ClientSession, "get", side_effect=TimeoutError),
+            patch.object(bench.aiohttp.ClientSession, "post", timeout_on_close),
+        ):
+            path = Path(tmp) / "run"
+            args = self.args(path, "ordinary", ["--conversations", "1", "--turns", "1"])
+            with self.assertRaises(builtins.ExceptionGroup):
+                await bench.run(args, Tokenizer())
+            scrapes = explore.read_rows(path / "metrics.jsonl")
+            self.assertTrue(scrapes)
+            self.assertEqual(
+                explore.load_run(path)["summary"]["errors"], len(scrapes) + 1
+            )
+            self.assertIn("TimeoutError", scrapes[0]["error"])
+            close = explore.read_rows(path / "sessions.jsonl")[-1]
+            self.assertEqual(close["event"], "close")
+            self.assertIn("TimeoutError", close["error"])
+
     async def test_timeout_is_failure(self):
         # A timeout while entering the request must not become a successful sample.
         from unittest.mock import AsyncMock, patch
