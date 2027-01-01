@@ -498,6 +498,7 @@ class QuarkConfig(QuantizationConfig):
             return None
 
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
         matched_config = self._find_matched_config(prefix, layer)
 
@@ -525,7 +526,10 @@ class QuarkConfig(QuantizationConfig):
             if isinstance(layer, FusedMoE):
                 return Fp8MoEMethod(block_fp8_config)
 
-        if isinstance(layer, LinearBase):
+        if isinstance(layer, (LinearBase, ParallelLMHead)):
+            # ParallelLMHead subclasses VocabParallelEmbedding; an untied,
+            # quantized lm_head stores packed weights like a linear layer, and
+            # VocabParallelEmbedding.weight_loader already shards packed params.
             scheme = self.get_linear_scheme(layer=layer, layer_name=prefix)
             layer.scheme = scheme
             self._online_quantized_layers.add(prefix)

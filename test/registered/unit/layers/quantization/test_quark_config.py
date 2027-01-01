@@ -111,6 +111,63 @@ class TestMixedPrecisionLayerConfig(CustomTestCase):
         self.assertFalse(quark_config.can_fuse_shared_expert())
 
 
+class TestParallelLMHeadDispatch(CustomTestCase):
+    """An untied, quantized lm_head is a ParallelLMHead (a VocabParallelEmbedding,
+    not a LinearBase), yet it stores packed weights like a linear layer and its
+    weight loader already shards packed parameters. Quark must resolve the linear
+    scheme for it instead of leaving it unquantized."""
+
+    def _config(self, exclude=()):
+        return QuarkConfig(
+            quant_config={
+                "quant_method": "quark",
+                "global_quant_config": {
+                    "weight": {
+                        "dtype": "int4",
+                        "qscheme": "per_group",
+                        "group_size": 128,
+                        "symmetric": True,
+                        "is_dynamic": False,
+                    },
+                    "input_tensors": None,
+                    "output_tensors": None,
+                    "bias": None,
+                },
+                "layer_quant_config": {},
+                "layer_type_quant_config": {},
+                "exclude": list(exclude),
+                "packed_modules_mapping": {},
+            },
+            hf_config=SimpleNamespace(num_hidden_layers=1),
+        )
+
+    def test_untied_lm_head_resolves_linear_scheme(self):
+        from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
+        from sglang.srt.layers.quantization.quark.schemes import QuarkW4A16Int4
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+        config = self._config()
+        layer = ParallelLMHead(256, 128, enable_tp=False)
+        with patch.object(quark_config_mod, "is_hip", return_value=True):
+            method = config.get_quant_method(layer, "lm_head")
+
+        self.assertIsInstance(method, QuarkLinearMethod)
+        self.assertIsInstance(layer.scheme, QuarkW4A16Int4)
+        self.assertIn("lm_head", config._online_quantized_layers)
+
+    def test_excluded_lm_head_stays_unquantized(self):
+        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+        config = self._config(exclude=["lm_head"])
+        layer = ParallelLMHead(256, 128, enable_tp=False)
+        with patch.object(quark_config_mod, "is_hip", return_value=True):
+            method = config.get_quant_method(layer, "lm_head")
+
+        self.assertIsNone(method)
+        self.assertIsNone(layer.scheme)
+        self.assertNotIn("lm_head", config._online_quantized_layers)
+
+
 class TestFusedExpertConfig(CustomTestCase):
     """Per-expert-only entries must not leave a FusedMoE on the global scheme."""
 
