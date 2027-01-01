@@ -1296,6 +1296,38 @@ class IpcA2AMultiState:
                 )
                 copy_head_groups(src_g, dst_g)
 
+        # Allocate output buffers before publishing events to group streams;
+        # later work on main can free in-flight temporaries the allocator reuses.
+        into = (
+            attend_into is not None
+            and not squeeze
+            and not any(plan.replicated)
+            and all(
+                attend_into(*(slots.slot(pool, r, g, part) for part in range(3)), None)
+                for g in range(1 if plan.is_uniform else groups)
+            )
+        )
+        my_out_rows = plan.out_rows_for(r)
+        if into:
+            # zero-copy output: every row of every head, this rank's rows returned
+            full = torch.empty(
+                batch,
+                plan.total_shard_rows(),
+                plan.heads[0],
+                head_dim,
+                dtype=q.dtype,
+                device=q.device,
+            )
+            merged = full[:, my_shard_row[0] : my_shard_row[0] + s_local]
+        else:
+            merged = torch.empty(
+                batch,
+                my_out_rows,
+                plan.heads[0],
+                head_dim,
+                dtype=q.dtype,
+                device=q.device,
+            )
         ready = main.record_event()
         # my own rows of every group, here and in one pass per part: a same-device
         # copy runs on the SMs, so on the copy stream it would wait out the
@@ -1383,36 +1415,6 @@ class IpcA2AMultiState:
         # Head block b = p * groups + g of the output is group g of rank p's
         # heads. Each group stream writes its blocks as soon as they exist, so
         # the merge overlaps the groups still attending instead of trailing them.
-        # zero-copy output: every row of every head, this rank's rows returned
-        into = (
-            attend_into is not None
-            and not squeeze
-            and not any(plan.replicated)
-            and all(
-                attend_into(*(slots.slot(pool, r, g, part) for part in range(3)), None)
-                for g in range(1 if plan.is_uniform else groups)
-            )
-        )
-        my_out_rows = plan.out_rows_for(r)
-        if into:
-            full = torch.empty(
-                batch,
-                plan.total_shard_rows(),
-                plan.heads[0],
-                head_dim,
-                dtype=q.dtype,
-                device=q.device,
-            )
-            merged = full[:, my_shard_row[0] : my_shard_row[0] + s_local]
-        else:
-            merged = torch.empty(
-                batch,
-                my_out_rows,
-                plan.heads[0],
-                head_dim,
-                dtype=q.dtype,
-                device=q.device,
-            )
         merged_ptr = merged.data_ptr()
         merged_row = plan.heads[0] * head_bytes
         shard_out, rep_out = plan.out_shard_row, plan.out_replicated_row

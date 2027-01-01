@@ -79,13 +79,9 @@ def _topology(vendor: str, command: list[str]) -> dict:
 def _compiler_version(home, binary, flag, start, end):
     path = os.path.join(home, "bin", binary)
     try:
-        output = (
-            subprocess.check_output(f'"{path}" {flag}', shell=True)
-            .decode("utf-8")
-            .strip()
-        )
+        output = subprocess.check_output([path, flag]).decode("utf-8").strip()
         version = output[output.rfind(start) : output.rfind(end)].strip()
-    except subprocess.SubprocessError:
+    except (subprocess.SubprocessError, OSError):
         version = "Not Available"
     return {binary.upper(): version}
 
@@ -138,7 +134,7 @@ class BaseEnv:
                 if "Hypervisor vendor:" in line:
                     return {"Hypervisor vendor:": line.split(":")[1].strip()}
             return {}
-        except:
+        except Exception:
             return {}
 
     def get_ulimit_soft(self) -> dict:

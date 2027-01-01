@@ -197,8 +197,12 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             s.req_to_token_pool.req_index_to_mamba_index_mapping = torch.tensor(
                 [7], dtype=torch.int32, device=_DEV
             )
-            kv_args = s.disagg_prefill_bootstrap_queue.kv_manager.kv_args
-            kv_args.state_types, kv_args.state_sub_pools = [stype], [None]
+            s.disagg_prefill_bootstrap_queue.kv_manager.kv_args = NS(
+                state_types=[stype],
+                state_sub_pools=[None],
+                state_page_scopes=[None],
+                state_page_sub_pools=[None],
+            )
             sender = Mock(supports_host_tensor_indices=host)
             sender.kv_mgr = NS(kv_shard_size=1, enable_all_cp_ranks_for_transfer=False)
             r = Mock(

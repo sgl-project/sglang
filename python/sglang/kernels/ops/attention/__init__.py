@@ -28,6 +28,7 @@ _TRITON_KERNELS = [
     ("extend_attention", "build_unified_kv_indices"),
     ("prefill_attention", "context_attention_fwd"),
     ("merge_state", "merge_state_triton"),
+    ("merge_state", "merge_attn_banks"),
     ("suffix_attention_merge", "merge_suffix_attention_in_place"),
     ("metadata", "get_num_kv_splits_triton"),
     ("metadata", "prepare_swa_spec_page_table_triton"),
@@ -64,6 +65,7 @@ _TRITON_KERNELS = [
     ("aiter_unified_page_table", "scatter_req_to_token_to_page_table_kernel"),
     ("fused_qk_rope_reshape_and_cache", "fused_qk_rope_reshape_and_cache"),
     ("mla_qk_prep", "concat_and_cast_mha_k_triton"),
+    ("mla_fp8_cast", "mla_cast_fp8"),
     ("beam_shared_context", "shared_context_attention"),
     ("beam_shared_context_split_kv", "shared_context_attention_split_kv"),
     ("beam_shared_context_variable_width", "shared_context_attention_variable_width"),
@@ -531,6 +533,12 @@ register_op(
     frozenset({CapabilityRequirement.MLU}),
     module="topk_page_table_mlu",
 )
+register_op(
+    "attention.remap_dsa_seed_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
@@ -633,6 +641,20 @@ register_op(
     KernelBackend.TRITON,
     spec.HIP_ONLY,
     module="dsa.fp4_index_hip",
+)
+# GLM LoopLM few-row sparse MLA decode over one or two KV banks: the Triton split-K serves
+# every case; the fused CUDA kernels serve an fp8 KV cache on SM100 / SM103.
+register_op(
+    "attention.glm_loop_sparse_mla_decode",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.attention.glm_loop_sparse_decode:sparse_mla_decode",
+)
+register_op(
+    "attention.glm_loop_sparse_mla_decode",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103,
+    target="sglang.kernels.ops.attention.glm_loop_fp8_sparse_decode:sparse_mla_decode_fp8",
 )
 for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
