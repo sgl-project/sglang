@@ -3395,6 +3395,9 @@ def test_full_load_back_does_not_pin_restored_ancestor_aux(
             timing_enabled=False,
         )
     ]
+    cache.cache_controller.pop_load_ack = lambda: (
+        cache.cache_controller.ack_load_queue.pop(0)
+    )
     cache.loading_check(finish_count=1)
     event.synchronize.assert_called_once_with()
     core.sanity_check(active, [])

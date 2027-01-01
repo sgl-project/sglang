@@ -44,6 +44,7 @@ from sglang.srt.arg_groups.kv_shard_hook import (
     KV_SHARD_NATIVE_STORAGE_BACKENDS,
     check_kv_shard_storage,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -55,7 +56,11 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
     plan_unified_kv,
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
-from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.l2_transfer import (
+    L2Transfer,
+    L2TransferEngine,
+    make_timing_event_pair,
+)
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
@@ -86,18 +91,93 @@ def storage_model_name(
     return "-".join(part for part in parts if part)
 
 
+# Arbitrary; how long a forward waits for a queued layer before saying so.
+_QUEUED_LAYER_WARN_SECONDS = 30.0
+
+
 class LayerLoadingEvent:
-    def __init__(self, num_layers: int):
+    def __init__(self, num_layers: int, async_enqueue: bool = False):
         self._num_layers = num_layers
         self.load_events = [device_module.Event() for _ in range(num_layers)]
         self.start_event = device_module.Event()  # start event on controller stream
+        # Async load enqueue records a layer's event after the forward may ask
+        # for it, and waiting on a device event not recorded yet is a no-op:
+        # these flags make the consumer wait for the record first.
+        self._recorded = (
+            [threading.Event() for _ in range(num_layers)] if async_enqueue else None
+        )
+        # Cleared while this slot's burst is queued: until it is submitted,
+        # finish_event is still the previous rotation's.
+        self._enqueue_done = threading.Event() if async_enqueue else None
+        if self._enqueue_done is not None:
+            self._enqueue_done.set()
+        # Set when this burst's enqueue failed. Its layers are released so no
+        # consumer hangs, but the KV they stand for was never copied, so every
+        # consumer raises on it instead of reading those rows.
+        self._failure: Optional[BaseException] = None
+
+    def fail(self, exc: BaseException):
+        """Mark this burst's KV invalid. Call before releasing its waiters."""
+        self._failure = exc
+
+    def raise_if_failed(self):
+        """Stop a consumer that is about to read this burst's rows."""
+        if self._failure is not None:
+            raise RuntimeError(
+                "HiCache load-back burst failed to enqueue; the KV it should "
+                "have restored was never copied and must not be read."
+            ) from self._failure
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
         self.load_events[layer_index].record()
+        if self._recorded is not None:
+            self._recorded[layer_index].set()
 
     def wait(self, layer_index: int):
+        if self._recorded is not None:
+            recorded = self._recorded[layer_index]
+            while not recorded.wait(_QUEUED_LAYER_WARN_SECONDS):
+                logger.error(
+                    "HiCache async load enqueue: layer %d is still not submitted "
+                    "after %.0fs; the forward is blocked on it.",
+                    layer_index,
+                    _QUEUED_LAYER_WARN_SECONDS,
+                )
+        # The forward asks for this layer's KV next: a failed burst must stop
+        # it here, on its own thread, before the read. Raising kills the worker
+        # the way the inline path does when the submission raises.
+        self.raise_if_failed()
         device_module.current_stream().wait_event(self.load_events[layer_index])
+
+    def release_waiters(self):
+        """Wake every wait() without a device call: the device events stay
+        unrecorded, and a wait_event on an unrecorded event is a no-op."""
+        if self._recorded is not None:
+            for recorded in self._recorded:
+                recorded.set()
+
+    def rearm(self):
+        self._failure = None
+        if self._recorded is None:
+            return
+        for recorded in self._recorded:
+            recorded.clear()
+        self._enqueue_done.clear()
+
+    def is_enqueue_done(self) -> bool:
+        return self._enqueue_done is None or self._enqueue_done.is_set()
+
+    def wait_enqueue_done(self):
+        """Wait until the slot's burst is submitted. A failed burst counts as
+        submitted: a producer reusing the slot rearms it, while a consumer
+        binding its events calls raise_if_failed() before reading them."""
+        if self._enqueue_done is not None:
+            self._enqueue_done.wait()
+
+    def mark_enqueue_done(self):
+        if self._enqueue_done is not None:
+            self._enqueue_done.set()
 
     @property
     def finish_event(self):
@@ -105,19 +185,26 @@ class LayerLoadingEvent:
 
 
 class LayerDoneCounter:
-    def __init__(self, num_layers: int):
+    def __init__(self, num_layers: int, async_enqueue: bool = False):
         self.num_layers = num_layers
         # extra producer and consumer counters for overlap mode
         self.num_counters = 3
-        self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
+        self.events = [
+            LayerLoadingEvent(num_layers, async_enqueue=async_enqueue)
+            for _ in range(self.num_counters)
+        ]
         self.producer_index = -1
         self.consumer_index = -1
 
     def update_producer(self):
         self.producer_index = (self.producer_index + 1) % self.num_counters
-        assert self.events[self.producer_index].finish_event.query(), (
+        producer_event = self.events[self.producer_index]
+        # Backpressure: the slot's previous burst may still be queued.
+        producer_event.wait_enqueue_done()
+        assert producer_event.finish_event.query(), (
             "Producer finish event should be ready before being reused."
         )
+        producer_event.rearm()
         return self.producer_index
 
     def set_consumer(self, index: int):
@@ -220,6 +307,22 @@ class HiCacheAck(NamedTuple):
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
     num_bytes: int = 0
+    # Set when the burst failed on the loader thread: the KV its nodes hold is
+    # invalid, and pop_load_ack raises instead of handing the ack out. A burst
+    # that never reached the device carries _CompletedEventStub in the events.
+    error: Optional[BaseException] = None
+
+
+class _CompletedEventStub:
+    """Stands in for a device event on an ack whose burst never reached the
+    device: complete to query() and a no-op to synchronize(), without any
+    device call."""
+
+    def query(self) -> bool:
+        return True
+
+    def synchronize(self) -> None:
+        return None
 
 
 @dataclass
@@ -458,7 +561,10 @@ class HiCacheController:
 
         self.device = self.mem_pool_device.device
         self.transfer_layer_id_max = self.mem_pool_device.layer_num
-        self.layer_done_counter = LayerDoneCounter(self.transfer_layer_id_max)
+        self.async_load_enqueue = self._resolve_async_load_enqueue()
+        self.layer_done_counter = LayerDoneCounter(
+            self.transfer_layer_id_max, async_enqueue=self.async_load_enqueue
+        )
         self.mem_pool_device.register_layer_transfer_counter(self.layer_done_counter)
 
         if write_policy not in [
@@ -482,6 +588,7 @@ class HiCacheController:
         self.l2_transfer_engine = L2TransferEngine(io_backend)
         if io_backend == "direct_kernel":
             mem_pool_host.prepare_io_backend(io_backend)
+        self._init_load_enqueue_thread()
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -1306,10 +1413,256 @@ class HiCacheController:
         )
         return plan
 
+    def _resolve_async_load_enqueue(self) -> bool:
+        if not envs.SGLANG_ENABLE_HICACHE_ASYNC_LOAD_ENQUEUE.get():
+            return False
+        if self.kv_storage is not None:
+            # A unified pool records each submitted load on the stream its page
+            # moves run on; a load submitted from another thread would race them.
+            logger.warning(
+                "SGLANG_ENABLE_HICACHE_ASYNC_LOAD_ENQUEUE is ignored with "
+                "--enable-unified-memory; load-back is enqueued inline."
+            )
+            return False
+        return True
+
+    def _init_load_enqueue_thread(self) -> None:
+        # Covers ack_load_queue appends together with _queued_load_bursts.
+        self._load_ack_lock = threading.Lock()
+        # Signals each ack append to a pop_load_ack waiting for the loader.
+        self._load_ack_appended = threading.Condition(self._load_ack_lock)
+        # Bursts handed to the loader thread whose ack is not appended yet.
+        self._queued_load_bursts = 0
+        self.load_enqueue_stop_event = threading.Event()
+        self.load_enqueue_queue: Optional[Queue] = None
+        self.load_enqueue_thread: Optional[threading.Thread] = None
+        # Last loader-thread failure; the KV of that burst's nodes is stale.
+        self.load_enqueue_error: Optional[BaseException] = None
+        logger.info(
+            "HiCache async load enqueue: %s (%s)",
+            "enabled" if self.async_load_enqueue else "disabled",
+            type(self).__name__,
+        )
+        if not self.async_load_enqueue:
+            return
+        # The loader submits on the engine's host-to-device stream beside the
+        # scheduler thread: its submissions have to be serialized from here on.
+        self.l2_transfer_engine.expect_concurrent_host_to_device_submitters()
+        # A new thread starts on device 0, not on this rank's device.
+        self.load_enqueue_device_index = device_module.current_device()
+        self.load_enqueue_queue = Queue()
+        self.load_enqueue_thread = threading.Thread(
+            target=self._load_enqueue_thread_func,
+            name="hicache-load-enqueue",
+            daemon=True,
+        )
+        self.load_enqueue_thread.start()
+
+    def _load_enqueue_thread_func(self) -> None:
+        # Single consumer: the H2D stream, the producer rotation and the ack
+        # queue are all FIFO.
+        device_module.set_device(self.load_enqueue_device_index)
+        while (
+            not self.load_enqueue_stop_event.is_set()
+            or not self.load_enqueue_queue.empty()
+        ):
+            try:
+                job = self.load_enqueue_queue.get(block=True, timeout=1)
+            except Empty:
+                continue
+            if job is None:
+                self.load_enqueue_queue.task_done()
+                continue
+            op, producer_event, fence_event = job
+            ack = None
+            try:
+                ack = self._enqueue_load_burst_on_loader(
+                    op=op, producer_event=producer_event, fence_event=fence_event
+                )
+            except Exception as e:
+                try:
+                    ack = self._abort_load_burst(
+                        op=op, producer_event=producer_event, exc=e
+                    )
+                except Exception as abort_exc:
+                    ack = self._poison_load_burst(
+                        op=op, producer_event=producer_event, exc=abort_exc
+                    )
+            finally:
+                if ack is None:
+                    # Unwinding on something the excepts above do not take,
+                    # a BaseException. Publish the burst anyway: without an
+                    # ack, this queue's join() and pop_load_ack would wait on
+                    # a loader that is gone.
+                    ack = self._poison_load_burst(
+                        op=op,
+                        producer_event=producer_event,
+                        exc=RuntimeError(
+                            "HiCache load-enqueue thread is unwinding; the "
+                            "burst it held was not submitted."
+                        ),
+                    )
+                with self._load_ack_appended:
+                    self.ack_load_queue.append(ack)
+                    self._queued_load_bursts -= 1
+                    self._load_ack_appended.notify_all()
+                # After the ack: a slot that reads as enqueued has its ack queued.
+                producer_event.mark_enqueue_done()
+                self.load_enqueue_queue.task_done()
+
+    def _enqueue_load_burst_on_loader(
+        self, *, op: CacheOperation, producer_event: LayerLoadingEvent, fence_event
+    ) -> HiCacheAck:
+        engine = self.l2_transfer_engine
+        with device_module.stream(engine.index_stream):
+            # op.device_indices is written on the scheduler's stream; a host
+            # read of it must be ordered behind start_event.
+            producer_event.start_event.wait(engine.index_stream)
+            host_indices, device_indices, pool_transfers = self._move_op_indices(op)
+        if fence_event is not None:
+            fence_event.wait(engine.host_to_device_stream)
+        return self._submit_load_burst(
+            op=op,
+            producer_event=producer_event,
+            host_indices=host_indices,
+            device_indices=device_indices,
+            pool_transfers=pool_transfers,
+        )
+
+    def _abort_load_burst(
+        self, *, op: CacheOperation, producer_event: LayerLoadingEvent, exc: Exception
+    ) -> HiCacheAck:
+        # Mark the burst failed before anything is released: a consumer that
+        # wakes on a layer of it raises instead of reading rows this burst
+        # never copied. Completing the layers and publishing an ack anyway
+        # keeps a consumer that does not wait through LayerLoadingEvent, and
+        # the in-order ack reaping, from hanging; the ack carries the error so
+        # pop_load_ack raises before the nodes read as loaded.
+        producer_event.fail(exc)
+        self.load_enqueue_error = exc
+        logger.error(
+            "HiCache async load enqueue failed for node_ids=%s; the KV of these "
+            "nodes is NOT valid. Releasing its %d layer events and its ack.",
+            op.node_ids,
+            self.transfer_layer_id_max,
+            exc_info=exc,
+        )
+        start_event, finish_event, timing_enabled = make_timing_event_pair()
+        with device_module.stream(self.l2_transfer_engine.host_to_device_stream):
+            # On the H2D stream, behind the layers that were submitted.
+            for layer_id in range(self.transfer_layer_id_max):
+                producer_event.complete(layer_id)
+            start_event.record()
+            finish_event.record()
+        return HiCacheAck(
+            start_event=start_event,
+            finish_event=finish_event,
+            node_ids=op.node_ids,
+            num_tokens=0,
+            timing_enabled=timing_enabled,
+            error=exc,
+        )
+
+    def _poison_load_burst(
+        self, *, op: CacheOperation, producer_event: LayerLoadingEvent, exc: Exception
+    ) -> HiCacheAck:
+        """_abort_load_burst needs the device to accept one more round of
+        event records; when even that fails, release the burst from the CPU
+        alone. Waiters wake on their CPU flags and raise on the burst's
+        failure; the stub ack reads as complete, so it is reaped promptly and
+        pop_load_ack raises on it before loading_check can mark the nodes
+        loaded. No device call here, so this cannot fail again."""
+        producer_event.fail(exc)
+        self.load_enqueue_error = exc
+        logger.error(
+            "HiCache async load abort failed for node_ids=%s; releasing the "
+            "burst CPU-side. The KV of these nodes is NOT valid.",
+            op.node_ids,
+            exc_info=exc,
+        )
+        producer_event.release_waiters()
+        stub = _CompletedEventStub()
+        return HiCacheAck(
+            start_event=stub,
+            finish_event=stub,
+            node_ids=op.node_ids,
+            num_tokens=0,
+            timing_enabled=False,
+            error=exc,
+        )
+
+    def _drain_load_enqueue(self) -> None:
+        if self.load_enqueue_queue is not None:
+            self.load_enqueue_queue.join()
+
+    def stop_load_enqueue_thread(self) -> None:
+        """Finish the queued bursts, stop the loader thread and enqueue inline
+        from now on."""
+        if self.load_enqueue_thread is None:
+            return
+        self.load_enqueue_stop_event.set()
+        # Wakes the loader from its blocking get().
+        self.load_enqueue_queue.put(None)
+        self.load_enqueue_thread.join()
+        self.load_enqueue_thread = None
+        self.load_enqueue_queue = None
+
+    @staticmethod
+    def _no_load_ack_error() -> RuntimeError:
+        return RuntimeError(
+            "HiCache pop_load_ack: no load ack is published or queued on this "
+            "rank; the agreed finish count is ahead of this rank's bursts."
+        )
+
+    def pop_load_ack(self) -> HiCacheAck:
+        """Pop the next load ack to reap. The reaped count is agreed across
+        ranks before any rank pops, but this rank's loader thread may not have
+        appended the matching ack yet: wait for it. Raises when that burst
+        failed, before loading_check can mark its nodes loaded: their KV is
+        invalid and must not serve a later hit."""
+        if self.load_enqueue_thread is None:
+            # No loader thread: start_loading appended the ack on this thread,
+            # so an agreed count is already published here. Nothing else
+            # touches the queue, so take neither the lock nor the wait.
+            if not self.ack_load_queue:
+                raise self._no_load_ack_error()
+            ack = self.ack_load_queue.pop(0)
+        else:
+            with self._load_ack_appended:
+                while not self.ack_load_queue:
+                    if self._queued_load_bursts == 0:
+                        raise self._no_load_ack_error()
+                    if not self._load_ack_appended.wait(_QUEUED_LAYER_WARN_SECONDS):
+                        logger.error(
+                            "HiCache load ack is still not appended after %.0fs; "
+                            "the loader thread may be stuck.",
+                            _QUEUED_LAYER_WARN_SECONDS,
+                        )
+                ack = self.ack_load_queue.pop(0)
+        if ack.error is not None:
+            raise RuntimeError(
+                f"HiCache load-back burst for node_ids={ack.node_ids} failed "
+                "on the loader thread; the KV it restored is invalid and "
+                "must not be served."
+            ) from ack.error
+        return ack
+
+    def num_unreaped_load_bursts(self) -> int:
+        """Load bursts started and not yet popped from ack_load_queue; counts
+        only scheduler-thread actions, so every rank agrees on it."""
+        if self.load_enqueue_thread is None:
+            # No loader thread: both fields change on the caller's thread only.
+            return len(self.ack_load_queue) + self._queued_load_bursts
+        with self._load_ack_lock:
+            return len(self.ack_load_queue) + self._queued_load_bursts
+
     def reset(self):
         # Reuse detach's queue wakeups and bounded joins, and fail if any
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
+
+        # A burst still on the loader thread would append its ack after the clear.
+        self._drain_load_enqueue()
 
         self.write_queue.clear()
         self.load_queue.clear()
@@ -1501,9 +1854,14 @@ class HiCacheController:
 
         producer_id = self.layer_done_counter.update_producer()
         op = CacheOperation.merge_ops(self.load_queue)
+        producer_event = self.layer_done_counter.events[producer_id]
+        if self.load_enqueue_queue is not None:
+            self.load_queue.clear()
+            self._hand_load_burst_to_loader(op=op, producer_event=producer_event)
+            return producer_id
+
         host_indices, device_indices, pool_transfers = self._move_op_indices(op)
         self.load_queue.clear()
-        producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
 
         if self.load_fence_stream is not None:
@@ -1514,6 +1872,42 @@ class HiCacheController:
                 self.load_fence_stream
             )
 
+        self.ack_load_queue.append(
+            self._submit_load_burst(
+                op=op,
+                producer_event=producer_event,
+                host_indices=host_indices,
+                device_indices=device_indices,
+                pool_transfers=pool_transfers,
+            )
+        )
+        # Only armed when the loader thread was stopped after it had started.
+        producer_event.mark_enqueue_done()
+        return producer_id
+
+    def _hand_load_burst_to_loader(
+        self, *, op: CacheOperation, producer_event: LayerLoadingEvent
+    ) -> None:
+        # Both events capture a point of the scheduler thread's streams, so
+        # they are recorded here and only waited on by the loader thread.
+        producer_event.start_event.record()
+        fence_event = None
+        if self.load_fence_stream is not None:
+            fence_event = device_module.Event()
+            fence_event.record(self.load_fence_stream)
+        with self._load_ack_lock:
+            self._queued_load_bursts += 1
+        self.load_enqueue_queue.put((op, producer_event, fence_event))
+
+    def _submit_load_burst(
+        self,
+        *,
+        op: CacheOperation,
+        producer_event: LayerLoadingEvent,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        pool_transfers: Optional[List[PoolTransfer]],
+    ) -> HiCacheAck:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
@@ -1531,18 +1925,15 @@ class HiCacheController:
             # The submitted copy now orders moves of the rows it loads into.
             self.kv_storage.end_load_reservations()
 
-        self.ack_load_queue.append(
-            HiCacheAck(
-                start_event=completion.start_event,
-                finish_event=completion.finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
+        return HiCacheAck(
+            start_event=completion.start_event,
+            finish_event=completion.finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            timing_enabled=completion.timing_enabled,
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
         )
-        return producer_id
 
     def evict_host(self, host_indices: torch.Tensor, backup_only: bool = True) -> int:
         if not backup_only:

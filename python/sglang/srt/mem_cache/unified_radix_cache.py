@@ -839,6 +839,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # If a worker cannot stop, retain the buffers instead of freeing them.
         if self.cache_controller is not None:
             self.cache_controller._stop_storage_threads()
+            # A burst still queued on the loader thread reads the pinned host
+            # buffers: finish it and stop the loader before they are destroyed.
+            self.cache_controller.stop_load_enqueue_thread()
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -847,6 +850,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 finish_event.synchronize()
             for event in self._backup_copy_events:
                 event.synchronize()
+            if self.cache_controller is not None:
+                # Un-reaped load-back copies read the host buffers too.
+                for ack in self.cache_controller.ack_load_queue:
+                    ack.finish_event.synchronize()
             self.host_pool_group.destroy()
 
     @rank_consensus(
@@ -5965,7 +5972,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._mamba_host_only_checkpoint():
             self.components[ComponentType.MAMBA].reap_parked_slots()
         while finish_count > 0:
-            ack = cc.ack_load_queue.pop(0)
+            ack = cc.pop_load_ack()
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
                 if (
@@ -6397,15 +6404,22 @@ class UnifiedRadixCache(BasePrefixCache):
         if consumer_index < 0 or self.cache_controller is None:
             return True
 
-        finish_event = self.cache_controller.layer_done_counter.events[
-            consumer_index
-        ].finish_event
-        return finish_event.query()
+        event = self.cache_controller.layer_done_counter.events[consumer_index]
+        # A burst still queued for enqueue has not recorded finish_event yet.
+        if not event.is_enqueue_done():
+            return False
+        # Readiness alone releases a consumer that never waits per layer: a
+        # decode batch carries no consumer index, so the PD local restore
+        # takes its go-ahead from here, and a failed burst must raise here.
+        # The loader fails a burst before marking it enqueued, so checked
+        # behind the gate above the failure cannot land between the reads.
+        event.raise_if_failed()
+        return event.finish_event.query()
 
     def has_free_load_back_slot(self) -> bool:
         """Acks are reaped in lockstep, so every rank agrees on this."""
         cc = self.cache_controller
-        return len(cc.ack_load_queue) < cc.layer_done_counter.num_counters
+        return cc.num_unreaped_load_bursts() < cc.layer_done_counter.num_counters
 
     # ---- Query / Inspection APIs ----
     # These APIs exist for compatibility with other RadixTree implementations.
