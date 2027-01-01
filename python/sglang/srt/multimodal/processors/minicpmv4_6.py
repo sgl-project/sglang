@@ -28,11 +28,9 @@ from PIL import Image
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minicpmv import MiniCPMV4_6ForConditionalGeneration
-from sglang.srt.multimodal.cache import (
-    CONTENT_HASH_PREFIX,
-    resolve_multimodal_item_hash,
-)
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.cache import CONTENT_HASH_PREFIX
+from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identities
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
@@ -243,7 +241,9 @@ class MiniCPMV4_6ImageProcessor:
 
     def _normalize(self, t: torch.Tensor) -> torch.Tensor:
         t = t * self.rescale_factor
-        return (t - self.image_mean.to(t.dtype)) / self.image_std.to(t.dtype)
+        mean = self.image_mean.to(device=t.device, dtype=t.dtype)
+        std = self.image_std.to(device=t.device, dtype=t.dtype)
+        return (t - mean) / std
 
     def __call__(self, images: List) -> dict:
         return self.preprocess(images)
@@ -315,6 +315,7 @@ class MiniCPMV4_6MultimodalProcessor(BaseMultimodalProcessor):
     models = [MiniCPMV4_6ForConditionalGeneration]
     support_dynamic_frame_expansion = False
     gpu_image_decode = False
+    gpu_video_decode = False
     video_image_id = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
@@ -580,16 +581,34 @@ class MiniCPMV4_6MultimodalProcessor(BaseMultimodalProcessor):
                 f"[minicpmv4_6] {modality} pad run / feature count mismatch: "
                 f"{len(runs)} runs vs {len(patches)} patches"
             )
-        return [
-            MultimodalDataItem(
-                feature=[pv],
-                hash=resolve_multimodal_item_hash(feature=[pv], namespace=namespace),
-                offsets=[run],
-                model_specific_data={
-                    "tgt_size": [torch.tensor(ts, dtype=torch.int32)],
-                    "use_vit_merger": image_processor.use_vit_merger,
-                },
-                modality=modality,
+        items: List[MultimodalDataItem] = []
+        identity_specs = []
+        for run, (pv, ts, namespace) in zip(runs, patches):
+            metadata = {
+                "tgt_size": [torch.tensor(ts, dtype=torch.int32)],
+                "use_vit_merger": image_processor.use_vit_merger,
+            }
+            items.append(
+                MultimodalDataItem(
+                    feature=[pv],
+                    offsets=[run],
+                    model_specific_data=metadata,
+                    modality=modality,
+                )
             )
-            for run, (pv, ts, namespace) in zip(runs, patches)
-        ]
+            identity_specs.append(
+                {
+                    "feature": [pv],
+                    "modality": modality.name,
+                    "input_format": MultimodalInputFormat.NORMAL.name,
+                    "metadata": metadata,
+                    "namespace": namespace,
+                }
+            )
+        # hash each patch once in a batched pass; passing a 256-bit hash= into
+        # MultimodalDataItem triggers __post_init__ -> set_hash -> second scan
+        for item, identity in zip(
+            items, resolve_multimodal_item_identities(identity_specs)
+        ):
+            item.set_identity(identity)
+        return items

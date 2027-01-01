@@ -1,13 +1,13 @@
 """Shared fakes for the megakernel unit tests: one spec, one model, server arguments."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     MegakernelSpec,
     Numerics,
     NumericsKind,
@@ -58,8 +58,11 @@ def _build(model, hf_config, context):
 
 SPEC = MegakernelSpec(
     name="fake",
-    requires=Requirements(isas=frozenset({ISA}), tp_sizes=frozenset({4})),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    requires=Requirements(
+        device_targets=frozenset({ISA}),
+        tp_sizes=frozenset({4}),
+        server_args={"speculative_algorithm": frozenset()},
+    ),
     numerics=Numerics(kind=NumericsKind.BITWISE),
     max_rows=8,
     build=_build,
@@ -114,6 +117,14 @@ def batch(rows):
     return SimpleNamespace(batch_size=rows, input_ids=torch.zeros(rows))
 
 
+def use_cuda_binding(test):
+    from sglang.srt.kernel_plugins.nvidia import binding
+
+    test.enterContext(
+        patch.object(binding, "current_platform", SimpleNamespace(is_cuda=lambda: True))
+    )
+
+
 def server_args(**kw):
     """Arguments as the resolution step sees them, with the graph config resolved."""
     defaults = {
@@ -132,6 +143,18 @@ class FakeDFlashRuntime:
 
     bindings = frozenset({"block_size", "mask_token_id"})
     guards = {"block_size": 8, "selector_sampling": True, "tp_size": 4}
+    draft_graph_tail_hook = None
+
+    def __init__(self, binding, built):
+        self.binding, self.built = binding, built
+
+
+class FakeDSparkRuntime:
+    """A DSPARK runtime (dspark_runtime_binding.py) recording what it was built with."""
+
+    bindings = frozenset({"gamma", "draft_sampler"})
+    target_graph_runner = None
+    draft_graph_runner = None
 
     def __init__(self, binding, built):
         self.binding, self.built = binding, built

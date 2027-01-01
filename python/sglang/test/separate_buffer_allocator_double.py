@@ -29,7 +29,6 @@ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 _SEPARATE_BUFFER_METHODS = {
     "window_pool_names": SWATokenToKVPoolAllocator.window_pool_names,
     "target_window_pool": BaseTokenToKVPoolAllocator.target_window_pool,
-    "admit_preallocation": BaseTokenToKVPoolAllocator.admit_preallocation,
     "prealloc_ceiling_fits": BaseTokenToKVPoolAllocator.prealloc_ceiling_fits,
     "prealloc_fits": BaseTokenToKVPoolAllocator.prealloc_fits,
     "reclaim_for_prealloc": SWATokenToKVPoolAllocator.reclaim_for_prealloc,

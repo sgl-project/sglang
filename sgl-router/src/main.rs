@@ -6,7 +6,7 @@ use sgl_kv_indexer::{GrpcPrefixIndex, PrefixIndex, PrefixIndexConfig};
 use sgl_router::{
     config::{
         CachePrefixProvider, ChatRoutingKind, Cli, Config, DiscoveryBackend,
-        KvIndexerEndpointConfig, LogFormat, PolicyKind,
+        KvIndexerEndpointConfig, PolicyKind,
     },
     discovery::{spawn_discovery, ModelId},
     policies::{factory::build_registry as build_policy_registry, PolicyRegistry},
@@ -15,6 +15,7 @@ use sgl_router::{
     server::{
         app::build_router,
         app_context::{AppContext, ChatRouting},
+        mm_prefetch::MmPrefetcher,
         shutdown::drain_for_termination,
     },
     state::{
@@ -59,10 +60,25 @@ async fn main() -> Result<()> {
     // Resolve CLI configuration and set up startup logging.
     let cli = Cli::try_parse_rejecting_gateway_flags(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
-    let routing = cli.routing.chat_routing;
-    init_tracing(&cli.server.log_level, cli.server.log_format)?;
+    // Before the telemetry's export client, a TLS client, is built.
     #[cfg(feature = "fips")]
     install_fips_crypto_provider()?;
+    let telemetry = sgl_router::telemetry::Telemetry::init(
+        &cli.server.log_level,
+        cli.server.log_format,
+        &cli.server.trace_config(),
+    )?;
+    #[cfg(feature = "fips")]
+    tracing::info!("FIPS mode: aws-lc-rs FIPS module is the rustls crypto provider");
+    // Exported spans are flushed whether startup succeeded or failed.
+    let outcome = start(cli).await;
+    telemetry.shutdown().await;
+    outcome
+}
+
+/// Everything that runs after telemetry is installed.
+async fn start(cli: Cli) -> Result<()> {
+    let routing = cli.routing.chat_routing;
     let config = cli
         .into_config()
         .context("resolve configuration from CLI flags")?;
@@ -83,18 +99,24 @@ async fn main() -> Result<()> {
 
     // Build the policies that choose which workers receive each request.
     let (routing_policies, chat_routing, reorg_cleanup) = match routing {
-        ChatRoutingKind::Legacy => (
-            Arc::new(
-                build_policy_registry(
-                    &config,
-                    engine_state.tree(),
-                    engine_state.block_size_oracle(),
-                )
-                .context("build policy registry")?,
-            ),
-            ChatRouting::Legacy,
-            None,
-        ),
+        ChatRoutingKind::Legacy => {
+            tracing::warn!(
+                "--chat-routing legacy keeps the pre-bucket routing path, which a later \
+                 release removes; omit the flag to use the default routing"
+            );
+            (
+                Arc::new(
+                    build_policy_registry(
+                        &config,
+                        engine_state.tree(),
+                        engine_state.block_size_oracle(),
+                    )
+                    .context("build policy registry")?,
+                ),
+                ChatRouting::Legacy,
+                None,
+            )
+        }
         ChatRoutingKind::Reorg => {
             let (resolver, cleanup) = build_reorg_resolver(
                 &config.model,
@@ -189,32 +211,6 @@ async fn main() -> Result<()> {
     outcome.result
 }
 
-// Respect RUST_LOG and tolerate an already-installed subscriber.
-fn init_tracing(default_level: &str, format: LogFormat) -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
-    let install_result = match format {
-        LogFormat::Json => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .json()
-            .try_init(),
-        LogFormat::Text => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .try_init(),
-    };
-    if let Err(e) = install_result {
-        tracing::debug!(
-            default_level = %default_level,
-            ?format,
-            error = %e,
-            "tracing subscriber already installed; continuing"
-        );
-    }
-    Ok(())
-}
-
 /// Make aws-lc-rs's FIPS module the process-wide rustls provider before any TLS
 /// client is built (reqwest and kube take the installed default), and refuse to
 /// start unless the module runs in FIPS mode.
@@ -231,7 +227,6 @@ fn install_fips_crypto_provider() -> Result<()> {
         rustls::crypto::CryptoProvider::get_default().is_some_and(|provider| provider.fips()),
         "the installed rustls crypto provider is not FIPS-approved"
     );
-    tracing::info!("FIPS mode: aws-lc-rs FIPS module is the rustls crypto provider");
     Ok(())
 }
 
@@ -397,6 +392,19 @@ fn build_app_context(
         && external_kv_indexer_client.is_none())
     .then(|| RadixTreePrefixProvider::new(engine_state.tree(), Arc::clone(&block_size_oracle)));
     app_context.prefix_index = external_kv_indexer_client;
+    app_context.mm_prefetch = config
+        .proxy
+        .mm_prefetch
+        .enabled
+        .then(|| {
+            MmPrefetcher::new(
+                config.proxy.mm_prefetch.clone(),
+                Arc::clone(&app_context.metrics),
+            )
+        })
+        .transpose()
+        .context("build the image prefetch client")?
+        .map(Arc::new);
     app_context.radix_tree_prefix_provider = (config.model.policy == PolicyKind::CacheAware
         && config
             .model
@@ -730,16 +738,5 @@ mod tests {
             handle_further_signal(&mut expedite_tx, false),
             FurtherSignal::Ignored,
         );
-    }
-
-    #[test]
-    fn init_tracing_is_idempotent() {
-        let _ = init_tracing("info", LogFormat::Text);
-        let _ = init_tracing("info", LogFormat::Text);
-    }
-
-    #[test]
-    fn init_tracing_accepts_json_format() {
-        assert!(init_tracing("info", LogFormat::Json).is_ok());
     }
 }

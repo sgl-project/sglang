@@ -335,6 +335,9 @@ class WorkspaceLease(msgspec.Struct, frozen=True, kw_only=True):
             self._workspace.finalize()
         return self._workspace
 
+    def finalize(self) -> None:
+        self._get_finalized()
+
     @property
     def capacity(self) -> WorkspaceCapacity:
         return self._get_finalized().capacity

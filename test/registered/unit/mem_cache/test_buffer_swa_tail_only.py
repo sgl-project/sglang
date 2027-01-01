@@ -30,13 +30,14 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 SIDECAR = PoolName.DEEPSEEK_V4_C4_INDEXER_STATE
 
 
 def _pipeline(*, tail_only: bool, window: int = 2, swa_page_size: int = 2):
     cache = MagicMock()
+    cache.backup_skips_swa.return_value = False
     cache.page_size = 2
     cache.enable_storage = True
     cache.cache_controller.mem_pool_host.entry_map = {
