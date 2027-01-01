@@ -36,7 +36,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     sinusoidal_embedding_1d,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
-    clear_hip_moe_workspace,
+    clear_moe_workspace,
 )
 from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -338,7 +338,7 @@ def _release_denoising_workspaces(transformer) -> None:
         if SDMA_A2A.inited:
             SDMA_A2A._drain()
         SDMA_A2A._send_scratch = None
-    clear_hip_moe_workspace()
+    clear_moe_workspace()
     drop_a2a_staging_buffers()
 
 
