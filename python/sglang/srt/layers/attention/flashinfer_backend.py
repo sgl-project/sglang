@@ -23,6 +23,11 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Union
 import torch
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.attention.flashinfer_prefill_plan import (
+    SUPPORTED_FLASHINFER_VERSIONS,
+    supports_batch_prefill_plan,
+    write_batch_prefill_plan,
+)
 from sglang.kernels.ops.attention.kv_indices import spec_kv_index_token_blocks
 from sglang.kernels.ops.attention.utils import (
     assert_buffer_fits,
@@ -73,7 +78,11 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import (
+    get_device_core_count,
+    is_flashinfer_available,
+    next_power_of_2,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -89,6 +98,7 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
 
 
 if is_flashinfer_available():
+    import flashinfer
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
         BatchPrefillWithPagedKVCacheWrapper,
@@ -356,8 +366,51 @@ def fast_prefill_plan(
     self._plan_info = self._cached_module.plan(*args)
 
 
+def device_prefill_plan(
+    self,
+    qo_indptr: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim_qk: int,
+    page_size: int,
+    *,
+    max_rows_per_request: int,
+    window_left: int = -1,
+    **capture_kwargs,
+) -> None:
+    """``BatchPrefillWithPagedKVCacheWrapper.plan`` for the replay of a verify graph,
+    without reading a length on the host: one launch writes the tables plan() would
+    upload. The layout, the data types and the kernel are the captured ones, and
+    ``paged_kv_indices`` is packed straight into the wrapper's buffer."""
+    assert page_size == 1 and self.is_cuda_graph_enabled and self._backend == "fa2"
+    assert paged_kv_indices is self._paged_kv_indices_buf
+    assert len(paged_kv_last_page_len) == self._batch_size
+    assert capture_kwargs.get("custom_mask") is None
+    self._window_left = window_left
+    write_batch_prefill_plan(
+        plan_info=self._plan_info,
+        int_workspace=self._int_workspace_buffer,
+        qo_indptr=qo_indptr.to(torch.int32),
+        kv_indptr=paged_kv_indptr.to(torch.int32),
+        qo_indptr_out=self._qo_indptr_buf,
+        kv_indptr_out=self._paged_kv_indptr_buf,
+        max_rows_per_request=max_rows_per_request,
+        group_size=num_qo_heads // num_kv_heads,
+        num_kv_heads=num_kv_heads,
+        num_sm=get_device_core_count(self.device.index),
+        max_kv_len=len(self._paged_kv_indices_buf),
+        window_left=window_left,
+    )
+
+
 class FlashInferAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
+
+    # Set in __init__: DFLASH verify graphs replay from device lengths.
+    plans_verify_on_device = False
 
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
@@ -461,6 +514,22 @@ class FlashInferAttnBackend(AttentionBackend):
         else:
             self.num_wrappers = 1
             self.dispatch_reason = None
+
+        # A DFLASH verify graph replays from device lengths (device_prefill_plan), so
+        # the scheduler need not wait for the running step to learn them.
+        self.plans_verify_on_device = (
+            type(self) is FlashInferAttnBackend
+            and prefill_backend == "flashinfer"
+            and self.prefill_backend == "fa2"
+            and self.page_size == 1
+            and self.dispatch_reason in (None, WrapperDispatch.SLIDING_WINDOW)
+            and model_runner.spec_algorithm.is_dflash()
+            and not self.is_dllm_model
+            and flashinfer.__version__ in SUPPORTED_FLASHINFER_VERSIONS
+        )
+        self.needs_cpu_seq_lens = not self.plans_verify_on_device
+        if self.plans_verify_on_device:
+            logger.info("FlashInfer plans DFLASH verify graphs on the device.")
 
         # Qwen2/Qwen3 models require higher flashinfer workspace size
         if (
@@ -1037,6 +1106,47 @@ class FlashInferAttnBackend(AttentionBackend):
                 w.begin_forward = partial(fast_prefill_plan, w)
 
         if (
+            in_capture
+            and forward_mode.is_target_verify()
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and getattr(spec_info, "custom_mask", None) is None
+            and self.plans_verify_on_device
+        ):
+            wrappers = self.prefill_cuda_graph_metadata[bs]
+            if spec_info.ragged_verify_layout is None and all(
+                w._backend == "fa2"
+                and supports_batch_prefill_plan(
+                    w._plan_info,
+                    rows=spec_info.draft_token_num,
+                    group_size=w._num_qo_heads // w._num_kv_heads,
+                    num_kv_heads=w._num_kv_heads,
+                    num_sm=get_device_core_count(w.device.index),
+                )
+                for w in wrappers
+            ):
+                for w in wrappers:
+                    w.begin_forward = partial(device_prefill_plan, w)
+                # Compiles the planner before serving.
+                self.indices_updater_prefill.update(
+                    req_pool_indices[:bs],
+                    seq_lens[:bs],
+                    seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
+                    seq_lens_sum,
+                    prefix_lens=None,
+                    prefill_wrappers=wrappers,
+                    use_ragged=False,
+                    encoder_lens=None,
+                    spec_info=spec_info,
+                    plan=forward_batch.iteration_ids,
+                )
+            else:
+                # plan() reads the device lengths itself: slower, never wrong. Not
+                # fast_prefill_plan, the host has only the reserved lengths.
+                logger.warning(
+                    "Verify graphs of batch size %d keep FlashInfer's plan().", bs
+                )
+        elif (
             in_capture
             and forward_mode.is_target_verify()
             and spec_info is not None
@@ -2643,6 +2753,10 @@ class FlashInferIndicesUpdaterPrefill:
             assert isinstance(spec_info, SpecInput)
             # Every mode reads from its window read's first token on; a mask
             # it returns carries the window.
+            on_device = (
+                getattr(wrapper_paged.begin_forward, "func", None)
+                is device_prefill_plan
+            )
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
                     req_pool_indices=req_pool_indices,
@@ -2653,6 +2767,11 @@ class FlashInferIndicesUpdaterPrefill:
                     kind=read_kind,
                     window=window,
                     token_mapping=token_mapping,
+                    **(
+                        dict(kv_indices_buf=wrapper_paged._paged_kv_indices_buf)
+                        if on_device
+                        else {}
+                    ),
                 )
             )
             translated = token_mapping is not None
@@ -2719,6 +2838,8 @@ class FlashInferIndicesUpdaterPrefill:
         # host-known qo/kv layout from the caller. Assert rather than silently
         # fall back to plan()'s blocking D2H on the replay hot-path.
         paged_plan_kwargs = {}
+        if spec_info is not None and on_device:
+            paged_plan_kwargs["max_rows_per_request"] = spec_info.draft_token_num
         num_tokens_per_req = (
             spec_info.num_tokens_per_req if spec_info is not None else None
         )
