@@ -2,12 +2,15 @@
 at least 8,192 rows score and select in one fused kernel, without the fp32 logits.
 """
 
+import functools
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from sglang.kernels.ops.attention import qsa_prefill_fused_topk_hip
+from sglang.srt.layers.attention import qwen_sparse_attn_backend
 from sglang.srt.layers.attention.dsa import dsa_topk_backend
 from sglang.srt.layers.attention.qsa import qsa_indexer
 from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
@@ -213,6 +216,45 @@ def test_fused_prefill_topk_limits(monkeypatch, limit):
             qsa_indexer, "is_batch_invariant_mode_enabled", lambda: True
         )
     assert not qsa_indexer._use_fused_prefill_topk(*args)
+
+
+@pytest.mark.parametrize("opt_out", [False, True])
+def test_start_up_builds_the_fused_prefill_topk(monkeypatch, opt_out):
+    """The attention backend's start-up hook builds the fused top-k for the QSA sizes,
+    and nothing when the fused path is off."""
+    built = []
+    monkeypatch.setattr(
+        qsa_prefill_fused_topk_hip,
+        "precompile_qsa_prefill_fused_topk",
+        lambda *args: built.append(args),
+    )
+    monkeypatch.setattr(
+        qwen_sparse_attn_backend,
+        "precompile_qsa_mqa_prefill_relative",
+        lambda *args: None,
+    )
+    if opt_out:
+        monkeypatch.setenv("SGLANG_ROCM_QSA_FUSED_PREFILL_TOPK", "0")
+    indexer = SimpleNamespace(
+        index_n_heads=NUM_Q_HEADS,
+        index_head_dim=HEAD_DIM,
+        token_topk=TOKEN_TOPK,
+        compress_ratio=RATIO,
+        block_topk=BLOCK_TOPK,
+    )
+    indexer.precompile_fused_prefill_topk = functools.partial(
+        QSAIndexer.precompile_fused_prefill_topk, indexer
+    )
+    # An FP4 KV cache has no paged prefill to build.
+    backend = SimpleNamespace(
+        token_to_kv_pool=SimpleNamespace(qsa_compressed_dtype=torch.bfloat16),
+        device="cuda",
+        _fp4_kv=lambda layer_id: (),
+    )
+    qwen_sparse_attn_backend.QwenSparseAttnBackend.precompile_prefill_kernels(
+        backend, SimpleNamespace(layer_id=0), indexer, torch.bfloat16
+    )
+    assert built == ([] if opt_out else [(BLOCK_TOPK, RATIO, TOKEN_TOPK)])
 
 
 if __name__ == "__main__":

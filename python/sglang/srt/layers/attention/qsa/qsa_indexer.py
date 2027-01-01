@@ -621,6 +621,28 @@ class QSAIndexer(MultiPlatformOp):
         )
         return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
 
+    def precompile_fused_prefill_topk(self, dtype: torch.dtype) -> None:
+        """Build the fused prefill top-k if this indexer's selections can take it."""
+        q = torch.empty(
+            (_FUSED_TOPK_MIN_ROWS, self.index_n_heads, self.index_head_dim),
+            dtype=dtype,
+            device="meta",
+        )
+        if (
+            HAS_TILELANG
+            and is_gfx95_supported()
+            and _use_fused_prefill_topk(
+                q, q[:, :1], 1, self.block_topk, self.compress_ratio, False
+            )
+        ):
+            from sglang.kernels.ops.attention.qsa_prefill_fused_topk_hip import (
+                precompile_qsa_prefill_fused_topk,
+            )
+
+            precompile_qsa_prefill_fused_topk(
+                self.block_topk, self.compress_ratio, self.token_topk
+            )
+
     def select_prefill_tokens(
         self,
         q: torch.Tensor,

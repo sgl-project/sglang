@@ -27,7 +27,10 @@ def qsa_prefill_fused_topk_row_bytes(topk: int) -> int:
 
 
 @cache_once
-def _jit_module(topk: int, compress_ratio: int, token_topk: int) -> Module:
+def precompile_qsa_prefill_fused_topk(
+    topk: int, compress_ratio: int, token_topk: int
+) -> Module:
+    """Build and load the module, which the first launch does otherwise."""
     args = make_cpp_args(topk, compress_ratio, token_topk)
     return load_jit(
         "qsa_prefill_fused_topk_hip",
@@ -67,7 +70,7 @@ def qsa_prefill_fused_topk(
     cols = torch.empty((rows, slots), dtype=torch.int16, device=q.device)
     count = torch.empty((rows,), dtype=torch.int32, device=q.device)
     bounds = torch.empty((rows, 2), dtype=torch.int32, device=q.device)
-    _jit_module(topk, compress_ratio, token_topk).run(
+    precompile_qsa_prefill_fused_topk(topk, compress_ratio, token_topk).run(
         q, k, starts, ends, positions, sequence_lengths, keys, cols, count, bounds, out
     )
     return out
