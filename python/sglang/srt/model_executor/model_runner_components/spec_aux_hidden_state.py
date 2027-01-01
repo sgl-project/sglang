@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import msgspec
 
 from sglang.srt.configs.loop_plan import LoopPlan, get_full_stack_loop_builder
-from sglang.srt.configs.model_config import ModelConfig, uses_compressed_kv_attention
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.runtime_context import get_exec, get_spec
 
 if TYPE_CHECKING:
@@ -32,21 +32,12 @@ def _map_muse_target_layer_ids(*, target_hf_config, draft_hf_config, layer_ids):
 
 class SpecAuxHiddenStateConfig(msgspec.Struct, kw_only=True):
     eagle_use_aux_hidden_state: bool = False
-    eagle_draft_num_layers: Optional[int] = None
-    # Draft layers whose KV cache uses the target SWA pool capacity.
-    eagle_draft_swa_num_layers: Optional[int] = None
     eagle_aux_hidden_state_layer_ids: Any = None
     dflash_use_aux_hidden_state: bool = False
-    dflash_draft_num_layers: Optional[int] = None
     dflash_target_layer_ids: Any = None
-    # DeepSeek-V4 DSpark draft stages (DeepseekV4ForCausalLMDSpark.num_stages); a
-    # bundled head inherits the target's num_hidden_layers, so that overcounts.
-    dspark_num_stages: Optional[int] = None
-    # The draft checkpoint read in draft mode, and its KV layer count, for
-    # every drafting algorithm: the fused-draft placement's input. A private
-    # EAGLE draft pool is sized by `eagle_draft_num_layers` instead.
+    # Draft config loaded while resolving aux capture layers, reused by spec
+    # workers during init to avoid re-reading the HF config from disk.
     draft_model_config: Optional[ModelConfig] = None
-    draft_kv_num_layers: Optional[int] = None
     # Route the DFLASH-family capture to the model's DSPARK hook when it has one.
     is_dspark: bool = False
 
@@ -97,7 +88,7 @@ def _resolve_capture_only_aux_hidden_state(
 ) -> None:
     """--enable-return-aux-hidden-states: aux capture on a target without a draft.
 
-    No draft layer counts are set, so the KV pool reserves nothing for a draft.
+    Leaves draft_model_config unset since no draft worker runs.
     """
     features = get_exec().features
     method = features.aux_hidden_state_capture
@@ -158,46 +149,18 @@ def _resolve_eagle_aux_hidden_state(
         return
 
     draft_path = get_spec().speculative_draft_model_path
-    # The draft read in draft mode. A path-less NEXTN/MTP head is the TARGET
-    # checkpoint rewritten to its MTP form, which is where its
-    # `num_nextn_predict_layers` gets filled in.
     draft_mode_config = ModelConfig.from_server_args(
         server_args,
         model_path=draft_path,
         model_revision=get_spec().speculative_draft_model_revision,
         is_draft_model=True,
     )
-    if draft_mode_config.num_nextn_predict_layers is not None:
-        config.draft_kv_num_layers = int(draft_mode_config.num_nextn_predict_layers)
-    elif draft_path:
-        config.draft_kv_num_layers = int(
-            max(
-                draft_mode_config.num_hidden_layers,
-                draft_mode_config.num_attention_layers,
-            )
-        )
-    if config.draft_kv_num_layers is not None:
+    if draft_mode_config.num_nextn_predict_layers is not None or draft_path:
         config.draft_model_config = draft_mode_config
 
-    # A private draft pool is sized off the TARGET config when path-less, so
-    # a path-less MTP deployment's token budget does not depend on the
-    # draft-mode rewrite.
     draft_model_config = draft_mode_config if draft_path else model_config
-    num_nextn_predict_layers = draft_model_config.num_nextn_predict_layers
-    if num_nextn_predict_layers is not None:
-        config.eagle_draft_num_layers = int(num_nextn_predict_layers)
-    elif draft_path:
-        config.eagle_draft_num_layers = config.draft_kv_num_layers
-    else:
+    if draft_model_config.num_nextn_predict_layers is None and not draft_path:
         return
-
-    if (
-        draft_model_config.is_hybrid_swa
-        and not draft_model_config.is_compressed_kv_arch
-    ):
-        config.eagle_draft_swa_num_layers = len(
-            draft_model_config.swa_attention_layer_ids
-        )
 
     if spec_algorithm.is_eagle3():
         config.eagle_use_aux_hidden_state = True
@@ -287,14 +250,9 @@ def _resolve_dflash_aux_hidden_state(
                 )
             if dspark_draft_config.target_layer_ids is not None:
                 target_layer_ids = list(dspark_draft_config.target_layer_ids)
-                # Dense DSpark drafts build num_hidden_layers stages instead.
-                if uses_compressed_kv_attention(draft_model_config.hf_config):
-                    config.dspark_num_stages = len(target_layer_ids)
 
         config.dflash_use_aux_hidden_state = True
-        config.dflash_draft_num_layers = int(draft_num_layers)
         config.draft_model_config = draft_model_config
-        config.draft_kv_num_layers = int(draft_num_layers)
         config.dflash_target_layer_ids = target_layer_ids
 
 
