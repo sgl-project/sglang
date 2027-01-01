@@ -15,7 +15,11 @@ from torch import nn
 from sglang.kernels.ops.diffusion import (
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
+    can_use_lingbot_post_norm_res_mod,
+    can_use_lingbot_qknorm_rope,
     can_use_rmsnorm_scale_shift_per_token,
+    lingbot_post_norm_gated_residual_mod,
+    lingbot_qknorm_interleaved_rope,
     rmsnorm_scale_shift_per_token,
     try_gated_residual,
     try_lingbot_video_rmsnorm,
@@ -59,6 +63,7 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
+    is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.platforms import (
@@ -307,18 +312,38 @@ class LingBotVideoAttention(nn.Module):
         q, _ = self.to_q(x)
         k, _ = self.to_k(x)
         v, _ = self.to_v(x)
-        q = self.norm_q(q.unflatten(2, (self.local_num_heads, self.head_dim)))
-        k = self.norm_k(k.unflatten(2, (self.local_num_heads, self.head_dim)))
+        q = q.unflatten(2, (self.local_num_heads, self.head_dim))
+        k = k.unflatten(2, (self.local_num_heads, self.head_dim))
         v = v.unflatten(2, (self.local_num_heads, self.head_dim))
 
-        B, S, H, D = q.shape
-        # RoPE over the flattened batch; one batched call, the key mask isolates samples.
-        q = _apply_rotary_emb(
-            q.reshape(1, B * S, H, D), cos, sin, is_neox_style=False
-        ).reshape(B, S, H, D)
-        k = _apply_rotary_emb(
-            k.reshape(1, B * S, H, D), cos, sin, is_neox_style=False
-        ).reshape(B, S, H, D)
+        if (
+            LINGBOT_VIDEO_RMSNORM.is_enabled(self.norm_q)
+            and LINGBOT_VIDEO_RMSNORM.is_enabled(self.norm_k)
+            and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
+            and can_use_lingbot_qknorm_rope(
+                q, k, self.norm_q.weight, self.norm_k.weight, cos, sin
+            )
+        ):
+            q, k = lingbot_qknorm_interleaved_rope(
+                q,
+                k,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos,
+                sin,
+                self.norm_q.variance_epsilon,
+            )
+        else:
+            q = self.norm_q(q)
+            k = self.norm_k(k)
+            B, S, H, D = q.shape
+            # RoPE over the flattened batch; one batched call, the key mask isolates samples.
+            q = _apply_rotary_emb(
+                q.reshape(1, B * S, H, D), cos, sin, is_neox_style=False
+            ).reshape(B, S, H, D)
+            k = _apply_rotary_emb(
+                k.reshape(1, B * S, H, D), cos, sin, is_neox_style=False
+            ).reshape(B, S, H, D)
         out = self.attn(
             q,
             k,
@@ -399,7 +424,11 @@ class LingBotVideoBlock(nn.Module):
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor] = None,
         attn_mask_meta: Optional[dict] = None,
-    ) -> torch.Tensor:
+        pre_attn_in: Optional[torch.Tensor] = None,
+        next_norm_mod: Optional[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]
+        ] = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, Optional[torch.Tensor]]:
         if temb6.ndim != 2 or temb6.shape[0] != x.shape[0]:
             raise ValueError(
                 "LingBotVideoBlock expects per-sample temb6 with shape "
@@ -411,23 +440,104 @@ class LingBotVideoBlock(nn.Module):
         )
         gate_msa, gate_mlp = gate_msa.tanh(), gate_mlp.tanh()
 
-        attn_in = _lingbot_norm_modulate(
-            self, self.norm1, x, scale_msa, shift_msa, x.dtype
-        )
+        if pre_attn_in is not None:
+            attn_in = pre_attn_in
+        else:
+            attn_in = _lingbot_norm_modulate(
+                self, self.norm1, x, scale_msa, shift_msa, x.dtype
+            )
         attn_out = self.attn(
             attn_in,
             freqs_cis,
             attention_mask=attention_mask,
             attn_mask_meta=attn_mask_meta,
         )
-        x = _lingbot_gated_residual(self, x, self.norm_post_attn(attn_out), gate_msa)
 
-        ffn_in = _lingbot_norm_modulate(
-            self, self.norm2, x, scale_mlp, shift_mlp, x.dtype
-        )
+        fused_block = LINGBOT_VIDEO_GATED_RESIDUAL.is_enabled(self)
+        if (
+            fused_block
+            and LINGBOT_VIDEO_RMSNORM.is_enabled(self.norm_post_attn)
+            and LINGBOT_VIDEO_RMSNORM.is_enabled(self.norm2)
+            and can_use_lingbot_post_norm_res_mod(
+                x,
+                attn_out,
+                self.norm_post_attn.weight,
+                gate_msa,
+                self.norm2.weight,
+                scale_mlp,
+                shift_mlp,
+            )
+        ):
+            x, ffn_in = lingbot_post_norm_gated_residual_mod(
+                x,
+                attn_out,
+                self.norm_post_attn.weight,
+                gate_msa,
+                self.norm_post_attn.variance_epsilon,
+                w_next=self.norm2.weight,
+                scale=scale_mlp,
+                shift=shift_mlp,
+                next_eps=self.norm2.variance_epsilon,
+            )
+        else:
+            x = _lingbot_gated_residual(
+                self, x, self.norm_post_attn(attn_out), gate_msa
+            )
+            ffn_in = _lingbot_norm_modulate(
+                self, self.norm2, x, scale_mlp, shift_mlp, x.dtype
+            )
+
         ffn_out = self.ffn(ffn_in)
-        ffn_normed = self.norm_post_ffn(ffn_out)
-        x = _lingbot_gated_residual(self, x, ffn_normed, gate_mlp)
+
+        if (
+            fused_block
+            and LINGBOT_VIDEO_RMSNORM.is_enabled(self.norm_post_ffn)
+            and next_norm_mod is not None
+            and can_use_lingbot_post_norm_res_mod(
+                x,
+                ffn_out,
+                self.norm_post_ffn.weight,
+                gate_mlp,
+                next_norm_mod[0],
+                next_norm_mod[1],
+                next_norm_mod[2],
+            )
+        ):
+            return lingbot_post_norm_gated_residual_mod(
+                x,
+                ffn_out,
+                self.norm_post_ffn.weight,
+                gate_mlp,
+                self.norm_post_ffn.variance_epsilon,
+                w_next=next_norm_mod[0],
+                scale=next_norm_mod[1],
+                shift=next_norm_mod[2],
+                next_eps=next_norm_mod[3],
+            )
+
+        if (
+            fused_block
+            and LINGBOT_VIDEO_RMSNORM.is_enabled(self.norm_post_ffn)
+            and can_use_lingbot_post_norm_res_mod(
+                x,
+                ffn_out,
+                self.norm_post_ffn.weight,
+                gate_mlp,
+            )
+        ):
+            x = lingbot_post_norm_gated_residual_mod(
+                x,
+                ffn_out,
+                self.norm_post_ffn.weight,
+                gate_mlp,
+                self.norm_post_ffn.variance_epsilon,
+            )
+        else:
+            ffn_normed = self.norm_post_ffn(ffn_out)
+            x = _lingbot_gated_residual(self, x, ffn_normed, gate_mlp)
+
+        if next_norm_mod is not None:
+            return x, None
         return x
 
 
@@ -447,6 +557,10 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
 
     def release_workspaces(self) -> None:
         self._cached_freqs_entries.clear()
+        for block in getattr(self, "blocks", ()):
+            ffn = getattr(block, "ffn", None)
+            if isinstance(ffn, LingBotVideoSparseMoeBlock):
+                ffn.release_workspaces()
 
     def to(self, *args, **kwargs):
         # _parse_to is private but the only exact parser for .to() overloads.
@@ -784,14 +898,56 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         # Modulation depends only on the timestep, so project once per sample.
         temb6 = self.time_modulation(t_emb)  # (B, 6D)
 
-        for block in self.blocks:
-            joint = block(
-                joint,
-                temb6,
-                freqs_cis,
-                attention_mask,
-                attn_mask_meta,
-            )
+        num_blocks = len(self.blocks)
+        pre_attn_in = None
+        can_chain = num_blocks > 1 and not is_layerwise_offloaded_module(self)
+        for idx, block in enumerate(self.blocks):
+            next_norm_mod = None
+            if can_chain and idx + 1 < num_blocks:
+                next_block = self.blocks[idx + 1]
+                if (
+                    type(block) is LingBotVideoBlock
+                    and type(next_block) is LingBotVideoBlock
+                    and LINGBOT_VIDEO_GATED_RESIDUAL.is_enabled(block)
+                    and LINGBOT_VIDEO_RMSNORM.is_enabled(block.norm_post_ffn)
+                    and LINGBOT_VIDEO_RMSNORM.is_enabled(next_block.norm1)
+                    and next_block.norm1.weight.device == joint.device
+                    and next_block.scale_shift_table.device == joint.device
+                ):
+                    next_mod2 = (
+                        temb6[:, : 2 * self.hidden_size]
+                        + next_block.scale_shift_table[:, : 2 * self.hidden_size]
+                    ).unsqueeze(1)
+                    next_shift_msa, next_scale_msa = next_mod2.chunk(2, dim=-1)
+                    next_norm_mod = (
+                        next_block.norm1.weight,
+                        next_scale_msa,
+                        next_shift_msa,
+                        next_block.norm1.variance_epsilon,
+                    )
+            if next_norm_mod is not None or pre_attn_in is not None:
+                out_b = block(
+                    joint,
+                    temb6,
+                    freqs_cis,
+                    attention_mask,
+                    attn_mask_meta,
+                    pre_attn_in=pre_attn_in,
+                    next_norm_mod=next_norm_mod,
+                )
+                if next_norm_mod is not None:
+                    joint, pre_attn_in = out_b
+                else:
+                    joint = out_b
+                    pre_attn_in = None
+            else:
+                joint = block(
+                    joint,
+                    temb6,
+                    freqs_cis,
+                    attention_mask,
+                    attn_mask_meta,
+                )
 
         if shard is not None:
             joint = gather_seq(joint, shard.orig_len)

@@ -18,6 +18,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
+    LINGBOT_VIDEO_FUSED_MOE,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
     LTX2_QKNORM_SPLIT_ROPE,
@@ -75,6 +76,10 @@ _ADAPTER_SAFE_FUSIONS = {
     LTX2_RMS_NORM_MODULATE: "norm and modulation, no linear",
     FUSED_GATE_RMSNORM: "norm, gate and residual, no linear",
     HUNYUAN_QKNORM: "runs on the projections' outputs",
+    LINGBOT_VIDEO_FUSED_MOE: (
+        "experts and router are bare Parameters; shared_experts addmm requires "
+        "plain nn.Linear down_proj so LoRA wrappers fall back"
+    ),
     LINGBOT_VIDEO_RMSNORM: "norm, no linear",
     LINGBOT_VIDEO_GATED_RESIDUAL: "residual update, no linear",
     HELIOS_GATED_RESIDUAL: "residual update, no linear",
