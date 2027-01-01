@@ -127,7 +127,8 @@ def get_developer_message(
             function_tool_descriptions = [
                 ToolDescription.new(
                     name=tool.name,
-                    description=tool.description,
+                    # description is optional; harmony renders "" as no comment line.
+                    description=tool.description or "",
                     parameters=tool.parameters,
                 )
                 for tool in function_tools
