@@ -529,6 +529,7 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                 if src_tp >= dst_tp
                 else [dst_rank * src_tp // dst_tp]
             )
+            target_senders = set()
             for src_rank in source_ranks:
                 src_head_start = (src_rank // max(1, src_tp // heads)) * max(
                     1, heads // src_tp
@@ -546,9 +547,15 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                 failed_batches = []
 
                 def transfer(
-                    session, blocks, src_buffers=src_buffers, dst_buffers=dst_buffers
+                    session,
+                    blocks,
+                    src_buffers=src_buffers,
+                    dst_buffers=dst_buffers,
+                    src_rank=src_rank,
                 ):
                     draft_blocks = [block for block in blocks if block[1] >= 3000000]
+                    if len(draft_blocks) < len(blocks):
+                        target_senders.add(src_rank)
                     if fail_draft and draft_blocks:
                         failed_batches.append(draft_blocks)
                         return 17
@@ -569,6 +576,7 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                 manager = MooncakeKVManager.__new__(MooncakeKVManager)
                 manager.__dict__.update(
                     is_mla_backend=pure_mla,
+                    is_hybrid_mla_backend=not pure_mla,
                     kv_args=SimpleNamespace(
                         page_size=page_size,
                         kv_layer_ids=[47, 93, 93],
@@ -642,6 +650,8 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                 np.arange(tokens * 8).reshape(tokens, 8).astype(np.uint8)[owned],
             )
             self.assertFalse(dst_buffers[1000000].any())
+            # TP down: every source rank sends its draft heads, one the target.
+            self.assertEqual(target_senders, {source_ranks[0]})
 
 
 class TestDcpCollapsedDraftPack(CustomTestCase):

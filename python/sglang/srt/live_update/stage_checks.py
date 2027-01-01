@@ -11,17 +11,7 @@ import ast
 from pathlib import Path
 from typing import Iterator, Mapping, Optional, Sequence
 
-from sglang.srt.live_update.plan import STAGE_LEVEL, Level
-from sglang.srt.live_update.recorder import (
-    FORWARD_MARKER,
-    LOAD_MODEL_UTILS,
-    LOADER,
-    RUNNER,
-    SCHED,
-    STAGE_MARKERS,
-    WORKER_MARKER,
-    Stage,
-)
+from sglang.srt.live_update.lifecycle import STAGE_LEVEL, STAGE_MARKERS, Level, Stage
 
 _SGLANG_ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,15 +38,45 @@ _OVERLAP_BOUNDARIES = (
     ("tp_worker", _OVERLAP_FINALIZE),
 )
 
-# Independent expectations for the boundaries checked below. Iterating just
-# STAGE_MARKERS would miss a deleted marker or one assigned to the wrong stage.
-_REQUIRED_MARKERS = {
-    **{(SCHED, f"Scheduler.{name}"): stage for name, stage in _WORKER_STAGES.items()},
-    (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
-    (LOADER, "*.load_model"): Stage.WEIGHTS,
-    (RUNNER, f"ModelRunner.{_OVERLAP_START}"): Stage.WEIGHTS,
-    (RUNNER, f"ModelRunner.{_OVERLAP_FINALIZE}"): Stage.WEIGHTS,
+# Independent of the import-time registry so deleting a marker fails CI.
+# Loader overrides are checked by inheritance below.
+_REQUIRED_STAGES = {
+    "_dispatch_event_loop_once": Stage.SERVE,
+    "Scheduler.init_model_worker": Stage.POST_CAPTURE,
+    "Scheduler.__init__": Stage.SCHED_INIT,
+    "Scheduler.run_event_loop": Stage.SCHED_INIT,
+    "ModelRunner.forward": Stage.FWD,
+    **{f"Scheduler.{name}": stage for name, stage in _WORKER_STAGES.items()},
+    "_initialize_model": Stage.CONSTRUCT,
+    "init_cp_strategy": Stage.CONSTRUCT,
+    "_ensure_flashinfer_megamoe_layer": Stage.CONSTRUCT,
+    "StandardDispatcher._build_local_expert_mapping": Stage.CONSTRUCT,
+    "get_jit_cache": Stage.WORKER_STATE,
+    "MultimemAllGatherer.prebuild": Stage.WORKER_STATE,
+    "MultimemAllGatherer._build": Stage.WORKER_STATE,
+    "BaseRunner._warmup": Stage.WORKER_STATE,
+    "BaseRunner._dummy_run": Stage.GRAPHS,
+    "ModelRunner.init_decode_cuda_graph": Stage.GRAPHS,
+    "ModelRunner.init_prefill_cuda_graph": Stage.GRAPHS,
+    "DecodeCudaGraphRunner.capture": Stage.GRAPHS,
+    "PrefillCudaGraphRunner.capture": Stage.GRAPHS,
+    "RowBucketGraphRunner._capture": Stage.GRAPHS,
+    "build_attention_backends": Stage.BACKENDS,
+    "WeightCacheDaemon.load": Stage.WEIGHTS,
+    "TopKConfig.correction_bias_for_dtype": Stage.WEIGHTS,
+    "WeightUpdater.update_weights_from_disk": Stage.WEIGHTS,
+    "WeightUpdater.begin_weight_update": Stage.WEIGHTS,
+    "WeightUpdater.end_weight_update": Stage.WEIGHTS,
+    "WeightUpdater.load_weights_from_distributed": Stage.WEIGHTS,
+    "WeightUpdater.update_weights_from_tensor": Stage.WEIGHTS,
+    "WeightUpdater.update_weights_from_ipc": Stage.WEIGHTS,
+    "SchedulerWeightUpdaterManager._refresh_draft_weight_copies": Stage.WEIGHTS,
+    "SchedulerWeightUpdaterManager.plugin_weight_update": Stage.WEIGHTS,
+    "load_model_with_memory_saver": Stage.WEIGHTS,
+    f"ModelRunner.{_OVERLAP_START}": Stage.WEIGHTS,
+    f"ModelRunner.{_OVERLAP_FINALIZE}": Stage.WEIGHTS,
 }
+_LOADER_METHODS = ("load_model", "load_weights_and_postprocess")
 
 
 def _collect_qualnames(tree: ast.Module) -> dict[str, ast.AST]:
@@ -154,7 +174,7 @@ def _check_init_model_worker(
                 if isinstance(stmt, ast.Expr) and stmt.value is call:
                     top_stages.append(name)
             elif (
-                receiver in ("tp_worker", "draft_worker")
+                receiver in ("tp_worker", "spec_worker")
                 and name in _REPLAY_ENTRY_POINTS
             ):
                 errors.append(
@@ -200,68 +220,121 @@ def _check_init_model_worker(
     return errors
 
 
+def _source_paths(root: Path) -> Iterator[str]:
+    # Only the source check scans files. The recorder uses the live registry.
+    for fp in root.rglob("*.py"):
+        source = fp.read_bytes()
+        if any(
+            key in source
+            for key in (
+                b"mark_stage",
+                b"Loader",
+                b"def load_model(",
+                b"def load_weights_and_postprocess(",
+            )
+        ):
+            yield fp.relative_to(root).as_posix()
+
+
+def _loader_classes(modules):
+    # Follow indirect subclasses across files, including ShardedStateLoader.
+    children = {}
+    for defs in modules.values():
+        for name, cls in defs.items():
+            if isinstance(cls, ast.ClassDef):
+                for base in cls.bases:
+                    parent = ast.unparse(base).rsplit(".", 1)[-1]
+                    children.setdefault(parent, set()).add(name)
+    loaders = {"BaseModelLoader"}
+    pending = list(loaders)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in loaders:
+                loaders.add(child)
+                pending.append(child)
+    return loaders
+
+
+def _check_declarations(path, defs, registered, loaders, missing, errors):
+    for name, fn in defs.items():
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        stage = _REQUIRED_STAGES.get(name)
+        if stage is not None:
+            missing.discard(name)
+        owner, _, method = name.rpartition(".")
+        if method in _LOADER_METHODS and owner in loaders:
+            stage = Stage.WEIGHTS
+            missing.discard(method)
+        stage = stage or registered.get((path, name))
+        if stage is not None:
+            expected = f"mark_stage(Stage.{stage.name})"
+            if not fn.decorator_list or ast.unparse(fn.decorator_list[-1]) != expected:
+                errors.append(
+                    f"{path}::{name} must declare @{expected} closest to the definition"
+                )
+        if isinstance(fn, ast.AsyncFunctionDef) and (
+            stage
+            or any(ast.unparse(d).startswith("mark_stage(") for d in fn.decorator_list)
+        ):
+            errors.append(f"{path}::{name} must be synchronous")
+
+
 def check_stage_markers(
     sglang_root: Optional[Path] = None,
-    markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
-    extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, FORWARD_MARKER),
+    markers: Optional[Mapping[tuple[str, str], Stage]] = None,
+    extra_markers: Sequence[tuple[str, str]] = (),
 ) -> tuple[str, ...]:
-    """Return all marker and startup boundary errors (empty when valid)."""
+    """Check startup and decorator boundaries. Explicit markers select a subset."""
     root = sglang_root if sglang_root is not None else _SGLANG_ROOT
     errors: list[str] = []
-    parsed: dict[Path, dict[str, ast.AST]] = {}
+    full = markers is None
+    registered = dict(markers) if markers is not None else STAGE_MARKERS.copy()
+    files = {path for path, _ in (*registered, *extra_markers)}
+    missing = set(_REQUIRED_STAGES) | set(_LOADER_METHODS)
+    if full:
+        files.update(_source_paths(root))
+        if STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WARM_RESTART:
+            errors.append("Stage.WEIGHTS must require Level.WARM_RESTART")
 
-    all_specs = dict.fromkeys((*markers, *extra_markers))
-    # A caller can validate a subset of markers. A full worker check also
-    # requires the boundaries themselves to be present.
-    check_worker = WORKER_MARKER in all_specs
-    for key, expected in _REQUIRED_MARKERS.items():
-        if not check_worker and key not in markers:
-            continue
-        actual = markers.get(key)
-        if actual != expected:
-            errors.append(
-                f"{key[0]}::{key[1]} must be marked {expected}, "
-                f"got {actual if actual is not None else 'no marker'}"
-            )
-    if check_worker and STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WEIGHT:
-        errors.append("Stage.WEIGHTS must require Level.WEIGHT")
-
-    for rel_path, pattern in all_specs:
-        fp = root / rel_path
+    modules = {}
+    for path in sorted(files):
+        fp = root / path
         if not fp.is_file():
-            errors.append(f"Marker file missing: {rel_path} ({pattern})")
+            errors.append(f"Marker file missing: {path}")
             continue
-        if fp not in parsed:
-            tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
-            parsed[fp] = _collect_qualnames(tree)
-        if not _matches_sync_qualname(parsed[fp], pattern):
-            errors.append(
-                f"Synchronous marker callable not found: {rel_path}::{pattern}"
-            )
+        modules[path] = _collect_qualnames(ast.parse(fp.read_bytes(), filename=path))
 
-    lmu_fp = root / LOAD_MODEL_UTILS
-    if lmu_fp in parsed:
-        lm_fn = parsed[lmu_fp].get("load_model_with_memory_saver")
-        if isinstance(lm_fn, ast.FunctionDef):
-            calls = [
-                _call_receiver_and_name(c.func)
-                for c in _iter_immediate_calls(lm_fn.body)
-            ]
-            if ("loader", "load_model") not in calls:
+    loaders = _loader_classes(modules) if full else set()
+    for path, defs in modules.items():
+        if full:
+            _check_declarations(path, defs, registered, loaders, missing, errors)
+        for src_path, pattern in (*registered, *extra_markers):
+            if src_path != path:
+                continue
+            if not _matches_sync_qualname(defs, pattern):
                 errors.append(
-                    "load_model_with_memory_saver no longer calls loader.load_model(...)"
+                    f"Synchronous marker callable not found: {path}::{pattern}"
                 )
+            expected = _REQUIRED_STAGES.get(pattern)
+            if (
+                expected is not None
+                and registered.get((path, pattern), expected) != expected
+            ):
+                errors.append(f"{path}::{pattern} must be marked {expected}")
 
-    sched_fp = root / SCHED
-    if sched_fp in parsed:
-        init_mw = parsed[sched_fp].get("Scheduler.init_model_worker")
-        if not isinstance(init_mw, ast.FunctionDef):
+        worker = defs.get("Scheduler.init_model_worker")
+        if isinstance(worker, ast.FunctionDef):
+            errors.extend(_check_init_model_worker(worker, require_overlap=full))
+        load = defs.get("load_model_with_memory_saver")
+        if isinstance(load, ast.FunctionDef) and not any(
+            _call_receiver_and_name(c.func) == ("loader", "load_model")
+            for c in _iter_immediate_calls(load.body)
+        ):
             errors.append(
-                f"Synchronous Scheduler.init_model_worker not found in {SCHED}"
-            )
-        else:
-            errors.extend(
-                _check_init_model_worker(init_mw, require_overlap=check_worker)
+                "load_model_with_memory_saver no longer calls loader.load_model(...)"
             )
 
+    if full:
+        errors.extend(f"Missing stage entry: {name}" for name in sorted(missing))
     return tuple(errors)

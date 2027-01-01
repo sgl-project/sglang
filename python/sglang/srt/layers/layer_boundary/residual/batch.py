@@ -316,6 +316,19 @@ def fold(hidden_states, forward_batch):
     return stream.write(hidden_states)
 
 
+def restart_pass(hidden_states, forward_batch, *, norm=None):
+    """Complete a plain stack before reusing its first stage.
+
+    Preserve the add-then-normalize order of the intermediate pass. The next
+    pass owns a fresh stream, so it must not add the folded residual again.
+    """
+    hidden_states = fold(hidden_states, forward_batch)
+    if norm is not None:
+        hidden_states = norm(hidden_states)
+    start(forward_batch)
+    return hidden_states
+
+
 def set_written(hidden_states, forward_batch):
     forward_batch.residual_stream = ResidualStream(hidden_states)
     return hidden_states
