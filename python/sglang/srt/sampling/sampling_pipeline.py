@@ -332,12 +332,48 @@ def _adjust_before_watermark(
         observer.before_grammar(logits, sampling_info) if observer is not None else None
     )
     if rows is None:
-        apply_grammar_mask(logits, sampling_info)
+        grammar_mask = apply_grammar_mask(logits, sampling_info)
     elif grammar_mask is not None:
         grammar_mask.apply(logits)
+    if grammar_mask is not None and _needs_min_new_tokens_grammar_rescue(sampling_info):
+        _rescue_grammar_under_min_new_tokens(logits, grammar_mask)
     rows_per_request = 1 if rows is None else rows.width
     apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
     return observer_state
+
+
+def _needs_min_new_tokens_grammar_rescue(sampling_info: SamplingBatchInfo) -> bool:
+    """True only when some request combines a grammar with min_new_tokens."""
+    penalties = sampling_info.penalties
+    grammars = sampling_info.grammars
+    if penalties is None or not grammars:
+        return False
+    min_rows = getattr(penalties, "min_new_tokens_rows_host", None)
+    if min_rows is not None:
+        return any(
+            0 <= row < len(grammars) and grammars[row] is not None for row in min_rows
+        )
+    return bool(getattr(penalties, "has_min_new_tokens", False))
+
+
+def _rescue_grammar_under_min_new_tokens(
+    logits: torch.Tensor,
+    grammar_mask: GrammarMask,
+) -> None:
+    """Let a completed grammar finish below min_new_tokens (#57643).
+
+    When min_new_tokens masks stop tokens and a completed grammar masks every
+    other token, the row is all -inf and the sampler would pick a forbidden
+    token. Zeroing all-(-inf) rows in place and reapplying the grammar mask
+    restores only the grammar-allowed stop token(s) with no host sync and no
+    vocab-sized temporary allocation; rows that still have a finite extension
+    token are untouched.
+    """
+    if logits.numel() == 0:
+        return
+    empty_rows = logits.amax(dim=-1, keepdim=True).eq(-torch.inf)
+    logits.masked_fill_(empty_rows, 0.0)
+    grammar_mask.apply(logits)
 
 
 def _adjust_after_watermark(
