@@ -227,6 +227,30 @@ class TestGgufMoeWeights(CustomTestCase):
                             self.assertEqual(int(torch.count_nonzero(outputs)), 0)
                             apply_weights(outputs[:0], weights[:0], ids[:0])
 
+    @unittest.skipIf(is_musa(), "CUDA GGUF top-8 reduction")
+    def test_top8_weighted_sum(self):
+        """Inactive slots contribute zero and each product rounds before summation."""
+        from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
+
+        generator = torch.Generator(device="cuda").manual_seed(836)
+        ids = torch.arange(8, device="cuda").repeat(3, 1)
+        ids[1, ::2] = -3
+        ids[2] = -1
+        weights = torch.randn(8, 3, generator=generator, device="cuda").t()
+        weights[ids < 0] = float("nan")
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                outputs = torch.randn(
+                    24, 257, generator=generator, device="cuda", dtype=dtype
+                )
+                outputs[ids.flatten() < 0] = float("nan")
+                products = outputs.view(3, 8, 257).float() * weights.unsqueeze(-1)
+                products[ids < 0] = 0
+                expected = products.to(dtype).sum(dim=1)
+                actual = torch.empty_like(expected)
+                apply_gguf_moe_weights(outputs, weights, ids, reduced=actual)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     @unittest.skipIf(is_musa(), "CUDA fast-math regression")
     def test_subnormal_operands_and_products(self):
         """A tiny score can produce a normal result even in the SM90 fast-math build."""

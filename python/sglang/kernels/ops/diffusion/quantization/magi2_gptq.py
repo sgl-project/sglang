@@ -34,8 +34,12 @@ class Magi2GptqExperts(torch.nn.Module):
             # Keep mmap-backed weights on the host across module.to(device).
             self.host = packed
 
-    def forward(self, head, device):
-        weights = self.host or (self.q1, self.s1, self.z1, self.q2, self.s2, self.z2)
+    def forward(self, head, device, *, packed=None):
+        weights = (
+            packed
+            or self.host
+            or (self.q1, self.s1, self.z1, self.q2, self.s2, self.z2)
+        )
 
         def unpack(q, s, z):
             q, s, z = (t[head].to(device, non_blocking=True) for t in (q, s, z))
