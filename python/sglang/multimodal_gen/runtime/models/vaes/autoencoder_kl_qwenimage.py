@@ -29,10 +29,10 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     SpatialParallelConv2d,
     SpatialParallelZeroPad2d,
     causal_conv3d_cat_pad,
-    chunk_height_for_parallel_decode,
     disable_spatial_parallel_decode,
     gather_and_trim_height,
-    gather_height_for_global_op,
+    gather_variable_height,
+    spatial_parallel_decode_disabled,
     split_for_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (
@@ -538,65 +538,109 @@ class QwenImageAttentionBlock(nn.Module):
         self.to_qkv = nn.Conv2d(dim, dim * 3, 1)
         self.proj = nn.Conv2d(dim, dim, 1)
 
-    def forward(self, x):
-        if self.spatial_parallel:
-            x = gather_height_for_global_op(x).contiguous()
+    def forward(self, x, rows: tuple[int, int] | None = None):
+        spatial_parallel = (
+            self.spatial_parallel
+            and rows is None
+            and not spatial_parallel_decode_disabled()
+            and get_decode_parallel_world_size() > 1
+        )
+        if spatial_parallel:
+            x, heights = gather_variable_height(x)
+            x = x.contiguous()
+            rank = get_decode_parallel_rank()
+            rows = (sum(heights[:rank]), heights[rank])
+
         identity = x
         batch_size, channels, time, height, width = x.size()
+        if rows is not None:
+            first, out_height = rows
+            if out_height == 0:
+                mem_fmt = (
+                    torch.channels_last_3d
+                    if identity.stride(1) == 1
+                    else torch.contiguous_format
+                )
+                return identity[..., first:first, :].contiguous(memory_format=mem_fmt)
+        else:
+            first, out_height = 0, height
 
         x = x.permute(0, 2, 1, 3, 4).reshape(batch_size * time, channels, height, width)
         x = self.norm(x)
 
-        # compute query, key, value
-        qkv = self.to_qkv(x)
-        qkv = qkv.reshape(batch_size * time, 1, channels * 3, -1)
-        qkv = qkv.permute(0, 1, 3, 2).contiguous()
-        q, k, v = qkv.chunk(3, dim=-1)
-
-        # apply attention
-        gate = getattr(self, "_sgl_gate", None)
-        seq_len = height * width
-        if (
-            gate is not None
-            and gate.enabled
-            and x.is_cuda
-            and not torch.compiler.is_compiling()
-            and channels > 256
-            and seq_len >= 16384
-            and q.dtype in (torch.bfloat16, torch.float16)
-        ):
-            # head_dim > 256 (e.g. 384/512) exceeds FlashAttention/cuDNN's max
-            # head_dim=256 and falls back to an SM80 memory-efficient kernel.
-            # Chunked cuBLAS GEMMs + softmax hit tensor-core throughput (~3.3x
-            # faster at 2K) with >110 dB PSNR while bounding scratch <=512 MiB.
-            bq = max(
-                256,
-                min(4096, (512 * 1024 * 1024) // max(seq_len * q.element_size(), 1)),
+        # compute query, key, value (global K/V; only local-height rows for Q)
+        if rows is not None:
+            identity = identity[..., first : first + out_height, :]
+            qkv = self.to_qkv(x)
+            del x
+            q = (
+                qkv[:, :channels, first : first + out_height, :]
+                .reshape(batch_size * time, 1, channels, -1)
+                .permute(0, 1, 3, 2)
+                .contiguous()
             )
-            qs = q * (1.0 / math.sqrt(channels))
-            kt = k.contiguous().transpose(-2, -1)
-            vc = v.contiguous()
-            attn_out = torch.empty_like(q)
-            for start in range(0, seq_len, bq):
-                end = min(start + bq, seq_len)
-                scores = torch.matmul(qs[:, :, start:end, :], kt)
-                probs = torch.softmax(scores, dim=-1)
-                attn_out[:, :, start:end, :] = torch.matmul(probs, vc)
-            x = attn_out
-        else:
+            kv = (
+                qkv[:, channels:, :, :]
+                .reshape(batch_size * time, 1, channels * 2, -1)
+                .permute(0, 1, 3, 2)
+                .contiguous()
+            )
+            del qkv
+            k, v = kv.chunk(2, dim=-1)
             x = F.scaled_dot_product_attention(q, k, v)
+            del q, kv, k, v
+        else:
+            qkv = self.to_qkv(x)
+            qkv = qkv.reshape(batch_size * time, 1, channels * 3, -1)
+            qkv = qkv.permute(0, 1, 3, 2).contiguous()
+            q, k, v = qkv.chunk(3, dim=-1)
+            gate = getattr(self, "_sgl_gate", None)
+            seq_len = height * width
+            if (
+                gate is not None
+                and gate.high
+                and x.is_cuda
+                and torch.version.hip is None
+                and batch_size * time == 1
+                and not torch.compiler.is_compiling()
+                and channels > 256
+                and seq_len >= 16384
+                and q.dtype in (torch.bfloat16, torch.float16)
+            ):
+                # head_dim > 256 (e.g. 384/512) exceeds FlashAttention/cuDNN's max
+                # head_dim=256 and falls back to an SM80 memory-efficient kernel.
+                # Chunked cuBLAS GEMMs + softmax hit tensor-core throughput (~3.3x
+                # faster at 2K) with >110 dB PSNR while bounding scratch <=512 MiB.
+                bq = max(
+                    256,
+                    min(
+                        4096, (512 * 1024 * 1024) // max(seq_len * q.element_size(), 1)
+                    ),
+                )
+                qs = q * (1.0 / math.sqrt(channels))
+                kt = k.contiguous().transpose(-2, -1)
+                vc = v.contiguous()
+                attn_out = torch.empty_like(q)
+                for start in range(0, seq_len, bq):
+                    end = min(start + bq, seq_len)
+                    scores = torch.matmul(qs[:, :, start:end, :], kt)
+                    probs = torch.softmax(scores, dim=-1)
+                    attn_out[:, :, start:end, :] = torch.matmul(probs, vc)
+                x = attn_out
+            else:
+                x = F.scaled_dot_product_attention(q, k, v)
 
         x = (
             x.squeeze(1)
             .permute(0, 2, 1)
-            .reshape(batch_size * time, channels, height, width)
+            .reshape(batch_size * time, channels, out_height, width)
         )
 
         # output projection
         x = self.proj(x)
 
         # Reshape back: [(b*t), c, h, w] -> [b, c, t, h, w]
-        x = x.view(batch_size, time, channels, height, width)
+        x = x.view(batch_size, time, channels, out_height, width)
         x = x.permute(0, 2, 1, 3, 4)
 
         gate = getattr(self, "_sgl_gate", None)
@@ -609,8 +653,13 @@ class QwenImageAttentionBlock(nn.Module):
             x = identity + x
         else:
             x = x + identity
-        if self.spatial_parallel:
-            x = chunk_height_for_parallel_decode(x)
+        if spatial_parallel:
+            mem_fmt = (
+                torch.channels_last_3d
+                if identity.stride(1) == 1
+                else torch.contiguous_format
+            )
+            x = x.contiguous(memory_format=mem_fmt)
         return x
 
 

@@ -12,7 +12,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const isUseCases = mode === "use-cases";
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
-  const textPreviewLimit = 24;
+  const previewLimit = 24;
+  // The first two shelf rows load ahead of the rest.
+  const eagerMarks = 12;
   // A short section, such as Omni, reads as a plain list: nothing to filter or browse.
   const isShort = Boolean(section) && models.length < 8;
   const tagPage = section && !isShort ? "" : "/cookbook/browse/by-modality";
@@ -29,7 +31,16 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const [provider, setProvider] = useState(null);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [cursor, setCursor] = useState(0);
-  const [showAllText, setShowAllText] = useState(false);
+  // Cards shown per list, valid only for the view it was set in.
+  const [gridLimits, setGridLimits] = useState({ view: "", limits: {} });
+  // The directory renders in the browser only, so the first render already knows the theme.
+  const readTheme = () => typeof document !== "undefined"
+    && (document.documentElement.classList.contains("dark") || document.documentElement.getAttribute("data-theme") === "dark");
+  const [isDark, setIsDark] = useState(readTheme);
+  const [sortOrder, setSortOrder] = useState("recipes");
+  const [sortOpen, setSortOpen] = useState(false);
+  const [sortIdx, setSortIdx] = useState(0);
+  const [sortPlaceTop, setSortPlaceTop] = useState(false);
   const [expandedCards, setExpandedCards] = useState({});
   const [popoverState, setPopoverState] = useState({ open: null, dismissed: [], guard: null });
   const [tagRowMetrics, setTagRowMetrics] = useState({ width: 260, font: "" });
@@ -40,25 +51,42 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const [suggestPlaceTop, setSuggestPlaceTop] = useState(false);
   const [suggestMenuMaxH, setSuggestMenuMaxH] = useState(260);
   const dirRef = useRef(null);
+  const shelfGridRef = useRef(null);
   const searchInputRef = useRef(null);
   const mobileSelectWrapRef = useRef(null);
   const mobileSelectTriggerRef = useRef(null);
+  const sortWrapRef = useRef(null);
+  const sortTriggerRef = useRef(null);
+  const measureCacheRef = useRef({ ctx: null, key: "", widths: new Map() });
+  const prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  useEffect(() => {
+    const sync = () => setIsDark(readTheme());
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
+    return () => observer.disconnect();
+  }, []);
   const getTopSafeInset = () => {
     if (typeof document === "undefined") return 12;
     const nav = document.getElementById("navbar");
     const navBottom = nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0;
     return Math.max(12, Math.ceil(navBottom) + 8);
   };
-  const syncMobileMenuLayout = (optionCount) => {
-    const trig = mobileSelectTriggerRef.current;
-    if (!trig || typeof window === "undefined") return;
-    const r = trig.getBoundingClientRect();
+  const measureMenuSpace = (trigger) => {
+    const r = trigger.getBoundingClientRect();
     // Menus stop above the floating assistant bar while it is on screen.
     const bar = document.querySelector('[data-assistant-bar]:not([data-sg-bar-hidden="true"]) .chat-assistant-floating-input > div > div');
     const barRect = bar ? bar.getBoundingClientRect() : null;
     const bottomSafe = barRect && barRect.height ? Math.min(window.innerHeight, barRect.top) : window.innerHeight;
-    const spaceBelow = Math.max(0, bottomSafe - r.bottom - 12);
-    const spaceAbove = Math.max(0, r.top - getTopSafeInset());
+    return {
+      spaceBelow: Math.max(0, bottomSafe - r.bottom - 12),
+      spaceAbove: Math.max(0, r.top - getTopSafeInset()),
+    };
+  };
+  const syncMobileMenuLayout = (optionCount) => {
+    const trig = mobileSelectTriggerRef.current;
+    if (!trig || typeof window === "undefined") return;
+    const { spaceBelow, spaceAbove } = measureMenuSpace(trig);
     const rowH = window.matchMedia("(pointer: coarse)").matches ? 44 : 36;
     const estH = Math.min(320, Math.max(1, optionCount) * rowH + 12);
     const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
@@ -69,30 +97,45 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     const inp = searchInputRef.current;
     if (!inp || typeof window === "undefined") return;
     const r = inp.getBoundingClientRect();
-    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    const vv = window.visualViewport;
+    const visibleH = vv ? vv.height + vv.offsetTop : window.innerHeight;
+    const spaceBelow = Math.max(0, visibleH - r.bottom - 12);
     const spaceAbove = Math.max(0, r.top - getTopSafeInset());
     const estH = 260;
     const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
     setSuggestPlaceTop(placeTop);
     setSuggestMenuMaxH(Math.max(96, Math.min(288, Math.floor(placeTop ? spaceAbove : spaceBelow))));
   };
-  // Plays the menu's CSS exit, then unmounts it.
-  const closeMobileSelect = () => {
-    const menu = document.getElementById("sgc-dir-mobile-menu");
-    if (!menu || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      setMobileSelectOpen(false);
+  // Plays a menu's CSS exit, then unmounts it.
+  const closeMenu = (id, setOpen) => {
+    const menu = document.getElementById(id);
+    if (!menu || !menu.isConnected || prefersReducedMotion()) {
+      setOpen(false);
       return;
     }
     if (menu.dataset.closing) return;
-    menu.dataset.closing = "true";
-    setTimeout(() => setMobileSelectOpen(false), 110);
+    const token = String(performance.now());
+    menu.dataset.closing = token;
+    Promise.allSettled(menu.getAnimations().map((a) => a.finished)).then(() => {
+      if (menu.dataset.closing === token) setOpen(false);
+    });
   };
+  const cancelMenuExit = (id) => {
+    const menu = document.getElementById(id);
+    if (!menu || !menu.dataset.closing) return false;
+    delete menu.dataset.closing;
+    return true;
+  };
+  const closeMobileSelect = () => closeMenu("sgc-dir-mobile-menu", setMobileSelectOpen);
+  const closeSortMenu = () => closeMenu("sgc-dir-sort-menu", setSortOpen);
   const popoverTimerRef = useRef(null);
   const popoverStateRef = useRef(popoverState);
   popoverStateRef.current = popoverState;
   const lastPointerRef = useRef({ x: null, y: null });
   const lastProviderRef = useRef(null);
   const focusProviderRef = useRef(false);
+  const restoreProviderFocusRef = useRef(false);
+  const revealProviderRef = useRef(false);
 
   useEffect(() => {
     if (!mobileSelectOpen) return;
@@ -133,13 +176,38 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   }, [mobileSelectOpen]);
 
   useEffect(() => {
+    if (!sortOpen) return undefined;
+    const openWidth = window.innerWidth;
+    const onPointerDown = (e) => {
+      if (sortWrapRef.current && !sortWrapRef.current.contains(e.target)) closeSortMenu();
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") closeSortMenu();
+    };
+    const onResize = () => {
+      if (window.innerWidth !== openWidth) setSortOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [sortOpen]);
+
+  useEffect(() => {
     if (!suggestOpen || !query.trim()) return;
     syncSuggestLayout();
+    const vv = window.visualViewport;
     window.addEventListener("resize", syncSuggestLayout);
     window.addEventListener("scroll", syncSuggestLayout, true);
+    if (vv) vv.addEventListener("resize", syncSuggestLayout);
     return () => {
       window.removeEventListener("resize", syncSuggestLayout);
       window.removeEventListener("scroll", syncSuggestLayout, true);
+      if (vv) vv.removeEventListener("resize", syncSuggestLayout);
     };
   }, [suggestOpen, query]);
 
@@ -347,16 +415,19 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   useEffect(() => {
     cancelPopoverClose();
     dispatchPopover({ type: "reset" });
-  }, [index, query, selected, roleModality, provider, filterSignature, showAllText, mode, section]);
+  }, [index, query, selected, roleModality, provider, filterSignature, gridLimits, mode, section]);
+  const fadeIn = (elements, from) => {
+    if (prefersReducedMotion()) return;
+    for (const el of elements) {
+      el.animate([{ opacity: from }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
+    }
+  };
   // Results fade in when the reader replaces them by filter, provider, or Back. Typing and page load stay instant.
   const fadeResultsRef = useRef(false);
   useEffect(() => {
     if (!fadeResultsRef.current) return;
     fadeResultsRef.current = false;
-    if (!dirRef.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    for (const el of dirRef.current.querySelectorAll(":scope > :not(.sgc-dir-bar)")) {
-      el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: "ease-out" });
-    }
+    if (dirRef.current) fadeIn(dirRef.current.querySelectorAll(":scope > :not(.sgc-dir-bar)"), 0.6);
   }, [provider, selected, roleModality, filterSignature]);
   const hasFilters = Boolean(selected || roleModality || provider || trimmedQuery || filters.length);
   const capabilities = vocab.capabilities || {};
@@ -370,16 +441,30 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
       id, terms: [useCaseLabels[id], ...(id === "reranking" ? ["reranker"] : [])], field: "use_cases",
     })),
   ];
-  // Most recipes first, so the providers a reader most likely wants lead the shelf.
-  const providers = [];
-  if (marks && !isShort) {
+  const sortProviders = (list, order) => {
+    const byName = (a, b) => a.name.localeCompare(b.name, "en");
+    const byCount = (a, b) => b.count - a.count || byName(a, b);
+    const byUpdated = (a, b) => b.updated.localeCompare(a.updated) || byCount(a, b);
+    return [...list].sort(order === "name" ? byName : order === "recent" ? byUpdated : byCount);
+  };
+  const sortOptions = [
+    { value: "recipes", label: "Most Recipes" },
+    { value: "recent", label: "Recently Updated" },
+    { value: "name", label: "Name" },
+  ];
+  const providerEntries = [];
+  if (marks && section && !isShort) {
     for (const m of models) {
-      const entry = providers.find((p) => p.name === m.vendor);
-      if (entry) entry.count += 1;
-      else providers.push({ name: m.vendor, count: 1 });
+      // A recipe without a date is newer than the recency file.
+      const updated = m.updated || "9999-12-31";
+      const entry = providerEntries.find((p) => p.name === m.vendor);
+      if (entry) {
+        entry.count += 1;
+        if (updated > entry.updated) entry.updated = updated;
+      } else providerEntries.push({ name: m.vendor, count: 1, updated });
     }
-    providers.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   }
+  const providers = sortProviders(providerEntries, sortOrder);
   // Keep the existing modality, use-case and robotics deep links. Repeated
   // tag parameters narrow the result set without taking over the fragment.
   useEffect(() => {
@@ -425,7 +510,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
         focusProviderRef.current = false;
         // On phones the search and filters fill the first screen, so land on the results.
         const phone = window.matchMedia("(max-width: 639.98px)").matches;
-        const target = (phone && dirRef.current.querySelector(".sgc-dir-status-bar")) || dirRef.current;
+        const target = (phone && dirRef.current.querySelector(".sgc-dir-back")) || dirRef.current;
         target.scrollIntoView({ block: "start" });
         const heading = dirRef.current.querySelector(".sgc-provider-head h2");
         if (heading) heading.focus({ preventScroll: true });
@@ -433,11 +518,17 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
       return;
     }
     const name = lastProviderRef.current;
+    const shouldFocus = restoreProviderFocusRef.current && document.activeElement === document.body;
+    const shouldReveal = revealProviderRef.current;
     lastProviderRef.current = null;
-    if (!name || !dirRef.current || document.activeElement !== document.body) return;
+    restoreProviderFocusRef.current = false;
+    revealProviderRef.current = false;
+    if (!name || !dirRef.current || !(shouldFocus || shouldReveal)) return;
     const tile = [...dirRef.current.querySelectorAll(".sgc-provider")]
       .find((a) => a.getAttribute("href") === `?provider=${encodeURIComponent(name)}`);
-    if (tile) tile.focus();
+    if (!tile) return;
+    if (shouldFocus) tile.focus();
+    else tile.scrollIntoView({ block: "nearest" });
   }, [provider]);
   // The shelf gives way to the provider's recipes in place, so bring them into view and
   // move focus to their heading. Browser Back returns to the shelf.
@@ -445,6 +536,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     focusProviderRef.current = true;
+    restoreProviderFocusRef.current = event.detail === 0;
     navigate(hash, filters, name);
   };
   const toggleTag = (id) => navigate(selected === id && !roleModality ? "" : id, filters);
@@ -456,6 +548,18 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const resetAll = () => {
     navigate("", [], null);
     clearSearch();
+  };
+  // Returns to the shelf at the tile that opened the provider. A keyboard reader keeps focus there,
+  // or in the search field when no provider was open.
+  const backToProviders = (event) => {
+    const keyboard = event.detail === 0;
+    if (provider) {
+      restoreProviderFocusRef.current = keyboard;
+      revealProviderRef.current = true;
+    } else if (keyboard && searchInputRef.current) {
+      searchInputRef.current.focus({ preventScroll: true });
+    }
+    resetAll();
   };
   // Card tags link to all matches. A fragment-only or same-URL navigation
   // can leave the current component mounted with the old search still active.
@@ -634,22 +738,26 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     if (typeof document === "undefined") return undefined;
     const rootEl = dirRef.current;
     if (!rootEl) return undefined;
+    let cancelled = false;
     const measure = () => {
+      if (cancelled) return;
       const tagsEl = rootEl.querySelector(".sgc-model-card-tags");
       if (!tagsEl) return;
       const nextWidth = Math.floor(tagsEl.clientWidth);
       const sampleTag = tagsEl.querySelector(".sgc-model-tag");
       const cs = sampleTag ? window.getComputedStyle(sampleTag) : null;
       const nextFont = cs ? `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}` : "";
+      const fontsReady = document.fonts ? document.fonts.status === "loaded" : true;
       if (nextWidth > 0) {
         setTagRowMetrics((prev) =>
-          Math.abs(prev.width - nextWidth) >= 2 || prev.font !== nextFont
-            ? { width: nextWidth, font: nextFont }
+          Math.abs(prev.width - nextWidth) >= 2 || prev.font !== nextFont || prev.fontsReady !== fontsReady
+            ? { width: nextWidth, font: nextFont, fontsReady }
             : prev,
         );
       }
     };
     measure();
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure);
     let ro = null;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(measure);
@@ -657,53 +765,122 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     }
     window.addEventListener("resize", measure);
     return () => {
+      cancelled = true;
       if (ro) ro.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [isUseCases, section, selected, query, filters.length, showAllText]);
+  }, [isUseCases, section, selected, query, provider, filters.length]);
 
-  const measureTagWidth = (() => {
-    let ctx = null;
-    if (typeof document !== "undefined" && tagRowMetrics.font) {
-      const canvas = document.createElement("canvas");
-      ctx = canvas.getContext && canvas.getContext("2d");
-      if (ctx) ctx.font = tagRowMetrics.font;
+  // One canvas and one width per label. Widths measured before the web font loads are dropped.
+  const measureTagWidth = (label) => {
+    const cache = measureCacheRef.current;
+    const text = String(label || "");
+    const { font, fontsReady } = tagRowMetrics;
+    const key = `${font}|${fontsReady}`;
+    if (cache.key !== key) {
+      cache.key = key;
+      cache.widths.clear();
+      if (font && !cache.ctx) cache.ctx = document.createElement("canvas").getContext("2d");
+      if (font && cache.ctx) cache.ctx.font = font;
     }
-    return (label) => {
-      const text = String(label || "");
-      if (ctx) return Math.ceil(ctx.measureText(text).width) + 16;
-      return Math.ceil(text.length * 6.4) + 16;
-    };
-  })();
+    if (!cache.widths.has(text)) {
+      const width = font && cache.ctx ? cache.ctx.measureText(text).width : text.length * 6.4;
+      cache.widths.set(text, width + 16);
+    }
+    return cache.widths.get(text);
+  };
 
   const packSingleRowTags = (tagItems, budgetPx = 186, widthOf) => {
     if (tagItems.length <= 1) return { visible: tagItems, hidden: [] };
     const estWidth = widthOf || ((label) => Math.ceil(String(label || "").length * 6.4) + 16);
     const gap = 4;
-    const moreReserve = Math.max(30, estWidth(`+${tagItems.length}`)) + gap;
-    let total = 0;
-    for (let i = 0; i < tagItems.length; i += 1) {
-      total += (i > 0 ? gap : 0) + estWidth(tagItems[i].label);
-    }
+    const widths = tagItems.map((item) => estWidth(item.label));
+    const total = widths.reduce((sum, w) => sum + w, 0) + gap * (tagItems.length - 1);
     if (total <= budgetPx) return { visible: tagItems, hidden: [] };
+    // A tag that overflows is skipped, so a shorter one after it can use the space.
     const visible = [];
+    const hidden = [];
     let used = 0;
-    for (let i = 0; i < tagItems.length; i += 1) {
-      const w = estWidth(tagItems[i].label);
-      const next = used + (visible.length > 0 ? gap : 0) + w;
-      if (visible.length > 0 && next + moreReserve > budgetPx) break;
-      visible.push(tagItems[i]);
-      used = next;
-    }
-    return { visible, hidden: tagItems.slice(visible.length) };
+    tagItems.forEach((item, i) => {
+      const next = used + (visible.length > 0 ? gap : 0) + widths[i];
+      const hiddenAfter = tagItems.length - visible.length - 1;
+      const moreReserve = hiddenAfter > 0 ? gap + Math.max(widthOf ? 0 : 30, estWidth(`+${hiddenAfter}`)) : 0;
+      if (next + moreReserve <= budgetPx) {
+        visible.push(item);
+        used = next;
+      } else hidden.push(item);
+    });
+    if (!visible.length) visible.push(hidden.shift());
+    return { visible, hidden };
   };
 
-  const renderGrid = (items, highlightTag, scopeKey = "") => {
+  // 24, 48, 84, 132, 192, ... and straight to the end when at most 18 cards would remain.
+  const nextVisibleLimit = (current, total) => {
+    let next = 24;
+    for (let step = 24; next <= current; step += 12) next += step;
+    return total - next <= 18 ? total : next;
+  };
+
+  const viewKey = [mode, section, trimmedQuery, selected, roleModality, provider, filterSignature].join("|");
+  const sectionLimits = gridLimits.view === viewKey ? gridLimits.limits : {};
+  // Collapsing removes content above the controls, so scroll with them to keep them in place.
+  const holdInPlace = (el) => {
+    const top = el.getBoundingClientRect().top;
+    requestAnimationFrame(() => window.scrollBy({ top: el.getBoundingClientRect().top - top, behavior: "instant" }));
+  };
+  const setSectionLimit = (event, scope, limit) => {
+    const controls = event.currentTarget.closest(".sgc-dir-expand");
+    const grid = controls.previousElementSibling;
+    const before = grid.children.length;
+    const keyboard = event.detail === 0;
+    if (limit < before) holdInPlace(controls);
+    setGridLimits({ view: viewKey, limits: { ...sectionLimits, [scope]: limit } });
+    requestAnimationFrame(() => {
+      const added = [...grid.children].slice(before);
+      fadeIn(added, 0);
+      if (!keyboard) return;
+      const target = added.length ? added[0].querySelector("a") : controls.querySelector("button");
+      if (target) target.focus({ preventScroll: !added.length });
+    });
+  };
+  const renderExpandControls = (scope, label, shown, total) => {
+    const next = nextVisibleLimit(shown, total);
+    const step = next - shown;
+    return (
+      <div className="sgc-dir-expand" role="group" aria-label={`${label} models shown`}>
+        {shown < total ? (
+          <button type="button" className="sgc-dir-btn" onClick={(e) => setSectionLimit(e, scope, next)}>
+            <span>{next === total ? `Show remaining ${step}` : `Show ${step} more`}</span>
+            <span className="sgc-dir-progress">{`(${shown} of ${total})`}</span>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.538" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+            </svg>
+          </button>
+        ) : null}
+        {next < total ? (
+          <button type="button" className="sgc-dir-link" onClick={(e) => setSectionLimit(e, scope, total)}>
+            {`Show all ${total}`}
+          </button>
+        ) : null}
+        {shown > previewLimit ? (
+          <button type="button" className="sgc-dir-link" onClick={(e) => setSectionLimit(e, scope, previewLimit)}>
+            Show fewer
+          </button>
+        ) : null}
+      </div>
+    );
+  };
+
+  const partialGrids = [];
+  const renderGrid = (items, highlightTag, scopeKey = "", label = "matching") => {
     if (!items.length) return null;
     const gridScope = scopeKey || highlightTag || "all";
-    return (
+    const expandable = !isShort && items.length > previewLimit;
+    const shown = expandable ? Math.min(items.length, sectionLimits[gridScope] || previewLimit) : items.length;
+    if (shown < items.length) partialGrids.push(`${shown} of ${items.length} ${label}`);
+    const grid = (
       <div className="sgc-model-grid" role="list">
-        {items.map((m) => {
+        {items.slice(0, shown).map((m) => {
           const desc = cleanText(m.description);
           const cardTags = buildCardTags(m, highlightTag);
           const cardKey = `${gridScope}:${m.href}`;
@@ -715,7 +892,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                 <a className="sgc-model-card-link" href={m.href}>
                   <span className="sgc-model-card-top">
                     <span className="sgc-model-card-vendor">
-                      {renderMark(m.vendor)}
+                      {renderMark(m.vendor, { lazy: true })}
                       {m.vendor}
                     </span>
                     <svg
@@ -725,7 +902,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                       viewBox="0 0 16 16"
                       fill="none"
                       stroke="currentColor"
-                      strokeWidth="1.25"
+                      strokeWidth="1.429"
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       aria-hidden="true"
@@ -830,42 +1007,171 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
         })}
       </div>
     );
+    return <>{grid}{expandable ? renderExpandControls(gridScope, label, shown, items.length) : null}</>;
   };
 
   // Providers that publish no brand mark get a neutral initial. Names sit beside every
-  // mark, so the artwork is decorative. Both variants load up front: a lazy image that the
-  // theme hides would leave a gap after a theme change.
-  const renderMark = (name) => {
+  // mark, so the artwork is decorative. Only the active theme's artwork loads.
+  const renderMark = (name, { lazy = false, priority = false } = {}) => {
     if (!marks) return null;
     const mark = hasOwn(marks, name) ? marks[name] : null;
     if (!mark) return <span className="sgc-mark sgc-mark-initial" aria-hidden="true">{name.slice(0, 1)}</span>;
     return (
       <span className="sgc-mark" aria-hidden="true">
-        <img className={mark.dark ? "sgc-mark-light" : undefined} src={mark.light} alt="" style={{ aspectRatio: `auto ${mark.ratio}` }} />
-        {mark.dark ? <img className="sgc-mark-dark" src={mark.dark} alt="" style={{ aspectRatio: `auto ${mark.ratio}` }} /> : null}
+        <img
+          loading={lazy ? "lazy" : undefined}
+          fetchPriority={priority ? "high" : undefined}
+          decoding="async"
+          src={mark.dark && isDark ? mark.dark : mark.light}
+          alt=""
+          style={{
+            aspectRatio: `auto ${mark.ratio}`,
+            "--sgc-mark-scale": Number((1 / Math.sqrt(mark.ratio)).toFixed(3)),
+          }}
+        />
       </span>
     );
   };
 
-  // Collapsing removes content above the button, so scroll with it to keep it in place.
-  const holdInPlace = (button) => {
-    const top = button.getBoundingClientRect().top;
-    requestAnimationFrame(() => window.scrollBy({ top: button.getBoundingClientRect().top - top, behavior: "instant" }));
+  // On a cold visit the first shelf rows stay hidden until their marks decode, for at most 120ms,
+  // so they appear together. Warmed marks are complete already and show on the first frame.
+  const showProviderShelf = providers.length > 0 && !hasFilters;
+  useEffect(() => {
+    const grid = shelfGridRef.current;
+    if (!grid || !showProviderShelf) return undefined;
+    const reveal = () => {
+      grid.dataset.marksReady = "true";
+    };
+    const pending = [...grid.querySelectorAll(".sgc-mark > img")]
+      .slice(0, eagerMarks)
+      .filter((img) => !(img.complete && img.naturalWidth > 0));
+    if (!pending.length) {
+      reveal();
+      return undefined;
+    }
+    grid.dataset.marksReady = "false";
+    const timer = setTimeout(reveal, 120);
+    Promise.allSettled(pending.map((img) => img.decode())).then(reveal);
+    return () => clearTimeout(timer);
+  }, [showProviderShelf]);
+
+  const openSortMenu = () => {
+    const { spaceBelow, spaceAbove } = measureMenuSpace(sortTriggerRef.current);
+    const estH = sortOptions.length * (window.matchMedia("(pointer: coarse)").matches ? 44 : 30) + 34;
+    setSortPlaceTop(spaceBelow < estH && spaceAbove > spaceBelow);
+    setSortIdx(sortOptions.findIndex((opt) => opt.value === sortOrder));
+    setSortOpen(true);
   };
+  const pickSort = (value) => {
+    if (value !== sortOrder) {
+      setSortOrder(value);
+      if (shelfGridRef.current) fadeIn([shelfGridRef.current], 0.6);
+    }
+    closeSortMenu();
+  };
+  const onSortKeyDown = (e) => {
+    const last = sortOptions.length - 1;
+    const moves = {
+      ArrowDown: sortIdx === last ? 0 : sortIdx + 1,
+      ArrowUp: sortIdx === 0 ? last : sortIdx - 1,
+      Home: 0,
+      End: last,
+    };
+    if (e.key === "Tab") setSortOpen(false);
+    else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (sortOpen) pickSort(sortOptions[sortIdx].value);
+      else openSortMenu();
+    } else if (hasOwn(moves, e.key)) {
+      if (!sortOpen && !e.key.startsWith("Arrow")) return;
+      e.preventDefault();
+      if (sortOpen) setSortIdx(moves[e.key]);
+      else openSortMenu();
+    }
+  };
+  const renderSortMenu = () => (
+    <div className="sgc-dir-sort" ref={sortWrapRef}>
+      <button
+        type="button"
+        ref={sortTriggerRef}
+        className="sgc-provider-order"
+        role="combobox"
+        aria-label="Sort providers"
+        aria-haspopup="listbox"
+        aria-expanded={sortOpen}
+        aria-controls={sortOpen ? "sgc-dir-sort-menu" : undefined}
+        aria-activedescendant={sortOpen ? `sgc-dir-sort-opt-${sortIdx}` : undefined}
+        onClick={(e) => {
+          // Safari leaves a clicked button unfocused, which would drop the arrow keys.
+          e.currentTarget.focus();
+          if (!sortOpen) openSortMenu();
+          else if (!cancelMenuExit("sgc-dir-sort-menu")) closeSortMenu();
+        }}
+        onKeyDown={onSortKeyDown}
+      >
+        <svg className="sgc-dir-sort-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.429" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4.75 12.75V3.25m0 0L2.5 5.5m2.25-2.25L7 5.5M11.25 3.25v9.5m0 0 2.25-2.25m-2.25 2.25L9 10.5" />
+        </svg>
+        <span>{sortOptions.find((opt) => opt.value === sortOrder).label}</span>
+        <svg className="sgc-dir-sort-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.429" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4.5 6.25 8 9.75l3.5-3.5" />
+        </svg>
+      </button>
+      {sortOpen ? (
+        <div
+          id="sgc-dir-sort-menu"
+          role="listbox"
+          aria-labelledby="sgc-dir-sort-heading"
+          className="sgc-dir-sort-menu"
+          data-align="end"
+          data-placement={sortPlaceTop ? "top" : "bottom"}
+        >
+          <div id="sgc-dir-sort-heading" className="sgc-dir-sort-heading" role="presentation">
+            Sort By
+          </div>
+          {sortOptions.map((opt, idx) => (
+            <button
+              key={opt.value}
+              id={`sgc-dir-sort-opt-${idx}`}
+              type="button"
+              role="option"
+              tabIndex={-1}
+              aria-selected={opt.value === sortOrder}
+              data-highlighted={idx === sortIdx ? "true" : undefined}
+              className="sgc-dir-sort-option"
+              onMouseEnter={() => setSortIdx(idx)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pickSort(opt.value)}
+            >
+              <span>{opt.label}</span>
+              {opt.value === sortOrder ? (
+                <svg className="sgc-dir-sort-check" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.429" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
+                </svg>
+              ) : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
 
   const renderProviderShelf = () => {
-    if (!providers.length || hasFilters) return null;
+    if (!showProviderShelf) return null;
     return (
       <section className="sgc-provider-shelf" aria-label="Providers">
         <div className="sgc-dir-head">
-          <h2 className="sgc-dir-title">Providers</h2>
-          <span className="sgc-dir-count">{providers.length}</span>
+          <div className="sgc-dir-head-title">
+            <h2 className="sgc-dir-title">Providers</h2>
+            <span className="sgc-dir-count">{providers.length}</span>
+          </div>
+          {renderSortMenu()}
         </div>
-        <ul className="sgc-provider-grid">
-          {providers.map((p) => (
+        <ul className="sgc-provider-grid" ref={shelfGridRef}>
+          {providers.map((p, i) => (
             <li key={p.name}>
               <a className="sgc-provider" href={`?provider=${encodeURIComponent(p.name)}`} onClick={(e) => openProvider(e, p.name)}>
-                {renderMark(p.name)}
+                {renderMark(p.name, { lazy: i >= 18, priority: i < eagerMarks })}
                 <span className="sgc-provider-name">{p.name}</span>
                 <span className="sgc-provider-count">{p.count === 1 ? "1 recipe" : `${p.count} recipes`}</span>
               </a>
@@ -902,7 +1208,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
             <div className="sgc-dir-blurb">
               Video models with audio output, either generated jointly with video or muxed from a supplied driving soundtrack.
             </div>
-            {renderGrid(videoAudioList, highlightTag, "audio-video")}
+            {renderGrid(videoAudioList, highlightTag, "audio-video", "Video + Audio")}
           </section>
         ) : null}
         {audioOnlyList.length ? (
@@ -914,7 +1220,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
             <div className="sgc-dir-blurb">
               End-to-end speech, voice generation, and text-to-speech models.
             </div>
-            {renderGrid(audioOnlyList, highlightTag, "audio-speech")}
+            {renderGrid(audioOnlyList, highlightTag, "audio-speech", "Speech")}
           </section>
         ) : null}
       </div>
@@ -960,7 +1266,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                 <span className="sgc-dir-count">{actionList.length}</span>
               </div>
               {renderRoleBlurb(true)}
-              {renderGrid(actionList, null, "robotics-action")}
+              {renderGrid(actionList, null, "robotics-action", "action policy")}
             </section>
           ) : null}
           {worldList.length ? (
@@ -970,7 +1276,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                 <span className="sgc-dir-count">{worldList.length}</span>
               </div>
               {renderRoleBlurb(false)}
-              {renderGrid(worldList, null, "robotics-world")}
+              {renderGrid(worldList, null, "robotics-world", "world")}
             </section>
           ) : null}
           {otherList.length ? (
@@ -979,7 +1285,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                 <h3 className="sgc-dir-subtitle">Other Robotics &amp; Physical AI models</h3>
                 <span className="sgc-dir-count">{otherList.length}</span>
               </div>
-              {renderGrid(otherList, null, "robotics-other")}
+              {renderGrid(otherList, null, "robotics-other", "other robotics")}
             </section>
           ) : null}
         </div>
@@ -1006,7 +1312,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
               <div className="sgc-dir-blurb">
                 Generate video and synchronized audio together, or animate video from a supplied driving soundtrack.
               </div>
-              {renderGrid(jointAudioList, null, "video-audio")}
+              {renderGrid(jointAudioList, null, "video-audio", "Video + Audio")}
             </section>
           ) : null}
           {videoOnlyList.length ? (
@@ -1018,7 +1324,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
               <div className="sgc-dir-blurb">
                 Text-to-video, image-to-video, character animation, and video super-resolution models.
               </div>
-              {renderGrid(videoOnlyList, null, "video-only")}
+              {renderGrid(videoOnlyList, null, "video-only", "Video")}
             </section>
           ) : null}
         </div>
@@ -1031,7 +1337,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
           <span className="sgc-dir-count">{list.length}</span>
         </div>
         {hasOwn(useCaseBlurbs, tag) ? <div className="sgc-dir-blurb">{useCaseBlurbs[tag]}</div> : null}
-        {renderGrid(list, null, tag)}
+        {renderGrid(list, null, tag, useCaseLabels[tag])}
       </section>
     );
   };
@@ -1042,7 +1348,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
         <div className="sgc-dir-empty">
           <div className="sgc-dir-empty-title">No matching models</div>
           <button type="button" className="sgc-dir-btn" onClick={resetAll}>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.429" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
               <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
               <path d="M3.45 2.75v2.63h2.63" />
             </svg>
@@ -1056,11 +1362,10 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
       return (
         <section className="sgc-dir-section" aria-label={provider}>
           <div className="sgc-dir-head sgc-provider-head">
-            {renderMark(provider)}
             <h2 className="sgc-dir-title" tabIndex={-1}>{provider}</h2>
             <span className="sgc-dir-count">{filtered.length}</span>
           </div>
-          {renderGrid(filtered, null)}
+          {renderGrid(filtered, null, "provider", provider)}
         </section>
       );
     }
@@ -1081,7 +1386,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
             <span className="sgc-dir-count">{filtered.length}</span>
           </div>
           {renderRoleBlurb(isActionRole)}
-          {renderGrid(filtered, null)}
+          {renderGrid(filtered, null, "role", isActionRole ? "action policy" : "world")}
         </section>
       );
     }
@@ -1113,7 +1418,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
             ) : null}
           </div>
           {renderModalityBlurb(selected)}
-          {selected === "audio" ? renderAudioSubsections(filtered, selected) : renderGrid(filtered, selected)}
+          {selected === "audio" ? renderAudioSubsections(filtered, selected) : renderGrid(filtered, selected, "", modLabels[selected])}
         </section>
       );
     }
@@ -1123,9 +1428,6 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
         {modKeys.map((tag) => {
           const list = models.filter((m) => (m.modalities || []).includes(tag));
           if (!list.length) return null;
-          const isText = tag === "text";
-          const visible = isText && !showAllText ? list.slice(0, textPreviewLimit) : list;
-          const remaining = list.length - visible.length;
           return (
             <section key={tag} className="sgc-dir-section" aria-label={modLabels[tag] || tag}>
               <div className="sgc-dir-head">
@@ -1138,41 +1440,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                 ) : null}
               </div>
               {renderModalityBlurb(tag)}
-              {tag === "audio" ? renderAudioSubsections(visible, tag) : renderGrid(visible, tag)}
-              {isText && list.length > textPreviewLimit ? (
-                <div className="sgc-dir-expand">
-                  <button
-                    type="button"
-                    className="sgc-dir-btn"
-                    aria-expanded={showAllText ? "true" : "false"}
-                    onClick={(event) => {
-                      if (showAllText) holdInPlace(event.currentTarget);
-                      setShowAllText((v) => !v);
-                    }}
-                  >
-                    <span>{showAllText ? "Show fewer Text models" : `Show all ${list.length} Text models (${remaining} more)`}</span>
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.25"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                      style={{
-                        display: "block",
-                        flexShrink: 0,
-                        transform: showAllText ? "rotate(180deg)" : "none",
-                        transition: "transform 150ms ease",
-                      }}
-                    >
-                      <path d="M4.5 6.25 8 9.75l3.5-3.5" />
-                    </svg>
-                  </button>
-                </div>
-              ) : null}
+              {tag === "audio" ? renderAudioSubsections(list, tag) : renderGrid(list, tag, "", modLabels[tag])}
             </section>
           );
         })}
@@ -1180,15 +1448,17 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     );
   };
 
-  const isTextPreview =
-    !isUseCases && !hasFilters && !showAllText && (counts.text || 0) > textPreviewLimit;
-  const statusText = isTextPreview
-    ? `${baseModels.length} models (showing first ${textPreviewLimit} of ${counts.text} Text models)`
-    : isUseCases && !hasFilters ? `${baseModels.length} models across featured use cases`
+  // Rendering the cards first records which lists are cut short.
+  const content = renderContent();
+  const scopeText = isUseCases && !hasFilters ? `${baseModels.length} models across featured use cases`
+    : hasFilters ? `${filtered.length} of ${baseModels.length} ${isUseCases ? "featured " : ""}models`
+    : `${baseModels.length} models`;
+  const statusText = partialGrids.length ? `${scopeText} (showing ${partialGrids.join(", ")} models)`
+    : isUseCases && !hasFilters ? scopeText
     : `Showing ${filtered.length} of ${baseModels.length} ${isUseCases ? "featured " : ""}models`;
 
   if (isShort) {
-    return <div ref={dirRef} className="not-prose sgc-dir">{renderContent()}</div>;
+    return <div ref={dirRef} className="not-prose sgc-dir">{content}</div>;
   }
 
   return (
@@ -1256,7 +1526,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                 if (input) input.focus();
               }}
             >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.429" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M4.25 4.25 11.75 11.75" />
                 <path d="M11.75 4.25 4.25 11.75" />
               </svg>
@@ -1336,7 +1606,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                   aria-activedescendant={mobileSelectOpen ? `sgc-dir-mobile-opt-${mobileSelectIdx}` : undefined}
                   aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
                   onClick={() => {
-                    if (mobileSelectOpen) closeMobileSelect();
+                    if (mobileSelectOpen) cancelMenuExit("sgc-dir-mobile-menu") || closeMobileSelect();
                     else openMobileMenu();
                   }}
                   onKeyDown={(e) => {
@@ -1370,7 +1640,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                     viewBox="0 0 16 16"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="1.25"
+                    strokeWidth="1.538"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     aria-hidden="true"
@@ -1413,7 +1683,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                               viewBox="0 0 16 16"
                               fill="none"
                               stroke="currentColor"
-                              strokeWidth="1.3"
+                              strokeWidth="1.429"
                               strokeLinecap="round"
                               strokeLinejoin="round"
                               aria-hidden="true"
@@ -1463,7 +1733,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
               <button type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${provider} filter`}
                 onClick={() => navigate(hash, filters, null)}>
                 <span>{provider}</span>
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.667" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M4.25 4.25 11.75 11.75" />
                   <path d="M11.75 4.25 4.25 11.75" />
                 </svg>
@@ -1473,7 +1743,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
               <button key={tag.id} type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${tag.terms[0]} filter`}
                 onClick={() => navigate(hash, filters.filter((f) => f.id !== tag.id))}>
                 <span>{tag.terms[0]}</span>
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.667" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M4.25 4.25 11.75 11.75" />
                   <path d="M11.75 4.25 4.25 11.75" />
                 </svg>
@@ -1485,13 +1755,22 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
 
       {renderProviderShelf()}
 
+      {providers.length > 0 && hasFilters ? (
+        <button type="button" className="sgc-dir-link sgc-dir-back" onClick={backToProviders}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.429" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M9.75 3.75 5.5 8l4.25 4.25" />
+          </svg>
+          <span>All providers</span>
+        </button>
+      ) : null}
+
       <div className="sgc-dir-status-bar">
         <div className="sgc-dir-status" aria-live="polite">
           {statusText}
         </div>
         {hasFilters ? (
           <button type="button" className="sgc-dir-link" onClick={resetAll}>
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.429" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
               <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
               <path d="M3.45 2.75v2.63h2.63" />
             </svg>
@@ -1500,7 +1779,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
         ) : null}
       </div>
 
-      {renderContent()}
+      {content}
     </div>
   );
 };

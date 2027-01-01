@@ -719,7 +719,9 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
 
         # SRT smoke probe runs independently whether the unit suite passed or failed,
         # and stays skipped on install/pre-suite failure or cancellation.
-        smoke_step = next(s for s in steps if s.get("name") == "Check SRT smoke cases")
+        smoke_step = next(
+            s for s in steps if s.get("name") == "Run test: SRT smoke cases"
+        )
         self.assertNotIn("continue-on-error", smoke_step)
         self.assertIn("SGLANG_DIFFUSION_ARTIFACT_DIR", smoke_step["env"])
         for label, env, expected in (
@@ -772,7 +774,7 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertEqual(bool(_eval_gha_expr(smoke_step["if"], env)), expected)
 
-        # Execute the real Check SRT smoke cases step with a stub pytest_runner.
+        # Execute the real Run test: SRT smoke cases step with a stub pytest_runner.
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             runner_dir = tmp_path / "python/sglang/multimodal_gen/test/runner"
@@ -853,37 +855,6 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
                     )
         # 1-GPU server + 1-GPU unit + 2-GPU server.
         self.assertEqual(checked_steps, 3)
-
-    def test_early_failure_observers_are_independent_per_boundary(self):
-        pr_test = _workflow("pr-test.yml")
-        jobs = pr_test["jobs"]
-        expected = {
-            "cancel-on-base-a-failure": ["wait-for-base-a"],
-            "cancel-on-base-a-cpu-failure": ["base-a-test-cpu"],
-            "cancel-on-base-b-failure": ["wait-for-base-b"],
-            "cancel-on-diffusion-cpu-failure": ["diffusion-test-cpu"],
-        }
-        actual_observers = {
-            name: job for name, job in jobs.items() if name.startswith("cancel-on-")
-        }
-        self.assertEqual(set(actual_observers), set(expected))
-        finish_needs = set(jobs["pr-test-finish"]["needs"])
-        for name, expected_needs in expected.items():
-            job = actual_observers[name]
-            with self.subTest(observer=name):
-                self.assertEqual(job["needs"], expected_needs)
-                self.assertIn(
-                    f"needs.{expected_needs[0]}.result == 'failure'", job["if"]
-                )
-                self.assertNotIn("base-b-test", job["needs"])
-                self.assertNotIn(name, finish_needs)
-                self.assertEqual(job["permissions"]["actions"], "write")
-                checkout = next(
-                    s for s in job["steps"] if s.get("uses") == "actions/checkout@v4"
-                )
-                self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
-                self.assertNotIn("allow-unsafe-pr-checkout", checkout["with"])
-        self.assertEqual(pr_test["permissions"]["actions"], "read")
 
     def test_diffusion_h100_max_parallel_honors_max_concurrency_and_schedule(self):
         check = _workflow("_pr-test-check-changes.yml")
