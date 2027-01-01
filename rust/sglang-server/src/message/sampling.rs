@@ -430,8 +430,8 @@ impl SamplingParams {
         }
         self.stop_regex_max_len = stop_regex_max_len;
 
-        // Python `raise_if_tokenizer_required`: these need `tokenizer.decode` /
-        // `eos_token_id`, which `skip_tokenizer_init` does not have.
+        // Python `raise_if_tokenizer_required`: these need `tokenizer.decode`,
+        // which `skip_tokenizer_init` does not have.
         if skip_tokenizer_init {
             if !self.stop_strs.is_empty() {
                 return Err(bad(
@@ -446,13 +446,6 @@ impl SamplingParams {
                      tokenizer to decode tokens to text for matching)"
                         .into(),
                 ));
-            }
-            if self.min_new_tokens > 0 {
-                return Err(bad(format!(
-                    "min_new_tokens={} is unavailable when skip_tokenizer_init=True \
-                     (requires a tokenizer for eos_token_id)",
-                    self.min_new_tokens
-                )));
             }
         }
 
@@ -1130,15 +1123,11 @@ mod tests {
     }
 
     /// `skip_tokenizer_init` has no tokenizer, so the text-matching stop features
-    /// and `min_new_tokens` (needs eos_token_id) are 400s, not silent no-ops.
+    /// are 400s, not silent no-ops. `min_new_tokens` only needs token ids.
     /// Mirrors Python `raise_if_tokenizer_required`.
     #[test]
     fn tokenizer_dependent_features_rejected_without_tokenizer() {
-        for json in [
-            r#"{"stop": "END"}"#,
-            r#"{"stop_regex": "\\d+"}"#,
-            r#"{"min_new_tokens": 1}"#,
-        ] {
+        for json in [r#"{"stop": "END"}"#, r#"{"stop_regex": "\\d+"}"#] {
             let mut sp: SamplingParams = serde_json::from_str(json).expect("parses");
             assert!(
                 sp.normalize(true, TEST_VOCAB).is_err(),
@@ -1148,6 +1137,8 @@ mod tests {
         // The same params are fine when a tokenizer is present.
         let mut sp: SamplingParams = serde_json::from_str(r#"{"stop": "END"}"#).unwrap();
         assert!(sp.normalize(false, TEST_VOCAB).is_ok());
+        let mut sp: SamplingParams = serde_json::from_str(r#"{"min_new_tokens": 1}"#).unwrap();
+        assert!(sp.normalize(true, TEST_VOCAB).is_ok());
     }
 
     /// `logit_bias` keys index the logits row, so an out-of-vocab id is a 400
