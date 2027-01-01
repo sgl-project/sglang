@@ -288,6 +288,9 @@ def _forward_with_allreduce_fusion(
     use_attn_tp_group: bool = True,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Shared allreduce-fused RMSNorm logic usable by any norm."""
+    call_norm = (
+        norm_module if isinstance(norm_module, nn.Module) else norm_module.forward
+    )
     if residual is not None:
         from sglang.srt.distributed import (
             attention_tensor_model_parallel_all_reduce,
@@ -319,6 +322,20 @@ def _forward_with_allreduce_fusion(
                 if fused_result is not None:
                     return fused_result
             else:
+                from sglang.srt.layers.communication.pcie_ar_fusion import (
+                    try_pcie_push_allreduce_residual_rmsnorm,
+                )
+
+                fused_result = try_pcie_push_allreduce_residual_rmsnorm(
+                    norm_module=norm_module,
+                    input_tensor=x,
+                    residual=residual,
+                    weight=weight,
+                    eps=norm_module.variance_epsilon,
+                    use_attn_tp_group=use_attn_tp_group,
+                )
+                if fused_result[0] is not None:
+                    return fused_result
                 fused_result = flashinfer_allreduce_residual_rmsnorm(
                     input_tensor=x,
                     residual=residual,
@@ -338,14 +355,14 @@ def _forward_with_allreduce_fusion(
                     x = deferred_post_experts_all_reduce(x)
                 if post_residual_addition is None:
                     residual = residual.clone()
-                return norm_module.forward(x, residual, None)
+                return call_norm(x, residual, None)
 
             # For AITER route, preserve correctness when fused path is unavailable.
             if _use_aiter and get_exec().comm.enable_aiter_allreduce_fusion:
                 x = tensor_model_parallel_all_reduce(x)
-                return norm_module.forward(x, residual, None)
+                return call_norm(x, residual, None)
 
-    return norm_module.forward(x, residual, post_residual_addition)
+    return call_norm(x, residual, post_residual_addition)
 
 
 def _forward_with_allreduce_fusion_quant_per_group(

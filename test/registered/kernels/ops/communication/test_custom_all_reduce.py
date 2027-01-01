@@ -680,6 +680,225 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
     torch.testing.assert_close(out_ref, _eager_all_reduce(comm, inp), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("hidden_size", [2048, 4096])
+@torch.inference_mode()
+def test_pcie_push_all_reduce_residual_norm_eager_and_graph(hidden_size: int) -> None:
+    """PCIe P2P Lamport push AR+Residual+RMSNorm matches reference in 1-shot and
+    dual-switch island modes across +0-heavy inputs, multi-wave rows, and CG replay."""
+    from sglang.kernels.ops.communication.pcie_push_ar_fusion import (
+        NUM_LAMPORT_PHASES,
+        SUPPORTED_WORLD_SIZES,
+        pcie_push_all_reduce_residual_norm,
+    )
+    from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    coord = init_world_group_once()
+    world_size = coord.world_size
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        pytest.skip(f"PCIe push AR fusion supports world sizes {SUPPORTED_WORLD_SIZES}")
+    if torch.version.hip is not None:
+        pytest.skip("CUDA-only PCIe P2P push kernel")
+
+    local_rank = int(os.environ["LOCAL_RANK"])
+    device = torch.device(f"cuda:{local_rank}")
+    nccl_group = init_nccl_group_once()
+    rank = coord.rank
+
+    max_payload = 2 * 1024 * 1024
+    island_candidates = [world_size]
+    if world_size == 8:
+        island_candidates.append(4)
+    elif world_size == 4:
+        island_candidates.append(2)
+
+    phase_bytes = max(
+        world_size * max_payload,
+        9 * (max_payload // 2),
+    )
+    total_bytes = NUM_LAMPORT_PHASES * phase_bytes
+    lib = CudaRTLibrary()
+    lib.cudaSetDevice(local_rank)
+    own_ptr = lib.cudaMalloc(total_bytes)
+    lib.cudaMemset(own_ptr, 0, total_bytes)
+    lib.cudaDeviceSynchronize()
+    handle = lib.cudaIpcGetMemHandle(own_ptr)
+
+    all_handles = [[None] for _ in range(world_size)]
+    all_handles[rank][0] = handle
+    ranks = sorted(dist.get_process_group_ranks(group=coord.cpu_group))
+    for i, src in enumerate(ranks):
+        dist.broadcast_object_list(
+            all_handles[i], src=src, group=coord.cpu_group, device="cpu"
+        )
+    peer_ptrs = []
+    slab_ptrs = []
+    for i in range(world_size):
+        if i == rank:
+            slab_ptrs.append(int(own_ptr.value))
+        else:
+            p = lib.cudaIpcOpenMemHandle(all_handles[i][0])
+            peer_ptrs.append(p)
+            slab_ptrs.append(int(p.value))
+    slab_ptrs_cpu = torch.tensor(slab_ptrs, dtype=torch.int64, device="cpu")
+    counter = torch.zeros(1, dtype=torch.int64, device=device)
+    dist.barrier(group=coord.cpu_group)
+
+    try:
+        eps = 1e-6
+        g_shared = torch.Generator(device=device).manual_seed(42 + hidden_size)
+        gamma = (
+            1.0 + 0.1 * torch.randn(hidden_size, device=device, generator=g_shared)
+        ).bfloat16()
+
+        def _refs(
+            partials: list[torch.Tensor], res_in: torch.Tensor, eff_island: int
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            # Match the kernel's exact 1-shot or 2-stage BF16 tree reduction + BF16 residual add.
+            if eff_island < world_size:
+                i0 = (
+                    torch.stack([t.float() for t in partials[:eff_island]], dim=0)
+                    .sum(dim=0)
+                    .bfloat16()
+                )
+                i1 = (
+                    torch.stack([t.float() for t in partials[eff_island:]], dim=0)
+                    .sum(dim=0)
+                    .bfloat16()
+                )
+                tree_ar = (i0.float() + i1.float()).bfloat16()
+            else:
+                # 1-shot sums starting from rank 0 in rank order inside sum_vecs_bf16.
+                acc = partials[0].float()
+                for t in partials[1:]:
+                    acc = acc + t.float()
+                tree_ar = acc.bfloat16()
+            tree_res = tree_ar + res_in
+            tree_out = (
+                tree_res.float()
+                * torch.rsqrt(tree_res.float().pow(2).mean(dim=-1, keepdim=True) + eps)
+                * gamma.float()
+            ).bfloat16()
+            flat_res = (
+                torch.stack([t.float() for t in partials], dim=0)
+                .sum(dim=0)
+                .bfloat16()
+                .float()
+                + res_in.float()
+            ).bfloat16()
+            return tree_res, tree_out, flat_res
+
+        for island_size in island_candidates:
+            slot_bytes = (
+                max_payload if island_size == world_size else max_payload // island_size
+            )
+            for rows in (1, 7, 32, 160):
+                g = torch.Generator(device=device).manual_seed(1000 + rows * 17 + rank)
+                partial = torch.randn(
+                    rows, hidden_size, device=device, generator=g
+                ).bfloat16()
+                # Inject exact +0.0 values to exercise Lamport +0 -> -0 remapping.
+                partial[
+                    torch.rand(rows, hidden_size, device=device, generator=g) < 0.25
+                ] = 0.0
+                g_res = torch.Generator(device=device).manual_seed(2000 + rows)
+                residual_orig = torch.randn(
+                    rows, hidden_size, device=device, generator=g_res
+                ).bfloat16()
+                residual = residual_orig.clone()
+
+                out, res_out = pcie_push_all_reduce_residual_norm(
+                    partial=partial,
+                    residual=residual,
+                    norm_weight=gamma,
+                    slab_ptrs_cpu=slab_ptrs_cpu,
+                    counter=counter,
+                    rank=rank,
+                    world_size=world_size,
+                    island_size=island_size,
+                    phase_bytes=phase_bytes,
+                    slot_bytes=slot_bytes,
+                    eps=eps,
+                    max_ctas=64,
+                )
+
+                gathered = [torch.empty_like(partial) for _ in range(world_size)]
+                dist.all_gather(gathered, partial, group=nccl_group)
+                tree_res, tree_out, flat_res = _refs(
+                    gathered, residual_orig, island_size
+                )
+
+                assert torch.equal(res_out, tree_res)
+                torch.testing.assert_close(res_out, flat_res, rtol=4e-2, atol=4e-2)
+                torch.testing.assert_close(out, tree_out, rtol=1.6e-2, atol=1.6e-2)
+
+            # CUDA Graph capture + 6 replays (cycles across all 4 Lamport phases).
+            cg_rows = 16
+            static_p = torch.zeros(
+                cg_rows, hidden_size, dtype=torch.bfloat16, device=device
+            )
+            static_r = torch.zeros(
+                cg_rows, hidden_size, dtype=torch.bfloat16, device=device
+            )
+            _ = pcie_push_all_reduce_residual_norm(
+                partial=static_p,
+                residual=static_r,
+                norm_weight=gamma,
+                slab_ptrs_cpu=slab_ptrs_cpu,
+                counter=counter,
+                rank=rank,
+                world_size=world_size,
+                island_size=island_size,
+                phase_bytes=phase_bytes,
+                slot_bytes=slot_bytes,
+                eps=eps,
+            )
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                cg_out, cg_res = pcie_push_all_reduce_residual_norm(
+                    partial=static_p,
+                    residual=static_r,
+                    norm_weight=gamma,
+                    slab_ptrs_cpu=slab_ptrs_cpu,
+                    counter=counter,
+                    rank=rank,
+                    world_size=world_size,
+                    island_size=island_size,
+                    phase_bytes=phase_bytes,
+                    slot_bytes=slot_bytes,
+                    eps=eps,
+                )
+            for step in range(6):
+                g = torch.Generator(device=device).manual_seed(5000 + step * 31 + rank)
+                p_step = torch.randn(
+                    cg_rows, hidden_size, device=device, generator=g
+                ).bfloat16()
+                p_step[
+                    torch.rand(cg_rows, hidden_size, device=device, generator=g) < 0.2
+                ] = 0.0
+                g_res = torch.Generator(device=device).manual_seed(6000 + step)
+                r_step = torch.randn(
+                    cg_rows, hidden_size, device=device, generator=g_res
+                ).bfloat16()
+                static_p.copy_(p_step)
+                static_r.copy_(r_step)
+                graph.replay()
+                torch.cuda.synchronize()
+
+                gathered = [torch.empty_like(p_step) for _ in range(world_size)]
+                dist.all_gather(gathered, p_step, group=nccl_group)
+                tree_res, tree_out, flat_res = _refs(gathered, r_step, island_size)
+                assert torch.equal(cg_res, tree_res)
+                torch.testing.assert_close(cg_res, flat_res, rtol=4e-2, atol=4e-2)
+                torch.testing.assert_close(cg_out, tree_out, rtol=1.6e-2, atol=1.6e-2)
+    finally:
+        torch.cuda.synchronize()
+        for p in peer_ptrs:
+            lib.cudaIpcCloseMemHandle(p)
+        dist.barrier(group=coord.cpu_group)
+        lib.cudaFree(own_ptr)
+
+
 if __name__ == "__main__":
     # Only sweep the common world sizes (2, 4, 8, 16) by default: testing every
     # count in 2..16 serially overruns the per-file CI time budget, and numbers

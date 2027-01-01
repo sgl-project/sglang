@@ -23,6 +23,9 @@ import torch
 
 from sglang.srt.distributed import GroupCoordinator
 from sglang.srt.environ import envs
+from sglang.srt.layers.communication.pcie_ar_fusion import (
+    pcie_push_ar_fusion_applies,
+)
 from sglang.srt.layers.dp_attention import (
     can_use_dp_reduce_scatter,
     dp_gather_is_variable,
@@ -502,9 +505,12 @@ def _batch_allows_deferred_sum(
         return True
     if flashinfer_ar_fusion_applies(forward_batch.input_ids.shape[0]):
         return True
-    # Aiter also checks width and bytes, so use the actual residual storage.
+    # Aiter and PCIe push also check width and bytes on the residual storage.
     residual = forward_batch.residual_stream.residual
-    return residual is not None and aiter_ar_fusion_applies(residual, forward_batch)
+    return residual is not None and (
+        aiter_ar_fusion_applies(residual, forward_batch)
+        or pcie_push_ar_fusion_applies(residual, forward_batch, use_attn_tp_group=False)
+    )
 
 
 class ExitDecision(msgspec.Struct, frozen=True):

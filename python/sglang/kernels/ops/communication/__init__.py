@@ -26,6 +26,13 @@ register_op(
     module="dcp_a2a_hip",
 )
 
+register_op(
+    "communication.pcie_push_all_reduce_residual_norm",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    target="sglang.kernels.ops.communication.pcie_push_ar_fusion:pcie_push_all_reduce_residual_norm",
+)
+
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
     (
