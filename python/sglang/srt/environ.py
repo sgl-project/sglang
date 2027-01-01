@@ -2655,6 +2655,7 @@ class Envs:
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
+    SGLANG_ENABLE_DSA_CP_KV_OVERLAP = EnvBool(True)
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
     # ROCm: decode / MTP-verify PAGED top-k (<= 128 rows) on the Triton/Gluon
     # single-pass selector (kernels/ops/attention/dsa/triton_topk_transform.py)
