@@ -96,11 +96,27 @@ SystemOneQuestion = Annotated[
 ]
 
 
+class SystemOneAsset(BaseModel):
+    """An image that state, instructions, or criteria name by its reference.
+
+    Checked by the handler, which refuses a bad asset with 400 as System One does."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Optional[Literal["image"]] = None
+    format: Optional[str] = None
+    data_base64: Optional[str] = None
+    # A multipart file part, refused by the handler, which reads JSON bodies only.
+    part: Optional[str] = None
+
+
 class SystemOneRequest(BaseModel):
     # Unknown top-level fields are ignored, as the published schema allows.
     state: DecisionText
     # SGLang extension, using the native chat image format or its url alone.
     images: List[DecisionImage] = Field(default_factory=list)
+    # Images keyed by reference, each placed where its reference appears.
+    assets: Dict[str, SystemOneAsset] = Field(default_factory=dict)
     model: str
     questions: Dict[str, SystemOneQuestion] = Field(min_length=1)
     # SGLang extension, for chat templates whose reasoning toggle needs a kwarg.
