@@ -27,7 +27,9 @@ import torch.multiprocessing as mp
 from sglang.srt.managers import io_struct, mm_utils
 from sglang.srt.managers.mm_utils import ShmPointerMMData
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.managers.scheduler_components import request_receiver as rr_mod
+from sglang.srt.managers.scheduler_components import (
+    mm_request_processor as mm_processor_mod,
+)
 from sglang.srt.multimodal.cache.preprocess_cache import (
     ADMIT_ALL,
     ADMIT_ON_REUSE,
@@ -99,25 +101,15 @@ def _feat(req, idx: int = 0):
 
 
 def _gloo_worker(rank: int, port: int, dirs, batches_b, exp_b, rq, ev, oq):
-    """Run real 2-rank Gloo _finalize_shm_features checks with delayed rank 1."""
+    """Run real 2-rank Gloo prepare_features checks with delayed rank 1."""
     dist.init_process_group("gloo", f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
     try:
         grp = dist.new_group(ranks=[0, 1], backend="gloo")
         rc = ShmFeatureReceiverCache(
             max_bytes=8 << 20, shm_dir=dirs[rank], async_remove=False
         )
-        req_recv = rr_mod.SchedulerRequestReceiver(
-            recv_from_tokenizer=None,
-            recv_skipper=None,
-            input_blocker=None,
-            mm_receiver=None,
-            model_config=SimpleNamespace(is_multimodal=True),
-            max_recv_per_poll=-1,
-            request_retirer=None,
-            get_last_batch=lambda: None,
-            rust_server_mode=False,
-        )
-        exp, calls, real_bar = pickle.loads(exp_b), [0], rr_mod.barrier
+        mm_processor = mm_processor_mod.MultimodalRequestProcessor()
+        exp, calls, real_bar = pickle.loads(exp_b), [0], mm_processor_mod.barrier
         par = SimpleNamespace(
             attn_dp_enabled=False, tp_size=2, tp_group=SimpleNamespace(cpu_group=grp)
         )
@@ -131,8 +123,8 @@ def _gloo_worker(rank: int, port: int, dirs, batches_b, exp_b, rq, ev, oq):
             patch.object(mm_utils, "_get_is_default_transport", return_value=False),
             patch.object(mm_utils, "get_serving", return_value=srv),
             patch.object(mm_utils, "get_mm_shm_receiver_cache", return_value=rc),
-            patch.object(rr_mod, "get_parallel", return_value=par),
-            patch.object(rr_mod, "barrier", side_effect=count_bar),
+            patch.object(mm_processor_mod, "get_parallel", return_value=par),
+            patch.object(mm_processor_mod, "barrier", side_effect=count_bar),
         ):
             out = []
             for idx in range(3):
@@ -140,7 +132,7 @@ def _gloo_worker(rank: int, port: int, dirs, batches_b, exp_b, rq, ev, oq):
                 if rank == 1 and idx < 2:
                     time.sleep(0.05)
                 before = calls[0]
-                req_recv._finalize_shm_features(b)
+                mm_processor.prepare_features(b)
                 out.append((calls[0] - before, b))
                 if idx == 0:
                     rq.put(rank)

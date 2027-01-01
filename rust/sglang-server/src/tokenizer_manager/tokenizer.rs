@@ -445,11 +445,7 @@ mod tests {
             (vec![0, 2], None),
             "plain text prompts keep specials"
         );
-        let chat = RenderedChat {
-            prompt: RenderedPrompt::text("hi".into()),
-            continuation: "abc".into(),
-            ids: None,
-        };
+        let chat = RenderedChat::new(RenderedPrompt::text("hi".into()), "abc".into());
         assert_eq!(
             run(Some(Box::new(chat))),
             (vec![2, 3], Some([2, 3].into())),

@@ -10,7 +10,6 @@ import os
 import tempfile
 import threading
 import unittest
-from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
@@ -83,6 +82,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
     _lighter_valid_num_frames,
 )
+from sglang.multimodal_gen.test.unit._helpers import _fails_if_hung
 
 # ``transformer/config.json["cosmos3_nano_sim_bimanual"]`` of Cosmos3-Nano-Sim-Transfer
 # (checkpoint causal_8b_sf_dmd_transfer_4modality_480p_ga_v2_midtrain_
@@ -129,23 +129,6 @@ MANIFEST = parse_cosmos_dreams_manifest(TRANSFER_ARTIFACT)
 
 def _artifact() -> dict:
     return copy.deepcopy(TRANSFER_ARTIFACT)
-
-
-def _fails_if_hung(test):
-    @functools.wraps(test)
-    def bounded(self):
-        outcome = Future()
-
-        def run():
-            try:
-                outcome.set_result(test(self))
-            except BaseException as exc:
-                outcome.set_exception(exc)
-
-        threading.Thread(target=run, daemon=True).start()
-        outcome.result(timeout=60)
-
-    return bounded
 
 
 class _FakeTokenizer:
