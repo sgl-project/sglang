@@ -117,8 +117,23 @@ def _preprocess_image(value: Any, size: tuple[int, int]) -> torch.Tensor:
 class Pi05Preprocessor:
     def __init__(self, config: Pi05PipelineConfig):
         self.config = config
-        self.tokenizer = AutoTokenizer.from_pretrained(config.tokenizer_name)
-        self.tokenizer.padding_side = "right"
+        # The tokenizer is only needed to tokenize text prompts or to infer
+        # masks from pad_token_id. Requests that carry both tokens and
+        # token_masks never use it, so defer loading the (possibly gated)
+        # tokenizer until one of those paths actually needs it.
+        self._tokenizer: Any | None = None
+
+    @property
+    def tokenizer(self) -> Any:
+        if self._tokenizer is None:
+            tokenizer = AutoTokenizer.from_pretrained(self.config.tokenizer_name)
+            tokenizer.padding_side = "right"
+            self._tokenizer = tokenizer
+        return self._tokenizer
+
+    @tokenizer.setter
+    def tokenizer(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
 
     def _tokenize(self, prompt: list[str], state: torch.Tensor | None):
         if state is None:
