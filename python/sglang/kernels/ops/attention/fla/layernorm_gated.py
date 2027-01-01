@@ -368,12 +368,11 @@ def _layer_norm_fwd(
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    # heuristics for number of warps
-    num_warps = min(max(BLOCK_N // 256, 1), 8)
     # Calculate rows per block based on SM count
     rows_per_block = (
         4 if block_fp8_quant and scale_ue8m0 else calc_rows_per_block(M, x.device)
     )
+    num_warps = rows_per_block if block_fp8_quant else min(max(BLOCK_N // 256, 1), 8)
     quant = {}
     if block_fp8_quant:
         assert quant_heads > 0 and ngroups == 1 and N == 128 and M % quant_heads == 0
@@ -393,7 +392,6 @@ def _layer_norm_fwd(
         )
         if M == 0:
             return (q, s), mean, rstd
-        num_warps = min(rows_per_block, 4)
         quant = {
             "Q": q,
             "S": s,
