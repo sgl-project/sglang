@@ -444,6 +444,53 @@ class TestExtendAttention(CustomTestCase):
             b_seq_len_extend=[37],
         )
 
+    def test_extend_attention_logit_cap(self):
+        """Capped scores must respect the mask with or without a cached prefix."""
+        length, dim = 97, 64
+        scale, cap = dim**-0.5, 2.0
+        generator = torch.Generator().manual_seed(123)
+        q, k, v = torch.randn(
+            3, length, 1, dim, dtype=torch.bfloat16, generator=generator
+        )
+        q = q * 5
+        scores = q[:, 0].float() @ k[:, 0].float().T * scale
+        scores = cap * torch.tanh(scores / cap)
+        positions = torch.arange(length)
+        distance = positions[:, None] - positions[None, :]
+        for prefix, window in [(0, 0), (0, 32), (71, 0), (71, 32)]:
+            with self.subTest(prefix=prefix, window=window):
+                mask = distance >= 0
+                if window:
+                    mask &= distance < window
+                weights = scores.masked_fill(~mask, -torch.inf).softmax(dim=-1)
+                expected = weights[prefix:] @ v[:, 0].float()
+                out = torch.empty_like(q[prefix:])
+                torch.ops.sgl_kernel.extend_attention_cpu(
+                    q[prefix:],
+                    k[prefix:],
+                    v[prefix:],
+                    out,
+                    k,
+                    v,
+                    1.0,
+                    1.0,
+                    positions.int().view(1, -1),
+                    torch.tensor([0]),
+                    torch.tensor([length]),
+                    torch.tensor([length - prefix], dtype=torch.int32),
+                    torch.tensor([0], dtype=torch.int32),
+                    length - prefix,
+                    scale,
+                    cap,
+                    False,
+                    window,
+                    None,
+                    None,
+                )
+                torch.testing.assert_close(
+                    out[:, 0].float(), expected, atol=1e-2, rtol=1e-2
+                )
+
     def test_extend_attention_bidirectional(self):
         # Test for is_causal=False: encoder-only self-attention (e.g. bge-reranker)
         self._test_extend_attention_once(

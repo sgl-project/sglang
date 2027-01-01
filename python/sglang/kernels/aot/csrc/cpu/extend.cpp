@@ -172,6 +172,34 @@ inline void pack_v_range(
   }
 }
 
+// Cap the scaled scores before masking: tanh would turn a masked -inf into
+// a finite score. Both the cached prefix and the new keys use this transform.
+C10_NOINLINE void apply_logit_cap(
+    float* scores,
+    int rows,
+    int cols,
+    int stride,
+    float sm_scale,
+    float logit_cap,
+    int query_start,
+    int64_t window,
+    bool causal) {
+  using Vec = at::vec::Vectorized<float>;
+  const Vec scale(sm_scale), cap(logit_cap), inv_cap(1.f / logit_cap);
+  for (int row = 0; row < rows; ++row) {
+    // query_start is relative to the first key in this tile. Skip tanh on
+    // scores that the window or the causal mask will discard.
+    const int end = query_start + row + 1;
+    const int first = window > 0 && end > window ? end - window : 0;
+    const int last = causal ? std::min(end, cols) : cols;
+    if (first >= last) {
+      continue;
+    }
+    float* ptr = scores + row * stride + first;
+    at::vec::map<float>([=](Vec x) { return cap * (x * scale * inv_cap).tanh(); }, ptr, ptr, last - first);
+  }
+}
+
 template <typename scalar_t, typename packed_t, typename index_t, int BLOCK_M, int BLOCK_N, bool USE_PREPACK>
 void extend_attention_kernel_impl(
     scalar_t* __restrict__ o_extend,
@@ -215,6 +243,7 @@ void extend_attention_kernel_impl(
     int v_strideN,
     int v_strideH,
     float sm_scale,
+    float logit_cap,
     int max_context_len,
     size_t buffer_size_per_thread,
     int64_t sliding_window_size,
@@ -411,6 +440,19 @@ void extend_attention_kernel_impl(
             /* B     */ k_blk_ptr,
             /* C     */ s_i);
 
+        if (logit_cap > 0.f) {
+          apply_logit_cap(
+              s_i,
+              m_size,
+              n_size,
+              BLOCK_N,
+              sm_scale,
+              logit_cap,
+              seq_len_prefix + m - n,
+              is_cross_attn ? 0 : sliding_window_size,
+              !is_cross_attn && is_causal && tree_mask == nullptr);
+        }
+
         const bool has_tree_mask_block = (tree_mask != nullptr) && (n + n_size > seq_len_prefix);
         const bool is_causal_block =
             !is_cross_attn && is_causal && (tree_mask == nullptr) && (n + n_size - 1 > seq_len_prefix + m);
@@ -456,7 +498,7 @@ void extend_attention_kernel_impl(
               valid_n,
               padded_n_size,
               head_size_v,
-              sm_scale,
+              logit_cap > 0.f ? 1.f : sm_scale,
               row,
               is_first);
         }
@@ -570,6 +612,7 @@ void extend_attention_kernel_impl(
     int v_strideN,
     int v_strideH,
     float sm_scale,
+    float logit_cap,
     int max_num_reqs,
     int max_context_len,
     int max_len_extend,
@@ -720,6 +763,7 @@ void extend_attention_kernel_impl(
         v_strideN,
         v_strideH,
         sm_scale,
+        logit_cap,
         max_context_len,
         sz,
         sliding_window_size,
@@ -767,6 +811,7 @@ void extend_attention_kernel_impl(
       v_strideN,                                                               \
       v_strideH,                                                               \
       sm_scale,                                                                \
+      logit_cap,                                                               \
       max_num_reqs,                                                            \
       max_context_len,                                                         \
       max_len_extend,                                                          \
