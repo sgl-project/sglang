@@ -43,8 +43,11 @@ Set common load options alongside Mooncake connection settings:
 `load_mode` defaults to `layer_wise`. Prefetch starts at `_prefetch_kvcache()` on
 enqueue and reuses the load thread for concurrent requests. It supports
 Full/SWA/Mamba within existing linker layout limits and requires PP=1.
-All attention TP ranks read into private GPU slots; only complete KV confirmed
-successful by every rank joins the radix tree. Failed reads fall back to recomputation.
+Ranks read into private GPU slots and publish the prefix only after every rank
+succeeds. With page-interleaved KV sharding, each rank reads its own pages and
+continues the cached prefix's owner rotation. If a concurrent insert established
+a different rotation, the cache keeps that prefix and releases the private slots.
+Failed reads fall back to recomputation.
 
 With pipeline parallelism, use `layer_wise` in PD prefill mode. PP0 checks every
 stage's objects for a batch of arriving requests with one query and forwards the

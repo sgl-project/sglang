@@ -633,6 +633,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
+        # A shard without local pages still participates in the completion vote.
+        transfers = [t for t in transfers if t.keys]
+        if not transfers:
+            return True
         if self.staging is not None:
             batches = {
                 t.name: (

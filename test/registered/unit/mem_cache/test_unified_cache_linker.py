@@ -6,6 +6,7 @@ from array import array
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
+from functools import partial
 from itertools import product
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -17,6 +18,7 @@ import torch
 
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -723,6 +725,39 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         cache.linker.check_prefetch_events()
 
         assert self._match(cache, req).device_prefix_len == 6
+
+    def test_sharded_prefetch_preserves_the_winning_rotation(self):
+        """A conflicting load returns all its slots. A later tail continues the winner."""
+        allocator_cls = partial(
+            PageInterleavePoolAllocator, physical_page_size=2, shard_size=2
+        )
+        with patch.object(shared_cache_suite, "TokenToKVPoolAllocator", allocator_cls):
+            cache, backend, first, allocator = self._fixture()
+        free = allocator.aggregate_free_size()
+        second = self._request("second")
+        backend.restorable = [1]
+        self._enqueue(cache, first)
+        backend.restorable = [1, 2, 3]
+        self._enqueue(cache, second)
+        assert allocator.aggregate_free_size() == free - 8
+
+        for future in backend.prefetch_futures:
+            future.set_result(True)
+        cache.linker.check_prefetch_events()
+        assert self._match(cache, second).device_prefix_len == 2
+        assert allocator.aggregate_free_size() == free - 2
+        assert second.cache_request_handle not in cache.prefetch_loaded_tokens_by_reqid
+
+        self._enqueue(cache, second)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+        match = self._match(cache, second)
+        assert match.device_prefix_len == 6
+        slots = cache.path_device_indices(match.last_device_node)
+        assert (slots[::2] // 2 % 2).tolist() == [0, 1, 0]
+        assert allocator.aggregate_free_size() == free - 6
+        cache.evict(EvictParams(num_tokens=6))
+        assert allocator.aggregate_free_size() == free
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):

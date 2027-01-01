@@ -432,6 +432,7 @@ class ExternalCacheHitMarker(NamedTuple):
 
     tail_hashes: list[str]
     device_hit_len: int
+    anchor_node_id: NodeId | None = None
 
 
 # A PP offload decision travels as one int64 pair: (count, success bitmask).
@@ -458,6 +459,7 @@ class _ExternalCachePrefetch:
     lookup_future: Future[PrefetchLookupResult] | None
     component_transfers: list[tuple[TreeComponent, PoolTransfer]]
     load_future: Future[bool] | None = None
+    rotation_base: int | None = None
     timeout_s: float = 0.0
     wait_started: float | None = None
     discard: bool = False
@@ -511,8 +513,6 @@ class UnifiedCacheLinkerWrapper:
         )
         if self.load_mode == "prefetch" and cache.pp_size > 1:
             raise ValueError("External linker prefetch currently requires PP=1.")
-        if self.load_mode == "prefetch" and self.kv_sharded:
-            raise ValueError("External linker prefetch does not support KV sharding.")
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
         self._skipped_windows = tuple(
@@ -1213,8 +1213,12 @@ class UnifiedCacheLinkerWrapper:
         capacity_rejected = False
         try:
             transfers = state.component_transfers
-            hit = ExternalCacheHitMarker(state.hashes[:pages], state.device_hit_len)
-            allocated, _ = self._allocate_load_transfers(state.req, hit, transfers)
+            hit = ExternalCacheHitMarker(
+                state.hashes[:pages], state.device_hit_len, state.anchor_node_id
+            )
+            allocated, state.rotation_base = self._allocate_load_transfers(
+                state.req, hit, transfers
+            )
             capacity_rejected = not allocated
             if allocated:
                 state.load_future = submit_fn([transfer for _, transfer in transfers])
@@ -1244,13 +1248,14 @@ class UnifiedCacheLinkerWrapper:
             if future is not None:
                 assert future.done()
         end = len(state.key)
-        if self.metrics is not None and (
-            state.load_future is not None or state.stop_reason
-        ):
-            outcome = "published" if publish else (state.stop_reason or "failed")
-            self.metrics.increment_linker_prefetch_requests(outcome)
         try:
             if not publish:
+                if self.metrics is not None and (
+                    state.load_future is not None or state.stop_reason
+                ):
+                    self.metrics.increment_linker_prefetch_requests(
+                        state.stop_reason or "failed"
+                    )
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
                 )
@@ -1289,8 +1294,17 @@ class UnifiedCacheLinkerWrapper:
                     prev_prefix_len=start,
                     inserted_len=end,
                     component_evicted_seqlens=evicted,
+                    rotation_base=state.rotation_base,
                 )
             )
+            if inserted.rotation_tail_declined:
+                # A racing insert won with another rotation. The tree took no slots.
+                self._update_load(
+                    ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_prefetch_requests("rotation_conflict")
+                return
             if inserted.last_device_node is not None:
                 self.cache.tree_core.mark_external_cache_stored_path(
                     inserted.last_device_node, state.anchor_node_id
@@ -1305,6 +1319,7 @@ class UnifiedCacheLinkerWrapper:
                 state.req, inserted.last_device_node
             )
             if self.metrics is not None:
+                self.metrics.increment_linker_prefetch_requests("published")
                 self.metrics.increment_linker_load_tokens(len(full), "prefetch")
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
@@ -1522,7 +1537,11 @@ class UnifiedCacheLinkerWrapper:
         if allocator.available_size() < num_tokens:
             cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
         if hit.device_hit_len:
-            rotation_base = cache.rotation_base_of(req.last_node)
+            # A queued request can be rematched while its lookup holds the old anchor.
+            anchor = (
+                hit.anchor_node_id if hit.anchor_node_id is not None else req.last_node
+            )
+            rotation_base = cache.rotation_base_of(anchor)
             if rotation_base is None:
                 rotation_base = req.kv_rotation_base
             assert rotation_base is not None
