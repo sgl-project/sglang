@@ -151,7 +151,7 @@ class TestGDPKernels(CustomTestCase):
     def test_verify_writes_every_draft_state_to_scratch_only(self):
         rows, steps = self.slots.numel(), 3
         q, k, v, a, b = _inputs(rows * steps)
-        scratch = torch.zeros(POOL + 1, steps, H, V, K, device="cuda")
+        scratch = torch.zeros(POOL + 1, steps + 1, H, V, K, device="cuda")
         scratch_rows = torch.tensor([2, 0, 6, 4], device="cuda", dtype=torch.int32)
         pool = self.pool.clone()
         out = self.gdp.gdp_verify_flashinfer(

@@ -209,13 +209,14 @@ def _seed_gdp_verify(
     stride_state,
     stride_scratch,
     SIZE: tl.constexpr,
+    SLOTS_PER_ROW: tl.constexpr,
     STEPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
     tile = tl.program_id(1)
     slot = tl.load(Slots + row).to(tl.int64)
-    base = tl.load(Rows + row).to(tl.int64) * STEPS
+    base = tl.load(Rows + row).to(tl.int64) * SLOTS_PER_ROW
     offsets = tile * BLOCK + tl.arange(0, BLOCK)
     values = tl.load(
         State + tl.maximum(slot, 0) * stride_state + offsets, offsets < SIZE, 0
@@ -227,7 +228,7 @@ def _seed_gdp_verify(
             tl.store(Dest + row * STEPS + step, base + step)
 
 
-def seed_gdp_verify(states, scratch, slots, rows, steps):
+def seed_gdp_verify(states, scratch, slots, rows, steps, *, slots_per_row=None):
     """Copy live states directly to step zero and build Cake's per-token indices."""
     batch = slots.numel()
     initial = slots.new_empty(batch, dtype=torch.int32)
@@ -244,6 +245,7 @@ def seed_gdp_verify(states, scratch, slots, rows, steps):
         states.stride(0),
         scratch.stride(0),
         size,
+        steps if slots_per_row is None else slots_per_row,
         steps,
         block,
     )

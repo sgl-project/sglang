@@ -227,6 +227,10 @@ def gdp_verify_flashinfer(
     num_tokens, n, num_heads, head_k_dim = key.shape
     batch = num_tokens // num_draft_tokens
     head_v_dim = value.shape[-1]
+    # Adaptive verification can use fewer steps than the scratch row holds.
+    slots_per_row = scratch.size(1)
+    if num_draft_tokens > slots_per_row:
+        raise ValueError("GDP verify window exceeds the scratch row capacity")
     flat = scratch.view(-1, *scratch.shape[2:])
     slots = cache_indices[:batch]
     # Cake reads step zero before overwriting it with the first proposed state.
@@ -240,10 +244,15 @@ def gdp_verify_flashinfer(
         and scratch_rows.is_contiguous()
     ):
         initial, destinations = seed_gdp_verify(
-            ssm_states, flat, slots, scratch_rows, num_draft_tokens
+            ssm_states,
+            flat,
+            slots,
+            scratch_rows,
+            num_draft_tokens,
+            slots_per_row=slots_per_row,
         )
     else:
-        base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
+        base = scratch_rows[:batch].to(torch.int64) * slots_per_row
         flat[base] = ssm_states[slots.clamp(min=0).long()]
         steps = torch.arange(num_draft_tokens, device=base.device)
         initial = torch.where(slots >= 0, base, -1).to(torch.int32)
