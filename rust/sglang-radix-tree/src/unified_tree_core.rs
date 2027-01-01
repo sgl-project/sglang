@@ -1095,19 +1095,26 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         tree_core
     }
 
+    /// Build a core from component drivers, returning an error if validation fails.
+    pub fn try_with_components(
+        params: CacheInitParams,
+        components: Vec<Arc<dyn TreeComponent<K> + Send + Sync>>,
+    ) -> Result<Self, String> {
+        let slots: Vec<_> = components
+            .iter()
+            .map(|component| (component.component_type(), component.family()))
+            .collect();
+        Self::validate_init_params(&params, &slots)?;
+        Ok(Self::new_with_components_(params, components))
+    }
+
     /// Build a core from component drivers, validated like the Python binding.
     pub fn with_components(
         params: CacheInitParams,
         components: Vec<Arc<dyn TreeComponent<K> + Send + Sync>>,
     ) -> Self {
-        let slots: Vec<_> = components
-            .iter()
-            .map(|component| (component.component_type(), component.family()))
-            .collect();
-        if let Err(error) = Self::validate_init_params(&params, &slots) {
-            panic!("with_components: {error}");
-        }
-        Self::new_with_components_(params, components)
+        Self::try_with_components(params, components)
+            .unwrap_or_else(|error| panic!("with_components: {error}"))
     }
 
     /// Read a live slot without checking its node ID.
@@ -1300,7 +1307,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) {
         let swa_priority = if skip_swa_and_below {
             self.slot_of_family(Family::Window)
-                .and_then(|window| self.try_component_by_type_(window))
+                .and_then(|window| self.try_component_by_type_(window).ok())
                 .map(|swa| swa.eviction_priority(/* is_leaf = */ false))
         } else {
             None
@@ -1381,7 +1388,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.assert_receipt_anchor_(node_idx, params);
         let Some(swa) = self
             .slot_of_family(Family::Window)
-            .and_then(|window| self.try_component_by_type_(window))
+            .and_then(|window| self.try_component_by_type_(window).ok())
         else {
             return Ok(());
         };
@@ -2882,13 +2889,22 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let _ = self.component_by_type_(component_type);
     }
 
+    fn panic_runtime_error_(error: TreeCoreRuntimeError) -> ! {
+        match error {
+            TreeCoreRuntimeError::ComponentNotEnabled { component_type } => {
+                panic!("{component_type:?} component is not enabled")
+            }
+            other => panic!("{other}"),
+        }
+    }
+
     /// The component driver for `component_type`; panics if not enabled.
     fn component_by_type_(
         &self,
         component_type: ComponentType,
     ) -> Arc<dyn TreeComponent<K> + Send + Sync> {
         self.try_component_by_type_(component_type)
-            .unwrap_or_else(|| panic!("{component_type:?} component is not enabled"))
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e))
     }
 
     /// Consult the configured driver, including when a wrapper reuses a base component.
@@ -2903,48 +2919,64 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .reclaimable_value_len(self.arena.node(node_id))
     }
 
-    /// The component driver for `component_type`, or None when not enabled.
-    fn try_component_by_type_(
+    /// The component driver for `component_type`, or `ComponentNotEnabled` when disabled.
+    pub(crate) fn try_component_by_type_(
         &self,
         component_type: ComponentType,
-    ) -> Option<Arc<dyn TreeComponent<K> + Send + Sync>> {
+    ) -> Result<Arc<dyn TreeComponent<K> + Send + Sync>, TreeCoreRuntimeError> {
         // Cloning the Arc hands out an owned driver, leaving the registry unborrowed.
-        self.components_by_type[component_type.idx()].clone()
+        self.components_by_type[component_type.idx()]
+            .clone()
+            .ok_or(TreeCoreRuntimeError::ComponentNotEnabled { component_type })
+    }
+
+    /// Fallibly begin a component's device-eviction walk for up to request_cnt tokens.
+    pub fn try_evict_device_start(
+        &mut self,
+        component_type: ComponentType,
+        request_cnt: usize,
+    ) -> Result<(), TreeCoreRuntimeError> {
+        let component = self.try_component_by_type_(component_type)?;
+        if self.component_state(component_type).is_evict_device_ongoing {
+            return Err(TreeCoreRuntimeError::EvictionAlreadyInProgress { component_type });
+        }
+        component.evict_device_start(self, request_cnt);
+        Ok(())
     }
 
     /// Begin a component's device-eviction walk for up to request_cnt tokens.
     pub fn evict_device_start(&mut self, component_type: ComponentType, request_cnt: usize) {
-        self.component_by_type_(component_type)
-            .evict_device_start(self, request_cnt);
+        self.try_evict_device_start(component_type, request_cnt)
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e));
     }
 
-    /// Advance one component eviction step and report whether it progressed.
-    pub fn evict_device_next_node(
+    /// Fallibly advance one component eviction step and report whether it progressed.
+    pub fn try_evict_device_next_node(
         &mut self,
         component_type: ComponentType,
         baseline: &HashMap<ComponentType, usize>,
-    ) -> (Option<NodeId>, EvictionStepResult) {
-        assert!(
-            self.component_state(component_type)
-                .evict_device_pending_node
-                .is_none(),
-            "finish the pending internal {component_type:?} eviction before advancing"
-        );
+    ) -> Result<(Option<NodeId>, EvictionStepResult), TreeCoreRuntimeError> {
+        let component = self.try_component_by_type_(component_type)?;
+        let state = self.component_state(component_type);
+        if !state.is_evict_device_ongoing {
+            return Err(TreeCoreRuntimeError::EvictionNotInProgress { component_type });
+        }
+        if state.evict_device_pending_node.is_some() {
+            return Err(TreeCoreRuntimeError::PendingInternalEviction { component_type });
+        }
         let mut tracker = baseline.clone();
         // The walk gates on the walked component's entry, so seed it.
         tracker.entry(component_type).or_insert(0);
         let mut result = EvictionStepResult::default();
         assert!(self.tracked_unbacked_tokens.is_none());
         self.tracked_unbacked_tokens = Some(0);
-        let node_id = self
-            .component_by_type_(component_type)
-            .evict_device_next_node(
-                self,
-                &mut tracker,
-                &mut result.device_frees,
-                &mut result.host_frees,
-                &mut result.cache_actions,
-            );
+        let node_id = component.evict_device_next_node(
+            self,
+            &mut tracker,
+            &mut result.device_frees,
+            &mut result.host_frees,
+            &mut result.cache_actions,
+        );
         result.unbacked_tokens = self.tracked_unbacked_tokens.take().unwrap();
         let state = self.component_state(component_type);
         if Some(component_type) == self.slot_of_family(Family::State) {
@@ -2959,43 +2991,78 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 result.tracker.insert(ct, delta);
             }
         }
-        (node_id.map(|idx| self.arena.node(idx).id), result)
+        Ok((node_id.map(|idx| self.arena.node(idx).id), result))
+    }
+
+    /// Advance one component eviction step and report whether it progressed.
+    pub fn evict_device_next_node(
+        &mut self,
+        component_type: ComponentType,
+        baseline: &HashMap<ComponentType, usize>,
+    ) -> (Option<NodeId>, EvictionStepResult) {
+        self.try_evict_device_next_node(component_type, baseline)
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e))
+    }
+
+    /// Fallibly finish an internal Mamba eviction after its host backup attempt.
+    pub fn try_finish_mamba_state_eviction(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<EvictionStepResult, TreeCoreRuntimeError> {
+        let component_type = self.slot_of_family(Family::State).ok_or(
+            TreeCoreRuntimeError::ComponentNotEnabled {
+                component_type: MAMBA,
+            },
+        )?;
+        self.try_finish_internal_component_eviction_(component_type, node_id)
     }
 
     /// Finish an internal Mamba eviction after the controller has attempted
     /// and acknowledged its host backup. A failed backup still drops the
     /// state so an imminent device allocation can make progress.
     pub fn finish_mamba_state_eviction(&mut self, node_id: NodeId) -> EvictionStepResult {
-        self.finish_internal_component_eviction_(self.family_slot_(Family::State), node_id)
+        self.try_finish_mamba_state_eviction(node_id)
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e))
+    }
+
+    /// Fallibly finish an internal SWA eviction after its best-effort host backup.
+    pub fn try_finish_swa_state_eviction(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<EvictionStepResult, TreeCoreRuntimeError> {
+        let component_type = self.slot_of_family(Family::Window).ok_or(
+            TreeCoreRuntimeError::ComponentNotEnabled {
+                component_type: SWA,
+            },
+        )?;
+        self.try_finish_internal_component_eviction_(component_type, node_id)
     }
 
     /// Finish an internal SWA eviction after its best-effort host backup.
     pub fn finish_swa_state_eviction(&mut self, node_id: NodeId) -> EvictionStepResult {
-        self.finish_internal_component_eviction_(self.family_slot_(Family::Window), node_id)
+        self.try_finish_swa_state_eviction(node_id)
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e))
     }
 
-    fn finish_internal_component_eviction_(
+    fn try_finish_internal_component_eviction_(
         &mut self,
         component_type: ComponentType,
         node_id: NodeId,
-    ) -> EvictionStepResult {
+    ) -> Result<EvictionStepResult, TreeCoreRuntimeError> {
         let state = self.component_state_mut(component_type);
-        assert!(
-            state.is_evict_device_ongoing,
-            "{component_type:?} device eviction not started"
-        );
-        assert_eq!(
-            state.evict_device_pending_node,
-            Some(node_id),
-            "no matching pending internal {component_type:?} eviction"
-        );
+        if !state.is_evict_device_ongoing {
+            return Err(TreeCoreRuntimeError::EvictionNotInProgress { component_type });
+        }
+        if state.evict_device_pending_node != Some(node_id) {
+            return Err(TreeCoreRuntimeError::NoMatchingPendingInternalEviction { component_type });
+        }
         state.evict_device_pending_node = None;
         state.evict_device_pending_num_tokens = 0;
         let mut result = EvictionStepResult::default();
         // Host eviction or a caller's intervening mutation may have removed
         // the node, pinned its state, or changed the component's LRU.
         let Ok(node_idx) = self.arena.resolve(node_id) else {
-            return result;
+            return Ok(result);
         };
         let is_state = Some(component_type) == self.slot_of_family(Family::State);
         let node = self.arena.node(node_idx);
@@ -3008,7 +3075,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             || (is_state && node.is_load_back_pending())
             || !self.device_lru_list(component_type).in_list(Some(node_idx))
         {
-            return result;
+            return Ok(result);
         }
         if (self.evictable_device_leaves.contains(node_idx)
             && !self.component_state(component_type).evict_device_strip_only)
@@ -3017,7 +3084,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             // Re-select through the ordinary walk if the victim's shape has
             // changed; an internal-state finish must never demote Full KV.
             self.component_state_mut(component_type).evict_device_cursor = Some(node_idx);
-            return result;
+            return Ok(result);
         }
         assert!(self.tracked_unbacked_tokens.is_none());
         self.tracked_unbacked_tokens = Some(0);
@@ -3040,33 +3107,45 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             EvictLayer::Device,
         );
         result.unbacked_tokens = self.tracked_unbacked_tokens.take().unwrap();
-        result
+        Ok(result)
+    }
+
+    /// Fallibly finish a component's device-eviction walk.
+    pub fn try_evict_device_end(
+        &mut self,
+        component_type: ComponentType,
+    ) -> Result<(), TreeCoreRuntimeError> {
+        let component = self.try_component_by_type_(component_type)?;
+        if self.write_back_queued_count != 0 {
+            return Err(TreeCoreRuntimeError::UndemotedWriteBackVictims {
+                count: self.write_back_queued_count,
+            });
+        }
+        if !self.component_state(component_type).is_evict_device_ongoing {
+            return Err(TreeCoreRuntimeError::EvictionNotInProgress { component_type });
+        }
+        self.ongoing_backup_leaf = None;
+        component.evict_device_end(self);
+        Ok(())
     }
 
     /// Finish a component's device-eviction walk.
     pub fn evict_device_end(&mut self, component_type: ComponentType) {
-        assert_eq!(
-            self.write_back_queued_count, 0,
-            "a device-eviction walk ended with queued write-back victims not demoted"
-        );
-        self.ongoing_backup_leaf = None;
-        self.component_by_type_(component_type)
-            .evict_device_end(self);
+        self.try_evict_device_end(component_type)
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e));
     }
 
-    /// Begin a joint Full/SWA eviction walk over one heap of eligible Full leaves
-    /// and SWA entries, ordered by their access ticks.
-    pub fn start_joint_eviction(&mut self) {
-        assert!(
-            self.joint_walk.is_none(),
-            "joint eviction already in progress"
-        );
-        assert!(
-            self.joint_lru.is_some(),
-            "joint eviction needs a joint_lru tree"
-        );
+    /// Fallibly begin a joint Full/SWA eviction walk over one heap of eligible
+    /// Full leaves and SWA entries, ordered by their access ticks.
+    pub fn try_start_joint_eviction(&mut self) -> Result<(), TreeCoreRuntimeError> {
+        if self.joint_walk.is_some() {
+            return Err(TreeCoreRuntimeError::JointEvictionAlreadyInProgress);
+        }
+        if self.joint_lru.is_none() {
+            return Err(TreeCoreRuntimeError::JointEvictionNotConfigured);
+        }
         // SWA victims evict through the SWA walk without collapsing Full leaves.
-        self.evict_device_start(SWA, usize::MAX);
+        self.try_evict_device_start(SWA, usize::MAX)?;
         self.component_state_mut(SWA).evict_device_strip_only = true;
         let mut heap = BinaryHeap::new();
         for idx in self.evictable_device_leaves.iter() {
@@ -3085,6 +3164,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             heap,
             last_full_parent: None,
         });
+        Ok(())
+    }
+
+    /// Begin a joint Full/SWA eviction walk over one heap of eligible Full leaves
+    /// and SWA entries, ordered by their access ticks.
+    pub fn start_joint_eviction(&mut self) {
+        self.try_start_joint_eviction()
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e));
     }
 
     fn joint_eviction_entry_(
@@ -3105,13 +3192,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         (tick, component_type.idx(), rank, idx)
     }
 
-    /// Pop the oldest still-eligible entry. An SWA victim becomes the SWA walk's
-    /// cursor; a Full victim is a device leaf for the caller to evict.
-    pub fn next_joint_eviction_victim(&mut self) -> Option<(ComponentType, NodeId)> {
+    /// Fallibly pop the oldest still-eligible entry. An SWA victim becomes the
+    /// SWA walk's cursor; a Full victim is a device leaf for the caller to evict.
+    pub fn try_next_joint_eviction_victim(
+        &mut self,
+    ) -> Result<Option<(ComponentType, NodeId)>, TreeCoreRuntimeError> {
         let walk = self
             .joint_walk
             .as_mut()
-            .expect("joint eviction not started");
+            .ok_or(TreeCoreRuntimeError::JointEvictionNotInProgress)?;
         if let Some(parent) = walk.last_full_parent.take()
             && self.evictable_device_leaves.contains(parent)
         {
@@ -3120,22 +3209,31 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.joint_walk_mut_().heap.push(Reverse(entry));
         }
         loop {
-            let Reverse((_, component, _, idx)) = self.joint_walk_mut_().heap.pop()?;
+            let Some(Reverse((_, component, _, idx))) = self.joint_walk_mut_().heap.pop() else {
+                return Ok(None);
+            };
             if component == FULL.idx() {
                 if self.evictable_device_leaves.contains(idx) {
                     let node = self.arena.node(idx);
                     let (parent, node_id) = (node.try_parent(), node.id);
                     self.joint_walk_mut_().last_full_parent = parent;
-                    return Some((FULL, node_id));
+                    return Ok(Some((FULL, node_id)));
                 }
             // A cascade or an earlier step may have removed this SWA entry.
             } else if self.device_lru_list(SWA).in_list(Some(idx))
                 && self.arena.device_lock_ref(idx, SWA) == 0
             {
                 self.component_state_mut(SWA).evict_device_cursor = Some(idx);
-                return Some((SWA, self.arena.node(idx).id));
+                return Ok(Some((SWA, self.arena.node(idx).id)));
             }
         }
+    }
+
+    /// Pop the oldest still-eligible entry. An SWA victim becomes the SWA walk's
+    /// cursor; a Full victim is a device leaf for the caller to evict.
+    pub fn next_joint_eviction_victim(&mut self) -> Option<(ComponentType, NodeId)> {
+        self.try_next_joint_eviction_victim()
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e))
     }
 
     fn joint_walk_mut_(&mut self) -> &mut JointEvictionWalk {
@@ -3144,11 +3242,25 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .expect("joint eviction not started")
     }
 
+    /// Fallibly end the joint eviction walk and its SWA walk.
+    pub fn try_end_joint_eviction(&mut self) -> Result<(), TreeCoreRuntimeError> {
+        if self.joint_walk.is_none() {
+            return Err(TreeCoreRuntimeError::JointEvictionNotInProgress);
+        }
+        if self.write_back_queued_count != 0 {
+            return Err(TreeCoreRuntimeError::UndemotedWriteBackVictims {
+                count: self.write_back_queued_count,
+            });
+        }
+        self.try_evict_device_end(SWA)?;
+        self.joint_walk = None;
+        Ok(())
+    }
+
     /// End the joint eviction walk and its SWA walk.
     pub fn end_joint_eviction(&mut self) {
-        assert!(self.joint_walk.is_some(), "joint eviction not started");
-        self.evict_device_end(SWA);
-        self.joint_walk = None;
+        self.try_end_joint_eviction()
+            .unwrap_or_else(|e| Self::panic_runtime_error_(e));
     }
 
     /// See `UnifiedTreeCoreInterface.mark_write_back_queued`.
@@ -3394,7 +3506,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         skip_full_duplicate_reclaim: bool,
     ) -> EvictionStepResult {
         let mut result = EvictionStepResult::default();
-        if let Some(component) = self.try_component_by_type_(component_type) {
+        if let Ok(component) = self.try_component_by_type_(component_type) {
             // The drive gates on the driven component's entry, so seed it.
             result.tracker.insert(component_type, 0);
             if self.is_write_back
@@ -6295,7 +6407,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeId,
         component_type: ComponentType,
     ) -> Result<bool, NodeAccessError> {
-        if self.try_component_by_type_(component_type).is_none() {
+        if self.try_component_by_type_(component_type).is_err() {
             return Ok(false);
         }
         let node_id = self.arena.resolve(node_id)?;
@@ -6308,7 +6420,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeId,
         component_type: ComponentType,
     ) -> Result<bool, NodeAccessError> {
-        if self.try_component_by_type_(component_type).is_none() {
+        if self.try_component_by_type_(component_type).is_err() {
             return Ok(false);
         }
         let node_id = self.arena.resolve(node_id)?;
@@ -6320,7 +6432,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &self,
         component_type: ComponentType,
     ) -> Vec<NodeId> {
-        if self.try_component_by_type_(component_type).is_none() {
+        if self.try_component_by_type_(component_type).is_err() {
             return Vec::new();
         }
         self.device_lru_list(component_type)

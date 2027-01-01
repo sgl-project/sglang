@@ -935,6 +935,33 @@ pub enum TreeCoreRuntimeError {
         stored: bool,
         pending_id: Option<NodeId>,
     },
+    /// Starting a device-eviction walk while one is already active for the component.
+    #[error("{component_type:?} device eviction already in progress")]
+    EvictionAlreadyInProgress { component_type: ComponentType },
+    /// Advancing, finishing, or ending a device-eviction walk when none is active.
+    #[error("{component_type:?} device eviction not started")]
+    EvictionNotInProgress { component_type: ComponentType },
+    /// Advancing an eviction walk while an internal component backup is pending finish.
+    #[error("finish the pending internal {component_type:?} eviction before advancing")]
+    PendingInternalEviction { component_type: ComponentType },
+    /// Finishing an internal component eviction whose node id does not match the pending victim.
+    #[error("no matching pending internal {component_type:?} eviction")]
+    NoMatchingPendingInternalEviction { component_type: ComponentType },
+    /// Ending a device-eviction walk with write-back victims still queued for demote.
+    #[error("a device-eviction walk ended with {count} queued write-back victims not demoted")]
+    UndemotedWriteBackVictims { count: usize },
+    /// Starting a joint eviction walk while one is already active.
+    #[error("joint eviction already in progress")]
+    JointEvictionAlreadyInProgress,
+    /// Advancing or ending a joint eviction walk when none is active.
+    #[error("joint eviction not started")]
+    JointEvictionNotInProgress,
+    /// Starting a joint eviction walk on a tree without joint_lru.
+    #[error("joint eviction requires joint_lru")]
+    JointEvictionNotConfigured,
+    /// Caller supplied an invalid page_size, prior hash, or hash string.
+    #[error("invalid hash input: {0}")]
+    InvalidHashInput(&'static str),
 }
 
 // Unigram and bigram child keys.
@@ -1472,27 +1499,54 @@ fn digest_to_hex(digest: &HashDigest) -> String {
     out
 }
 
-/// Decode a chained-in hex hash back to its raw digest.
-fn parse_prior_hash(prior_hash: &str) -> HashDigest {
+/// Decode a chained-in 64-char ASCII hex hash back to its raw digest.
+pub(crate) fn try_parse_prior_hash(prior_hash: &str) -> Result<HashDigest, TreeCoreRuntimeError> {
     let bytes = prior_hash.as_bytes();
-    assert_eq!(
-        bytes.len(),
-        DIGEST_LEN * 2,
-        "prior hash must be a 64-char hex digest"
-    );
-    let nibble = |b: u8| -> u8 {
+    if bytes.len() != DIGEST_LEN * 2 {
+        return Err(TreeCoreRuntimeError::InvalidHashInput(
+            "prior hash must be a 64-char hex digest",
+        ));
+    }
+    let nibble = |b: u8| -> Result<u8, TreeCoreRuntimeError> {
         match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => panic!("prior hash contains a non-hex character"),
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(TreeCoreRuntimeError::InvalidHashInput(
+                "prior hash contains a non-hex character",
+            )),
         }
     };
     let mut digest = [0u8; DIGEST_LEN];
     for (i, out) in digest.iter_mut().enumerate() {
-        *out = (nibble(bytes[i * 2]) << 4) | nibble(bytes[i * 2 + 1]);
+        *out = (nibble(bytes[i * 2])? << 4) | nibble(bytes[i * 2 + 1])?;
     }
-    digest
+    Ok(digest)
+}
+
+/// Fallible per-page chained hashes over key atoms, seeded from an optional prior hex hash.
+pub fn try_get_hash_str<K: ChildKeyType>(
+    atoms: &[K::Atom],
+    prior_hash: Option<&str>,
+    page_size: usize,
+) -> Result<Vec<String>, TreeCoreRuntimeError> {
+    if page_size == 0 {
+        return Err(TreeCoreRuntimeError::InvalidHashInput(
+            "page_size must be positive",
+        ));
+    }
+    // An empty prior chains nothing.
+    let mut prior = prior_hash
+        .filter(|prior| !prior.is_empty())
+        .map(try_parse_prior_hash)
+        .transpose()?;
+    let mut hash_values = Vec::with_capacity(atoms.len().div_ceil(page_size));
+    for page in atoms.chunks(page_size) {
+        let digest = hash_page::<K>(page, prior.as_ref());
+        hash_values.push(digest_to_hex(&digest));
+        prior = Some(digest);
+    }
+    Ok(hash_values)
 }
 
 /// Per-page chained hashes over key atoms, seeded from an optional prior hex hash.
@@ -1501,18 +1555,7 @@ pub fn get_hash_str<K: ChildKeyType>(
     prior_hash: Option<&str>,
     page_size: usize,
 ) -> Vec<String> {
-    assert!(page_size > 0, "page_size must be positive");
-    // An empty prior chains nothing.
-    let mut prior = prior_hash
-        .filter(|prior| !prior.is_empty())
-        .map(parse_prior_hash);
-    let mut hash_values = Vec::with_capacity(atoms.len().div_ceil(page_size));
-    for page in atoms.chunks(page_size) {
-        let digest = hash_page::<K>(page, prior.as_ref());
-        hash_values.push(digest_to_hex(&digest));
-        prior = Some(digest);
-    }
-    hash_values
+    try_get_hash_str::<K>(atoms, prior_hash, page_size).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Per-page chained raw digests, seeded from an optional prior digest.
@@ -1532,9 +1575,31 @@ pub(crate) fn get_hash_digests<K: ChildKeyType>(
     digests
 }
 
+/// Parse the hash's first 16 ASCII hex chars as a signed 64-bit block id for events.
+pub fn try_hash_str_to_int64(hash_str: &str) -> Result<i64, TreeCoreRuntimeError> {
+    if hash_str.len() < 16 {
+        return Err(TreeCoreRuntimeError::InvalidHashInput(
+            "hash must be at least 16 hex chars",
+        ));
+    }
+    if !hash_str.as_bytes()[..16].iter().all(u8::is_ascii_hexdigit) {
+        return Err(TreeCoreRuntimeError::InvalidHashInput(
+            "hash must be a hex digest",
+        ));
+    }
+    let prefix = hash_str
+        .get(..16)
+        .ok_or(TreeCoreRuntimeError::InvalidHashInput(
+            "hash must be a hex digest",
+        ))?;
+    u64::from_str_radix(prefix, 16)
+        .map(|v| v as i64)
+        .map_err(|_| TreeCoreRuntimeError::InvalidHashInput("hash must be a hex digest"))
+}
+
 /// The hash's first 16 hex chars as a signed 64-bit block id for events.
 pub fn hash_str_to_int64(hash_str: &str) -> i64 {
-    u64::from_str_radix(&hash_str[..16], 16).expect("hash must be a hex digest") as i64
+    try_hash_str_to_int64(hash_str).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The raw digest's first eight bytes as the event protocol's signed i64.
