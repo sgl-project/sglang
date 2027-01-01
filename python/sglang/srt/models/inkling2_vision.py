@@ -83,7 +83,13 @@ class Inkling2VisionAttention(nn.Module):
             for projection in (self.q_proj, self.k_proj, self.v_proj)
         )
         q, k = _rotary(q, k, positions)
-        if hidden.is_cuda and self.fa4:
+        # The FA4 varlen kernel only exists for SM90+; SM80 falls back to the
+        # per-image SDPA path below (same math, no varlen packing).
+        if (
+            hidden.is_cuda
+            and self.fa4
+            and torch.cuda.get_device_capability(hidden.device)[0] >= 9
+        ):
             from sglang.kernels.ops.attention.flash_attention_v4 import (
                 interface_flash_attn_varlen_func,
             )
