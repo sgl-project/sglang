@@ -272,6 +272,9 @@ class FourierRotaryEmbedding(nn.Module):
     def _invalidate_cache(module: FourierRotaryEmbedding, _incompatible_keys) -> None:
         module.update_buffer = False
 
+    def _refresh_after_direct_weight_update(self) -> None:
+        self.update_buffer = False
+
     def _compute_inv_freq(self, base: Union[int, float]) -> torch.Tensor:
         inv_freq = 1.0 / (
             base
