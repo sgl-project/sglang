@@ -1569,7 +1569,7 @@ class LayerwiseOffloadManager:
         copy, tensors = self._staged_copies[layer_idx]
         try:
             copied = copy.wait()
-        except Exception:
+        except RuntimeError:
             self.release_layer(layer_idx, force=True)
             raise
         del self._staged_copies[layer_idx]

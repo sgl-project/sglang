@@ -2115,15 +2115,33 @@ def test_blocking_prepare_waits_for_residents_only(monkeypatch):
     assert all(entry[2] is True for entry in after)
 
 
-def test_release_orders_the_copy_stream_after_compute(monkeypatch):
-    # the allocator waits for the allocating stream alone before it unmaps memory
-    _patch_fake_device(monkeypatch)
-    manager = _resident_manager(_MultiBlockModel(2), num_layers=2)
-    manager.prefetch_layer(1)
-    waits: list = []
-    monkeypatch.setattr(manager.copy_stream, "wait_stream", waits.append)
-    manager.release_layer(1)
-    assert len(waits) == 1
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA",
+)
+def test_released_layer_stays_mapped_until_compute_finishes():
+    # expandable segments are unmapped without a device-wide wait
+    settings = torch._C._accelerator_getAllocatorSettings()
+    torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+    try:
+        model = torch.nn.Module()
+        model.blocks = torch.nn.ModuleList(
+            [torch.nn.Linear(4096, 4096) for _ in range(2)]
+        )
+        manager = _resident_manager(model, num_layers=2)
+        busy = torch.zeros(1 << 28, device="cuda")
+        # a cached block of the compute stream would hide a missing wait
+        torch.cuda.empty_cache()
+        reserved = torch.cuda.memory_reserved()
+        for _ in range(500):
+            busy.add_(1)
+        manager.release_layer(0)
+        torch.cuda.empty_cache()
+        assert torch.cuda.memory_reserved() < reserved
+        assert torch.cuda.current_stream().query()
+    finally:
+        if "expandable_segments:True" not in settings:
+            torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
 
 
 def test_warmup_prepare_prefetches_the_layer_that_runs_first(monkeypatch):
