@@ -509,7 +509,7 @@ AITER_CONFIG_GROUPED_FMOE=/sgl-workspace/sglang/docker/muse_gfx1250/muse_gfx1250
 **TPU v7 support is not merged yet.** The commands below run on the SGLang-TorchTPU branch [`inferencex/musespark_submission`](https://github.com/sgl-project/sglang-torchtpu/tree/inferencex/musespark_submission) at commit [`fd30f88e01`](https://github.com/sgl-project/sglang-torchtpu/tree/fd30f88e0197efbd14f154c3a83472e7cd264c46), the build measured in the InferenceX submission; we are actively upstreaming it. They are the submission's settings, including many experimental environment variables and flags. We will productionize TPU v7 support and remove most of these settings.
 </Note>
 
-DFlash V2 on one Google Cloud TPU v7 host (2x2x1: 4 chips, 8 TensorCores, `--tp-size 8`) with [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu), measured in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) at concurrency 1, 4, 8, 16, 22 and 32. The run is not public yet, so it has no link here. The explorer above is generated from public InferenceX data only, which is why TPU v7 is listed in this hand-written section.
+DFlash V2 on one Google Cloud TPU v7 host (2x2x1: 4 chips, 8 TensorCores, `--tp-size 8`) with [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu), measured in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) at concurrency 1, 4, 8, 16, 22 and 32. The run is on InferenceX's private TPU site, so it has no public link yet; its results are in the table below. The explorer above is generated from public InferenceX data only, which is why TPU v7 is listed in this hand-written section.
 
 - **Container image.** `<public sglang-torchtpu image: TBD>`, built from commit `fd30f88e01`.
 - **Host.** 960 GiB of RAM. The HiCache host tier is 2.0x the device KV pool per rank with write-back through concurrency 8, and 72 GB per rank with write-through from concurrency 16 (`--hicache-size 72`, 576 GB across the eight ranks, 30% of it for sliding-window KV).
@@ -521,6 +521,19 @@ DFlash V2 on one Google Cloud TPU v7 host (2x2x1: 4 chips, 8 TensorCores, `--tp-
 
 - **Acceptance.** SemiAnalysis measured these points with a synthetic speculative-decoding acceptance length (InferenceX golden AL via `SGLANG_SIMULATE_ACC_LEN`), which is not part of these commands: 4.05 for the 8-token verify at concurrency 1, and 3.06 for the 4-token verify elsewhere. Real speed depends on your workload's acceptance.
 - **Settings.** The commands are the server settings of the submission's InferenceX serve recipe (`musespark-fp4-tpuv7-sglang-agentic-dflash.yaml`), without its logging, diagnostics and telemetry settings, without benchmark-harness settings, and without values equal to the engine defaults. They differ from `agentx.py` in SGLang-TorchTPU at concurrency 16 and 22, which run `--prefill-decode-interval 256` here.
+
+Results of the official InferenceX sweep (run 46826917509), one TPU v7 host, golden acceptance lengths as above. Interactivity is 1 / ITL.
+
+| Concurrency | tok/s/chip | p90 / p50 interactivity (tok/s) | p90 TTFT | Requests (errors) | Prefix-cache hit |
+|---|---|---|---|---|---|
+| 1 | 6,888 | 534.8 / 602.4 | 1.67 s | 313 (0) | 98.2% |
+| 4 | 8,844 | 518.1 / 558.7 | 5.37 s | 672 (0) | 97.4% |
+| 8 | 14,837 | 425.5 / 485.4 | 6.02 s | 1369 (0) | 97.3% |
+| 16 | 26,011 | 259.7 / 353.4 | 5.54 s | 2472 (0) | 97.2% |
+| 22 | 35,749 | 138.3 / 202.0 | 4.36 s | 3207 (0) | 97.3% |
+| 32 | 42,364 | 107.9 / 137.4 | 5.07 s | 3779 (1) | 97.2% |
+
+GSM8K at concurrency 32 with real acceptance: strict 0.9780 / flexible 0.9765.
 
 {/* TPU v7 commands: begin */}
 
