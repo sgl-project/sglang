@@ -23,7 +23,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
@@ -645,7 +645,16 @@ class MiniMaxH3DecodingStage(DecodingStage):
         # The resize quantizes (and, when verified exact, resizes) on the device
         # and returns a host tensor, so only 8-bit pixels cross to the host.
         if shape["output_width"] is None:
-            pixels = pixels.cpu()
+            # The image writer packs RGB on CUDA before copying to pinned memory.
+            if not (
+                pixels.is_cuda
+                and current_platform.is_cuda()
+                and batch.return_file_paths_only
+                and batch.return_image_bytes
+                and not batch.enable_upscaling
+                and quality_allows(batch.quality, "lossless")
+            ):
+                pixels = pixels.cpu()
         else:
             width, height = int(shape["output_width"]), int(shape["output_height"])
             logger.info(
@@ -713,7 +722,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             encoder_audio = lambda: audio_job.result()[2]  # noqa: E731
         if encoder_audio is not None:
             streamed_output_path = streamed_video_output_path(
-                batch, server_args, batch_size
+                batch, server_args, batch_size, device=visual_latent.device
             )
 
         visual_frames = None

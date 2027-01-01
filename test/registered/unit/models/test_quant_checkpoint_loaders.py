@@ -2,7 +2,6 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
@@ -10,11 +9,8 @@ from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models.granitemoehybrid import GraniteMoeHybridForCausalLM
-from sglang.srt.runtime_context import get_parallel, reset_context
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.parallel_groups import publish
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.parallel_groups import ModelContextTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -84,24 +80,7 @@ def _granite_hybrid(quant_config):
     return model
 
 
-class _ContextTestCase(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        reset_context()
-        self.addCleanup(reset_context)
-        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
-        self.enterContext(
-            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
-        )
-        publish(ServerArgs(model_path="dummy", device="cuda", tp_size=1), role="test")
-        get_parallel().override_permanently(
-            pp_group=SimpleNamespace(
-                is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
-            )
-        )
-
-
-class TestLoadersUnderQuantConfigs(_ContextTestCase):
+class TestLoadersUnderQuantConfigs(ModelContextTestCase):
     def test_granite_hybrid_loads_under_a_config_without_cache_scale_lookup(self):
         model = _granite_hybrid(_PlainQuantConfig())
         weight = torch.randn(4)

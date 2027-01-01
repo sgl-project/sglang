@@ -75,6 +75,13 @@ class TestJitTargetFlags(CustomTestCase):
                         arch, "is_sail_runtime", return_value=platform == "sail"
                     )
                 )
+                stack.enter_context(
+                    patch.object(
+                        arch,
+                        "rocm_gcn_arch_name",
+                        return_value="gfx950:sramecc+:xnack-",
+                    )
+                )
                 flags = arch.get_default_target_flags(compile_arch)
                 if platform == "sail":
                     self.assertEqual(flags, [*common_flags, "-DUSE_SAIL=1"])

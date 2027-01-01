@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+
 
 # The sequence length and the cos/sin strides change with the resolution and the
 # frame count, so they stay out of the constexprs: one compile per model, not one
@@ -61,6 +63,7 @@ def _ltx2_split_rotary_kernel(
     tl.store(out_ptr + x_base + half_dim + offsets[None, :], out_second, mask=mask)
 
 
+@replay_launches
 def apply_ltx2_split_rotary_emb(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
