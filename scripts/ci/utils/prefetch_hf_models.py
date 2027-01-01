@@ -15,12 +15,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 from typing import List, Optional
 
 POLICY_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "prefetch_policy.json"
 )
+
+# Leave space for builds, logs, and test artifacts on shared runners.
+_MIN_FREE_BYTES = 50 * 1024**3
 
 # HF caps a repo name at 96 characters and rejects `--` and `..` in it.
 REPO_ID_RE = re.compile(
@@ -60,11 +64,11 @@ def files_to_download(
 
 def fetch_repo(api, repo_id: str, revision: str, patterns: Optional[List[str]]) -> None:
     from filelock import FileLock
-    from huggingface_hub import constants, snapshot_download
+    from huggingface_hub import constants, snapshot_download, try_to_load_from_cache
     from huggingface_hub.errors import RepositoryNotFoundError
 
     try:
-        info = api.model_info(repo_id, revision=revision)
+        info = api.model_info(repo_id, revision=revision, files_metadata=True)
     except RepositoryNotFoundError:
         # The scan also yields id-shaped strings that are not models.
         print(f"skip {repo_id}: not a public model on the Hub", flush=True)
@@ -75,6 +79,8 @@ def fetch_repo(api, repo_id: str, revision: str, patterns: Optional[List[str]]) 
         warn(f"skip {repo_id}: not confirmed public")
         return
     files = files_to_download([s.rfilename for s in info.siblings], patterns)
+    if not files:
+        return
     print(f"{repo_id}@{revision}: {len(files)} file(s)", flush=True)
     # The lock sglang's CI loader holds while it downloads a repo into this
     # cache (_get_lock_file_path in ci_weight_validation.py): its cleanup
@@ -85,6 +91,20 @@ def fetch_repo(api, repo_id: str, revision: str, patterns: Optional[List[str]]) 
     )
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
     with FileLock(lock_path, mode=0o666):
+        sizes = {s.rfilename: s.size for s in info.siblings}
+        missing = 0
+        for filename in files:
+            cached = try_to_load_from_cache(repo_id, filename, revision=info.sha)
+            if isinstance(cached, str):
+                continue
+            if sizes[filename] is None:
+                warn(f"skip {repo_id}: unknown size for {filename}")
+                return
+            missing += sizes[filename]
+        free = shutil.disk_usage(constants.HF_HUB_CACHE).free
+        if missing and free < missing + _MIN_FREE_BYTES:
+            warn(f"skip {repo_id}: need {missing} bytes plus reserve, {free} free")
+            return
         snapshot_download(
             repo_id,
             revision=revision,

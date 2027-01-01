@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import unittest
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_cuda_ci
 from sglang.test.mock_model.utils import (
     MOCK_MTP_MODEL_ARGS,
     MOCK_MTP_MODEL_PATH,
@@ -17,6 +17,8 @@ from sglang.test.mock_model.utils import (
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=600, stage="extra-a", runner_config="1-gpu-large")
+# Dummy weights only. Prefetching the real checkpoints can fill the runner disk.
+declare_models(skip_models=[MOCK_MTP_MODEL_PATH, MOCK_NEXTN_MODEL_PATH])
 
 # Both models' cookbook setting: three draft steps of one token each.
 _THREE_DRAFT_STEPS = (
