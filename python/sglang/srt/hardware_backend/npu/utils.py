@@ -22,8 +22,31 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _is_npu = is_npu()
-indexer_weight_stream = None
 gva_is_inited = False
+
+# Backward-compatible re-exports; stream management now lives in a single module.
+from sglang.srt.hardware_backend.npu.stream_management import (  # noqa: E402
+    get_indexer_weight_stream,
+    get_routed_stream,
+    get_share_stream,
+    process_routed_expert,
+    process_shared_expert,
+    set_routed_stream,
+    set_share_stream,
+    wait_routed_stream,
+    wait_share_stream,
+)
+
+
+def __getattr__(name):
+    # Backward compatibility for legacy module-level stream globals.
+    if name == "share_stream":
+        return get_share_stream()
+    if name == "routed_stream":
+        return get_routed_stream()
+    if name == "indexer_weight_stream":
+        return get_indexer_weight_stream()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def is_npu_op_supported(operator: Callable) -> bool:
@@ -582,13 +605,6 @@ def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
         dst.copy_(src.clone(memory_format=torch.contiguous_format))
 
 
-def get_indexer_weight_stream():
-    global indexer_weight_stream
-    if indexer_weight_stream is None:
-        indexer_weight_stream = torch.npu.Stream()
-    return indexer_weight_stream
-
-
 def init_zbal(world_size, gpu_id, world_rank, do_check=True):
     """
     init zbal, if is mix alloc mode, only register for sma & comm
@@ -677,36 +693,3 @@ def lazy_init_zbal_gva_mem(
         logger.error("[ZBAL] zbal lazy init failed!")
         sys.exit(-1)
     return res
-
-
-share_stream = None
-
-
-def get_share_stream():
-    global share_stream
-    return share_stream
-
-
-def set_share_stream(stream):
-    global share_stream
-    share_stream = stream
-    # TODO LKL: set stream limit has impact on precision
-    # torch.npu.set_stream_limit(share_stream, 8, 16)
-
-
-def wait_share_stream():
-    stream = get_share_stream()
-    if stream is not None:
-        cur_stream = torch.get_device_module().current_stream()
-        cur_stream.wait_stream(stream)
-
-
-def process_shared_expert(hidden_states, forward_func):
-    stream = get_share_stream()
-    if stream is None:
-        stream = torch.get_device_module().Stream()
-        set_share_stream(stream)
-    stream.wait_stream(torch.get_device_module().current_stream())
-    with torch.get_device_module().stream(stream):
-        shared_output = forward_func(hidden_states)
-    return shared_output
