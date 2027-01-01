@@ -7,6 +7,7 @@ from typing import Callable
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models import DiTConfig, EncoderConfig, VAEConfig
 from sglang.multimodal_gen.configs.models.dits.qwenimage import (
     QwenImageDitConfig,
@@ -27,12 +28,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import (
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
-from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
-    QwenImageRolloutPipelineMixin,
-)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
     PromptToSampleBatchExpander,
 )
@@ -148,7 +145,7 @@ def _shard_qwen_edit_freqs_cis_for_sp(freqs_cis, noisy_img_seq_len, device):
 
 
 @dataclass
-class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig):
+class QwenImagePipelineConfig(ImagePipelineConfig):
     """Configuration for the QwenImage pipeline."""
 
     should_use_guidance: bool = False
@@ -325,6 +322,23 @@ class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig
         img_cos_sin_cache = torch.cat([img_cos_half, img_sin_half], dim=-1)
         txt_cos_sin_cache = torch.cat([txt_cos_half, txt_sin_half], dim=-1)
         return (img_cos_sin_cache, txt_cos_sin_cache), (img_freqs, txt_freqs)
+
+    def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
+        if cond_kwargs.get("freqs_cis") is None or (
+            batch is not None and not getattr(batch, "did_sp_shard_latents", True)
+        ):
+            return cond_kwargs
+        # Edit models shard noisy and reference images separately. Rebuild both
+        # cache formats in their original order, without SP padding or collectives.
+        img_cache, _ = cond_kwargs["freqs_cis"]
+        freqs_cis, freqs_complex = self.get_freqs_cis(
+            cond_kwargs["img_shapes"],
+            cond_kwargs["txt_seq_lens"],
+            rotary_emb,
+            img_cache.device,
+            img_cache.dtype,
+        )
+        return dict(cond_kwargs, freqs_cis=freqs_cis, freqs_complex=freqs_complex)
 
     def _prepare_cond_kwargs(
         self, batch, prompt_embeds, rotary_emb, device, dtype, *, negative=False
