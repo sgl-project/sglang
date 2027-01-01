@@ -177,11 +177,18 @@ def plot(directories, output, window):
         previous = {}
         for row in read_rows(directory / "metrics.jsonl"):
             url = row["url"]
-            if "error" in row:
-                previous.pop(url, None)
-                continue
-            current = metric_values(row["text"])
             elapsed = row["timestamp"] - manifest["started_at"]
+            try:
+                current = metric_values(row["text"]) if "error" not in row else {}
+            except ValueError as exc:
+                print(f"Invalid metrics from {url} at {elapsed:.2f}s: {exc}")
+                current = {}
+            if not current:
+                previous.pop(url, None)
+                for (_, exporter, _), points in series.items():
+                    if exporter == url:
+                        points.append((elapsed, None))
+                continue
             for name in (
                 "sglang:num_running_reqs",
                 "sglang:num_queue_reqs",
