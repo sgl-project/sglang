@@ -120,22 +120,41 @@ def _idct_1d_half_torch(X_v: torch.Tensor, N: int, norm: str) -> torch.Tensor:
     sin_k = torch.sin(angle)
 
     x_k = X_v[:, :K]
-    if K > 1:
-        x_nk = X_v[:, N - K + 1 :].flip(dims=[1])
-        re_pos = (x_k[:, 1:] * cos_k[1:] + x_nk * sin_k[1:]) * scale_1
-        im_pos = (x_k[:, 1:] * sin_k[1:] - x_nk * cos_k[1:]) * scale_1
-        re = torch.cat([x_k[:, :1] * scale_0, re_pos], dim=1)
-        im = torch.cat([torch.zeros_like(x_k[:, :1]), im_pos], dim=1)
-    else:
-        re = x_k * scale_0
-        im = torch.zeros_like(re)
+    x_nk = X_v[:, N - K + 1 :].flip(dims=[1])
+    re_pos = (x_k[:, 1:] * cos_k[1:] + x_nk * sin_k[1:]) * scale_1
+    im_pos = (x_k[:, 1:] * sin_k[1:] - x_nk * cos_k[1:]) * scale_1
+    re = torch.cat([x_k[:, :1] * scale_0, re_pos], dim=1)
+    im = torch.cat([torch.zeros_like(x_k[:, :1]), im_pos], dim=1)
 
     v = torch.fft.irfft(torch.complex(re, im), n=N, dim=1)
     x = torch.empty_like(v)
     x[:, ::2] = v[:, : N - (N // 2)]
-    if N > 1:
-        x[:, 1::2] = v.flip(dims=[1])[:, : N // 2]
+    x[:, 1::2] = v.flip(dims=[1])[:, : N // 2]
     return x
+
+
+def _idct_1d_reference(X: torch.Tensor, norm: str = "ortho") -> torch.Tensor:
+    """1-D IDCT-II (= scaled DCT-III) via torch.fft. Input: (..., N)."""
+    shape = X.shape
+    N = shape[-1]
+    X_v = X.reshape(-1, N) / 2
+
+    if norm == "ortho":
+        X_v = X_v.clone()
+        X_v[:, 0] *= math.sqrt(N) * 2
+        X_v[:, 1:] *= math.sqrt(N / 2) * 2
+
+    k = torch.arange(N, dtype=X.dtype, device=X.device) * (math.pi / (2 * N))
+    W = torch.exp(torch.complex(torch.zeros_like(k), k))  # e^{i*pi*k/(2N)}
+
+    V_t_i = torch.cat([X_v[:, :1] * 0, -X_v.flip(dims=[1])[:, :-1]], dim=1)
+    Vc = torch.complex(X_v, V_t_i) * W
+
+    v = torch.fft.ifft(Vc, dim=1).real
+    x = torch.zeros_like(v)
+    x[:, ::2] = v[:, : N - (N // 2)]
+    x[:, 1::2] = v.flip(dims=[1])[:, : N // 2]
+    return x.reshape(shape)
 
 
 def idct_1d(X: torch.Tensor, norm: str = "ortho") -> torch.Tensor:
@@ -196,6 +215,9 @@ def dct_2d(x: torch.Tensor, norm: str = "ortho") -> torch.Tensor:
     return dct_1d(dct_1d(x, norm).transpose(-1, -2), norm).transpose(-1, -2)
 
 
-def idct_2d(X: torch.Tensor, norm: str = "ortho") -> torch.Tensor:
+def idct_2d(
+    X: torch.Tensor, norm: str = "ortho", *, use_half_spectrum: bool = False
+) -> torch.Tensor:
     """2-D IDCT-II on the last two dims of X (..., H, W)."""
-    return idct_1d(idct_1d(X, norm).transpose(-1, -2), norm).transpose(-1, -2)
+    transform = idct_1d if use_half_spectrum else _idct_1d_reference
+    return transform(transform(X, norm).transpose(-1, -2), norm).transpose(-1, -2)
