@@ -591,6 +591,27 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
         self.assertEqual(budget.total_requests, [10, 2, 30])
         self.assertEqual(budget.total_tokens, [100, 50, 300])
 
+    def test_token_picks_after_partial_refresh(self):
+        budget = DPBudget(num_dp_ranks=3)
+        method = LoadBalanceMethod.TOTAL_TOKENS
+        budget.update_budget([_load(dp_rank=i, timestamp=1.0) for i in range(3)])
+
+        # A zero-token request still changes the request-count tie break.
+        picks = [budget.dispatch(method, n) for n in (0, 7, 9, 5)]
+        self.assertEqual(picks, [0, 1, 2, 0])
+
+        # Only rank 1 reported a new load. Its drop from 7 to 1 must be
+        # visible before the next pick even though it was behind rank 0.
+        budget.update_budget(
+            [
+                _load(dp_rank=0, timestamp=1.0),
+                _load(dp_rank=1, timestamp=2.0, num_total_tokens=1),
+            ]
+        )
+        self.assertEqual(budget.dispatch(method, 8), 1)
+        self.assertEqual(budget.dispatch(method, 0), 0)
+        self.assertEqual(budget.total_tokens, [5, 9, 9])
+
 
 class TestRoundRobinScheduler(CustomTestCase):
     def test_routed_dp_rank_bypasses_counter(self):
