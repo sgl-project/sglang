@@ -475,6 +475,7 @@ def forward_dsa_prepare_npu(
         ).kv_cache_is_mxfp4
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
+    kv_cache_written = mla_preprocess_used
     if mla_preprocess_used:
         (
             q_pe,
@@ -578,10 +579,15 @@ def forward_dsa_prepare_npu(
                 q_pe, k_pe = m.rotary_emb(positions, q_pe, k_pe)
 
         if dsa_use_prefill_cp(forward_batch):
-            # support allgather+rerrange
-            k_nope, k_pe = m.rebuild_cp_kv_cache(
-                latent_cache, forward_batch, k_nope, k_pe
-            )
+            pool = get_token_to_kv_pool()
+            if hasattr(pool, "try_store_cp_dsa_kv"):
+                kv_cache_written = pool.try_store_cp_dsa_kv(
+                    m.attn_mqa, forward_batch, k_nope, k_pe
+                )
+            if not kv_cache_written:
+                k_nope, k_pe = m.rebuild_cp_kv_cache(
+                    latent_cache, forward_batch, k_nope, k_pe
+                )
 
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
         topk_indices = m.indexer(
@@ -620,7 +626,7 @@ def forward_dsa_prepare_npu(
         forward_batch,
         zero_allocator,
         positions,
-        mla_preprocess_used,
+        kv_cache_written,
     )
 
 
@@ -902,7 +908,7 @@ def forward_dsa_core_npu(
     forward_batch: "ForwardBatch",
     zero_allocator: "BumpAllocator",
     positions: torch.Tensor,
-    mla_preprocess_used: bool,
+    kv_cache_written: bool,
     # Gated attention (Ling-V3 / BailingMoeV3): the subclass appends its gate
     # to inner_state, so every *_core dispatched from forward_core takes it as
     # a trailing arg. None everywhere else.
@@ -941,7 +947,7 @@ def forward_dsa_core_npu(
             k_nope.contiguous(),
             q_pe.contiguous(),
             k_pe.contiguous(),
-            save_kv_cache=not mla_preprocess_used,
+            save_kv_cache=not kv_cache_written,
             topk_indices=attn_topk_indices,
         )
     else:
@@ -994,7 +1000,7 @@ def forward_dsa_core_npu(
             k_nope.contiguous(),
             k_nope.contiguous(),
             forward_batch,
-            save_kv_cache=not mla_preprocess_used,
+            save_kv_cache=not kv_cache_written,
             q_rope=q_pe.contiguous(),
             k_rope=k_pe.contiguous(),
             topk_indices=attn_topk_indices,
