@@ -40,6 +40,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_candidates_v2,
+    topk_transform_kpool_ragged_v2,
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
@@ -1041,20 +1042,29 @@ def test_topk_v2_ties_by_index(path: str, seq: int, num_ties: int) -> None:
 @torch.inference_mode()
 def test_ling_csa_topk_order_and_tail(blocks: int) -> None:
     """Resolve dense ties by block ID before expanding through a permuted page table."""
-    from sglang.kernels.ops.attention.ling.csa_topk import select_blocks_into
-
     ratio, k = 4, 512
     width = k * ratio + ratio - 1
     lengths = [0, min(blocks, k - 1), blocks]
     counts = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     visible = counts * ratio + torch.arange(1, 4, device="cuda", dtype=torch.int32)
-    scores = torch.ones((3, blocks), device="cuda")
+    scores = torch.ones((3, max(4, (blocks + 3) & -4)), device="cuda")
     scores[:, 1::11] += 2**-12
     pages = blocks * ratio // PAGE_SIZE + 1
     table = torch.arange(2 * pages, 0, -1, device="cuda", dtype=torch.int32).view(2, -1)
     rows = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
     out = torch.full((3, 2176), -23, device="cuda", dtype=torch.int32)
-    select_blocks_into(scores, counts, visible, out[:, :width], ratio, table, rows)
+    topk_transform_kpool_ragged_v2(
+        scores,
+        counts,
+        out[:, :width],
+        ratio,
+        token_seq_lens=visible,
+        page_table=table,
+        page_table_row_index=rows,
+        page_size=PAGE_SIZE,
+        deterministic=True,
+        sort_pools=True,
+    )
 
     expected = torch.full_like(out, -23)
     expected[:, :width] = -1

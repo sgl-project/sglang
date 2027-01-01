@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
     blackwell_fp8_block_gemv,
     use_blackwell_fp8_block_gemv,
@@ -2116,7 +2117,7 @@ def can_use_fused_kda_output_quant(
         return False
     if m > 16:
         return (
-            get_platform().is_sm90
+            current_arch().is_sm(9, 0)
             and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
             and n % 64 == 0
             and k % 128 == 0

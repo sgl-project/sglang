@@ -3,8 +3,8 @@
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.kernels.ops.attention.ling.csa_topk import select_blocks_into
 from sglang.kernels.ops.quantization.act_quant_triton import act_quant
 from sglang.srt.layers.attention import mqa_logits_utils as mqa
 from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
@@ -15,12 +15,13 @@ from sglang.srt.layers.layernorm import LayerNorm, RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.runtime_context import get_exec
 
 
 def _mqa_row_step(rows, blocks, device_index, *, prefill):
     if prefill:
         budget = mqa.mqa_logits_budget_bytes(device_index=device_index, allow_sync=True)
-        if torch.cuda.get_device_capability(device_index) == (9, 0):
+        if current_arch().is_sm(9, 0):
             budget = min(budget, 512 << 20)
         budget = max(1, budget - 132 * blocks)
         row_bytes = mqa.mqa_logits_row_bytes(blocks + 256)
@@ -37,7 +38,7 @@ def _mqa_row_step(rows, blocks, device_index, *, prefill):
 def dense_mqa_logits(query, key, scale, weights, start, end):
     import deep_gemm
 
-    if query.shape[1] < 32 and torch.cuda.get_device_capability(query.device)[0] == 9:
+    if query.shape[1] < 32 and current_arch().is_sm(9, 0):
         pad = 32 - query.shape[1]
         query = F.pad(query.view(torch.uint8), (0, 0, 0, pad)).view(query.dtype)
         weights = F.pad(weights, (0, pad))
@@ -63,6 +64,29 @@ def _all_visible_indices(meta, width, chunk=slice(None)):
     tokens = torch.arange(width, dtype=torch.int32, device=visible.device)
     logical = torch.where(tokens < visible[:, None], tokens, -1)
     return _map_logical_to_physical(logical, table, rows)
+
+
+def _select_blocks_into(logits, counts, visible, out, ratio, table, rows=None):
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_ragged_v2
+
+    if logits.data_ptr() % 16 or logits.stride(1) != 1 or logits.stride(0) % 4:
+        aligned = logits.new_empty((len(logits), max(4, (logits.size(1) + 3) & -4)))
+        aligned[:, : logits.size(1)] = logits
+        logits = aligned
+    deterministic = get_exec().deterministic.enable_deterministic_inference
+    topk_transform_kpool_ragged_v2(
+        logits,
+        counts,
+        out,
+        ratio,
+        token_seq_lens=visible,
+        page_table=table,
+        page_table_row_index=rows,
+        page_size=64,
+        deterministic=deterministic,
+        # Keep the normal KPool path unless row order is part of the contract.
+        sort_pools=deterministic,
+    )
 
 
 def build_ling_rotary(*, rope_scaling=None, **kwargs):
@@ -258,7 +282,7 @@ class LingCSAIndexer(BaseFusedOp):
                 logits = dense_mqa_logits(q, key, scale, w, starts, counts)
                 rows = request_indices[chunk]
                 target = out[chunk]
-                select_blocks_into(logits, counts, visible, target, ratio, table, rows)
+                _select_blocks_into(logits, counts, visible, target, ratio, table, rows)
                 del logits
             del key, scale
 
@@ -281,5 +305,5 @@ class LingCSAIndexer(BaseFusedOp):
             logits = ling_csa_paged_mqa_logits(
                 q, w, buffer, pages, counts, compressed_page_size=page_size
             )
-            select_blocks_into(logits, counts, visible, out[chunk], ratio, pages)
+            _select_blocks_into(logits, counts, visible, out[chunk], ratio, pages)
             del logits

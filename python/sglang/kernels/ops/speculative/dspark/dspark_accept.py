@@ -217,7 +217,6 @@ def _accept_sampling_core(
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
     target_probs: Optional[torch.Tensor] = None,
-    topk_group=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -314,7 +313,6 @@ def _accept_sampling_core(
                 bs=bs,
                 max_top_k=draft_input.max_top_k,
                 uniform_top_k_value=draft_input.uniform_top_k_value,
-                topk_group=topk_group,
             )
     (
         retrieve_index,
@@ -397,10 +395,6 @@ def _dispatch_accept_sampling(
         )
     return _accept_sampling_local(
         gather_bonus=gather_bonus,
-        # Pre-drawn coins indicate that the caller already partitioned the rows.
-        topk_group=split_group
-        if uniform_samples is None and uniform_samples_final is None
-        else None,
         candidates=candidates,
         target_logits=target_logits,
         draft_probs=draft_probs,

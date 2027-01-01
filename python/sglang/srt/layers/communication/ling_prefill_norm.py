@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.symm_workspace import (
@@ -42,7 +43,7 @@ class LingPrefillNorm:
         if (
             group.world_size != 8
             or group.device.type != "cuda"
-            or torch.cuda.get_device_capability(group.device) != (9, 0)
+            or not current_arch().is_sm(9, 0)
             or execution.comm.disable_custom_all_reduce
             or execution.deterministic.enable_deterministic_inference
             or is_batch_invariant_mode_enabled()

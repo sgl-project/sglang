@@ -1307,34 +1307,7 @@ def _verify_softmax(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.T
 
 def _verify_topk(logits: torch.Tensor, k: int, group):
     """Split large replicated verify logits by row, preserving the sampler's tie order."""
-    if (
-        group is None
-        or group.world_size != 8
-        or k > 64
-        or logits.shape[0] < 240
-        or logits.shape[1] > torch.iinfo(torch.int32).max
-        or not logits.is_cuda
-        or logits.dtype != torch.float32
-        or torch.cuda.is_current_stream_capturing()
-        or is_batch_invariant_mode_enabled()
-    ):
-        return radix_topk(logits, k)
-
-    from sglang.kernels.arch import current_arch
-    from sglang.srt.layers.moe import is_tbo_enabled
-    from sglang.srt.runtime_context import get_exec
-
-    p = get_parallel()
-    if (
-        not current_arch().is_sm(9, 0)
-        or p.nnodes != 1
-        or p.pp_size != 1
-        or p.tp_size != group.world_size
-        or p.attn_tp_size != p.tp_size
-        or p.dcp_enabled
-        or is_tbo_enabled()
-        or get_exec().deterministic.enable_deterministic_inference
-    ):
+    if group is None:
         return radix_topk(logits, k)
     rows = logits.shape[0]
     width = (rows + group.world_size - 1) // group.world_size
@@ -1390,18 +1363,6 @@ def build_speculative_verify_target_probs(
         if 0 < max_top_k < vocab_size:
             # A positive temperature keeps the order of the logits, so select on
             # the raw logits and scale only the selected values.
-            facts = sampling_info.facts
-            if topk_group is not None and (
-                uniform_top_k_value != max_top_k
-                or need_top_p
-                or facts.need_min_p
-                or facts.any_greedy
-                or facts.seeded
-                or facts.custom_logit_processor
-                or facts.grammar
-                or facts.watermark
-            ):
-                topk_group = None
             topk_logits, topk_indices = _verify_topk(
                 next_token_logits, max_top_k, topk_group
             )

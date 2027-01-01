@@ -1636,6 +1636,60 @@ def _seeded_target_predictions(
     return torch.cat(draws).view(-1, width)
 
 
+def _split_topk_target_probs(logits, sampling_info, draft_input, width, group):
+    """Only the full-vocabulary accept path has replicated rows to partition."""
+    facts = sampling_info.facts
+    if (
+        group is None
+        or group.world_size != 8
+        or not facts.need_top_k
+        or facts.need_top_p
+        or facts.need_min_p
+        or facts.any_greedy
+        or facts.seeded
+        or facts.custom_logit_processor
+        or facts.grammar
+        or facts.watermark
+        or logits.shape[0] < 240
+        or logits.shape[1] > torch.iinfo(torch.int32).max
+        or not logits.is_cuda
+        or logits.dtype != torch.float32
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    k = draft_input.uniform_top_k_value
+    if k is None or k != draft_input.max_top_k or not 0 < k <= 64:
+        return None
+
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.moe import is_tbo_enabled
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    p = get_parallel()
+    if (
+        not current_arch().is_sm(9, 0)
+        or p.nnodes != 1
+        or p.pp_size != 1
+        or p.tp_size != group.world_size
+        or p.attn_tp_size != p.tp_size
+        or p.dcp_enabled
+        or is_tbo_enabled()
+        or is_batch_invariant_mode_enabled()
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return None
+    return build_speculative_verify_target_probs(
+        next_token_logits=logits,
+        sampling_info=sampling_info,
+        draft_token_num=width,
+        bs=logits.shape[0] // width,
+        max_top_k=k,
+        uniform_top_k_value=k,
+        topk_group=group,
+    )
+
+
 def accept_draft_tokens(
     *,
     candidates: torch.Tensor,
@@ -1756,6 +1810,13 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
             split_group=split_group,
+            target_probs=_split_topk_target_probs(
+                target_logits,
+                sampling_info,
+                draft_input,
+                verify_num_draft_tokens,
+                split_group,
+            ),
         )
     if not sampling_info.facts.any_greedy:
         return sampled

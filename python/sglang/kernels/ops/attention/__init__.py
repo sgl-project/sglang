@@ -672,12 +672,6 @@ for _mod, _fn in (
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
 
-register_op(
-    "attention.ling_csa_select_blocks_into",
-    KernelBackend.JIT,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.attention.ling.csa_topk:select_blocks_into",
-)
 for _mod, _fn in (
     ("verify_prepare", "prepare_verify_members"),
     ("verify_commit", "commit_verify_pending_cuda"),
