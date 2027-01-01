@@ -849,7 +849,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         padded_width = (sum(widths) + 63) // 64 * 64
         # apply_fp8_linear reads shuffled weights only through AITER CK; without
         # it (gfx1250) a packed weight would reach the unshuffled rowwise GEMM.
-        if not use_aiter_bpreshuffle_gemm(padded_width):
+        if not use_aiter_bpreshuffle_gemm(padded_width, input_size):
             return False
         weight = torch.zeros(
             (padded_width, projections[0].weight.shape[0]),
