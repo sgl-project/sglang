@@ -2644,6 +2644,12 @@ class Envs:
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.
     SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS = EnvInt(64)
+    # ROCm gfx95 AITER MoE with expert parallelism, 33 to 512 rows: the EP combine
+    # all-reduces the bf16 rows on the group's custom all-reduce (FP32 sums, one
+    # rounding) instead of casting to FP32 for an FP32 all-reduce. Where the group
+    # has no custom all-reduce that takes the rows it logs once and keeps the FP32
+    # all-reduce.
+    SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
