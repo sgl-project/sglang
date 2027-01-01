@@ -17,9 +17,6 @@ import torch
 from PIL import Image
 
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
-from sglang.srt.multimodal.cache import (
-    resolve_multimodal_item_hash,
-)
 from sglang.srt.multimodal.kimi_k3_image_processing import (
     DEFERRED_PREPROCESSING_KEY,
     DEFERRED_PREPROCESSING_VERSION,
@@ -576,7 +573,11 @@ def test_kimi_k3_inline_cache_miss_casts_one_image_at_a_time():
     }
     request = SimpleNamespace(video_data=None, mm_content_hashes=None)
     attempts, on_gpu, cast_on_gpu = [], set(), []
-    hash_feature = resolve_multimodal_item_hash
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda:0")
 
     with (
         _k3_processor(hf, mm_preprocess_cache_size_mb=1) as processor,
@@ -596,11 +597,15 @@ def test_kimi_k3_inline_cache_miss_casts_one_image_at_a_time():
                 if cast_on_gpu:
                     raise torch.OutOfMemoryError("CUDA out of memory")
                 cast_on_gpu.append(value)
+                out = (
+                    value.to(torch.bfloat16) if value.dtype == torch.float32 else value
+                )
+                return out.as_subclass(_FakeCudaTensor)
             return value.to(torch.bfloat16) if value.dtype == torch.float32 else value
 
-        def hash_then_move_to_host(*, feature, namespace):
+        def offload_to_host(value):
             cast_on_gpu.clear()
-            return hash_feature(feature=feature, namespace=namespace)
+            return value.as_subclass(torch.Tensor)
 
         with (
             patch.object(
@@ -610,8 +615,8 @@ def test_kimi_k3_inline_cache_miss_casts_one_image_at_a_time():
             ),
             patch.object(processor, "_cast_pixel_values", side_effect=cast),
             patch(
-                "sglang.srt.multimodal.processors.kimi_k3.resolve_multimodal_item_hash",
-                side_effect=hash_then_move_to_host,
+                "sglang.srt.multimodal.processors.kimi_k3.copy_to_host",
+                side_effect=offload_to_host,
             ),
         ):
             output = asyncio.run(
