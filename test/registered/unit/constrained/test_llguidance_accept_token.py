@@ -233,10 +233,14 @@ class TestGuidanceStructuralTagSpecialTokens(CustomTestCase):
         )
         grammar = self.backend.dispatch_structural_tag(key)
         self.assertIsInstance(grammar, GuidanceGrammar)
-        # at_least_one=True must block EOS before the first tool call completes.
-        self.assertFalse(self._is_token_allowed(grammar, self.eos_id))
-
         ll_tok = grammar.llguidance_tokenizer
+        # at_least_one=True must force a tool call immediately: block EOS and
+        # leading free text (matching xgrammar's legacy structural tag behavior).
+        self.assertFalse(self._is_token_allowed(grammar, self.eos_id))
+        self.assertFalse(self._is_token_allowed(grammar, ll_tok.tokenize_str("T")[0]))
+        self.assertFalse(self._is_token_allowed(grammar, ll_tok.tokenize_str("\n")[0]))
+        self.assertTrue(self._is_token_allowed(grammar, self.open_id))
+
         first_call = (
             [self.open_id]
             + ll_tok.tokenize_str(
@@ -257,6 +261,18 @@ class TestGuidanceStructuralTagSpecialTokens(CustomTestCase):
         self._accept_all(grammar, second_call)
         grammar.accept_token(self.eos_id)
         self.assertTrue(grammar.is_terminated())
+
+        # at_least_one=False (auto) continues allowing leading free text and EOS.
+        auto_key = json.dumps({**json.loads(key), "at_least_one": False})
+        auto_grammar = self.backend.dispatch_structural_tag(auto_key)
+        self.assertIsInstance(auto_grammar, GuidanceGrammar)
+        self.assertTrue(self._is_token_allowed(auto_grammar, self.eos_id))
+        self.assertTrue(
+            self._is_token_allowed(auto_grammar, ll_tok.tokenize_str("T")[0])
+        )
+        self._accept_all(auto_grammar, ll_tok.tokenize_str("Tokyo") + first_call)
+        auto_grammar.accept_token(self.eos_id)
+        self.assertTrue(auto_grammar.is_terminated())
 
     def test_distinct_multi_special_token_triggers_and_end_tokens(self):
         msg_id = self.tokenizer.convert_tokens_to_ids("<|message_model|>")

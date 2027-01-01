@@ -190,11 +190,18 @@ def _build_legacy_structural_tag_grammar(
         body_expr = " ".join(piece for piece in body_pieces if piece)
         trigger_groups.setdefault(tuple(trig_parts), []).append((tag_idx, body_expr))
 
-    quantifier = "+" if structural_tag.get("at_least_one", False) else "*"
+    at_least_one = bool(structural_tag.get("at_least_one", False))
     trig_options = " | ".join(f"trig_{i}" for i in range(len(trigger_groups)))
+    if at_least_one:
+        first_trig_options = " | ".join(
+            f"trig_{i}_first" for i in range(len(trigger_groups))
+        )
+        start_rule = f"start: ({first_trig_options}) ({trig_options})* tag_end"
+    else:
+        start_rule = f"start: ({trig_options})* tag_end"
     lines = [
         "%llguidance {}",
-        f"start: ({trig_options}){quantifier} tag_end",
+        start_rule,
         "tag_end: TAG_TEXT",
         r"TAG_TEXT: /(.|\n)*/",
     ]
@@ -203,13 +210,17 @@ def _build_legacy_structural_tag_grammar(
         lines.append("")
         for tag_idx, body_expr in bodies:
             lines.append(f"tag_{tag_idx}: {body_expr}")
-        body_ref = (
-            f"tag_{bodies[0][0]}"
-            if len(bodies) == 1
-            else "(" + " | ".join(f"tag_{idx}" for idx, _ in bodies) + ")"
-        )
+        if len(bodies) == 1:
+            body_ref = f"tag_{bodies[0][0]}"
+        else:
+            body_ref = f"trig_{group_idx}_body"
+            lines.append(
+                f"{body_ref}: " + " | ".join(f"tag_{idx}" for idx, _ in bodies)
+            )
+        trig_expr = _format_lark_parts(trig_key)
+        if at_least_one:
+            lines.append(f"trig_{group_idx}_first: {trig_expr} {body_ref}")
         if isinstance(trig_key[0], int):
-            trig_expr = _format_lark_parts(trig_key)
             lines.append(f"trig_{group_idx}: TAG_TEXT {trig_expr} {body_ref}")
         else:
             head_expr = _format_lark_parts((trig_key[0],))
