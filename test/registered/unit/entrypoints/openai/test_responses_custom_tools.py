@@ -68,6 +68,18 @@ class CustomToolAdapterTestCase(CustomTestCase):
         self.assertEqual(seen, payload)
         self.assertEqual(decode_custom_tool_input_prefix('{"city": "Beijing"}'), "")
 
+    def test_prefix_decode_rejects_malformed_unicode_escapes(self):
+        """Malformed unicode escapes stop the prefix instead of crashing or guessing."""
+        prefix = '{"input":"ok\\u0041'
+        for escape in ("\\u-123", "\\u+041", "\\u 123", "\\u0x12", "\\u1_23"):
+            with self.subTest(escape=escape):
+                self.assertEqual(
+                    decode_custom_tool_input_prefix(prefix + escape), "okA"
+                )
+        self.assertEqual(
+            decode_custom_tool_input_prefix('{"input":"\\uD83D\\uDE00"}'), "😀"
+        )
+
 
 class CustomToolShimTestCase(CustomTestCase):
     def test_custom_tool_becomes_a_single_string_function_tool(self):

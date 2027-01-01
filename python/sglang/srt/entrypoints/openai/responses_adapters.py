@@ -152,22 +152,28 @@ def _payload_start(buffer: str) -> Optional[int]:
     return quote + 1 if quote >= 0 else None
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _parse_hex4(buffer: str, start: int) -> Optional[int]:
+    digits = buffer[start : start + 4]
+    if len(digits) != 4 or any(ch not in _HEX_DIGITS for ch in digits):
+        return None
+    return int(digits, 16)
+
+
 def _unicode_escape(buffer: str, i: int) -> Optional[Tuple[str, int]]:
     if i + 6 > len(buffer):
         return None
-    try:
-        code = int(buffer[i + 2 : i + 6], 16)
-    except ValueError:
+    code = _parse_hex4(buffer, i + 2)
+    if code is None:
         return None
     if not 0xD800 <= code <= 0xDBFF:
         return chr(code), i + 6
     if i + 12 > len(buffer) or buffer[i + 6 : i + 8] != "\\u":
         return None
-    try:
-        low = int(buffer[i + 8 : i + 12], 16)
-    except ValueError:
-        return None
-    if not 0xDC00 <= low <= 0xDFFF:
+    low = _parse_hex4(buffer, i + 8)
+    if low is None or not 0xDC00 <= low <= 0xDFFF:
         return None
     return chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)), i + 12
 
