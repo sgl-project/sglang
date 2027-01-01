@@ -317,25 +317,32 @@ class HiDreamO1Attention(nn.Module):
         # cos/sin are [B, S, D]; broadcast over the head axis of [B, S, H, D].
         cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
         if (
-            q.is_cuda
+            (q.is_cuda or q.device.type == "npu")
             and q.dtype is torch.bfloat16
             and q.is_contiguous()
             and k.is_contiguous()
         ):
-            # Triton-backed bit-exact RoPE is CUDA-only; import lazily so the
-            # module still imports on Ascend NPU (which only ships ascend-triton).
-            from sglang.kernels.ops.diffusion import fused_rope_rotate_half_bitexact
-
-            # Keep the BF16 rounding after each product in the eager RoPE.
-            q, k = _HIDREAM_ROPE.run(
-                lambda: (
-                    fused_rope_rotate_half_bitexact(q, cos, sin),
-                    fused_rope_rotate_half_bitexact(k, cos, sin),
-                ),
-                lambda: qwen3_apply_rotary_pos_emb(q, k, cos, sin),
-                equal=tensors_equal,
-                logger=logger,
+            from sglang.kernels.ops.diffusion import (
+                can_use_rope_rotate_half_bitexact_npu,
+                fused_rope_rotate_half_bitexact,
             )
+
+            if q.is_cuda or (
+                can_use_rope_rotate_half_bitexact_npu(q, cos, sin)
+                and can_use_rope_rotate_half_bitexact_npu(k, cos, sin)
+            ):
+                # Keep the BF16 rounding after each product in the eager RoPE.
+                q, k = _HIDREAM_ROPE.run(
+                    lambda: (
+                        fused_rope_rotate_half_bitexact(q, cos, sin),
+                        fused_rope_rotate_half_bitexact(k, cos, sin),
+                    ),
+                    lambda: qwen3_apply_rotary_pos_emb(q, k, cos, sin),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+            else:
+                q, k = qwen3_apply_rotary_pos_emb(q, k, cos, sin)
         else:
             q, k = qwen3_apply_rotary_pos_emb(q, k, cos, sin)
 

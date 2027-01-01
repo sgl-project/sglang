@@ -47,6 +47,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_rmsnorm_cast_before_weight,
     can_use_rmsnorm_cast_before_weight_modulate,
     can_use_rmsnorm_cast_before_weight_rope,
+    can_use_rope_rotate_half_bitexact_npu,
     fused_rope_rotate_half_bitexact,
     fused_situ_softcap_mul_bitexact,
     modulate_scale_shift,
@@ -193,7 +194,10 @@ def _rotate_native(x, rope):
 
 def _rotate(x, rope):
     sin, cos = (part.flatten(0, 1) for part in rope)
-    if not (x.is_cuda and x.dtype is torch.bfloat16):
+    if not (
+        (x.is_cuda and x.dtype is torch.bfloat16)
+        or can_use_rope_rotate_half_bitexact_npu(x, cos, sin)
+    ):
         return _rotate_native(x, rope)
     return _ROPE_FUSION.run(
         lambda: fused_rope_rotate_half_bitexact(x, cos, sin),
