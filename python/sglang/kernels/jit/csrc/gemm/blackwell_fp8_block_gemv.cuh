@@ -161,15 +161,6 @@ SGL_DEVICE void st_async_f32x4(uint32_t addr, const float4& v, uint32_t bar) {
                : "memory");
 }
 
-SGL_DEVICE void mbar_wait_parity_acquire_cta(uint64_t* bar, uint32_t parity) {
-  asm volatile(
-      "{\n\t.reg .pred p;\n\t"
-      "WAIT_%=: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
-      "@!p bra WAIT_%=;\n\t}\n" ::"r"(device::ptx::to_shared(bar)),
-      "r"(parity)
-      : "memory");
-}
-
 template <
     uint32_t K,
     uint32_t N,
@@ -342,7 +333,7 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
     } else {
       // Wait for all peer st.async transactions, then combine rank 0's local warps + peer partials
       // and emit coalesced bf16x2 stores when out is 4-byte aligned.
-      mbar_wait_parity_acquire_cta(cluster_bar, 0u);
+      device::ptx::mbar_wait_parity_cluster(cluster_bar, 0u);
       const bool aligned4 = (reinterpret_cast<uintptr_t>(out) & 3u) == 0u;
       const uint32_t pairs = (m * kFeatures) >> 1;
       for (uint32_t pi = threadIdx.x; pi < pairs; pi += kWarps * 32) {
