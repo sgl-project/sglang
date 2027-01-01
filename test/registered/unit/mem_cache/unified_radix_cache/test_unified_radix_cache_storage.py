@@ -818,6 +818,10 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
                 match_prefix(cache, forked).device_prefix_len, fork_at
             )
             fork = cold_hit(forked)
+        # The three fixtures are throwaway: run their cleanups now so a long
+        # matrix of runs fits a small GPU instead of pinning every fixture
+        # until the test method ends.
+        self.doCleanups()
         return stored, full, fork, interval, len(prompt)
 
     @requires_hicache
