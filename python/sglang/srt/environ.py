@@ -1271,8 +1271,9 @@ class Envs:
     # a warning.
     SGLANG_USE_MLA_ABSORB_BF16 = EnvBool(False)
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
-    # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
-    SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
+    # inject GEMV into a FlyDSL mix. Not bit-exact (~1 bf16 ulp); 0 restores the
+    # unfused path.
+    SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(True)
     SGLANG_USE_AITER_AG = EnvBool(True)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
