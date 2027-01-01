@@ -6,6 +6,10 @@ from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
 from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
     resolve_magi2_lora_target_modules,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+    download_magi2_base_root,
+    resolve_magi2_base_component_path,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_text import (
     Magi2BaseProcessorLoader,
     Magi2BaseTextLoader,
@@ -18,7 +22,6 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae impor
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
     Magi2BaseDiTLoader,
 )
-from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
 )
@@ -63,9 +66,13 @@ class Magi2BasePipeline(LoRAPipeline, ComposedPipelineBase):
     _required_config_modules = list(component_loaders)
 
     def _load_config(self):
-        self.model_path = maybe_download_model(
-            self.model_path, revision=self.server_args.revision
-        )
+        if not (
+            self.server_args.component_paths.get("transformer")
+            or self.server_args.component_weights_paths.get("transformer")
+        ):
+            self.model_path = download_magi2_base_root(
+                self.model_path, revision=self.server_args.revision
+            )
         return {
             "_class_name": self.pipeline_name,
             "_diffusers_version": "0.38.0",
@@ -83,12 +90,10 @@ class Magi2BasePipeline(LoRAPipeline, ComposedPipelineBase):
         )
 
     def _resolve_component_path(self, server_args, module_name, load_module_name):
-        folder = {
-            "tokenizer": "text_encoder",
-            "audio_vae": "ear_vae",
-            "transformer": "base",
-        }.get(module_name, module_name)
-        return super()._resolve_component_path(server_args, module_name, folder)
+        del load_module_name
+        return resolve_magi2_base_component_path(
+            self.model_path, server_args, module_name
+        )
 
     def create_pipeline_stages(self, server_args):
         if current_platform.is_npu() and not server_args.pin_cpu_memory:
