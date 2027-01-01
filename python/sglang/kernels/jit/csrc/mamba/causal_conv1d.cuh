@@ -19,6 +19,10 @@
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/type.cuh>   // For DTypeTrait, fp16_t / bf16_t / fp32_t
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel, SGL_DEVICE
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/vec.cuh>
+#endif
 
 #include <cub/block/block_load.cuh>
 #include <cub/block/block_store.cuh>
@@ -375,8 +379,220 @@ __global__ __launch_bounds__(Ktraits::kNThreads) void causal_conv1d_fwd_kernel(M
   }
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+
+/// \brief Blackwell prefill kernel: 32B alignment-peeled vectorized loads/stores
+///        (for BOTH varlen and non-varlen sequences) + warp-shuffle halo exchange
+///        with a 3-slot warp-boundary ring buffer (1 barrier per 2048/1024-token chunk).
+template <int kNThreads, int kWidth, typename T, bool kFastMath>
+__global__ __launch_bounds__(kNThreads) void causal_conv1d_fwd_blackwell_kernel(MambaConvParams params) {
+  static_assert(kNThreads % 32 == 0);
+  static_assert(kWidth >= 2 && kWidth <= 4);
+  constexpr int kWarps = kNThreads / 32;
+  constexpr int kNElts = (sizeof(T) == 4) ? 8 : 16;  // 32B vector width
+  constexpr int kChunkSize = kNThreads * kNElts;
+  constexpr int kHalo = kWidth - 1;
+  using Vec32 = device::AlignedVector<T, kNElts>;
+
+  const int32_t tid = threadIdx.x;
+  const int32_t wid = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t batch_id = blockIdx.x;
+  const int32_t channel_id = blockIdx.y;
+
+  const int32_t* cache_indices =
+      params.cache_indices_ptr == nullptr ? nullptr : reinterpret_cast<const int32_t*>(params.cache_indices_ptr);
+  const int32_t cache_idx = cache_indices == nullptr ? batch_id : cache_indices[batch_id];
+  if (cache_idx == params.pad_slot_id) return;
+
+  const bool is_varlen = params.query_start_loc_ptr != nullptr;
+  const int32_t* query_start_loc = is_varlen ? reinterpret_cast<const int32_t*>(params.query_start_loc_ptr) : nullptr;
+  const int32_t seq_start = is_varlen ? query_start_loc[batch_id] : batch_id;
+  const int32_t seqlen = is_varlen ? (query_start_loc[batch_id + 1] - seq_start) : params.seqlen;
+  if (seqlen <= 0) return;
+
+  T* x = reinterpret_cast<T*>(params.x_ptr) + static_cast<int64_t>(seq_start) * params.x_batch_stride +
+         static_cast<int64_t>(channel_id) * params.x_c_stride;
+  const T* weight =
+      reinterpret_cast<const T*>(params.weight_ptr) + static_cast<int64_t>(channel_id) * params.weight_c_stride;
+  const float bias_val =
+      params.bias_ptr == nullptr ? 0.0f : to_float(reinterpret_cast<const T*>(params.bias_ptr)[channel_id]);
+  const bool has_init =
+      params.has_initial_state_ptr != nullptr && reinterpret_cast<const bool*>(params.has_initial_state_ptr)[batch_id];
+  T* cs = params.conv_states_ptr == nullptr ? nullptr
+                                            : reinterpret_cast<T*>(params.conv_states_ptr) +
+                                                  static_cast<int64_t>(cache_idx) * params.conv_states_batch_stride +
+                                                  static_cast<int64_t>(channel_id) * params.conv_states_c_stride;
+
+  float wv[kWidth];
+#pragma unroll
+  for (int w = 0; w < kWidth; ++w) {
+    wv[w] = to_float(weight[w * params.weight_width_stride]);
+  }
+
+  // 3-slot ring buffer of warp-boundary halos (race-free with 1 barrier/chunk).
+  struct HaloPack {
+    T v[4];
+  };
+  __shared__ HaloPack s_warp_halo[3][kWarps];
+
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(x);
+  const int32_t misalign_bytes = static_cast<int32_t>(addr & 31u);
+  const int32_t lead_elts = misalign_bytes == 0 ? 0 : (32 - misalign_bytes) / static_cast<int32_t>(sizeof(T));
+  const int32_t peel = seqlen < lead_elts ? seqlen : lead_elts;
+
+  // Thread 0 reads initial_state, writes final conv_states BEFORE any in-place
+  // overwrite of x, and handles the 0..(kNElts-1) leading unaligned elements.
+  if (tid == 0) {
+    T init_raw[4];
+#pragma unroll
+    for (int w = 0; w < 4; ++w)
+      init_raw[w] = from_float<T>(0.0f);
+    if (has_init && cs != nullptr) {
+#pragma unroll
+      for (int w = 0; w < kHalo; ++w)
+        init_raw[w] = cs[w * params.conv_states_l_stride];
+    }
+    if (cs != nullptr) {
+      T final_cs[kHalo];
+      if (seqlen >= kHalo) {
+#pragma unroll
+        for (int w = 0; w < kHalo; ++w)
+          final_cs[w] = x[seqlen - kHalo + w];
+      } else {
+#pragma unroll
+        for (int w = 0; w < kHalo; ++w) {
+          const int src = w + seqlen;
+          final_cs[w] = (src < kHalo) ? init_raw[src] : x[src - kHalo];
+        }
+      }
+#pragma unroll
+      for (int w = 0; w < kHalo; ++w)
+        cs[w * params.conv_states_l_stride] = final_cs[w];
+    }
+
+    float win[kWidth];
+    HaloPack carry;
+#pragma unroll
+    for (int w = 0; w < 4; ++w)
+      carry.v[w] = init_raw[w];
+#pragma unroll
+    for (int w = 0; w < kHalo; ++w)
+      win[w] = to_float(init_raw[w]);
+
+    for (int32_t i = 0; i < peel; ++i) {
+      const T xi = x[i];
+      win[kHalo] = to_float(xi);
+      float acc = bias_val;
+#pragma unroll
+      for (int w = 0; w < kWidth; ++w)
+        acc += wv[w] * win[w];
+      if (params.silu_activation) acc = device::activation::silu<kFastMath>(acc);
+      x[i] = from_float<T>(acc);
+#pragma unroll
+      for (int w = 0; w < kHalo; ++w) {
+        win[w] = win[w + 1];
+        carry.v[w] = (w + 1 < kHalo) ? carry.v[w + 1] : xi;
+      }
+    }
+    // Chunk 0 reads prev_buf = (0 + 2) % 3 = 2.
+    s_warp_halo[2][kWarps - 1] = carry;
+  }
+  __syncthreads();
+
+  T* x_al = x + peel;
+  const int32_t rem_len = seqlen - peel;
+  const int32_t n_chunks = (rem_len + kChunkSize - 1) / kChunkSize;
+
+  for (int32_t chunk = 0; chunk < n_chunks; ++chunk) {
+    const int32_t base = chunk * kChunkSize + tid * kNElts;
+    Vec32 xv;
+    const bool full_vec = (base + kNElts <= rem_len);
+    if (full_vec) {
+      xv.load(x_al + base, 0);
+    } else {
+#pragma unroll
+      for (int i = 0; i < kNElts; ++i) {
+        xv[i] = (base + i < rem_len) ? x_al[base + i] : from_float<T>(0.0f);
+      }
+    }
+
+    HaloPack my_tail;
+#pragma unroll
+    for (int w = 0; w < kHalo; ++w)
+      my_tail.v[w] = xv[kNElts - kHalo + w];
+#pragma unroll
+    for (int w = kHalo; w < 4; ++w)
+      my_tail.v[w] = from_float<T>(0.0f);
+
+    const int cur_buf = chunk % 3;
+    const int prev_buf = (chunk + 2) % 3;
+    if (lane == 31) {
+      s_warp_halo[cur_buf][wid] = my_tail;
+    }
+
+    HaloPack sh_pack;
+    if constexpr (sizeof(T) == 2) {
+      const uint2 u = *reinterpret_cast<const uint2*>(&my_tail);
+      const uint2 su = make_uint2(__shfl_up_sync(0xffffffffu, u.x, 1), __shfl_up_sync(0xffffffffu, u.y, 1));
+      sh_pack = *reinterpret_cast<const HaloPack*>(&su);
+    } else {
+#pragma unroll
+      for (int w = 0; w < kHalo; ++w) {
+        sh_pack.v[w] = __shfl_up_sync(0xffffffffu, my_tail.v[w], 1);
+      }
+    }
+    __syncthreads();
+
+    HaloPack prev_pack;
+    if (lane > 0) {
+      prev_pack = sh_pack;
+    } else if (wid > 0) {
+      prev_pack = s_warp_halo[cur_buf][wid - 1];
+    } else {
+      prev_pack = s_warp_halo[prev_buf][kWarps - 1];
+    }
+
+    float xf[kHalo + kNElts];
+#pragma unroll
+    for (int w = 0; w < kHalo; ++w)
+      xf[w] = to_float(prev_pack.v[w]);
+#pragma unroll
+    for (int i = 0; i < kNElts; ++i)
+      xf[kHalo + i] = to_float(xv[i]);
+
+    Vec32 ov;
+#pragma unroll
+    for (int i = 0; i < kNElts; ++i) {
+      float acc = bias_val;
+#pragma unroll
+      for (int w = 0; w < kWidth; ++w)
+        acc += wv[w] * xf[i + w];
+      if (params.silu_activation) acc = device::activation::silu<kFastMath>(acc);
+      ov[i] = from_float<T>(acc);
+    }
+
+    if (full_vec) {
+      ov.store(x_al + base, 0);
+    } else if (base < rem_len) {
+      for (int i = 0; i < kNElts && base + i < rem_len; ++i) {
+        x_al[base + i] = ov[i];
+      }
+    }
+  }
+}
+
+#endif  // SGL_ARCH_BLACKWELL_OR_GREATER
+
 template <int kNThreads, int kWidth, typename T, bool kFastMath>
 void causal_conv1d_fwd_launch(const MambaConvParams& params, DLDevice device) {
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  if (params.x_l_stride == 1 && params.out_l_stride == 1) {
+    const dim3 grid(params.batch, params.dim);
+    host::LaunchKernel(grid, 128, device)(causal_conv1d_fwd_blackwell_kernel<128, kWidth, T, kFastMath>, params);
+    return;
+  }
+#endif
   static constexpr int kNElts = sizeof(T) == 4 ? 4 : 8;
   const bool is_varlen = params.query_start_loc_ptr != nullptr;
   const bool is_vec_load = params.seqlen % kNElts == 0 && !is_varlen;
@@ -509,8 +725,154 @@ __global__ __launch_bounds__(kNThreads) void causal_conv1d_update_kernel(MambaCo
   }
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+
+/// \brief Blackwell channel-contiguous decode kernel (seqlen == 1, non-circular)
+///        for transposed conv-state pools [slots, state_len, dim] (c_stride == 1).
+template <int kNThreads, int kWidth, int kVecElts, typename T, bool kFastMath>
+__global__ __launch_bounds__(kNThreads) void causal_conv1d_update_chan_contig_kernel(MambaConvParams params) {
+  using Vec = device::AlignedVector<T, kVecElts>;
+  const int32_t b = blockIdx.x;
+  const int32_t c0 = (blockIdx.y * kNThreads + threadIdx.x) * kVecElts;
+  if (c0 >= params.dim) return;
+
+  const int32_t slot = params.conv_state_indices_ptr == nullptr ? b : params.conv_state_indices_ptr[b];
+  if (slot == params.pad_slot_id) return;
+
+  T* x = reinterpret_cast<T*>(params.x_ptr) + static_cast<int64_t>(b) * params.x_batch_stride + c0;
+  T* cs =
+      reinterpret_cast<T*>(params.conv_state_ptr) + static_cast<int64_t>(slot) * params.conv_state_batch_stride + c0;
+  const T* weight_base = reinterpret_cast<const T*>(params.weight_ptr);
+  const T* bias_ptr = params.bias_ptr == nullptr ? nullptr : reinterpret_cast<const T*>(params.bias_ptr) + c0;
+
+  Vec xv;
+  xv.load(x, 0);
+  Vec bv;
+  if (bias_ptr != nullptr) bv.load(bias_ptr, 0);
+
+  const int32_t state_len = params.conv_state_len;
+  const int64_t l_stride = params.conv_state_l_stride;
+  for (int32_t i = 0; i < state_len - kWidth; ++i) {
+    Vec tmp;
+    tmp.load(cs + (i + 1) * l_stride, 0);
+    tmp.store(cs + i * l_stride, 0);
+  }
+  Vec sv[kWidth - 1];
+#pragma unroll
+  for (int i = 0; i < kWidth - 1; ++i) {
+    sv[i].load(cs + (state_len - (kWidth - 1) + i) * l_stride, 0);
+  }
+#pragma unroll
+  for (int i = 0; i < kWidth - 1; ++i) {
+    const int32_t dst_l = state_len - kWidth + i;
+    if (dst_l >= 0) sv[i].store(cs + dst_l * l_stride, 0);
+  }
+  xv.store(cs + (state_len - 1) * l_stride, 0);
+
+  Vec ov;
+  const bool w_pack4 = (kWidth == 4) && (sizeof(T) == 2) && (params.weight_width_stride == 1) &&
+                       (params.weight_c_stride == 4) && ((reinterpret_cast<uintptr_t>(weight_base) & 7u) == 0u);
+  if (w_pack4) {
+#pragma unroll
+    for (int u = 0; u < kVecElts; ++u) {
+      float acc = bias_ptr != nullptr ? to_float(bv[u]) : 0.0f;
+      const uint2 w4_raw = *reinterpret_cast<const uint2*>(weight_base + static_cast<int64_t>(c0 + u) * 4);
+      const T* wp = reinterpret_cast<const T*>(&w4_raw);
+#pragma unroll
+      for (int i = 0; i < kWidth - 1; ++i)
+        acc += to_float(wp[i]) * to_float(sv[i][u]);
+      acc += to_float(wp[kWidth - 1]) * to_float(xv[u]);
+      if (params.silu_activation) acc = device::activation::silu<kFastMath>(acc);
+      ov[u] = from_float<T>(acc);
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < kVecElts; ++u) {
+      float acc = bias_ptr != nullptr ? to_float(bv[u]) : 0.0f;
+      const T* wp = weight_base + static_cast<int64_t>(c0 + u) * params.weight_c_stride;
+#pragma unroll
+      for (int i = 0; i < kWidth - 1; ++i)
+        acc += to_float(wp[i * params.weight_width_stride]) * to_float(sv[i][u]);
+      acc += to_float(wp[(kWidth - 1) * params.weight_width_stride]) * to_float(xv[u]);
+      if (params.silu_activation) acc = device::activation::silu<kFastMath>(acc);
+      ov[u] = from_float<T>(acc);
+    }
+  }
+  ov.store(x, 0);
+}
+
+/// \brief Blackwell contiguous-state decode kernel (seqlen == 1, width == 4,
+///        state_len == 4, 2B dtype): single 8B load/store for conv_state and weight.
+template <typename T, bool kFastMath>
+__global__ __launch_bounds__(256) void causal_conv1d_update_state_contig4_kernel(MambaConvParams params) {
+  static_assert(sizeof(T) == 2);
+  const int32_t b = blockIdx.x;
+  const int32_t c = blockIdx.y * 256 + threadIdx.x;
+  if (c >= params.dim) return;
+
+  const int32_t slot = params.conv_state_indices_ptr == nullptr ? b : params.conv_state_indices_ptr[b];
+  if (slot == params.pad_slot_id) return;
+
+  T* x = reinterpret_cast<T*>(params.x_ptr) + static_cast<int64_t>(b) * params.x_batch_stride +
+         static_cast<int64_t>(c) * params.x_c_stride;
+  T* cs = reinterpret_cast<T*>(params.conv_state_ptr) + static_cast<int64_t>(slot) * params.conv_state_batch_stride +
+          static_cast<int64_t>(c) * 4;
+  const T* w = reinterpret_cast<const T*>(params.weight_ptr) + static_cast<int64_t>(c) * params.weight_c_stride;
+
+  const T x0 = *x;
+  const uint2 cs4_raw = *reinterpret_cast<const uint2*>(cs);
+  const T* cs4 = reinterpret_cast<const T*>(&cs4_raw);
+  const uint2 w4_raw = *reinterpret_cast<const uint2*>(w);
+  const T* w4 = reinterpret_cast<const T*>(&w4_raw);
+
+  T new_cs[4] = {cs4[1], cs4[2], cs4[3], x0};
+  *reinterpret_cast<uint2*>(cs) = *reinterpret_cast<const uint2*>(new_cs);
+
+  float acc = params.bias_ptr != nullptr ? to_float(reinterpret_cast<const T*>(params.bias_ptr)[c]) : 0.0f;
+  acc += to_float(w4[0]) * to_float(cs4[1]);
+  acc += to_float(w4[1]) * to_float(cs4[2]);
+  acc += to_float(w4[2]) * to_float(cs4[3]);
+  acc += to_float(w4[3]) * to_float(x0);
+  if (params.silu_activation) acc = device::activation::silu<kFastMath>(acc);
+  *x = from_float<T>(acc);
+}
+
+#endif  // SGL_ARCH_BLACKWELL_OR_GREATER
+
 template <int kNThreads, int kWidth, typename T, bool kFastMath>
 void causal_conv1d_update_launch(const MambaConvParams& params, DLDevice device) {
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  if (params.seqlen == 1 && params.cache_seqlens == nullptr) {
+    // Path 1: Contiguous [slots, D, 4] state with width == 4 and 2B dtype -> 8B load/store.
+    if constexpr (kWidth == 4 && sizeof(T) == 2) {
+      if (params.conv_state_len == 4 && params.conv_state_l_stride == 1 && params.conv_state_c_stride == 4 &&
+          params.weight_width_stride == 1 && (params.conv_state_batch_stride % 4 == 0) &&
+          (params.weight_c_stride % 4 == 0) && ((reinterpret_cast<uintptr_t>(params.conv_state_ptr) & 7u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(params.weight_ptr) & 7u) == 0u)) {
+        const dim3 grid(params.batch, host::div_ceil(params.dim, 256));
+        host::LaunchKernel(grid, 256, device)(causal_conv1d_update_state_contig4_kernel<T, kFastMath>, params);
+        return;
+      }
+    }
+    // Path 2: Transposed [slots, state_len, D] pool (c_stride == 1) -> 16B coalesced channel tiles
+    // once grid fills B200 SMs (avoids under-occupancy at tiny B=1..32).
+    constexpr int kVecElts = (sizeof(T) == 4) ? 4 : 8;
+    const uint32_t sm_count = host::runtime::get_sm_count(device.device_id);
+    const uint64_t vec_ctas =
+        static_cast<uint64_t>(params.batch) * static_cast<uint64_t>(host::div_ceil(params.dim / kVecElts, 256));
+    if (params.x_c_stride == 1 && params.conv_state_c_stride == 1 && (params.dim % kVecElts == 0) &&
+        (params.x_batch_stride % kVecElts == 0) && (params.conv_state_batch_stride % kVecElts == 0) &&
+        (params.conv_state_l_stride % kVecElts == 0) && ((reinterpret_cast<uintptr_t>(params.x_ptr) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(params.conv_state_ptr) & 15u) == 0u) &&
+        (params.bias_ptr == nullptr || ((reinterpret_cast<uintptr_t>(params.bias_ptr) & 15u) == 0u)) &&
+        vec_ctas >= sm_count) {
+      const dim3 grid(params.batch, host::div_ceil(params.dim / kVecElts, 256));
+      host::LaunchKernel(grid, 256, device)(
+          causal_conv1d_update_chan_contig_kernel<256, kWidth, kVecElts, T, kFastMath>, params);
+      return;
+    }
+  }
+#endif
   const dim3 grid(params.batch, host::div_ceil(params.dim, kNThreads));
   if (params.cache_seqlens == nullptr) {
     host::LaunchKernel(grid, kNThreads, device)(
