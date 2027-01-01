@@ -279,6 +279,8 @@ def _tail_split_rows(
     rows: int, heads: int, head_dim: int, device: torch.device
 ) -> int | None:
     """Query rows of the full waves when the last wave is mostly idle, else None."""
+    if aiter_mha_v4.is_mha_v4_optin_fp8_active():
+        return None
     # _lse_merge_kernel spans the head dim with one tl.arange
     if head_dim & (head_dim - 1):
         return None
@@ -293,6 +295,16 @@ def _flash(q, k, v, softmax_scale, return_lse=False, out=None):
     """Non-causal BSHD attention, written into ``out`` when given; with
     return_lse also the [B, H, S] softmax LSE. q/k/v need a unit-stride head
     dim only. MHA v4 for BF16 head dim 128, else fmha v3."""
+    if (
+        not return_lse
+        and (
+            quant_out := aiter_mha_v4.try_mha_v4_optin_quant_forward(
+                q, k, v, softmax_scale, out=out
+            )
+        )
+        is not None
+    ):
+        return quant_out
     if _MHA_V4 is not None and q.dtype == torch.bfloat16 and q.shape[-1] == 128:
         result = _mha_v4_bf16_packed(
             q, k, v, softmax_scale, out=out, return_lse=return_lse
@@ -501,6 +513,20 @@ class AITerImpl(AttentionImpl):
         value: torch.Tensor,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            not return_lse
+            and not self.causal
+            and self.dropout_p == 0.0
+            and self.window_size == (-1, -1)
+            and key.shape[2] == query.shape[2]
+            and (
+                quant_out := aiter_mha_v4.try_mha_v4_optin_quant_forward(
+                    query, key, value, self.softmax_scale
+                )
+            )
+            is not None
+        ):
+            return quant_out
         if (
             _ROCM_MHA_V4_ENABLED
             and _MHA_V4 is not None
