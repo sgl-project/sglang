@@ -901,7 +901,6 @@ class IpcA2AMultiState:
 
     def init(self, group) -> int:
         """Initialize IPC and return this rank's proposed pipeline wave floor."""
-        import ctypes
 
         self.rank = dist.get_rank(group=group)
         self.world = dist.get_world_size(group=group)
@@ -929,13 +928,6 @@ class IpcA2AMultiState:
             raise _Unsupported(
                 str(memops_error) if memops_error else "a Ulysses peer is unsupported"
             )
-        cudart = ctypes.CDLL("libcudart.so")
-        for peer_dev in peers:
-            # kernel-level dereference of peer mappings needs explicit peer access
-            cudart.cudaDeviceEnablePeerAccess(peer_dev, 0)
-        # access enabled at worker start (worker_bootstrap) leaves
-        # cudaErrorPeerAccessAlreadyEnabled behind; it is not this call's failure
-        cudart.cudaGetLastError()
         # peer access is a capability, not delivery: across CPU sockets (topo SYS)
         # a peer write can never land, and the front-end waits on it never return
         if not self._peer_writes_delivered(memops):

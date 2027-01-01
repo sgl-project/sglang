@@ -186,10 +186,7 @@ def test_server_load_clock_excludes_warmup(
         (message % args) + "\n"
     )
 
-    def ready(
-        payload, ranks, name_prefix, ulysses_peer_devices, numa_node=None, preload=None
-    ):
-        assert ulysses_peer_devices == {}
+    def ready(payload, ranks, name_prefix, numa_node=None, preload=None):
         assert numa_node is None
         # The HTTP stack loads beside the workers.
         assert preload is not None

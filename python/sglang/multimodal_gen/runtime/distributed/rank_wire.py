@@ -28,6 +28,12 @@ def export_peer_tensor(t):
 
 
 def open_peer_tensor(data, device=None):
+    """Map the memory of another process, also of one on another GPU.
+
+    Opening the handle lets ``device`` access the GPU that holds the memory. The call
+    cudaDeviceEnablePeerAccess would also create a CUDA context on that GPU, which
+    takes time and 0.5 GB.
+    """
     size, stride, offset, dtype, *handle = data
     if device is None:
         device = torch.cuda.current_device()

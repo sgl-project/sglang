@@ -181,30 +181,6 @@ def shutdown_scheduler_processes(
     _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
 
 
-def _ulysses_peer_devices(server_args: ServerArgs, devices: list[int]) -> dict:
-    """Each local rank's Ulysses peers, when the node's GPUs form one Ulysses
-    group whose exchanges run over CUDA IPC (else none)."""
-    local_num_gpus = len(devices)
-    if (
-        local_num_gpus < 2
-        or server_args.ulysses_degree != local_num_gpus
-        or (
-            server_args.nnodes > 1
-            and (
-                server_args.dp_size != 1
-                or server_args.tp_size != 1
-                or server_args.pp_size != 1
-                or server_args.enable_cfg_parallel
-                or server_args.sp_degree != server_args.num_gpus
-                or server_args.num_gpus != server_args.nnodes * local_num_gpus
-            )
-        )
-        or not server_args.pipeline_config.ulysses_exchange_over_cuda_ipc(server_args)
-    ):
-        return {}
-    return {i: tuple(d for d in devices if d != i) for i in devices}
-
-
 def _import_http_server(server_args: ServerArgs) -> None:
     # In sequence: two threads that import at once can see each other's modules
     # half loaded.
@@ -229,7 +205,6 @@ def _start_scheduler_processes(
     server_args: ServerArgsPayload,
     ranks: list[tuple[int, int]],
     name_prefix: str,
-    ulysses_peer_devices: dict | None = None,
     numa_node: list[int] | None = None,
     preload: Callable[[], None] | None = None,
 ) -> list[mp.Process]:
@@ -255,7 +230,6 @@ def _start_scheduler_processes(
                     rank,
                     server_args,
                     writer,
-                    (ulysses_peer_devices or {}).get(local_rank, ()),
                     import_deferred,
                 )
                 process = context.Process(
@@ -357,7 +331,6 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         server_args_payload,
         [(gpu_id, rank_offset + i) for i, gpu_id in enumerate(local_gpu_ids)],
         "sglang-diffusionWorker-",
-        _ulysses_peer_devices(server_args, local_gpu_ids),
         numa_node=server_args.numa_node,
         preload=(
             partial(_import_http_server, server_args)
