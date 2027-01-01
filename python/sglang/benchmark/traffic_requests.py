@@ -673,7 +673,6 @@ async def async_request_openai_chat_completions(
         payload = {
             "model": request_func_input.model,
             "messages": messages,
-            "max_completion_tokens": request_func_input.output_len,
             "stream": not args.disable_stream,
         }
 
@@ -690,6 +689,14 @@ async def async_request_openai_chat_completions(
         # These will override defaults if present
         payload.update(request_func_input.extra_request_body)
 
+        # Match ChatCompletionRequest.effective_max_tokens for the no-usage fallback.
+        output_len = payload.get("max_completion_tokens")
+        if output_len is None:
+            output_len = payload.get("max_tokens")
+        if output_len is None:
+            output_len = request_func_input.output_len
+            payload["max_completion_tokens"] = output_len
+
         # hack to accommodate different LoRA conventions between SGLang and vLLM.
         if request_func_input.lora_name:
             payload["model"] = request_func_input.lora_name
@@ -704,7 +711,6 @@ async def async_request_openai_chat_completions(
         generated_chunks: Dict[int, List[str]] = {}
         tool_names: Dict[Tuple[int, int], List[str]] = {}
         tool_args: Dict[Tuple[int, int], List[str]] = {}
-        output_len = request_func_input.output_len
         usage_tracker = _StreamingUsageTracker(output, output_len)
         st = time.perf_counter()
         output.start_time = st

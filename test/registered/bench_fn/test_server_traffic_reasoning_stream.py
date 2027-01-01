@@ -197,7 +197,7 @@ class TestServerTrafficReasoningStream(CustomTestCase):
 
 
 class TestServerTrafficReasoningNonStream(CustomTestCase):
-    def _run(self, response_body):
+    def _run(self, response_body, *, extra_request_body=None):
         port = _free_port()
 
         class Handler(_JSONHandler):
@@ -217,7 +217,7 @@ class TestServerTrafficReasoningNonStream(CustomTestCase):
                 model="dummy-model",
                 lora_name="",
                 image_data=None,
-                extra_request_body={},
+                extra_request_body=extra_request_body or {},
                 args=TrafficArgs(disable_stream=True),
             )
             return (
@@ -227,6 +227,24 @@ class TestServerTrafficReasoningNonStream(CustomTestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_chat_max_tokens_override_without_usage(self):
+        """The server and the benchmark must use the same token budget."""
+        response = _make_response(content="answer")
+        del response["usage"]
+        out, bodies = self._run(response, extra_request_body={"max_tokens": 8})
+
+        self.assertTrue(out.success, msg=out.error)
+        self.assertNotIn("max_completion_tokens", bodies[0])
+        self.assertEqual(bodies[0]["max_tokens"], 8)
+        self.assertEqual(out.output_len, 8)
+
+        out, bodies = self._run(
+            response, extra_request_body={"max_completion_tokens": None}
+        )
+        self.assertTrue(out.success, msg=out.error)
+        self.assertEqual(bodies[0]["max_completion_tokens"], 64)
+        self.assertEqual(out.output_len, 64)
 
     def test_reasoning_only_non_stream_metrics_retokenize_text(self):
         out, request_bodies = self._run(
