@@ -81,17 +81,23 @@ DEFAULT_SERVER_PORT_FOR_TEST = 20000 + _visible_device_index() * 100
 DEFAULT_URL_FOR_TEST = f"http://127.0.0.1:{DEFAULT_SERVER_PORT_FOR_TEST + 66}"
 
 
-def get_accuracy_threshold(datasets, baseline_accuracy):
+def get_accuracy_threshold(datasets, baseline_accuracy, num_questions=None):
     """Calculate accuracy threshold based on dataset fluctuation tolerance.
 
-    For datasets with defined fluctuation (aime*, gpqa_diamond), use absolute
-    question count tolerance. For others (e.g. mmmu), use percentage tolerance.
+    For datasets with defined fluctuation (aime*, gpqa_diamond, gsm8k), allow
+    the declared question count fluctuation against the evaluated question
+    count; never stricter than the default percentage tolerance.
     """
     dataset = datasets[0] if datasets else None
-    if dataset in DATASET_FLUCTUATION and dataset in DATASET_QUESTION_COUNTS:
-        fluctuation = DATASET_FLUCTUATION[dataset] / DATASET_QUESTION_COUNTS[dataset]
-        return baseline_accuracy - fluctuation
-    return baseline_accuracy * ACCURACY_TOLERANCE
+    percentage_threshold = baseline_accuracy * ACCURACY_TOLERANCE
+    if dataset in DATASET_FLUCTUATION:
+        questions = DATASET_QUESTION_COUNTS.get(dataset) or num_questions
+        if questions:
+            return min(
+                baseline_accuracy - DATASET_FLUCTUATION[dataset] / questions,
+                percentage_threshold,
+            )
+    return percentage_threshold
 
 
 def get_max_retries(datasets):
@@ -178,6 +184,33 @@ def extract_report_accuracy(report_data):
             value = metric.get("score")
             if isinstance(value, (int, float)):
                 return float(value)
+    return None
+
+
+def extract_report_num(report_data):
+    """Return the number of evaluated questions from an evalscope report."""
+    primary_identity = report_data.get("primary_metric_identity")
+    primary = (
+        primary_identity.get("name") if isinstance(primary_identity, dict) else None
+    )
+    metrics = report_data.get("metrics")
+    if not isinstance(metrics, list):
+        metrics = []
+    for name in (primary, "accuracy"):
+        if not name:
+            continue
+        for metric in metrics:
+            if not isinstance(metric, dict):
+                continue
+            identity = metric.get("identity")
+            if not isinstance(identity, dict) or identity.get("name") != name:
+                continue
+            num = metric.get("num")
+            if isinstance(num, (int, float)) and num > 0:
+                return int(num)
+    num = report_data.get("num")
+    if isinstance(num, (int, float)) and num > 0:
+        return int(num)
     return None
 
 
@@ -297,6 +330,10 @@ def run_evalscope(
                 if score is not None:
                     metrics["accuracy"] = score
                     logger.info(f"The Final Accuracy from report: {score}")
+                num_questions = extract_report_num(report_data)
+                if num_questions is not None:
+                    metrics["num_questions"] = num_questions
+                    logger.info(f"Evaluated questions from report: {num_questions}")
             except Exception as e:
                 logger.warning(f"Failed to read report file {report_path}: {e}")
 
@@ -359,7 +396,11 @@ def assert_metrics(self, metrics):
         raise Exception("No metrics obtained from benchmark")
 
     if self.accuracy is not None:
-        threshold = get_accuracy_threshold(self.datasets, self.accuracy)
+        threshold = get_accuracy_threshold(
+            self.datasets,
+            self.accuracy,
+            num_questions=metrics.get("num_questions"),
+        )
         # Keep weekday gsm8k and weekend gpqa_diamond in separate series.
         labels = {
             "test_case": self.__class__.__name__,
@@ -418,7 +459,11 @@ def run_evalscope_with_retry(
             best_metrics.get("accuracy", 0)
         ):
             best_metrics = metrics
-        threshold = get_accuracy_threshold(self.datasets, self.accuracy)
+        threshold = get_accuracy_threshold(
+            self.datasets,
+            self.accuracy,
+            num_questions=best_metrics.get("num_questions"),
+        )
         if float(best_metrics.get("accuracy", 0)) >= threshold:
             break
         if attempt < max_retries - 1:

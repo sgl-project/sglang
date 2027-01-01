@@ -53,10 +53,13 @@ class TestNPUGLM5_Top64_Pruned_GSM8K(TestNpuAccuracyTestCaseBase):
     datasets = ["gsm8k"]
     generation_config = {
         "max_tokens": 2048,
-        "temperature": 0.01,
+        "temperature": 0.0,
     }
     eval_batch_size = 16
     limit = 100
+    # Greedy decode is deterministic: retrying an identical request only
+    # repeats the same accuracy, so fail fast instead of burning 3 attempts.
+    max_retries = 1
 
     def test_gsm8k(self):
         self.run_accuracy()
