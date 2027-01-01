@@ -2820,6 +2820,13 @@ def triton_w8a8_block_fp8_linear(
             device=q_input.device,
         )
         and platform.device_capability == (8, 9)
+        and weight_scale.dtype == torch.float32
+        and weight_scale.is_contiguous()
+        and weight_scale.shape
+        == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
+        and x_scale.dtype == torch.float32
+        and x_scale.is_contiguous()
+        and x_scale.shape == (q_input.shape[0], weight.shape[1] // 128)
     ):
         output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
     else:
