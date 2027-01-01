@@ -14,6 +14,10 @@ from urllib.parse import urlparse
 import meteorjson
 import msgspec
 
+from sglang.srt.entrypoints.anthropic.protocol import (
+    AnthropicWebFetchTool,
+    AnthropicWebSearchTool,
+)
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     ChatCompletionRequest,
@@ -67,6 +71,11 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     num_results: int | None = None
     # Responses ``max_tool_calls``; None takes the server-wide cap, 0 allows none.
     max_tool_calls: int | None = None
+    # Anthropic ``max_uses``: one cap per tool, under the request's cap.
+    max_search_uses: int | None = None
+    max_fetch_uses: int | None = None
+    # Anthropic ``max_content_tokens`` may only lower this page-text cap.
+    max_fetch_chars: int = MAX_FETCH_CHARS
 
     @property
     def max_calls(self) -> int:
@@ -79,16 +88,22 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     def domains_for(
         self, kind: Literal["search", "fetch"]
     ) -> tuple[list[str] | None, list[str] | None]:
-        """The allowlist and blocklist one tool runs under. A fetch takes its own
-        only where the request set one, so a page web_search may link to still
-        stays out of an implicit fetch."""
-        fetch = kind == "fetch"
-        allowed = self.fetch_allowed_domains if fetch else None
-        blocked = self.fetch_blocked_domains if fetch else None
-        return (
-            self.allowed_domains if allowed is None else allowed,
-            self.blocked_domains if blocked is None else blocked,
-        )
+        """The allowlist and blocklist one tool runs under. A fetch filter the
+        request set is the whole fetch policy; only a fetch with no filter of its
+        own takes the search ones, so a page web_search may link to still stays
+        out of an implicit fetch."""
+        if kind == "fetch" and (
+            self.fetch_allowed_domains is not None
+            or self.fetch_blocked_domains is not None
+        ):
+            return self.fetch_allowed_domains, self.fetch_blocked_domains
+        return self.allowed_domains, self.blocked_domains
+
+    @property
+    def enabled_kinds(self) -> tuple[Literal["search", "fetch"], ...]:
+        """The tools the request declared, which are the ones a turn may call."""
+        names = (("search", self.search_tool_name), ("fetch", self.fetch_tool_name))
+        return tuple(kind for kind, name in names if name is not None)
 
     def kind_for_name(self, name: str | None) -> Literal["search", "fetch"] | None:
         if name is not None and name == self.search_tool_name:
@@ -105,15 +120,42 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class WebToolBudget(msgspec.Struct):
-    """Per-request counter capping server-executed web tool calls."""
+    """Per-request counters capping server-executed web tool calls."""
 
     total_used: int = 0
+    search_used: int = 0
+    fetch_used: int = 0
+    parallel_tool_calls: bool | None = True
 
-    def consume(self) -> None:
+    def turn_limit(self, count: int) -> int:
+        return min(count, 1) if self.parallel_tool_calls is False else count
+
+    def limit_error(
+        self, config: WebToolConfig, kind: Literal["search", "fetch"]
+    ) -> str | None:
+        """Why this call cannot run: the request's cap, then the tool's own."""
+        if self.total_used >= config.max_calls:
+            return f"Maximum web tool call limit ({config.max_calls}) exceeded."
+        if kind == "search":
+            limit, used = config.max_search_uses, self.search_used
+        else:
+            limit, used = config.max_fetch_uses, self.fetch_used
+        if limit is not None and used >= limit:
+            return f"Maximum web_{kind} call limit ({limit}) exceeded."
+        return None
+
+    def consume(self, kind: Literal["search", "fetch"]) -> None:
         self.total_used += 1
+        if kind == "search":
+            self.search_used += 1
+        else:
+            self.fetch_used += 1
 
     def exhausted(self, config: WebToolConfig) -> bool:
-        return self.total_used >= config.max_calls
+        """Whether no tool the request declared can run another call."""
+        return all(
+            self.limit_error(config, kind) is not None for kind in config.enabled_kinds
+        )
 
 
 class WebToolExecution(msgspec.Struct, frozen=True, kw_only=True):
@@ -123,6 +165,8 @@ class WebToolExecution(msgspec.Struct, frozen=True, kw_only=True):
     formatted_output: str
     results: list[dict[str, Any]] = []
     error: str | None = None
+    # Anthropic's result blocks report a code, not a message.
+    error_code: str | None = None
 
 
 class WebToolSession(msgspec.Struct, frozen=True, kw_only=True):
@@ -234,7 +278,7 @@ def _validated_num_results(search_context_size: Any) -> int | None:
     return num_results
 
 
-def _check_external_web_access(external_web_access: Any) -> None:
+def check_external_web_access(external_web_access: Any) -> None:
     """A cached-only request is refused: the backend always reaches the live web."""
     if external_web_access is None:
         return
@@ -270,7 +314,7 @@ def extract_responses_web_tool_config(
         if tool.type not in RESPONSES_WEB_TOOL_TYPES:
             continue
         extra = tool.model_extra or {}
-        _check_external_web_access(extra.get("external_web_access"))
+        check_external_web_access(extra.get("external_web_access"))
         filters = extra.get("filters")
         domains = _filter_domains(filters, "allowed_domains")
         blocked = _filter_domains(filters, "blocked_domains")
@@ -329,6 +373,53 @@ def extract_chat_web_tool_config(
         location=location,
         num_results=_CONTEXT_SIZE_TO_NUM_RESULTS.get(
             web_search_options.search_context_size
+        ),
+    )
+
+
+def extract_anthropic_web_tool_config(
+    tools: list[Any],
+    existing_names: set[str],
+) -> WebToolConfig | None:
+    """Build a WebToolConfig from Anthropic Messages ``tools``, or None if it
+    declares neither web tool; ``web_search`` alone never fetches a page."""
+    search: AnthropicWebSearchTool | None = None
+    fetch: AnthropicWebFetchTool | None = None
+    for tool in tools:
+        if isinstance(tool, AnthropicWebSearchTool):
+            search = tool
+        elif isinstance(tool, AnthropicWebFetchTool):
+            fetch = tool
+    if search is None and fetch is None:
+        return None
+
+    declared = [tool for tool in (search, fetch) if tool is not None]
+    # an uncapped tool leaves the request to the server's cap
+    max_uses = [tool.max_uses for tool in declared]
+    taken = set(existing_names)
+    search_name = fetch_name = None
+    if search is not None:
+        search_name = _pick_non_colliding_name(BUILTIN_WEB_SEARCH_NAME, taken)
+        taken.add(search_name)
+    if fetch is not None:
+        fetch_name = _pick_non_colliding_name(BUILTIN_WEB_FETCH_NAME, taken)
+    return WebToolConfig(
+        search_tool_name=search_name,
+        fetch_tool_name=fetch_name,
+        allowed_domains=(search.allowed_domains if search else None) or None,
+        blocked_domains=(search.blocked_domains if search else None) or None,
+        # a fetch without its own filters stays inside the search ones
+        fetch_allowed_domains=(fetch.allowed_domains if fetch else None) or None,
+        fetch_blocked_domains=(fetch.blocked_domains if fetch else None) or None,
+        location=search.user_location if search else None,
+        max_tool_calls=None if None in max_uses else sum(max_uses),
+        max_search_uses=search.max_uses if search else None,
+        max_fetch_uses=fetch.max_uses if fetch else None,
+        # the fetch truncates characters, ~4 per Anthropic token
+        max_fetch_chars=(
+            min(fetch.max_content_tokens * 4, MAX_FETCH_CHARS)
+            if fetch is not None and fetch.max_content_tokens is not None
+            else MAX_FETCH_CHARS
         ),
     )
 
@@ -577,11 +668,9 @@ def _format_search_output(query: str, results: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _format_fetch_output(url: str, page: dict[str, Any] | None) -> str:
-    if not page:
-        return f"No page contents returned for {url}."
+def _format_fetch_output(url: str, page: dict[str, Any]) -> str:
     final_url = page.get("final_url") or page.get("url") or url
-    text = _truncate(str(page.get("text") or ""), MAX_FETCH_CHARS)
+    text = page["text"]
     return f"Page: {page.get('title') or '(untitled)'}\nURL: {final_url}\n\n{text}"
 
 
@@ -600,8 +689,25 @@ def _exception_message(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
-def _failed(call_id: str, message: str) -> WebToolExecution:
-    return WebToolExecution(call_id=call_id, formatted_output=message, error=message)
+def _backend_error_code(exc: BaseException) -> str:
+    status_code = exc.status_code if isinstance(exc, SearchClientError) else None
+    return _status_error_code(status_code) or "unavailable"
+
+
+def _status_error_code(status_code: Any) -> str | None:
+    """The Anthropic error code a provider HTTP status maps to, None without one."""
+    if status_code is None:
+        return None
+    return "too_many_requests" if status_code == 429 else "unavailable"
+
+
+def _failed(call_id: str, message: str, error_code: str) -> WebToolExecution:
+    return WebToolExecution(
+        call_id=call_id,
+        formatted_output=message,
+        error=message,
+        error_code=error_code,
+    )
 
 
 def _failed_backend_call(
@@ -613,7 +719,9 @@ def _failed_backend_call(
     if isinstance(exc, SearchClientError) and exc.status_code:
         detail = f"{detail} (HTTP {exc.status_code})"
     logger.warning("Web tool call %s (%s) failed: %s", call_id, tool, detail)
-    return _failed(call_id, f"{tool} failed: {_exception_message(exc)}")
+    return _failed(
+        call_id, f"{tool} failed: {_exception_message(exc)}", _backend_error_code(exc)
+    )
 
 
 async def _execute_search(
@@ -621,7 +729,11 @@ async def _execute_search(
 ) -> WebToolExecution:
     query = str(args.get("query") or "").strip()
     if not query:
-        return _failed(call_id, "web_search requires a non-empty 'query' argument.")
+        return _failed(
+            call_id,
+            "web_search requires a non-empty 'query' argument.",
+            "invalid_tool_input",
+        )
     allowed_domains, blocked_domains = config.domains_for("search")
     try:
         data = await backend.search(
@@ -656,41 +768,54 @@ async def _execute_fetch(
 ) -> WebToolExecution:
     url = str(args.get("url") or "").strip()
     if not url:
-        return _failed(call_id, "web_fetch requires a non-empty 'url' argument.")
+        return _failed(
+            call_id,
+            "web_fetch requires a non-empty 'url' argument.",
+            "invalid_tool_input",
+        )
     allowed_domains, blocked_domains = config.domains_for("fetch")
     policy_error = _check_url_policy(url, allowed_domains, blocked_domains)
     if policy_error:
-        return _failed(call_id, policy_error)
+        return _failed(call_id, policy_error, "url_not_allowed")
     try:
         data = await backend.contents([url])
     except Exception as exc:
         return _failed_backend_call(call_id, "web_fetch", exc)
 
     results = list(data.get("results") or [])
-    if not results:
-        return WebToolExecution(
-            call_id=call_id, formatted_output=_format_fetch_output(url, None)
-        )
-    page = dict(results[0])
+    page = dict(results[0]) if results else {}
     redirect_error = _check_url_policy(
         str(page.get("final_url") or page.get("url") or url),
         allowed_domains,
         blocked_domains,
     )
     if redirect_error:
-        return _failed(call_id, redirect_error)
+        return _failed(call_id, redirect_error, "url_not_allowed")
     # a page the backend could not read carries ``error`` and no text; the
     # value may be an empty string, which is still a failure
     page_error = page.get("error")
     if page_error is not None:
-        return _failed(call_id, f"web_fetch failed: {page_error or 'unknown error'}")
-    if page.get("text"):
-        page["text"] = _truncate(str(page["text"]), MAX_FETCH_CHARS)
+        return _failed(
+            call_id,
+            f"web_fetch failed: {page_error or 'unknown error'}",
+            # a status is the provider's own failure, not an unreachable page
+            _status_error_code(page.get("status_code")) or "url_not_accessible",
+        )
+    text = str(page.get("text") or "")
+    if not text.strip():
+        return _failed(
+            call_id, "web_fetch returned no page contents.", "url_not_accessible"
+        )
+    page["text"] = _truncate(text, config.max_fetch_chars)
     return WebToolExecution(
         call_id=call_id,
         formatted_output=_format_fetch_output(url, page),
         results=[page],
     )
+
+
+def refused_web_call(call_id: str) -> WebToolExecution:
+    return _failed(call_id, "The server did not run this web tool call.", "unavailable")
 
 
 async def execute_web_tool_calls(
@@ -709,6 +834,7 @@ async def execute_web_tool_calls(
             return _failed(
                 call_id,
                 f"Invalid tool arguments for {tool_name}: {_exception_message(exc)}",
+                "invalid_tool_input",
             )
         if config.kind_for_name(tool_name) == "search":
             return await _execute_search(backend, call_id, args, config)
@@ -716,17 +842,20 @@ async def execute_web_tool_calls(
 
     results: list[WebToolExecution | None] = [None] * len(calls)
     runnable: list[tuple[int, str, str, str]] = []
+    limit = budget.turn_limit(len(calls)) if budget is not None else len(calls)
     for position, (call_id, tool_name, raw_arguments) in enumerate(calls):
-        if config.kind_for_name(tool_name) is None:
+        kind = config.kind_for_name(tool_name)
+        if kind is None:
             raise ValueError(f"Tool {tool_name!r} is not a built-in web tool")
+        if position >= limit:
+            results[position] = refused_web_call(call_id)
+            continue
+        limit_error = budget.limit_error(config, kind) if budget is not None else None
+        if limit_error is not None:
+            results[position] = _failed(call_id, limit_error, "max_uses_exceeded")
+            continue
         if budget is not None:
-            if budget.exhausted(config):
-                results[position] = _failed(
-                    call_id,
-                    f"Maximum web tool call limit ({config.max_calls}) exceeded.",
-                )
-                continue
-            budget.consume()
+            budget.consume(kind)
         runnable.append((position, call_id, tool_name, raw_arguments))
 
     executed = await asyncio.gather(*(run(*call[1:]) for call in runnable))

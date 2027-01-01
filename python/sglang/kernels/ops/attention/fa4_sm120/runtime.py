@@ -34,8 +34,8 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     use_direct_uniform_batch,
     visible_decode_seqlen_k,
 )
-from sglang.kernels.ops.attention.flash_attn.cute import fa_logging
-from sglang.kernels.ops.attention.flash_attn.cute.utils import AuxData
+from sglang.kernels.ops.attention.flash_attn.cute_legacy import fa_logging
+from sglang.kernels.ops.attention.flash_attn.cute_legacy.utils import AuxData
 
 _LAUNCH_PLAN_CAPACITY = 4096
 _WORKSPACE_CAPACITY = 64
@@ -1649,31 +1649,20 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
             0,
         )
         if plan.actual_num_splits > 1:
-            if output_gate is not None:
-                plan.compiled_combine(
-                    kernel_out,
-                    lse_partial_transposed,
-                    out,
-                    None,
-                    cu_seqlens_q,
-                    None,
-                    None,
-                    None,
-                    None,
-                    output_gate,
-                )
-            else:
-                plan.compiled_combine(
-                    kernel_out,
-                    lse_partial_transposed,
-                    out,
-                    None,
-                    cu_seqlens_q,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+            plan.compiled_combine(
+                kernel_out,
+                lse_partial_transposed,
+                out,
+                None,
+                cu_seqlens_q,
+                None,
+                None,
+                None,
+                None,
+                Int32(min(actual_max_seqlen_q or q.shape[0], q.shape[0])),
+                # Only the gated kernel takes an argument after the query bound.
+                *(() if output_gate is None else (output_gate,)),
+            )
         elif output_gate is not None:
             self.apply_output_gate_inplace(out, output_gate)
         return out, None

@@ -129,6 +129,7 @@ impl SelfIdentity {
 /// One sibling as one slice lists it.
 #[derive(Debug)]
 struct PeerAddr {
+    is_self: bool,
     /// The backend behind `url`, so a sibling listed once per address family
     /// (a dual-stack Service has one slice per family) is offered once: the
     /// target pod's UID and the port, else the URL itself.
@@ -146,11 +147,10 @@ struct PeerFilter {
 }
 
 impl PeerFilter {
-    /// Extract sibling replicas from an EndpointSlice.
+    /// Extract ready replicas, including self for placement only.
     ///
     /// Only `ready` endpoints are considered: an unready sibling is either
-    /// still starting (its tree is cold) or draining. This replica's own
-    /// endpoint is excluded (see [`SelfIdentity`]), and so is a slice of the
+    /// still starting (its tree is cold) or draining. Ignore a slice of the
     /// other [`AddressFamily`]. Each endpoint yields its FIRST address only:
     /// the API defines an endpoint's addresses as fungible, so the rest name
     /// the same backend.
@@ -177,20 +177,17 @@ impl PeerFilter {
         es.endpoints
             .iter()
             .filter(|ep| endpoint_ready(ep))
-            .filter(|ep| {
+            .filter_map(|ep| {
+                let is_self = self.identity.matches_endpoint(ep);
                 // Otherwise silent: this line is the only trace of a sibling
                 // misclassified as self.
-                if self.identity.matches_endpoint(ep) {
+                if is_self {
                     tracing::debug!(
                         addrs = ?ep.addresses,
                         target_ref = ?ep.target_ref,
                         "kv-bootstrap: excluding endpoint as self (pod identity match)",
                     );
-                    return false;
                 }
-                true
-            })
-            .filter_map(|ep| {
                 let addr = ep.addresses.first()?;
                 // IPv6 literals need brackets in a URL authority.
                 let url = if addr.contains(':') {
@@ -202,7 +199,11 @@ impl PeerFilter {
                     Some(uid) if !uid.is_empty() => format!("{uid}:{port}"),
                     _ => url.clone(),
                 };
-                Some(PeerAddr { backend, url })
+                Some(PeerAddr {
+                    backend,
+                    url,
+                    is_self,
+                })
             })
             .collect()
     }
@@ -214,7 +215,7 @@ impl PeerFilter {
 /// Within a backend the lexicographically first URL wins, which keeps the
 /// choice deterministic and prefers IPv4 (its digits sort before IPv6's `[`).
 fn peer_urls(by_slice: &HashMap<String, Vec<PeerAddr>>) -> Vec<String> {
-    let mut all: Vec<&PeerAddr> = by_slice.values().flatten().collect();
+    let mut all: Vec<&PeerAddr> = by_slice.values().flatten().filter(|p| !p.is_self).collect();
     all.sort_unstable_by(|a, b| (&a.backend, &a.url).cmp(&(&b.backend, &b.url)));
     all.dedup_by(|a, b| a.backend == b.backend);
     let mut urls: Vec<String> = all.into_iter().map(|p| p.url.clone()).collect();
@@ -295,7 +296,17 @@ where
     // making `known_to_have_no_peers()` briefly true. A stray `InitDone`
     // publishes nothing.
     let mut init_buffer: Option<HashMap<String, Vec<PeerAddr>>> = None;
-    let publish = |by_slice: &HashMap<String, Vec<PeerAddr>>| peers.replace(peer_urls(by_slice));
+    let publish = |by_slice: &HashMap<String, Vec<PeerAddr>>| {
+        // Pick the same canonical address as peer_urls, but require one unambiguous self.
+        let mut all = by_slice.values().flatten();
+        let me = all
+            .clone()
+            .filter(|p| p.is_self)
+            .min_by_key(|p| &p.url)
+            .filter(|me| all.all(|p| p.is_self == (p.backend == me.backend)))
+            .and_then(|p| p.url.strip_prefix("http://")?.parse().ok());
+        peers.publish(peer_urls(by_slice), me);
+    };
 
     while let Some(event) = stream.next().await {
         match event {
@@ -444,6 +455,7 @@ mod tests {
         }
         .extract(es)
         .into_iter()
+        .filter(|p| !p.is_self)
         .map(|p| p.url)
         .collect()
     }
@@ -790,6 +802,25 @@ mod tests {
             port: 8090,
         };
         process_peer_events(stream, peers, &filter).await;
+    }
+
+    #[tokio::test]
+    async fn replica_position_requires_a_ready_self_in_the_published_set() {
+        let peers = PeerRegistry::new();
+        let slice = pod_backed_peer_slice(
+            &[("10.0.0.3", "c"), ("10.0.0.1", "a"), ("10.0.0.2", "b")],
+            None,
+        );
+        for (name, expected) in [("b", Some((1, 3))), ("absent", None)] {
+            run_peer_events(
+                vec![Ok(watcher::Event::Apply(slice.clone()))],
+                &peers,
+                identity_with_pod(name, None),
+                AddressFamily::V4,
+            )
+            .await;
+            assert_eq!(peers.position().map(|p| (p.ordinal, p.count)), expected);
+        }
     }
 
     /// A partial relist must never make `known_to_have_no_peers()` true.

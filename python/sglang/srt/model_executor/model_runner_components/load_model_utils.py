@@ -3,8 +3,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import socket
-import threading
 from contextlib import AbstractContextManager, nullcontext
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -29,11 +27,8 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_loader.loader import get_model_loader
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    RemoteInstanceWeightLoaderBackend,
-    trigger_init_weights_send_group_for_remote_instance_request,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
@@ -41,11 +36,11 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_serving,
     get_spec,
     requested_model_path,
 )
 from sglang.srt.utils.device import is_npu
-from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks, sync_result
 from sglang.srt.weight_cache.utils import load_format_identity, resolve_load_group
 
@@ -180,31 +175,6 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
     sync_ranks(group=group, message=message, timeout=timedelta(seconds=120))
 
 
-def maybe_trigger_remote_instance_nccl_send_group(
-    *, tp_rank: int, load_format: str | None = None
-) -> None:
-    """``load_format`` is this runner's effective format: a draft loading under
-    ``--speculative-draft-draft-load-format`` needs its own send group, and the
-    target's format cannot answer for it."""
-    if (
-        (load_format or get_model().load_format) == LoadFormat.REMOTE_INSTANCE
-        and get_model().remote_instance_weight_loader_backend
-        == RemoteInstanceWeightLoaderBackend.NCCL
-    ):
-        if tp_rank == 0:
-            instance_ip = NetworkAddress.resolve_host(socket.gethostname())
-            t = threading.Thread(
-                target=trigger_init_weights_send_group_for_remote_instance_request,
-                args=(
-                    get_model().remote_instance_weight_loader_seed_instance_ip,
-                    get_model().remote_instance_weight_loader_seed_instance_service_port,
-                    get_model().remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                ),
-            )
-            t.start()
-
-
 def _kv_cache_scales_to_tensors(model, device: str) -> None:
     """The models' ``load_kv_cache_scales`` assign float scales, while attention
     backends read a device tensor plus its host copy, the way
@@ -335,11 +305,19 @@ def maybe_register_debug_tensor_dump_hook(
 
 def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
     from sglang.srt.configs.modelopt_config import ModelOptConfig
+    from sglang.srt.model_loader.loader import filter_extra_config_for_load_format
 
+    target_load_format = get_model().load_format
+    resolved_load_format = load_format or target_load_format
+    extra_config = get_model().model_loader_extra_config
+    if load_format is not None and resolved_load_format != target_load_format:
+        extra_config = filter_extra_config_for_load_format(
+            extra_config, resolved_load_format
+        )
     return dict(
-        load_format=load_format or get_model().load_format,
+        load_format=resolved_load_format,
         download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
+        model_loader_extra_config=extra_config,
         remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
         modelopt_config=ModelOptConfig(
             quant=get_model().modelopt_quant,
@@ -408,6 +386,60 @@ def maybe_enable_ipc_weight_cache(
         load_config.load_format = LoadFormat.IPC_CACHE
 
 
+def prepare_model_config_for_construction(
+    model_config: ModelConfig, *, is_draft_worker: bool, device: str
+) -> None:
+    """Write the launch settings that the model reads from its HF config.
+
+    Called before the model is identified (LoadSpec) and constructed, by the engine
+    and by a weight cache owner, so both identify and build the same model.
+    """
+    if is_draft_worker:
+        return
+    architectures = model_config.hf_config.architectures or []
+    is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
+    ple_offload_embedding = get_exec().offload.ple_offload_embedding
+    if ple_offload_embedding and not is_qwen4_exp:
+        raise ValueError(
+            "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
+        )
+    if is_qwen4_exp:
+        model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
+        model_config.hf_text_config.ple_offload_backend = (
+            get_exec().offload.ple_offload_backend
+        )
+        if get_exec().offload.ple_offload_backend != "file":
+            model_config.hf_text_config.ple_offload_dir = (
+                get_exec().offload.ple_offload_dir
+            )
+        else:
+            from sglang.srt.layers.ple_host_table import (
+                check_file_backend_supported,
+                default_ple_table_dir,
+            )
+
+            model_config.hf_text_config.ple_offload_dir = (
+                get_exec().offload.ple_offload_dir
+                or default_ple_table_dir(get_model().model_path)
+            )
+            if ple_offload_embedding and device == "cuda":
+                check_file_backend_supported(
+                    torch.cuda.current_device() if torch.cuda.is_available() else 0
+                )
+    # An Engram hasher builds its token map from the tokenizer, which the
+    # checkpoint does not name: the model is identified with it.
+    if getattr(model_config.hf_text_config, "engram_layer_ids", None):
+        tokenizer_path = get_serving().tokenizer_path
+        if tokenizer_path and os.path.isdir(tokenizer_path):
+            tokenizer_path = os.path.realpath(tokenizer_path)
+        model_config.hf_text_config.engram_tokenizer = [
+            tokenizer_path,
+            get_model().revision,
+            get_serving().tokenizer_mode,
+        ]
+
+
+@mark_stage(Stage.WEIGHTS)
 def load_model_with_memory_saver(
     *,
     model_config: ModelConfig,
@@ -420,37 +452,9 @@ def load_model_with_memory_saver(
     # Remove monkey_patch when linear.py quant remove dependencies with vllm
     monkey_patch_vllm_parallel_state()
 
-    if not is_draft_worker:
-        architectures = model_config.hf_config.architectures or []
-        is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
-        ple_offload_embedding = get_exec().offload.ple_offload_embedding
-        if ple_offload_embedding and not is_qwen4_exp:
-            raise ValueError(
-                "--ple-offload-embedding only supports Qwen4ExpForConditionalGeneration"
-            )
-        if is_qwen4_exp:
-            model_config.hf_text_config.ple_offload_embedding = ple_offload_embedding
-            model_config.hf_text_config.ple_offload_backend = (
-                get_exec().offload.ple_offload_backend
-            )
-            if get_exec().offload.ple_offload_backend != "file":
-                model_config.hf_text_config.ple_offload_dir = (
-                    get_exec().offload.ple_offload_dir
-                )
-            else:
-                from sglang.srt.layers.ple_host_table import (
-                    check_file_backend_supported,
-                    default_ple_table_dir,
-                )
-
-                model_config.hf_text_config.ple_offload_dir = (
-                    get_exec().offload.ple_offload_dir
-                    or default_ple_table_dir(get_model().model_path)
-                )
-                if ple_offload_embedding and device == "cuda":
-                    check_file_backend_supported(
-                        torch.cuda.current_device() if torch.cuda.is_available() else 0
-                    )
+    prepare_model_config_for_construction(
+        model_config, is_draft_worker=is_draft_worker, device=device
+    )
 
     enable_cpu_backup = get_exec().features.enable_weights_cpu_backup or (
         is_draft_worker and get_exec().features.enable_draft_weights_cpu_backup

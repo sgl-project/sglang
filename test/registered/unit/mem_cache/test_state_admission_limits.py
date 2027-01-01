@@ -7,7 +7,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.capacity import create_prefill_budget
-from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, PrefillWrite
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import MHAGeometry, StateGeometry, kv_layer_decls
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
@@ -117,7 +117,7 @@ class TestStateAdmissionLimits(unittest.TestCase):
                         state_slots=1,
                     )
                     self.assertEqual(budget.check_prefill(**request), (True, None))
-                    budget.reserve(1, 1, state_slots=1)
+                    budget.reserve(budget.price(PrefillWrite(1, 1, state_slots=1)))
                     self.assertEqual(budget.total_offset, 3)
                     self.assertEqual(budget.current_offset, 2)
                     self.assertEqual(budget.check_prefill(**request), (True, None))
@@ -359,12 +359,15 @@ class TestCachedStateHitMakesProgress(unittest.TestCase):
             # The chunk it is cut to passes the shape check and is taken.
             self.assertTrue(
                 budget.can_allocate_prefill(
-                    paged_input=limit + storage.allocator.page_size,
-                    extend_input_len=limit,
-                    max_new_tokens=self.NEW,
-                    chunk_limit=limit,
-                    admitted_chunk_limit=limit,
-                    cached_tokens=self.PREFIX,
+                    budget.price(
+                        PrefillWrite(
+                            extend_input_len=limit,
+                            max_new_tokens=self.NEW,
+                            chunk_limit=limit,
+                            admitted_chunk_limit=limit,
+                            cached_tokens=self.PREFIX,
+                        )
+                    )
                 )
             )
             self.assertIsNotNone(storage.allocator.alloc(limit))
@@ -380,7 +383,7 @@ class TestCachedStateHitMakesProgress(unittest.TestCase):
         self.assertEqual(refused, (False, None))
         self.assertTrue(budget.unschedulable)
         # Work admitted earlier in the pass frees memory once it ends.
-        budget.reserve(64, 0)
+        budget.reserve(budget.price(PrefillWrite(64, 0)))
         self.assertEqual(
             budget.check_prefill(held_state_slots=held, **kwargs), (False, None)
         )

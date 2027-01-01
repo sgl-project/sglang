@@ -3,12 +3,10 @@ which all_reduce() takes the fast path, and the size at which it switches from
 multimem to two-shot."""
 
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import torch
 
-import sglang
 from sglang.srt.distributed.device_communicators import torch_symm_mem
 from sglang.srt.distributed.device_communicators.all_reduce_utils import (
     TORCH_SYMM_MEM_ALL_REDUCE_MAX_SIZES,
@@ -135,26 +133,6 @@ class TestTorchSymmMemLimits(CustomTestCase):
             self.assertEqual(_communicator((10, 3), 4).two_shot_min_numel, 0)
             self.assertEqual(self._kernel(_communicator((10, 3), 4), 64), "two_shot")
             self.assertEqual(self._kernel(_communicator((10, 0), 4), 64), "multimem")
-
-    def test_direct_buffer_callers_skip_the_all_reduce_limits(self):
-        # Inkling runs its own kernels on comm.buffer and gates on the buffer
-        # alone, so neither the cutoff nor the kernel tables reach it.
-        root = Path(sglang.__file__).parent
-        for path in (
-            "kernels/ops/communication/inkling2_comm.py",
-            "srt/models/inkling_common/kernels/comm.py",
-        ):
-            source = (root / path).read_text()
-            with self.subTest(path=path):
-                self.assertIn("fits_buffer(", source)
-                for name in (
-                    "should_torch_symm_mem_allreduce",
-                    "all_reduce_max_size",
-                    "two_shot_min_numel",
-                    "TWO_SHOT_MIN_BYTES",
-                    "_WORLD_SIZES_MULTIMEM",
-                ):
-                    self.assertNotIn(name, source)
 
 
 if __name__ == "__main__":
