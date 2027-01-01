@@ -519,6 +519,7 @@ def rmsnorm_cast_before_weight_rope_bitexact(
     mutates_args=[],
     fake_impl=_fake_rmsnorm_cast_before_weight,
 )
+@replay_launches
 def rmsnorm_cast_before_weight_bitexact(
     x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
