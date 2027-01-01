@@ -253,3 +253,26 @@ def test_ltx2_npu_guards_autograd_compile_and_fractal_nz():
         assert not can_use_ltx2_split_rotary_npu(big_x, big_cos, big_cos)
         with pytest.raises(ValueError):
             apply_ltx2_split_rotary_emb_npu(big_x, big_cos, big_cos)
+
+    # Head stride that would overflow int32 2D offsets must be rejected cleanly.
+    from sglang.kernels.ops.diffusion.norm import ltx2_dit_npu_triton as ltx2_mod
+
+    # Direct boundary/overflow checks (including masked tile lanes and single-head).
+    assert ltx2_mod._split_rotary_offsets_fit_int32(32, 64, 70_400_000, 70_400_000)
+    assert not ltx2_mod._split_rotary_offsets_fit_int32(
+        32, 64, 200_000_000, 200_000_000
+    )
+    assert not ltx2_mod._split_rotary_offsets_fit_int32(
+        3, 17, (ltx2_mod._INT32_MAX - 20) // 2, 17
+    )
+    assert ltx2_mod._split_rotary_offsets_fit_int32(1, 64, 1 << 40, 1 << 40)
+
+    x_ovf = torch.randn(1, 1, 1024, device="npu", dtype=torch.bfloat16)
+    cos_ovf = torch.randn(1, 16, 1, 32, device="npu", dtype=torch.bfloat16)
+    with (
+        torch.no_grad(),
+        patch.object(ltx2_mod, "_split_rotary_offsets_fit_int32", return_value=False),
+    ):
+        assert not can_use_ltx2_split_rotary_npu(x_ovf, cos_ovf, cos_ovf)
+        with pytest.raises(ValueError):
+            apply_ltx2_split_rotary_emb_npu(x_ovf, cos_ovf, cos_ovf)

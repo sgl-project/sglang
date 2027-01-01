@@ -26,7 +26,42 @@ except ImportError:
 # Plain NPU formats safe for raw Triton pointer access (NCHW / ND / NCDHW).
 _PLAIN_NPU_FORMATS = frozenset({0, 2, 30})
 _MAX_SPLIT_ROPE_HALF_DIM = 1024
+_INT32_MAX = (1 << 31) - 1
 _NPU_VECTORCORE_CACHE: dict[int, int] = {}
+
+
+def _split_rotary_block_params(num_heads: int, half_dim: int) -> tuple[int, int]:
+    block_half = max(16, triton.next_power_of_2(half_dim))
+    block_heads = max(1, min(16, 2048 // block_half, triton.next_power_of_2(num_heads)))
+    return block_heads, block_half
+
+
+def _split_rotary_offsets_fit_int32(
+    num_heads: int,
+    half_dim: int,
+    cos_stride_h: int,
+    sin_stride_h: int,
+) -> bool:
+    if num_heads <= 1:
+        return True
+    if (
+        cos_stride_h < 0
+        or sin_stride_h < 0
+        or cos_stride_h > _INT32_MAX
+        or sin_stride_h > _INT32_MAX
+    ):
+        return False
+    block_heads, block_half = _split_rotary_block_params(num_heads, half_dim)
+    max_local_head = block_heads - 1
+    head_dim = half_dim * 2
+    max_x_off = max_local_head * head_dim + half_dim + (block_half - 1)
+    max_cos_off = max_local_head * cos_stride_h + (block_half - 1)
+    max_sin_off = max_local_head * sin_stride_h + (block_half - 1)
+    return (
+        max_x_off <= _INT32_MAX
+        and max_cos_off <= _INT32_MAX
+        and max_sin_off <= _INT32_MAX
+    )
 
 
 def _npu_num_vectorcore(device_index: int) -> int:
@@ -201,6 +236,9 @@ def can_use_ltx2_split_rotary_npu(
         and cos_seq_len == seq_len
         and sin.shape == cos.shape
         and inner_dim == num_heads * half_dim * 2
+        and _split_rotary_offsets_fit_int32(
+            num_heads, half_dim, cos.stride(1), sin.stride(1)
+        )
     )
 
 
@@ -481,22 +519,32 @@ def _ltx2_split_rotary_npu_kernel(
     task = pid
     while task < total_tasks:
         bt = task // h_blocks
-        hb = (task % h_blocks).to(tl.int32)
+        hb = task % h_blocks
         batch = bt // seq64
         token = bt % seq64
-        heads = hb * BLOCK_HEADS + h_offs
-        mask = (heads[:, None] < NUM_HEADS) & (d_offs[None, :] < HALF_DIM)
+        h_start = hb * BLOCK_HEADS
+        mask = ((h_start + h_offs)[:, None] < NUM_HEADS) & (d_offs[None, :] < HALF_DIM)
 
-        # Keep scalar int64 row bases on pointers so 2D offsets stay pure int32.
-        row_off = bt * (NUM_HEADS * HEAD_DIM)
+        # Keep scalar int64 batch/token/head-block bases on pointers so 2D offsets stay pure int32.
+        row_off = bt * (NUM_HEADS * HEAD_DIM) + h_start * HEAD_DIM
         x_row_ptr = x_ptr + row_off
         out_row_ptr = out_ptr + row_off
-        cos_row_ptr = cos_ptr + batch * stride_cos_b + token * stride_cos_t
-        sin_row_ptr = sin_ptr + batch * stride_sin_b + token * stride_sin_t
+        cos_row_ptr = (
+            cos_ptr
+            + batch * stride_cos_b
+            + h_start * stride_cos_h
+            + token * stride_cos_t
+        )
+        sin_row_ptr = (
+            sin_ptr
+            + batch * stride_sin_b
+            + h_start * stride_sin_h
+            + token * stride_sin_t
+        )
 
-        x_2d_off = heads[:, None] * HEAD_DIM + d_offs[None, :]
-        cos_2d_off = heads[:, None] * stride_cos_h + d_offs[None, :]
-        sin_2d_off = heads[:, None] * stride_sin_h + d_offs[None, :]
+        x_2d_off = h_offs[:, None] * HEAD_DIM + d_offs[None, :]
+        cos_2d_off = h_offs[:, None] * stride_cos_h + d_offs[None, :]
+        sin_2d_off = h_offs[:, None] * stride_sin_h + d_offs[None, :]
 
         x_first = tl.load(x_row_ptr + x_2d_off, mask=mask, other=0.0)
         x_second = tl.load(x_row_ptr + HALF_DIM + x_2d_off, mask=mask, other=0.0)
@@ -840,13 +888,21 @@ def apply_ltx2_split_rotary_emb_npu(
     total_tokens = batch * seq_len
     if total_tokens == 0 or inner_dim == 0:
         return out
-    block_half = max(16, triton.next_power_of_2(half_dim))
-    block_heads = max(1, min(16, 2048 // block_half, triton.next_power_of_2(num_heads)))
+    if not _split_rotary_offsets_fit_int32(
+        num_heads, half_dim, cos.stride(1), sin.stride(1)
+    ):
+        raise ValueError(
+            "LTX2 split RoPE head stride exceeds int32 2D offset range: "
+            f"cos_stride_h={cos.stride(1)}, sin_stride_h={sin.stride(1)}"
+        )
+    block_heads, block_half = _split_rotary_block_params(num_heads, half_dim)
     h_blocks = triton.cdiv(num_heads, block_heads)
     dev_idx = (
         x.device.index if x.device.index is not None else torch.npu.current_device()
     )
     num_programs = min(_npu_num_vectorcore(dev_idx), total_tokens * h_blocks, 65535)
+    cos_stride_h = cos.stride(1) if num_heads > 1 else 0
+    sin_stride_h = sin.stride(1) if num_heads > 1 else 0
     with torch.npu.device(dev_idx):
         _ltx2_split_rotary_npu_kernel[(num_programs,)](
             out,
@@ -856,10 +912,10 @@ def apply_ltx2_split_rotary_emb_npu(
             total_tokens,
             seq_len,
             cos.stride(0),
-            cos.stride(1),
+            cos_stride_h,
             cos.stride(2),
             sin.stride(0),
-            sin.stride(1),
+            sin_stride_h,
             sin.stride(2),
             num_programs,
             NUM_HEADS=num_heads,
