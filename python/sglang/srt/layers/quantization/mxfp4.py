@@ -436,6 +436,15 @@ class Mxfp4Config(QuantizationConfig):
     def get_scaled_act_names(self) -> List[str]:
         return []
 
+    def can_fuse_shared_expert(self) -> bool:
+        # Fusion uses the routed experts' packed MXFP4 buffers for shared weights.
+        # A shared body explicitly kept dense or FP8 needs its own linear path.
+        return not any(
+            "shared_expert" in name and "shared_expert_gate" not in name
+            for names in (self.ignored_layers, self.fp8_channelwise_layers)
+            for name in (names or [])
+        )
+
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     # Keep optional backends off for tests that construct methods via __new__.
