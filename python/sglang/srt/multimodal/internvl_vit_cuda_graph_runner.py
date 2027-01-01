@@ -102,7 +102,7 @@ class InternViTCudaGraphRunner:
 
         if backend == "triton_attn":
             cu_ws = [cu, cu_kk, max_len]
-        elif backend in ("fa3", "fa4"):
+        elif backend in ("fa2", "fa3", "fa4"):
             cu_ws = [cu, max_len]
         else:
             raise RuntimeError(
@@ -125,7 +125,7 @@ class InternViTCudaGraphRunner:
 
         if backend == "triton_attn":
             cu_ws = [cu, cu_kk, max_len]
-        elif backend in ("fa3", "fa4"):
+        elif backend in ("fa2", "fa3", "fa4"):
             cu_ws = [cu, max_len]
         else:
             raise RuntimeError(
@@ -134,7 +134,11 @@ class InternViTCudaGraphRunner:
 
         torch.cuda.synchronize()
 
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(
+            g,
+            # Captured while serving: background CUDA threads may run meanwhile.
+            capture_error_mode="thread_local",
+        ):
             y = self.inp[key]
             for blk in self.encoder.layers:
                 y = blk(y, cu_seqlens=cu_ws, output_ws=self.ws[key])

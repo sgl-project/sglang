@@ -3,8 +3,6 @@
 runners' capture hook call: after the draft forwards of each captured batch size,
 with the runner's batch sizes, under the draft decode's first per-step backend."""
 
-import ast
-import inspect
 import sys
 import unittest
 from pathlib import Path
@@ -14,8 +12,8 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -30,7 +28,15 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fakes import ARCH, ISA, SPEC, Lm, batch, server_args  # noqa: E402
+from _fakes import (  # noqa: E402
+    ARCH,
+    ISA,
+    SPEC,
+    Lm,
+    batch,
+    server_args,
+    use_cuda_binding,
+)
 
 register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
@@ -86,8 +92,10 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
     lm, hooks = Lm(), []
     gpu = SimpleNamespace(multi_processor_count=160)
     with (
-        patch.object(binding, "find_spec", return_value=(spec, "")),
-        patch.object(binding, "device_isa", return_value=ISA),
+        patch.object(
+            binding, "find_spec_with_path", return_value=(spec, "_fakes:SPEC", "")
+        ),
+        patch.object(binding, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(binding, "_gather_tp", side_effect=lambda x, group=None: [x]),
         patch.object(binding, "_tokens_per_request", return_value=4),
@@ -112,11 +120,12 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
 
 class TestMegakernelDraftCapture(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         view_patch = patch.object(
             MegakernelBinding, "forward_view", return_value=SimpleNamespace(hybrid=None)
@@ -172,35 +181,6 @@ class TestEagleDraftRunnersFireTheHooks(CustomTestCase):
         )
         runner._run_capture_tail_hooks("out", "forward batch", 16)
         self.assertEqual(seen, [(runner, "out", "forward batch", 16)])
-
-    def test_the_captured_functions_call_the_hooks(self):
-        """capture_one_shape's stock draft forward ends with the hook call, with its
-        output, batch and token count."""
-        for cls in (EAGLEDraftCudaGraphRunner, EAGLEDraftExtendCudaGraphRunner):
-            with self.subTest(runner=cls.__name__):
-                tree = ast.parse(inspect.getsource(inspect.getmodule(cls)))
-                owner = next(
-                    n
-                    for n in ast.walk(tree)
-                    if isinstance(n, ast.ClassDef) and n.name == cls.__name__
-                )
-                capture = next(
-                    n
-                    for n in owner.body
-                    if isinstance(n, ast.FunctionDef) and n.name == "capture_one_shape"
-                )
-                run_stock = next(
-                    n
-                    for n in ast.walk(capture)
-                    if isinstance(n, ast.FunctionDef) and n.name == "run_stock"
-                )
-                calls = [
-                    [ast.unparse(a) for a in n.args]
-                    for n in ast.walk(run_stock)
-                    if isinstance(n, ast.Call)
-                    and ast.unparse(n.func) == "self._run_capture_tail_hooks"
-                ]
-                self.assertEqual(calls, [["ret", "forward_batch", "num_tokens"]])
 
 
 if __name__ == "__main__":

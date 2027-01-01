@@ -96,35 +96,20 @@ def _collector(registry, labels=None):
 
 
 class TestWindowPoolMetrics(CustomTestCase):
-    def test_startup_registers_slo_capacity_only_when_supplied(self):
+    def test_slo_capacity_registered_on_first_stats_report(self):
         registry = prometheus_client.CollectorRegistry()
         collector = _collector(registry)
-        constants = dict(
-            max_total_num_tokens=1000,
-            max_total_num_tokens_window={},
-            max_total_num_tokens_swa=None,
-            weight_memory_usage_gb=0.0,
-            kv_cache_memory_usage_gb=0.0,
-            graph_memory_usage_gb={},
-            page_size=1,
-            num_pages=1000,
-            context_len=128,
-            startup_available_gpu_memory_gb=0.0,
-        )
         name = "sglang:max_running_requests_under_SLO"
-        collector.emit_constants(**constants, max_running_requests_under_SLO=None)
         self.assertNotIn(name, {family.name for family in registry.collect()})
 
-        with mock.patch(
-            "prometheus_client.Gauge",
-            partial(prometheus_client.Gauge, registry=registry),
-        ):
-            collector.emit_constants(**constants, max_running_requests_under_SLO=16)
-            collector.emit_constants(**constants, max_running_requests_under_SLO=32)
-        self.assertEqual(
-            registry.get_sample_value(name, {"model_name": "test", "moe_ep_rank": "1"}),
-            32,
-        )
+        for cap in (16, 32):
+            collector.log_stats(SchedulerStats(max_running_requests=cap))
+            self.assertEqual(
+                registry.get_sample_value(
+                    name, {"model_name": "test", "moe_ep_rank": "1"}
+                ),
+                cap,
+            )
 
     def test_three_windows_report_three_label_values(self):
         stats = _three_window_observer().get_pool_stats()
@@ -203,7 +188,6 @@ class TestWindowPoolMetrics(CustomTestCase):
             weight_memory_usage_gb=0.0,
             kv_cache_memory_usage_gb=0.0,
             graph_memory_usage_gb={},
-            max_running_requests_under_SLO=None,
             page_size=1,
             num_pages=1000,
             context_len=128,
@@ -311,7 +295,6 @@ class TestWindowPoolMetrics(CustomTestCase):
             weight_memory_usage_gb=0.0,
             kv_cache_memory_usage_gb=0.0,
             graph_memory_usage_gb={},
-            max_running_requests_under_SLO=None,
             page_size=1,
             num_pages=1000,
             context_len=128,
