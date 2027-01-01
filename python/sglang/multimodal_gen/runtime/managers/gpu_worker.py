@@ -96,6 +96,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply impo
     apply_residency_changes,
     rollback_residency_changes,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.calibration_cache import (
+    CacheKeyResolution,
+    compute_calibration_cache_key,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.orchestrator import (
     AutoResidencyController,
     probe_total_duration_ns,
@@ -396,6 +400,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     """
 
     metrics: DiffusionMetrics | None = None
+    _auto_residency: AutoResidencyController | None = None
     _auto_residency_reference_probe_duration_ns: int | None = None
     _auto_residency_warmup_budget_bytes: int = 0
     _runtime_residency: RuntimeResidencyGovernor | None = None
@@ -496,9 +501,15 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             all_gather=self._auto_residency_all_gather,
             invalidate_strategies=self._invalidate_component_strategies,
             ensure_h2d_bandwidth=self._ensure_auto_residency_h2d_bandwidth,
+            resolve_cache_key=self._resolve_calibration_cache_key,
+            cache_enabled=lambda: bool(envs.SGLANG_AUTO_RESIDENCY_CACHE),
+            get_h2d_bandwidth=lambda: self._auto_residency_h2d_bandwidth,
+            world_size=self.server_args.num_gpus,
         )
         self._auto_residency_warmup_budget_bytes = 0
-        self._runtime_residency = RuntimeResidencyGovernor()
+        self._runtime_residency = RuntimeResidencyGovernor(
+            on_oom_demotion=self._auto_residency.invalidate_active_cache
+        )
         self._runtime_residency_initialized = False
         self._last_forward_oom = None
         # default workload resolved once for the per-request residency hint
@@ -1557,6 +1568,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             }
 
         width, height, num_frames, num_inference_steps = workload
+        if self._auto_residency is not None:
+            self._auto_residency.discard_pending_cache_hit()
         self._auto_residency_warmup_records.append(
             WarmupMemoryRecord(
                 width=width,
@@ -2329,8 +2342,22 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             )
         return bandwidth
 
+    def _resolve_calibration_cache_key(self) -> CacheKeyResolution:
+        return compute_calibration_cache_key(
+            self.server_args,
+            device_index=self.local_rank,
+        )
+
+    def check_auto_residency_cache(self) -> OutputBatch:
+        """Validate cached calibration records against the live Probe A record."""
+        assert self._auto_residency is not None
+        return self._auto_residency.check_cache_round(
+            self._auto_residency_warmup_records
+        )
+
     def apply_auto_residency(self, *, validate_only: bool = False) -> OutputBatch:
         """Apply or validate one warmup-calibrated residency adjustment round."""
+        assert self._auto_residency is not None
         records = list(self._auto_residency_warmup_records)
         # Each round describes one placement; clearing prevents intersecting
         # phase ownership across old and newly adjusted layouts.
@@ -2342,11 +2369,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if status in (PLACEMENT_STATUS_SKIPPED, PLACEMENT_STATUS_VALIDATED):
             # Preserve the final active placement's warmup measurements so the
             # runtime residency governor can calibrate from them when serving.
-            self._auto_residency_warmup_records.extend(records)
+            retained = (
+                records
+                if validate_only
+                else (self._auto_residency.last_round_records or records)
+            )
+            self._auto_residency_warmup_records.extend(retained)
         return result
 
     def rollback_auto_residency(self) -> OutputBatch:
         """Undo pending adjustments after calibration or apply failed."""
+        assert self._auto_residency is not None
         return self._auto_residency.rollback_round()
 
     def _auto_residency_all_gather(self, obj: Any) -> list[Any]:
@@ -3092,6 +3125,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 f"{oom.observed_peak_bytes / GIB_BYTES:.1f} GiB peak "
                 f"({oom.live_allocated_bytes / GIB_BYTES:.1f} GiB live)"
             ),
+            from_oom=True,
         )
         if demoted:
             logger.info("Runtime residency: retrying the %s request.", shape_label)
@@ -3105,6 +3139,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         required_savings_bytes: int,
         reason: str,
         constrained_stage: tuple[int | None, str | None] = (None, None),
+        from_oom: bool = False,
     ) -> bool:
         assert self._runtime_residency is not None
         governor = self._runtime_residency
@@ -3189,7 +3224,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._invalidate_component_strategies(
             [candidate.component_name for candidate in plan.changes]
         )
-        governor.record_round(plan, applied)
+        governor.record_round(plan, applied, from_oom=from_oom)
         torch.get_device_module().empty_cache()
         if self.defer_cache_release:
             self._cache_release_due = time.monotonic() + RESTORE_POLL_S

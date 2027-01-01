@@ -3,12 +3,26 @@
 
 from __future__ import annotations
 
+import os
+import time
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply import (
     apply_residency_changes,
     commit_residency_changes,
     rollback_residency_changes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.calibration_cache import (
+    CACHE_SCHEMA_VERSION,
+    CacheKeyResolution,
+    CalibrationCacheEntry,
+    calibration_cache_entry_path,
+    invalidate_calibration_cache,
+    load_calibration_cache_entry,
+    merge_cached_records_with_live_probe_a,
+    probe_a_signature_of,
+    save_calibration_cache_entry,
+    validate_probe_a,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
     current_placement_reserve_shortfall_bytes,
@@ -29,6 +43,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     GIB_BYTES,
     MIN_POST_ADJUSTMENT_REGRESSION_NS,
     PLACEMENT_STATUS_ADJUSTED,
+    PLACEMENT_STATUS_CACHE_HIT,
+    PLACEMENT_STATUS_CACHE_MISS,
     PLACEMENT_STATUS_ROLLBACK_FAILED,
     PLACEMENT_STATUS_ROLLED_BACK,
     PLACEMENT_STATUS_SKIPPED,
@@ -161,6 +177,11 @@ class AutoResidencyController:
         resolve_workload: Callable[[ServerArgs], DefaultWorkload] = (
             resolve_default_workload
         ),
+        resolve_cache_key: Callable[[], CacheKeyResolution] | None = None,
+        cache_enabled: Callable[[], bool] | None = None,
+        cache_root: str | os.PathLike[str] | None = None,
+        get_h2d_bandwidth: Callable[[], H2DBandwidth | None] | None = None,
+        world_size: int = 1,
     ) -> None:
         self.rank = rank
         self.is_output_rank = is_output_rank
@@ -171,8 +192,269 @@ class AutoResidencyController:
         self._invalidate_strategies = invalidate_strategies
         self._ensure_h2d_bandwidth = ensure_h2d_bandwidth
         self._resolve_workload = resolve_workload
+        self._resolve_cache_key = resolve_cache_key
+        self._cache_enabled = cache_enabled or (lambda: True)
+        self._cache_root = cache_root
+        self._get_h2d_bandwidth = get_h2d_bandwidth
+        self._world_size = world_size
         self.applied: list[AppliedResidencyChange] = []
         self.last_applied_plan: AutoResidencyPlan | None = None
+        self.last_round_records: list[WarmupMemoryRecord] = []
+        self.active_cache_key: str | None = None
+        self._pending_cached_records: list[WarmupMemoryRecord] | None = None
+        self._pending_cache_key: str | None = None
+        self._miss_cache_key: str | None = None
+        self._pending_save_records: list[WarmupMemoryRecord] | None = None
+
+    def _probe_local_cache(
+        self,
+        records: Sequence[WarmupMemoryRecord],
+    ) -> tuple[
+        str | None,
+        CalibrationCacheEntry | None,
+        WarmupMemoryRecord | None,
+        bool,
+        bool,
+        str | None,
+    ]:
+        """Inspect this rank's cache file against the live Probe A record.
+
+        Fenced so any local exception becomes a miss before ``_all_gather``.
+        """
+        local_key: str | None = None
+        local_has_file = False
+        try:
+            if not self._cache_enabled():
+                return (
+                    None,
+                    None,
+                    None,
+                    False,
+                    False,
+                    "disabled via SGLANG_AUTO_RESIDENCY_CACHE",
+                )
+            if self._resolve_cache_key is None:
+                return (
+                    None,
+                    None,
+                    None,
+                    False,
+                    False,
+                    "calibration cache key resolver not configured",
+                )
+            resolution = self._resolve_cache_key()
+            local_key = resolution.cache_key
+            if local_key is None:
+                return (
+                    None,
+                    None,
+                    None,
+                    False,
+                    False,
+                    resolution.bypass_reason or "cache key unavailable",
+                )
+            live_probe_a = records[-1] if records else None
+            if live_probe_a is None:
+                return (
+                    local_key,
+                    None,
+                    None,
+                    False,
+                    False,
+                    "no Probe A measurement recorded",
+                )
+            entry_path = calibration_cache_entry_path(
+                local_key, rank=self.rank, cache_root=self._cache_root
+            )
+            local_has_file = entry_path.exists()
+            entry = load_calibration_cache_entry(
+                local_key,
+                rank=self.rank,
+                expected_world_size=self._world_size,
+                cache_root=self._cache_root,
+            )
+            if entry is None:
+                reason = (
+                    "corrupt or incompatible cache entry"
+                    if local_has_file
+                    else "cache miss"
+                )
+                return local_key, None, live_probe_a, False, local_has_file, reason
+            validation = validate_probe_a(live_probe_a, entry)
+            if not validation.valid:
+                return (
+                    local_key,
+                    entry,
+                    live_probe_a,
+                    False,
+                    local_has_file,
+                    validation.reason or "Probe A validation failed",
+                )
+            for note in validation.soft_drift_notes:
+                logger.debug(
+                    "Auto residency cache rank %d soft timing drift: %s",
+                    self.rank,
+                    note,
+                )
+            return local_key, entry, live_probe_a, True, local_has_file, None
+        except Exception as error:
+            reason = describe_error(error)
+            logger.warning(
+                "Auto residency cache check failed on rank %d: %s",
+                self.rank,
+                reason,
+                exc_info=True,
+            )
+            return local_key, None, None, False, local_has_file, reason
+
+    def check_cache_round(
+        self,
+        records: Sequence[WarmupMemoryRecord],
+    ) -> OutputBatch:
+        """Check whether cached measurements pass live Probe A validation.
+
+        Collective-symmetric: every rank enters ``_all_gather`` exactly once.
+        Any rank miss, validation failure, dirty git tree, or I/O error vetoes
+        the hit across the replica and removes stale local rank files.
+        """
+        self._pending_cached_records = None
+        self._pending_cache_key = None
+        self._miss_cache_key = None
+
+        (
+            local_key,
+            local_entry,
+            local_live_probe_a,
+            local_hit,
+            local_has_file,
+            local_reason,
+        ) = self._probe_local_cache(records)
+
+        gathered = self._all_gather((local_hit, local_reason))
+        all_hit = bool(gathered) and all(hit for hit, _ in gathered)
+
+        if all_hit:
+            assert local_entry is not None
+            assert local_live_probe_a is not None
+            assert local_key is not None
+            merged = merge_cached_records_with_live_probe_a(
+                local_entry.records,
+                local_live_probe_a,
+                probe_a_signature=local_entry.probe_a_signature,
+            )
+            self._pending_cached_records = merged
+            self._pending_cache_key = local_key
+            if self.is_output_rank:
+                logger.info(
+                    "Auto residency: calibration cache hit (key=%s, %d records); "
+                    "skipping remaining probes.",
+                    local_key[:12],
+                    len(merged),
+                )
+            return OutputBatch(
+                output={
+                    "status": PLACEMENT_STATUS_CACHE_HIT,
+                    "cache_key": local_key,
+                }
+            )
+
+        if local_key is not None and local_has_file:
+            invalidate_calibration_cache(
+                local_key, rank=self.rank, cache_root=self._cache_root
+            )
+        self._miss_cache_key = local_key
+        first_reason = next(
+            (reason for hit, reason in gathered if not hit and reason),
+            "cache miss",
+        )
+        if self.is_output_rank:
+            logger.info(
+                "Auto residency: calibration cache miss (%s); "
+                "running full calibration probes.",
+                first_reason,
+            )
+        return OutputBatch(
+            output={
+                "status": PLACEMENT_STATUS_CACHE_MISS,
+                "reason": first_reason,
+            }
+        )
+
+    def discard_pending_cache_hit(self) -> None:
+        """Clear a staged cache hit when subsequent live probes execute."""
+        if self._pending_cache_key is not None:
+            self._miss_cache_key = self._pending_cache_key
+        self._pending_cached_records = None
+        self._pending_cache_key = None
+
+    def _discard_pending_save(self) -> None:
+        self._pending_save_records = None
+        self._miss_cache_key = None
+
+    def save_cache_if_fresh(
+        self,
+        records: Sequence[WarmupMemoryRecord],
+    ) -> bool:
+        """Persist fresh, succeeded startup calibration records on a cache miss."""
+        cache_key = self._miss_cache_key
+        if cache_key is None:
+            return False
+        self._miss_cache_key = None
+        if not self._cache_enabled():
+            return False
+        if not records or not all(record.succeeded for record in records):
+            return False
+        h2d_bandwidth = (
+            self._get_h2d_bandwidth() if self._get_h2d_bandwidth is not None else None
+        )
+        entry = CalibrationCacheEntry(
+            schema_version=CACHE_SCHEMA_VERSION,
+            cache_key=cache_key,
+            created_at_unix=int(time.time()),
+            rank=self.rank,
+            world_size=self._world_size,
+            probe_a_signature=probe_a_signature_of(records[0]),
+            records=list(records),
+            h2d_bandwidth_hint_bytes_per_s=(
+                h2d_bandwidth.pinned_bytes_per_second
+                if h2d_bandwidth is not None
+                else None
+            ),
+        )
+        try:
+            save_calibration_cache_entry(entry, cache_root=self._cache_root)
+        except Exception as error:
+            logger.warning(
+                "Auto residency: failed to write calibration cache on rank %d: %s",
+                self.rank,
+                describe_error(error),
+            )
+            return False
+        self.active_cache_key = cache_key
+        if self.is_output_rank:
+            logger.info(
+                "Auto residency: saved calibration cache (key=%s, %d records).",
+                cache_key[:12],
+                len(entry.records),
+            )
+        return True
+
+    def invalidate_active_cache(self) -> bool:
+        """Delete the active cache entry for this rank and clear ``active_cache_key``."""
+        cache_key = self.active_cache_key
+        self.active_cache_key = None
+        if cache_key is None:
+            return False
+        removed = invalidate_calibration_cache(
+            cache_key, rank=self.rank, cache_root=self._cache_root
+        )
+        if removed:
+            logger.info(
+                "Auto residency: invalidated calibration cache entry %s on rank %d.",
+                cache_key[:12],
+                self.rank,
+            )
+        return removed
 
     def apply_round(
         self,
@@ -190,6 +472,15 @@ class AutoResidencyController:
         """
         if validate_only and not self.applied and self.last_applied_plan is None:
             return OutputBatch(output={"status": PLACEMENT_STATUS_SKIPPED})
+
+        if not validate_only:
+            if self._pending_cached_records is not None:
+                records = list(self._pending_cached_records)
+                self.active_cache_key = self._pending_cache_key
+                self._pending_cached_records = None
+                self._pending_cache_key = None
+                self._discard_pending_save()
+            self.last_round_records = list(records)
 
         workload, local_report = self._gather_safe_report(
             records=records, validate_only=validate_only
@@ -242,6 +533,10 @@ class AutoResidencyController:
 
         Collective-symmetric: every rank gathers exactly once.
         """
+        self._pending_cached_records = None
+        self._pending_cache_key = None
+        self._discard_pending_save()
+        self.invalidate_active_cache()
         rollback_error = self.rollback_applied_changes()
         gathered = self._all_gather(rollback_error)
         rank_errors = [error for error in gathered if error is not None]
@@ -445,9 +740,18 @@ class AutoResidencyController:
                 already_failed=False,
             )
 
-        self.commit_changes(self.applied)
+        try:
+            self.commit_changes(self.applied)
+        except Exception:
+            self._discard_pending_save()
+            self.invalidate_active_cache()
+            raise
         self.applied = []
         self.last_applied_plan = None
+        pending_save = self._pending_save_records
+        self._pending_save_records = None
+        if pending_save is not None and not plan.recovering_from_oom:
+            self.save_cache_if_fresh(pending_save)
         if self.is_output_rank:
             self._log_validation_passed(
                 local_report=local_report, short_validation=short_validation
@@ -510,6 +814,12 @@ class AutoResidencyController:
         if plan.skip_reason is not None or not plan.changes:
             if self.is_output_rank:
                 logger.info("%s", summary)
+            if plan.skip_reason is None and not plan.recovering_from_oom:
+                self.save_cache_if_fresh(records)
+            else:
+                self._discard_pending_save()
+                if plan.recovering_from_oom:
+                    self.invalidate_active_cache()
             return OutputBatch(
                 output=plan_summary_payload(plan=plan, status=PLACEMENT_STATUS_SKIPPED)
             )
@@ -558,6 +868,15 @@ class AutoResidencyController:
             [candidate.component_name for candidate in plan.changes]
         )
         self.last_applied_plan = plan
+        if (
+            self._miss_cache_key is not None
+            and not plan.recovering_from_oom
+            and records
+            and all(record.succeeded for record in records)
+        ):
+            self._pending_save_records = list(records)
+        else:
+            self._pending_save_records = None
         if self.is_output_rank:
             logger.info("%s", summary)
             logger.info("%s", format_applied_changes(plan=plan))
