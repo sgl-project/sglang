@@ -1263,9 +1263,18 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
     cfg.validate_server_args(_args(16, 8, 2, nnodes=2))
     cfg.validate_server_args(_args(16, 4, 4, nnodes=2))
     cfg.validate_server_args(_args(16, 4, 4, nnodes=4))
+    cfg.ep_size = 16
+    cfg.validate_server_args(_args(16, 8, 2, nnodes=2))
+    cfg.ep_size = 32
+    with pytest.raises(ValueError, match="MoE heads"):
+        cfg.validate_server_args(_args(32, 8, 4, nnodes=4))
+    cfg.ep_size = 8
+    with pytest.raises(ValueError, match="EP"):
+        cfg.validate_server_args(_args(16, 4, 4, nnodes=4))
+    cfg.ep_size = None
 
     # Invalid combos: product mismatch, Ulysses > KV heads, TP>1 with Ring>1,
-    # and layouts that would place EP / Qwen TP across hosts (e.g. 4x4 U8xR2, 2x4 U8xR1).
+    # and layouts that would place Ulysses / Qwen TP across hosts.
     for bad in (
         _args(16, 4, 2, nnodes=2),
         _args(16, 16, 1, nnodes=2),
@@ -1393,6 +1402,54 @@ def test_ring_ulysses_cross_node_validation_layout_and_attention_parity(monkeypa
         )
         assert entry == kv_tag
     assert builds == [(0, 1), (1, 1)]
+
+
+def test_ring_ep_loads_each_head_once_and_uses_global_modality_spans(tmp_path):
+    """Routed weights, router rows and token ranges must agree across Ring peers."""
+    from sglang.multimodal_gen.runtime.distributed import parallel_state
+
+    cfg = _tiny()
+    cfg.arch_config.moe_num_heads = 4
+    weights = _weights(cfg)
+    _save_shards(tmp_path / "base", weights)
+    # The reference video follows audio and text. The last two rows are padding.
+    modality = torch.tensor([0] * 6 + [1] * 2 + [2] * 2 + [0] * 4 + [2] * 2)
+    text = torch.zeros(4, cfg.arch_config.text_in_channels)
+    local, ring, sp = object(), object(), object()
+    sizes = {local: 2, ring: 2, sp: 4}
+    groups = SimpleNamespace(ulysses_group=local, ring_group=ring)
+    for rank in range(4):
+        ranks = {local: rank % 2, ring: rank // 2, sp: rank}
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=False),
+            patch.object(torch.distributed, "get_world_size", side_effect=sizes.get),
+            patch.object(torch.distributed, "get_rank", side_effect=ranks.get),
+        ):
+            model = loader.load_magi2_base_dit(
+                component_path=str(tmp_path),
+                config=cfg,
+                device=torch.device("cpu"),
+                ep_group=local,
+                ring_group=ring,
+                sp_group=sp,
+                ep_across_ring=True,
+            )
+        moe = model.blocks[1].mlp.moe_mlp
+        key = "block.layers.1.mlp.moe_mlp."
+        rows = slice(4 * rank, 4 * (rank + 1))
+        assert torch.equal(moe.experts.w2, weights[key + "W_down"][rows])
+        assert torch.equal(moe.router.gate, weights[key + "router.weight"][rows])
+        assert torch.equal(
+            moe.router.expert_bias, weights[key + "router.expert_bias"][rows]
+        )
+        with patch.object(parallel_state, "get_sp_group", return_value=groups):
+            layout = model._packed_layout(text, torch.zeros(16, 10), modality, valid=14)
+            sorted_layout = model._packed_layout(
+                text, torch.zeros(16, 10), modality.sort().values, valid=14
+            )
+        assert layout.start == rank * 4
+        assert layout.moe_nonvideo_spans == ((4, 4), (2, 4), (2, 4), (2, 2))
+        assert sorted_layout.moe_video_prefix_len == 10
 
 
 def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
