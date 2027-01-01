@@ -449,16 +449,13 @@ def _skipped_vision_weight_prefixes(
     model_config: ModelConfig,
     state_dict: Dict[str, torch.Tensor],
 ) -> tuple[str, ...]:
-    is_lm_only = bool(getattr(model_config, "is_lm_only", False))
-    language_only = bool(
-        getattr(getattr(model_config, "hf_config", None), "language_only", False)
-    )
+    language_only = bool(getattr(model_config.hf_config, "language_only", False))
     prefixes = getattr(type(model), "vision_weight_prefixes", None)
     if prefixes is None:
-        prefixes = ("vision_tower.",) if is_lm_only else ()
+        prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
     if (
         not prefixes
-        or not (is_lm_only or language_only or is_pure_pd_decode())
+        or not (model_config.is_lm_only or language_only or is_pure_pd_decode())
         or any(key.startswith(prefixes) for key in state_dict)
     ):
         return ()
@@ -470,8 +467,7 @@ def _sharded_weight_skip_predicate(
     model_config: ModelConfig,
     state_dict: Dict[str, torch.Tensor],
 ) -> Optional[Callable[[str], bool]]:
-    hf_config = getattr(model_config, "hf_config", None)
-    if bool(getattr(hf_config, "encoder_only", False)):
+    if bool(getattr(model_config.hf_config, "encoder_only", False)):
         prefixes = getattr(type(model), "vision_weight_prefixes", None)
         if (
             prefixes

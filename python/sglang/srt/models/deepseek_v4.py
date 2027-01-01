@@ -5402,6 +5402,7 @@ class DeepseekV4ForCausalLM(
         encoder_only = bool(getattr(config, "encoder_only", False))
         language_only = bool(getattr(config, "language_only", False))
         self.vision = None
+        self._accepts_vision_inputs = False
         if (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
@@ -5419,6 +5420,7 @@ class DeepseekV4ForCausalLM(
                     "without CP)"
                 )
 
+            self._accepts_vision_inputs = True
             if not language_only:
                 args = SimpleNamespace(**vars(config), dim=config.hidden_size)
                 self.vision = ViT(args)
@@ -5828,11 +5830,8 @@ class DeepseekV4ForCausalLM(
         Scheduler hash IDs stay intact for multimodal cache keys; the language
         model uses image_token_id for Engram masking and visual MoE routing.
         """
-        has_vision_inputs = getattr(self, "vision", None) is not None or (
-            getattr(self.config, "model_type", None) == "deepseek_v41"
-            and getattr(self.config, "vision_n_layers", 0) > 0
-            and not getattr(self.config, "language_model_only", False)
-            and getattr(self.config, "language_only", False)
+        has_vision_inputs = getattr(self, "vision", None) is not None or getattr(
+            self, "_accepts_vision_inputs", False
         )
         if (
             has_vision_inputs

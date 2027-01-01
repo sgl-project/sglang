@@ -393,7 +393,7 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
         with patch.object(
             dsv4,
             "get_platform",
-            return_value=SimpleNamespace(is_blackwell=False),
+            return_value=SimpleNamespace(is_blackwell=False, is_sm90=False),
         ):
             dsv4.DeepseekV4ForCausalLM.precompile_kernels_after_loading(dspark_stub)
         with self.assertRaises(RuntimeError):
@@ -1216,7 +1216,7 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
         self.assertIsNone(
             pred(
                 _StubV41(include_vision=False),
-                SimpleNamespace(is_lm_only=False),
+                SimpleNamespace(is_lm_only=False, hf_config=SimpleNamespace()),
                 {"model.weight": torch.zeros(4, 4)},
             )
         )
