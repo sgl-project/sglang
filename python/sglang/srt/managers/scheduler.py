@@ -7878,8 +7878,11 @@ class Scheduler(
     def _pp_microbatches_drained(self) -> bool:
         if get_parallel().pp_size == 1:
             return True
+        # An in-place pause can leave a prefill only in last_mbs until resume.
         return all(x.is_empty() for x in self.running_mbs) and all(
-            mb is None or mb.is_empty() for mb in self.mbs
+            mb is None or mb.is_empty()
+            for batches in (self.mbs, self.last_mbs)
+            for mb in batches
         )
 
     def attach_hicache_storage_wrapped(
