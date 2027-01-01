@@ -25,6 +25,7 @@ from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
     get_tokenizer,
@@ -390,6 +391,13 @@ class TpModelWorker(BaseTpWorker):
     def init_cuda_graphs(self):
         """Capture cuda graphs for the model runner."""
         self.model_runner.init_cuda_graphs()
+        if envs.SGLANG_SDAR_REFRESH_PAIR.get():
+            from sglang.srt.dllm.refresh_pair_serving import RefreshPairServing
+
+            self._sdar_refresh_pair = RefreshPairServing(
+                self.model_runner, self.dllm_algorithm
+            )
+            self._sdar_refresh_pair.initialize()
 
     def ensure_decode_cuda_graphs(self, capture_bs: Optional[List[int]] = None):
         """Idempotently capture decode cuda graphs for the model runner (used
@@ -545,13 +553,35 @@ class TpModelWorker(BaseTpWorker):
         if self.dllm_algorithm.fdfo and batch is not None:
             algo_states = [req.dllm_algo_state for req in batch.reqs]
 
+        paired_output = None
+        if envs.SGLANG_SDAR_REFRESH_PAIR.get():
+            if batch is None:
+                raise RuntimeError(
+                    "Refresh pairing requires scheduler request metadata"
+                )
+            paired_output = self._sdar_refresh_pair.run(forward_batch, batch.reqs)
+
+        if paired_output is None:
+            result = self.dllm_algorithm.run(
+                self.model_runner, forward_batch, algo_states
+            )
+        else:
+            from sglang.srt.dllm.refresh_pair_serving import finish_paired_step
+
+            result = finish_paired_step(
+                self.dllm_algorithm,
+                forward_batch,
+                paired_output,
+                algo_states,
+            )
+
         (
             logits_output,
             next_token_ids,
             accept_length_per_req_cpu,
             dllm_algo_state,
             can_run_cuda_graph,
-        ) = self.dllm_algorithm.run(self.model_runner, forward_batch, algo_states)
+        ) = result
 
         return GenerationBatchResult(
             logits_output=logits_output,
