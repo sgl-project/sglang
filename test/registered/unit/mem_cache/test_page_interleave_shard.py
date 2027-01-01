@@ -69,7 +69,12 @@ import numpy as np
 import torch
 from parameterized import parameterized_class
 
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
+from sglang.srt.disaggregation.base.conn import KVArgs
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVSender,
+    PrefillServerInfo,
+)
 from sglang.srt.disaggregation.utils import filter_kv_indices_for_shard_rank
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     allocate_symmetric_buffer,
@@ -2675,24 +2680,35 @@ class TestGatherWaitsForLayerLoad(CustomTestCase):
         self.assertEqual(events, [("wait", 7, current), ("prefetch", 4)])
 
 
+class _MLADecodeRank:
+    is_mla_backend = True
+    is_hybrid_mla_backend = False
+    attn_cp_size = pp_size = 1
+    attn_cp_rank = pp_rank = 0
+
+    def __init__(self, tp_size: int, rank: int):
+        self.attn_tp_size = tp_size
+        self.kv_args = KVArgs()
+        self.kv_args.engine_rank = rank
+
+
 class TestShardedDecodeRankMapping(CustomTestCase):
     """Every decode attn-TP rank pulls its full MLA latent from all sharded
     prefill ranks, whatever the two attn-TP sizes are."""
 
     def _resolve(self, prefill_attn_tp, decode_attn_tp, decode_rank):
-        decode = object.__new__(CommonKVManager)
-        decode.attn_tp_size = decode_attn_tp
-        decode.kv_args = SimpleNamespace(engine_rank=decode_rank)
-        decode.is_mla_backend, decode.is_hybrid_mla_backend = True, False
-        decode.attn_cp_size, decode.attn_cp_rank = 1, 0
-        decode.pp_size, decode.pp_rank = 1, 0
-        info = SimpleNamespace(
+        decode = _MLADecodeRank(decode_attn_tp, decode_rank)
+        info = PrefillServerInfo(
             attn_tp_size=prefill_attn_tp,
             attn_cp_size=1,
+            dp_size=1,
             pp_size=1,
+            page_size=PS,
+            kv_cache_dtype="bfloat16",
+            follow_bootstrap_room=False,
             enable_kv_cache_sharding=True,
         )
-        decode._resolve_rank_mapping(info)
+        CommonKVManager._resolve_rank_mapping(decode, info)
         return info
 
     def test_decode_pulls_from_every_prefill_rank(self):
