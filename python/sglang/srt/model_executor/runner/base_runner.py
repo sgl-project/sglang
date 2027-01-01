@@ -258,13 +258,16 @@ def _allocate_decode_buffers(
     )
 
 
-def pp_parallel_deep_gemm_warmup_enabled(model_runner: ModelRunner) -> bool:
+def _pp_deep_gemm_warmup_allowed(model_runner: ModelRunner) -> bool:
     return bool(
         envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-        and get_parallel().pp_size > 1
         and not model_runner.spec_algorithm.is_speculative()
     )
+
+
+def pp_parallel_deep_gemm_warmup_enabled(model_runner: ModelRunner) -> bool:
+    return get_parallel().pp_size > 1 and _pp_deep_gemm_warmup_allowed(model_runner)
 
 
 def kernel_warmup_runs_decode(model_runner: ModelRunner) -> bool:
@@ -372,7 +375,8 @@ class BaseRunner(ABC):
             align = math.lcm(align, self.attn_tp_size)
 
         runs = []
-        warmup_deep_gemm = pp_parallel_deep_gemm_warmup_enabled(mr)
+        # _warmup only calls this with pp_size > 1.
+        warmup_deep_gemm = _pp_deep_gemm_warmup_allowed(mr)
         if warmup_deep_gemm:
             # Cover DeepGEMM split counts down to one split at 64 rows per SM.
             sms = torch.cuda.get_device_properties(self.device).multi_processor_count
