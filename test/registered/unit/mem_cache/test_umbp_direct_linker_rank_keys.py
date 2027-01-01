@@ -151,7 +151,7 @@ class TestUnifiedKeys(CustomTestCase):
             linker = UMBPDirectLinker(
                 None,
                 params,
-                components={ComponentType.FULL},
+                cache=SimpleNamespace(components={ComponentType.FULL}),
                 extra_config={"extra_backend_tag": "tenant"},
             )
         self.addCleanup(linker.close)

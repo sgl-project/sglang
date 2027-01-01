@@ -144,14 +144,14 @@ class _FakeLinker(UnifiedCacheLinker):
         self.closed = False
         self.pools = {}
 
-    def lookup(self, rid, transfers):
+    def lookup(self, rid, transfers, key=None, device_hit_len=None):
         return list(self.restorable)
 
     def load(self, rid, transfers):
         self.queued_loads[rid] = list(transfers)
         return True
 
-    def prefetch(self, transfers):
+    def prefetch(self, rid, transfers):
         return None
 
     def start_layer_wise_loading(self):
@@ -166,7 +166,7 @@ class _FakeLinker(UnifiedCacheLinker):
     def finish_layer_wise_loading(self, counter_index):
         return self.load_landed
 
-    def offload(self, transfers, session_id=None):
+    def offload(self, node_id, transfers, session_id=None):
         self.queued_offloads.append(list(transfers))
         self.offload_sessions.append(session_id)
         return True
@@ -317,7 +317,7 @@ class TestMooncakePrefetch(CustomTestCase):
         )
         ready = TransferReady(SimpleNamespace(synchronize=synchronize))
         with patch.object(linker, "record_transfer_ready", return_value=ready):
-            return linker.prefetch([transfer])
+            return linker.prefetch("rid", [transfer])
 
     def test_all_layers_and_queued_cancellation_quiesce_before_reset(self):
         """Neither publication nor reset may overtake the final device write."""
@@ -547,12 +547,14 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend.lookup_futures = []
         backend.prefetch_futures = []
 
-        def submit_lookup(rid, transfers):
+        def submit_lookup(
+            rid, transfers, key=None, device_hit_len=None, peer_hint=None
+        ):
             future = Future()
             backend.lookup_futures.append(future)
             return future
 
-        def submit(transfers):
+        def submit(rid, transfers):
             future = Future()
             backend.prefetch_futures.append(future)
             return future
@@ -684,10 +686,11 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 leased = set()
                 reduced = []
 
-                def lookup(rid, transfers):
+                def lookup(rid, transfers, key=None, device_hit_len=None):
                     pages = len(
                         next(t for t in transfers if t.name == PoolName.KV).keys
                     )
+                    assert len(key) == device_hit_len + pages * cache.page_size
                     hits = [p for p in next(results) if p <= pages]
                     leased.update(hits[-1:])
                     return hits
@@ -724,6 +727,25 @@ class TestLinkerDevicePrefetch(CustomTestCase):
 
         assert self._match(cache, req).device_prefix_len == 6
 
+    def test_selected_prefetch_submits_for_the_request(self):
+        """A custom submitter needs the request ID to load and publish the prefix."""
+        cache, backend, req, _ = self._fixture()
+
+        def submit(rid, transfers):
+            future = Future()
+            future.set_result(rid == req.rid)
+            return future
+
+        backend.select_prefetch_path = lambda result, num_pages, prefetch_size, reduce: (
+            result[-1],
+            submit,
+        )
+
+        self._enqueue(cache, req)
+        cache.linker.check_prefetch_events()
+
+        assert self._match(cache, req).device_prefix_len == 6
+
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
             with self.subTest(mamba=mamba):
@@ -732,7 +754,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 for request in requests:
                     self._enqueue(cache, request)
                 transfers = [
-                    {t.name: t for t in submitted.args[0]}
+                    {t.name: t for t in submitted.args[1]}
                     for submitted in backend.prefetch.call_args_list
                 ]
                 if mamba:
@@ -923,7 +945,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             self._enqueue(cache, req)
             assert backend.prefetch_futures[-1].set_running_or_notify_cancel()
         first, second, third = backend.prefetch_futures
-        new_slots = backend.prefetch.call_args.args[0][0].device_indices.clone()
+        new_slots = backend.prefetch.call_args.args[1][0].device_indices.clone()
         anchor = old.last_node
         cache.linker.release_request(old.cache_request_handle)
         cache.linker.check_prefetch_events()
@@ -964,7 +986,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
     def test_prefetch_marks_restored_prefix_stored_and_skips_reoffload(self):
         cache, backend, req, allocator = self._fixture()
         offloaded = []
-        backend.offload = lambda transfers, session_id=None: (
+        backend.offload = lambda node_id, transfers, session_id=None: (
             offloaded.append(transfers) or True
         )
 
@@ -1029,7 +1051,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         """publish_inserted_kv must hold a tree lock until the packed all-reduce
         drains completion, and release the lock on error or reset."""
         cache, backend, _, allocator = self._fixture(async_lookup=True)
-        backend.offload = lambda transfers, session_id=None: False
+        backend.offload = lambda node_id, transfers, session_id=None: False
         backend.publishes_inserted_kv = True
         pub_futures: list[Future] = []
         fail_next = {"value": False}
@@ -1112,9 +1134,11 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 seen_hints = []
                 orig_submit = backend.submit_lookup
 
-                def record_submit(rid, transfers, peer_hint=None):
+                def record_submit(
+                    rid, transfers, key=None, device_hit_len=None, peer_hint=None
+                ):
                     seen_hints.append(peer_hint)
-                    return orig_submit(rid, transfers)
+                    return orig_submit(rid, transfers, key, device_hit_len, peer_hint)
 
                 backend.submit_lookup = record_submit
                 self._enqueue(cache, req, complete_lookup=False)
@@ -1192,7 +1216,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
 
     def test_impossible_load_preserves_resident_kv(self):
         cache, backend, req, allocator = self._fixture()
-        backend.offload = lambda transfers, session_id=None: False
+        backend.offload = lambda node_id, transfers, session_id=None: False
         cache.insert(
             InsertParams(key=RadixKey(array("q", [11, 12])), value=allocator.alloc(2))
         )
@@ -1224,7 +1248,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
 
         cache, backend, req, allocator = self._fixture(mamba=True)
-        backend.offload = lambda transfers, session_id=None: False
+        backend.offload = lambda node_id, transfers, session_id=None: False
         slots = allocator.state_slots
         guard = SlotGuard(lambda _: None)
         guard.attach(
@@ -1328,7 +1352,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         # Rank 0 has started writing when rank 1 fails to allocate.
         write = Future()
         write.set_running_or_notify_cancel()
-        backend.prefetch = lambda transfers: write
+        backend.prefetch = lambda rid, transfers: write
         if rank == 1:
             allocator.alloc = lambda count: None
         self._enqueue(cache, req)

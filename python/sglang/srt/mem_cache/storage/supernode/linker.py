@@ -45,7 +45,7 @@ _MAX_INFLIGHT_LOOKUPS = 32
 def _create_fallback_linkers(
     server_args,
     params,
-    components,
+    cache,
     specs: list[dict[str, Any]],
     forward_stream=None,
 ) -> tuple[tuple[UnifiedCacheLinker, ...], UnifiedCacheLinker | None]:
@@ -68,7 +68,7 @@ def _create_fallback_linkers(
             params,
             backend=backend,
             config={**raw_cfg, "load_mode": "prefetch"},
-            components=components,
+            cache=cache,
             forward_stream=forward_stream,
         )
         linkers.append(linker)
@@ -99,9 +99,7 @@ class SupernodeLinker(UnifiedCacheLinker):
     publishes_inserted_kv = True
     supports_peer_hint = True
 
-    def __init__(
-        self, server_args, params, components, extra_config, forward_stream=None
-    ):
+    def __init__(self, server_args, params, cache, extra_config, forward_stream=None):
         config = extra_config
         self.forward_stream = forward_stream
         self.page_size = params.page_size
@@ -113,7 +111,7 @@ class SupernodeLinker(UnifiedCacheLinker):
         self.peer_tier: PeerTier | None = create_peer_tier(
             server_args,
             params,
-            components=components,
+            components=set(cache.components),
             config=config,
             record_transfer_ready=self.record_transfer_ready,
             forward_stream=forward_stream,
@@ -122,7 +120,7 @@ class SupernodeLinker(UnifiedCacheLinker):
         self.fallback_linkers, self.offload_linker = _create_fallback_linkers(
             server_args,
             params,
-            components=components,
+            cache=cache,
             specs=fallback_specs,
             forward_stream=forward_stream,
         )
@@ -160,6 +158,8 @@ class SupernodeLinker(UnifiedCacheLinker):
         self,
         rid: str,
         transfers: list[PoolTransfer],
+        key=None,
+        device_hit_len: int | None = None,
         peer_hint: str | None = None,
     ) -> Future[PrefetchLookupResult] | None:
         if not self.enabled or not self.source_count:
@@ -296,6 +296,7 @@ class SupernodeLinker(UnifiedCacheLinker):
 
     def _prefetch(
         self,
+        rid: str,
         transfers: list[PoolTransfer],
         peer_index: int | None,
         peer_pages: int,
@@ -310,7 +311,7 @@ class SupernodeLinker(UnifiedCacheLinker):
             type(suffix_linker).__name__ if suffix_linker is not None else None,
         )
         if peer_index is None:
-            return suffix_linker.prefetch(transfers)
+            return suffix_linker.prefetch(rid, transfers)
 
         if suffix_linker is None:
             peer_transfers = transfers
@@ -328,13 +329,13 @@ class SupernodeLinker(UnifiedCacheLinker):
         retry_peer = None
         if retry_linker is not None:
             retry_peer = partial(
-                _submit_storage, retry_linker.prefetch_direct, peer_transfers
+                _submit_storage, retry_linker.prefetch_direct, rid, peer_transfers
             )
 
         if suffix_linker is None:
             return _join_transfers(peer_future, retry_peer=retry_peer)
 
-        suffix_future = _submit_storage(suffix_linker.prefetch, suffix_transfers)
+        suffix_future = _submit_storage(suffix_linker.prefetch, rid, suffix_transfers)
         return _join_transfers(peer_future, suffix_future, retry_peer=retry_peer)
 
     def _split_transfers(
@@ -373,9 +374,9 @@ class SupernodeLinker(UnifiedCacheLinker):
             return None
         return self.peer_tier.publish_inserted_kv(transfers)
 
-    def offload(self, transfers, session_id=None) -> bool:
+    def offload(self, node_id, transfers, session_id=None) -> bool:
         return self.offload_linker is not None and self.offload_linker.offload(
-            transfers, session_id=session_id
+            node_id, transfers, session_id=session_id
         )
 
     def num_completed_offloads(self) -> int:
@@ -388,7 +389,7 @@ class SupernodeLinker(UnifiedCacheLinker):
     def pop_completed_offload(self) -> bool:
         return self.offload_linker.pop_completed_offload()
 
-    def lookup(self, rid, transfers):
+    def lookup(self, rid, transfers, key=None, device_hit_len=None):
         return []
 
     def load(self, rid, transfers):
@@ -422,10 +423,10 @@ class SupernodeLinker(UnifiedCacheLinker):
 
 
 def _submit_storage(
-    submit: PrefetchSubmitFn, transfers: list[PoolTransfer]
+    submit: PrefetchSubmitFn, rid: str, transfers: list[PoolTransfer]
 ) -> Future[bool] | None:
     try:
-        return submit(transfers)
+        return submit(rid, transfers)
     except Exception:
         logger.warning("Supernode storage prefetch submission failed", exc_info=True)
         return None

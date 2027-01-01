@@ -253,7 +253,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         self.assertEqual(cache.mamba_evictable_size(include_pinned=False), 5)
 
         class DefaultLinker(UnifiedCacheLinker):
-            def lookup(self, rid, transfers):
+            def lookup(self, rid, transfers, key=None, device_hit_len=None):
                 return []
 
             def load(self, rid, transfers):
@@ -268,7 +268,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
             def cancel_queued_load(self, rid):
                 return False
 
-            def offload(self, transfers, session_id=None):
+            def offload(self, node_id, transfers, session_id=None):
                 return False
 
             def num_completed_offloads(self):
