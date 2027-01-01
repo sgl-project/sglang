@@ -187,7 +187,10 @@ async def async_request_image_sglang(
         if extra_params.pop("profile", None):
             data.add_field("profile", "true")
         for key, value in extra_params.items():
-            data.add_field(key, str(value))
+            data.add_field(
+                key,
+                json.dumps(value) if isinstance(value, (dict, list)) else str(value),
+            )
 
         # Add image file(s)
         for idx, img_path in enumerate(input.image_paths):
@@ -956,8 +959,8 @@ if __name__ == "__main__":
         default=None,
         help="JSON object merged over each JSON request body, for contract "
         'fields the generic payload omits (e.g. \'{"task": "t2va"}\' for '
-        "MiniMax-H3). Multipart image requests forward it as an extra_body "
-        "form field instead, which the server may not unpack.",
+        "MiniMax-H3). Multipart image requests send individual form fields "
+        "and JSON-encode dictionaries and lists.",
     )
     parser.add_argument(
         "--num-inference-steps",
