@@ -13,7 +13,7 @@ from typing import Collection, Optional, Sequence
 import torch
 
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
-    SPARSE_PREFILL_TOPK_ALIGNMENT,
+    combined_topk_width,
 )
 from sglang.kernels.ops.kvcache.dsv4_bf16_kv_gather import (
     HEAD_DIM,
@@ -22,39 +22,6 @@ from sglang.kernels.ops.kvcache.dsv4_bf16_kv_gather import (
 from sglang.srt.utils import ceil_align, ceil_div
 
 _INT32_BYTES = 4
-
-
-def bf16_decode_index_width(*, swa_width: int, extra_width: int) -> int:
-    """Per-query workspace width: the ``topk`` of ``flash_mla_sparse_fwd``."""
-    return ceil_align(swa_width + extra_width, SPARSE_PREFILL_TOPK_ALIGNMENT)
-
-
-def bf16_decode_max_index_width(
-    *,
-    swa_window: int,
-    index_align: int,
-    index_topk: int,
-    has_c4: bool,
-    has_c128: bool,
-    max_kv_len: int,
-    page_size: int,
-) -> int:
-    """The widest decode workspace row at ``max_kv_len``.
-
-    Mirrors the decode metadata widths: SWA (BuildCausalSwaPageIndices), c4
-    (init_flashmla_related) and c128 (init_compression_metadata); a wider row
-    only costs extra gather calls.
-    """
-    extra_width = 0
-    if has_c4:
-        extra_width = ceil_align(index_topk, index_align)
-    if has_c128:
-        num_pages = ceil_div(max_kv_len, page_size)
-        c128_width = ceil_align(num_pages * (page_size // 128), index_align)
-        extra_width = max(extra_width, c128_width)
-    return bf16_decode_index_width(
-        swa_width=ceil_align(swa_window, index_align), extra_width=extra_width
-    )
 
 
 def bf16_decode_workspace_shape(
@@ -78,14 +45,13 @@ def bf16_decode_workspace_shape(
     max_num_queries = num_req_slots
     if decode_graph_bs:
         max_num_queries = min(max_num_queries, max(decode_graph_bs))
-    max_index_width = bf16_decode_max_index_width(
-        swa_window=swa_window,
-        index_align=index_align,
-        index_topk=index_topk,
-        has_c4=4 in stage_ratios,
-        has_c128=128 in stage_ratios,
-        max_kv_len=max_kv_len,
-        page_size=page_size,
+    extra_width = ceil_align(index_topk, index_align) if 4 in stage_ratios else 0
+    if 128 in stage_ratios:
+        num_pages = ceil_div(max_kv_len, page_size)
+        c128_width = ceil_align(num_pages * (page_size // 128), index_align)
+        extra_width = max(extra_width, c128_width)
+    max_index_width = combined_topk_width(
+        extra_width, ceil_align(swa_window, index_align)
     )
     return max_num_queries, max_index_width
 
@@ -192,9 +158,7 @@ def bf16_sparse_decode(
     if num_queries == 0:
         return q.new_empty((0, q.shape[1], head_dim_v))
     extra_width = 0 if extra_indices is None else extra_indices.shape[1]
-    index_width = bf16_decode_index_width(
-        swa_width=swa_indices.shape[1], extra_width=extra_width
-    )
+    index_width = combined_topk_width(extra_width, swa_indices.shape[1])
     chunk = workspace.queries_per_call(num_queries=num_queries, index_width=index_width)
     if chunk == num_queries:
         return _gather_and_attend(

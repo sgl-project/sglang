@@ -19,7 +19,6 @@ from sglang.kernels.ops.kvcache.dsv4_bf16_kv_gather import (
 )
 from sglang.srt.layers.attention.dsv4.bf16_decode import (
     BF16DecodeWorkspace,
-    bf16_decode_index_width,
     bf16_sparse_decode,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -270,7 +269,7 @@ class TestBF16KVCache(CustomTestCase):
         workspace = BF16DecodeWorkspace(
             device=torch.device("cuda"),
             max_num_queries=4,
-            max_index_width=bf16_decode_index_width(**widths),
+            max_index_width=640,
             num_req_slots=num_queries,
         )
         fixed = dict(

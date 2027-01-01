@@ -27,6 +27,7 @@ from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     run_post_process_pass,
 )
+from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
 from sglang.srt.configs.model_config import serves_dsv4_bf16_cache
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -42,8 +43,6 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
-
-_DSV4_ARCHS = ("DeepseekV4ForCausalLM", "NexN3ForCausalLM")
 
 
 def _is_npu_arch35() -> bool:
@@ -350,7 +349,7 @@ def validate_deepseek_v4_bf16_cache(server_args: ServerArgs) -> None:
     if cfg.kv_cache_dtype == "bfloat16" and get_platform().is_cuda:
         hf_config = model_config_of(server_args).hf_config
         # Other architectures, NPU and HIP unified_kv keep their own BF16 pools.
-        if hf_config.architectures[0] in _DSV4_ARCHS:
+        if hf_config.architectures[0] in DSV4_TARGET_ARCHS:
             _validate_bf16_main_kv(cfg, hf_config)
     if cfg.enable_bf16_indexer:
         _validate_bf16_indexer(cfg, model_config_of(server_args).hf_config)

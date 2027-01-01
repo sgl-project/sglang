@@ -1,10 +1,8 @@
 """Translate NexN3 checkpoint configs to the DeepSeek-V4 runtime's flat schema."""
 
-import math
 from typing import Any
 
-from transformers import DeepseekV3Config
-
+from sglang.srt.configs.deepseek_v41 import _DeepseekV4ConfigAlias
 from sglang.srt.configs.draft_model_config import register_draft_model_config
 
 _NEX_N3_ARCHITECTURE = "NexN3ForCausalLM"
@@ -145,21 +143,17 @@ def _check_rotary_factors(*, settings: dict, rope_dim: int, head_dim: int) -> No
             )
 
 
-def _yarn_mscale(*, factor: float, mscale: float) -> float:
-    return 1.0 if factor <= 1 else 0.1 * mscale * math.log(factor) + 1.0
-
-
 def _yarn_attention_factor(*, compress: dict, factor: float) -> float:
+    from sglang.srt.configs.model_config import yarn_get_mscale
+
     # transformers 5.19.0 _compute_yarn_parameters: an explicit attention_factor,
     # else a truthy mscale pair, else factor alone.
     if compress.get("attention_factor") is not None:
         return compress["attention_factor"]
     mscale, mscale_all_dim = compress.get("mscale"), compress.get("mscale_all_dim")
     if mscale and mscale_all_dim:
-        return _yarn_mscale(factor=factor, mscale=mscale) / _yarn_mscale(
-            factor=factor, mscale=mscale_all_dim
-        )
-    return _yarn_mscale(factor=factor, mscale=1)
+        return yarn_get_mscale(factor, mscale) / yarn_get_mscale(factor, mscale_all_dim)
+    return yarn_get_mscale(factor)
 
 
 def _check_compress_attention_factor(*, settings: dict, factor: float) -> None:
@@ -298,26 +292,8 @@ def normalize_nex_n3_config(values: dict) -> dict:
     return values
 
 
-class NexN3Config(DeepseekV3Config):
+class NexN3Config(_DeepseekV4ConfigAlias):
     model_type = "nex_n3"
-    # The DeepSeek-V4 runtime defaults, as hf_transformers' _DeepseekV4ConfigAlias
-    # declares them; NexN3 checkpoints omit these keys.
-    hc_pre_from_prev_sublayer = False
-    # V4 normalizes each attention query head (weightless rmsnorm) before RoPE.
-    q_head_norm = True
-    kv_source_layer_ids = ()
-    index_source_layer_ids = ()
-    candidate_source_layer_id = -1
-    candidate_topk_blocks = 0
-    candidate_block_size = 0
-    engram_layer_ids = ()
-    engram_num_embeddings = ()
-    engram_max_ngram_size = 1
-    engram_vocab_size = 0
-    engram_n_heads = 0
-    engram_head_dim = 0
-    engram_pad_token_id = 2
-    engram_compressed_vocab_size = 0
     hc_residual_mode = "identity"
     # The first n_dense_layers decoder layers run a dense FFN instead of a MoE.
     n_dense_layers = 0

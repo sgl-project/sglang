@@ -78,15 +78,6 @@ def dsv4_main_kv_is_bf16(*, kv_cache_dtype: torch.dtype, hf_config) -> bool:
     )
 
 
-def dsv4_indexer_is_bf16() -> bool:
-    """Whether the c4 indexer K pool stores plain BF16 rows.
-
-    Selected by ``--enable-bf16-indexer``, independently of the main-KV dtype;
-    startup validation limits it to NexN3 on CUDA.
-    """
-    return get_exec().kernel.enable_bf16_indexer
-
-
 def get_dsv4_indexer_bytes_per_token(
     index_head_dim: int, use_fp4_indexer: bool, *, use_bf16_indexer: bool = False
 ) -> int:
@@ -697,7 +688,11 @@ class DeepSeekV4IndexerPool(KVCache):
         # [num_pages, page_size * index_head_dim] bf16 with no scales and no
         # page padding, so slot loc is row loc of view(-1, index_head_dim).
         if use_bf16_indexer is None:
-            use_bf16_indexer = dsv4_indexer_is_bf16()
+            use_bf16_indexer = (
+                _is_cuda
+                and not use_fp4_indexer
+                and get_exec().kernel.enable_bf16_indexer
+            )
         self.use_bf16_indexer = use_bf16_indexer
         if self.use_bf16_indexer and self.use_fp4_indexer:
             raise ValueError(

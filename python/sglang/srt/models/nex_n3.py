@@ -40,6 +40,7 @@ from sglang.srt.models.deepseek_v4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
+    make_hc_mixing_params,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -127,20 +128,8 @@ class NexN3DecoderLayer(DeepseekV4DecoderLayer):
     def _make_hc_mixing_params(
         self, *, hc_mult: int, hidden_size: int
     ) -> Tuple[nn.Parameter, ...]:
-        if not _is_identity_residual(self.config):
-            return super()._make_hc_mixing_params(
-                hc_mult=hc_mult, hidden_size=hidden_size
-            )
-        # Same order as make_hc_mixing_params: fn, fn, base, base, scale, scale;
-        # identity checkpoints carry only the [pre; post] rows and no comb scale.
-        rows, hc_dim = 2 * hc_mult, hc_mult * hidden_size
-        return (
-            nn.Parameter(torch.empty(rows, hc_dim, dtype=torch.float32)),
-            nn.Parameter(torch.empty(rows, hc_dim, dtype=torch.float32)),
-            nn.Parameter(torch.empty(rows, dtype=torch.float32)),
-            nn.Parameter(torch.empty(rows, dtype=torch.float32)),
-            nn.Parameter(torch.empty(2, dtype=torch.float32)),
-            nn.Parameter(torch.empty(2, dtype=torch.float32)),
+        return make_hc_mixing_params(
+            hc_mult, hidden_size, identity=_is_identity_residual(self.config)
         )
 
     def hc_pre(
@@ -188,7 +177,6 @@ class NexN3DecoderLayer(DeepseekV4DecoderLayer):
             output=x,
             residual=residual,
             post=post,
-            batch_invariant=is_batch_invariant_mode_enabled(),
             # The released NexN3 iHC rounds the gate and gate * output to BF16.
             round_gated_output=True,
         )

@@ -3481,32 +3481,16 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
 
 class TestNexN3ModelOverrides(CustomTestCase):
     def _run_overrides(self, *, bundled_dspark=False, **overrides):
-        args = dict(
+        args = ServerArgs(
+            model_path="dummy",
             device="cuda",
-            tp_size=8,
-            attn_dp_size=1,
-            attn_cp_size=1,
-            dcp_size=1,
-            enable_prefill_cp=False,
-            enable_hisparse=False,
-            enable_two_batch_overlap=False,
-            enable_single_batch_overlap=False,
-            moe_a2a_backend="none",
-            moe_dense_tp_size=None,
-            enable_waterfill=False,
-            speculative_algorithm=None,
-            speculative_draft_model_path=None,
+            **{"tp_size": 8, "moe_a2a_backend": "none", **overrides},
         )
-        args = SimpleNamespace(**{**args, **overrides})
         text_config = SimpleNamespace(
             n_dense_layers=3, dspark_block_size=8 if bundled_dspark else None
         )
-        model_cfg = SimpleNamespace(hf_text_config=text_config)
-        platform = SimpleNamespace(is_hip=False)
-        with (
-            patch.object(nex_n3_module, "model_config_of", return_value=model_cfg),
-            patch.object(nex_n3_module, "get_platform", return_value=platform),
-        ):
+        args._model_config = SimpleNamespace(hf_text_config=text_config)
+        with override_platform(is_cuda=True, is_hip=False):
             return nex_n3_module._nex_n3_overrides(args, text_config)
 
     def test_dense_ffn_is_replicated_only_at_attention_tp_1(self):
@@ -3542,32 +3526,19 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
     writes or ships the FP8 rows must be refused at startup."""
 
     def _validate(self, *, arch="NexN3ForCausalLM", **overrides):
-        args = dict(
-            model_path="/models/nex-n3",
-            kv_cache_dtype="fp8_e4m3",
-            enable_bf16_indexer=False,
-            enable_deepseek_v4_fp4_indexer=False,
+        replay = overrides.pop("_resolved_overrides", [])
+        args = ServerArgs(
+            model_path=overrides.pop("model_path", "/models/nex-n3"),
+            device="cuda",
+            kv_cache_dtype=overrides.pop("kv_cache_dtype", "fp8_e4m3"),
             dsv4_attn_backend="flashmla",
-            dsv4_prefill_backend="auto",
-            enable_two_batch_overlap=False,
-            speculative_algorithm=None,
-            disaggregation_mode="null",
-            enable_hierarchical_cache=False,
-            enable_lmcache=False,
-            enable_hisparse=False,
-            enable_prefill_cp=False,
-            attn_cp_size=1,
-            dcp_size=1,
-            enable_encoder_swa_bounded_replay=False,
-            enable_decoder_swa_bounded_replay=False,
+            **overrides,
         )
-        args = SimpleNamespace(**{**args, **overrides})
-        model_cfg = SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch]))
-        platform = SimpleNamespace(is_cuda=True, is_sm120=False)
-        with (
-            patch.object(deepseek_v4_hook, "model_config_of", return_value=model_cfg),
-            patch.object(deepseek_v4_hook, "get_platform", return_value=platform),
-        ):
+        args._resolved_overrides = replay
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[arch])
+        )
+        with override_platform(is_cuda=True, is_sm120=False):
             deepseek_v4_hook.validate_deepseek_v4_bf16_cache(args)
 
     def test_bf16_rows_are_served_for_nex_n3_only(self):

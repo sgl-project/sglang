@@ -667,19 +667,20 @@ def _fused_rmsnorm_fp8_quant(hidden_states, weight, eps, e8m0: bool = False):
 
 
 def make_hc_mixing_params(
-    hc_mult: int, hidden_size: int
+    hc_mult: int, hidden_size: int, *, identity: bool = False
 ) -> Tuple[
     nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter, nn.Parameter
 ]:
-    mix_hc = (2 + hc_mult) * hc_mult
+    mix_hc = 2 * hc_mult if identity else (2 + hc_mult) * hc_mult
+    scales = 2 if identity else 3
     hc_dim = hc_mult * hidden_size
     return (
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
         nn.Parameter(torch.empty(mix_hc, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
-        nn.Parameter(torch.empty(3, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scales, dtype=torch.float32)),
+        nn.Parameter(torch.empty(scales, dtype=torch.float32)),
     )
 
 
@@ -3655,10 +3656,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             mlp.experts.fp8_activations = config.model_type == "deepseek_v41"
         return mlp
 
-    def _make_hc_mixing_params(
-        self, *, hc_mult: int, hidden_size: int
-    ) -> Tuple[nn.Parameter, ...]:
-        return make_hc_mixing_params(hc_mult, hidden_size)
+    _make_hc_mixing_params = staticmethod(make_hc_mixing_params)
 
     def _init_hyper_connections(self) -> None:
         """(Re)bind the two hyper-connections to the current mixing weights."""

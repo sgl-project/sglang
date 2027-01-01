@@ -8,9 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from sglang.srt.configs.deepseek_v41 import _DeepseekV4ConfigAlias
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.configs.nex_n3 import NexN3Config
-from sglang.srt.hf_transformers.common import _DeepseekV4ConfigAlias, get_rope_config
+from sglang.srt.hf_transformers.common import get_rope_config
 from sglang.srt.hf_transformers.config import get_config
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -113,17 +114,6 @@ class TestNexN3Config(CustomTestCase):
                     model_override_args={"rope_theta": 20000.0},
                 )
                 self.assertEqual(get_rope_config(config)[0], 20000.0)
-
-    def test_declares_every_v4_runtime_default(self):
-        """NexN3Config stands alone on DeepseekV3Config, so a runtime default the V4
-        config alias gains upstream must be declared here as well, or NexN3
-        checkpoints, which omit the key, fail on the missing attribute."""
-        v4_defaults = {
-            key
-            for key in vars(_DeepseekV4ConfigAlias)
-            if not key.startswith("__") and key != "model_type"
-        }
-        self.assertEqual(v4_defaults - set(vars(NexN3Config)), set())
 
     def test_rejects_settings_the_runtime_ignores(self):
         for key, value in (

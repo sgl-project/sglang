@@ -32,6 +32,7 @@ from sglang.srt.configs.bailing_hybrid import (
     BailingHybridConfig,
     is_bailing_multi_gate_enabled,
 )
+from sglang.srt.configs.deepseek_v41 import DSV4_TARGET_ARCHS
 from sglang.srt.configs.draft_model_config import configure_draft_model
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
@@ -558,13 +559,15 @@ def is_qwen3_5_mtp_draft(config) -> bool:
     )
 
 
+DSV4_ARCHS = (
+    *DSV4_TARGET_ARCHS,
+    "DeepseekV4ForCausalLMNextN",
+    "DeepseekV4ForCausalLMDSpark",
+)
+
+
 def is_deepseek_v4(config) -> bool:
-    return _hf_arch(config) in (
-        "DeepseekV4ForCausalLM",
-        "DeepseekV4ForCausalLMNextN",
-        "DeepseekV4ForCausalLMDSpark",
-        "NexN3ForCausalLM",
-    )
+    return _hf_arch(config) in DSV4_ARCHS
 
 
 def serves_dsv4_bf16_cache(config) -> bool:
@@ -2962,10 +2965,7 @@ multimodal_model_archs = [
 ]
 
 piecewise_cuda_graph_disabled_model_archs = [
-    "DeepseekV4ForCausalLM",
-    "DeepseekV4ForCausalLMNextN",
-    "DeepseekV4ForCausalLMDSpark",
-    "NexN3ForCausalLM",
+    *DSV4_ARCHS,
     "Ernie5_5_MoeForCausalLM",
     "Ernie5_5_MoeForCausalLMNextN",
     "Ernie5_5_MoeForCausalLMDSpark",
@@ -3214,10 +3214,7 @@ def _is_listed_hybrid_swa_model(
         "BeamForTokenClassification",
         "Llama4ForConditionalGeneration",
         "ErgoForCausalLM",
-        "DeepseekV4ForCausalLM",
-        "DeepseekV4ForCausalLMNextN",
-        "DeepseekV4ForCausalLMDSpark",
-        "NexN3ForCausalLM",
+        *DSV4_ARCHS,
         *SWA_SINK_ARCHS,
         *MIMO_V2_MODEL_ARCHS,
         "MiMoV2MTP",

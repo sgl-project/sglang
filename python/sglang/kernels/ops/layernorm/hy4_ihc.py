@@ -528,7 +528,6 @@ def fused_hy4_ihc_post(
     residual: torch.Tensor,
     post: torch.Tensor,
     *,
-    batch_invariant: bool = False,
     round_gated_output: bool = False,
 ) -> torch.Tensor:
     """round_gated_output rounds the post gate, then gate * output, to the output
@@ -551,7 +550,7 @@ def fused_hy4_ihc_post(
     # hpc.fuse_ihc_post rounds the sum alone and picks its own tiling.
     hpc_op = (
         None
-        if batch_invariant or round_gated_output
+        if round_gated_output
         else _selected_hpc_ihc_op("fuse_ihc_post", hc_mult, hidden_size, T)
     )
     if hpc_op is not None:

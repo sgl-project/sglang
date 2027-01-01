@@ -37,24 +37,19 @@ def _validate_features(cfg: Any, *, n_dense_layers: int, hf_text_config: Any) ->
         cfg.speculative_algorithm is not None
         and cfg.speculative_draft_model_path is None
     ):
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            checkpoint_bundles_dspark_draft,
+        )
+
         algo = str(cfg.speculative_algorithm).upper()
         if algo in ("EAGLE", "NEXTN") or (
-            algo == "DSPARK" and not _bundles_dspark_draft(hf_text_config)
+            algo == "DSPARK" and not checkpoint_bundles_dspark_draft(hf_text_config)
         ):
             raise ValueError(
                 "This NexN3 checkpoint bundles no NextN or DSpark draft layers. "
                 "Provide an explicit --speculative-draft-model-path or disable "
                 "speculative decoding."
             )
-
-
-def _bundles_dspark_draft(hf_text_config: Any) -> bool:
-    # The DSpark hook serves a bundled head from the target checkpoint itself.
-    from sglang.srt.speculative.dspark_components.dspark_config import (
-        checkpoint_bundles_dspark_draft,
-    )
-
-    return checkpoint_bundles_dspark_draft(hf_text_config)
 
 
 def _resolve_dense_ffn_tp_size(cfg: Any, *, n_dense_layers: int) -> int | None:

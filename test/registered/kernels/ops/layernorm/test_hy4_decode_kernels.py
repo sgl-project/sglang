@@ -252,15 +252,8 @@ class TestHy4DecodeKernels(CustomTestCase):
             alone = hy4_ihc.fused_hy4_ihc_pre(
                 x[:3], hc_fn, hc_scale, hc_base, 2.0, 1e-6, 1e-6, batch_invariant=True
             )
-            post_batch = hy4_ihc.fused_hy4_ihc_post(
-                batch[0], x, batch[1], batch_invariant=True
-            )
-            post_alone = hy4_ihc.fused_hy4_ihc_post(
-                alone[0], x[:3], alone[1], batch_invariant=True
-            )
         for in_batch, single in zip(batch, alone):
             self.assertTrue(torch.equal(in_batch[:3], single))
-        self.assertTrue(torch.equal(post_batch[:3], post_alone))
 
     def test_round_gated_output_rounds_before_the_residual_add(self):
         """round_gated_output rounds the post gate, then gate * output, to BF16
