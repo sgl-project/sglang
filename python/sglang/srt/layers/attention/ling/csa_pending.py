@@ -23,7 +23,9 @@ def ling_csa_pending_bytes(
     # Each layer has two counters and a generation. Verify adds a separate generation.
     per_layer = config.compress_ratio * projection + anchor + 24
     if verify_window:
+        groups = (verify_window + config.compress_ratio - 1) // config.compress_ratio
         per_layer += verify_window * (projection + anchor) + 8
+        per_layer += groups * config.index_head_dim * 2
     return num_req_slots * (num_layers * per_layer + 8)
 
 

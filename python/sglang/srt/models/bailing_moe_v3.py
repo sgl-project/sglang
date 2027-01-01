@@ -69,7 +69,11 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
+from sglang.srt.layers.moe.topk import (
+    TopK,
+    TopKOutputFormat,
+    is_routed_scaling_factor_fused_in_topk,
+)
 from sglang.srt.layers.moe.utils import (
     current_shared_experts,
     get_num_fused_shared_experts,
@@ -1167,7 +1171,6 @@ class BailingMoE(nn.Module):
         # distribution recording need all rows locally.
         tp8_row_split = (
             self.tp_size == 8
-            and envs.SGLANG_ENABLE_LING_MOE_ROUTER_ROW_SPLIT.get()
             and _is_cuda
             and current_arch().is_sm(9, 0)
             and self.num_fused_shared_experts in (0, 1)
@@ -1196,7 +1199,18 @@ class BailingMoE(nn.Module):
             and get_parallel().moe_dp_size == 1
             and not self._enable_a2a_moe
             and not self.multi_gate
-            and self.experts.runner_backend.is_triton()
+            and (
+                self.experts.runner_backend.is_triton()
+                or (
+                    tp8_row_split
+                    and (
+                        self.experts.runner_backend.is_humming()
+                        or self.experts.runner_backend.is_flashinfer_mxfp4()
+                    )
+                    and self.topk.topk_config.output_format == TopKOutputFormat.STANDARD
+                    and not self.topk.topk_config.fused_gate_packed_ids
+                )
+            )
             and self.top_k == 8
             and self.gate.weight.shape == (512, 4096)
             and self.gate.weight.dtype == torch.float32
@@ -2308,18 +2322,91 @@ class BailingMoELinearModel(nn.Module):
         self.layers_to_capture: Optional[List[int]] = None
         self.capture_aux_hidden_states = False
         self._init_verify_router = (
-            envs.SGLANG_ENABLE_LING_VERIFY_ROUTER_COLUMN_SPLIT.get()
+            _is_cuda
+            and self.num_layers == 72
+            and get_parallel().tp_size == 8
+            and get_parallel().pp_size == 1
+            and current_arch().is_sm(9, 0)
+            and resolve_ling_sparse_config(self.config) is not None
         )
-        self._enable_prefill_norm = envs.SGLANG_ENABLE_LING_PREFILL_NVLS_NORM.get()
-        self._prefill_norm = None
-        if self._enable_prefill_norm:
-            chunk = get_schedule().chunked_prefill_size or 0
-            self._prefill_norm_rows = min(20480, max(4096, chunk))
+        self._prefill_norm = (
+            self._create_prefill_norm()
+            if envs.SGLANG_ENABLE_LING_PREFILL_NVLS_NORM.get()
+            else None
+        )
+        self._enable_prefill_norm = self._prefill_norm is not None
+
+    def _configure_verify_router(self, hidden_states, batch):
+        from sglang.srt.layers.moe.ling_verify_router import configure_verify_router
+
+        layers = [layer.mlp for layer in self.layers if type(layer.mlp) is BailingMoE]
+        if len(layers) != 68 or any(
+            m.multi_gate
+            or m._enable_a2a_moe
+            or type(m.gate) is not BailingMoEGate
+            or m.gate.weight.shape != (512, 4096)
+            or m.gate.weight.dtype != torch.float32
+            or not m.gate.weight.is_contiguous()
+            or m.gate._forward_hooks
+            or m.gate._forward_pre_hooks
+            or "forward" in vars(m.gate)
+            for m in layers
+        ):
+            return
+        configure_verify_router(layers, hidden_states, batch)
+
+    def _create_prefill_norm(self):
+        from sglang.srt.layers.communication.ling_prefill_norm import LingPrefillNorm
+
+        p = get_parallel()
+        runtime = get_exec()
+        if (
+            self.num_layers != 72
+            or resolve_ling_sparse_config(self.config) is None
+            or not _is_cuda
+            or not current_arch().is_sm(9, 0)
+            or p.nnodes != 1
+            or p.tp_size != 8
+            or p.pp_size != 1
+            or p.moe_ep_size != 1
+            or p.moe_tp_size != 8
+            or p.attn_tp_size != 8
+            or p.attn_cp_size != 1
+            or p.dwdp_size != 1
+            or p.dcp_enabled
+            or is_dp_attention_enabled()
+            or is_dense_ffn_fully_dp()
+            or is_tbo_enabled()
+            or not p.tp_group.ranks == p.attn_tp_group.ranks == p.moe_tp_group.ranks
+            or not get_moe_a2a_backend().is_none()
+            or runtime.moe.moe_runner_backend
+            not in ("auto", "triton", "humming", "flashinfer_mxfp4")
+            or runtime.moe.enable_fused_moe_sum_all_reduce
+            or runtime.comm.enable_quant_communications
+            or runtime.deterministic.enable_deterministic_inference
+            or any(
+                layer.is_layer_sparse != (i >= 4)
+                or (
+                    layer.is_layer_sparse
+                    and (
+                        not isinstance(layer.mlp, BailingMoE)
+                        or layer.attn_boundary.declaration.row_transport is not None
+                        or layer.ffn_boundary.declaration.row_transport is not None
+                        or layer.input_layernorm.weight.dtype != torch.bfloat16
+                        or layer.post_attention_layernorm.weight.dtype != torch.bfloat16
+                    )
+                )
+                for i, layer in enumerate(self.layers)
+            )
+        ):
+            return None
+        chunk = get_schedule().chunked_prefill_size or 0
+        return LingPrefillNorm.create(p.tp_group, max_rows=min(20480, max(4096, chunk)))
 
     def _get_prefill_norm(self, x, batch):
         if (
             batch.forward_mode != ForwardMode.EXTEND
-            or not 4096 <= x.shape[0] <= self._prefill_norm_rows
+            or not 4096 <= x.shape[0] <= self._prefill_norm.max_rows
             or x.dtype != torch.bfloat16
             or x.shape[1] != 4096
             or not x.is_cuda
@@ -2332,67 +2419,8 @@ class BailingMoELinearModel(nn.Module):
         ):
             return None
 
-        from sglang.srt.layers.ling_prefill_norm import LingPrefillNorm, PrefillResidual
+        from sglang.srt.layers.communication.ling_prefill_norm import PrefillResidual
 
-        if self._prefill_norm is None:
-            p = get_parallel()
-            runtime = get_exec()
-            if (
-                self.num_layers != 72
-                or resolve_ling_sparse_config(self.config) is None
-                or torch.cuda.get_device_capability(x.device) != (9, 0)
-                or p.nnodes != 1
-                or p.tp_size != 8
-                or p.pp_size != 1
-                or p.moe_ep_size != 1
-                or p.moe_tp_size != 8
-                or p.attn_tp_size != 8
-                or p.attn_cp_size != 1
-                or p.dwdp_size != 1
-                or p.dcp_enabled
-                or is_dp_attention_enabled()
-                or is_dense_ffn_fully_dp()
-                or is_tbo_enabled()
-                or not p.tp_group.ranks == p.attn_tp_group.ranks == p.moe_tp_group.ranks
-                or not get_moe_a2a_backend().is_none()
-                or runtime.moe.moe_runner_backend not in ("auto", "triton")
-                or runtime.moe.enable_fused_moe_sum_all_reduce
-                or runtime.comm.enable_quant_communications
-                or runtime.deterministic.enable_deterministic_inference
-                or any(
-                    layer.is_layer_sparse != (i >= 4)
-                    or (
-                        layer.is_layer_sparse
-                        and (
-                            not isinstance(layer.mlp, BailingMoE)
-                            or layer.attn_boundary.uses_row_transport(batch)
-                            or layer.ffn_boundary.uses_row_transport(batch)
-                            or layer.input_layernorm.weight.dtype != torch.bfloat16
-                            or layer.post_attention_layernorm.weight.dtype
-                            != torch.bfloat16
-                        )
-                    )
-                    for i, layer in enumerate(self.layers)
-                )
-            ):
-                self._enable_prefill_norm = False
-                logger.warning("Ling NVLS norm disabled for unsupported layout")
-                return None
-            workspace = LingPrefillNorm(
-                p.tp_group.device_group,
-                p.tp_rank,
-                x.device,
-                max_rows=self._prefill_norm_rows,
-            )
-            if not workspace.available:
-                self._enable_prefill_norm = False
-                logger.warning("Ling NVLS norm requires multicast on all TP ranks")
-                return None
-            self._prefill_norm = workspace
-            logger.info(
-                "Ling prefill NVLS norm enabled on SM90 TP8, max_rows=%d",
-                self._prefill_norm_rows,
-            )
         return PrefillResidual(self._prefill_norm)
 
     @property
@@ -2419,11 +2447,17 @@ class BailingMoELinearModel(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        if self._init_verify_router and forward_batch.forward_mode.is_target_verify():
-            from sglang.srt.layers.moe.ling_verify_router import configure_verify_router
-
+        if (
+            self._init_verify_router
+            and forward_batch.forward_mode.is_target_verify()
+            and hidden_states.shape[0] in (240, 252)
+            and not forward_batch.can_run_tbo
+            and not is_tbo_enabled()
+            and not get_is_capture_mode()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             self._init_verify_router = False
-            configure_verify_router(self, hidden_states, forward_batch)
+            self._configure_verify_router(hidden_states, forward_batch)
         prefill_norm = (
             self._get_prefill_norm(hidden_states, forward_batch)
             if self._enable_prefill_norm

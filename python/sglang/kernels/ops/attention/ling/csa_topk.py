@@ -2,17 +2,7 @@
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
-
-
-@cache_once
-def _module():
-    return load_jit(
-        "ling_csa_topk",
-        cuda_files=["attention/ling_csa_topk.cuh"],
-        cuda_wrappers=[("select", "ling_csa::select")],
-        extra_cuda_cflags=["-DSGL_TOPK_MODE=1"],
-    )
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_ragged_v2
 
 
 def select_blocks_into(
@@ -36,12 +26,15 @@ def select_blocks_into(
         aligned = logits.new_empty((len(logits), max(4, (logits.size(1) + 3) & -4)))
         aligned[:, : logits.size(1)] = logits
         logits = aligned
-    _module().select(
+    topk_transform_kpool_ragged_v2(
         logits,
         counts.contiguous(),
-        visible.contiguous(),
-        table,
-        rows.contiguous() if rows is not None else None,
         out,
         ratio,
+        token_seq_lens=visible.contiguous(),
+        page_table=table,
+        page_table_row_index=rows.contiguous() if rows is not None else None,
+        page_size=64,
+        deterministic=True,
+        sort_pools=True,
     )

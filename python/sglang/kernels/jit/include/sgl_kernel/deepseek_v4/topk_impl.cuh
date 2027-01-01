@@ -511,11 +511,27 @@ struct TopKConfig {
     uint32_t topk_remain = topk;
     if (tx < kRadixSize) smem->histogram[0][tx] = 0;
     if (tx == kRadixSize) smem->counter = smem->counter_final = 0;
-    __syncthreads();
-    uint32_t total_active = num_ties;
-    // Deterministic mode: an exact-equal group straddling the last slot is listed here
-    // (every thread has read its candidates, so tie_buffer is free) and cut by index.
+    // A single exact key needs only the index tie-break. Vote at the existing
+    // barrier before any thread overwrites the staged scores with their IDs.
     const auto list = reinterpret_cast<uint32_t*>(const_cast<TieValue*>(tie_buffer));
+    if constexpr (kDeterministic) {
+      const auto first = extract_tie_key(tie_buffer[0].value);
+      bool same = true;
+#pragma unroll
+      for (uint32_t i = 0; i < kItems; ++i)
+        same &= !active[i] || key[i] == first;
+      if (__syncthreads_and(same)) {
+#pragma unroll
+        for (uint32_t i = 0; i < kItems; ++i) {
+          if (active[i]) list[tx + i * kBlockSize] = idx[i];
+        }
+        __syncthreads();
+        return select_smallest_indices(list, num_ties, topk, problem, base, smem);
+      }
+    } else {
+      __syncthreads();
+    }
+    uint32_t total_active = num_ties;
     bool straddle = false;
 
 #pragma unroll

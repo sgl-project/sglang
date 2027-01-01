@@ -1,10 +1,8 @@
-"""Gather Ling CSA block members for pooling and update the pending tail."""
+"""Commit verified Ling CSA keys and update the pending tail."""
 
 import torch
 import triton
 import triton.language as tl
-
-from sglang.kernels.ops.attention.ling.csa_verify_prepare import pool_verify_members
 
 
 @triton.jit
@@ -19,7 +17,7 @@ def _commit_kernel(
     W_GATE,
     W_POS,
     W_GEN,
-    BIAS,
+    POOLED,
     SLOTS,
     PREFIXES,
     COMMITS,
@@ -27,7 +25,6 @@ def _commit_kernel(
     GENERATIONS,
     TABLE,
     OUT_KEYS,
-    OUT_LOGITS,
     OUT_POS,
     OUT_SLOT,
     OUT_ACTIVE,
@@ -44,7 +41,6 @@ def _commit_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_A: tl.constexpr,
     WEIGHTED: tl.constexpr,
-    HAS_BIAS: tl.constexpr,
     CHECK_GENERATION: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -74,43 +70,12 @@ def _commit_kernel(
         first = group * R
         complete = valid & (length > 0) & (first + R <= total)
         out_row = row * GROUPS + group
-        out = (out_row * R + members[:, None]) * D + heads[None, :]
+        out = out_row * D + heads
         tl.store(OUT_ACTIVE + out_row, complete)
         if complete:
-            offsets = first + members
-            from_pending = offsets < carried
-            pending_keys = tl.load(
-                P_KEY + (slot * R + offsets[:, None]) * D + heads[None, :],
-                shape_mask & from_pending[:, None],
-                other=0,
-            )
-            staged_keys = tl.load(
-                W_KEY + (slot * W + offsets[:, None] - carried) * D + heads[None, :],
-                shape_mask & (~from_pending[:, None]),
-                other=0,
-            )
-            keys = tl.where(from_pending[:, None], pending_keys, staged_keys)
-            logits = tl.full((BLOCK_R, BLOCK_D), 0, tl.float32)
-            if WEIGHTED:
-                pending_gates = tl.load(
-                    P_GATE + (slot * R + offsets[:, None]) * D + heads[None, :],
-                    shape_mask & from_pending[:, None],
-                    other=0,
-                ).to(tl.float32)
-                staged_gates = tl.load(
-                    W_GATE
-                    + (slot * W + offsets[:, None] - carried) * D
-                    + heads[None, :],
-                    shape_mask & (~from_pending[:, None]),
-                    other=0,
-                ).to(tl.float32)
-                logits = tl.where(from_pending[:, None], pending_gates, staged_gates)
-            if HAS_BIAS:
-                logits += tl.load(
-                    BIAS + members[:, None] * D + heads[None, :], shape_mask, other=0
-                ).to(tl.float32)
-            tl.store(OUT_KEYS + out, keys, shape_mask)
-            tl.store(OUT_LOGITS + out, logits, shape_mask)
+            saved = (slot * GROUPS + group) * D + heads
+            keys = tl.load(POOLED + saved, heads < D, other=0)
+            tl.store(OUT_KEYS + out, keys, heads < D)
             if first < carried:
                 anchor = old_anchor
             else:
@@ -125,8 +90,7 @@ def _commit_kernel(
                 + (prefix - carried + first) * TABLE_COL_STRIDE
             ).to(tl.int64)
         else:
-            tl.store(OUT_KEYS + out, 0, shape_mask)
-            tl.store(OUT_LOGITS + out, 0, shape_mask)
+            tl.store(OUT_KEYS + out, 0, heads < D)
             anchor = tl.full((BLOCK_A,), 0, tl.int64)
             token_slot = tl.full((), 0, tl.int64)
         tl.store(OUT_POS + axes * (BS * GROUPS) + out_row, anchor, axes < AXES)
@@ -186,7 +150,6 @@ def _commit_kernel(
 def commit_verify_pending_cuda(
     workspace,
     pending,
-    position_bias,
     req_to_token,
     ratio,
     slots,
@@ -204,6 +167,7 @@ def commit_verify_pending_cuda(
         pending.generation,
         workspace.raw_key,
         workspace.positions,
+        workspace.pooled,
         workspace.generation,
         slots,
         prefix,
@@ -212,8 +176,6 @@ def commit_verify_pending_cuda(
     ]
     if pending.raw_gate is not None:
         tensors.extend([pending.raw_gate, workspace.raw_gate])
-    if position_bias is not None:
-        tensors.append(position_bias)
     if generations is not None:
         tensors.append(generations)
     if not all(t.is_contiguous() for t in tensors):
@@ -222,8 +184,7 @@ def commit_verify_pending_cuda(
     axes, window = pending.block_start_position.shape[-1], workspace.window
     groups = (window + ratio - 1) // ratio
     rows = bs * groups
-    keys = pending.raw_key.new_empty((rows, ratio, dim))
-    logits = torch.empty_like(keys, dtype=torch.float32)
+    pooled = pending.raw_key.new_empty((rows, dim))
     positions = torch.empty((axes, rows), device=slots.device, dtype=torch.int64)
     token_slots = torch.empty(rows, device=slots.device, dtype=torch.int64)
     active = torch.empty(rows, device=slots.device, dtype=torch.bool)
@@ -239,15 +200,14 @@ def commit_verify_pending_cuda(
         workspace.raw_gate,
         workspace.positions,
         workspace.generation,
-        position_bias,
+        workspace.pooled,
         slots,
         prefix,
         commits,
         enabled,
         generations,
         req_to_token,
-        keys,
-        logits,
+        pooled,
         positions,
         token_slots,
         active,
@@ -264,7 +224,6 @@ def commit_verify_pending_cuda(
         BLOCK_D=triton.next_power_of_2(dim),
         BLOCK_A=triton.next_power_of_2(axes),
         WEIGHTED=pending.raw_gate is not None,
-        HAS_BIAS=position_bias is not None,
         CHECK_GENERATION=generations is not None,
         enable_fp_fusion=False,
     )
@@ -273,5 +232,4 @@ def commit_verify_pending_cuda(
         "Ling CSA verify commit: missing/stale stash or prefix disagreement",
     )
     workspace.generation[0].fill_(-1)
-    pooled = pool_verify_members(keys, logits)
     return pooled, positions[0] if axes == 1 else positions, token_slots, active

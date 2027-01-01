@@ -16,6 +16,7 @@ from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.distributed import (
     divide,
 )
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
@@ -511,6 +512,8 @@ class KimiDeltaAttention(nn.Module):
         core_attn_out: torch.Tensor,
         norm_gate: torch.Tensor,
     ) -> bool:
+        if not envs.SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT.get():
+            return False
         num_tokens = norm_gate.shape[0]
         o_norm = self.o_norm
         if not (

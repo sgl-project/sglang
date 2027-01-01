@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -71,7 +72,6 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         self.is_bundled = is_namespaced_dspark_bundle(config)
         self.is_mrope_enabled = config.rope_parameters.get("mrope_section") is not None
         self.num_context_features = len(config.target_layer_ids)
-        self._split_prefill = envs.SGLANG_ENABLE_LING_DSPARK_PREFILL_ROW_SPLIT.get()
         self.block_size = self.gamma = int(config.block_size)
         self.sample_from_anchor = get_dspark_sample_from_anchor(config)
         self.draft_context_window_size = getattr(config, "swa_window_size", None)
@@ -136,6 +136,65 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
             )
         return self.target_norm(self.target_proj(target_hidden))
 
+    def _project_prefill(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Split the replicated target projection, gathering before the KV GEMMs."""
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+        from sglang.srt.layers.moe import is_tbo_enabled
+        from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
+
+        # Smaller shards can change the BF16 split-K reduction order.
+        if (
+            hidden.ndim != 2
+            or not 8192 <= hidden.shape[0] <= 20480
+            or hidden.shape[1] != 12288
+            or hidden.dtype != torch.bfloat16
+            or not hidden.is_cuda
+            or not current_arch().is_sm(9, 0)
+            or torch.cuda.is_current_stream_capturing()
+            or torch.is_autocast_enabled("cuda")
+            or torch.is_grad_enabled()
+            or is_batch_invariant_mode_enabled()
+            or is_tbo_enabled()
+            or is_dp_attention_enabled()
+            or get_lora().enable_lora
+            or get_exec().deterministic.enable_deterministic_inference
+            or get_exec().offload.cpu_offload_gb > 0
+            or get_exec().offload.offload_group_size > 0
+        ):
+            return self.project_target_hidden(hidden)
+        p = get_parallel()
+        if (
+            p.tp_size != 8
+            or p.pp_size != 1
+            or p.nnodes != 1
+            or p.attn_cp_size != 1
+            or p.attn_tp_size != 8
+            or p.dwdp_size != 1
+            or p.dcp_enabled
+            or p.tp_group.ranks != p.attn_tp_group.ranks
+            or p.tp_group.world_size != 8
+            or p.tp_group.rank_in_group != p.tp_rank
+            or len(self.layers) != 3
+            or self.target_proj.weight.shape != (4096, 12288)
+            or self.target_proj.weight.dtype != torch.bfloat16
+            or self.target_proj._forward_hooks
+            or self.target_proj._forward_pre_hooks
+            or self.target_norm._forward_hooks
+            or self.target_norm._forward_pre_hooks
+        ):
+            return self.project_target_hidden(hidden)
+
+        width = (hidden.shape[0] + p.tp_size - 1) // p.tp_size
+        start = p.tp_rank * width
+        local = hidden[start : start + width]
+        if local.shape[0] != width:
+            local = F.pad(local, (0, 0, 0, width - local.shape[0]))
+        context = self.project_target_hidden(local)
+        result = context.new_empty((width * p.tp_size, context.shape[-1]))
+        p.tp_group.all_gather_into_tensor(result, context.contiguous())
+        return result[: hidden.shape[0]]
+
     @torch.no_grad()
     def write_target_hidden_kv(
         self,
@@ -164,15 +223,11 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
             raise ValueError(
                 "Ling DSpark KV token rows, positions and cache locations must match."
             )
-        shard = None
-        if self._split_prefill and cache_loc_2d is None:
-            from sglang.srt.layers.ling_draft_prefill import draft_prefill_rows
-
-            shard = draft_prefill_rows(self, target_hidden)
-        local = shard.select(target_hidden) if shard is not None else target_hidden
-        context = self.project_target_hidden(local)
-        if shard is not None:
-            context = shard.gather(context)
+        context = (
+            self._project_prefill(target_hidden)
+            if cache_loc_2d is None
+            else self.project_target_hidden(target_hidden)
+        )
         for layer in self.layers:
             attn = layer.attention
             if hasattr(attn, "fused_qkv_a_proj_with_mqa"):

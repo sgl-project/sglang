@@ -43,7 +43,11 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper, offloader
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
-from sglang.srt.runtime_context import get_context, get_exec, get_platform
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_platform,
+)
 from sglang.srt.utils import (
     ceil_align,
     ceil_div,
@@ -2135,10 +2139,6 @@ def fp8_block_gemv_with_side(
     if not (
         input_2d.dtype == torch.bfloat16
         and _use_fp8_block_gemv(input_2d, weight, weight_scale, block_size)
-        and (
-            input_2d.shape[1] != 4096
-            or envs.SGLANG_ENABLE_LING_SMALL_M_DECODE.get() is not False
-        )
         and side_weight.device == input_2d.device
         and use_hopper_fp8_block_gemv_side(side_weight, input_2d.shape[1])
     ):
@@ -2180,41 +2180,6 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
         and (m == 0 or input_scale.stride() == (1, padded_m))
         and input.data_ptr() % 16 == 0
         and input_scale.data_ptr() % 16 == 0
-    )
-
-
-def _block_fp8_matmul(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    x_scale: torch.Tensor,
-    weight_scale: torch.Tensor,
-    block_size: List[int],
-    output_dtype: torch.dtype,
-    output: Optional[torch.Tensor],
-) -> torch.Tensor:
-    # FlashInfer can consume DeepGEMM's column-major, TMA-aligned FP32 scales.
-    if (
-        _HAS_FLASHINFER_SM90_SWAPAB
-        and (min_m := envs.SGLANG_OPT_FP8_BLOCK_GEMM_FLASHINFER_MIN_M.get()) > 0
-        and x.shape[0] >= min_m
-        and weight.shape[0] % 64 == 0
-        and tuple(block_size) == (128, 128)
-        and weight.shape[1] % 128 == 0
-        and x_scale.dtype == weight_scale.dtype == torch.float32
-        and x_scale.stride() == (1, ceil_align(x.shape[0], 4))
-        and not is_batch_invariant_mode_enabled()
-        and not _deterministic_inference_enabled()
-    ):
-        return fp8_blockscale_gemm_sm90(
-            x,
-            weight,
-            input_scale=x_scale,
-            weight_scale=weight_scale,
-            out=output,
-            out_dtype=output_dtype,
-        )
-    return w8a8_block_fp8_matmul_deepgemm(
-        x, weight, x_scale, weight_scale, block_size, output_dtype, output=output
     )
 
 
@@ -2351,7 +2316,7 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
                 input_2d, input_scale, weight, weight_scale, out=gemm_out
             )
         else:
-            result = _block_fp8_matmul(
+            result = w8a8_block_fp8_matmul_deepgemm(
                 input_2d,
                 weight,
                 input_scale,
@@ -2421,7 +2386,7 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             block_size[1],
         )
 
-    result = _block_fp8_matmul(
+    result = w8a8_block_fp8_matmul_deepgemm(
         q_input,
         weight,
         x_scale,
@@ -2917,7 +2882,9 @@ def mxfp8_group_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     if x.device.type == "cpu":
         return torch.ops.sgl_kernel.mxfp8_group_quantize_cpu(x)
     if _is_hip and _is_gfx95_supported:
-        from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import mxfp8_e4m3_quantize
+        from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+            mxfp8_e4m3_quantize,
+        )
 
         return mxfp8_e4m3_quantize(x)
     if _is_xpu:
@@ -2941,7 +2908,9 @@ def mxfp8_group_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
             )
         return q_input, scale_u8
     if _is_cuda:
-        from sglang.kernels.ops.quantization.mxfp8_group_quant import mxfp8_group_quant
+        from sglang.kernels.ops.quantization.mxfp8_group_quant import (
+            mxfp8_group_quant,
+        )
 
         return mxfp8_group_quant(x)
     return _mxfp8_group_quantize_torch(x)

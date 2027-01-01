@@ -6,7 +6,6 @@ import torch.nn.functional as F
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.ling.csa_topk import select_blocks_into
 from sglang.kernels.ops.quantization.act_quant_triton import act_quant
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention import mqa_logits_utils as mqa
 from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
 from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
@@ -21,9 +20,8 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 def _mqa_row_step(rows, blocks, device_index, *, prefill):
     if prefill:
         budget = mqa.mqa_logits_budget_bytes(device_index=device_index, allow_sync=True)
-        limit = envs.SGLANG_LING_CSA_WORKSPACE_MB.get()
-        if limit > 0:
-            budget = min(budget, limit << 20)
+        if torch.cuda.get_device_capability(device_index) == (9, 0):
+            budget = min(budget, 512 << 20)
         budget = max(1, budget - 132 * blocks)
         row_bytes = mqa.mqa_logits_row_bytes(blocks + 256)
     else:

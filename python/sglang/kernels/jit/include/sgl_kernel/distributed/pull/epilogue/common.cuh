@@ -9,13 +9,14 @@
 
 namespace sglang::device::distributed::pull {
 
-/// One row of `kHiddenSize` bf16 per CTA, one 16-byte vector per thread: thread `t` holds the row's vector `t`.
-template <uint32_t kHiddenSize>
+/// One row of `kHiddenSize` bf16 per CTA. Thread `t` holds 16-byte vectors `t + i * kNumThreads`.
+template <uint32_t kHiddenSize, uint32_t kVectors = 1>
 struct RowTile {
   static constexpr uint32_t kRowVecs = kHiddenSize / 8;
-  static constexpr uint32_t kNumThreads = kRowVecs;
+  static constexpr uint32_t kVecsPerThread = kVectors;
+  static constexpr uint32_t kNumThreads = kRowVecs / kVectors;
   static constexpr uint32_t kNumWarps = kNumThreads / kWarpThreads;
-  static_assert(kHiddenSize % 256 == 0 && kNumThreads <= 1024, "whole warps, at most 1024 threads");
+  static_assert(kHiddenSize % (256 * kVectors) == 0 && kNumThreads <= 1024, "whole warps, at most 1024 threads");
 };
 
 /// `kNumRows` consecutive rows of one group: row `row + u` of the all-reduced tensor, which is row `local + u` of this
@@ -43,10 +44,10 @@ struct RowGroup {
  *   - `T{params}`: loads what no row changes (the weights), once per kernel;
  *   - `kNumRows` is the rows of one call: a full group, or one tail row;
  *   - `prefetch<kNumRows>(group)`: issues the group's own loads (e.g. the residual) and returns them;
- *   - `store<kNumRows>(group, x, inputs, smem, phase)`: `x[u]` is this thread's vector of row `group.row + u`, the
- *     bf16 all-reduced sum; each sum goes through `smem.publish<kNumRows>(values, phase, index)` once per
- *     `index < kNumSums` (one barrier for the whole group), then `smem.total(u, phase, index)` per row where it is
- *     used; outputs that every rank needs are multicast stores.
+ *   - `store<kNumRows>(group, x, inputs, smem, phase)`: `x[u * kVecsPerThread + v]` is this thread's all-reduced
+ *     bf16 vector `v` of row `group.row + u`. Publish once per `index < kNumSums` with
+ *     `smem.publish<kNumRows>(values, phase, index)` (one barrier per group), then read `smem.total(u, phase, index)`
+ *     where each row needs it. Multicast the outputs every rank needs.
  */
 template <typename T>
 concept Epilogue = requires(const T obj, RowGroup group) {

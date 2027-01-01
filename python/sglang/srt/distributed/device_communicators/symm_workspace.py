@@ -436,10 +436,10 @@ def is_multicast_supported(group: ProcessGroup, device: torch.device) -> bool:
         # takes the same branch
         local = is_symm_workspace_supported(group, device)
         local = local and not _is_hip() and _device_has_multicast(device)
-        supported = _on_all_ranks(group, local)
+        supported = on_all_ranks(group, local)
         if supported:
             probe = SymmetricBuffer(group, device, _ALIGN_BYTES)
-            supported = _on_all_ranks(group, probe.multicast_ptr != 0)
+            supported = on_all_ranks(group, probe.multicast_ptr != 0)
             probe.close()
             if not supported and dist.get_rank(group=group) == 0:
                 logger.warning(
@@ -451,7 +451,7 @@ def is_multicast_supported(group: ProcessGroup, device: torch.device) -> bool:
     return _MULTICAST[name]
 
 
-def _on_all_ranks(group: ProcessGroup, value: bool) -> bool:
+def on_all_ranks(group: ProcessGroup, value: bool) -> bool:
     everyone: List[object] = [None] * dist.get_world_size(group=group)
     dist.all_gather_object(everyone, value, group=group)
     return all(everyone)

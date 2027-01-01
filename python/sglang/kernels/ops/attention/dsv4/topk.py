@@ -441,10 +441,12 @@ def topk_transform_kpool_ragged_v2(
     page_size: int = 1,
     out_offsets: Optional[torch.Tensor] = None,
     deterministic: bool = False,
+    sort_pools: bool = False,
 ) -> None:
     """Ragged (prefill) :func:`topk_transform_kpool_v2`: row ``i`` selects among
     ``scores[i, ks : ks + pool_lens[i]]`` (``ks = row_starts[i]``, 0 when omitted);
-    no plan is needed. Deterministic mode fixes tie membership, not output order.
+    no plan is needed. Deterministic mode fixes tie membership. Set ``sort_pools``
+    to emit the selected pools in logical order before page translation.
 
     NOTE: ``scores`` is written in place, as in :func:`topk_transform_ragged_v2`.
     """
@@ -459,6 +461,7 @@ def topk_transform_kpool_ragged_v2(
         out,
         page_size,
         pool_size,
+        sort_pools,
     )
 
 

@@ -5,10 +5,16 @@ import triton
 import triton.language as tl
 
 
-def pool_verify_members(keys, logits):
-    # Commit must reproduce the BF16 keys used by verify, including the
-    # FP32 softmax and reduction order before the final rounding.
-    return (torch.softmax(logits, dim=1) * keys).sum(dim=1).to(keys.dtype)
+@triton.jit
+def _stash_pooled(
+    POOLED, CACHE, SLOTS, ACTIVE, VALID, WIDTH: tl.constexpr, TILE: tl.constexpr
+):
+    row = tl.program_id(0)
+    if tl.load(ACTIVE + row) & tl.load(VALID + row):
+        slot = tl.load(SLOTS + row).to(tl.int64)
+        col = tl.arange(0, TILE)
+        values = tl.load(POOLED + row * WIDTH + col, col < WIDTH, other=0)
+        tl.store(CACHE + slot * WIDTH + col, values, col < WIDTH)
 
 
 @triton.jit
@@ -249,4 +255,16 @@ def prepare_verify_members(
         valid.all(),
         "Ling CSA verify has a live stash, stale pending history or invalid slot",
     )
-    return keys, logits, anchors[0] if axes == 1 else anchors, token_slots, complete
+    # Commit can reorder requests. Keep the exact rounded keys by request slot
+    # rather than repeating the FP32 softmax and reduction after acceptance.
+    pooled = (torch.softmax(logits, dim=1) * keys).sum(dim=1).to(keys.dtype)
+    _stash_pooled[(bs,)](
+        pooled,
+        workspace.pooled,
+        slots.contiguous(),
+        metadata.active_request_mask.contiguous(),
+        valid,
+        groups * dim,
+        triton.next_power_of_2(groups * dim),
+    )
+    return pooled, anchors[0] if axes == 1 else anchors, token_slots, complete

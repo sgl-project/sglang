@@ -1305,6 +1305,51 @@ def _verify_softmax(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.T
     return F.softmax(logits / temperatures, dim=-1)
 
 
+def _verify_topk(logits: torch.Tensor, k: int, group):
+    """Split large replicated verify logits by row, preserving the sampler's tie order."""
+    if (
+        group is None
+        or group.world_size != 8
+        or k > 64
+        or logits.shape[0] < 240
+        or logits.shape[1] > torch.iinfo(torch.int32).max
+        or not logits.is_cuda
+        or logits.dtype != torch.float32
+        or torch.cuda.is_current_stream_capturing()
+        or is_batch_invariant_mode_enabled()
+    ):
+        return radix_topk(logits, k)
+
+    from sglang.kernels.arch import current_arch
+    from sglang.srt.layers.moe import is_tbo_enabled
+    from sglang.srt.runtime_context import get_exec
+
+    p = get_parallel()
+    if (
+        not current_arch().is_sm(9, 0)
+        or p.nnodes != 1
+        or p.pp_size != 1
+        or p.tp_size != group.world_size
+        or p.attn_tp_size != p.tp_size
+        or p.dcp_enabled
+        or is_tbo_enabled()
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return radix_topk(logits, k)
+    rows = logits.shape[0]
+    width = (rows + group.world_size - 1) // group.world_size
+    start = group.rank_in_group * width
+    values, ids = radix_topk(logits[start : start + width], k)
+    # Send the ID bits unchanged in the same collective as the FP32 scores.
+    packed = torch.cat((values, ids.to(torch.int32).view(torch.float32)), dim=1)
+    if packed.shape[0] != width:
+        packed = F.pad(packed, (0, 0, 0, width - packed.shape[0]))
+    gathered = packed.new_empty((group.world_size * width, 2 * k))
+    group.all_gather_into_tensor(gathered, packed)
+    values, ids = gathered[:rows].split(k, dim=1)
+    return values.contiguous(), ids.view(torch.int32).long()
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1314,6 +1359,7 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
+    topk_group=None,
 ) -> torch.Tensor:
     from sglang.srt.utils import is_cuda
 
@@ -1344,7 +1390,21 @@ def build_speculative_verify_target_probs(
         if 0 < max_top_k < vocab_size:
             # A positive temperature keeps the order of the logits, so select on
             # the raw logits and scale only the selected values.
-            topk_logits, topk_indices = radix_topk(next_token_logits, max_top_k)
+            facts = sampling_info.facts
+            if topk_group is not None and (
+                uniform_top_k_value != max_top_k
+                or need_top_p
+                or facts.need_min_p
+                or facts.any_greedy
+                or facts.seeded
+                or facts.custom_logit_processor
+                or facts.grammar
+                or facts.watermark
+            ):
+                topk_group = None
+            topk_logits, topk_indices = _verify_topk(
+                next_token_logits, max_top_k, topk_group
+            )
             topk_logits = topk_logits / expanded_temperature
             if uniform_top_k_value is None or int(uniform_top_k_value) != max_top_k:
                 ranks = torch.arange(max_top_k, device=device, dtype=torch.int64)[

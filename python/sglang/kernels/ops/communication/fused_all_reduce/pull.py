@@ -6,10 +6,10 @@ all-gather). The partials must live in symmetric memory; the caller passes their
 communicator's pull plane: every rank must launch the same ``num_blocks``.
 
 Thin ops named in compute order (``all_reduce``, then the epilogue). Each takes the communicator and its launch
-configuration explicitly (``num_blocks``, ``rows_per_group``); choosing them is the caller's job. One CTA of
-``hidden_size / 8`` threads per row, one 16-byte vector each.
+configuration explicitly. A CTA processes one or more rows, normally one 16-byte vector per thread per row.
 
 - Kimi K3: :func:`all_reduce_norm_prefix`
+- Ling: :func:`all_reduce_residual_norm` (one row, eight vectors per thread)
 - Gemma 4: :func:`all_reduce_norm_residual_norm_quant` (every site but the last), :func:`all_reduce_norm_residual`
   (the last layer), rounded as Hugging Face's layer
 """
@@ -35,8 +35,7 @@ if TYPE_CHECKING:
 
 @cache_once
 def _module(pattern: str, fn: str, hidden_size: int) -> Module:
-    """``fn<hidden_size, pdl>`` of ``fused_all_reduce/pull/<pattern>.cuh`` exported as ``run``: one CTA of
-    ``hidden_size / 8`` threads per row, one 16-byte vector each, so ``hidden_size`` is a multiple of 256 up to 8192."""
+    """``fn<hidden_size, pdl>`` of ``fused_all_reduce/pull/<pattern>.cuh`` exported as ``run``."""
     assert hidden_size % 256 == 0 and hidden_size <= 8192, (
         f"unsupported hidden_size {hidden_size}"
     )
@@ -78,6 +77,28 @@ def all_reduce_norm_prefix(
         rows_per_group,
     )
     return x
+
+
+def all_reduce_residual_norm(
+    comm: Communicator,
+    partial: torch.Tensor,
+    partial_mc: int,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    num_blocks: int,
+) -> torch.Tensor:
+    """Add the all-reduced partials to a padded residual shard of ``ceil(T / world_size)`` rows.
+
+    Save the updated shard in bf16 and multicast the RMSNorm of the fp32 sum into ``partial``.
+    """
+    hidden_size = partial.shape[1]
+    assert hidden_size == 4096
+    _module("residual_rms_norm", "all_reduce_residual_norm", hidden_size).run(
+        comm, partial, partial_mc, residual, norm_weight, float(eps), num_blocks
+    )
+    return partial
 
 
 # Gemma 4: the residual stream stays row-sharded; rank r owns rows [row0, row0 + rows) of every partial

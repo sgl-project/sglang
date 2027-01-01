@@ -413,18 +413,6 @@ def _get_down_max_block_m(
     return max(cfg["BLOCK_SIZE_M"] for cfg in down_configs.values())
 
 
-def _legacy_ling_verify_config(M: int) -> Dict[str, int]:
-    # Nearest 4/8/16/32-row buckets, with ties going to the smaller bucket.
-    return {
-        "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": 64,
-        "BLOCK_SIZE_K": 128,
-        "GROUP_SIZE_M": 1 if M <= 24 else 16,
-        "num_warps": 4,
-        "num_stages": 3 if M <= 12 else 2,
-    }
-
-
 def try_get_optimal_moe_config(
     w1_shape: Tuple[int, ...],
     w2_shape: Tuple[int, ...],
@@ -483,22 +471,6 @@ def try_get_optimal_moe_config(
             and configs is not None
             and any("SWAP_AB" in tile for tile in configs.values())
         )
-        legacy_verify = False
-        if (
-            N == 160
-            and E in (512, 513)
-            and dtype == "fp8_w8a8"
-            and (block_n, block_k) == (128, 128)
-            and not per_channel_quant
-            and configs
-            and not envs.SGLANG_MOE_CONFIG_DIR.is_set()
-            and get_device_name().replace(" ", "_") == "NVIDIA_H20-3e"
-        ):
-            # Both A/B settings use the same prefill tables. Unset keeps
-            # the default heuristic for this previously untuned shape.
-            enabled = envs.SGLANG_ENABLE_LING_SMALL_M_DECODE.get()
-            incompatible = hidden != 4096 or enabled is None
-            legacy_verify = not incompatible and not enabled and 6 <= M <= 28
         if configs and not incompatible:
             # If an optimal configuration map has been found, look up the
             # optimal config
@@ -544,10 +516,6 @@ def try_get_optimal_moe_config(
                 )
             elif default_down_config is not None:
                 down_config = default_down_config
-        if legacy_verify:
-            config = _legacy_ling_verify_config(M)
-            if return_down_config:
-                down_config = config.copy()
     if return_down_config:
         if (
             down_config is not None

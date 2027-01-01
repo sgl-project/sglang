@@ -18,12 +18,13 @@ class LingCSAVerifyWorkspace(msgspec.Struct):
     raw_gate: torch.Tensor | None
     positions: torch.Tensor
     generation: torch.Tensor
+    pooled: torch.Tensor
 
     @classmethod
     def allocate(cls, pending, window):
         if not 2 <= window <= 16:
             raise ValueError("Ling CSA requires a DSpark window of 2 to 16 tokens")
-        slots, _, dim = pending.raw_key.shape
+        slots, ratio, dim = pending.raw_key.shape
         keys = pending.raw_key.new_zeros((slots, window, dim))
         anchors = pending.block_start_position
         return cls(
@@ -32,6 +33,7 @@ class LingCSAVerifyWorkspace(msgspec.Struct):
             torch.zeros_like(keys) if pending.raw_gate is not None else None,
             anchors.new_zeros((slots, window, anchors.shape[1])),
             torch.full_like(pending.generation, -1),
+            keys.new_empty((slots, (window + ratio - 1) // ratio, dim)),
         )
 
 
@@ -77,9 +79,7 @@ class LingCSABackend(base.AttentionBackend):
         table = self.req_to_token_pool.req_to_token
         for i, indexer in self._indexers.items():
             workspace = self.verify_workspaces[i]
-            blocks = update_verify_pending(
-                workspace, cache.pending[i], indexer.wk_gate_ape, table, *vectors
-            )
+            blocks = update_verify_pending(workspace, cache.pending[i], table, *vectors)
             buffer = self.token_to_kv_pool.get_index_k_with_scale_buffer(i)
             indexer.store_completed_blocks(blocks, buffer)
 
