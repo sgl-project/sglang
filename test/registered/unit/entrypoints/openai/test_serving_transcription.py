@@ -466,6 +466,49 @@ class TestLongAudioChunkedStreaming(CustomTestCase):
         self.assertEqual(self._finish_reasons(frames), ["length"])
 
 
+class TestChunkedASRStreaming(CustomTestCase):
+    def test_repeated_words_after_prompt_prefix(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+        # Qwen3-ASR holds back five words. The first two results cover the
+        # whole utterance so far, then "I know" becomes part of the prompt.
+        initial = "language English<asr_text>I know I know what you mean"
+        for final_chunk in (True, False):
+            with self.subTest(final_chunk=final_chunk):
+                texts = [initial, initial, " I know what you mean by that"]
+                if not final_chunk:
+                    texts.append(" what you mean by that now")
+                tm = _MockChunkTokenizerManager([[_chunk(t, "stop")] for t in texts])
+                tm.model_config.hf_config.architectures = [
+                    "Qwen3ASRForConditionalGeneration"
+                ]
+                serving = OpenAIServingTranscription(tm)
+                request = TranscriptionRequest(
+                    stream=True, audio_data=_long_wav_bytes(2 * len(texts))
+                )
+                raw = Mock(is_disconnected=AsyncMock(return_value=False))
+                adapted, _ = serving._convert_to_internal_request(request, raw)
+
+                async def drive():
+                    return [
+                        frame
+                        async for frame in serving._generate_chunked_asr_stream(
+                            adapted, request, raw
+                        )
+                    ]
+
+                frames = get_or_create_event_loop().run_until_complete(drive())
+                prompt = Qwen3ASRAdapter().prompt_template
+                self.assertEqual(tm.requests[2].text, prompt + "I know")
+                expected = "I know I know what you mean by that"
+                if not final_chunk:
+                    self.assertEqual(tm.requests[3].text, prompt + "I know I know")
+                    expected += " now"
+                self.assertEqual("".join(_deltas_from_sse(frames)), expected)
+
+
 class TestRealtimeTranscriptionSessionUpdates(CustomTestCase):
     def setUp(self):
         reset_context()

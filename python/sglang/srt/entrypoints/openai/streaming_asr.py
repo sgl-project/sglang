@@ -174,7 +174,8 @@ async def process_asr_chunk(
     rendered_text: Optional[str] = None,
 ) -> str:
     """Run inference on one audio chunk. Shared by the HTTP and WebSocket paths."""
-    prompt = (rendered_text or adapter.prompt_template) + state.get_prefix_text()
+    prefix = state.get_prefix_text()
+    prompt = (rendered_text or adapter.prompt_template) + prefix
 
     chunk_request = GenerateReqInput(
         text=prompt,
@@ -203,6 +204,11 @@ async def process_asr_chunk(
         return ""
 
     text = normalize_whitespace(adapter.postprocess_text(ret.get("text", "")))
+
+    if prefix:
+        # The model returned only the continuation. Comparing it with words
+        # already in the prompt would drop genuine repetitions at the boundary.
+        state.confirmed_text = ""
 
     if is_last:
         state.full_transcript = text
