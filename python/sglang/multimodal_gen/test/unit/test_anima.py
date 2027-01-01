@@ -11,6 +11,7 @@ from diffusers.models.transformers.transformer_cosmos import CosmosRotaryPosEmbe
 from transformers import BatchEncoding
 
 from sglang.cli.utils import get_is_diffusion_model
+from sglang.kernels.arch import current_arch
 from sglang.multimodal_gen.configs.models.dits.anima import AnimaArchConfig
 from sglang.multimodal_gen.configs.pipeline_configs.anima import AnimaPipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
@@ -340,11 +341,10 @@ def test_gelu_erf_lookup_skips_hopper(monkeypatch):
     assert mod.try_gelu_erf_lookup(x) is None
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
-    reason="Requires Blackwell SM100+ CUDA GPU",
-)
 def test_anima_sm100_bitexact_fusions_and_cross_block_resnorm(monkeypatch):
+    if not current_arch().is_sm_at_least(10):
+        pytest.skip("Requires an SM100+ CUDA GPU")
+
     from sglang.kernels.ops.diffusion.activation.gelu_erf_lookup_triton import (
         try_gelu_erf_lookup,
     )

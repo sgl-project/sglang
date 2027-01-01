@@ -745,7 +745,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or temb.requires_grad
             or not embedded_timestep.is_contiguous()
             or not temb.is_contiguous()
-            or torch.cuda.get_device_capability(embedded_timestep.device)[0] < 10
+            or not current_arch().is_sm_at_least(10)
             or get_world_size() != 1
         ):
             return None
