@@ -31,6 +31,11 @@ from diffusers.schedulers.scheduling_utils import SchedulerMixin
 from diffusers.utils import BaseOutput
 from diffusers.utils.torch_utils import randn_tensor
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_flowmatch_euler_step,
+    flowmatch_euler_step,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.base import BaseScheduler
 from sglang.multimodal_gen.runtime.models.schedulers.sigma_schedule import (
     SigmaScheduleMixin,
@@ -38,6 +43,16 @@ from sglang.multimodal_gen.runtime.models.schedulers.sigma_schedule import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+
+_EULER_STEP_GATE = BitExactFusionGate(
+    "FlowMatch Euler scheduler fused step", per_signature=True
+)
+
+
+def _halves_bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Exact compare on the raw 16-bit patterns (bitwise equality, NaN-safe)."""
+    return torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
 @dataclass
@@ -512,42 +527,73 @@ class FlowMatchEulerDiscreteScheduler(
         if self.step_index is None:
             self._init_step_index(timestep)
 
-        # Upcast to avoid precision issues when computing prev_sample
-        sample = sample.to(torch.float32)
-
-        if per_token_timesteps is not None:
-            per_token_sigmas = per_token_timesteps / self.config.num_train_timesteps
-
-            sigmas = self.sigmas[:, None, None]
-            lower_mask = sigmas < per_token_sigmas[None] - 1e-6
-            lower_sigmas = lower_mask * sigmas
-            lower_sigmas, _ = lower_sigmas.max(dim=0)
-
-            current_sigma = per_token_sigmas[..., None]
-            next_sigma = lower_sigmas[..., None]
-            dt = current_sigma - next_sigma
-        else:
-            assert self.step_index is not None, "step_index should not be None"
-            sigma_idx = self.step_index
-            sigma = self.sigmas[sigma_idx]
-            sigma_next = self.sigmas[sigma_idx + 1]
-
-            current_sigma = sigma
-            next_sigma = sigma_next
-            dt = sigma_next - sigma
-
-        if transition is None:
-            transition = self._transition
-        prev_sample = transition(
-            model_output=model_output,
-            sample=sample,
-            current_sigma=current_sigma,
-            next_sigma=next_sigma,
-            dt=dt,
-            generator=generator,
-            step_index=self.step_index,
-            timestep=timestep,
+        # One fp32 pass replaces the upcast, dt, multiply, add and downcast.
+        fast_euler = (
+            per_token_timesteps is None
+            and transition is None
+            and not self.config.stochastic_sampling
+            and can_use_flowmatch_euler_step(
+                sample, model_output, self.sigmas, self.step_index
+            )
         )
+
+        if fast_euler:
+            assert self.step_index is not None, "step_index should not be None"
+            prev_sample = _EULER_STEP_GATE.run(
+                lambda: flowmatch_euler_step(
+                    sample, model_output, self.sigmas, self.step_index
+                ),
+                lambda: self._transition(
+                    model_output=model_output,
+                    sample=sample.to(torch.float32),
+                    current_sigma=self.sigmas[self.step_index],
+                    next_sigma=self.sigmas[self.step_index + 1],
+                    dt=self.sigmas[self.step_index + 1] - self.sigmas[self.step_index],
+                    generator=generator,
+                    step_index=self.step_index,
+                    timestep=timestep,
+                ).to(model_output.dtype),
+                sig=(model_output.dtype, tuple(model_output.shape)),
+                equal=_halves_bits_equal,
+                logger=logger,
+            )
+        else:
+            # Upcast to avoid precision issues when computing prev_sample
+            sample = sample.to(torch.float32)
+
+            if per_token_timesteps is not None:
+                per_token_sigmas = per_token_timesteps / self.config.num_train_timesteps
+
+                sigmas = self.sigmas[:, None, None]
+                lower_mask = sigmas < per_token_sigmas[None] - 1e-6
+                lower_sigmas = lower_mask * sigmas
+                lower_sigmas, _ = lower_sigmas.max(dim=0)
+
+                current_sigma = per_token_sigmas[..., None]
+                next_sigma = lower_sigmas[..., None]
+                dt = current_sigma - next_sigma
+            else:
+                assert self.step_index is not None, "step_index should not be None"
+                sigma_idx = self.step_index
+                sigma = self.sigmas[sigma_idx]
+                sigma_next = self.sigmas[sigma_idx + 1]
+
+                current_sigma = sigma
+                next_sigma = sigma_next
+                dt = sigma_next - sigma
+
+            if transition is None:
+                transition = self._transition
+            prev_sample = transition(
+                model_output=model_output,
+                sample=sample,
+                current_sigma=current_sigma,
+                next_sigma=next_sigma,
+                dt=dt,
+                generator=generator,
+                step_index=self.step_index,
+                timestep=timestep,
+            )
 
         # upon completion increase step index by one
         assert self._step_index is not None, "_step_index should not be None"
