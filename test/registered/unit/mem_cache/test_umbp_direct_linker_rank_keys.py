@@ -10,7 +10,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.storage.umbp import umbp_direct_linker, umbp_store
@@ -156,6 +156,46 @@ class TestUnifiedKeys(CustomTestCase):
             )
         self.addCleanup(linker.close)
         return linker, pool
+
+    def test_window_probe_skips_old_pages_and_matches_exhaustive_lookup(self):
+        probed = []
+        present = set()
+
+        def exists(keys):
+            probed.extend(keys)
+            return [key in present for key in keys]
+
+        mode = Enum("DeploymentMode", "Local StandaloneProcess")
+        client = SimpleNamespace(
+            get_deployment_mode=lambda: mode.Local,
+            supports_ranged_io=lambda: True,
+            register_memory=lambda ptr, size: True,
+            batch_exists=exists,
+        )
+        linker, _ = self._make_linker(head_partition=4, client=client)
+        pages = [str(i) for i in range(24)]
+        window = PoolTransfer(
+            name=PoolName.KV, keys=pages[-2:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        keys, _ = linker._object_keys_for_pages(pages, window)
+        present.update(keys)
+        candidates = list(range(1, len(pages) + 1))
+
+        def longest():
+            return max(
+                linker._longest_window_hit(pages, candidates, [window]), default=0
+            )
+
+        self.assertEqual(longest(), len(pages))
+        self.assertEqual(probed, keys[-2:])
+        # Holes within overlapping windows, then enough holes for fallback.
+        for missing in ([22], [21, 23], list(range(3, 24)), list(range(24))):
+            present.clear()
+            present.update(key for i, key in enumerate(keys) if i not in missing)
+            exhaustive = linker._apply_hit_policy(
+                candidates, [key in present for key in keys], window
+            )
+            self.assertEqual(longest(), max(exhaustive, default=0))
 
     def test_mori_rejects_several_head_groups_per_rank(self):
         with self.assertRaisesRegex(ValueError, "one KV head group per rank"):
