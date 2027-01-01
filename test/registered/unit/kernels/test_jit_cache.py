@@ -7,6 +7,7 @@ directory, a moved clone still hits — are checked without a GPU or a compiler.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import pathlib
@@ -17,10 +18,11 @@ import pytest
 
 from sglang.kernels.jit.utils import arch
 from sglang.kernels.jit.utils.arch import CompileArch
-from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
+from sglang.kernels.jit.utils.compile import cache, loader, ninja, toolchain
 from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
 from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -655,6 +657,120 @@ def test_hgcc_mixed_nvcc_flags_preserve_math_option_order():
         "--fmad=false",
         "--expt-relaxed-constexpr",
     ]
+
+
+# --------------------------------------------------------------------------
+# Fast-math switch
+# --------------------------------------------------------------------------
+
+_FAST_MATH_ARCH = CompileArch(9, 0, "a")
+
+
+class _Intercepted(Exception):
+    """Raised to capture the BuildSpec handed to ninja.generate."""
+
+
+def _capture_fast_math_spec(
+    monkeypatch, *, hip: bool, extra: list[str] | None
+) -> BuildSpec:
+    with monkeypatch.context() as m, contextlib.ExitStack() as stack:
+        m.setattr(loader, "is_hip_runtime", lambda: hip)
+        m.setattr(loader, "is_sail_runtime", lambda: False)
+        m.setattr(loader, "resolve_compile_arch", lambda policy, name: _FAST_MATH_ARCH)
+        m.setattr(
+            loader,
+            "get_default_target_flags",
+            lambda a, *, with_device=False: [a.jit_flag, "-std=c++20"],
+        )
+
+        def record(spec):
+            raise _Intercepted(spec)
+
+        m.setattr(loader.ninja, "generate", record)
+        stack.enter_context(envs.SGLANG_JIT_LOG_RESOURCE_USAGE.override(False))
+        stack.enter_context(envs.SGLANG_JIT_ENABLE_LINEINFO.override(False))
+        stack.enter_context(envs.SGLANG_JIT_DEBUG_TRACE.override(None))
+        with pytest.raises(_Intercepted) as caught:
+            loader.load_jit("fast_math_probe", extra_cuda_cflags=extra)
+    return caught.value.args[0]
+
+
+def test_strip_fast_math_flags_exact_match_and_order():
+    flags = [
+        "-O3",
+        "--use_fast_math",
+        "--ftz=false",
+        "-use_fast_math",
+        "-Duse_fast_math",
+        "--use_fast_math=1",
+        "-lineinfo",
+    ]
+    assert loader._strip_fast_math_flags(flags) == [
+        "-O3",
+        "--ftz=false",
+        "-Duse_fast_math",
+        "--use_fast_math=1",
+        "-lineinfo",
+    ]
+    assert loader._strip_fast_math_flags(["-O3", "--ftz=false"]) == [
+        "-O3",
+        "--ftz=false",
+    ]
+    assert loader._strip_fast_math_flags([]) == []
+
+
+@pytest.mark.parametrize(
+    "hip, switch, expect_fast_math",
+    [
+        (False, False, True),
+        (False, True, False),
+        (True, False, False),
+        (True, True, False),
+    ],
+)
+def test_load_jit_fast_math_switch_and_hip_parity(
+    monkeypatch, hip, switch, expect_fast_math
+):
+    extra = ["--use_fast_math", "-use_fast_math", "--ftz=false", "-O3"]
+    original = extra.copy()
+    with envs.SGLANG_JIT_DISABLE_FAST_MATH.override(switch):
+        spec = _capture_fast_math_spec(monkeypatch, hip=hip, extra=extra)
+        spec_none = _capture_fast_math_spec(monkeypatch, hip=hip, extra=None)
+    assert extra == original
+    expected = (
+        (
+            "-DSGL_CUDA_ARCH=900",
+            "-std=c++20",
+            "--use_fast_math",
+            "-use_fast_math",
+            "--ftz=false",
+            "-O3",
+        )
+        if expect_fast_math
+        else ("-DSGL_CUDA_ARCH=900", "-std=c++20", "--ftz=false", "-O3")
+    )
+    assert spec.cuda_cflags == expected
+    assert spec_none.cuda_cflags == ("-DSGL_CUDA_ARCH=900", "-std=c++20")
+
+
+def test_load_jit_fast_math_switch_isolates_build_key(monkeypatch):
+    monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_sail_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(cache, "is_musa_runtime", lambda: False)
+    extra = ["--use_fast_math", "-O3"]
+    with envs.SGLANG_JIT_DISABLE_FAST_MATH.override(False):
+        spec_default = _capture_fast_math_spec(monkeypatch, hip=False, extra=extra)
+    with envs.SGLANG_JIT_DISABLE_FAST_MATH.override(True):
+        spec_disabled = _capture_fast_math_spec(monkeypatch, hip=False, extra=extra)
+    ninja_default = ninja.generate(spec_default)
+    ninja_disabled = ninja.generate(spec_disabled)
+    assert "--use_fast_math" in ninja_default
+    assert "--use_fast_math" not in ninja_disabled
+    assert cache.compute_build_key(
+        spec_default, build_file=ninja_default
+    ) != cache.compute_build_key(spec_disabled, build_file=ninja_disabled)
 
 
 if __name__ == "__main__":
