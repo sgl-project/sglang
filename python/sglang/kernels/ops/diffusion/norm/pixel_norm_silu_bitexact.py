@@ -93,10 +93,9 @@ def _is_ndhwc_block(t: torch.Tensor) -> bool:
 
 def can_use_pixel_norm_silu(x: torch.Tensor, eps: float, out: torch.Tensor) -> bool:
     """True when :func:`pixel_norm_silu` can fill ``out`` from ``x``. Never raises."""
+    del eps
     return (
-        isinstance(x, torch.Tensor)
-        and isinstance(out, torch.Tensor)
-        and x.is_cuda
+        x.is_cuda
         and torch.version.hip is None
         and not torch.compiler.is_compiling()
         and not (torch.is_grad_enabled() and x.requires_grad)
@@ -105,7 +104,6 @@ def can_use_pixel_norm_silu(x: torch.Tensor, eps: float, out: torch.Tensor) -> b
         and 1 < x.shape[1] <= _MAX_CHANNELS
         and x.dtype in _SUPPORTED_DTYPES
         and (x.is_contiguous(memory_format=torch.channels_last_3d) or x.is_contiguous())
-        and isinstance(eps, float)
         and out.device == x.device
         and out.dtype in _SUPPORTED_DTYPES
         and out.shape == x.shape
