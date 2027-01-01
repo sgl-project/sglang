@@ -16,6 +16,9 @@ from sglang.kernels.ops.diffusion import (
     hunyuan_qkv_rope_pack,
     tensors_equal,
     try_hunyuan_qknorm,
+    try_hunyuan_sm90_mlp_gelu,
+    try_run_hunyuan_sm90_double_blocks,
+    try_run_hunyuan_sm90_single_blocks,
 )
 from sglang.multimodal_gen.configs.models.dits import (
     HunyuanVideo15Config,
@@ -115,8 +118,15 @@ class HunyuanMLP(MLP):
         FUSED_LINEAR_GELU.mark(self, "fc_in")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
-            x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+        if FUSED_LINEAR_GELU.is_enabled(self):
+            sm90_out = try_hunyuan_sm90_mlp_gelu(x, self.fc_in)
+            if sm90_out is not None:
+                x = sm90_out
+            elif can_use_linear_gelu(self.fc_in, x):
+                x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+            else:
+                x, _ = self.fc_in(x)
+                x = self.act(x)
         else:
             x, _ = self.fc_in(x)
             x = self.act(x)
@@ -939,32 +949,67 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         elif self.should_skip_forward_for_cached_states(img=img, vec=vec):
             img = self.retrieve_cached_states(img)
         else:
-            # Process through double stream blocks
-            for index, block in enumerate(self.double_blocks):
-                double_block_args = [
+            sm90_fused_enabled = len(self.double_blocks) > 0 and (
+                FUSED_LINEAR_GELU.is_enabled(self.double_blocks[0].img_mlp)
+            )
+            sm90_double = (
+                try_run_hunyuan_sm90_double_blocks(
+                    self.double_blocks,
                     img,
                     txt,
                     vec,
                     freqs_cis,
-                    txt_is_sharded,
-                    seq_lens,
-                ]
-                img, txt = block(*double_block_args)
+                    txt_is_sharded=txt_is_sharded,
+                    seq_lens=seq_lens,
+                )
+                if sm90_fused_enabled
+                else None
+            )
+            if sm90_double is not None:
+                img, txt = sm90_double
+            else:
+                # Process through double stream blocks
+                for index, block in enumerate(self.double_blocks):
+                    double_block_args = [
+                        img,
+                        txt,
+                        vec,
+                        freqs_cis,
+                        txt_is_sharded,
+                        seq_lens,
+                    ]
+                    img, txt = block(*double_block_args)
             # Merge txt and img to pass through single stream blocks
             x = torch.cat((img, txt), 1)
 
             # Process through single stream blocks
             if len(self.single_blocks) > 0:
-                for index, block in enumerate(self.single_blocks):
-                    single_block_args = [
+                sm90_single = (
+                    try_run_hunyuan_sm90_single_blocks(
+                        self.single_blocks,
                         x,
                         vec,
                         txt_seq_len,
                         freqs_cis,
-                        txt_is_sharded,
-                        seq_lens,
-                    ]
-                    x = block(*single_block_args)
+                        txt_is_sharded=txt_is_sharded,
+                        seq_lens=seq_lens,
+                    )
+                    if sm90_fused_enabled
+                    else None
+                )
+                if sm90_single is not None:
+                    x = sm90_single
+                else:
+                    for index, block in enumerate(self.single_blocks):
+                        single_block_args = [
+                            x,
+                            vec,
+                            txt_seq_len,
+                            freqs_cis,
+                            txt_is_sharded,
+                            seq_lens,
+                        ]
+                        x = block(*single_block_args)
 
             # Extract image features
             img = x[:, :img_seq_len, ...]

@@ -23,14 +23,21 @@ from sglang.kernels.ops.activation.activation import (
     gelu_and_mul_with_activation_rounding,
 )
 from sglang.kernels.ops.diffusion import (
+    ERNIE_FUSED_GEGLU,
     BitExactFusionGate,
+    can_use_ernie_fused_geglu,
+    can_use_ernie_gated_resnorm,
     can_use_fused_rmsnorm_scale_shift,
+    ernie_fused_linear_geglu,
+    ernie_gated_resnorm_raw,
+    ernie_norm_modulate_raw,
     flashinfer_rmsnorm_diagnostic_hint,
     fused_rmsnorm_scale_shift_bitexact,
     fused_rope_rotate_half_bitexact,
     fused_scale_residual_rmsnorm_scale_shift_bitexact,
     residual_gate_add,
     tensors_equal,
+    warmup_ernie_gated_resnorm,
 )
 from sglang.multimodal_gen.configs.models.dits.ernie_image import (
     ErnieImageDitConfig,
@@ -74,7 +81,9 @@ logger = init_logger(__name__)
 
 
 _ERNIE_NORM = BitExactFusionGate("ERNIE fused-norm")
+_ERNIE_NORM_CUDA = BitExactFusionGate("ERNIE CUDA JIT fused-norm")
 _ERNIE_GATED_NORM = BitExactFusionGate("ERNIE fused gated-norm")
+_ERNIE_GATED_NORM_CUDA = BitExactFusionGate("ERNIE CUDA JIT fused gated-norm")
 _ERNIE_ROPE = BitExactFusionGate("ERNIE fused RoPE")
 _ERNIE_QKNORM_ROPE = BitExactFusionGate("ERNIE fused QKNorm+RoPE")
 _ERNIE_GEGLU = BitExactFusionGate("ERNIE fused GELU-mul")
@@ -97,6 +106,19 @@ def _ernie_norm_scale_shift(
     first call verifies ``torch.equal`` against the eager chain and disables
     the fast path permanently on any mismatch.
     """
+    if (
+        not _ERNIE_NORM_CUDA.disabled
+        and norm.variance_size_override is None
+        and can_use_ernie_gated_resnorm(x, norm.weight, scale, shift)
+    ):
+        return _ERNIE_NORM_CUDA.run(
+            lambda: ernie_norm_modulate_raw(
+                x, norm.weight, scale, shift, norm.variance_epsilon
+            ),
+            lambda: _eager_norm_scale_shift(norm, x, scale, shift),
+            logger=logger,
+            diagnostic_hint=flashinfer_rmsnorm_diagnostic_hint,
+        )
     if (
         x.is_cuda
         and norm.variance_size_override is None
@@ -127,6 +149,45 @@ def _ernie_gated_norm_scale_shift(
     (and the ``residual_gate_add_cuda`` fast path) + norm chain; first call
     self-verifies like :func:`_ernie_norm_scale_shift`.
     """
+    verified_cuda = _ERNIE_GATED_NORM_CUDA.verified
+    if (
+        not _ERNIE_GATED_NORM_CUDA.disabled
+        and norm.variance_size_override is None
+        and can_use_ernie_gated_resnorm(
+            update,
+            norm.weight,
+            scale,
+            shift,
+            residual=residual,
+            gate=gate,
+        )
+        and (verified_cuda or _ERNIE_GATED_NORM_CUDA.can_attempt_once())
+    ):
+        try:
+            out, res = ernie_gated_resnorm_raw(
+                residual,
+                update,
+                gate,
+                norm.weight,
+                scale,
+                shift,
+                norm.variance_epsilon,
+            )
+        except Exception as exc:
+            _ERNIE_GATED_NORM_CUDA.on_exception(exc, logger=logger)
+        else:
+            if verified_cuda:
+                return out, res
+            res_ref = residual + gate * update
+            ref = _eager_norm_scale_shift(norm, res_ref, scale, shift)
+            return _ERNIE_GATED_NORM_CUDA.accept_or_fallback(
+                (out, res),
+                (ref, res_ref),
+                equal=tensors_equal,
+                logger=logger,
+                diagnostic_hint=flashinfer_rmsnorm_diagnostic_hint,
+            )
+
     verified = _ERNIE_GATED_NORM.verified
     if (
         not _ERNIE_GATED_NORM.disabled
@@ -287,6 +348,7 @@ class ErnieImageSelfAttention(nn.Module):
         *,
         shared_rope_cos: torch.Tensor,
         shared_rope_sin: torch.Tensor,
+        output_slice_len: int | None = None,
     ) -> torch.Tensor:
         B, S, H = x.shape
 
@@ -336,6 +398,8 @@ class ErnieImageSelfAttention(nn.Module):
             skip_sequence_parallel_override=not use_sp,
         )
         attn_out = attn_out.reshape(B, S, self.num_local_heads * self.head_dim)
+        if output_slice_len is not None and output_slice_len < S:
+            attn_out = attn_out[:, :output_slice_len, :].contiguous()
         out, _ = self.to_out[0](attn_out)
         return out
 
@@ -355,6 +419,7 @@ class ErnieImageMLP(nn.Module):
             gather_output=False,
             prefix=f"{prefix}.gate_up_proj",
         )
+        ERNIE_FUSED_GEGLU.mark(self, "gate_up_proj")
         self.linear_fc2 = RowParallelLinear(
             ffn_hidden_size,
             hidden_size,
@@ -364,8 +429,13 @@ class ErnieImageMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = _ernie_geglu(gate_up)
+        if ERNIE_FUSED_GEGLU.is_enabled(self) and can_use_ernie_fused_geglu(
+            self.gate_up_proj, x
+        ):
+            x = ernie_fused_linear_geglu(x, self.gate_up_proj.weight)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = _ernie_geglu(gate_up)
         x, _ = self.linear_fc2(x)
         return x
 
@@ -416,9 +486,18 @@ class ErnieImageSharedAdaLNBlock(nn.Module):
         *,
         shared_rope_cos: torch.Tensor,
         shared_rope_sin: torch.Tensor,
-    ) -> torch.Tensor:
-        residual = x
-        x = _ernie_norm_scale_shift(self.adaLN_sa_ln, x, scale_msa, shift_msa)
+        pending_residual: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        defer_residual: bool = False,
+        output_slice_len: int | None = None,
+    ):
+        if pending_residual is not None:
+            prev_res, prev_upd, prev_gate = pending_residual
+            x, residual = _ernie_gated_norm_scale_shift(
+                self.adaLN_sa_ln, prev_res, prev_upd, prev_gate, scale_msa, shift_msa
+            )
+        else:
+            residual = x
+            x = _ernie_norm_scale_shift(self.adaLN_sa_ln, x, scale_msa, shift_msa)
         attn_out = self.self_attention(
             x,
             rope_cos,
@@ -431,13 +510,17 @@ class ErnieImageSharedAdaLNBlock(nn.Module):
             shared_rope_sin=shared_rope_sin,
             num_replicated_suffix=num_replicated_suffix,
             use_sp=use_sp,
+            output_slice_len=output_slice_len,
         )
+        if output_slice_len is not None and output_slice_len < residual.shape[1]:
+            residual = residual[:, :output_slice_len, :].contiguous()
         x, residual = _ernie_gated_norm_scale_shift(
             self.adaLN_mlp_ln, residual, attn_out, gate_msa, scale_mlp, shift_mlp
         )
-        x = residual_gate_add(residual, self.mlp(x), gate_mlp)
-
-        return x
+        mlp_out = self.mlp(x)
+        if defer_residual:
+            return residual, mlp_out, gate_mlp
+        return residual_gate_add(residual, mlp_out, gate_mlp)
 
 
 def _precompute_rope_cos_sin(
@@ -713,8 +796,20 @@ class ErnieImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin)
         )
 
         self.layer_names = ["layers"]
+        self._rope_cache: dict[tuple, tuple[torch.Tensor, ...]] = {}
 
         self.__post_init__()
+
+    def post_load_weights(self) -> None:
+        warmup_ernie_gated_resnorm(self.inner_dim)
+        # Pre-populate the 64K shared-memory GELU rounding LUT before BCG capture.
+        if torch.cuda.is_available():
+            from sglang.kernels.ops.activation.activation import (
+                _activation_rounding_table,
+            )
+
+            dummy = torch.empty(1, dtype=torch.bfloat16, device="cuda")
+            _activation_rounding_table(dummy, "gelu")
 
     def forward(
         self,
@@ -763,57 +858,90 @@ class ErnieImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin)
 
         x = torch.cat([img_tokens, text_tokens], dim=1)  # [B, S, D]
 
-        grid_yx = torch.stack(
-            torch.meshgrid(
-                torch.arange(Hp, device=device, dtype=torch.float32),
-                torch.arange(Wp, device=device, dtype=torch.float32),
-                indexing="ij",
-            ),
-            dim=-1,
-        ).reshape(-1, 2)
-
-        image_ids = torch.cat(
-            [
-                torch.full((B, N_img, 1), Tmax, device=device, dtype=torch.float32),
-                grid_yx.view(1, N_img, 2).expand(B, -1, -1),
-            ],
-            dim=-1,
-        )
-
-        if Tmax > 0:
-            text_ids = torch.cat(
-                [
-                    torch.arange(Tmax, device=device, dtype=torch.float32)
-                    .view(1, Tmax, 1)
-                    .expand(B, -1, -1),
-                    torch.zeros((B, Tmax, 2), device=device),
-                ],
-                dim=-1,
-            )
-        else:
-            text_ids = torch.zeros((B, 0, 3), device=device)
-
-        all_ids = torch.cat([image_ids, text_ids], dim=1)
-        rotary_pos_emb = self.pos_embed(all_ids)
-        rope_cos, rope_sin = _precompute_rope_cos_sin(rotary_pos_emb, dtype)
         if use_sp:
             plan = build_shard_plan(N_img)
             x = shard_seq_prefix(x, N_img, plan, dim=1)
-            # Preserve global positions while sharding the image prefix.
-            rope_cos, rope_sin = (
-                shard_seq_prefix(
-                    rope.view(B, N_img + Tmax, -1), N_img, plan, dim=1
-                ).flatten(0, 1)
-                for rope in (rope_cos, rope_sin)
+        else:
+            plan = None
+
+        rope_key = (Hp, Wp, Tmax, B, dtype, device, use_sp)
+        cached_rope = self._rope_cache.get(rope_key)
+        if cached_rope is not None:
+            (
+                rope_cos,
+                rope_sin,
+                shared_rope_cos,
+                shared_rope_sin,
+                rope_cache,
+                rope_positions,
+            ) = cached_rope
+        else:
+            grid_yx = torch.stack(
+                torch.meshgrid(
+                    torch.arange(Hp, device=device, dtype=torch.float32),
+                    torch.arange(Wp, device=device, dtype=torch.float32),
+                    indexing="ij",
+                ),
+                dim=-1,
+            ).reshape(-1, 2)
+
+            image_ids = torch.cat(
+                [
+                    torch.full((B, N_img, 1), Tmax, device=device, dtype=torch.float32),
+                    grid_yx.view(1, N_img, 2).expand(B, -1, -1),
+                ],
+                dim=-1,
             )
-        # ids are expanded over B, so every batch row block is identical; the
-        # first local [S, rot] block broadcasts over B inside RotaryEmbedding.
-        shared_rope_cos = rope_cos.view(B, -1, rope_cos.shape[-1])[0]
-        shared_rope_sin = rope_sin.view(B, -1, rope_sin.shape[-1])[0]
-        rope_cache = torch.cat((rope_cos, rope_sin), dim=-1).contiguous()
-        rope_positions = torch.arange(
-            rope_cache.shape[0], device=device, dtype=torch.long
-        )
+
+            if Tmax > 0:
+                text_ids = torch.cat(
+                    [
+                        torch.arange(Tmax, device=device, dtype=torch.float32)
+                        .view(1, Tmax, 1)
+                        .expand(B, -1, -1),
+                        torch.zeros((B, Tmax, 2), device=device),
+                    ],
+                    dim=-1,
+                )
+            else:
+                text_ids = torch.zeros((B, 0, 3), device=device)
+
+            all_ids = torch.cat([image_ids, text_ids], dim=1)
+            rotary_pos_emb = self.pos_embed(all_ids)
+            rope_cos, rope_sin = _precompute_rope_cos_sin(rotary_pos_emb, dtype)
+            if use_sp:
+                # Preserve global positions while sharding the image prefix.
+                rope_cos, rope_sin = (
+                    shard_seq_prefix(
+                        rope.view(B, N_img + Tmax, -1), N_img, plan, dim=1
+                    ).flatten(0, 1)
+                    for rope in (rope_cos, rope_sin)
+                )
+            # ids are expanded over B, so every batch row block is identical; the
+            # first local [S, rot] block broadcasts over B inside RotaryEmbedding.
+            shared_rope_cos = rope_cos.view(B, -1, rope_cos.shape[-1])[0]
+            shared_rope_sin = rope_sin.view(B, -1, rope_sin.shape[-1])[0]
+            rope_cache = torch.cat((rope_cos, rope_sin), dim=-1).contiguous()
+            rope_positions = torch.arange(
+                rope_cache.shape[0], device=device, dtype=torch.long
+            )
+            if (
+                not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not (
+                    device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+                )
+            ):
+                if len(self._rope_cache) >= 16:
+                    self._rope_cache.clear()
+                self._rope_cache[rope_key] = (
+                    rope_cos,
+                    rope_sin,
+                    shared_rope_cos,
+                    shared_rope_sin,
+                    rope_cache,
+                    rope_positions,
+                )
 
         attn_mask = attn_mask_meta = None
         if encoder_hidden_states_mask is not None:
@@ -837,8 +965,24 @@ class ErnieImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin)
             t.unsqueeze(1).contiguous() for t in mod_params.chunk(6, dim=-1)
         )
 
-        for layer in self.layers:
-            x = layer(
+        num_layers = len(self.layers)
+        can_defer_cross_block = (
+            x.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not self.layerwise_offload_managers
+            and all(
+                type(layer) is ErnieImageSharedAdaLNBlock
+                and "forward" not in vars(layer)
+                for layer in self.layers
+            )
+        )
+        pending_residual = None
+        for idx, layer in enumerate(self.layers):
+            is_last = idx == num_layers - 1
+            defer_here = can_defer_cross_block and not is_last
+            slice_len = local_image_len if (can_defer_cross_block and is_last) else None
+            out_layer = layer(
                 x,
                 rope_cos,
                 rope_sin,
@@ -856,12 +1000,23 @@ class ErnieImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin)
                 shared_rope_sin=shared_rope_sin,
                 num_replicated_suffix=Tmax if use_sp else 0,
                 use_sp=use_sp,
+                pending_residual=pending_residual,
+                defer_residual=defer_here,
+                output_slice_len=slice_len,
             )
+            if defer_here:
+                pending_residual = out_layer
+            else:
+                pending_residual = None
+                x = out_layer
 
         scale, shift = self.final_norm["linear"](c).chunk(2, dim=-1)
-        x = self.final_norm["norm"](x) * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+        img_x = x[:, :local_image_len, :] if x.shape[1] > local_image_len else x
+        img_x = self.final_norm["norm"](img_x) * (
+            1 + scale.unsqueeze(1)
+        ) + shift.unsqueeze(1)
 
-        patches, _ = self.final_linear(x[:, :local_image_len, :])
+        patches, _ = self.final_linear(img_x)
         if use_sp:
             patches = gather_seq(patches, N_img)
 

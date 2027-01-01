@@ -153,11 +153,11 @@ __global__ void act_kernel(const __grid_constant__ UnaryActivationParams params)
 constexpr uint32_t kSiluTableSize = 1u << 16;
 constexpr uint32_t kSiluTableThreads = 1024;
 
-template <typename T, bool kFastMath>
-__global__ void silu_rounding_table_kernel(T* __restrict__ table) {
+template <typename T, ActivationKind kAct, bool kFastMath>
+__global__ void activation_rounding_table_kernel(T* __restrict__ table) {
   const auto bits = static_cast<uint16_t>(blockIdx.x * blockDim.x + threadIdx.x);
   const T x = reinterpret_cast<const T&>(bits);
-  table[bits] = device::cast<T>(apply_activation_f32<ActivationKind::kSiLU, kFastMath>(device::cast<fp32_t>(x)));
+  table[bits] = device::cast<T>(apply_activation_f32<kAct, kFastMath>(device::cast<fp32_t>(x)));
 }
 
 /// \brief `act_and_mul_kernel<T, kSiLU, kUsePDL, kFastMath, false, true, kReuseInput>` with the
@@ -347,17 +347,32 @@ struct ActivationKernel {
     launch<true, true>(input, out, type, /*expert_ids=*/nullptr, /*expert_step=*/1);
   }
 
-  static void build_silu_rounding_table(const tvm::ffi::TensorView table) {
+  static void build_activation_rounding_table(const tvm::ffi::TensorView table, std::string type) {
     using namespace host;
     if constexpr (kSiluTableUnsupported) {
-      Panic("the SiLU table covers 16-bit types on CUDA only");
+      Panic("the activation rounding table covers 16-bit types on CUDA only");
     } else {
       auto device_ = SymbolicDevice{};
       device_.set_options<kDLGPU>();
       TensorMatcher({kSiluTableSize}).with_dtype<T>().with_device(device_).verify(table);
-      LaunchKernel(kSiluTableSize / 256, 256, device_.unwrap())(
-          silu_rounding_table_kernel<T, kFastMath>, static_cast<T*>(table.data_ptr()));
+      auto* ptr = static_cast<T*>(table.data_ptr());
+      if (type == "silu") {
+        LaunchKernel(kSiluTableSize / 256, 256, device_.unwrap())(
+            activation_rounding_table_kernel<T, ActivationKind::kSiLU, kFastMath>, ptr);
+      } else if (type == "gelu") {
+        LaunchKernel(kSiluTableSize / 256, 256, device_.unwrap())(
+            activation_rounding_table_kernel<T, ActivationKind::kGELU, kFastMath>, ptr);
+      } else if (type == "gelu_tanh") {
+        LaunchKernel(kSiluTableSize / 256, 256, device_.unwrap())(
+            activation_rounding_table_kernel<T, ActivationKind::kGELUTanh, kFastMath>, ptr);
+      } else {
+        Panic("unsupported rounding table activation type: ", type);
+      }
     }
+  }
+
+  static void build_silu_rounding_table(const tvm::ffi::TensorView table) {
+    build_activation_rounding_table(table, "silu");
   }
 
   /// \brief run_activation_with_rounding[_input_inplace] for SiLU through the table.

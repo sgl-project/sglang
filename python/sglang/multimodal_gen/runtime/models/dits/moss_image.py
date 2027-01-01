@@ -57,7 +57,10 @@ from sglang.kernels.ops.diffusion import (
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_cast_before_weight_modulate_bitexact,
     rmsnorm_cast_before_weight_rope_bitexact,
+    sync_moss_sm90_situ_weights,
     tensors_equal,
+    try_moss_sm90_paired_fa3_attention,
+    try_moss_sm90_quack_situ,
 )
 from sglang.multimodal_gen.configs.models.dits.moss_image import MOSSImageDiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
@@ -426,6 +429,9 @@ class _Block(nn.Module):
         return residual_gate_add(x, attn_out, params[2][:, None])
 
     def _ffn(self, y):
+        sm90_situ = try_moss_sm90_quack_situ(self, y)
+        if sm90_situ is not None:
+            return self.proj["ffn_down"](sm90_situ)
         hidden, gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
         return self.proj["ffn_down"](_situ(hidden, gate))
 
@@ -450,13 +456,22 @@ class _Block(nn.Module):
         q4_pair, k4_pair = _qk_norm_rope(
             self.q_norm, self.k_norm, q_pair, k_pair, pair_rope, self.heads
         )
-        out_pos = self._attend_heads(
-            q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
+        attn_pair = (
+            try_moss_sm90_paired_fa3_attention(
+                self.attention, q4_pair, k4_pair, v_pair, n_pos, self.heads
+            )
+            if q4_pair.shape[0] == 1 and q4_pair.shape[1] >= 16384
+            else None
         )
-        out_neg = self._attend_heads(
-            q4_pair[:, n_pos:], k4_pair[:, n_pos:], v_pair[:, n_pos:]
-        )
-        o_pair = self.proj["o"](torch.cat((out_pos, out_neg), dim=1))
+        if attn_pair is None:
+            out_pos = self._attend_heads(
+                q4_pair[:, :n_pos], k4_pair[:, :n_pos], v_pair[:, :n_pos]
+            )
+            out_neg = self._attend_heads(
+                q4_pair[:, n_pos:], k4_pair[:, n_pos:], v_pair[:, n_pos:]
+            )
+            attn_pair = torch.cat((out_pos, out_neg), dim=1)
+        o_pair = self.proj["o"](attn_pair)
         y2_pair, x_pair = _gated_resnorm_modulate(
             x_pair, o_pair, gate_a, self.norm2, scale_f, shift_f
         )
@@ -827,6 +842,9 @@ class MOSSImageTransformer(BaseDiT, LayerwiseOffloadableModuleMixin):
                     shard, x.shape[0], x.device
                 )
             defer_boundary = self._can_defer_block_boundary(self.layers)
+            sync_moss_sm90_situ_weights(
+                self.layers, hidden_states.device, height * width
+            )
             if neg is not None:
                 n_pos, n_neg = x.shape[1], neg.shape[1]
                 pair_rope = (

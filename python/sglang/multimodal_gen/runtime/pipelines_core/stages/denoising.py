@@ -21,6 +21,7 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
+    ERNIE_FUSED_GEGLU,
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
@@ -32,6 +33,7 @@ from sglang.kernels.ops.diffusion import (
     LINGBOT_VIDEO_RMSNORM,
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
+    LTX2_SM90_QUACK_FUSIONS,
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
@@ -212,12 +214,14 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # quantizes FC2's input before the reference BF16 intermediate exists
     ("high", FLUX2_NVFP4_SWIGLU_QUANT),
     ("lossless", FUSED_LINEAR_GELU),
+    ("lossless", ERNIE_FUSED_GEGLU),
     ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
     ("lossless", FUSED_LN_MODULATE),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
+    ("lossless", LTX2_SM90_QUACK_FUSIONS),
     # Ideogram's reference keeps the norm statistics in fp32; the
     # BF16-native kernel rounds them, which lowers accumulation precision
     ("high", FUSED_GATE_RMSNORM),
@@ -2861,6 +2865,9 @@ class DenoisingStage(PipelineStage):
             **guidance_kwargs,
             **kwargs,
         )
+        prepare_step_kwargs = getattr(current_model, "prepare_step_kwargs", None)
+        if prepare_step_kwargs is not None:
+            call_kwargs = prepare_step_kwargs(call_kwargs)
         runner = self._maybe_get_bcg_runner(current_model)
         if runner is not None:
             model_output = self._bcg_run(runner, call_kwargs, current_model)

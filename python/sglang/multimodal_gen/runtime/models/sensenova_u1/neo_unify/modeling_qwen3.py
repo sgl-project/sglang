@@ -25,6 +25,11 @@ from transformers.utils import TransformersKwargs, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion import (
+    try_sensenova_sm90_fa3_attention,
+    try_sensenova_sm90_packed_qkv,
+    try_sensenova_sm90_quack_swiglu,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.layernorm import RMSNorm
 
@@ -201,16 +206,6 @@ def _flash_or_sdpa(
         return out.transpose(1, 2).contiguous()
     if input_layout not in ("BSND", "BNSD"):
         raise ValueError(f"Unsupported attention input layout: {input_layout}")
-    if (
-        input_layout == "BNSD"
-        and backend == "flash"
-        and q.device.type == "cuda"
-        and attention_mask is None
-    ):
-        q = q.transpose(1, 2).contiguous()
-        k = k.transpose(1, 2).contiguous()
-        v = v.transpose(1, 2).contiguous()
-        input_layout = "BSND"
 
     seq_dim = 2 if input_layout == "BNSD" else 1
     if actual_seq_lengths_kv is not None:
@@ -291,7 +286,24 @@ def _flash_or_sdpa(
     # back to SDPA even if the user asked for ``flash`` — the alternative
     # (crashing on first forward) is worse, and ``set_attn_backend('flash')``
     # already guarded against the "package missing" case.
+    if _ATTN_BACKEND != "sdpa":
+        fa3_out = try_sensenova_sm90_fa3_attention(
+            q,
+            k,
+            v,
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            attention_mask=attention_mask,
+            input_layout=input_layout,
+        )
+        if fa3_out is not None:
+            return fa3_out
     if backend == "flash" and q.device.type == "cuda" and attention_mask is None:
+        if input_layout == "BNSD":
+            q = q.transpose(1, 2).contiguous()
+            k = k.transpose(1, 2).contiguous()
+            v = v.transpose(1, 2).contiguous()
         return flash_attn_func(
             q, k, v, dropout_p=dropout_p, softmax_scale=softmax_scale, causal=causal
         )
@@ -442,7 +454,9 @@ class Qwen3MLP(nn.Module):
         if self._use_npu_fused_mlp(x):
             gate_up = F.linear(x, self._pack_npu_gate_up_weights())
             return self.down_proj(npu_activation_ops.swiglu(gate_up))
-        intermediate = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
+        intermediate = try_sensenova_sm90_quack_swiglu(self, x)
+        if intermediate is None:
+            intermediate = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
         return _generation_projection(self.down_proj, intermediate, paired_cfg)
 
 
@@ -1001,17 +1015,22 @@ class Qwen3Attention(nn.Module):
         #   q/k/v: [B, S, H, D]
         # -----------------------------
         paired_cfg = kwargs.get("paired_cfg", False)
-        q_raw = _generation_projection(
-            self.q_proj_mot_gen, hidden_states, paired_cfg
-        ).view(hidden_shape)
-        k_raw = _generation_projection(
-            self.k_proj_mot_gen, hidden_states, paired_cfg
-        ).view(hidden_shape)
-        value_states = (
-            _generation_projection(self.v_proj_mot_gen, hidden_states, paired_cfg)
-            .view(hidden_shape)
-            .transpose(1, 2)
-        )  # [B,H,S,D]
+        packed_qkv = try_sensenova_sm90_packed_qkv(self, hidden_states)
+        if packed_qkv is not None:
+            q_proj_out, k_proj_out, v_proj_out = packed_qkv
+        else:
+            q_proj_out = _generation_projection(
+                self.q_proj_mot_gen, hidden_states, paired_cfg
+            )
+            k_proj_out = _generation_projection(
+                self.k_proj_mot_gen, hidden_states, paired_cfg
+            )
+            v_proj_out = _generation_projection(
+                self.v_proj_mot_gen, hidden_states, paired_cfg
+            )
+        q_raw = q_proj_out.view(hidden_shape)
+        k_raw = k_proj_out.view(hidden_shape)
+        value_states = v_proj_out.view(hidden_shape).transpose(1, 2)  # [B,H,S,D]
 
         precomputed_rope = kwargs.get("precomputed_rope")
         if precomputed_rope is not None:

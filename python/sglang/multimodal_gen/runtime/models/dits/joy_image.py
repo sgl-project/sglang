@@ -761,32 +761,48 @@ class JoyTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         if vec.shape[-1] > self.hidden_size:
             vec = vec.unflatten(1, (_MODULATION_FACTOR, -1))
 
-        txt_suffix_len = txt.shape[1] if sequence_shard_enabled else 0
+        allow_sm90_lossless = forward_batch is not None and quality_allows(
+            forward_batch.sampling_params.quality, "lossless"
+        )
+        sm90_normed_img = diffusion_kernels.try_run_joy_sm90_double_blocks(
+            self,
+            img,
+            txt,
+            vec,
+            vis_freqs_cis,
+            txt_freqs_cis,
+            sequence_shard_enabled=sequence_shard_enabled,
+            allow_lossless=allow_sm90_lossless,
+        )
+        if sm90_normed_img is not None:
+            img, _ = self.proj_out(sm90_normed_img)
+        else:
+            txt_suffix_len = txt.shape[1] if sequence_shard_enabled else 0
 
-        vis_complex_freqs = _joy_complex_freqs(vis_freqs_cis)
-        txt_complex_freqs = _joy_complex_freqs(txt_freqs_cis)
+            vis_complex_freqs = _joy_complex_freqs(vis_freqs_cis)
+            txt_complex_freqs = _joy_complex_freqs(txt_freqs_cis)
 
-        # Pass through DiT blocks
-        for block in self.double_blocks:
-            img, txt = block(
-                img,
-                txt,
-                vec,
-                vis_freqs_cis,
-                txt_freqs_cis,
-                vis_complex_freqs=vis_complex_freqs,
-                txt_complex_freqs=txt_complex_freqs,
-                num_replicated_suffix=txt_suffix_len,
-                fuse_image_gelu=fuse_image_gelu,
-            )
+            # Pass through DiT blocks
+            for block in self.double_blocks:
+                img, txt = block(
+                    img,
+                    txt,
+                    vec,
+                    vis_freqs_cis,
+                    txt_freqs_cis,
+                    vis_complex_freqs=vis_complex_freqs,
+                    txt_complex_freqs=txt_complex_freqs,
+                    num_replicated_suffix=txt_suffix_len,
+                    fuse_image_gelu=fuse_image_gelu,
+                )
 
-        if sequence_shard_enabled:
-            img = img.contiguous()
-            img = sequence_model_parallel_all_gather(img, dim=1)
-            if seq_shard_pad > 0:
-                img = img[:, :seq_len_orig, :]
+            if sequence_shard_enabled:
+                img = img.contiguous()
+                img = sequence_model_parallel_all_gather(img, dim=1)
+                if seq_shard_pad > 0:
+                    img = img[:, :seq_len_orig, :]
 
-        img, _ = self.proj_out(self.norm_out(img))
+            img, _ = self.proj_out(self.norm_out(img))
 
         # Restore patch layout expected by downstream latent decoding.
         img = rearrange(

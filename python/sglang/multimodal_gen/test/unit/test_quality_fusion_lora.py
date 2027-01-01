@@ -11,6 +11,7 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
+    ERNIE_FUSED_GEGLU,
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
@@ -22,6 +23,7 @@ from sglang.kernels.ops.diffusion import (
     LINGBOT_VIDEO_RMSNORM,
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
+    LTX2_SM90_QUACK_FUSIONS,
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
@@ -46,6 +48,8 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     wrap_with_lora_layer,
 )
+from sglang.multimodal_gen.runtime.models.dits.ernie_image import ErnieImageMLP
+from sglang.multimodal_gen.runtime.models.dits.ltx_2 import LTX2FeedForward
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenImageCrossAttention,
@@ -117,10 +121,29 @@ def _minimax_h3_swiglu_mlp():
     return site, ("fc1",), lambda site, x: site(x.reshape(-1, DIM)).view_as(x)
 
 
+def _ernie_geglu_mlp():
+    site = ErnieImageMLP(DIM, 4 * DIM, prefix="")
+    return site, ("gate_up_proj",), lambda site, x: site(x)
+
+
+def _ltx2_sm90_quack_ffn():
+    site = LTX2FeedForward(DIM, mult=4)
+    return site, ("proj_in", "proj_out"), lambda site, x: site(x)
+
+
 # a site builder returns (site, names of its LoRA-wrappable linears, call)
 _LORA_SITES = [
     pytest.param(
         FUSED_LINEAR_GELU, _wan_gelu_mlp, id="linear_gelu", marks=requires_cuda
+    ),
+    pytest.param(
+        ERNIE_FUSED_GEGLU, _ernie_geglu_mlp, id="ernie_geglu", marks=requires_cuda
+    ),
+    pytest.param(
+        LTX2_SM90_QUACK_FUSIONS,
+        _ltx2_sm90_quack_ffn,
+        id="ltx2_sm90_quack",
+        marks=requires_cuda,
     ),
     pytest.param(
         FUSED_LINEAR_SWIGLU,
