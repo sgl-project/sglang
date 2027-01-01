@@ -1,8 +1,8 @@
 """Mori's legacy (pre-negotiation) REGISTER, TRANSFER and AUX_DATA frames.
 
 Frames 0..16 are frozen byte for byte to match releases before the versioned
-wire format; REGISTER appends optional trailing frame 17 (dst_aux_item_lens),
-which older peers ignore and parse_register treats as optional. Parsers return
+wire format; REGISTER appends optional trailing frames 17 (dst_aux_item_lens)
+and 18 (pack_layout), which older peers ignore. Parsers return
 what the handlers use (KVArgsRegisterInfo, TransferInfo, AuxData); encoders
 take the sender's values.
 """
@@ -99,7 +99,7 @@ def _unpack_mem_desc_lists(blob: bytes) -> List[List[Optional[bytes]]]:
 
 def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
     """The decode rank's own registration, as REGISTER frames."""
-    return [
+    frames = [
         GUARD,
         _REGISTER_ROOM,
         info.endpoint.encode("ascii"),
@@ -124,6 +124,9 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
             else b""
         ),
     ]
+    if info.pack_layout is not None:
+        frames.append(msgspec.msgpack.encode(info.pack_layout))
+    return frames
 
 
 def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
@@ -159,6 +162,9 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             if _has(msg, 17)
             else None
         ),
+        pack_layout=msgspec.msgpack.decode(msg[18], type=dict)
+        if _has(msg, 18)
+        else None,
     )
 
 

@@ -47,6 +47,10 @@ class MoriHandle(Handle):
     def __init__(self, transfer_status: TransferStatus):
         self.transfer_status = transfer_status
 
+    @property
+    def untracked_submission(self) -> bool:
+        return getattr(self.transfer_status, "untracked_submission", False) is True
+
 
 class _ConvertedRanges(threading.local):
     # The ranges array this thread last converted for batch_write, a copy of its
@@ -164,6 +168,34 @@ class MoriTransport(Transport):
         }
         self._engine.register_remote_engine(unpacked_engine)
         return MoriRemoteBuffers(descs=unpacked_descs)
+
+    def create_packed_sender(
+        self, *, gpu_id: int, size_bytes: int, wait_completion, record_statuses
+    ):
+        from sglang.srt.disaggregation.mori.packed import MoriPackedKVSender
+
+        # The worker owns its staging registration separately: on an ambiguous
+        # submission it must retain both the registration and the engine past close().
+        return MoriPackedKVSender(
+            engine=self._engine,
+            gpu_id=gpu_id,
+            size_bytes=size_bytes,
+            wait_completion=lambda raw: wait_completion([MoriHandle(s) for s in raw]),
+            record_statuses=lambda raw: record_statuses([MoriHandle(s) for s in raw]),
+        )
+
+    def write_packed(
+        self,
+        *,
+        sender,
+        remote: MoriRemoteBuffers,
+        dst_keys: Sequence[BufferKey],
+        **kwargs,
+    ) -> List[MoriHandle]:
+        statuses = sender.send(
+            dst_descs=[remote.descs[key] for key in dst_keys], **kwargs
+        )
+        return [MoriHandle(status) for status in statuses]
 
     def write(
         self,

@@ -5226,13 +5226,30 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
             (dropped.room, dropped.host, dropped.port), (5, "10.0.0.2", 7000)
         )
 
+    def test_packing_layout_is_optional_and_does_not_replace_aux_lengths(self):
+        manager = self._manager()
+        layout = {"version": 2, "full": {"page_capacities": [16, 16]}, "swa": None}
+        manager.kv_args.mori_pack_layout = layout
+        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+            frames = manager.build_registration_frames(version=version)
+            info = manager._parse_prefill_inbound(frames)
+            self.assertEqual(info.dst_aux_item_lens, [64])
+            self.assertEqual(
+                info.pack_layout, None if version == self.HV1_TV1 else layout
+            )
+
     def test_tv1_export_is_frozen(self):
         """Mori's Transport Ver 1 (tv1) is on the wire: it speaks the shared tv1
         bodies and AUX_DATA, whose schema the Mooncake test pins, plus its own
         export. Change either with a new Transport Ver."""
         self.assertEqual(
             self.mori_conn.MoriKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), (MsgType.AUX_DATA, 1): WireAuxData},
+            {
+                **common_v1.shared_bodies(1),
+                (MsgType.AUX_DATA, 1): WireAuxData,
+                **common_v1.shared_bodies(2),
+                (MsgType.AUX_DATA, 2): WireAuxData,
+            },
         )
         self.assertEqual(
             _describe_wire_struct(self.mori_v1.MoriExport),
