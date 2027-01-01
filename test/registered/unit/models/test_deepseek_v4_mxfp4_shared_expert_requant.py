@@ -45,6 +45,28 @@ class TestQuantizeBlockFp8WeightToMxfp4(CustomTestCase):
         fp8_weight = weight_bf16.to(torch.float8_e4m3fn)
         return quantize_block_fp8_weight_to_mxfp4(fp8_weight, fp8_scale, list(block))
 
+    def test_mxfp4_encoder_bounds(self):
+        # Exercise the non-HIP encoder directly. A maximum of 6 pins the scale
+        # to one, so all exact boundaries and their neighbors survive scaling.
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=dtype)
+            below = bounds.nextafter(torch.zeros_like(bounds))
+            above = bounds.nextafter(torch.full_like(bounds, 6.0))
+            values = torch.cat(
+                [below, bounds, above, torch.tensor([6.0, 0.0, -0.0], dtype=dtype)]
+            )
+            x = torch.stack([values, -values])
+            encoded, scales = fp8_utils._MXFP4QuantizedData.quantize(x, x.shape[1])
+            magnitude = (x.abs().unsqueeze(-1) > bounds).sum(-1)
+            codes = (magnitude | ((x <= 0).long() << 3)).byte()
+            expected = codes[:, ::2] | (codes[:, 1::2] << 4)
+            self.assertTrue(torch.equal(encoded.quantized_data, expected))
+            self.assertTrue(torch.all(scales == 127))
+
+        invalid = torch.tensor([[float("nan"), 1.0], [float("inf"), 0.0]])
+        encoded, _ = fp8_utils._MXFP4QuantizedData.quantize(invalid, 2)
+        self.assertTrue(torch.all(encoded.quantized_data == 0x88))
+
     def test_packing_layout_contract(self):
         w = torch.zeros(1, 32, dtype=torch.bfloat16)
         w[0, 0] = 0.5  # code 1

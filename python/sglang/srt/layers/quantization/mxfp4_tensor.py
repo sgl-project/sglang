@@ -36,8 +36,13 @@ class MXFP4QuantizeUtil:
         def cast_fp4(x):
             sign = torch.sign(x)
             sign_bit = (2 - sign) // 2
-            ord_ = torch.sum(
-                (x.abs().unsqueeze(-1) - cls.E2M1_bounds.to(x.device)) > 0, dim=-1
+            # Count strictly smaller boundaries without a [..., 7] temporary.
+            # The original comparisons were all false for NaN.
+            ord_ = torch.bucketize(
+                x.abs().nan_to_num_(nan=0.0),
+                cls.E2M1_bounds.to(x.device),
+                right=False,
+                out_int32=True,
             )
             fp4_val = (sign_bit * 0b1000 + ord_).to(torch.uint8)
             return fp4_val
