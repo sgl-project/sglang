@@ -1256,6 +1256,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         # split text into list of normal text and special tokens
         text_parts = re.split(multimodal_tokens_pattern, prompt)
         # collect all data
+        data_by_modality = {
+            Modality.IMAGE: image_data,
+            Modality.VIDEO: video_data,
+            Modality.AUDIO: audio_data,
+        }
         data_iterators = {}
         if multimodal_tokens.image_token and image_data:
             data_iterators[Modality.IMAGE] = iter(image_data)
@@ -1263,6 +1268,21 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             data_iterators[Modality.VIDEO] = iter(video_data)
         if multimodal_tokens.audio_token and audio_data:
             data_iterators[Modality.AUDIO] = iter(audio_data)
+
+        # Items past the last placeholder are dropped, so media would bind to the
+        # wrong placeholders.
+        for modality in data_iterators:
+            num_placeholders = sum(
+                multimodal_tokens.get_modality_of_token(part) == modality
+                for part in text_parts
+            )
+            if len(data_by_modality[modality]) > num_placeholders:
+                raise _placeholder_mismatch_error(
+                    multimodal_tokens=multimodal_tokens,
+                    text_parts=text_parts,
+                    modality=modality,
+                    data_by_modality=data_by_modality,
+                )
 
         # futures: the futures of loaded data
         # task_info: modality, raw_data, and other metadata of each data
@@ -1334,11 +1354,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                     multimodal_tokens=multimodal_tokens,
                     text_parts=text_parts,
                     modality=multimodal_tokens.get_modality_of_token(text_part),
-                    data_by_modality={
-                        Modality.IMAGE: image_data,
-                        Modality.VIDEO: video_data,
-                        Modality.AUDIO: audio_data,
-                    },
+                    data_by_modality=data_by_modality,
                 ) from None
             except ValueError as e:
                 raise ValueError(
