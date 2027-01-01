@@ -2807,7 +2807,11 @@ def hc_mix_stats_sinkhorn_bf16x3(
     if (
         decode_grid
         and sm103_packed is not None
-        and (current_arch().is_sm(10, 3) or current_arch().is_sm(9, 0))
+        and (
+            current_arch().is_sm(10, 3)
+            or current_arch().is_sm(9, 0)
+            or current_arch().is_sm(12, 0)
+        )
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda
         and 0 < m <= 256

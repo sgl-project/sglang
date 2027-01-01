@@ -1,11 +1,12 @@
-"""SM120 reaches the compensated mHC projection through the explicit opt-in only.
+"""SM120 compensated bf16x3 mHC projection and Sinkhorn dispatch tests.
 
-arg_groups/model_hook.py turns SGLANG_OPT_DEEPGEMM_HC_PRENORM off on SM120 behind an
-``is_set()`` guard, so a user can still opt in. The load-time gate in deepseek_v4.py
-then decides whether that opt-in builds anything. These tests pin both halves of the
-contract: SM120 takes the pure-Triton bf16x3 route and never the DeepGEMM tf32 one,
-the row band is the only thing that selects it, and the coefficients match an fp64
-mirror of the reduce arithmetic.
+arg_groups/model_hook.py keeps ``SGLANG_OPT_DEEPGEMM_HC_PRENORM`` enabled by default on
+SM120 (``device_sm == 120``) for ``deepseek_v41`` when ``rl_on_policy_target is None``,
+and turns it off behind ``set_if_unset(False)`` otherwise so users can still override via
+environment variable. The load-time gate in ``deepseek_v4.py`` then decides whether to
+build the derived split weights. These tests pin both halves of the contract: SM120
+takes the pure-Triton bf16x3 route and never the DeepGEMM tf32 one, the row band selects
+the prefill path, and the coefficients match an fp64 mirror of the reduce arithmetic.
 
 Registered on ``1-gpu-small``, which scripts/ci/runner_configs.yml maps to a 5090, so
 the SM120 branch executes in CI instead of skipping on a mismatched card.
@@ -140,15 +141,18 @@ def test_opt_in_builds_bf16_parts_and_skips_deepgemm():
     assert layer._hc_attn_tf32_parts is None, (
         "SM120 was routed into the DeepGEMM tf32 branch"
     )
+    from sglang.kernels.arch import current_arch
+
     assert layer.attn_hc.bf16_parts is parts
     assert layer.attn_hc.tf32_parts is None
+    assert (layer.attn_hc.sm103_packed is not None) == current_arch().is_sm(12, 0)
 
-    # The default stays off: without the opt-in the weight triple is never built,
-    # so its resident cost is not paid by workloads that never ask for it.
+    # When explicitly disabled, the weight caches are never built.
     with _sm120_platform(), envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(False):
         DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache(layer)
     assert layer._hc_attn_bf16_parts is None
     assert layer.attn_hc.bf16_parts is None
+    assert layer.attn_hc.sm103_packed is None
 
 
 @pytest.mark.parametrize("num_tokens", [4096, 8192])
@@ -180,9 +184,39 @@ def test_in_band_rows_use_the_compensated_projection(monkeypatch, num_tokens):
         torch.testing.assert_close(result.double(), expected, rtol=1e-5, atol=2e-6)
 
 
-@pytest.mark.parametrize("num_tokens", [1, 64])
+@pytest.mark.skipif(
+    get_device_sm() != 120, reason="128-slice TMA decode path targets SM120"
+)
+@pytest.mark.parametrize("num_tokens", [1, 64, 144])
+def test_decode_rows_use_tma_sinkhorn(monkeypatch, num_tokens):
+    """Decode and verify batches (<= 256) take the 128-slice TMA projection."""
+    from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
+    from sglang.srt.environ import envs
+    from sglang.srt.models import deepseek_v4_mhc as model_mhc
+    from sglang.srt.models.deepseek_v4 import DeepseekV4DecoderLayer
+
+    x, w, scale, base, layer = _material(num_tokens, seed=21)
+    calls = []
+    real_tma = sm103.hc_mix_stats_sinkhorn_sm103
+
+    def spy_tma(*args, **kwargs):
+        calls.append(args[1])
+        return real_tma(*args, **kwargs)
+
+    monkeypatch.setattr(sm103, "hc_mix_stats_sinkhorn_sm103", spy_tma)
+    with _sm120_platform(), envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(True):
+        DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache(layer)
+        actual = model_mhc.mix_stats(layer.attn_hc, x)
+
+    assert calls, "decode rows did not reach the 128-slice TMA projection"
+    assert calls[0] is layer.attn_hc.sm103_packed
+    for result, expected in zip(actual, _fp64_triplet(x, w, scale, base)):
+        torch.testing.assert_close(result.double(), expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("num_tokens", [512])
 def test_out_of_band_rows_stay_on_the_partial_path(monkeypatch, num_tokens):
-    """Decode and small prefill keep the split-K partial kernel and stay correct."""
+    """Mid-band prefills (256 < m < 4096) keep the split-K partial kernel."""
     from sglang.srt.environ import envs
     from sglang.srt.models import deepseek_v4_mhc as model_mhc
     from sglang.srt.models.deepseek_v4 import DeepseekV4DecoderLayer

@@ -3691,7 +3691,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 # row count.
                 self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
                 self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
-                if get_platform().is_sm90:
+                from sglang.kernels.arch import current_arch
+
+                if get_platform().is_sm90 or current_arch().is_sm(12, 0):
                     from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
                         pack_hc_weight_sm103,
                     )
@@ -3886,6 +3888,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         if (
             envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
             and not _is_hip
+            and not get_platform().is_sm120
             and x.shape[0] >= _HC_PRENORM_DEEPGEMM_MIN_TOKENS
         ):
             from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
