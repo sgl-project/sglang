@@ -798,6 +798,24 @@ def capture_prefill_graph(
     return prefill_runner
 
 
+def decode_graph_capture_skipped(model_runner: ModelRunner) -> bool:
+    """Whether capture_decode_graph returns without capturing a decode graph."""
+    # A PD prefill server never replays the target-verify graph, and its pool
+    # is built without the spec-verify scratch the capture would need.
+    if (
+        model_runner.spec_algorithm.is_speculative()
+        and not model_runner.is_draft_worker
+        and get_disagg().disaggregation_mode == "prefill"
+    ):
+        return True
+    if not model_runner.is_generation:
+        # TODO: Currently, cuda graph only captures decode steps, which only exists for generation models
+        return True
+    if get_model().model_impl.lower() == ModelImpl.MINDSPORE:
+        return True
+    return check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+
+
 def capture_decode_graph(
     *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
 ) -> Optional[BaseRunner]:
@@ -815,21 +833,7 @@ def capture_decode_graph(
     else:
         memory_phase = "decode"
 
-    # A PD prefill server never replays the target-verify graph, and its pool
-    # is built without the spec-verify scratch the capture would need.
-    if (
-        model_runner.spec_algorithm.is_speculative()
-        and not model_runner.is_draft_worker
-        and get_disagg().disaggregation_mode == "prefill"
-    ):
-        return None
-    if not model_runner.is_generation:
-        # TODO: Currently, cuda graph only captures decode steps, which only exists for generation models
-        return None
-
-    if get_model().model_impl.lower() == ModelImpl.MINDSPORE:
-        return None
-    if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+    if decode_graph_capture_skipped(model_runner):
         return None
 
     if getattr(model_runner, "device", None) == "cpu":

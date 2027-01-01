@@ -258,6 +258,33 @@ def _allocate_decode_buffers(
     )
 
 
+def _pp_deep_gemm_warmup_allowed(model_runner: ModelRunner) -> bool:
+    return bool(
+        envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and not model_runner.spec_algorithm.is_speculative()
+    )
+
+
+def pp_parallel_deep_gemm_warmup_enabled(model_runner: ModelRunner) -> bool:
+    return get_parallel().pp_size > 1 and _pp_deep_gemm_warmup_allowed(model_runner)
+
+
+def kernel_warmup_runs_decode(model_runner: ModelRunner) -> bool:
+    """Whether warmup runs a decode-shaped dummy forward, even on a PD prefill
+    worker: the FlashInfer autotune of a generation model, or the PP-parallel
+    DeepGEMM warmup when it sweeps decode. A speculative draft autotunes only
+    inside its own decode graph capture, so it runs no decode here."""
+    mr = model_runner
+    if mr.device != "cuda":
+        return False
+    return (mr.is_generation and should_run_flashinfer_tuning_pass(mr)) or (
+        pp_parallel_deep_gemm_warmup_enabled(mr)
+        and mr.is_generation
+        and get_disagg().disaggregation_mode != "prefill"
+    )
+
+
 class BaseRunner(ABC):
     capture_usage: Optional[GraphCaptureUsage] = None
 
@@ -348,11 +375,8 @@ class BaseRunner(ABC):
             align = math.lcm(align, self.attn_tp_size)
 
         runs = []
-        warmup_deep_gemm = (
-            envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
-            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and not mr.spec_algorithm.is_speculative()
-        )
+        # _warmup only calls this with pp_size > 1.
+        warmup_deep_gemm = _pp_deep_gemm_warmup_allowed(mr)
         if warmup_deep_gemm:
             # Cover DeepGEMM split counts down to one split at 64 rows per SM.
             sms = torch.cuda.get_device_properties(self.device).multi_processor_count
