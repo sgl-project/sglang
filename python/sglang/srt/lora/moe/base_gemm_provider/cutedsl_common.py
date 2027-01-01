@@ -46,12 +46,11 @@ class _GemmScheduleFields(TypedDict):
 class CuteDslTileMixin:
     """Shared CuTeDSL tile logic. The format subclass supplies _prepare_dummy."""
 
-    NARROW_TOKEN_WIDTH = 8
     WIDE_TOKEN_WIDTH = 64
     XWIDE_TOKEN_WIDTH = 128
     PERSISTENT_CLUSTERS = 128
-    WIDE_EXPECTED_M_THRESHOLD = 12
-    XWIDE_EXPECTED_M_THRESHOLD = 64
+    # (exclusive expected_m upper bound, token_width) below XWIDE_TOKEN_WIDTH.
+    _TILE_LADDER = ((6, 8), (12, 16), (28, 32), (64, 64))
     OUTPUT_WIDTH = 128
 
     # Supplied by the concrete provider: class attributes ...
@@ -128,12 +127,13 @@ class CuteDslTileMixin:
         ):
             xwide_clusters = 152
         tile_set = (
-            (self.NARROW_TOKEN_WIDTH, self.PERSISTENT_CLUSTERS),
-            (self.WIDE_TOKEN_WIDTH, self.PERSISTENT_CLUSTERS),
+            *(
+                (width, self.PERSISTENT_CLUSTERS)
+                for _, width in self._TILE_LADDER
+                if not drop_narrow_tile or width >= self.WIDE_TOKEN_WIDTH
+            ),
             (self.XWIDE_TOKEN_WIDTH, xwide_clusters),
         )
-        if drop_narrow_tile:
-            tile_set = tile_set[1:]
 
         version = cutedsl_version()
         self._config_table = load_config_table(
@@ -237,15 +237,16 @@ class CuteDslTileMixin:
         """Widen the tuned choice if needed to fit the packed schedule."""
         if self._config_table is not None:
             performance_width = self._config_table.pick(expected_m)["token_width"]
-        elif expected_m >= self.XWIDE_EXPECTED_M_THRESHOLD and self._xwide_by_heuristic:
-            performance_width = self.XWIDE_TOKEN_WIDTH
-        elif (
-            expected_m >= self.WIDE_EXPECTED_M_THRESHOLD
-            or self.NARROW_TOKEN_WIDTH not in self._compiled
-        ):
-            performance_width = self.WIDE_TOKEN_WIDTH
         else:
-            performance_width = self.NARROW_TOKEN_WIDTH
+            performance_width = (
+                self.XWIDE_TOKEN_WIDTH
+                if self._xwide_by_heuristic
+                else self.WIDE_TOKEN_WIDTH
+            )
+            for upper, width in self._TILE_LADDER:
+                if expected_m < upper:
+                    performance_width = width
+                    break
         for width in sorted(self._compiled):
             if (
                 width >= performance_width

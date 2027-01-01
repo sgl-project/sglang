@@ -224,8 +224,4 @@ class CuteDslBf16ContiguousProvider(_CuteDslBf16Mixin, ContiguousRowDomainProvid
         from sglang.kernels.ops.lora.moe.cutedsl.api import prepare_contiguous_bf16
 
         self._prepare_gemm = prepare_contiguous_bf16
-        # Hopper prefill uses wide tiles.
-        device_capability = torch.cuda.get_device_capability(
-            quant_info.w13_weight.device
-        )
-        self._init_tiles(quant_info, drop_narrow_tile=device_capability < (10, 0))
+        self._init_tiles(quant_info)

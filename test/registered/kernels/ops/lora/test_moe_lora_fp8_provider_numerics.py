@@ -355,9 +355,18 @@ def test_fp8_cutedsl_ep_tile_selection_and_thresholds(rows):
     info, w13_eff, w2_eff = _quant_info(w13, w2, num_experts=global_experts)
     provider = select_provider_cls(rows, "fp8", "cutedsl")(info)
 
-    # Boundaries around WIDE=12 (em 11 vs 12) and XWIDE=64 (em 63 vs 64) under EP4.
+    # Adjacent token boundaries (em 5/6, 11/12, 27/28, 63/64) under EP4.
     xwide = 128 if torch.cuda.get_device_capability()[0] >= 10 else 64
-    for tokens, want_width in ((88, 8), (89, 64), (504, 64), (505, xwide)):
+    for tokens, want_width in (
+        (40, 8),
+        (41, 16),
+        (88, 16),
+        (89, 32),
+        (216, 32),
+        (217, 64),
+        (504, 64),
+        (505, xwide),
+    ):
         with get_context().override_server_args():
             state = provider.prepare(hidden[:tokens], topk_ids[:tokens], _TOPK)
         assert state.token_width == want_width
@@ -366,17 +375,19 @@ def test_fp8_cutedsl_ep_tile_selection_and_thresholds(rows):
         )
         assert provider.stage_rows(tokens, _TOPK) == got_rows
 
-    # Full GEMM numerics at T=88 (EP4 shifts em 44 -> 11, changing tile 64 -> 8).
-    ids_88 = topk_ids[:88]
-    _check_gemms(
-        provider,
-        hidden[:88],
-        ids_88,
-        _activations(int((ids_88 >= 0).sum()), hidden.device),
-        w13_eff,
-        w2_eff,
-        4e-2,
-    )
+    # Full GEMM numerics on both intermediate tiles (tw=16 at T=41, tw=32 at T=89)
+    # where EP4 shifts tile selection relative to local-expert counts.
+    for tokens in (41, 89):
+        ids = topk_ids[:tokens]
+        _check_gemms(
+            provider,
+            hidden[:tokens],
+            ids,
+            _activations(int((ids >= 0).sum()), hidden.device),
+            w13_eff,
+            w2_eff,
+            4e-2,
+        )
 
 
 def test_fp8_kernel_rejects_tiles_the_scale_epilogue_cannot_index():

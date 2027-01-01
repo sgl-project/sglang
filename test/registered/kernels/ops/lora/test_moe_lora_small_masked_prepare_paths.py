@@ -81,7 +81,7 @@ def test_small_prepare_admission_boundaries():
         (768, 1, 2, 16, 16),
         (1536, 3, 3, 16, 16),
         (1032, 8, 4, 16, 16),
-        # EP4: 32 pairs over 8 global experts -> em=4 (<12 -> tw=8); local=2 would pick 64.
+        # EP4: 32 pairs over 8 global experts -> em=4 (<6 -> tw=8); local=2 would pick 32.
         (1032, 8, 4, 2, 8),
     ],
 )
