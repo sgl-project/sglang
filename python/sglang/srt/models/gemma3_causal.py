@@ -15,6 +15,7 @@
 # ==============================================================================
 import copy
 import json
+import math
 from typing import Iterable, List, Optional, Set, Tuple
 
 import einops
@@ -204,8 +205,19 @@ class Gemma3Attention(nn.Module):
             self.sliding_window = get_attention_sliding_window_size(config)
         else:
             # Global attention. Use the values in config.json.
-            self.rope_theta = rope_params["full_attention"].get("rope_theta", 1000000.0)
+            global_rope = rope_params["full_attention"]
+            self.rope_theta = global_rope.get("rope_theta", 1000000.0)
             self.rope_scaling = {"rope_type": "default"}
+            if (
+                _is_cpu
+                and _is_cpu_amx_available
+                and global_rope.get("rope_type") == "linear"
+            ):
+                # AMX uses this cache instead of the model-level position embeddings.
+                # Gemma 3 already includes the linear factor in its context length.
+                factor = float(global_rope["factor"])
+                self.rope_scaling = {"rope_type": "linear", "factor": factor}
+                max_position_embeddings = math.ceil(max_position_embeddings / factor)
             self.sliding_window = None
         self.rotary_emb = get_rope(
             self.head_dim,
@@ -253,13 +265,14 @@ class Gemma3Attention(nn.Module):
         # [s, h * head_dim]
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        # [s, h, head_dim]
-        q = q.unflatten(-1, (self.num_heads, self.head_dim))
+        # CPU RMSNorm requires 2D or 4D input. Keep the singleton axis through RoPE.
+        q = q.unflatten(-1, (1, self.num_heads, self.head_dim))
         q = self.q_norm(q)
-        k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+        k = k.unflatten(-1, (1, self.num_kv_heads, self.head_dim))
         k = self.k_norm(k)
         q, k = self.rotary_emb(positions, q, k)
 
+        q, k = q.squeeze(1), k.squeeze(1)
         attn_output = self.attn(q, k, v, forward_batch=forward_batch)
 
         # [s, h * head_dim]
