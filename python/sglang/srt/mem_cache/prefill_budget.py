@@ -113,6 +113,9 @@ class DecodingRequest(NamedTuple):
     # The tree nodes its lock holds, (node, tokens), root first. A node several
     # requests hold is counted once and freed when its last user finishes.
     prefix_path: Tuple[Tuple[Hashable, int], ...] = ()
+    # Decode steps that other requests run before this request finishes
+    # prefilling and starts decoding (e.g., mixed chunks or decode intervals).
+    start_delay: int = 0
 
 
 class DecodeProjection(NamedTuple):
@@ -153,7 +156,7 @@ class DecodeProjection(NamedTuple):
         first."""
         finishes = sorted(
             (r for r in self.requests if r.tokens_left > 0),
-            key=lambda r: r.tokens_left,
+            key=lambda r: r.start_delay + r.tokens_left,
         )
         # A node a request that does not decode holds is never freed here.
         held = {
@@ -182,16 +185,25 @@ class DecodeProjection(NamedTuple):
                 return tokens
             return tokens // page_size * page_size
 
+        has_delay = any(r.start_delay > 0 for r in finishes)
         peak, freed = 0, 0
         for i, r in enumerate(finishes):
             # tokens_left is conservative: the last token is never stored.
             # With page_size > 1, bound growth up to whole pages and credit
             # only whole private/released pages so partial pages cannot
             # undercount physical decode demand.
-            num_decoding = len(finishes) - i
-            stage = (
-                _ceil_page(r.tokens_left + self.reserve_tokens) * num_decoding - freed
-            )
+            if not has_delay:
+                num_decoding = len(finishes) - i
+                added = _ceil_page(r.tokens_left + self.reserve_tokens) * num_decoding
+            else:
+                finish_step = r.start_delay + r.tokens_left
+                added = 0
+                for q in finishes[i:]:
+                    if finish_step > q.start_delay:
+                        added += _ceil_page(
+                            finish_step - q.start_delay + self.reserve_tokens
+                        )
+            stage = added - freed
             peak = max(peak, stage)
             freed += _floor_page(r.private_tokens) + _floor_page(released[i])
         return self.headroom * (self.upfront_tokens + peak)
@@ -507,9 +519,11 @@ class PrefillBudget:
             return (
                 total_tokens + state_slots * self.state_slot_cost < self.remaining_total
             )
+        # The peak already charges each decode's last token, which is never
+        # stored, and the reserve, so a price equal to the room still fits.
         return (
             decode_projection.paged_input + decode_projection.peak_tokens()
-            < self.remaining_current
+            <= self.remaining_current
         )
 
     def _write_storage_tokens(self, write: PrefillWrite) -> int:
@@ -560,14 +574,13 @@ class PrefillBudget:
     ) -> int | None:
         if decode_projection is None:
             available_tokens = int(self.remaining_total)
+        elif (
+            decode_projection.paged_input + decode_projection.peak_tokens()
+            <= self.remaining_current
+        ):
+            available_tokens = chunk_limit
         else:
-            available_tokens = int(
-                self.remaining_current
-                - decode_projection.paged_input
-                - decode_projection.peak_tokens()
-            )
-            if self.page_size > 1 and available_tokens > 0:
-                available_tokens = available_tokens // self.page_size * self.page_size
+            return None
         if is_cp_sharded_padded():
             available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
         available = min(

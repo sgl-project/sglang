@@ -573,11 +573,9 @@ def max_bootstrap_input_len(*, capacity: int, page_size: int, shard_size: int) -
     head of the queue forever."""
     # Strictest check, an ignore_eos request's decode projection: page-rounded
     # prompt, one page per shard, and 1 new token + 1 spare token rounded up to
-    # page_size must stay strictly below capacity.
+    # page_size must fit within capacity.
     decode_tokens = -(-2 // page_size) * page_size
-    return (
-        (capacity - shard_size * page_size - decode_tokens - 1) // page_size * page_size
-    )
+    return (capacity - shard_size * page_size - decode_tokens) // page_size * page_size
 
 
 def maybe_release_metadata_buffer(

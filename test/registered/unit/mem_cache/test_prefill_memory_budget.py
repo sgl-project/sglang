@@ -13,6 +13,7 @@ import torch
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_context
 from sglang.srt.hardware_backend.npu.ring_swa import RingRegionAllocator
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -719,9 +720,9 @@ class TestRunningDecodeReservation(CustomTestCase):
     def test_ignore_eos_admission_and_chunk_continuation_use_decode_projection(self):
         """When remaining_total is exhausted by exact-length decodes, exact
         waiters keep the queue open and exact chunked continuations advance
-        within running-only projected headroom, while non-exact requests stay
-        gated on remaining_total and short-output continuations cannot credit
-        freeing their own prompt KV before prefill completes."""
+        while their own decode projection fits, while non-exact requests stay
+        gated on remaining_total and chunked requests whose full remaining
+        prompt plus decode projection do not fit still park."""
 
         def make_req(rid, prompt_len, max_new, *, ignore_eos, base):
             req = Req(
@@ -799,8 +800,9 @@ class TestRunningDecodeReservation(CustomTestCase):
             adder2.add_chunked_req(long_req, adder2.chunk_budget(long_req))
             self.assertLess(adder2.rem_total_tokens, 0)
             self.assertFalse(adder2.chunked_req_waits)
-            # 2000 free - (651*3 peak + 1 write overhead) = 46 tokens.
-            self.assertEqual(long_req.extend_end - long_req.prefix_len, 46)
+            # Full remaining prompt (801) + projected peak (953) = 1754 <= 2000,
+            # so the continuation takes its full 512-token chunk without parking.
+            self.assertEqual(long_req.extend_end - long_req.prefix_len, 512)
 
             long_eos = make_req("long_eos", 1000, 100, ignore_eos=False, base=900)
             long_eos.init_next_round_input(cache2)
@@ -843,6 +845,70 @@ class TestRunningDecodeReservation(CustomTestCase):
             adder3.add_chunked_req(short_chunk, adder3.chunk_budget(short_chunk))
             self.assertTrue(adder3.chunked_req_waits)
             self.assertEqual(adder3.can_run_list, [])
+
+            # 4. With page_size > 1, a request within the empty-pool door clip
+            #    (e.g. page 64, pool 640, prompt 64, max_new_tokens 500..511) is
+            #    admitted instead of returning NO_TOKEN forever.
+            from sglang.srt.mem_cache.allocator.paged import (
+                PagedTokenToKVPoolAllocator,
+            )
+
+            for max_new, should_admit in ((500, True), (511, True), (512, False)):
+                alloc4 = PagedTokenToKVPoolAllocator(
+                    640, 64, torch.bfloat16, "cpu", None, False
+                )
+                cache4 = RadixCache.create_simulated(mock_allocator=alloc4)
+                cache4.page_size = 64
+                door_req = make_req(
+                    f"door_{max_new}", 64, max_new, ignore_eos=True, base=1200
+                )
+                door_req.init_next_round_input(cache4)
+                adder4 = PrefillAdder(
+                    page_size=64,
+                    tree_cache=cache4,
+                    token_to_kv_pool_allocator=alloc4,
+                    running_batch=SimpleNamespace(reqs=[]),
+                    estimator=DecodeTokenEstimator.fixed(1.0),
+                    rem_input_tokens=4096,
+                    rem_chunk_tokens=4096,
+                )
+                out4 = adder4.add_one_req(
+                    door_req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(out4.admitted, should_admit)
+
+            # 5. Mixed chunks and prefill_decode_interval account for running
+            #    decode steps executed between a chunked request's chunks.
+            #    Running r1, r2 each have 100 left; cand has prompt 300 (3 chunks
+            #    of 100), max_new=10. Without inter-chunk decodes, peak before
+            #    cand frees is 11*3 = 33 (+301 paged_input = 334). With 2 extra
+            #    chunks and 4 decode steps per chunk (start_delay=8), r1 and r2
+            #    decode 18+1 tokens each before cand frees (peak=49, total=350).
+            for decode_interval, should_admit in ((0, True), (4, False)):
+                alloc5 = TokenToKVPoolAllocator(540, torch.bfloat16, "cpu", None, False)
+                cache5 = RadixCache.create_simulated(mock_allocator=alloc5)
+                m1 = make_req("m1", 100, 100, ignore_eos=True, base=2000)
+                m2 = make_req("m2", 100, 100, ignore_eos=True, base=2200)
+                alloc5.alloc(100)
+                alloc5.alloc(100)
+                cand = make_req("cand", 300, 10, ignore_eos=True, base=2500)
+                cand.init_next_round_input(cache5)
+                with get_context().override_server_args(
+                    prefill_decode_interval=decode_interval
+                ):
+                    adder5 = PrefillAdder(
+                        page_size=1,
+                        tree_cache=cache5,
+                        token_to_kv_pool_allocator=alloc5,
+                        running_batch=SimpleNamespace(reqs=[m1, m2]),
+                        estimator=DecodeTokenEstimator.fixed(1.0),
+                        rem_input_tokens=4096,
+                        rem_chunk_tokens=100,
+                    )
+                    out5 = adder5.add_one_req(
+                        cand, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertEqual(out5.admitted, should_admit)
 
     def test_next_pass_reserves_running_window_growth(self):
         # The last pass admitted A, which now decodes. The tree owns A's prompt
@@ -1017,12 +1083,12 @@ class TestDecodeProjection(unittest.TestCase):
         node = ("prefix", 100)
         # The prefix stays held until the later of its users finishes.
         first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
-        self.assertTrue(self._fits(47, first, last))
-        self.assertFalse(self._fits(46, first, last))
+        self.assertTrue(self._fits(46, first, last))
+        self.assertFalse(self._fits(45, first, last))
         # It comes back once, not once per user.
         users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
-        self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
-        self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertTrue(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertFalse(self._fits(190, *users, DecodingRequest(300, 5)))
 
     def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
         rng = random.Random(1)
@@ -1111,7 +1177,11 @@ class TestDecodeProjection(unittest.TestCase):
         for page_size in (1, 16, 64):
             for _ in range(200):
                 requests = [
-                    DecodingRequest(rng.randint(1, 200), rng.randint(0, 300))
+                    DecodingRequest(
+                        rng.randint(1, 200),
+                        rng.randint(0, 300),
+                        start_delay=rng.choice((0, 0, rng.randint(1, 20))),
+                    )
                     for _ in range(rng.randint(1, 8))
                 ]
                 exact_sum = sum(
