@@ -2572,6 +2572,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ):
         from sglang.srt.disaggregation.common.staging_buffer import (
             compute_head_slice_params,
+            resolve_swa_total_kv_heads,
             resolve_total_kv_heads,
         )
 
@@ -2597,8 +2598,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     layout.state_data_lens[state_index], dst_lens
                 )
             )
-        # SWA layers share the full-attention KV head count, as in _send_swa_state_slice.
-        total_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        is_swa_state = (
+            state_index is not None
+            and self.kv_args.state_types[state_index] == StateType.SWA
+        )
+        total_heads = (
+            resolve_swa_total_kv_heads(self.kv_args, self.attn_tp_size)
+            if is_swa_state
+            else resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        )
         head_start, heads, dst_head_start, _ = compute_head_slice_params(
             src_attn_tp_size=self.attn_tp_size,
             dst_attn_tp_size=layout.attn_tp_size,

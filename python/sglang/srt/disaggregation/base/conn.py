@@ -134,6 +134,7 @@ class KVArgs:
     gpu_id: int
     kv_head_num: int
     total_kv_head_num: int
+    swa_total_kv_head_num: int = 0
     # Main KV is the MSA-v1 NVFP4 page-row layout: [K, K scale, V, V scale] per page,
     # each component head-major.
     main_kv_page_row: bool = False

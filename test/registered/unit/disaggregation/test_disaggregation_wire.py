@@ -2502,6 +2502,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         src_ptrs,
         item_len,
         state_type=StateType.SWA,
+        full_heads=None,
     ):
         prefill = object.__new__(backend)
         prefill.attn_tp_size = prefill_tp
@@ -2511,7 +2512,8 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             engine_rank=src_rank,
             gpu_id=0,
             page_size=self.PAGE_SIZE,
-            total_kv_head_num=total_heads,
+            total_kv_head_num=total_heads if full_heads is None else full_heads,
+            swa_total_kv_head_num=0 if full_heads is None else total_heads,
             prefill_start_layer=0,
             state_types=[state_type],
             state_data_ptrs=[src_ptrs],
@@ -2549,6 +2551,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         decode_tp,
         total_heads,
         state_type=StateType.SWA,
+        full_heads=None,
     ):
         if state_type == StateType.DRAFT_RING:
             src_items, dst_items, tokens_per_item = (
@@ -2622,6 +2625,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     src_ptrs=src_ptrs,
                     item_len=src_item_len,
                     state_type=state_type,
+                    full_heads=full_heads,
                 )
                 prefill._tp_up_scratch = self._scratch_pool(scratch)
                 with patch(
@@ -3056,6 +3060,77 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                         decode_tp=decode_tp,
                         total_heads=total_heads,
                     )
+
+    def test_decode_ranks_receive_their_swa_heads_when_full_heads_differ(self):
+        """SWA state slicing must use swa_total_kv_head_num instead of full-attention total_kv_head_num."""
+        for backend, send in (
+            (MooncakeKVManager, self._send_mooncake),
+            (NixlKVManager, self._send_nixl),
+        ):
+            for prefill_tp, decode_tp in ((2, 4), (4, 2)):
+                with self.subTest(
+                    backend=backend.__name__,
+                    prefill_tp=prefill_tp,
+                    decode_tp=decode_tp,
+                ):
+                    self._check_transfer(
+                        backend=backend,
+                        send=send,
+                        prefill_tp=prefill_tp,
+                        decode_tp=decode_tp,
+                        total_heads=8,
+                        full_heads=2,
+                    )
+
+        # NIXL packed SWA send uses swa_total_kv_head_num when state_index is SWA.
+        src_item_len = self.PAGE_SIZE * 4 * self.HEAD_BYTES
+        dst_item_len = self.PAGE_SIZE * 2 * self.HEAD_BYTES
+        sent = []
+        packer = SimpleNamespace(send=lambda **kw: sent.append(kw))
+        for dst_rank in range(4):
+            src_rank = dst_rank // 2
+            prefill = self._prefill_manager(
+                backend=NixlKVManager,
+                src_rank=src_rank,
+                prefill_tp=2,
+                total_heads=8,
+                src_ptrs=[0x1000, 0x2000],
+                item_len=src_item_len,
+                full_heads=2,
+            )
+            prefill.kv_args.state_data_lens = [[src_item_len * 8, src_item_len * 8]]
+            attach_nixl_transport(
+                prefill,
+                Mock(),
+                state=prefill.kv_args.state_data_ptrs,
+                peers=("decode",),
+                peer_state=[[0x3000, 0x4000]],
+                peer_layout=nixl_peer_layout(
+                    attn_tp_size=4,
+                    tp_rank=dst_rank,
+                    state_item_lens=[[dst_item_len, dst_item_len]],
+                    state_data_lens=[[dst_item_len * 8, dst_item_len * 8]],
+                ),
+            )
+            prefill._send_packed_kvcache(
+                packer=packer,
+                peer=prefill._peers["decode"],
+                src_pages=[0],
+                dst_pages=[0],
+                state_index=0,
+            )
+        self.assertEqual(
+            [
+                (c["src_page_bytes"], c["dst_page_bytes"], c["head_offset_bytes"])
+                for c in sent
+            ],
+            [
+                (src_item_len, dst_item_len, 0),
+                (src_item_len, dst_item_len, 2 * self.HEAD_BYTES),
+                (src_item_len, dst_item_len, 0),
+                (src_item_len, dst_item_len, 2 * self.HEAD_BYTES),
+            ],
+        )
 
     def test_decode_ranks_receive_their_heads_of_the_draft_ring(self):
         for prefill_tp, decode_tp, total_heads in self.RING_TOPOLOGIES:

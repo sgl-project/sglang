@@ -1131,6 +1131,17 @@ def resolve_total_kv_heads(
     )
 
 
+def resolve_swa_total_kv_heads(
+    kv_args,
+    attn_tp_size: int,
+) -> int:
+    """Resolve the global SWA KV head count, falling back to full-attention."""
+    total = getattr(kv_args, "swa_total_kv_head_num", 0)
+    if total > 0:
+        return total
+    return resolve_total_kv_heads(kv_args, attn_tp_size)
+
+
 def staging_grid_tokens(chunked_prefill_size: Optional[int], page_size: int) -> int:
     """Token width of one staging grid slot; shared by prefetch and the
     sender's grid alignment."""
