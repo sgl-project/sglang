@@ -58,6 +58,8 @@ register_cpu_ci(est_time=5, suite="extra-test-cpu-intel")
 
 
 class _DummyTokenizer:
+    eos_token_id = None
+
     def __init__(self, token_map):
         self._token_map = token_map
 

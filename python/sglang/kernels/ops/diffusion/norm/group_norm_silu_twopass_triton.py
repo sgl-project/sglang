@@ -334,9 +334,7 @@ def _conv_bias_ok(x: torch.Tensor, conv_bias: torch.Tensor | None) -> bool:
         return True
     c = x.shape[1] if x.dim() == 4 else x.shape[-1]
     return (
-        isinstance(conv_bias, torch.Tensor)
-        and conv_bias.is_cuda
-        and conv_bias.device == x.device
+        conv_bias.device == x.device
         and conv_bias.numel() == c
         and (conv_bias.dtype == x.dtype or conv_bias.dtype == torch.float32)
     )
@@ -399,8 +397,6 @@ def group_norm_silu_4d(
     preserves the channels_last output layout.  Guard with
     :func:`can_use_group_norm_silu_4d`.
     """
-    if not can_use_group_norm_silu_4d(x, weight, bias, num_groups, conv_bias=conv_bias):
-        raise ValueError("unsupported input for group_norm_silu_4d")
     n_batch, c, h, w = x.shape
     x3 = x.permute(0, 2, 3, 1).reshape(n_batch, h * w, c)
     y3 = _gn_silu_rows(
@@ -431,8 +427,6 @@ def group_norm_silu_rows(
 
     Guard with :func:`can_use_group_norm_silu_rows`.
     """
-    if not can_use_group_norm_silu_rows(x3, weight, bias, num_groups):
-        raise ValueError("unsupported input for group_norm_silu_rows")
     return _gn_silu_rows(x3, weight, bias, num_groups, eps, apply_silu)
 
 
@@ -444,8 +438,7 @@ def can_use_conv_bias_epilogue_gn_stats(
 ) -> bool:
     """Whether ``conv_bias_epilogue_gn_stats`` supports this dense 4D NHWC tensor."""
     if not (
-        isinstance(x, torch.Tensor)
-        and x.is_cuda
+        x.is_cuda
         and not torch.compiler.is_compiling()
         and not torch.is_grad_enabled()
         and not x.requires_grad
@@ -467,8 +460,7 @@ def can_use_conv_bias_epilogue_gn_stats(
         return False
     if residual is not None:
         if not (
-            isinstance(residual, torch.Tensor)
-            and residual.device == x.device
+            residual.device == x.device
             and residual.dtype == x.dtype
             and not residual.requires_grad
             and residual.shape == x.shape
@@ -493,8 +485,6 @@ def conv_bias_epilogue_gn_stats(
     ``_gn_partial_rows_kernel``, eliminating full HBM read/write passes on
     block boundaries and shortcut convolutions.
     """
-    if not can_use_conv_bias_epilogue_gn_stats(x, bias, residual, res_bias):
-        raise ValueError("unsupported input for conv_bias_epilogue_gn_stats")
     n_batch, c, h, w = x.shape
     c_pad = triton.next_power_of_2(c)
     rows = h * w

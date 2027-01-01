@@ -527,7 +527,7 @@ struct K1Smem {
       bf16 upT_l[2 * K][56];
     } f;
   } sp;
-  uint64_t mb_f;
+  uint64_t mb_f, mb_tma;  // mma commits; pTt TMA
   uint32_t s_taddr;
 };
 struct ChainSmem {
@@ -667,6 +667,7 @@ __device__ static void k1_body(
   auto& qw = sp.a.qw;
   auto& kz = sp.a.kz;
   auto& mb_f = S.mb_f;
+  auto& mb_tma = S.mb_tma;
   auto& s_taddr = S.s_taddr;
   // RAW: the row reciprocal norms park in sU's dead pad columns (the rhs
   // owns [0, 2K); 2K..2K+3 is the row-stride pad, written by nothing) — live
@@ -674,7 +675,10 @@ __device__ static void k1_body(
   auto rn2 = [&](int i) -> float2& { return *reinterpret_cast<float2*>(&sU[i][2 * K]); };
   if (pieceL) {  // fused-tail tmem/mbar once (re-init of a live mbar is
     // UB; re-alloc after relinquish faults)
-    if (tid == 0) ptx::mbar_init(&mb_f, 1);
+    if (tid == 0) {
+      ptx::mbar_init(&mb_f, 1);
+      ptx::mbar_init(&mb_tma, 1);
+    }
     if (warp == 0) ptx::tcgen05_alloc(ptx::to_shared(&s_taddr), 512);
   }
   int mbph = 0;       // mb_f phase counter (one wait per committed batch)
@@ -1129,13 +1133,13 @@ __device__ static void k1_body(
     // [tok][kc] global IS the W mma's MN-major B image (probe-verified: SWZ128
     // box == the swz128b staging bytes; 2 boxes = the 2 MN atoms at LBO
     // 8192). Bytes are the former in-smem pack's sign-flipped, so the
-    // product lands -W; the L drain folds the sign exactly. The mb_f
+    // product lands -W; the L drain folds the sign exactly. The mb_tma
     // phase is waited by ALL threads before the W mma.
     if (tid == 0) {
       ptx::fence_async_global();  // P sts -> async proxy (TMA)
-      ptx::mbar_arrive_expect_tx(&mb_f, uint32_t(sizeof(sp.b.pTt)));
-      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[0][0]), ptm, 0, (c * H + h) * BT, &mb_f);
-      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[64][0]), ptm, 64, (c * H + h) * BT, &mb_f);
+      ptx::mbar_arrive_expect_tx(&mb_tma, uint32_t(sizeof(sp.b.pTt)));
+      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[0][0]), ptm, 0, (c * H + h) * BT, &mb_tma);
+      ptx::cp_async_bulk_tensor_2d_load(ptx::to_shared(&sp.b.pTt[64][0]), ptm, 64, (c * H + h) * BT, &mb_tma);
     }
     const size_t cbase = ((size_t)c * H + h) * BT * K;
 #pragma unroll
@@ -1166,10 +1170,9 @@ __device__ static void k1_body(
     const uint32_t idwm = ptx::mma_inst_desc_dense<ptx::MmaDenseKind::F16>(
         128, 128, ptx::F16Type::BF16, ptx::F16Type::BF16, ptx::DType::F32, ptx::Major::K, ptx::Major::MN);
     const uint32_t tp = (sub & 1) ? 256u : 0u;  // this chunk's pair
-    // pTt TMA landed. ALL threads consume the phase: skipping an open
-    // phase would alias the next parity wait against the previous completed
-    ptx::mbar_wait_parity(&mb_f, mbph & 1);
-    ++mbph;
+    // pTt TMA landed. Not on mb_f: the W/w0 commit below could also complete
+    // before a late warp waits here, and parity only spans two phases.
+    ptx::mbar_wait_parity(&mb_tma, sub & 1);
     if (tid == 0) {
       ptx::tcgen05_fence_after_thread_sync();
       // W-D at tp+[0,128): -W[kc_out][kc_in] = kdecT @ P via MN-major B
