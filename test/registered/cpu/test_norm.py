@@ -114,6 +114,28 @@ class TestNorm:
         torch.testing.assert_close(x, ref_x, atol=atol, rtol=rtol)
         torch.testing.assert_close(residual, ref_residual, atol=atol, rtol=rtol)
 
+    def test_norm_transposed_rows(self):
+        """A batch/sequence transpose must not reorder normalized rows."""
+        generator = torch.Generator().manual_seed(0)
+        x = torch.randn(5, 3, 128, dtype=torch.bfloat16, generator=generator)
+        x = x.transpose(0, 1)
+        weight = torch.ones(128, dtype=x.dtype)
+        residual = torch.randn(x.shape, dtype=x.dtype, generator=generator)
+        ops = torch.ops.sgl_kernel
+
+        def normalize(t):
+            return (
+                ops.rmsnorm_cpu(t, weight, eps),
+                ops.gemma3_rmsnorm_cpu(t.unsqueeze(0), weight, eps),
+                ops.gemma4_rmsnorm_cpu(t, weight, eps, 0.0, True),
+                ops.layernorm_cpu(t, weight, None, eps),
+                ops.fused_add_layernorm_cpu(t, residual.clone(), weight, None, eps),
+            )
+
+        torch.testing.assert_close(
+            normalize(x), normalize(x.contiguous()), rtol=0, atol=0
+        )
+
     @pytest.mark.parametrize("shape", [(3, 33), (2, 3, 33)], ids=["2d", "3d"])
     def test_fused_add_rmsnorm_strided_residual(self, shape):
         """Updating every other residual row must preserve the rows in between."""

@@ -596,6 +596,15 @@ def register_fake_ops(tp_size: int):
         "rmsnorm_cpu",
         "layernorm_cpu",
         "fused_add_layernorm_cpu",
+        "gemma3_rmsnorm_cpu",
+        "gemma4_rmsnorm_cpu",
+    ]:
+
+        @register_cpu_compile_fake(op)
+        def _(input, *args, **kwargs):
+            return torch.empty_like(input, memory_format=torch.contiguous_format)
+
+    for op in [
         "l2norm_cpu",
         "fused_rmsnorm_gated_cpu",
         "mamba_gated_rmsnorm_cpu",
@@ -603,8 +612,6 @@ def register_fake_ops(tp_size: int):
         "causal_conv1d_update_cpu",
         "causal_conv1d_fwd_cpu",
         "gemma_rmsnorm_cpu",
-        "gemma3_rmsnorm_cpu",
-        "gemma4_rmsnorm_cpu",
     ]:
 
         @register_cpu_compile_fake(op)
