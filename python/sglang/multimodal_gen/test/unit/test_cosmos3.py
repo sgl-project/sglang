@@ -183,6 +183,7 @@ class TestCosmos3T1FusedQKNormRoPE(CustomTestCase):
         *,
         is_blackwell=False,
         is_hopper=False,
+        is_sm120=False,
         is_sm121=False,
         hidden_act="silu",
         tp_size=1,
@@ -193,6 +194,7 @@ class TestCosmos3T1FusedQKNormRoPE(CustomTestCase):
         return _can_enable_t1_fused_qk_norm_rope(
             is_blackwell=is_blackwell,
             is_hopper=is_hopper,
+            is_sm120=is_sm120,
             is_sm121=is_sm121,
             hidden_act=hidden_act,
             tp_size=tp_size,
@@ -265,6 +267,12 @@ class TestCosmos3T1FusedQKNormRoPE(CustomTestCase):
 
     def test_compiled_path_disabled(self):
         self.assertFalse(self._can_enable(is_hopper=True, is_compiled=True))
+
+    def test_sm120_enabled_unless_compiled(self):
+        self.assertTrue(self._can_enable(is_sm120=True, hidden_size=4096))
+        self.assertFalse(
+            self._can_enable(is_sm120=True, hidden_size=4096, is_compiled=True)
+        )
 
     def test_sm121_single_gpu_nano_and_edge_enabled(self):
         self.assertTrue(self._can_enable(is_sm121=True, hidden_size=4096))

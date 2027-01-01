@@ -536,8 +536,10 @@ def _use_cudnn_sdpa_for_shape(
         return False
     if dtype not in (torch.float16, torch.bfloat16):
         return False
-    # sm_10x keeps GQA on cuDNN; CudnnSDPAImpl passes enable_gqa.
-    if num_heads != num_kv_heads and (not impl._is_sm100 or num_heads % num_kv_heads):
+    # sm_10x and sm_12x keep evenly-divisible GQA on cuDNN; CudnnSDPAImpl passes enable_gqa.
+    if num_heads != num_kv_heads and (
+        not (impl._is_sm100 or impl._is_sm120) or num_heads % num_kv_heads
+    ):
         return False
     if impl._is_sm103 and _prefers_fa4_on_sm103_shape(sq, skv, head_dim):
         return False
@@ -942,6 +944,99 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         cu_seqlens_k_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         if cu_seqlens_k is not None:
+            if (
+                self._is_sm100_b200
+                and self.flashinfer_cute_dsl_impl is not None
+                and _quality_allows_lossless()
+                and query.ndim == 3
+                and key.ndim == 3
+                and value.ndim == 3
+                and query.shape[0] > 0
+                and key.shape[0] == value.shape[0] > 0
+                and not (
+                    (cu_seqlens_host is None or cu_seqlens_k_host is None)
+                    and query.is_cuda
+                    and torch.cuda.is_current_stream_capturing()
+                )
+            ):
+                q_bounds: tuple[int, ...] = (
+                    tuple(cu_seqlens_host)
+                    if cu_seqlens_host is not None
+                    else tuple(int(item) for item in cu_seqlens.tolist())
+                )
+                k_bounds: tuple[int, ...] = (
+                    tuple(cu_seqlens_k_host)
+                    if cu_seqlens_k_host is not None
+                    else tuple(int(item) for item in cu_seqlens_k.tolist())
+                )
+                if (
+                    len(q_bounds) >= 2
+                    and len(q_bounds) == len(k_bounds)
+                    and q_bounds[0] == 0
+                    and k_bounds[0] == 0
+                    and q_bounds[-1] == query.shape[0]
+                    and k_bounds[-1] == key.shape[0]
+                ):
+                    q_lens = [
+                        stop - start for start, stop in zip(q_bounds[:-1], q_bounds[1:])
+                    ]
+                    k_lens = [
+                        stop - start for start, stop in zip(k_bounds[:-1], k_bounds[1:])
+                    ]
+                    min_q = min(q_lens)
+                    min_k = min(k_lens)
+                    if (
+                        min_q > 0
+                        and min_k > 0
+                        and self._use_flashinfer_cute_dsl_for_shape(
+                            batch=len(q_lens),
+                            sq=min_q,
+                            skv=min_k,
+                            num_heads=query.shape[1],
+                            num_kv_heads=key.shape[1],
+                            head_dim=query.shape[2],
+                            value_head_dim=value.shape[2],
+                            q_dtype=query.dtype,
+                            kv_dtype=key.dtype,
+                            device_type=query.device.type,
+                        )
+                    ):
+                        try:
+                            return self.flashinfer_cute_dsl_impl.forward_varlen(
+                                query,
+                                key,
+                                value,
+                                cu_seqlens=cu_seqlens,
+                                max_seqlen=max_seqlen,
+                                cu_seqlens_host=q_bounds,
+                                cu_seqlens_k=cu_seqlens_k,
+                                max_seqlen_k=max_seqlen_k,
+                                cu_seqlens_k_host=k_bounds,
+                            )
+                        except RuntimeError as e:
+                            plan_key = _flashinfer_plan_key(
+                                batch=len(q_lens),
+                                sq=min_q,
+                                skv=min_k,
+                                num_heads=query.shape[1],
+                                num_kv_heads=key.shape[1],
+                                head_dim=query.shape[2],
+                                value_head_dim=value.shape[2],
+                                q_dtype=query.dtype,
+                                kv_dtype=key.dtype,
+                            )
+                            shape_desc = (
+                                f"asymmetric varlen B={len(q_lens)}, min_Sq={min_q}, "
+                                f"min_Skv={min_k}, max_Sq={max_seqlen}, "
+                                f"max_Skv={max_seqlen_k}, H={query.shape[1]}, "
+                                f"Hkv={key.shape[1]}, D={query.shape[2]}/{value.shape[2]}, "
+                                f"dtype={query.dtype}"
+                            )
+                            self._handle_flashinfer_error_for_plan(
+                                plan_key=plan_key,
+                                shape_desc=shape_desc,
+                                exc=e,
+                            )
             return self.fa_impl.forward_varlen(
                 query,
                 key,

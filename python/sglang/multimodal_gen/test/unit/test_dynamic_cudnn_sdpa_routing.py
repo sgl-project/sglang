@@ -134,8 +134,11 @@ class TestDynamicCudnnSDPARouting(unittest.TestCase):
         )
         self.assertTrue(DynamicCudnnSDPAImpl._use_cudnn_sdpa(impl, *_qkv(4096, 512)))
 
-    def test_sm120_keeps_gqa_causal_and_failed_layers_on_sdpa(self):
-        self.assertFalse(self._uses_cudnn(4096, 4096, kv_heads=8, is_sm120=True))
+    def test_sm120_routes_divisible_gqa_to_cudnn_and_keeps_uneven_causal_failed_on_sdpa(
+        self,
+    ):
+        self.assertTrue(self._uses_cudnn(4096, 4096, kv_heads=8, is_sm120=True))
+        self.assertFalse(self._uses_cudnn(4096, 4096, kv_heads=5, is_sm120=True))
         for field in ("causal", "_cudnn_failed"):
             impl = SimpleNamespace(
                 causal=False,

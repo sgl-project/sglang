@@ -24,7 +24,7 @@ from sglang.kernels.ops.diffusion import (
 )
 from sglang.kernels.ops.gemm.sm120_bf16 import (
     Sm120Bf16Linear,
-    linear_bf16_cublaslt,
+    Sm120Bf16SwiGLU,
     linear_bf16_quack,
 )
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import Cosmos3VideoConfig
@@ -76,6 +76,16 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_edge_sm100_ops import (
+    can_use_sm100_quack_relu_sq,
+    quack_linear_relu_sq,
+)
+from sglang.multimodal_gen.runtime.models.dits.cosmos3_sm100_ops import (
+    can_use_cosmos3_sm100_quack_swiglu,
+    can_use_cosmos3_sm100_ragged_qknorm_rope_pack,
+    cosmos3_sm100_quack_swiglu,
+    cosmos3_sm100_ragged_qknorm_rope_pack,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -101,10 +111,11 @@ def _can_enable_t1_fused_qk_norm_rope(
     sp_size: int,
     is_compiled: bool,
     hidden_size: int = 0,
+    is_sm120: bool = False,
 ) -> bool:
     if is_compiled:
         return False
-    if is_blackwell:
+    if is_blackwell or is_sm120:
         return True
     if is_sm121:
         shape = (hidden_act, hidden_size)
@@ -571,8 +582,32 @@ class Cosmos3GatedMLP(nn.Module):
             prefix=add_prefix("down_proj", prefix),
         )
         self.act_fn = SiluAndMul()
+        self._sm120_swiglu = Sm120Bf16SwiGLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if can_use_cosmos3_sm100_quack_swiglu(x, self.gate_up_proj):
+            act = cosmos3_sm100_quack_swiglu(x, self.gate_up_proj)
+            out, _ = self.down_proj(act)
+            return out
+        if (
+            isinstance(self.gate_up_proj.quant_method, _Sm120LinearMethod)
+            and self.gate_up_proj.bias is None
+            and not torch.compiler.is_compiling()
+            and request_allows_lossless()
+            and x.device.type == "cuda"
+            and x.ndim >= 2
+            and x.shape[-1] > 0
+        ):
+            m = x.numel() // x.shape[-1]
+            for lower, upper in _Sm120LinearMethod._swiglu_ranges.get(
+                tuple(self.gate_up_proj.weight.shape), ()
+            ):
+                if lower <= m <= upper and _sm120_gemm_device_supported(x.device.index):
+                    act = self._sm120_swiglu(x, self.gate_up_proj.weight)
+                    if act is not None:
+                        out, _ = self.down_proj(act)
+                        return out
+                    break
         gate_up, _ = self.gate_up_proj(x)
         out, _ = self.down_proj(self.act_fn(gate_up))
         return out
@@ -607,17 +642,20 @@ class Cosmos3DenseMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        up, _ = self.up_proj(x)
-        if (
-            up.is_cuda
-            and up.dtype == torch.bfloat16
-            and up.is_contiguous()
-            and not torch.is_grad_enabled()
-        ):
-            up = relu2(up, fast_math=False)
+        if can_use_sm100_quack_relu_sq(x, self.up_proj):
+            up = quack_linear_relu_sq(x, self.up_proj.weight)
         else:
-            up = F.relu(up)
-            up = up * up
+            up, _ = self.up_proj(x)
+            if (
+                up.is_cuda
+                and up.dtype == torch.bfloat16
+                and up.is_contiguous()
+                and not torch.is_grad_enabled()
+            ):
+                up = relu2(up, fast_math=False)
+            else:
+                up = F.relu(up)
+                up = up * up
         out, _ = self.down_proj(up)
         return out
 
@@ -875,6 +913,61 @@ class Cosmos3CrossAttention(nn.Module):
             self.local_num_attention_heads + 2 * self.local_num_key_value_heads,
             self.head_dim,
         )
+        if (
+            is_ragged_und
+            and use_fused_qk_norm_rope
+            and multiview_layout is None
+            and get_sp_world_size() == 1
+            and getattr(self.attn.attn_impl, "supports_asymmetric_varlen", False)
+            and can_use_cosmos3_sm100_ragged_qknorm_rope_pack(
+                qkv,
+                k_und[0],
+                v_und[0],
+                k_und[1],
+                v_und[1],
+                self.norm_q,
+                self.norm_k,
+                self.local_num_attention_heads,
+                self.local_num_key_value_heads,
+                self.head_dim,
+                cos_sin_cache,
+                rope_cache_positions,
+            )
+        ):
+            q_var, k_var, v_var, cu_q_bounds, cu_k_bounds = (
+                cosmos3_sm100_ragged_qknorm_rope_pack(
+                    qkv,
+                    k_und[0],
+                    v_und[0],
+                    k_und[1],
+                    v_und[1],
+                    self.norm_q,
+                    self.norm_k,
+                    self.local_num_attention_heads,
+                    self.local_num_key_value_heads,
+                    self.head_dim,
+                    cos_sin_cache,
+                    rope_cache_positions,
+                    round_norm_before_rope=round_norm_before_rope,
+                )
+            )
+            cu_q = _cu_seqlens_on_device(cu_q_bounds, q_var.device)
+            cu_k = _cu_seqlens_on_device(cu_k_bounds, q_var.device)
+            out = self.attn.attn_impl.forward_varlen(
+                q_var,
+                k_var,
+                v_var,
+                cu_seqlens=cu_q,
+                max_seqlen=seq_len_gen,
+                cu_seqlens_host=cu_q_bounds,
+                cu_seqlens_k=cu_k,
+                max_seqlen_k=max(k_und[0].shape[1], k_und[1].shape[1]) + seq_len_gen,
+                cu_seqlens_k_host=cu_k_bounds,
+            )
+            out = out.view(batch_size, seq_len_gen, -1)
+            out, _ = self.to_out(out)
+            return out
+
         q = qkv[:, :, : self.local_num_attention_heads, :]
         k = qkv[
             :,
@@ -890,13 +983,12 @@ class Cosmos3CrossAttention(nn.Module):
             :,
         ]
 
-        use_fused_kv_pack = (
-            not is_ragged_und
-            and use_fused_qk_norm_rope
+        can_pack_kv = (
+            use_fused_qk_norm_rope
             and multiview_layout is None
             and q.device.type == "cuda"
             and get_sp_world_size() == 1
-            and q.dtype == k.dtype == v.dtype == k_und.dtype == v_und.dtype
+            and q.dtype == k.dtype == v.dtype
             and self.norm_q.weight.dtype == q.dtype
             and self.norm_k.weight.dtype == k.dtype
             and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
@@ -909,6 +1001,21 @@ class Cosmos3CrossAttention(nn.Module):
                 round_norm_before_rope=round_norm_before_rope,
                 pack_kv=True,
             )
+        )
+        use_fused_kv_pack = (
+            not is_ragged_und and can_pack_kv and q.dtype == k_und.dtype == v_und.dtype
+        )
+        use_fused_ragged_kv_pack = (
+            is_ragged_und
+            and can_pack_kv
+            and not getattr(self.attn.attn_impl, "supports_asymmetric_varlen", False)
+            and k_und[0].shape[0] == k_und[1].shape[0]
+            and 2 * k_und[0].shape[0] == batch_size
+            and q.dtype
+            == k_und[0].dtype
+            == k_und[1].dtype
+            == v_und[0].dtype
+            == v_und[1].dtype
         )
         if use_fused_kv_pack:
             q, packed_k, packed_v = _apply_qwen3_qk_norm_rope_pack_kv(
@@ -925,6 +1032,63 @@ class Cosmos3CrossAttention(nn.Module):
                 round_norm_before_rope=round_norm_before_rope,
             )
             out = self.attn.forward(q, packed_k, packed_v)
+        elif use_fused_ragged_kv_pack:
+            k_u, k_c = k_und
+            v_u, v_c = v_und
+            branch_batch = k_u.shape[0]
+            half_tokens = branch_batch * seq_len_gen
+            q_u, packed_k_u, packed_v_u = _apply_qwen3_qk_norm_rope_pack_kv(
+                q[:branch_batch],
+                k[:branch_batch],
+                v[:branch_batch],
+                k_u,
+                v_u,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                cos_sin_cache,
+                rope_cache_positions[:half_tokens],
+                round_norm_before_rope=round_norm_before_rope,
+            )
+            out_u = self.attn.forward(q_u, packed_k_u, packed_v_u)
+            q_c, packed_k_c, packed_v_c = _apply_qwen3_qk_norm_rope_pack_kv(
+                q[branch_batch:],
+                k[branch_batch:],
+                v[branch_batch:],
+                k_c,
+                v_c,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                cos_sin_cache,
+                rope_cache_positions[half_tokens:],
+                round_norm_before_rope=round_norm_before_rope,
+            )
+            out_c = self.attn.forward(q_c, packed_k_c, packed_v_c)
+            if (
+                isinstance(self.to_out.quant_method, _Sm120LinearMethod)
+                and self.to_out.bias is None
+                and self.to_out.tp_size == 1
+                and out_u.is_contiguous()
+                and out_c.is_contiguous()
+            ):
+                proj_out = out_u.new_empty(
+                    (batch_size, seq_len_gen, self.to_out.weight.shape[0])
+                )
+                u_ok = self.to_out.quant_method.apply_into(
+                    self.to_out,
+                    out_u.view(branch_batch, seq_len_gen, -1),
+                    proj_out[:branch_batch],
+                )
+                if u_ok is not None:
+                    c_ok = self.to_out.quant_method.apply_into(
+                        self.to_out,
+                        out_c.view(branch_batch, seq_len_gen, -1),
+                        proj_out[branch_batch:],
+                    )
+                    if c_ok is not None:
+                        return proj_out
+            out = torch.cat((out_u, out_c), dim=0)
         elif use_fused_qk_norm_rope:
             q, k = _apply_qwen3_qk_norm_rope(
                 q,
@@ -940,17 +1104,18 @@ class Cosmos3CrossAttention(nn.Module):
             q, k = _apply_qwen3_qk_norm_rope_split(
                 q, k, self.norm_q, self.norm_k, self.head_dim, cos_sin_cache
             )
-        if multiview_layout is not None:
-            # Sparse cross-camera attention (Cosmos3 Multiview-AV): the mask
-            # replaces the dense [UND | GEN] key layout; the subclass applies
-            # the Ulysses collectives itself.
-            out = self._forward_multiview(q, k, v, k_und, v_und, multiview_layout)
-        elif is_ragged_und:
-            out = self._forward_ragged_prefix_attention(q, k, v, k_und, v_und)
-        elif not use_fused_kv_pack:
-            # K/V = [UND prefix (replicated on SP ranks) | GEN suffix].
-            # USPAttention applies the configured backend and SP collectives.
-            out = self.attn.forward_with_replicated_kv_prefix(q, k_und, v_und, k, v)
+        if not (use_fused_kv_pack or use_fused_ragged_kv_pack):
+            if multiview_layout is not None:
+                # Sparse cross-camera attention (Cosmos3 Multiview-AV): the mask
+                # replaces the dense [UND | GEN] key layout; the subclass applies
+                # the Ulysses collectives itself.
+                out = self._forward_multiview(q, k, v, k_und, v_und, multiview_layout)
+            elif is_ragged_und:
+                out = self._forward_ragged_prefix_attention(q, k, v, k_und, v_und)
+            else:
+                # K/V = [UND prefix (replicated on SP ranks) | GEN suffix].
+                # USPAttention applies the configured backend and SP collectives.
+                out = self.attn.forward_with_replicated_kv_prefix(q, k_und, v_und, k, v)
         out = out.reshape(batch_size, seq_len_gen, -1)
         out, _ = self.to_out(out)
         return out
@@ -1152,18 +1317,40 @@ class _Sm120LinearMethod(UnquantizedLinearMethod):
     # N/K describe the model's projections, not the shared kernel's contract.
     _backend_ranges = {
         (24576, 4096): ((64, 2048, linear_bf16_quack),),
-        (4096, 12288): ((64, 512, linear_bf16_quack),),
+        (4096, 12288): ((193, 2048, linear_bf16_quack),),
         (6144, 4096): (
-            (193, 384, linear_bf16_quack),
-            (385, 448, linear_bf16_cublaslt),
-            (449, 640, linear_bf16_quack),
-            (1024, 2048, linear_bf16_quack),
+            (193, 640, linear_bf16_quack),
+            (1024, 16384, linear_bf16_quack),
         ),
-        (4096, 4096): ((128, 2048, linear_bf16_quack),),
+        (4096, 4096): (
+            (193, 3584, linear_bf16_quack),
+            (6144, 16384, linear_bf16_quack),
+        ),
+    }
+    _swiglu_ranges = {
+        (24576, 4096): ((64, 16384),),
     }
 
     def __init__(self):
         self._gemm = Sm120Bf16Linear()
+
+    def apply_into(
+        self, layer, x: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor | None:
+        if (
+            not torch.compiler.is_compiling()
+            and request_allows_lossless()
+            and x.device.type == "cuda"
+            and x.ndim >= 2
+            and x.shape[-1] > 0
+        ):
+            m = x.numel() // x.shape[-1]
+            for lower, upper, backend in self._backend_ranges.get(
+                tuple(layer.weight.shape), ()
+            ):
+                if lower <= m <= upper and _sm120_gemm_device_supported(x.device.index):
+                    return self._gemm(x, layer.weight, None, backend=backend, out=out)
+        return None
 
     def apply(self, layer, x, bias=None):
         if (
@@ -2055,6 +2242,10 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         enable_t1_fused_qk_norm_rope = T == 1 and _can_enable_t1_fused_qk_norm_rope(
             is_blackwell=current_platform.is_blackwell(),
             is_hopper=current_platform.is_hopper(),
+            is_sm120=(
+                current_platform.is_cuda()
+                and current_platform.get_device_capability() == (12, 0)
+            ),
             is_sm121=(
                 current_platform.is_cuda()
                 and current_platform.get_device_capability() == (12, 1)

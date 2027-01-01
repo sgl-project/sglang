@@ -508,6 +508,7 @@ class FlashInferCuteDSLImpl(AttentionImpl):
     # Every head is computed independently, so Ulysses head-group pipelining
     # produces the same per-head result as attending all local heads at once.
     head_group_invariant = True
+    supports_asymmetric_varlen = True
 
     def __init__(
         self,
@@ -857,15 +858,109 @@ class FlashInferCuteDSLImpl(AttentionImpl):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
+        cu_seqlens_k_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
             raise ValueError(
                 "forward_varlen expects 3D [T, H, D] inputs, got "
                 f"q={tuple(query.shape)}, k={tuple(key.shape)}, v={tuple(value.shape)}"
             )
+        if key.shape[0] != value.shape[0]:
+            raise ValueError(
+                "forward_varlen requires matching key/value token counts, got "
+                f"k={tuple(key.shape)}, v={tuple(value.shape)}"
+            )
         if query.shape[0] == 0:
             return query.new_empty(0, query.shape[1], value.shape[2])
         bounds = tuple(cu_seqlens_host) if cu_seqlens_host is not None else None
+        if cu_seqlens_k is not None:
+            k_bounds = (
+                tuple(cu_seqlens_k_host) if cu_seqlens_k_host is not None else None
+            )
+            if (
+                bounds is not None
+                and k_bounds is not None
+                and len(bounds) >= 2
+                and len(k_bounds) == len(bounds)
+            ):
+                eff_sq = min(
+                    stop - start for start, stop in zip(bounds[:-1], bounds[1:])
+                )
+                eff_skv = min(
+                    stop - start for start, stop in zip(k_bounds[:-1], k_bounds[1:])
+                )
+            else:
+                eff_sq = max_seqlen
+                eff_skv = max_seqlen_k if max_seqlen_k is not None else max_seqlen
+            if self._should_fallback_to_cudnn(
+                query,
+                key,
+                value,
+                sq=eff_sq,
+                skv=eff_skv,
+                num_heads=query.shape[1],
+                num_kv_heads=key.shape[1],
+            ):
+                fb = self._get_cudnn_fallback()
+                qb = (
+                    bounds
+                    if bounds is not None
+                    else tuple(int(item) for item in cu_seqlens.tolist())
+                )
+                kb = (
+                    k_bounds
+                    if k_bounds is not None
+                    else tuple(int(item) for item in cu_seqlens_k.tolist())
+                )
+                out = query.new_empty(query.shape[0], query.shape[1], value.shape[2])
+                for (qs, qe), (ks, ke) in zip(
+                    zip(qb[:-1], qb[1:]), zip(kb[:-1], kb[1:])
+                ):
+                    if qe <= qs:
+                        continue
+                    out[qs:qe] = fb.forward(
+                        query[qs:qe].unsqueeze(0),
+                        key[ks:ke].unsqueeze(0),
+                        value[ks:ke].unsqueeze(0),
+                        None,
+                    ).squeeze(0)
+                return out
+            q_3d = _ensure_dense_nhd(
+                query, use_triton_strided_copy=self.use_triton_strided_copy
+            )
+            k_3d = _ensure_dense_nhd(
+                key, use_triton_strided_copy=self.use_triton_strided_copy
+            )
+            v_3d = _ensure_dense_nhd(
+                value, use_triton_strided_copy=self.use_triton_strided_copy
+            )
+            if bounds is not None and k_bounds is not None:
+                return self._run_ragged(
+                    q_3d,
+                    k_3d,
+                    v_3d,
+                    qo_bounds=bounds,
+                    kv_bounds=k_bounds,
+                )
+            qo_indptr = (
+                _indptr_tensor(bounds, q_3d.device)
+                if bounds is not None
+                else cu_seqlens.to(dtype=torch.int32)
+            )
+            kv_indptr = (
+                _indptr_tensor(k_bounds, q_3d.device)
+                if k_bounds is not None
+                else cu_seqlens_k.to(dtype=torch.int32)
+            )
+            return self._run_ragged(
+                q_3d,
+                k_3d,
+                v_3d,
+                qo_indptr=qo_indptr,
+                kv_indptr=kv_indptr,
+            )
         used = (
             trailing_padding_used_len(
                 total_tokens=query.shape[0],

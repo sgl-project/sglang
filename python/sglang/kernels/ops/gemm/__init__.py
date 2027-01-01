@@ -56,6 +56,13 @@ for _name, _backend in (
     )
 del _name, _backend
 
+register_op(
+    "gemm.linear_bf16_swiglu",
+    KernelBackend.CUTE_DSL,
+    _SM120,
+    target="sglang.kernels.ops.gemm.sm120_bf16:linear_bf16_swiglu_quack",
+)
+
 for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
     register_op(
         f"gemm.{_name}",
