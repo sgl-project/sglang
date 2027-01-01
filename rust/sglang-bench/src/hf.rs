@@ -2,7 +2,8 @@
 //!
 //! The cache lookup mirrors `rust/sglang-server`'s `resolve_model_file`, so a
 //! model the Python scheduler already downloaded is found without network
-//! access. Only a cache miss reaches the Hub, and the download is cached for
+//! access. Only a cache miss reaches the Hub, using `huggingface_hub`'s
+//! `HF_ENDPOINT` and login-token resolution, and the download is cached for
 //! the next run.
 
 use std::path::{Path, PathBuf};
@@ -12,6 +13,9 @@ use tokenizers::pipeline::Tokenizer;
 
 pub const SHAREGPT_REPO: &str = "anon8231489123/ShareGPT_Vicuna_unfiltered";
 pub const SHAREGPT_FILE: &str = "ShareGPT_V3_unfiltered_cleaned_split.json";
+
+/// `huggingface_hub`'s default Hub endpoint; `HF_ENDPOINT` overrides it.
+const DEFAULT_HUB_ENDPOINT: &str = "https://huggingface.co";
 
 /// Locate a `tokenizer.json`, given a file, a directory holding one, or an HF
 /// repo id.
@@ -75,6 +79,23 @@ impl RepoKind {
     }
 }
 
+/// The Hub endpoint downloads use, as `huggingface_hub` resolves `HF_ENDPOINT`
+/// with a trailing slash stripped.
+fn hub_endpoint(configured: Option<String>) -> String {
+    configured
+        .unwrap_or_else(|| DEFAULT_HUB_ENDPOINT.to_owned())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// The Hub URL for `filename` in `repo_id`, as `huggingface_hub` spells it.
+fn hub_url(endpoint: &str, repo_id: &str, filename: &str, kind: RepoKind) -> String {
+    format!(
+        "{endpoint}/{}{repo_id}/resolve/main/{filename}",
+        kind.url_prefix()
+    )
+}
+
 /// A local path as given, a file inside a given directory, or `filename` from
 /// the repo `source` names.
 async fn resolve_file(
@@ -136,9 +157,11 @@ async fn download(
         return Ok(destination);
     }
 
-    let url = format!(
-        "https://huggingface.co/{}{repo_id}/resolve/main/{filename}",
-        kind.url_prefix()
+    let url = hub_url(
+        &hub_endpoint(std::env::var("HF_ENDPOINT").ok()),
+        repo_id,
+        filename,
+        kind,
     );
     eprintln!("downloading {url}");
     let mut request = http.get(&url);
@@ -161,11 +184,57 @@ async fn download(
     Ok(destination)
 }
 
-fn hf_token() -> Option<String> {
-    ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"]
-        .iter()
-        .find_map(|var| std::env::var(var).ok())
+/// The value `huggingface_hub.get_token` accepts from a token string: CR/LF
+/// dropped, then surrounding whitespace stripped; empty is no token.
+fn clean_token(token: &str) -> Option<String> {
+    let token = token.replace(['\r', '\n'], "");
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// `huggingface_hub`'s token file: `HF_TOKEN_PATH`, else `HF_HOME/token`, else
+/// `XDG_CACHE_HOME/huggingface/token`, else `~/.cache/huggingface/token`.
+fn token_path(
+    hf_token_path: Option<PathBuf>,
+    hf_home: Option<PathBuf>,
+    xdg_cache_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = hf_token_path {
+        return Some(path);
+    }
+    let base = hf_home.or_else(|| {
+        xdg_cache_home
+            .map(|cache| cache.join("huggingface"))
+            .or_else(|| home.map(|home| home.join(".cache").join("huggingface")))
+    })?;
+    Some(base.join("token"))
+}
+
+/// The token `hf auth login` stored, for a gated tokenizer or dataset.
+fn stored_token() -> Option<String> {
+    let path = token_path(
+        std::env::var_os("HF_TOKEN_PATH").map(PathBuf::from),
+        std::env::var_os("HF_HOME").map(PathBuf::from),
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )?;
+    clean_token(&std::fs::read_to_string(path).ok()?)
+}
+
+/// `os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")`,
+/// where an empty `HF_TOKEN` falls through but whitespace does not.
+fn environment_token(hf_token: Option<&str>, legacy_token: Option<&str>) -> Option<String> {
+    let raw = hf_token
         .filter(|token| !token.is_empty())
+        .or_else(|| legacy_token.filter(|token| !token.is_empty()));
+    raw.and_then(clean_token)
+}
+
+fn hf_token() -> Option<String> {
+    let hf_token = std::env::var("HF_TOKEN").ok();
+    let legacy_token = std::env::var("HUGGING_FACE_HUB_TOKEN").ok();
+    environment_token(hf_token.as_deref(), legacy_token.as_deref()).or_else(stored_token)
 }
 
 /// Where downloads land: under the HF home when one is set, else a per-user
@@ -225,6 +294,76 @@ mod tests {
     fn dataset_and_model_repos_use_different_url_prefixes() {
         assert_eq!(RepoKind::Model.url_prefix(), "");
         assert_eq!(RepoKind::Dataset.url_prefix(), "datasets/");
+    }
+
+    /// `HF_ENDPOINT` replaces the hardcoded Hub origin, with `huggingface_hub`'s
+    /// trailing-slash stripping, and keeps the model/dataset path split.
+    #[test]
+    fn hub_urls_follow_hf_endpoint() {
+        assert_eq!(hub_endpoint(None), DEFAULT_HUB_ENDPOINT);
+        let mirror = hub_endpoint(Some("https://hf-mirror.example/".into()));
+        assert_eq!(mirror, "https://hf-mirror.example");
+        assert_eq!(
+            hub_url(&mirror, "org/model", "tokenizer.json", RepoKind::Model),
+            "https://hf-mirror.example/org/model/resolve/main/tokenizer.json"
+        );
+        assert_eq!(
+            hub_url(
+                DEFAULT_HUB_ENDPOINT,
+                SHAREGPT_REPO,
+                SHAREGPT_FILE,
+                RepoKind::Dataset,
+            ),
+            format!("{DEFAULT_HUB_ENDPOINT}/datasets/{SHAREGPT_REPO}/resolve/main/{SHAREGPT_FILE}")
+        );
+    }
+
+    /// The token file is found where `huggingface_hub` looks: `HF_TOKEN_PATH`,
+    /// then `HF_HOME`, `XDG_CACHE_HOME`, and the home cache, in that order.
+    #[test]
+    fn token_path_follows_huggingface_hub() {
+        let path = |value: &str| Some(PathBuf::from(value));
+        assert_eq!(
+            token_path(path("/token"), path("/home"), path("/xdg"), path("/user")),
+            path("/token")
+        );
+        assert_eq!(
+            token_path(None, path("/home"), path("/xdg"), path("/user")),
+            Some(PathBuf::from("/home/token"))
+        );
+        assert_eq!(
+            token_path(None, None, path("/xdg"), path("/user")),
+            Some(PathBuf::from("/xdg/huggingface/token"))
+        );
+        assert_eq!(
+            token_path(None, None, None, path("/user")),
+            Some(PathBuf::from("/user/.cache/huggingface/token"))
+        );
+        assert_eq!(token_path(None, None, None, None), None);
+    }
+
+    /// A token file's newlines and surrounding whitespace are stripped, and a
+    /// whitespace-only file holds no token.
+    #[test]
+    fn stored_token_is_cleaned() {
+        assert_eq!(clean_token("  hf_test \r\n"), Some("hf_test".into()));
+        assert_eq!(clean_token(" \n"), None);
+    }
+
+    /// Environment tokens follow `huggingface_hub`: `HF_TOKEN` wins over the
+    /// legacy name unless it is absent or empty; whitespace-only is no token.
+    #[test]
+    fn environment_tokens_follow_huggingface_hub() {
+        assert_eq!(
+            environment_token(Some(" hf_env \n"), Some("hf_legacy")),
+            Some("hf_env".into())
+        );
+        assert_eq!(
+            environment_token(Some(""), Some(" hf_legacy\n")),
+            Some("hf_legacy".into())
+        );
+        assert_eq!(environment_token(Some("   "), Some("hf_legacy")), None);
+        assert_eq!(environment_token(None, Some("")), None);
     }
 
     #[tokio::test]
