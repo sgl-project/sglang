@@ -974,6 +974,9 @@ class CudaPlatformBase(Platform):
                 maybe_optimize_autoencoder_kl,
                 maybe_optimize_flux2_vae,
             )
+            from sglang.multimodal_gen.runtime.models.vaes.hunyuan15_vae_cuda_opt import (
+                maybe_optimize_hunyuan15_vae,
+            )
             from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae_opt import (
                 maybe_optimize_ltx2_vae,
             )
@@ -995,6 +998,7 @@ class CudaPlatformBase(Platform):
             vae = maybe_optimize_qwen_image_vae(vae)
             vae = maybe_optimize_qwen_image21_vae(vae)
             vae = maybe_optimize_minimax_h3_vae(vae)
+            vae = maybe_optimize_hunyuan15_vae(vae)
             vae = maybe_optimize_ltx2_vae(vae)
         except Exception:
             logger.warning(
