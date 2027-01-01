@@ -225,11 +225,20 @@ def create_mm_data_row(
             if text_only_fallback is None
             else render_with_tokenizer_template(processor, content_items)
         )
+        # A template with no image branch can stringify the content list instead,
+        # putting the whole data URL in the prompt: prompt_len then counts the
+        # payload and native /generate sends it as request text. Checked whatever
+        # the placeholder is, since such a render is wrong even when the
+        # placeholder check below cannot run.
+        if prompt_str is not None and any(
+            image_base64 in prompt_str for image_base64 in images_base64
+        ):
+            prompt_str = None
         # A template with no branch for image content renders the list as text and
         # returns normally, so a non-None result is not evidence that placeholders
         # were emitted; without this check that path would silently reproduce the
         # undercount. Reject only on a verifiable shortfall:
-        #  - no resolvable placeholder means the render cannot be checked, but the
+        #  - no resolvable placeholder leaves only the payload check above, but the
         #    hand-built prompt could not be spelled correctly either, so keep the
         #    render rather than discard a possibly-correct one for a certainly-generic
         #    one;
