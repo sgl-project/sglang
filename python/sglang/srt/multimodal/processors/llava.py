@@ -38,6 +38,8 @@ from sglang.srt.utils import logger
 
 
 class LlavaImageProcessor(BaseMultimodalProcessor):
+    pad_multi_image = True
+
     models = [
         LlavaLlamaForCausalLM,
         LlavaVidForCausalLM,
@@ -45,9 +47,6 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
         LlavaMistralForCausalLM,
     ]
     gpu_image_decode = False  # Llava processes loaded image as PIL image explicitly
-
-    def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
-        super().__init__(hf_config, server_args, _processor, *args, **kwargs)
 
     @staticmethod
     def _preprocess_image_task(
@@ -91,7 +90,11 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
                         image, image_processor, image_grid_pinpoints
                     )
                 else:
-                    pixel_values = image_processor(image)["pixel_values"][0]
+                    processor_input = image
+                    if image_aspect_ratio == "resize":
+                        size = image_processor.size
+                        processor_input = image.resize((size["width"], size["height"]))
+                    pixel_values = image_processor(processor_input)["pixel_values"][0]
 
                 pixel_values = ensure_numpy(pixel_values)
                 if isinstance(pixel_values, np.ndarray):
@@ -241,9 +244,13 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
         )
 
         if isinstance(image_data, list) and len(image_data) > 0:
-            if "multi-images" in modalities or "video" in modalities:
-                # Multiple images
-                aspect_ratio = "pad"  # LLaVA OneVision Handling: more than one image --> interleaved image mode or video mode. We do not use anyres
+            if (
+                "multi-images" in modalities
+                or "video" in modalities
+                or (not self.pad_multi_image and len(image_data) > 1)
+            ):
+                if self.pad_multi_image:
+                    aspect_ratio = "pad"
                 pixel_values, data_hashes, image_sizes = [], [], []
                 res = []
                 for img_data in image_data:

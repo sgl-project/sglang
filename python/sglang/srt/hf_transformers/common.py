@@ -107,6 +107,7 @@ from sglang.srt.configs.all_configs import (
     Step3VLConfig,
     Step5Config,
     Step5VLConfig,
+    VILAConfig,
     Xing4_0Config,
     XllmConfig,
 )
@@ -223,6 +224,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         MiniMaxM3VLConfig,
         MistralLarge5Config,
         MistralLarge5TextConfig,
+        VILAConfig,
         Xing4_0Config,
         XllmConfig,
     ]
@@ -404,6 +406,15 @@ def download_from_hf(
     return snapshot_download(
         model_path, allow_patterns=allow_patterns, revision=revision
     )
+
+
+def resolve_vila_tokenizer_path(model_path: str, revision: Optional[str]) -> str:
+    checkpoint = download_from_hf(
+        model_path,
+        allow_patterns=["llm/*.json", "llm/*.model", "llm/*.jinja"],
+        revision=revision,
+    )
+    return str(Path(checkpoint) / "llm")
 
 
 def resolve_runai_obj_uri(model_name_or_path: str) -> str:
