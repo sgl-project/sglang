@@ -994,7 +994,14 @@ async def async_request_sglang_generate(
                         # single asyncio thread; meteorjson on raw bytes is ~2.2x cheaper.
                         data = meteorjson.loads(payload_bytes)
 
+                        if data.get("error"):
+                            raise RuntimeError(
+                                f"Error in streaming response: {data['error']}"
+                            )
                         _meta_info = data.get("meta_info") or {}
+                        finish = _meta_info.get("finish_reason")
+                        if isinstance(finish, dict) and finish.get("type") == "abort":
+                            raise RuntimeError(f"Generation aborted: {finish}")
                         if _meta_info.get("spec_accept_length") is not None:
                             output.spec_accept_length = _meta_info["spec_accept_length"]
 
