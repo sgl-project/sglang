@@ -66,6 +66,25 @@ def _use_hip_fused(hidden_size: int, nvb: int) -> bool:
     return _HIP_SHAPE_GATE(hidden_size, nvb)
 
 
+def _use_online_fused(
+    hidden_size: int,
+    num_tokens: int,
+    nvb: int,
+    *,
+    has_addend: bool,
+    write_bank_row: bool,
+) -> bool:
+    """Single-pass online-softmax Triton kernel for CUDA GPUs without the
+    SM100+ TMA fast path (e.g. A100/H100/H200) when H fits in one block."""
+    if not is_cuda() or _use_fast(hidden_size) or hidden_size > _SCORE_MAX_BLOCK_H:
+        return False
+    # Without a fused addend or bank write, tiny decode batches with many bank
+    # rows benefit from the 2D (T, nvb+1) parallelism of _score_kernel.
+    if not has_addend and not write_bank_row and num_tokens < 128 and nvb > 4:
+        return False
+    return True
+
+
 def get_cw(
     proj: ReplicatedLinear,
     norm: RMSNorm,
@@ -278,6 +297,139 @@ def _mix_fused(
     return out
 
 
+@triton.jit
+def _attn_res_online_fused_kernel(
+    prefix_a_ptr,
+    prefix_b_ptr,
+    prefix_out_ptr,
+    bank_ptr,
+    cw_ptr,
+    out_w_ptr,
+    out_ptr,
+    NVB: tl.constexpr,
+    score_eps,
+    out_eps,
+    stride_pam,
+    stride_pbm,
+    stride_pom,
+    stride_bm,
+    stride_bb,
+    stride_om,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
+    WRITE_PREFIX: tl.constexpr,
+):
+    """One CTA per token: single-pass online-softmax aggregation with fused
+    residual add, bank snapshot write, and output RMSNorm."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
+    cw = tl.load(cw_ptr + offs_h, mask=mask_h, other=0.0)
+
+    m = float("-inf")
+    l = 0.0
+    acc = tl.zeros([BLOCK_H], tl.float32)
+
+    for j in tl.static_range(0, NVB + 1):
+        if j < NVB:
+            v = tl.load(
+                bank_ptr + pid_t * stride_bm + j * stride_bb + offs_h,
+                mask=mask_h,
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            pa = tl.load(
+                prefix_a_ptr + pid_t * stride_pam + offs_h,
+                mask=mask_h,
+                other=0.0,
+            )
+            if HAS_ADDEND:
+                pb = tl.load(
+                    prefix_b_ptr + pid_t * stride_pbm + offs_h,
+                    mask=mask_h,
+                    other=0.0,
+                )
+                p_val = (pa.to(tl.float32) + pb.to(tl.float32)).to(pa.dtype)
+                tl.store(
+                    prefix_out_ptr + pid_t * stride_pom + offs_h, p_val, mask=mask_h
+                )
+            else:
+                p_val = pa
+            if WRITE_PREFIX:
+                tl.store(
+                    bank_ptr + pid_t * stride_bm + NVB * stride_bb + offs_h,
+                    p_val,
+                    mask=mask_h,
+                )
+            v = p_val.to(tl.float32)
+
+        sumsq = tl.sum(v * v, axis=0)
+        dotv = tl.sum(v * cw, axis=0)
+        s = dotv * tl.rsqrt(sumsq / H + score_eps)
+
+        m_new = tl.maximum(m, s)
+        alpha = tl.exp(m - m_new)
+        beta = tl.exp(s - m_new)
+        acc = acc * alpha + beta * v
+        l = l * alpha + beta
+        m = m_new
+
+    acc = acc / l
+    out_w = tl.load(out_w_ptr + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    rrms_out = tl.rsqrt(tl.sum(acc * acc, axis=0) / H + out_eps)
+    out_val = (acc * rrms_out * out_w).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + pid_t * stride_om + offs_h, out_val, mask=mask_h)
+
+
+def _aggregate_online_fused(
+    prefix_a: torch.Tensor,
+    prefix_b: Optional[torch.Tensor],
+    bank: torch.Tensor,
+    nvb: int,
+    score_proj: ReplicatedLinear,
+    score_norm: RMSNorm,
+    out_norm: RMSNorm,
+    write_bank_row: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass Triton online-softmax aggregation on CUDA SM80/SM90."""
+    T, H = prefix_a.shape
+    has_addend = prefix_b is not None
+    if T == 0:
+        prefix = prefix_a if not has_addend else torch.empty_like(prefix_a)
+        return torch.empty_like(prefix_a), prefix
+
+    cw = get_cw(score_proj, score_norm)
+    prefix_out = torch.empty_like(prefix_a) if has_addend else prefix_a
+    pb_tensor = prefix_b if has_addend else prefix_a
+    out = torch.empty_like(prefix_a)
+
+    _attn_res_online_fused_kernel[(T,)](
+        prefix_a,
+        pb_tensor,
+        prefix_out,
+        bank,
+        cw,
+        out_norm.weight,
+        out,
+        nvb,
+        score_norm.variance_epsilon,
+        out_norm.variance_epsilon,
+        prefix_a.stride(0),
+        pb_tensor.stride(0),
+        prefix_out.stride(0),
+        bank.stride(0),
+        bank.stride(1),
+        out.stride(0),
+        H=H,
+        BLOCK_H=triton.next_power_of_2(H),
+        HAS_ADDEND=has_addend,
+        WRITE_PREFIX=write_bank_row,
+        num_warps=8,
+    )
+    return out, prefix_out
+
+
 def _aggregate_fused(
     prefix_sum: torch.Tensor,
     bank: torch.Tensor,
@@ -392,6 +544,23 @@ def _aggregate_fused_add(
             out_norm,
             write_bank_row=write_bank_row,
         )
+    if _use_online_fused(
+        prefix_a.shape[1],
+        prefix_a.shape[0],
+        nvb,
+        has_addend=True,
+        write_bank_row=write_bank_row,
+    ):
+        return _aggregate_online_fused(
+            prefix_a,
+            prefix_b,
+            bank,
+            nvb,
+            score_proj,
+            score_norm,
+            out_norm,
+            write_bank_row=write_bank_row,
+        )
     prefix = prefix_a + prefix_b
     return (
         _aggregate(
@@ -437,6 +606,23 @@ def _aggregate(
         )
     if _use_hip_fused(prefix_sum.shape[1], nvb):
         return _aggregate_hip(
+            prefix_sum,
+            None,
+            bank,
+            nvb,
+            score_proj,
+            score_norm,
+            out_norm,
+            write_bank_row=write_bank_row,
+        )[0]
+    if _use_online_fused(
+        prefix_sum.shape[1],
+        prefix_sum.shape[0],
+        nvb,
+        has_addend=False,
+        write_bank_row=write_bank_row,
+    ):
+        return _aggregate_online_fused(
             prefix_sum,
             None,
             bank,
@@ -537,6 +723,13 @@ class AttnResidual:
         fused_write = write and (
             _use_fast(hidden_states.shape[1])
             or _use_hip_fused(hidden_states.shape[1], nvb)
+            or _use_online_fused(
+                hidden_states.shape[1],
+                hidden_states.shape[0],
+                nvb,
+                has_addend=(prefix_sum is not None),
+                write_bank_row=True,
+            )
         )
         if prefix_sum is None:
             # hidden_states already is the whole head (PP entry or a
