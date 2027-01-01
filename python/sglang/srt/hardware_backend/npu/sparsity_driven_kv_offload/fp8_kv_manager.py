@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
+from sgl_kernel_npu.operators.mem_cache import unidex_copy_inplace
 
 from sglang.kernels.ops.attention.npu_copy_sfa import load_fp8_copy_sfa_operator
 from sglang.kernels.ops.attention.npu_lim import load_fp8_lim_operator

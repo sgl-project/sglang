@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rank-invariant H3 geometry guards before prepared Sage QKV collectives."""
 
-import os
 from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     get_ulysses_parallel_world_size,
@@ -26,10 +26,7 @@ def check_prepared_sage_route(
     def result(reason=None):
         return SimpleNamespace(enabled=reason is None, reason=reason)
 
-    if os.environ.get("SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV", "0").lower() in (
-        "1",
-        "true",
-    ):
+    if envs.SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV:
         return result("disabled")
     if not ulysses_active or ring_active:
         return result("not pure Ulysses")
@@ -52,7 +49,7 @@ def check_prepared_sage_route(
     if q.dtype not in (torch.bfloat16, torch.float16) or q.shape[-1] != 128:
         return result("unsupported dtype/head dimension")
     world = get_ulysses_parallel_world_size()
-    if world not in (4, 8) or q.shape[1] % world:
+    if world not in (2, 4, 8) or q.shape[1] % world:
         return result("unsupported Ulysses geometry")
     total = q.shape[0] * world
     cu = cu_seqlens_host

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    FLUX2_NVFP4_BASE_MODELS,
     FluxPipelineConfig,
     effective_transformer_is_flux1_schnell,
 )
@@ -240,6 +241,7 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "lakonik/pi-h3": "PiH3Pipeline",
     "sand-ai/magi-2-preview": "Magi2Pipeline",
     "magi-2-preview": "Magi2Pipeline",
+    "sand-ai/magi-2": "Magi2BasePipeline",
     "lerobot/pi05": "Pi05Pipeline",
     "pi05": "Pi05Pipeline",
     "pi0.5": "Pi05Pipeline",
@@ -250,10 +252,12 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     **{pattern: "Flux3ImagePipeline" for pattern in FLUX3_IMAGE_NAME_PATTERNS},
     "hunyuan3d": "Hunyuan3D2Pipeline",
     "hunyuanimage-3": "HunyuanImage3Pipeline",
-    "flux.2-dev-nvfp4": "Flux2NvfpPipeline",
+    **{pattern: "Flux2NvfpPipeline" for pattern in FLUX2_NVFP4_BASE_MODELS},
     "fal/ideogram-v4-fast": "Ideogram4FastPipeline",
     "fal/ideogram-v4-instant": "Ideogram4InstantPipeline",
     "comfy-org/ideogram-4": "Ideogram4Nvfp4Pipeline",
+    "hidream-ai/hidream-o1-image-dev-2604": "HiDreamO1ImagePipeline",
+    "hidream-ai/hidream-o1-image-dev": "HiDreamO1ImagePipeline",
     "hidream-ai/hidream-o1-image": "HiDreamO1ImagePipeline",
 }
 
@@ -515,6 +519,8 @@ def _get_config_info(
     model_id: Optional[str] = None,
     revision: str | None = None,
     transformer_path: str | None = None,
+    *,
+    pipeline_name: str | None = None,
 ) -> Optional[ConfigInfo]:
     """
     Gets the ConfigInfo for a given model path using mappings and detectors.
@@ -574,7 +580,9 @@ def _get_config_info(
         model_path, transformer_path
     ):
         try:
-            base_pipeline_name = _pipeline_class_name(model_path, revision)
+            base_pipeline_name = pipeline_name or _pipeline_class_name(
+                model_path, revision
+            )
         except Exception:
             # An unreadable base index keeps the base's own registered config.
             base_pipeline_name = ""
@@ -587,7 +595,7 @@ def _get_config_info(
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[registered_hf_id])
 
     # 3. Use detectors
-    pipeline_name = _pipeline_class_name(model_path, revision)
+    pipeline_name = pipeline_name or _pipeline_class_name(model_path, revision)
     # Other families' transformer configs also set guidance_embeds to false, so the
     # pipeline class has to be FLUX.1's.
     if pipeline_name == "fluxpipeline" and effective_transformer_is_flux1_schnell(
@@ -772,21 +780,19 @@ def get_model_info(
     # External packages can map checkpoints without a model_index.json.
     load_external_model_package()
 
-    # Detect quantized models and fallback to diffusers
     is_quantized = any(q in model_path.lower() for q in ["-4bit", "-awq", "-gptq"])
-    if is_quantized and backend != Backend.DIFFUSERS:
+    pipeline_class_name = get_non_diffusers_pipeline_name(
+        model_path, require_quantized_support=is_quantized
+    )
+    if is_quantized and not pipeline_class_name:
         logger.info(
-            "Detected a quantized model format ('%s'). "
-            "The native sglang-diffusion engine currently only supports BF16/FP16. "
-            "Falling back to diffusers backend.",
+            "No native quantized pipeline detected for '%s'. Falling back to diffusers.",
             model_path,
         )
         return _get_diffusers_model_info(
             model_path=model_path, model_id=model_id, revision=revision
         )
 
-    # 2. Get pipeline class - check non-diffusers models first
-    pipeline_class_name = get_non_diffusers_pipeline_name(model_path)
     if pipeline_class_name:
         # Known non-diffusers model, skip model_index.json download
         logger.debug(
@@ -841,6 +847,7 @@ def get_model_info(
         model_id=model_id,
         revision=revision,
         transformer_path=transformer_path,
+        pipeline_name=pipeline_class_name.lower(),
     )
     if not config_info:
         if backend == Backend.AUTO:
@@ -875,8 +882,36 @@ def get_model_info(
 _discover_and_register_configs()
 
 
-def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
+def _is_magi2_base_model(model_path: str) -> bool:
+    """Detect local MAGI-2 Base checkpoints regardless of directory name."""
+    import json
+    import re
+
+    index_path = os.path.join(model_path, "base", "model.safetensors.index.json")
+    if not os.path.isfile(index_path):
+        return False
+    try:
+        with open(index_path, "r", encoding="utf-8") as f:
+            index = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
+        return False
+    gate_up = re.compile(
+        r"block\.layers\.[0-9]+\.mlp\.moe_mlp\.(?:W_gate_up(?:\.comfy_quant)?|experts\.w13_q)"
+    )
+    return any(gate_up.fullmatch(key) for key in index["weight_map"])
+
+
+def get_non_diffusers_pipeline_name(
+    model_path: str, *, require_quantized_support: bool = False
+) -> Optional[str]:
     """Get the pipeline name for a known non-diffusers model."""
+    if _is_magi2_base_model(model_path):
+        return "Magi2BasePipeline"
+    # A model alias alone does not establish support for quantized weights.
+    if require_quantized_support:
+        return None
     if is_vidu_s3_model(model_path):
         return "ViduS3Pipeline"
     if is_sensenova_u1_model(model_path):
