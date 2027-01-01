@@ -32,6 +32,14 @@ class RankMetadata:
         self.num_pages = num_pages
         self.free_pages: List[int] = list(range(num_pages))
         self.key_to_index: OrderedDict[str, int] = OrderedDict()
+        # Generation of each key's current incarnation. Assigned from a
+        # monotonic counter on every confirm_write, so a key that is
+        # evicted/deleted and later re-created (possibly on the same page)
+        # never compares equal to its previous incarnation. Readers compare
+        # (page index, generation) before and after a file read to detect
+        # that the page changed owner in between.
+        self.key_to_generation: Dict[str, int] = {}
+        self.next_generation: int = 1
         # Todo: Support multi files for HF3FS
 
     def exists_keys(self, keys: List[str]) -> List[bool]:
@@ -59,7 +67,8 @@ class RankMetadata:
                 if len(self.free_pages) > 0:
                     page_index = self.free_pages.pop()
                 else:
-                    page_index = self.key_to_index.popitem(last=False)[1]
+                    evicted_key, page_index = self.key_to_index.popitem(last=False)
+                    self.key_to_generation.pop(evicted_key, None)
 
                 results[i] = (False, page_index)
 
@@ -75,6 +84,8 @@ class RankMetadata:
             for key, page_index in written_keys_to_confirm:
                 self.key_to_index[key] = page_index
                 self.key_to_index.move_to_end(key)
+                self.key_to_generation[key] = self.next_generation
+                self.next_generation += 1
 
             for page_index in pages_to_release:
                 if page_index not in self.free_pages:
@@ -87,6 +98,7 @@ class RankMetadata:
             for key in keys:
                 if key in self.key_to_index:
                     page_index = self.key_to_index.pop(key)
+                    self.key_to_generation.pop(key, None)
                     if page_index not in self.free_pages:
                         self.free_pages.append(page_index)
                     count += 1
@@ -97,14 +109,28 @@ class RankMetadata:
         with self.lock:
             self.free_pages = list(range(self.num_pages))
             self.key_to_index.clear()
+            self.key_to_generation.clear()
+            # next_generation keeps increasing so keys re-created after a
+            # clear never reuse a previous incarnation's generation.
 
     def get_page_indices(self, keys: List[str]) -> List[Optional[int]]:
         """Get page indices for keys."""
+        return [
+            page_ref[0] if page_ref is not None else None
+            for page_ref in self.get_page_indices_with_generations(keys)
+        ]
+
+    def get_page_indices_with_generations(
+        self, keys: List[str]
+    ) -> List[Optional[Tuple[int, int]]]:
+        """Get (page index, generation) pairs for keys."""
         with self.lock:
             results = []
             for key in keys:
                 if key in self.key_to_index:
-                    results.append(self.key_to_index[key])
+                    results.append(
+                        (self.key_to_index[key], self.key_to_generation.get(key))
+                    )
                     self.key_to_index.move_to_end(key)
                 else:
                     results.append(None)
@@ -140,6 +166,20 @@ class GlobalMetadataState:
                     rank_meta = RankMetadata(num_pages)
                     rank_meta.free_pages = data["free_pages"]
                     rank_meta.key_to_index = OrderedDict(data["key_to_index"])
+                    # Older persistence files have no generations; assign
+                    # fresh ones so restored keys still compare consistently.
+                    rank_meta.key_to_generation = dict(
+                        data.get("key_to_generation", {})
+                    )
+                    for key in rank_meta.key_to_index:
+                        if key not in rank_meta.key_to_generation:
+                            rank_meta.key_to_generation[key] = rank_meta.next_generation
+                            rank_meta.next_generation += 1
+                    rank_meta.next_generation = max(
+                        rank_meta.next_generation,
+                        data.get("next_generation", 1),
+                        max(rank_meta.key_to_generation.values(), default=0) + 1,
+                    )
                     self.ranks[key_str] = rank_meta
                 logging.info(
                     f"Successfully loaded metadata for {len(self.ranks)} ranks."
@@ -164,6 +204,8 @@ class GlobalMetadataState:
                         "num_pages": rank_meta.num_pages,
                         "free_pages": rank_meta.free_pages,
                         "key_to_index": list(rank_meta.key_to_index.items()),
+                        "key_to_generation": rank_meta.key_to_generation,
+                        "next_generation": rank_meta.next_generation,
                     }
 
         try:
@@ -310,8 +352,19 @@ class Hf3fsMetadataServer:
         namespace = data.get("namespace", "kv")
         metadata = self.get_rank_metadata(rank, namespace)
         keys = data["keys"]
-        results = metadata.get_page_indices(keys)
-        return self._json_response({"indices": results})
+        page_refs = metadata.get_page_indices_with_generations(keys)
+        return self._json_response(
+            {
+                "indices": [
+                    page_ref[0] if page_ref is not None else None
+                    for page_ref in page_refs
+                ],
+                "generations": [
+                    page_ref[1] if page_ref is not None else None
+                    for page_ref in page_refs
+                ],
+            }
+        )
 
     def run(self, host: str = "0.0.0.0", port: int = 18000):
         """Run the metadata server."""
@@ -423,6 +476,21 @@ class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
         )
         return response.get("indices")
 
+    def get_page_indices_with_generations(
+        self, rank: int, keys: List[str], namespace: PoolName = PoolName.KV
+    ) -> List[Optional[Tuple[int, Optional[int]]]]:
+        response = self._post(
+            f"{rank}/get_page_indices", {"keys": keys, "namespace": str(namespace)}
+        )
+        indices = response.get("indices") or []
+        # Older metadata servers do not return generations; fall back to
+        # page-index-only comparison in that case.
+        generations = response.get("generations") or [None] * len(indices)
+        return [
+            (page_index, generation) if page_index is not None else None
+            for page_index, generation in zip(indices, generations)
+        ]
+
 
 class Hf3fsLocalMetadataClient(Hf3fsMetadataInterface):
     """Local metadata client that directly operates on RankMetadata in memory without metadata server."""
@@ -489,6 +557,14 @@ class Hf3fsLocalMetadataClient(Hf3fsMetadataInterface):
     ) -> List[Optional[int]]:
         """Get page indices for keys."""
         return self._get_metadata(rank, namespace).get_page_indices(keys)
+
+    def get_page_indices_with_generations(
+        self, rank: int, keys: List[str], namespace: PoolName = PoolName.KV
+    ) -> List[Optional[Tuple[int, int]]]:
+        """Get (page index, generation) pairs for keys."""
+        return self._get_metadata(rank, namespace).get_page_indices_with_generations(
+            keys
+        )
 
 
 def run_metadata_server(
