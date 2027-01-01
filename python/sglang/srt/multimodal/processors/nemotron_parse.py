@@ -14,9 +14,6 @@
 
 import asyncio
 
-import torch
-
-from sglang.srt.managers.mm_utils import hash_feature
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.nemotron_parse import (
     NECK_COMPRESSION,
@@ -72,16 +69,14 @@ class NemotronParseProcessor(BaseMultimodalProcessor):
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
             feature=image_inputs["pixel_values"],
-            # Position interpolation depends on geometry, even for identical patches.
-            hash=hash_feature(
-                [image_inputs["pixel_values"], torch.tensor([image_size, content_size])]
-            ),
             offsets=[(0, num_tokens - 1)],
+            # position interpolation depends on geometry, included by set_pad_value
             model_specific_data={
                 "image_size": image_size,
                 "content_size": content_size,
             },
         )
+        item.set_pad_value()
         return MultimodalProcessorOutput(
             input_ids=[image_token] * num_tokens + input_ids,
             mm_items=[item],

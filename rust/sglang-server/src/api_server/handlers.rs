@@ -25,7 +25,7 @@ pub(crate) use generate::{CoreCall, PendingGeneration, recv_indexed};
 pub(crate) use handle::{CoreConfig, CoreHandle, CoreMetadata, GRACEFUL_CLOSE_TIMEOUT};
 #[cfg(test)]
 pub(crate) use health::health_probe_request;
-pub(crate) use health::{VlmWarmup, VlmWarmupPrompt};
+pub(crate) use health::{RankHealth, VlmWarmup, VlmWarmupPrompt, health_check_timeout};
 pub(crate) use hicache::{ADMIN_KEY_MISSING, HiCacheError, HiCacheManager};
 pub(crate) use info::ElasticEpState;
 pub(crate) use parsers::{ToolSpec, parse_function_call, separate_reasoning};

@@ -38,17 +38,16 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
     # "DEEPEP_HCCL_BUFFSIZE": "2500",
     "SGLANG_PP_LAYER_PARTITION": "18,20,24,16",
     # "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
-    # "SGLANG_ENABLE_SPEC_V2": "1",
     # "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK": "0",
     # "SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
-    # The 32 prefill ranks finish Mooncake store setup minutes apart; the
-    # HiCache sync groups are built over a world HCCL domain right after, so
-    # the default 120s connect timeout would expire on the early ranks.
-    "HCCL_CONNECT_TIMEOUT": "1800",
-    "HCCL_EXEC_TIMEOUT": "1800",
+    # The 32 prefill ranks finish Mooncake store setup minutes apart and the
+    # HiCache sync groups are then built over a world HCCL domain: measured 1650s,
+    # leaving only 150s of margin under the previous 1800s connect timeout.
+    "HCCL_CONNECT_TIMEOUT": "3600",
+    "HCCL_EXEC_TIMEOUT": "3600",
     # L3 store client: MemFabric TENT transport over the NPU device path.
     # The store endpoint travels in the extra-config JSON and MC_TENT_CONF,
     # both built in setUpClass.
@@ -67,9 +66,7 @@ GLM_5_3_PCP_PD_SEP_DECODE_ENVS = {
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
     # "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
-    # "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-    "SGLANG_ENABLE_SPEC_V2": "1",
     # "DEEPEP_HCCL_BUFFSIZE": "1600",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "16",
     "TASK_QUEUE_ENABLE": "0",
