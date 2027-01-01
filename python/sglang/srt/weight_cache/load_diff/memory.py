@@ -172,6 +172,31 @@ def _local_address_keys(after: Walk, ctx: EncodeContext) -> List[str]:
     return problems
 
 
+def _address_batches(after: Walk):
+    # Bound concatenation to 512 KiB. Larger tables travel alone, as before.
+    batch = []
+    count = 0
+    for path in after.homes.values():
+        tensor = after.tensors.get(path)
+        if (
+            tensor is None
+            or tensor.dtype not in (torch.int64, torch.uint64)
+            or not tensor.numel()
+            or tensor.device.type == "meta"
+        ):
+            continue
+        if batch and (
+            batch[-1][1].device != tensor.device or count + tensor.numel() > 65_536
+        ):
+            yield batch
+            batch = []
+            count = 0
+        batch.append((path, tensor))
+        count += tensor.numel()
+    if batch:
+        yield batch
+
+
 def _address_tensors(after: Walk, ctx: EncodeContext) -> List[str]:
     """Every tensor of 64-bit integers the model holds that holds an address
     inside a storage of the model (a table of pointers that a kernel follows,
@@ -186,22 +211,27 @@ def _address_tensors(after: Walk, ctx: EncodeContext) -> List[str]:
         [end for _, end in ctx.addresses], dtype=torch.int64, device="cpu"
     )
     problems = []
-    for path in after.homes.values():
-        tensor = after.tensors.get(path)
-        if (
-            tensor is None
-            or tensor.dtype not in (torch.int64, torch.uint64)
-            or not tensor.numel()
-            or tensor.device.type == "meta"
-        ):
-            continue
-        values = tensor.detach().contiguous().view(torch.int64).reshape(-1).cpu()
+    for batch in _address_batches(after):
+        parts = [
+            t.detach().contiguous().view(torch.int64).reshape(-1) for _, t in batch
+        ]
+        values = (parts[0] if len(parts) == 1 else torch.cat(parts)).cpu()
+        del parts
         slot = torch.bucketize(values, starts, right=True) - 1
         inside = (slot >= 0) & (values < ends[slot.clamp(min=0)])
-        if bool(inside.any()):
-            problems.append(
-                f"{path_str(path)}: loading left a tensor that holds "
-                f"{int(values[inside][0]):#x}, an address inside a storage of "
-                "the model; a reader cannot get it"
-            )
+        if not inside.any():
+            continue
+
+        # Only split a failed batch, preserving the first address per tensor.
+        offset = 0
+        for path, tensor in batch:
+            end = offset + tensor.numel()
+            mask = inside[offset:end]
+            if mask.any():
+                problems.append(
+                    f"{path_str(path)}: loading left a tensor that holds "
+                    f"{int(values[offset:end][mask][0]):#x}, an address inside a storage of "
+                    "the model; a reader cannot get it"
+                )
+            offset = end
     return problems
