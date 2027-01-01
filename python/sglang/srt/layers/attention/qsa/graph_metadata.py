@@ -13,9 +13,29 @@ The launchers refresh graph buffers on device before replay.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+_PAGE_BLOCK = 128
+
+
+@functools.lru_cache(maxsize=None)
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _page_grid(row_work: int, max_pages: int, device: torch.device) -> int:
+    """Keep page-table CTAs within ~1 SM wave; high-row graphs use 1 CTA/row."""
+    max_blocks = triton.cdiv(max_pages, _PAGE_BLOCK)
+    if max_blocks <= 1 or row_work <= 0:
+        return max(max_blocks, 1)
+    device_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    return min(max_blocks, max(1, _num_sms(device_index) // row_work))
 
 
 @triton.jit
@@ -142,10 +162,20 @@ def _qsa_graph_row_metadata_kernel(
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
     offs = tl.arange(0, PAGE_BLOCK)
     row_width_pages = req_to_token_row_stride // FULL_PAGE
-    idx = tl.program_id(1) * PAGE_BLOCK + offs
-    valid = idx < tl.minimum(max_pages, row_width_pages)
-    loc = tl.load(req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0)
-    tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
+    max_valid = tl.minimum(max_pages, row_width_pages)
+    active_pages = tl.minimum(
+        max_valid, (tl.maximum(seq_len, 0) + FULL_PAGE - 1) // FULL_PAGE
+    )
+    stride_pages = tl.num_programs(1) * PAGE_BLOCK
+    for page_base in range(tl.program_id(1) * PAGE_BLOCK, active_pages, stride_pages):
+        idx = page_base + offs
+        valid = idx < active_pages
+        loc = tl.load(
+            req_to_token_ptr + token_row + idx.to(tl.int64) * FULL_PAGE,
+            mask=valid,
+            other=0,
+        )
+        tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
 
 
 def supports_graph_metadata_kernels(pool, device) -> bool:
@@ -197,7 +227,8 @@ def launch_graph_metadata(
             num_padding,
             num_warps=1,
         )
-    _qsa_graph_row_metadata_kernel[(num_rows, triton.cdiv(max_pages, 128))](
+    page_grid = _page_grid(num_rows, max_pages, req_to_token.device)
+    _qsa_graph_row_metadata_kernel[(num_rows, page_grid)](
         row_seq_lens,
         row_req_pool,
         indexer.graph_compressed_lengths,
@@ -212,7 +243,7 @@ def launch_graph_metadata(
         RATIO=indexer.compress_ratio,
         RING=pool.qsa_ring_size,
         FULL_PAGE=pool.qsa_compressed_page_size * indexer.compress_ratio,
-        PAGE_BLOCK=128,
+        PAGE_BLOCK=_PAGE_BLOCK,
         seq_lens_ptr=seq_lens,
         req_pool_ptr=req_pool_indices,
         row_prefix_lens_ptr=row_prefix_lens,
@@ -221,7 +252,7 @@ def launch_graph_metadata(
         extend_len=extend_len,
         seq_offset=seq_offset,
         MODE=mode,
-        num_warps=1,
+        num_warps=2,
     )
 
 
@@ -238,6 +269,7 @@ def _qsa_draft_graph_metadata_kernel(
     RATIO: tl.constexpr,
     RING: tl.constexpr,
     FULL_PAGE: tl.constexpr,
+    PAGE_BLOCK: tl.constexpr,
 ):
     for step in tl.static_range(len(buffers)):
         if tl.program_id(2) == step:
@@ -257,7 +289,7 @@ def _qsa_draft_graph_metadata_kernel(
                 RATIO,
                 RING,
                 FULL_PAGE,
-                128,
+                PAGE_BLOCK,
                 seq_lens,
                 req_pool,
                 buf[8],
@@ -299,7 +331,8 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
     buffers, req_to_token, row_stride, max_pages, ratio, ring, full_page = args
     if bs == 0:
         return
-    _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
+    page_grid = _page_grid(bs * len(buffers), max_pages, req_to_token.device)
+    _qsa_draft_graph_metadata_kernel[(bs, page_grid, len(buffers))](
         buffers,
         seq_lens,
         req_pool_indices,
@@ -311,5 +344,6 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         ratio,
         ring,
         full_page,
-        num_warps=1,
+        _PAGE_BLOCK,
+        num_warps=2,
     )
