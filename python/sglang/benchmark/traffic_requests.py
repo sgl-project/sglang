@@ -321,12 +321,15 @@ async def async_request_trt_llm(
         if args.disable_ignore_eos:
             del payload["min_length"]
             del payload["end_id"]
+        headers = parse_custom_headers(args.header or [])
         output = RequestFuncOutput.init_new(request_func_input)
 
         st = time.perf_counter()
         timer = _TokenTimer(output, st)
         try:
-            async with session.post(url=api_url, json=payload) as response:
+            async with session.post(
+                url=api_url, json=payload, headers=headers
+            ) as response:
                 if response.status == 200:
                     async for payload_bytes in _stream_payloads(response, b"data:"):
                         data = json.loads(payload_bytes)
