@@ -278,7 +278,7 @@ def base_cuda_flags() -> List[str]:
     # would change the default host compiler nvcc would otherwise choose.
     # SAIL's hgcc is left alone: -ccbin is unverified there.
     cxx = explicit_host_compiler()
-    if cxx is not None and not is_sail_runtime():
+    if cxx and not is_sail_runtime():
         flags += ["-ccbin", cxx]
     return flags
 
