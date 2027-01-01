@@ -1075,8 +1075,26 @@ async def async_request_openai_embeddings(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    await response.json()
+                    response_json = await response.json()
                     output.latency = time.perf_counter() - st
+                    if not isinstance(response_json, dict):
+                        raise ValueError("Expected an embedding response object")
+                    if response_json.get("error"):
+                        raise RuntimeError(
+                            f"Error in response: {response_json['error']}"
+                        )
+                    data = response_json.get("data")
+                    if (
+                        not isinstance(data, list)
+                        or not data
+                        or not all(
+                            isinstance(item, dict)
+                            and isinstance(item.get("embedding"), (list, str))
+                            and item["embedding"]
+                            for item in data
+                        )
+                    ):
+                        raise ValueError("Missing or malformed embedding in response")
                     output.success = True
                     output.output_len = 0
                     output.output_len_reported = True
