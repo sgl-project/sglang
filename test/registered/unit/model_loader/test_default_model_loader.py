@@ -12,10 +12,15 @@ import torch
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.quant_utils import has_hf_quant_config
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     PreshardedModelLoader,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -373,6 +378,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                             hf_config=SimpleNamespace(
                                 architectures=["LlamaForCausalLM"]
                             ),
+                            is_draft_model=False,
                             _is_already_quantized=lambda is_quantized=is_quantized: (
                                 is_quantized
                             ),
@@ -388,6 +394,51 @@ class TestModelOptLoaderSelection(CustomTestCase):
                         type(loader_mod.get_model_loader(load_config, quantized)),
                         expected_loader,
                     )
+
+    def test_disk_update_keeps_the_served_quantization(self):
+        """An update directory without quantization metadata still loads, and a
+        rejected load format leaves the served checkpoint in place."""
+        with (
+            tempfile.TemporaryDirectory() as served,
+            tempfile.TemporaryDirectory() as update,
+        ):
+            with open(os.path.join(served, "hf_quant_config.json"), "w") as f:
+                json.dump({"quantization": {"quant_algo": "FP8"}}, f)
+            weight = torch.full((2, 2), 3.0)
+            safetensors.torch.save_file(
+                {"weight": weight}, os.path.join(update, "model.safetensors")
+            )
+            model = torch.nn.Linear(2, 2, bias=False)
+            model.load_weights = lambda weights: model.load_state_dict(dict(weights))
+            config = SimpleNamespace(
+                model_path=served,
+                revision=None,
+                dtype=torch.float32,
+                quantization="modelopt_fp8",
+                hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                is_draft_model=False,
+                _is_already_quantized=lambda: has_hf_quant_config(config.model_path),
+            )
+            updater = WeightUpdater(
+                tp_rank=0,
+                device="cpu",
+                gpu_id=0,
+                model_config=config,
+                custom_weight_loaders={},
+                get_model=lambda: model,
+                update_model_fields=lambda *args, **kwargs: None,
+                recapture_cuda_graph=lambda: None,
+                get_model_runner=lambda: None,
+            )
+            with get_context().override_server_args(weight_cache_mode="off"):
+                ok, message = updater.update_weights_from_disk(update, "layered")
+                self.assertFalse(ok)
+                self.assertIn("layered", message)
+                self.assertEqual(config.model_path, served)
+
+                ok, message = updater.update_weights_from_disk(update, "auto")
+            self.assertTrue(ok, message)
+            torch.testing.assert_close(model.weight.detach(), weight)
 
     def test_nested_metadata_matches_quant_config_loading(self):
         """Text-only quant metadata must not send processed shards to calibration."""
@@ -443,6 +494,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
             config = ModelConfig.__new__(ModelConfig)
             config.model_path = "test-org/fp8-model"
             config.quantization = "modelopt_fp8"
+            config.is_draft_model = False
             config.hf_config = PretrainedConfig()
             for revision in (commit, "fp8-export"):
                 config.revision = revision

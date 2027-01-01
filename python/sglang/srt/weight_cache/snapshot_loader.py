@@ -1274,7 +1274,7 @@ class WeightSnapshotLoader(BaseModelLoader):
         publish_rejection = raw_only
         if publish_rejection is None:
             try:
-                require_checkpoint_loader(loader, model_config)
+                require_checkpoint_loader(loader)
             except ValueError as e:
                 publish_rejection = str(e)
         if publish_rejection is not None:

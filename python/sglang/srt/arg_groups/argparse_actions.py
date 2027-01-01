@@ -53,8 +53,8 @@ def print_deprecated_warning(message: str):
 #   * an old valued flag replaced by a renamed valued flag
 #       -> `DeprecatedAliasStoreAction`.
 #
-# The first shape has registrations today, the flags removed in SGLang 1.0
-# (`server_args.REMOVED_FLAGS`), and so does the last
+# The first shape has registrations today, the removed flags in
+# `server_args.REMOVED_FLAGS`, and so does the last
 # (`--mamba-max-states-per-path`). The other shapes are kept because they
 # recur -- this package has retired flags of every one of them -- and the
 # fiddly parts (`nargs=0` on a boolean, where the const goes,

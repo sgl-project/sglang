@@ -4262,9 +4262,15 @@ _PREQUANTIZED_ONLY_METHODS = frozenset(
 
 
 def get_model_loader(
-    load_config: LoadConfig, model_config: Optional[ModelConfig] = None
+    load_config: LoadConfig,
+    model_config: Optional[ModelConfig] = None,
+    *,
+    for_update: bool = False,
 ) -> BaseModelLoader:
-    """Get a model loader based on the load format."""
+    """Get a model loader based on the load format.
+
+    ``for_update`` accepts weights without quantization metadata: the model is built.
+    """
 
     if load_config.load_format == LoadFormat.DUMMY:
         return DummyModelLoader(load_config)
@@ -4281,14 +4287,21 @@ def get_model_loader(
         return LiLiCorrGGUFModelLoader(load_config)
 
     if (
-        model_config is not None
+        not for_update
+        and model_config is not None
         and model_config.quantization in _PREQUANTIZED_ONLY_METHODS
         and not model_config._is_already_quantized()
     ):
-        raise ValueError(
+        message = (
             f"--quantization {model_config.quantization} no longer quantizes while "
             "loading. Quantize the model offline and pass the exported checkpoint."
         )
+        if model_config.is_draft_model:
+            message += (
+                " To keep this draft unquantized, pass "
+                "--speculative-draft-model-quantization unquant."
+            )
+        raise ValueError(message)
 
     if load_config.load_format == LoadFormat.SHARDED_STATE:
         return ShardedStateLoader(load_config)

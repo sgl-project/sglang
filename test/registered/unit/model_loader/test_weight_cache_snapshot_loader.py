@@ -2019,15 +2019,14 @@ class TestWeightSnapshotLoader(CustomTestCase):
         for load_format in config._SNAPSHOT_CHECKPOINT_FORMATS:
             with self.subTest(load_format):
                 require(
-                    loader_mod.DefaultModelLoader(LoadConfig(load_format=load_format)),
-                    _model_config(),
+                    loader_mod.DefaultModelLoader(LoadConfig(load_format=load_format))
                 )
 
         class Subclass(loader_mod.DefaultModelLoader):
             pass
 
         with self.assertRaisesRegex(ValueError, "direct checkpoint load"):
-            require(Subclass(LoadConfig()), _model_config())
+            require(Subclass(LoadConfig()))
 
     def test_a_settings_error_reaches_the_sync(self):
         sync = _sync_failing_at()

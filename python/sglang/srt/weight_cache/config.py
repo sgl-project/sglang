@@ -456,9 +456,7 @@ def supports_vmm_snapshot(spec: LoadSpec, load_format: str) -> bool:
     )
 
 
-def require_checkpoint_loader(
-    loader: BaseModelLoader, model_config: Optional[ModelConfig] = None
-) -> None:
+def require_checkpoint_loader(loader: BaseModelLoader) -> None:
     """Allow only audited checkpoint loaders to supply a snapshot reference."""
     load_format = loader.load_config.load_format
     if (
