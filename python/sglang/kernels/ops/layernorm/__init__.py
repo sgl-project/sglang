@@ -95,6 +95,11 @@ register_cuda_fused_op(
     "sglang.kernels.ops.layernorm.beam_fused:BeamSandwichResidualRMSNormOp",
     KernelBackend.TRITON,
 )
+register_op(
+    "layernorm.sandwich_rmsnorm_nvfp4_quant",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_PLUS,
+)
 
 # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
 for _op, _target in (

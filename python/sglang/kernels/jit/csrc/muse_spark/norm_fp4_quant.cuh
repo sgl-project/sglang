@@ -27,6 +27,8 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/quantization/nvfp4.cuh>
+
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
 
@@ -52,23 +54,10 @@ namespace device::norm_fp4_quant {
 inline constexpr int kBlock = 16;  // elements per e4m3 scale factor
 inline constexpr float kFloat32Max = 3.4028234663852886e38f;
 
-SGL_DEVICE float rcp_approx_ftz(float a) {
-  float r;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
-  return r;
-}
-
-SGL_DEVICE uint32_t cvt_f32_to_e4m3(float a) {
-  uint32_t r;
-  asm("{\n"
-      "  .reg .b16 pair;\n"
-      "  cvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\n"
-      "  cvt.u32.u16 %0, pair;\n"
-      "}"
-      : "=r"(r)
-      : "f"(a));
-  return r;
-}
+using nvfp4::ptx::cvt_e2m1x8;
+using nvfp4::ptx::cvt_f32_to_e4m3;
+using nvfp4::ptx::mul_f32;
+using nvfp4::ptx::rcp_approx_ftz;
 
 // FlashInfer's nvfp4_compute_output_scale, kept instruction for instruction.
 SGL_DEVICE float output_scale(uint32_t fp8, float encode_scale) {
@@ -91,27 +80,6 @@ SGL_DEVICE float output_scale(uint32_t fp8, float encode_scale) {
       "}"
       : "=f"(r)
       : "r"(fp8), "f"(encode_scale));
-  return r;
-}
-
-SGL_DEVICE uint32_t cvt_e2m1x8(const float* v) {
-  uint32_t r;
-  asm("{\n"
-      "  .reg .b8 b0, b1, b2, b3;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
-      "  cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
-      "  mov.b32 %0, {b0, b1, b2, b3};\n"
-      "}"
-      : "=r"(r)
-      : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-  return r;
-}
-
-SGL_DEVICE float mul_f32(float a, float b) {
-  float r;
-  asm("mul.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
   return r;
 }
 
