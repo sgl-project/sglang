@@ -40,8 +40,10 @@ def update_wheel_index(
     whl_repo_dir = pathlib.Path("sgl-whl")
 
     if not dist_dir.exists():
-        print(f"Warning: {dist_dir} does not exist, skipping index update")
-        return
+        raise FileNotFoundError(
+            f"{dist_dir} does not exist — the download-artifact step did not "
+            f"populate it; refusing to silently no-op the index update"
+        )
 
     # Base URL for wheels stored in GitHub Releases
     base_url = "https://github.com/sgl-project/whl/releases/download"
@@ -91,8 +93,10 @@ def update_wheel_index(
             continue
 
     if not new_links:
-        print("  No new wheels to add")
-        return
+        raise RuntimeError(
+            f"No wheels found in {dist_dir} — PR index update would be a no-op; "
+            f"failing loudly instead of pushing an empty change"
+        )
 
     # Combine existing and new links (new links first for latest)
     all_links = new_links + existing_links
