@@ -674,5 +674,62 @@ class TestLTX25DevVariant(unittest.TestCase):
         self.assertEqual(args.component_paths["transformer"], "/some/other/transformer")
 
 
+class TestLTX2TwoStageAutoResidency(unittest.TestCase):
+    def test_custom_strategy_delegates_placement_changes_and_finish_request_contract(
+        self,
+    ):
+        """After runtime placement changes, LTX2TwoStageResidencyStrategy must
+        delegate to the matching built strategy and report whether the module
+        remained ready on device."""
+        import torch
+
+        from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+            ComponentUse,
+            ResidencyState,
+        )
+        from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+            COMPONENT_OFFLOAD,
+            RESIDENT,
+        )
+        from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+            ComponentOffloadStrategy,
+            ResidentStrategy,
+        )
+        from sglang.multimodal_gen.runtime.pipelines import ltx_2_pipeline
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        mode = {"value": RESIDENT}
+        server_args = SimpleNamespace(residency_mode=lambda _name: mode["value"])
+        manager = SimpleNamespace(
+            pipeline=SimpleNamespace(),
+            server_args=server_args,
+            _active_phase="stage1",
+        )
+        strategy = ltx_2_pipeline.LTX2TwoStageResidencyStrategy(manager)
+        module = torch.nn.Linear(2, 2, bias=False)
+        use = ComponentUse("denoise", "transformer", phase="stage1")
+        state = ResidencyState(batch_is_warmup=False)
+
+        self.assertTrue(strategy.supports_auto_residency())
+        with mock.patch.object(current_platform, "is_mps", return_value=False):
+            self.assertIsInstance(
+                strategy._placement_strategy(module, use), ResidentStrategy
+            )
+            self.assertTrue(strategy.finish_request(module, use, state, preferred=True))
+            self.assertFalse(
+                strategy.finish_request(module, use, state, preferred=False)
+            )
+
+            mode["value"] = COMPONENT_OFFLOAD
+            self.assertIsInstance(
+                strategy._placement_strategy(module, use), ComponentOffloadStrategy
+            )
+            # Non-warmup ComponentOffloadStrategy offloads and reports False even
+            # when preferred=True, so the wrapper must not report it ready.
+            self.assertFalse(
+                strategy.finish_request(module, use, state, preferred=True)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

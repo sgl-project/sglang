@@ -1001,3 +1001,122 @@ def test_auto_residency_req_roundtrips_over_ipc_wire(action):
     req = AutoResidencyReq(action=action)
     decoded = decode_message(encode_message(req), local_types())
     assert decoded == req
+
+
+def test_ci_warmup_sampling_params_injection_shapes_and_overrides(tmp_path):
+    """CI server harness injects each case's representative workload shape for
+    auto-residency pipelines, preserves shared quality defaults without
+    clobbering explicit overrides, and skips pipelines that opt out."""
+    import json
+    import shlex
+
+    from sglang.multimodal_gen.test.server.testcase_configs import (
+        DiffusionSamplingParams,
+        DiffusionServerArgs,
+        DiffusionTestCase,
+        case_warmup_sampling_params,
+        inject_case_warmup_sampling_params,
+    )
+
+    wan_dir = tmp_path / "wan_model"
+    (wan_dir / "transformer").mkdir(parents=True)
+    (wan_dir / "vae").mkdir(parents=True)
+    (wan_dir / "model_index.json").write_text(
+        json.dumps({"_class_name": "WanPipeline", "_diffusers_version": "0.35.0"})
+    )
+
+    # Video case with omitted num_frames resolves seconds * fps and merges with
+    # a shared quality-only --warmup-sampling-params flag.
+    video_case = DiffusionTestCase(
+        id="wan_t2v",
+        server_args=DiffusionServerArgs(
+            model_path=str(wan_dir),
+            modality="video",
+        ),
+        sampling_params=DiffusionSamplingParams(
+            output_size="832x480",
+            seconds=2,
+            fps=16,
+            extras={"num_inference_steps": 20, "ignored_extra": True},
+        ),
+    )
+    injected = inject_case_warmup_sampling_params(
+        '--model-type diffusion --warmup-sampling-params \'{"quality":"lossless"}\'',
+        video_case,
+    )
+    tokens = shlex.split(injected)
+    payload = json.loads(tokens[tokens.index("--warmup-sampling-params") + 1])
+    assert payload == {
+        "width": 832,
+        "height": 480,
+        "num_frames": 32,
+        "fps": 16,
+        "num_inference_steps": 20,
+        "quality": "lossless",
+    }
+
+    # Explicit shape overrides are not clobbered by case defaults.
+    explicit = inject_case_warmup_sampling_params(
+        '--model-type diffusion --warmup-sampling-params \'{"width":512,"height":512}\'',
+        video_case,
+    )
+    explicit_tokens = shlex.split(explicit)
+    assert json.loads(
+        explicit_tokens[explicit_tokens.index("--warmup-sampling-params") + 1]
+    ) == {"width": 512, "height": 512}
+
+    # Image case sets num_frames=1 and preserves multi-image reference count.
+    image_case = DiffusionTestCase(
+        id="qwen_edit",
+        server_args=DiffusionServerArgs(
+            model_path="offline/qwen-image",
+            modality="image",
+            extras=["--pipeline-class-name", "QwenImagePipeline"],
+        ),
+        sampling_params=DiffusionSamplingParams(
+            output_size="1024x1024",
+            image_path=["a.png", "b.png"],
+        ),
+    )
+    image_params = case_warmup_sampling_params(image_case)
+    assert image_params["num_frames"] == 1
+    assert (
+        image_params["image_path"]
+        == [server_warmup.MINIMUM_PICTURE_BASE64_FOR_WARMUP] * 2
+    )
+
+    # 3D mesh case does not synthesize video num_frames from seconds * fps.
+    mesh_case = DiffusionTestCase(
+        id="mesh_case",
+        server_args=DiffusionServerArgs(
+            model_path=str(wan_dir),
+            modality="3d",
+        ),
+        sampling_params=DiffusionSamplingParams(
+            extras={"num_inference_steps": 30},
+        ),
+    )
+    mesh_params = case_warmup_sampling_params(mesh_case)
+    assert mesh_params["num_inference_steps"] == 30
+    assert "num_frames" not in mesh_params
+
+    # Pipelines with supports_auto_residency=False (e.g. SanaWM, JoyEcho) skip
+    # injection.
+    from sglang.multimodal_gen.configs.pipeline_configs.joy_echo import (
+        JoyEchoPipelineConfig,
+    )
+
+    assert JoyEchoPipelineConfig.supports_auto_residency is False
+    opted_out_case = DiffusionTestCase(
+        id="opted_out_case",
+        server_args=DiffusionServerArgs(
+            model_path="offline/sana-wm",
+            modality="video",
+            extras=["--pipeline-class-name", "SanaWMPipeline"],
+        ),
+        sampling_params=DiffusionSamplingParams(output_size="640x384", num_frames=33),
+    )
+    assert (
+        inject_case_warmup_sampling_params("--model-type diffusion", opted_out_case)
+        == "--model-type diffusion"
+    )

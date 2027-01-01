@@ -172,11 +172,7 @@ def _common_auto_residency_args_skip_reason(server_args: ServerArgs) -> str | No
 
 def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
     """Return why args cannot use warmup-calibrated residency."""
-    reason = _common_auto_residency_args_skip_reason(server_args)
-    if reason is not None:
-        return reason
-    # nothing applies calibrated placements yet, so warmup skips the probe and step floor
-    return "residency planner not available"
+    return _common_auto_residency_args_skip_reason(server_args)
 
 
 def runtime_residency_args_skip_reason(server_args: ServerArgs) -> str | None:

@@ -54,8 +54,10 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     DiffusionTestCase,
     PerformanceSummary,
     ScenarioConfig,
+    case_warmup_sampling_params,
     get_model_task_type_for_server_args,
     get_perf_baseline_update_path,
+    inject_case_warmup_sampling_params,
 )
 from sglang.multimodal_gen.test.test_utils import (
     SGL_TEST_FILES_CI_DATA_REVISION,
@@ -128,6 +130,9 @@ def _print_case_log_separator(case_id: str, state: str) -> None:
         f"{_CASE_LOG_SEPARATOR}",
         flush=True,
     )
+
+
+_case_warmup_sampling_params = case_warmup_sampling_params
 
 
 def _key_frame_distances(
@@ -241,6 +246,8 @@ def diffusion_server(
 
     for arg in server_args.extras:
         extra_args += f" {arg}"
+
+    extra_args = inject_case_warmup_sampling_params(extra_args, case)
 
     # Build custom environment variables
     env_vars = {}

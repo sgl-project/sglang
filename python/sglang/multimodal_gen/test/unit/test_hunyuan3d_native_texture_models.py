@@ -34,6 +34,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
     Hunyuan3DPaintPostprocessStage,
     Hunyuan3DPaintPreprocessStage,
     Hunyuan3DPaintTexGenStage,
+    _resolve_paint_inference_steps,
+    resolve_paint_timesteps,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.shape import (
     Hunyuan3DShapeSaveStage,
@@ -256,6 +258,45 @@ class TestHunyuan3DPaintTurboSchedule(unittest.TestCase):
             [989, 890, 791, 692, 593, 494, 395, 296, 197, 98],
         )
         self.assertFalse(stage.scheduler.custom_timesteps)
+
+    def test_warmup_caps_paint_and_delight_steps_without_affecting_serving(self):
+        """Warmup probes vary num_inference_steps (e.g. 4 vs 2) for black-box
+        calibration; paint and delight schedules must honor that cap during
+        warmup while keeping full target steps during serving."""
+        config = Hunyuan3D2PipelineConfig(paint_turbo_mode=True)
+        scheduler = LCMScheduler(
+            num_train_timesteps=1000,
+            original_inference_steps=50,
+        )
+
+        warmup_4 = SimpleNamespace(is_warmup=True, num_inference_steps=4)
+        warmup_2 = SimpleNamespace(is_warmup=True, num_inference_steps=2)
+        serving = SimpleNamespace(is_warmup=False, num_inference_steps=4)
+
+        self.assertEqual(
+            len(
+                resolve_paint_timesteps(
+                    config, scheduler, torch.device("cpu"), warmup_4
+                )
+            ),
+            4,
+        )
+        self.assertEqual(
+            len(
+                resolve_paint_timesteps(
+                    config, scheduler, torch.device("cpu"), warmup_2
+                )
+            ),
+            2,
+        )
+        self.assertEqual(
+            len(
+                resolve_paint_timesteps(config, scheduler, torch.device("cpu"), serving)
+            ),
+            10,
+        )
+        self.assertEqual(_resolve_paint_inference_steps(50, warmup_4), 4)
+        self.assertEqual(_resolve_paint_inference_steps(50, serving), 50)
 
 
 class TestHunyuan3DPaintRemesh(unittest.TestCase):

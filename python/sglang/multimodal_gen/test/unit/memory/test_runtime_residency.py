@@ -220,9 +220,8 @@ def _worker(*, governor: RuntimeResidencyGovernor | None = None) -> GPUWorker:
         is_output_rank=True,
         server_args=_args(),
         _auto_residency_warmup_records=[_record(1024, 20.0)],
+        _auto_residency_last_round_records=[],
         _auto_residency_warmup_budget_bytes=_gib(22),
-        _auto_residency_reference_peak_bytes=None,
-        _auto_residency_reference_phase_peaks={},
         _auto_residency_reference_request_duration_ns=None,
         _auto_residency_reference_stage_duration_ns={},
         _auto_residency_reference_component_stages={},
@@ -761,19 +760,16 @@ class TestShrunkenBudgetPlanning:
 
 
 class TestRuntimeResidencyEligibility:
-    def test_route_a_gate_enables_single_gpu_replica_without_startup_calibration(
-        self, monkeypatch
-    ):
+    def test_gates_enable_startup_and_single_gpu_runtime_residency(self, monkeypatch):
         _set_cuda_env(monkeypatch)
         single = _args(num_gpus=1, dp_size=1)
-        assert (
-            auto_residency_args_skip_reason(single) == "residency planner not available"
-        )
+        multi = _args(num_gpus=2, dp_size=1)
+        assert auto_residency_args_skip_reason(single) is None
+        assert auto_residency_args_skip_reason(multi) is None
         assert runtime_residency_args_skip_reason(single) is None
         assert runtime_residency_args_skip_reason(_args(num_gpus=2, dp_size=2)) is None
         assert (
-            runtime_residency_args_skip_reason(_args(num_gpus=2, dp_size=1))
-            == "requires a single-GPU replica"
+            runtime_residency_args_skip_reason(multi) == "requires a single-GPU replica"
         )
 
     def test_runtime_gate_reuses_shared_exclusions(self, monkeypatch):
@@ -795,9 +791,9 @@ class TestRuntimeResidencyEligibility:
             reason = runtime_residency_args_skip_reason(_args(**overrides))
             assert reason is not None and expected in reason
 
-    @pytest.mark.parametrize("num_gpus, expect_metrics", [(1, True), (2, False)])
-    def test_warmup_collects_runtime_metrics_only_for_single_gpu_auto(
-        self, monkeypatch, num_gpus, expect_metrics
+    @pytest.mark.parametrize("num_gpus", [1, 2])
+    def test_warmup_collects_calibration_metrics_for_auto_replicas(
+        self, monkeypatch, num_gpus
     ):
         _set_cuda_env(monkeypatch)
         monkeypatch.setattr(
@@ -811,15 +807,26 @@ class TestRuntimeResidencyEligibility:
                 supported_resolutions=[(1280, 720), (832, 480)],
             ),
         )
-        (req,) = build_warmup_reqs(
+        reqs = build_warmup_reqs(
             _args(num_gpus=num_gpus, dp_size=1),
             warmup_resolutions=None,
             server_based_warmup=True,
         )
-        assert not req.extra.get("auto_residency_full_shape_probe")
-        assert req.num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
-        assert req.metrics.auto_residency_calibration is expect_metrics
-        assert req.metrics.suppress_stage_breakdown is (not expect_metrics)
+        assert [req.num_inference_steps for req in reqs] == [4, 4, 2]
+        assert bool(reqs[1].extra.get("auto_residency_full_shape_probe"))
+        assert all(req.metrics.auto_residency_calibration for req in reqs)
+        assert all(not req.metrics.suppress_stage_breakdown for req in reqs)
+
+        _set_cuda_env(monkeypatch, SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY="1")
+        (disabled_req,) = build_warmup_reqs(
+            _args(num_gpus=num_gpus, dp_size=1),
+            warmup_resolutions=None,
+            server_based_warmup=True,
+        )
+        assert not disabled_req.extra.get("auto_residency_full_shape_probe")
+        assert disabled_req.num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+        assert disabled_req.metrics.auto_residency_calibration is False
+        assert disabled_req.metrics.suppress_stage_breakdown is True
 
 
 class TestRuntimeResidencyWorker:
