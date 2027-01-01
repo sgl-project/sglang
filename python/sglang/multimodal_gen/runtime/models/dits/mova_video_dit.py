@@ -334,10 +334,15 @@ class _MOVAGELUMLP(MLP):
             act_type="gelu_pytorch_tanh",
             quant_config=quant_config,
         )
+        MOVA_FUSED_OPS.mark(self)
         FUSED_LINEAR_GELU.mark(self, "fc_in")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
+        if (
+            MOVA_FUSED_OPS.is_enabled(self)
+            and FUSED_LINEAR_GELU.is_enabled(self)
+            and can_use_linear_gelu(self.fc_in, x)
+        ):
             x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
         else:
             x, bias = self.fc_in(x)

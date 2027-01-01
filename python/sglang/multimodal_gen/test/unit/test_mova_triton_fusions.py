@@ -200,15 +200,19 @@ def test_mova_gelu_mlp_mounts_fused_linear_gelu():
     out_exact = mlp(x)
 
     toggle_quality_fusions([mlp], "lossless")
+    assert not MOVA_FUSED_OPS.is_enabled(mlp)
+    assert torch.equal(mlp(x), out_exact)
+    toggle_quality_fusions([mlp], "high")
+    assert MOVA_FUSED_OPS.is_enabled(mlp)
     assert FUSED_LINEAR_GELU.is_enabled(mlp)
-    out_lossless = mlp(x)
+    out_high = mlp(x)
 
-    torch.testing.assert_close(out_lossless, out_exact, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(out_high, out_exact, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
-def test_mova_dual_tower_exact_vs_lossless_parity():
+def test_mova_dual_tower_exact_vs_high_parity():
     from sglang.multimodal_gen.runtime.models.dits.mova_audio_dit import WanAudioModel
     from sglang.multimodal_gen.runtime.models.dits.mova_video_dit import WanModel
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.mova import (
@@ -271,8 +275,8 @@ def test_mova_dual_tower_exact_vs_lossless_parity():
 
         def run_twice(quality):
             toggle_quality_fusions([video_dit, audio_dit, bridge], quality)
-            assert MOVA_FUSED_OPS.is_enabled(video_dit) == (quality == "lossless")
-            if quality == "lossless":
+            assert MOVA_FUSED_OPS.is_enabled(video_dit) == (quality == "high")
+            if quality == "high":
                 assert MOVA_FUSED_OPS.is_enabled(bridge)
             args = (video_dit, visual, audio, None, context, tv, ta, 24.0)
             with set_forward_context(0, None, quality=quality):
@@ -283,6 +287,6 @@ def test_mova_dual_tower_exact_vs_lossless_parity():
             return video_out, audio_out
 
         v_ref, a_ref = run_twice("exact")
-        video_out, audio_out = run_twice("lossless")
+        video_out, audio_out = run_twice("high")
         torch.testing.assert_close(video_out, v_ref, rtol=3e-2, atol=3e-2)
         torch.testing.assert_close(audio_out, a_ref, rtol=3e-2, atol=3e-2)

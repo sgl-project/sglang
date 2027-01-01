@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quality-gated fused DiT & dual-tower bridge ops for MOVA.
 
-All kernels behind ``MOVA_FUSED_OPS`` preserve FP32 normalization statistics,
-FP32 rotary projections, and BF16/FP16 activation outputs, differing only in
-fusion boundaries / reduction order (``lossless`` tier). Mounted at batch
-boundaries for ``quality="lossless"`` and ``"high"`` requests;
-``quality="exact"`` keeps the unmodified eager reference chain bit-for-bit.
+Mounted for high quality only. Fused rounding can accumulate across video frames.
 """
 
 from __future__ import annotations

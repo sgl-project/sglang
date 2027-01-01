@@ -18,14 +18,11 @@ Usage::
 
 from __future__ import annotations
 
-import atexit
-import logging
 import os
 
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.jit.benchmark.utils import get_benchmark_range, multigpu_bench_main
 from sglang.kernels.jit.utils import cache_once
@@ -33,8 +30,8 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     all_gather_inner,
     create_state,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 
 register_cuda_ci(
     est_time=120,
@@ -67,35 +64,8 @@ MAX_TOKENS = max(NUM_TOKENS)
 
 
 @cache_once
-def _init_cpu_group() -> dist.ProcessGroup:
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=ps._WORLD)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return ps._WORLD.cpu_group
-
-
-@cache_once
-def _init_nccl_group() -> dist.ProcessGroup:
-    _init_cpu_group()
-    coord = ps._WORLD
-    assert coord is not None and coord.device_group is not None
-    return coord.device_group
-
-
-@cache_once
 def _init_state():
-    _init_cpu_group()
-    coord = ps._WORLD
+    coord = init_world_group_once()
     return create_state(
         group=coord.device_group,
         rank_in_group=coord.rank_in_group,
@@ -113,7 +83,8 @@ def _init_state():
 @marker.parametrize("num_tokens", NUM_TOKENS)
 @marker.benchmark("provider", PROVIDERS, gate=["mm_safe", "mm", "mm_skipsync"])
 def benchmark(num_tokens: int, hidden: int, provider: str):
-    gpu_group = _init_nccl_group()
+    gpu_group = init_world_group_once().device_group
+    assert gpu_group is not None
     state = _init_state()
     world_size = state.world_size
     local_hidden = hidden // world_size
