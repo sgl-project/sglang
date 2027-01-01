@@ -1310,20 +1310,40 @@ class USPAttention(nn.Module):
         if bs > 1 and "max_seqlen" not in attn_mask_meta:
             return None
 
-        if segmented_prefix:
-            q_full = torch.cat([q_prefix, q], dim=1)
-            k_full = torch.cat([k_prefix, k], dim=1)
-            v_full = torch.cat([v_prefix, v], dim=1)
-        else:
-            q_full, k_full, v_full = q, k, v
-
         if indices.shape[0] == bs * seq:
+            if segmented_prefix:
+                q_full = torch.cat([q_prefix, q], dim=1)
+                k_full = torch.cat([k_prefix, k], dim=1)
+                v_full = torch.cat([v_prefix, v], dim=1)
+            else:
+                q_full, k_full, v_full = q, k, v
             return self.attn_impl.forward(q_full, k_full, v_full, ctx_attn_metadata)
 
-        idx = indices.to(dtype=torch.long)
-        q_unpad = q_full.reshape(-1, *q_full.shape[-2:]).index_select(0, idx)
-        k_unpad = k_full.reshape(-1, *k_full.shape[-2:]).index_select(0, idx)
-        v_unpad = v_full.reshape(-1, *v_full.shape[-2:]).index_select(0, idx)
+        packed = None
+        if segmented_prefix and not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.layout.varlen_pack_pad_npu_triton import (
+                try_fused_pack_segmented_qkv_npu,
+            )
+
+            packed = try_fused_pack_segmented_qkv_npu(
+                q_prefix, k_prefix, v_prefix, q, k, v, indices
+            )
+
+        idx = None
+        if packed is not None:
+            q_unpad, k_unpad, v_unpad = packed
+        else:
+            if segmented_prefix:
+                q_full = torch.cat([q_prefix, q], dim=1)
+                k_full = torch.cat([k_prefix, k], dim=1)
+                v_full = torch.cat([v_prefix, v], dim=1)
+            else:
+                q_full, k_full, v_full = q, k, v
+            idx = indices.to(dtype=torch.long)
+            q_unpad = q_full.reshape(-1, *q_full.shape[-2:]).index_select(0, idx)
+            k_unpad = k_full.reshape(-1, *k_full.shape[-2:]).index_select(0, idx)
+            v_unpad = v_full.reshape(-1, *v_full.shape[-2:]).index_select(0, idx)
+
         if bs == 1:
             dense_seq = indices.shape[0]
             out_dense = self.attn_impl.forward(
@@ -1342,6 +1362,18 @@ class USPAttention(nn.Module):
                 max_seqlen=attn_mask_meta["max_seqlen"],
                 attn_metadata=ctx_attn_metadata,
             )
+
+        if not torch.compiler.is_compiling():
+            from sglang.kernels.ops.diffusion.layout.varlen_pack_pad_npu_triton import (
+                try_fused_scatter_to_padded_npu,
+            )
+
+            scattered = try_fused_scatter_to_padded_npu(out_unpad, inv_indices, bs, seq)
+            if scattered is not None:
+                return scattered
+
+        if idx is None:
+            idx = indices.to(dtype=torch.long)
         out_padded = out_unpad.new_zeros((bs * seq, *out_unpad.shape[-2:]))
         out_padded.index_copy_(0, idx, out_unpad)
         return out_padded.view(bs, seq, *out_unpad.shape[-2:])
