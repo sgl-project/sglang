@@ -394,7 +394,7 @@ class PoolsideV1Detector(BaseFormatDetector):
                         raw, schema, self.current_pending_key
                     )
                     kv = (
-                        f"{json.dumps(self.current_pending_key)}: "
+                        f"{json.dumps(self.current_pending_key, ensure_ascii=False)}: "
                         f"{json.dumps(converted, ensure_ascii=False)}"
                     )
                     fragment = "{" + kv if not self.json_started else ", " + kv
