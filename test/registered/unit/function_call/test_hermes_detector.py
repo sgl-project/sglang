@@ -136,6 +136,44 @@ class TestHermesDetector(CustomTestCase):
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
 
+    def test_streaming_parallel_tool_calls_no_closing_tag_leak(self):
+        detector = HermesDetector()
+        chunks = [
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}',
+            '</tool_call>\n<tool_call>{"name": "search", '
+            '"arguments": {"query": "restaurants"}}</tool_call>\n',
+        ]
+        all_calls = []
+        all_normal_text = ""
+        for chunk in chunks:
+            for seg in detector.parse_streaming_segments(chunk, self.tools):
+                all_calls.extend(seg.calls)
+                all_normal_text += seg.normal_text
+
+        self.assertNotIn("</tool_call>", all_normal_text)
+        func_names = [c.name for c in all_calls if c.name]
+        self.assertEqual(func_names, ["get_weather", "search"])
+
+    def test_streaming_parallel_tool_calls_split_closing_tag_before_next_call(self):
+        detector = HermesDetector()
+        chunks = [
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}</tool_',
+            'call>\n<tool_call>{"name": "search", '
+            '"arguments": {"query": "restaurants"}}</tool_call>',
+        ]
+        all_calls = []
+        all_normal_text = ""
+        for chunk in chunks:
+            for seg in detector.parse_streaming_segments(chunk, self.tools):
+                all_calls.extend(seg.calls)
+                all_normal_text += seg.normal_text
+
+        self.assertNotIn("</tool_call>", all_normal_text)
+        self.assertNotIn("</tool_", all_normal_text)
+        self.assertNotIn("call>", all_normal_text)
+        func_names = [c.name for c in all_calls if c.name]
+        self.assertEqual(func_names, ["get_weather", "search"])
+
 
 if __name__ == "__main__":
     import unittest
