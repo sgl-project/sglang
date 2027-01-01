@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from unittest import mock
 
 import torch
@@ -774,10 +775,12 @@ class TestMLAOwnerGating(FastFileTestBase):
 
 class TestMetadataCacheIntegration(FastFileTestBase):
     def test_clear_discards_delayed_positive_metadata(self):
-        for lookup_name in ("get", "exists", "batch_exists_v2"):
-            with self.subTest(lookup=lookup_name):
+        for max_size, lookup_name in product(
+            (None, 80), ("get", "exists", "batch_exists_v2")
+        ):
+            with self.subTest(max_size=max_size, lookup=lookup_name):
                 backend = self.make_backend(
-                    max_size=80,
+                    max_size=max_size,
                     evict_high_watermark=1.0,
                     enable_metadata_cache=True,
                     metadata_ttl=-1.0,
