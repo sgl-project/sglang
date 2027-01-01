@@ -17,17 +17,13 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     setup_state_kv_args,
 )
-from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageConfig,
     PoolName,
     PoolTransfer,
 )
-from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
-from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
     MiniMaxM3Nvfp4IndexKPoolHost,
     MiniMaxM3Nvfp4MainKVPoolHost,
@@ -177,7 +173,7 @@ def test_pd_transfer_sends_the_suffix_with_all_scales(length, prefix):
         assert (
             MooncakeKVManager._send_kvcache_generic(
                 manager,
-                mooncake_session_id="cpu-test",
+                peer=manager._peers["cpu-test"],
                 item_lens=si,
                 prefill_data_indices=source_pages,
                 dst_data_indices=destination_pages,
@@ -348,64 +344,6 @@ def test_file_storage_round_trip_restores_main_and_index_rows(layout, tmp_path):
     finally:
         index.destroy()
         main.destroy()
-
-
-def dspark_params(target, draft):
-    return CacheInitParams(
-        False,
-        # A request table without recurrent-state slots.
-        SimpleNamespace(holds_state_slots=False),
-        # A static allocator: no unified KV storage.
-        SimpleNamespace(get_kvcache=lambda: target, storage=None),
-        128,
-        sidecar_draft_device_pools=(draft,),
-    )
-
-
-def build_stack(params, target, storage_backend=None):
-    return assembler.build_minimax_sparse_hicache_stack(
-        params=params,
-        sparse_pool=target,
-        load_cache_event=None,
-        storage_backend=storage_backend,
-    )
-
-
-def make_draft_pool(size=768, page_size=128, layer_num=5):
-    return MHATokenToKVPool(
-        size=size,
-        page_size=page_size,
-        dtype=torch.bfloat16,
-        head_num=2,
-        head_dim=128,
-        layer_num=layer_num,
-        device="cpu",
-        enable_memory_saver=False,
-    )
-
-
-@pytest.fixture
-def cpu_host_allocation(monkeypatch):
-    # Keep CPU tests independent of CUDA host registration and DMA streams.
-    monkeypatch.setattr(
-        "sglang.srt.mem_cache.pool_host.base._cuda_host_unregister", lambda buffer: None
-    )
-    monkeypatch.setitem(
-        ALLOC_MEMORY_FUNCS,
-        "cpu",
-        lambda dims, dtype, device, **kwargs: torch.empty(
-            dims, dtype=dtype, device=device
-        ),
-    )
-    monkeypatch.setattr(
-        assembler,
-        "HybridCacheController",
-        lambda allocator, group, page_size, tp_group, **kwargs: SimpleNamespace(
-            mem_pool_host=group,
-            page_size=page_size,
-            transfer_layer_id_max=kwargs["transfer_layer_id_max"],
-        ),
-    )
 
 
 if __name__ == "__main__":

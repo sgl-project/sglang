@@ -243,7 +243,7 @@ def _check_standalone_draft_weight_resume():
         draft.precompile_kernels_after_loading()
         manager = SchedulerWeightUpdaterManager(
             tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=target)),
-            draft_worker=SimpleNamespace(model_runner=SimpleNamespace(model=draft)),
+            spec_worker=SimpleNamespace(model_runner=SimpleNamespace(model=draft)),
             memory_saver_adapter=TorchMemorySaverAdapter.create(enable=True),
             is_fully_idle=lambda **_: True,
             flush_cache=lambda: True,

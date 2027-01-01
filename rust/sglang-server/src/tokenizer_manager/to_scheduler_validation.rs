@@ -40,6 +40,14 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
             "skip_tokenizer_init is set: request must provide input_ids".into(),
         ));
     }
+    // A multimodal processing expands placeholders in the ids it is given;
+    // nothing tokenizes it.
+    if matches!(&req.kind, RequestKind::ProcessMultimodal { request, .. } if !request.already_tokenized())
+    {
+        return Err(Error::Validation(
+            "multimodal processing takes input_ids, not text".into(),
+        ));
+    }
     // No tokenizer pool runs under `skip_tokenizer_init` to answer it.
     if skip_tokenizer_init && matches!(&req.kind, RequestKind::Tokenize { .. }) {
         return Err(Error::Validation(
@@ -50,7 +58,7 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
     // Multimodal processors may consume sentinel ids outside the vocabulary.
     // Validate their resulting ids at PreSendValidating instead. Non-MM client
     // ids can be rejected now.
-    if let RequestKind::Generate(g) = &req.kind {
+    if let Some(g) = req.kind.generate_mut() {
         if !g.has_multimodal() {
             validate_input_ids(g, vocab_size)?;
         }
@@ -63,6 +71,18 @@ pub(super) fn validate(req: &mut Request, limits: &Limits) -> Result<(), Error> 
                     )));
                 }
             }
+        }
+        if g.return_logprob {
+            // Invalid counts can corrupt the batch or fail torch.topk past the vocab size.
+            let k = g.top_logprobs_num;
+            if k < 0 || k as u64 > vocab_size {
+                return Err(Error::Validation(format!(
+                    "top_logprobs must be an integer in [0, {vocab_size}], got {k}."
+                )));
+            }
+        } else {
+            // A logprob batch gathers every request's count, including disabled ones.
+            g.top_logprobs_num = 0;
         }
     }
 
@@ -176,10 +196,6 @@ pub(super) fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Re
         }
         input_ids.truncate(limits.max_req_input_len as usize);
     }
-    // Python counts the reserved slots as part of the input in the total, so a
-    // request can be rejected for them even when the prompt alone fits.
-    let input_token_num =
-        g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64 + limits.num_reserved_tokens;
 
     if g.max_new_tokens_defaulted {
         return Ok(()); // not the client's value → the scheduler clamps it
@@ -187,21 +203,34 @@ pub(super) fn check_total_tokens(g: &mut GenerateRequest, limits: &Limits) -> Re
     let Some(max_new_tokens) = g.sampling_params.max_new_tokens else {
         return Ok(()); // no cap requested → nothing to add to the input length
     };
+    let input_token_num = g.input_ids.as_ref().map_or(0, |ids| ids.len()) as u64;
     let total = input_token_num.saturating_add(max_new_tokens.max(0) as u64);
-    if total <= limits.max_req_len {
+    let reserved = limits.num_reserved_tokens;
+    if total.saturating_add(reserved) <= limits.max_req_len {
         return Ok(());
     }
+    let context_max_new_tokens = limits
+        .max_req_len
+        .saturating_sub(input_token_num)
+        .saturating_sub(reserved) as i64;
     if !limits.allow_auto_truncate {
+        let reservation = if reserved > 0 {
+            format!(
+                " With {reserved} tokens reserved for speculative decoding, \
+                 at most {context_max_new_tokens} completion tokens fit."
+            )
+        } else {
+            String::new()
+        };
         return Err(Error::Validation(format!(
             "Requested token count exceeds the model's maximum context length. {} You \
              requested a total of {total} tokens: {input_token_num} \
              tokens from the input messages and {max_new_tokens} tokens for the \
-             completion. Please reduce the number of tokens in the input messages or \
+             completion.{reservation} Please reduce the number of tokens in the input messages or \
              the completion to fit within the limit.",
             context_length_sentence(limits.max_req_len)
         )));
     }
-    let context_max_new_tokens = limits.max_req_len.saturating_sub(input_token_num) as i64;
     // Re-check what the clamp can break. `verify` already ran (in Normalizing), so
     // lowering `max_new_tokens` here can leave `min_new_tokens > max_new_tokens` —
     // and `is_normalized: true` stops the scheduler from re-verifying, so nothing

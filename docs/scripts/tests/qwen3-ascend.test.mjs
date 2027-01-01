@@ -37,8 +37,11 @@ test('Ascend commands preserve editable checkpoint paths containing spaces', () 
   assert.doesNotMatch(command, /\{\{\w+\}\}/);
 });
 
-test('BF16 32B and the partial 235B recipe need no draft checkpoint', () => {
+test('BF16 recipes and the partial 235B recipe need no draft checkpoint', () => {
   for (const cell of [
+    select('a3', '0.6b', 'bf16', 'balanced'),
+    select('a3', '8b', 'bf16', 'balanced'),
+    select('a3', '30b-a3b', 'bf16', 'balanced'),
     select('a2', '32b', 'bf16', 'low-latency'),
     select('a2', '235b-a22b', 'w8a8', 'high-throughput'),
   ]) {
@@ -47,8 +50,8 @@ test('BF16 32B and the partial 235B recipe need no draft checkpoint', () => {
     assert.match(command, /--dtype bfloat16/);
   }
   assert.doesNotMatch(build(select('a2', '32b', 'bf16', 'low-latency')), /--quantization modelslim/);
-  for (const cell of config.cells.filter((entry) => ['8b', '30b-a3b'].includes(entry.match.variant)
-    || (entry.match.variant === '32b' && entry.match.quant === 'w8a8'))) {
+  for (const cell of config.cells.filter((entry) => ['8b', '30b-a3b', '32b'].includes(entry.match.variant)
+    && entry.match.quant === 'w8a8')) {
     assert.match(build(cell), /--speculative-algorithm EAGLE3/);
     assert.ok(build(cell).includes('--speculative-draft-model-path "/models/eagle3-checkpoint"'));
   }
@@ -58,6 +61,9 @@ test('tensor parallel sizes count logical NPU devices rather than allocated A3 c
   for (const [hw, variant, quant, strategy, devices] of [
     ['a3', '8b', 'w8a8', 'high-throughput', 1],
     ['a3', '8b', 'w8a8', 'low-latency', 2],
+    ['a3', '0.6b', 'bf16', 'balanced', 1],
+    ['a3', '8b', 'bf16', 'balanced', 2],
+    ['a3', '30b-a3b', 'bf16', 'balanced', 2],
     ['a2', '32b', 'bf16', 'low-latency', 4],
     ['a2', '235b-a22b', 'w8a8', 'high-throughput', 8],
   ]) {
@@ -96,19 +102,12 @@ test('a stale BF16 235B URL resolves to an offered single-node recipe', () => {
   assert.ok(findCell(config.cells, selection));
 });
 
-test('the separate GPU selector retains its default B200 BF16 command', () => {
-  const gpuSource = readSnippet('autoregressive/qwen3-deployment.jsx');
-  const hooksStart = gpuSource.indexOf('  const [values, setValues]');
-  const commandStart = gpuSource.indexOf('  const generateCommand =');
-  const commandEnd = gpuSource.indexOf('  const displayOptions =', commandStart);
-  assert.ok(hooksStart > 0 && commandStart > hooksStart && commandEnd > commandStart);
-  const setup = gpuSource.slice(0, hooksStart).replace(/^export /, '');
-  const { values, command } = new Function(`${setup}
-    const values = getInitialState();
-    ${gpuSource.slice(commandStart, commandEnd)}
-    return { values, command: generateCommand() };
-    }; return Qwen3Deployment();`)();
-  assert.equal(values.hardware, 'b200');
+test('the separate GPU selector retains its default B200 BF16 command', async () => {
+  const gpuSource = readSnippet('configs/Qwen/qwen3.jsx');
+  const { config: gpuConfig } = await import(`data:text/javascript,${encodeURIComponent(gpuSource)}`);
+  const values = gpuConfig.defaultSelection;
+  const command = gpuConfig.resolveCommand(values);
+  assert.equal(values.hw, 'b200');
   assert.equal(values.quantization, 'bf16');
   assert.match(command, /--model Qwen\/Qwen3-235B-A22B(?:\s|$)/);
   assert.match(command, /--tp 8(?:\s|$)/);

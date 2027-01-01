@@ -22,7 +22,6 @@ export const config = (() => {
     modelName: "HY-Nomas",
     supportedHardware: ["h200"],
     hardware: [],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {
@@ -89,7 +88,8 @@ export const config = (() => {
             r.ulysses_degree === topology.ulysses_degree,
         );
         const served = !!recipe && errors.length === 0;
-        const flags = ["--model-path {{MODEL_NAME}}", "--port {{PORT}}", "--num-gpus " + s.gpus_per_node];
+        const flags = ["--model-path {{MODEL_NAME}}", "--port {{PORT}}"];
+        if (Number(s.gpus_per_node) > 1) flags.push("--num-gpus " + s.gpus_per_node);
         if (topology.tp_size > 1) flags.push("--tp-size " + topology.tp_size);
         if (topology.ulysses_degree > 1) flags.push("--sp-degree " + topology.ulysses_degree);
         if (s.placement === "offload") flags.push("--dit-layerwise-offload true");
