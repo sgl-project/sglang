@@ -222,6 +222,9 @@ _EXPORTS: dict[str, str] = {
     "fused_rmsnorm_interleaved_rope_into_head_blocks": "rope.rmsnorm_interleaved_rope_cutedsl",
     "rmsnorm_interleaved_rope_block_cols": "rope.rmsnorm_interleaved_rope_cutedsl",
     "fused_qknorm_rope_pack_kv": "rope.qknorm_rope_jit",
+    "can_use_cosmos_dreams_qknorm_rope_scatter_kv": "rope.cosmos_dreams_qknorm_rope_kv_triton",
+    "cosmos_dreams_qknorm_rope_scatter_kv": "rope.cosmos_dreams_qknorm_rope_kv_triton",
+    "cosmos_dreams_silu_and_mul": "rope.cosmos_dreams_qknorm_rope_kv_triton",
     "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
@@ -436,6 +439,8 @@ for _symbol in (
     "vidu_dense_rms_affine",
     "vidu_dense_residual_and_norm",
     "vidu_qkv_qk_rmsnorm_rope",
+    "cosmos_dreams_qknorm_rope_scatter_kv",
+    "cosmos_dreams_silu_and_mul",
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register(

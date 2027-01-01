@@ -87,10 +87,35 @@ def get_curr_blocksparse_tensors(
 ) -> Tuple[cutlass.Int32, cute.Tensor, cutlass.Int32, Optional[cute.Tensor]]:
     """Extract head, m_block, and batch-local blocksparsity data from blocksparse_tensors"""
     if const_expr(len(blocksparse_tensors.mask_block_cnt.shape) == 2):
-        return _get_curr_blocksparse_tensors_varlen(
+        (
+            curr_mask_block_cnt,
+            curr_mask_block_idx,
+            curr_full_block_cnt,
+            curr_full_block_idx,
+        ) = _get_curr_blocksparse_tensors_varlen(
             head_idx, m_block, blocksparse_tensors, seqlen_info, kv_subtile_factor
         )
-    return _get_curr_blocksparse_tensors(batch_idx, head_idx, m_block, blocksparse_tensors)
+    else:
+        (
+            curr_mask_block_cnt,
+            curr_mask_block_idx,
+            curr_full_block_cnt,
+            curr_full_block_idx,
+        ) = _get_curr_blocksparse_tensors(
+            batch_idx, head_idx, m_block, blocksparse_tensors
+        )
+    empty_seq = (
+        seqlen_info.seqlen_q <= cutlass.Int32(0)
+        or seqlen_info.seqlen_k <= cutlass.Int32(0)
+    )
+    curr_mask_block_cnt = cutlass.Int32(0) if empty_seq else curr_mask_block_cnt
+    curr_full_block_cnt = cutlass.Int32(0) if empty_seq else curr_full_block_cnt
+    return (
+        curr_mask_block_cnt,
+        curr_mask_block_idx,
+        curr_full_block_cnt,
+        curr_full_block_idx,
+    )
 
 
 # NOTE [SM100 block-sparse empty tiles: mbarrier contract]
@@ -1145,6 +1170,8 @@ def softmax_block_sparse_sm100(
             )
 
         if split_full_block_cnt > 0:
+            # Full blocks use mask_fn_none (mask_mod=None) and never access aux_tensors;
+            # passing compile-time False restores mask_fn=None on interior full blocks.
             (
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
@@ -1159,7 +1186,7 @@ def softmax_block_sparse_sm100(
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
                 s0_s1_sequence_phase,
-                check_m_boundary,
+                False,
                 split_mask_block_cnt == 0,
                 True,
             )

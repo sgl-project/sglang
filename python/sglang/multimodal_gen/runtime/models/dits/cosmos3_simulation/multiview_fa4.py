@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _OP_NAMESPACE = "sglang_diffusion"
 _OP_NAME = "cosmos3_multiview_fa4"
+_R2P_OP_NAME = "cosmos3_multiview_fa4_r2p"
 
 
 # eq=False: the fields are tensors, so a generated __eq__ would return a tensor
@@ -59,12 +60,15 @@ class Fa4BlockSparsity(msgspec.Struct, frozen=True, eq=False):
     allowed_words: torch.Tensor
     q_block_size: int
     kv_block_size: int
+    r2p_q_word_base: torch.Tensor | None = None
+    r2p_kv_bitmask: torch.Tensor | None = None
 
 
 class _Fa4Entry(NamedTuple):
     flash_attn_func: Any
     block_sparse_cls: Any
     mask_mod: Any
+    r2p_128_mask_mod: Any
 
 
 _entry: _Fa4Entry | None = None
@@ -103,6 +107,34 @@ def _build_mask_mod(cutlass, cute, fa_utils):
     return multiview_mask_mod
 
 
+def _build_r2p_128_mask_mod(cutlass, cute):
+    # Vectorized SM100 R2P mask_mod: reads 4 contiguous pre-packed uint32 words
+    # (128 KV columns) per partial tile via 1 query-row lookup + 4 word loads,
+    # letting SM100 lower masking directly to hardware R2P instructions.
+
+    @cute.jit
+    def multiview_r2p_128_mask_mod(
+        batch: Any,
+        head: Any,
+        m_idx: Any,
+        n_idx: Any,
+        seqlen_info: Any,
+        aux_tensors: Any,
+    ) -> Any:
+        q_row_word_base = aux_tensors[0]
+        kv_bitmask = aux_tensors[1]
+        base = q_row_word_base[m_idx[0]] + (n_idx[0] >> cutlass.Int32(5))
+        res = cute.make_rmem_tensor(4, dtype=cutlass.Uint32)
+        res[0] = cutlass.Uint32(kv_bitmask[base])
+        res[1] = cutlass.Uint32(kv_bitmask[base + cutlass.Int32(1)])
+        res[2] = cutlass.Uint32(kv_bitmask[base + cutlass.Int32(2)])
+        res[3] = cutlass.Uint32(kv_bitmask[base + cutlass.Int32(3)])
+        return res.load()
+
+    multiview_r2p_128_mask_mod.__vec_size__ = 128
+    return multiview_r2p_128_mask_mod
+
+
 def _load_fa4() -> _Fa4Entry:
     global _entry
     if _entry is not None:
@@ -127,6 +159,7 @@ def _load_fa4() -> _Fa4Entry:
         flash_attn_func=flash_attn_func,
         block_sparse_cls=BlockSparseTensorsTorch,
         mask_mod=_build_mask_mod(cutlass, cute, fa_utils),
+        r2p_128_mask_mod=_build_r2p_128_mask_mod(cutlass, cute),
     )
     logger.info("Cosmos3 multiview attention using the FlashAttention-4 CuTe backend.")
     return _entry
@@ -226,7 +259,62 @@ if not hasattr(getattr(torch.ops, _OP_NAMESPACE), _OP_NAME):
         return torch.empty_like(q)
 
 
+if not hasattr(getattr(torch.ops, _OP_NAMESPACE), _R2P_OP_NAME):
+
+    @torch.library.custom_op(f"{_OP_NAMESPACE}::{_R2P_OP_NAME}", mutates_args=())
+    def _cosmos3_multiview_fa4_r2p_op(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        partial_counts: torch.Tensor,
+        partial_indices: torch.Tensor,
+        full_counts: torch.Tensor,
+        full_indices: torch.Tensor,
+        r2p_q_word_base: torch.Tensor,
+        r2p_kv_bitmask: torch.Tensor,
+        q_block_size: int,
+        kv_block_size: int,
+    ) -> torch.Tensor:
+        """SM100 vectorized R2P (vec_size=128) variant of Cosmos3 multiview FA4."""
+        entry = _load_fa4()
+        block_sparse = entry.block_sparse_cls(
+            mask_block_cnt=partial_counts[None, None],
+            mask_block_idx=partial_indices[None, None],
+            full_block_cnt=full_counts[None, None],
+            full_block_idx=full_indices[None, None],
+            block_size=(q_block_size, kv_block_size),
+        )
+        out = entry.flash_attn_func(
+            q,
+            k,
+            v,
+            mask_mod=entry.r2p_128_mask_mod,
+            aux_tensors=[r2p_q_word_base, r2p_kv_bitmask],
+            block_sparse_tensors=block_sparse,
+        )
+        if isinstance(out, tuple):
+            out = out[0]
+        return out.contiguous()
+
+    @_cosmos3_multiview_fa4_r2p_op.register_fake
+    def _(
+        q,
+        k,
+        v,
+        partial_counts,
+        partial_indices,
+        full_counts,
+        full_indices,
+        r2p_q_word_base,
+        r2p_kv_bitmask,
+        q_block_size,
+        kv_block_size,
+    ):
+        return torch.empty_like(q)
+
+
 _cosmos3_multiview_fa4_op = getattr(getattr(torch.ops, _OP_NAMESPACE), _OP_NAME)
+_cosmos3_multiview_fa4_r2p_op = getattr(getattr(torch.ops, _OP_NAMESPACE), _R2P_OP_NAME)
 
 
 def fa4_block_sparse_attention(
@@ -255,12 +343,34 @@ def fa4_block_sparse_attention(
             "Cosmos3 FA4 padded key length must match the block map: "
             f"k={k.shape[1]}, k_group_ids={sparsity.k_group_ids.numel()}."
         )
+    major = torch.cuda.get_device_capability(q.device)[0]
     expected = fa4_sparse_block_sizes(q.device)
     if (sparsity.q_block_size, sparsity.kv_block_size) != expected:
         raise ValueError(
             f"Cosmos3 FA4 requires a {expected} sparse block map on compute "
-            f"capability {torch.cuda.get_device_capability(q.device)[0]}.x, got "
+            f"capability {major}.x, got "
             f"({sparsity.q_block_size}, {sparsity.kv_block_size})."
+        )
+    if (
+        major == 10
+        and sparsity.kv_block_size == 128
+        and k.shape[1] % 128 == 0
+        and sparsity.r2p_q_word_base is not None
+        and sparsity.r2p_kv_bitmask is not None
+        and sparsity.r2p_q_word_base.numel() == q.shape[1]
+    ):
+        return _cosmos3_multiview_fa4_r2p_op(
+            q,
+            k,
+            v,
+            sparsity.partial_counts,
+            sparsity.partial_indices,
+            sparsity.full_counts,
+            sparsity.full_indices,
+            sparsity.r2p_q_word_base,
+            sparsity.r2p_kv_bitmask,
+            sparsity.q_block_size,
+            sparsity.kv_block_size,
         )
     return _cosmos3_multiview_fa4_op(
         q,
@@ -304,5 +414,7 @@ def multiview_fa4_attention(
             allowed_words=sparsity.allowed_words,
             q_block_size=sparsity.q_block_size,
             kv_block_size=sparsity.kv_block_size,
+            r2p_q_word_base=sparsity.r2p_q_word_base,
+            r2p_kv_bitmask=sparsity.r2p_kv_bitmask,
         ),
     )

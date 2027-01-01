@@ -532,6 +532,40 @@ def pack_allowed_bits(group_allowed: torch.Tensor) -> tuple[torch.Tensor, int]:
     return words.reshape(-1).to(torch.int32).contiguous(), words_per_row
 
 
+_R2P_KV_BITMASK_MAX_BYTES = 8 * 1024 * 1024
+
+
+def pack_r2p_kv_bitmask(
+    q_ids: torch.Tensor,
+    k_ids: torch.Tensor,
+    group_allowed: torch.Tensor,
+    *,
+    max_bytes: int = _R2P_KV_BITMASK_MAX_BYTES,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Pre-pack per-query-group allowed KV bits into 32-bit words for SM100 R2P masking.
+
+    Returns ``(r2p_q_word_base [padded_q_len], r2p_kv_bitmask [num_q_groups * (padded_kv_len // 32)])``
+    as contiguous ``int32`` tensors, or ``None`` when ``padded_kv_len`` is not divisible by 128
+    or the packed bitmask would exceed ``max_bytes``.
+    """
+    padded_kv_len = int(k_ids.numel())
+    if padded_kv_len == 0 or padded_kv_len % 128 != 0:
+        return None
+    num_q_groups = int(group_allowed.shape[0])
+    kv_words = padded_kv_len // 32
+    if num_q_groups * kv_words * 4 > max_bytes:
+        return None
+    allowed_kv = group_allowed[:, k_ids]
+    weights = torch.arange(32, device=group_allowed.device, dtype=torch.int64)
+    words = (
+        allowed_kv.view(num_q_groups, kv_words, 32).to(torch.int64) << weights
+    ).sum(-1)
+    words = torch.where(words >= 2**31, words - 2**32, words)
+    r2p_kv_bitmask = words.reshape(-1).to(torch.int32).contiguous()
+    r2p_q_word_base = (q_ids * kv_words).to(torch.int32).contiguous()
+    return r2p_q_word_base, r2p_kv_bitmask
+
+
 # eq=False: the fields are tensors, so a generated __eq__ would return a tensor
 # rather than a bool. Instances are cache values compared by identity.
 class MultiviewBlockSparsity(msgspec.Struct, frozen=True, eq=False):
@@ -555,6 +589,8 @@ class MultiviewBlockSparsity(msgspec.Struct, frozen=True, eq=False):
     q_block_size: int
     kv_block_size: int
     metadata: MultiviewFlexMetadata
+    r2p_q_word_base: torch.Tensor | None = None
+    r2p_kv_bitmask: torch.Tensor | None = None
 
     @property
     def q_len(self) -> int:
@@ -656,6 +692,11 @@ def build_multiview_block_sparsity(
     # compile-time shape constant and one compiled mask_mod serves every layout.
     allowed_words, words_per_row = pack_allowed_bits(group_allowed)
     q_word_base = (q_group_ids * words_per_row).to(torch.int32).contiguous()
+    r2p = (
+        pack_r2p_kv_bitmask(q_group_ids, k_group_ids, group_allowed)
+        if kv_block_size == 128
+        else None
+    )
 
     return MultiviewBlockSparsity(
         partial_counts=partial_counts,
@@ -670,6 +711,8 @@ def build_multiview_block_sparsity(
         q_block_size=q_block_size,
         kv_block_size=kv_block_size,
         metadata=metadata,
+        r2p_q_word_base=None if r2p is None else r2p[0],
+        r2p_kv_bitmask=None if r2p is None else r2p[1],
     )
 
 

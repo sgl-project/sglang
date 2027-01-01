@@ -2451,5 +2451,198 @@ class TestCosmosDreamsJointAttentionBackendDefault(unittest.TestCase):
         )
 
 
+class TestCosmosDreamsSM100FastPath(unittest.TestCase):
+    def test_sm100_fast_path_context_and_kv_pool_reuse(self):
+        self.assertFalse(cosmos_dreams._sm100_fast_path_enabled.get())
+        with cosmos_dreams.cosmos_dreams_sm100_fast_path(True):
+            self.assertTrue(cosmos_dreams._sm100_fast_path_enabled.get())
+        self.assertFalse(cosmos_dreams._sm100_fast_path_enabled.get())
+
+        tf = object.__new__(cosmos_dreams.CosmosDreamsTransformer)
+        tf.denoise_runner = None
+        tf._kv_pool = None
+        tf._denoise_graphs = {"dummy": object()}
+        tf._clean_kv_graphs = {"dummy": object()}
+        text_kv = [(torch.zeros((1, 16, 8, 128)), torch.zeros((1, 16, 8, 128)))]
+
+        pool1 = tf.acquire_kv_pool(text_kv, capacity=64)
+        self.assertEqual(len(pool1), 1)
+        self.assertEqual(tuple(pool1[0].shape), (2, 1, 64, 8, 128))
+        self.assertEqual(len(tf._denoise_graphs), 0)
+        self.assertEqual(len(tf._clean_kv_graphs), 0)
+
+        tf._denoise_graphs["keep"] = object()
+        pool2 = tf.acquire_kv_pool(text_kv, capacity=48)
+        self.assertIs(pool2[0], pool1[0])
+        self.assertIn("keep", tf._denoise_graphs)
+
+        pool3 = tf.acquire_kv_pool(text_kv, capacity=128)
+        self.assertIsNot(pool3[0], pool1[0])
+        self.assertEqual(tuple(pool3[0].shape), (2, 1, 128, 8, 128))
+        self.assertEqual(len(tf._denoise_graphs), 0)
+
+        tf.release_cuda_graphs("test cleanup")
+        self.assertIsNone(tf._kv_pool)
+
+    def test_kv_history_custom_kv_allocator_reuses_pool(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.kv_history import (
+            new_kv_history,
+        )
+
+        text_kv = [
+            (
+                torch.randn((1, 4, 2, 8), dtype=torch.bfloat16),
+                torch.randn((1, 4, 2, 8), dtype=torch.bfloat16),
+            )
+        ]
+        allocated = []
+
+        def allocator(kv, cap):
+            buf = [torch.empty((2, 1, cap, 2, 8), dtype=kv[0][0].dtype) for _ in kv]
+            allocated.append(buf)
+            return buf
+
+        hist = new_kv_history(
+            text_kv,
+            tokens_per_frame=4,
+            sink_frames=0,
+            window_frames=8,
+            chunk_frames=2,
+            rollout_frames=4,
+            kv_allocator=allocator,
+        )
+        self.assertEqual(len(allocated), 1)
+        slots = hist.slots(8)
+        self.assertEqual(slots[0].keys.data_ptr(), allocated[0][0][0].data_ptr())
+        self.assertTrue(torch.equal(slots[0].keys[:, :4], text_kv[0][0]))
+        self.assertTrue(torch.equal(slots[0].values[:, :4], text_kv[0][1]))
+
+    def test_causal_vae_graph_gate_exact_vs_lossless(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.dreams import (
+            _can_use_causal_vae_graph,
+        )
+
+        fake_vae = SimpleNamespace(
+            use_feature_cache=True,
+            _causal_decode_initialized=True,
+            _feat_map=[torch.zeros((1, 4, 2, 4, 4)), None],
+            post_quant_conv=object(),
+            decoder=object(),
+            _conv_idx=[0],
+            _should_use_spatial_parallel_decode=lambda _z: False,
+        )
+        lat = torch.zeros((1, 4, 2, 4, 4))
+        with mock.patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages."
+            "cosmos3_simulation.dreams._is_sm100_or_sm103_cuda",
+            return_value=True,
+        ):
+            self.assertFalse(
+                _can_use_causal_vae_graph(
+                    fake_vae, lat, device=torch.device("cuda"), quality="exact"
+                )
+            )
+            self.assertTrue(
+                _can_use_causal_vae_graph(
+                    fake_vae, lat, device=torch.device("cuda"), quality="lossless"
+                )
+            )
+            fake_vae._feat_map = [torch.zeros((1, 4, 2, 4, 4)), "Rep"]
+            self.assertFalse(
+                _can_use_causal_vae_graph(
+                    fake_vae, lat, device=torch.device("cuda"), quality="lossless"
+                )
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_triton_qknorm_rope_scatter_kv_and_silu_mul_fp64_oracle(self):
+        from sglang.kernels.ops.diffusion import (
+            cosmos_dreams_qknorm_rope_scatter_kv,
+            cosmos_dreams_silu_and_mul,
+        )
+
+        torch.manual_seed(0)
+        device = torch.device("cuda")
+        dtype = torch.bfloat16
+        seq_len, hq, hkv, head_dim = 64, 32, 8, 128
+        cap, write_off = 256, 37
+        eps = 1e-6
+
+        qkv = torch.randn(
+            (1, seq_len, (hq + 2 * hkv) * head_dim), device=device, dtype=dtype
+        )
+        wq = torch.randn((head_dim,), device=device, dtype=dtype)
+        wk = torch.randn((head_dim,), device=device, dtype=dtype)
+        cos_sin = torch.randn((seq_len, head_dim), device=device, dtype=torch.float32)
+        pos = torch.arange(seq_len, device=device, dtype=torch.int64)
+        kv_buf = torch.zeros((2, 1, cap, hkv, head_dim), device=device, dtype=dtype)
+        null_mask = torch.zeros((seq_len,), device=device, dtype=torch.uint8)
+        null_mask[4:12] = 1
+        off_t = torch.tensor([write_off], device=device, dtype=torch.int32)
+
+        q_out = cosmos_dreams_qknorm_rope_scatter_kv(
+            qkv,
+            wq,
+            wk,
+            cos_sin,
+            pos,
+            kv_buf,
+            off_t,
+            null_mask,
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            head_dim=head_dim,
+            eps=eps,
+        )
+
+        # True FP64 oracle for QK-RMSNorm + NeoX RoPE + V null-masking
+        qkv64 = qkv.view(1, seq_len, hq + 2 * hkv, head_dim).double()
+        q64 = qkv64[:, :, :hq]
+        k64 = qkv64[:, :, hq : hq + hkv]
+        v64 = qkv64[:, :, hq + hkv :]
+        wq64, wk64 = wq.double(), wk.double()
+        cos64 = (
+            cos_sin[pos, : head_dim // 2].double().view(1, seq_len, 1, head_dim // 2)
+        )
+        sin64 = (
+            cos_sin[pos, head_dim // 2 :].double().view(1, seq_len, 1, head_dim // 2)
+        )
+
+        def _rmsnorm_neox64(x, w):
+            inv = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+            xn = x * inv * w
+            lo, hi = xn[..., : head_dim // 2], xn[..., head_dim // 2 :]
+            return torch.cat([lo * cos64 - hi * sin64, hi * cos64 + lo * sin64], dim=-1)
+
+        q_ref = _rmsnorm_neox64(q64, wq64).to(dtype)
+        k_ref = _rmsnorm_neox64(k64, wk64).to(dtype)
+        v_ref = v64.to(dtype).clone()
+        v_ref[:, 4:12] = 0
+
+        self.assertLess((q_out.float() - q_ref.float()).abs().max().item(), 2e-2)
+        self.assertLess(
+            (kv_buf[0, :, write_off : write_off + seq_len].float() - k_ref.float())
+            .abs()
+            .max()
+            .item(),
+            2e-2,
+        )
+        self.assertTrue(
+            torch.equal(kv_buf[1, :, write_off : write_off + seq_len], v_ref)
+        )
+        self.assertTrue(
+            torch.equal(
+                kv_buf[:, :, :write_off], torch.zeros_like(kv_buf[:, :, :write_off])
+            )
+        )
+
+        # SiluAndMul Triton kernel parity vs FP64 oracle
+        gu = torch.randn((1, 448, 22016), device=device, dtype=dtype)
+        y_tri = cosmos_dreams_silu_and_mul(gu)
+        g64, u64 = gu.double().chunk(2, dim=-1)
+        y_ref = (g64 * torch.sigmoid(g64) * u64).to(dtype)
+        self.assertLess((y_tri.float() - y_ref.float()).abs().max().item(), 2e-2)
+
+
 if __name__ == "__main__":
     unittest.main()
