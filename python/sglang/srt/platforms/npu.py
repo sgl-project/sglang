@@ -83,6 +83,7 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
                 "FROZEN_KV_MTP",
                 "NGRAM",
                 "DFLASH",
+                "DSPINE2",
                 "DSPARK",
             }
         ),

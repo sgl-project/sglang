@@ -119,6 +119,7 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
                 "FROZEN_KV_MTP",
                 "NGRAM",
                 "DFLASH",
+                "DSPINE2",
                 "DSPARK",
                 "DFLY",
                 "UNO",
