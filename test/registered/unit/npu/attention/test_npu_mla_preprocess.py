@@ -67,6 +67,18 @@ class TestTransdata(CustomTestCase):
                     f"mismatch at (r={r}, c={c})",
                 )
 
+    def test_unequal_row_and_col_padding(self):
+        # F.pad takes (left, right, top, bottom); row padding is the last pair.
+        mat = torch.arange(17 * 32, dtype=torch.float32).reshape(17, 32)
+        bs = (16, 32)
+        nz = transdata(mat, block_size=bs)
+
+        expected = torch.nn.functional.pad(mat, (0, 0, 0, 15))
+        expected = torch.permute(
+            torch.reshape(expected, (2, 16, 1, 32)), [2, 0, 1, 3]
+        ).reshape(1, 32, 32)
+        self.assertTrue(torch.equal(nz, expected))
+
     def test_padding_for_non_aligned_shape(self):
         mat = torch.arange(100, dtype=torch.float32).reshape(10, 10)
         nz = transdata(mat, block_size=(16, 16))
