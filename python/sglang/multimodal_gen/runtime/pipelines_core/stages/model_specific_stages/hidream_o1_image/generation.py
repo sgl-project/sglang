@@ -1405,6 +1405,23 @@ def _attention_schedule(
     )
 
 
+def _maybe_attach_attention_schedule(batch: Req, ctx: DenoisingContext) -> None:
+    params = batch.sampling_params
+    if (
+        params.quality == "high"
+        and params.attention_backend_override is None
+        and params.skip_softmax_params is None
+        and ctx.target_dtype == torch.bfloat16
+        and ctx.latents.device.type == "cuda"
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(ctx.latents.device) in ((10, 0), (10, 3))
+    ):
+        # The final scheduler sigma is the terminal value, without a DiT call.
+        ctx.extra["attention_schedule"] = _attention_schedule(
+            ctx.cfg_policy, batch.sigmas[: len(ctx.timesteps)]
+        )
+
+
 class HiDreamO1ImageDenoisingStage(DenoisingStage):
     """Denoising for a model that predicts the clean image, not the noise.
 
@@ -1438,19 +1455,7 @@ class HiDreamO1ImageDenoisingStage(DenoisingStage):
         self, batch: Req, server_args: ServerArgs
     ) -> DenoisingContext:
         ctx = super()._prepare_denoising_loop(batch, server_args)
-        params = batch.sampling_params
-        if (
-            params.quality == "high"
-            and params.attention_backend_override is None
-            and params.skip_softmax_params is None
-            and ctx.target_dtype == torch.bfloat16
-            and ctx.latents.device.type == "cuda"
-            and torch.cuda.get_device_capability(ctx.latents.device) == (10, 0)
-        ):
-            # The final scheduler sigma is the terminal value, without a DiT call.
-            ctx.extra["attention_schedule"] = _attention_schedule(
-                ctx.cfg_policy, batch.sigmas[: len(ctx.timesteps)]
-            )
+        _maybe_attach_attention_schedule(batch, ctx)
         return ctx
 
     def _bcg_run(self, runner, call_kwargs: dict, current_model):

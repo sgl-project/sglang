@@ -13,7 +13,13 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionImpl,
     AttentionMetadata,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+)
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -80,6 +86,16 @@ def _get_sol_attn_runtime_config() -> dict:
         "dense_layers": _parse_layer_ranges(cfg.get("dense_layers", "0,1")),
         "dense_backend": dense_backend,
     }
+
+
+class SolAttn2Metadata(AttentionMetadata):
+    """The H3 packed sequence ends with target video followed by alignment rows."""
+
+    def __init__(self, prefix_tokens: int, used: int, total: int, beta: float):
+        super().__init__(current_timestep=0)
+        self.bounds = (0, used, total)
+        self.prefix_tokens = prefix_tokens
+        self.beta = beta
 
 
 class SolAttnBackend(AttentionBackend):
@@ -156,6 +172,9 @@ class SolAttnImpl(AttentionImpl):
             max_seqlen_k=max_seqlen,
             softmax_scale=self.softmax_scale,
             causal=self.causal,
+            ver=4
+            if current_platform.is_blackwell() or current_platform.is_sm120()
+            else 3,
         )
         return output[0] if isinstance(output, tuple) else output
 
@@ -271,6 +290,41 @@ class SolAttnImpl(AttentionImpl):
         out = self._run_sol_attn_thd(q, k, v)
         return out.reshape(query.shape[0], query.shape[1], query.shape[2], -1)
 
+    def _run_sol_attn2(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        used: int,
+        metadata: SolAttn2Metadata,
+    ) -> torch.Tensor:
+        from sol_attn2 import attention
+
+        q, k, v = (x[:used].unsqueeze(0).contiguous() for x in (query, key, value))
+        prefix = metadata.prefix_tokens
+        out = attention(q, k, v, beta=metadata.beta, prefix=prefix)
+        # SM103 keeps prefix queries dense in-core. On SM120 only prefix
+        # keys are protected, so recompute prefix queries against all keys.
+        if prefix and current_platform.is_sm120():
+            dense = flash_attn_varlen_func(
+                q[:, :prefix],
+                k,
+                v,
+                None,
+                None,
+                max_seqlen_q=prefix,
+                max_seqlen_k=used,
+                softmax_scale=self.softmax_scale,
+                ver=4,
+            )
+            out[:, :prefix] = dense[0] if isinstance(dense, tuple) else dense
+        logger.info_once("MiniMax-H3 Sol-Attn2 active, beta=%s", metadata.beta)
+        if used == query.size(0):
+            return out.squeeze(0)
+        return torch.nn.functional.pad(
+            out.squeeze(0), (0, 0, 0, 0, 0, query.size(0) - used)
+        )
+
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -281,8 +335,25 @@ class SolAttnImpl(AttentionImpl):
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
-        del cu_seqlens_host
-        if self._should_use_dense():
+        context = get_forward_context_or_none()
+        metadata = context.attn_metadata if context is not None else None
+        dense = self._should_use_dense()
+        if isinstance(metadata, SolAttn2Metadata):
+            # Keep unrelated packed sequences and the text refiner isolated.
+            if (
+                "token_refiner" in self.prefix
+                or cu_seqlens_host != metadata.bounds
+                or metadata.bounds != (0, max_seqlen, query.size(0))
+                or not 0 <= metadata.prefix_tokens < max_seqlen
+                or torch.cuda.get_device_capability(query.device)
+                not in ((10, 3), (12, 0))
+            ):
+                return self._dense_fa(
+                    query, key, value, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+                )
+            if not dense:
+                return self._run_sol_attn2(query, key, value, max_seqlen, metadata)
+        if dense:
             if _get_sol_attn_runtime_config()["dense_backend"] == "sage_attn":
                 return self._dense_sage(query, key, value, cu_seqlens=cu_seqlens)
             return self._dense_fa(
