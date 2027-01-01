@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from typing import Any, Collection, Dict, List, Optional
 
@@ -620,6 +621,9 @@ def check_server_args(server_args: Any):
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
     _validate_shortest_prefill_tiers(cfg)
+    queue_min_ratio = cfg.prefill_delayer_queue_min_ratio
+    if queue_min_ratio is not None and not math.isfinite(queue_min_ratio):
+        raise ValueError("--prefill-delayer-queue-min-ratio must be finite")
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:
