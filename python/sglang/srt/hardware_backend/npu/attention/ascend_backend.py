@@ -716,6 +716,10 @@ class AscendAttnBackend(AttentionBackend):
             isinstance(self.token_to_kv_pool, SWAKVPool)
             and self.token_to_kv_pool.swa_layer_nums > 0
         )
+        # Mellum 2's sliding-window layers have neither attention sinks nor a
+        # `logit_cap`. They are the only layers whose routing differs from the
+        # generic backend; see `_takes_sinks_path`.
+        self.is_mellum = model_runner.model_config.hf_config.model_type == "mellum"
 
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
@@ -823,6 +827,50 @@ class AscendAttnBackend(AttentionBackend):
             and layer.sliding_window_size is not None
             and layer.sliding_window_size > -1
         )
+
+    def _takes_sinks_path(self, layer: RadixAttention, sinks) -> bool:
+        """Layers with attention sinks, or hybrid-SWA layers that need this branch.
+
+        Routing is the one the backend always had for every model except Mellum
+        2, whose sliding-window layers have no sinks and no `logit_cap`: without
+        FIA they would take the generic path, which neither applies the sliding
+        window nor uses the SWA block tables, so they take this branch instead.
+        Every other sliding-window model (e.g. Gemma 3, also `logit_cap == 0`)
+        keeps the generic path without FIA, exactly as before. Layers that
+        soft-cap the logits (e.g. Gemma 2) only take this branch under FIA, where
+        they do not reach the `logit_cap`-less attention_sinks kernels.
+        """
+        if sinks is not None:
+            return True
+        if not self._is_swa_layer(layer):
+            return False
+        return self.use_fia or (self.is_mellum and layer.logit_cap == 0)
+
+    def _neutral_sinks(
+        self, layer: RadixAttention, dtype: torch.dtype, device
+    ) -> torch.Tensor:
+        """Per-head "no sink" values for the attention_sinks kernels.
+
+        Hybrid-SWA models without attention sinks (e.g. Mellum2) take the
+        attention_sinks(_prefill) kernel for its sliding-window support. A sink at
+        the lowest finite value adds exp(sink - max) == 0 to the softmax
+        denominator, i.e. it is numerically a no-op (and, unlike -inf, keeps the
+        padded seq_len == 0 rows of graph capture NaN-free). The tensor is cached
+        on the backend so graph replays keep a stable, live buffer.
+        """
+        if not hasattr(self, "_neutral_sinks_cache"):
+            self._neutral_sinks_cache = {}
+        key = (layer.layer_id, dtype, str(device))
+        sinks = self._neutral_sinks_cache.get(key)
+        if sinks is None:
+            sinks = torch.full(
+                (layer.tp_q_head_num,),
+                torch.finfo(dtype).min,
+                dtype=dtype,
+                device=device,
+            )
+            self._neutral_sinks_cache[key] = sinks
+        return sinks
 
     @staticmethod
     def _can_use_tnd(layer: RadixAttention) -> bool:
@@ -3467,7 +3515,11 @@ class AscendAttnBackend(AttentionBackend):
                 )
                 return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
-            if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+            # `_takes_sinks_path`: unchanged routing for every model except
+            # Mellum 2, whose sliding-window layers also end up here without FIA
+            # because the generic path below neither applies the sliding window
+            # nor uses the SWA block tables.
+            if self._takes_sinks_path(layer, sinks):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
@@ -3587,6 +3639,8 @@ class AscendAttnBackend(AttentionBackend):
                         )
 
                 else:
+                    if sinks is None:
+                        sinks = self._neutral_sinks(layer, q.dtype, q.device)
                     attn_out = attention_sinks_prefill(
                         q,
                         k_cache,
@@ -4960,6 +5014,8 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
                 v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+                if sinks is None:
+                    sinks = self._neutral_sinks(layer, q.dtype, q.device)
                 attn_out = attention_sinks(
                     q,
                     k_cache,
@@ -5295,7 +5351,11 @@ class AscendAttnBackend(AttentionBackend):
                 )
                 return output.view(num_tokens, layer.tp_q_head_num * layer.v_head_dim)
 
-            if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+            # `_takes_sinks_path`: unchanged routing for every model except
+            # Mellum 2, whose sliding-window layers also end up here without FIA
+            # because the generic path below neither applies the sliding window
+            # nor uses the SWA block tables.
+            if self._takes_sinks_path(layer, sinks):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
@@ -5363,6 +5423,8 @@ class AscendAttnBackend(AttentionBackend):
                     )
                     attn_out = attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
                 else:
+                    if sinks is None:
+                        sinks = self._neutral_sinks(layer, q.dtype, q.device)
                     attn_out = attention_sinks(
                         q,
                         k_cache,
