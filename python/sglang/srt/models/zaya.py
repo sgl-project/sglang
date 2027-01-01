@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import re
 import types
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import List, Optional, Tuple
 
 import torch
@@ -190,6 +190,7 @@ def cca_extend(
     has_prefix: List[bool],
     extend_seq_lens_cpu: List[int],
     total_padding: Optional[int] = None,
+    conv_qk_blc_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Reference torch prefill conv-state step."""
     dtype = hidden_states.dtype
@@ -218,13 +219,16 @@ def cca_extend(
             ].transpose(0, 1)
             start = end
 
-        packed_out = conv_qk(packed)
+        if conv_qk_blc_fn is not None:
+            packed_out_blc = conv_qk_blc_fn(packed)
+        else:
+            packed_out_blc = conv_qk(packed).transpose(1, 2)
 
         start = 0
         for i, s in enumerate(seq_lens):
             end = start + s
             a_i = offsets_in[i]
-            qk_out[start:end] = packed_out[0, :, a_i : a_i + s].transpose(0, 1)
+            qk_out[start:end] = packed_out_blc[0, a_i : a_i + s]
             if pad > 0:
                 new_state = packed[0, :, a_i + s : a_i + s + pad]
                 conv_state[slot_ids[i]] = new_state.to(conv_state.dtype)
@@ -253,8 +257,11 @@ def cca_extend(
             else:
                 padded = qk_cur
 
-            out = conv_qk(padded)
-            qk_out[start:end] = out.squeeze(0).transpose(0, 1)
+            if conv_qk_blc_fn is not None:
+                qk_out[start:end] = conv_qk_blc_fn(padded)[0]
+            else:
+                out = conv_qk(padded)
+                qk_out[start:end] = out.squeeze(0).transpose(0, 1)
 
             if total_padding > 0:
                 new_state = padded[..., -total_padding:]
@@ -281,6 +288,7 @@ def cca_decode(
     prev_hs_state: torch.Tensor,
     mamba_indices: torch.Tensor,
     total_padding: Optional[int] = None,
+    conv_qk_blc_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Reference torch single-token decode conv-state step."""
     dtype = hidden_states.dtype
@@ -293,8 +301,11 @@ def cca_decode(
         padded = torch.cat([left_pad, cur], dim=-1)
     else:
         padded = cur
-    out = conv_qk(padded)
-    qk_out = out.squeeze(-1)
+    if conv_qk_blc_fn is not None:
+        qk_out = conv_qk_blc_fn(padded).squeeze(1)
+    else:
+        out = conv_qk(padded)
+        qk_out = out.squeeze(-1)
 
     if total_padding > 0:
         new_state = padded[..., -total_padding:]
@@ -446,6 +457,12 @@ class CCA(nn.Module):
 
         self._packed_qkv_weight: Optional[torch.Tensor] = None
         self._packed_qk_weight: Optional[torch.Tensor] = None
+        self._conv_qk1_weight: Optional[torch.Tensor] = None
+        self._conv_qk1_bias: Optional[torch.Tensor] = None
+        self._conv_qk1_groups: int = 0
+        self._conv_qk1_in_per_group: int = 0
+        self._conv_qk1_out_per_group: int = 0
+        self._conv_qk1_kernel_size: int = 0
 
         if self.tp_size > 1:
             self._install_tp_weight_loaders()
@@ -551,6 +568,104 @@ class CCA(nn.Module):
         else:
             self._packed_qk_weight = torch.cat(parts, dim=0)
 
+    @torch.no_grad()
+    def pack_conv_qk(self) -> None:
+        """Repack grouped conv_qk[1] weights for batched matmul on CUDA.
+
+        Avoids cuDNN's per-group NCHW<->NHWC layout transposes and split
+        kernel launches while keeping conv_qk[0] and state_dict unchanged.
+        """
+        conv1 = self.conv_qk[1]
+        w = conv1.weight
+        b = conv1.bias
+        if (
+            not w.is_cuda
+            or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+            or conv1.groups <= 1
+            or conv1.stride != (1,)
+            or conv1.padding != (0,)
+            or conv1.dilation != (1,)
+        ):
+            self._conv_qk1_weight = None
+            self._conv_qk1_bias = None
+            return
+        groups = conv1.groups
+        c_out = conv1.out_channels // groups
+        c_in = conv1.in_channels // groups
+        k = conv1.kernel_size[0]
+        w_t = (
+            w.view(groups, c_out, c_in, k)
+            .permute(0, 2, 3, 1)
+            .reshape(groups, c_in * k, c_out)
+        )
+        # Preserve packed buffer addresses across reloads for CUDA graph replay.
+        if (
+            self._conv_qk1_weight is not None
+            and self._conv_qk1_weight.shape == w_t.shape
+            and self._conv_qk1_weight.dtype == w_t.dtype
+            and self._conv_qk1_weight.device == w_t.device
+        ):
+            self._conv_qk1_weight.copy_(w_t)
+        else:
+            self._conv_qk1_weight = w_t.detach().contiguous().clone()
+        if b is not None:
+            b_view = b.view(groups, 1, c_out)
+            if (
+                self._conv_qk1_bias is not None
+                and self._conv_qk1_bias.shape == b_view.shape
+                and self._conv_qk1_bias.dtype == b_view.dtype
+                and self._conv_qk1_bias.device == b_view.device
+            ):
+                self._conv_qk1_bias.copy_(b_view)
+            else:
+                self._conv_qk1_bias = b_view.detach().contiguous().clone()
+        else:
+            self._conv_qk1_bias = None
+        self._conv_qk1_groups = groups
+        self._conv_qk1_in_per_group = c_in
+        self._conv_qk1_out_per_group = c_out
+        self._conv_qk1_kernel_size = k
+
+    def _apply_conv_qk_blc(self, padded: torch.Tensor) -> torch.Tensor:
+        """Run conv_qk and return [batch, length_out, channels] directly."""
+        w_t = self._conv_qk1_weight
+        if (
+            w_t is None
+            or padded.shape[0] == 0
+            or padded.dtype != w_t.dtype
+            or padded.device != w_t.device
+            or torch.is_grad_enabled()
+        ):
+            return self.conv_qk(padded).transpose(1, 2)
+        y = self.conv_qk[0](padded)
+        batch, _, length_in = y.shape
+        k = self._conv_qk1_kernel_size
+        length_out = length_in - k + 1
+        if length_out <= 0:
+            return self.conv_qk[1](y).transpose(1, 2)
+        g = self._conv_qk1_groups
+        c_in = self._conv_qk1_in_per_group
+        c_out = self._conv_qk1_out_per_group
+        if length_out == 1:
+            x = y.reshape(batch, g, c_in * k).transpose(0, 1)
+        else:
+            x = (
+                y.reshape(batch, g, c_in, length_in)
+                .unfold(-1, k, 1)
+                .permute(1, 0, 3, 2, 4)
+                .reshape(g, batch * length_out, c_in * k)
+            )
+        # Write directly into [batch * length_out, g, c_out] to avoid a trailing copy.
+        out_blc = torch.empty(
+            batch * length_out, g, c_out, dtype=x.dtype, device=x.device
+        )
+        b = self._conv_qk1_bias
+        if b is not None:
+            torch.baddbmm(b, x, w_t, out=out_blc.transpose(0, 1))
+        else:
+            torch.bmm(x, w_t, out=out_blc.transpose(0, 1))
+        return out_blc.view(batch, length_out, g * c_out)
+
     def _normalize_qk(
         self,
         query: torch.Tensor,
@@ -631,7 +746,7 @@ class CCA(nn.Module):
 
         qk_perm = qk.permute(1, 2, 0)
         qk_pad = F.pad(qk_perm, (self.total_padding, 0))
-        qk_out = self.conv_qk(qk_pad).permute(2, 0, 1).squeeze(1)
+        qk_out = self._apply_conv_qk_blc(qk_pad).squeeze(0)
 
         query_conv = qk_out[:, : self.latent_q_dim].view(
             S, self.num_q_heads, self.head_dim
@@ -726,6 +841,7 @@ class CCA(nn.Module):
                 lag_state,
                 meta.cache_indices,
                 self.total_padding,
+                conv_qk_blc_fn=self._apply_conv_qk_blc,
             )
         else:
             qk_out, lag_prev = cca_extend(
@@ -738,6 +854,7 @@ class CCA(nn.Module):
                 meta.has_prefix_cpu,
                 forward_batch.extend_seq_lens_cpu,
                 self.total_padding,
+                conv_qk_blc_fn=self._apply_conv_qk_blc,
             )
 
         if v1 is None:
@@ -777,7 +894,7 @@ class CCA(nn.Module):
         padded = torch.cat(
             [left.to(qk.dtype), qk.view(batch, length, -1).transpose(1, 2)], dim=-1
         )
-        qk_out = self.conv_qk(padded).transpose(1, 2).reshape_as(qk)
+        qk_out = self._apply_conv_qk_blc(padded).reshape_as(qk)
         lag = lag_now.view(batch, length, -1)
         prev = torch.cat([first.transpose(1, 2).to(lag.dtype), lag[:, :-1]], dim=1)
 
@@ -2137,6 +2254,7 @@ class ZayaForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, CCA):
                 module.fold_qkv_projections()
+                module.pack_conv_qk()
 
     _refresh_after_direct_weight_update = post_load_weights
 
