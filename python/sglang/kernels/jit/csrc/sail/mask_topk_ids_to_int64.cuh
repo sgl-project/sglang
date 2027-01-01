@@ -29,9 +29,17 @@ __global__ void mask_topk_ids_padded_region_cast_to_i64(const MaskCastTopKParams
   const uint32_t lane_id = tid % device::kWarpThreads;
   if (warp_id >= params.num_tokens || lane_id >= params.topk) return;
   device::PDLWaitPrimary<true>();
-  const uint32_t num = (params.ntn_ptr != nullptr)  //
-                           ? static_cast<uint32_t>(params.ntn_ptr[0])
-                           : static_cast<uint32_t>(params.ntn_value);
+  const int32_t ntn = (params.ntn_ptr != nullptr)  //
+                          ? params.ntn_ptr[0]
+                          : params.ntn_value;
+  if (ntn < 0 || static_cast<uint32_t>(ntn) > params.num_tokens) {
+#ifndef USE_ROCM
+    __trap();
+#else
+    __builtin_trap();
+#endif
+  }
+  const uint32_t num = static_cast<uint32_t>(ntn);
   const auto in_off = static_cast<int64_t>(warp_id) * params.in_stride + lane_id;
   const auto out_off = static_cast<int64_t>(warp_id) * params.out_stride + lane_id;
   const int64_t v = (warp_id >= num) ? int64_t{-1} : static_cast<int64_t>(params.in_topk_ids[in_off]);
