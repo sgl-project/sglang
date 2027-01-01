@@ -145,6 +145,9 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_cast_before_weight_scale_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_modulate_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
     "rmsnorm_cast_before_weight_rope_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
+    "can_use_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
+    "rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
+    "residual_add_rmsnorm_4096_bitexact": "norm.rmsnorm_4096_bitexact",
     "can_use_wan_norm_silu_post": "norm.wan_norm_silu_post",
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
@@ -209,6 +212,7 @@ _EXPORTS: dict[str, str] = {
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
     "hunyuan_qkv_rope_pack": "rope.hunyuan_qkv_pack_triton",
+    "fused_nomas_qk_norm_mrope_onepass": "rope.nomas_qk_norm_mrope_triton",
     "joint_qkv_cat": "layout.joint_qkv_cat_triton",
     "can_use_ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
     "ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
@@ -615,6 +619,24 @@ _register(
     KernelBackend.TRITON,
     spec.CUDA_SM100_PLUS,
     op="nomas_qk_norm_mrope",
+)
+_register(
+    "fused_nomas_qk_norm_mrope_onepass",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    op="nomas_qk_norm_mrope_onepass",
+)
+_register(
+    "rmsnorm_4096_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    op="rmsnorm_4096_bitexact",
+)
+_register(
+    "residual_add_rmsnorm_4096_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    op="residual_add_rmsnorm_4096_bitexact",
 )
 _register("fused_ltx25_decoder_rope", KernelBackend.JIT, op="ltx25_decoder_rope")
 _register(
