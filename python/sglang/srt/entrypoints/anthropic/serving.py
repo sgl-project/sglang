@@ -2384,16 +2384,24 @@ class AnthropicServing:
                 chat_request, is_multimodal
             )
 
-            if isinstance(processed.prompt_ids, list):
-                input_tokens = len(processed.prompt_ids)
-            else:
-                # prompt_ids is a string (multimodal case) — tokenize it
+            prompt_ids = processed.prompt_ids
+            # Built-in VLM templates can leave text tokenization to the engine.
+            if (
+                is_multimodal
+                and not prompt_ids
+                and processed.prompt
+                and not (
+                    processed.image_data or processed.video_data or processed.audio_data
+                )
+            ):
+                prompt_ids = processed.prompt
+            if isinstance(prompt_ids, str):
                 tokenizer = self.openai_serving_chat.tokenizer_manager.tokenizer
-                input_tokens = len(tokenizer.encode(processed.prompt_ids))
+                prompt_ids = tokenizer.encode(prompt_ids)
 
             return JSONResponse(
                 content=AnthropicCountTokensResponse(
-                    input_tokens=input_tokens
+                    input_tokens=len(prompt_ids)
                 ).model_dump()
             )
         except asyncio.CancelledError:
