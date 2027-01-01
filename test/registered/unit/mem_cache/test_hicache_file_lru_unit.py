@@ -224,6 +224,45 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
 
 
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
+    def test_scan_isolates_overlapping_model_suffixes(self):
+        key = "a" * 64
+        for pool in (
+            "",
+            ".mamba",
+            ".indexer_scale",
+            ".deepseek_v4_c4_indexer_scale",
+            ".window_128",
+        ):
+            with self.subTest(pool=pool):
+                root = "shared_overlap_" + (pool.lstrip(".") or "kv")
+                peer = self.make_backend(
+                    model="bar_foo", subdir=root, enable_metadata_cache=False
+                )
+                self.assertTrue(peer.set(key + pool, _t(64)))
+                owner = self.make_backend(model="foo", subdir=root)
+                self.assertTrue(owner.set(key + pool, _t(32)))
+
+                # Startup scan must charge only foo's page (including multi-word sidecar
+                # pools such as indexer_scale / window_128) and never evict bar_foo's page.
+                local = self.make_backend(
+                    model="foo", subdir=root, max_size=32, enable_metadata_cache=True
+                )
+                self.assertTrue(peer.exists(key + pool))
+                self.assertTrue(local.exists(key + pool))
+                self.assertEqual(local._evictor._total_bytes, 32)
+                self.assertFalse(
+                    local.metadata_cache.contains(peer._get_suffixed_key(key + pool))
+                )
+                self.assertTrue(local.set("b" * 64, _t(32)))
+                self.assertFalse(local.exists(key + pool))
+                self.assertTrue(peer.exists(key + pool))
+
+    def test_scan_keeps_custom_non_hash_keys(self):
+        owner = self.make_backend(subdir="custom_key_scan")
+        self.assertTrue(owner.set("custom_key", _t(32)))
+        reopened = self.make_backend(subdir="custom_key_scan", max_size=64)
+        self.assertEqual(reopened._evictor._total_bytes, 32)
+
     def test_scan_seeds_lru_in_mtime_order(self):
         # Pre-create files, then check older mtimes land at the LRU front.
         d = tempfile.mkdtemp(prefix="hicache_seed_", dir=self.tmpdir)

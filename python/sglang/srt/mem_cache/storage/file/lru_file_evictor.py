@@ -26,14 +26,62 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Optional, Set, Tuple
+from typing import Any, Callable, FrozenSet, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
 from sglang.srt.utils.common import human_readable_int
 
 logger = logging.getLogger(__name__)
+
+# Matches native 64-hex-character storage digests followed by "_" (main KV) or "." (sidecar pool).
+_STORAGE_HASH_PREFIX_RE = re.compile(r"^[0-9a-f]{64}(?=[_.])")
+_WINDOW_POOL_RE = re.compile(r"^window(?:_\d+)?$")
+
+
+def _is_known_pool_name(name: str, known_pools: FrozenSet[str]) -> bool:
+    return bool(name) and (
+        name in known_pools or _WINDOW_POOL_RE.match(name) is not None
+    )
+
+
+def owns_storage_stem(
+    stem: str,
+    owned_suffixes: Tuple[str, ...],
+    known_pools: FrozenSet[str],
+) -> bool:
+    """Return True if an on-disk ``.bin`` stem belongs to ``owned_suffixes``.
+
+    For native 64-hex-character digest stems, enforces the namespace boundary
+    right after the digest (``_<model_suffix>``) or sidecar pool name
+    (``.<pool>_<model_suffix>``), preventing a model like ``foo`` from charging
+    or evicting a peer model with an overlapping suffix such as ``bar_foo``.
+    Non-hash custom/legacy keys retain suffix matching.
+
+    Note: legacy sidecar filenames reuse ``_`` between pool name and model name,
+    so pathological pairs whose model name begins with a pool-name suffix (e.g.
+    ``scale_foo`` + ``indexer`` vs ``foo`` + ``indexer_scale``) alias on disk
+    even on read and require separate storage roots.
+    """
+    if not stem.endswith(owned_suffixes):
+        return False
+    match = _STORAGE_HASH_PREFIX_RE.match(stem)
+    if match is None:
+        return True
+    tail = stem[match.end() :]
+    if tail.startswith("_"):
+        return tail in owned_suffixes
+    if tail.startswith("."):
+        after_dot = tail[1:]
+        for suffix in owned_suffixes:
+            if after_dot.endswith(suffix):
+                cand_pool = after_dot[: -len(suffix)]
+                if _is_known_pool_name(cand_pool, known_pools):
+                    return True
+        return False
+    return False
 
 
 def _parse_size_to_bytes(value: Any) -> int:
@@ -284,19 +332,25 @@ class LRUFileEvictor:
             return True
         return fs[1] - value_bytes >= self.min_free_bytes
 
+    def _scan_owns_stem(self, stem: str, known_pools: FrozenSet[str]) -> bool:
+        return owns_storage_stem(stem, self._owned_suffixes, known_pools)
+
     def _scan_existing_files(self) -> None:
         """Seed LRU index from disk on startup (oldest mtime first)."""
         try:
             names = os.listdir(self.file_path)
         except FileNotFoundError:
             return
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        known_pools: FrozenSet[str] = frozenset(p.value for p in PoolName)
         entries = []
         for fn in names:
             if not fn.endswith(".bin"):
                 continue
             stem = fn[:-4]
             # Only files belonging to this rank/model.
-            if not self._owns(stem):
+            if not self._scan_owns_stem(stem, known_pools):
                 continue
             fp = os.path.join(self.file_path, fn)
             try:
