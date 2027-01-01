@@ -32,6 +32,7 @@ class TransportId(enum.IntEnum):
     NIXL = 2
     MORI = 3
     ASCEND = 4
+    SHM = 5
 
 
 class MsgType(enum.IntEnum):
