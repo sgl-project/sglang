@@ -82,6 +82,14 @@ _IMG_QK_FUSION = BitExactFusionGate("Nomas DiT img QK norm+RoPE", per_signature=
 _TXT_QK_FUSION = BitExactFusionGate("Nomas DiT txt QK norm", per_signature=True)
 
 
+def _has_forward_hooks(*modules: nn.Module) -> bool:
+    return bool(
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or any(m._forward_hooks or m._forward_pre_hooks for m in modules)
+    )
+
+
 def _camera_rope_tables(device=None):
     return get_nd_rotary_pos_embed(
         [8, 28, 28], (0, 0, 0), (7500, 1, 1), theta=256, device=device
@@ -168,7 +176,9 @@ class NomasDoubleStreamBlock(nn.Module):
             )
 
     def _compute_mod(self, mod_proj: ModulateProjection, vec, vec_silu):
-        if vec_silu is not None:
+        if vec_silu is not None and not _has_forward_hooks(
+            mod_proj, mod_proj.act, mod_proj.linear
+        ):
             return mod_proj.linear(vec_silu)[0].chunk(6, -1)
         return mod_proj(vec).chunk(6, -1)
 
@@ -218,7 +228,10 @@ class NomasDoubleStreamBlock(nn.Module):
         vt = self.txt_attn_v(txt_h)[0].unflatten(-1, (self.heads, -1))
 
         cos, sin = rope
-        if (
+        if _has_forward_hooks(self.txt_attn_q_norm, self.txt_attn_k_norm):
+            # Text norm hooks must see all heads before the SP slice.
+            q, k, v = self._prepare_qkv_reference(qi, ki, vi, qt, kt, vt, rope)
+        elif (
             self.info.sp_size == 1
             and self.img_attn_q_norm.eps
             == self.img_attn_k_norm.eps
