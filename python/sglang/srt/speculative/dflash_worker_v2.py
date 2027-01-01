@@ -408,22 +408,17 @@ def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
 def _walked_confidence(
     estimator,
     *,
-    candidate_ids,
     scores,
-    tokens,
     temperatures,
     greedy_mask,
-    path=None,
+    path,
     features_out=None,
     predictions_out=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """(feature, conditional acceptance probability) of each draft token, both
     [bs, block_size - 1]. The feature scores the selector row the walk drew the
     token from, at the request's temperature (1 for a greedy row), never the
-    token itself. When ``path`` is supplied by the walk kernel, look up rows
-    directly without matching tokens against ``candidate_ids``."""
-    if path is None:
-        path = (candidate_ids == tokens.unsqueeze(-1)).int().argmax(dim=-1)
+    token itself."""
     rows = scores[:, 1:].gather(
         2, path[:, :-1, None, None].expand(-1, -1, 1, scores.shape[-1])
     )[:, :, 0]
@@ -544,9 +539,7 @@ class _SelectorDraftSampler:
         if self.acceptance_estimator is not None:
             _walked_confidence(
                 self.acceptance_estimator,
-                candidate_ids=candidate_ids,
                 scores=scores,
-                tokens=tokens,
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
                 path=path_indices,
@@ -2523,9 +2516,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._acceptance_estimator is not None:
             self._draft_feature, self._draft_confidence = _walked_confidence(
                 self._acceptance_estimator,
-                candidate_ids=candidate_ids,
                 scores=scores,
-                tokens=tokens,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
                 path=path_indices,
@@ -4173,18 +4164,22 @@ class DFlashWorkerV2(BaseSpecWorker):
                 anchor_embed = embed_module(anchor_ids)
             if self._noise_embed_scale != 1.0:
                 anchor_embed = anchor_embed * self._noise_embed_scale
-            cache_key = (
-                draft_mask_embedding.data_ptr(),
-                None,
-                anchor_embed.dtype,
-                1.0,
-            )
-            if self._cached_mask_embed_key != cache_key:
-                self._cached_mask_embed = draft_mask_embedding.to(
-                    anchor_embed.dtype
-                ).view(1, 1, -1)
-                self._cached_mask_embed_key = cache_key
-            mask_embeds = self._cached_mask_embed.expand(bs, draft_block_size - 1, -1)
+            if draft_mask_embedding.dtype == anchor_embed.dtype:
+                mask = draft_mask_embedding.view(1, 1, -1)
+            else:
+                cache_key = (
+                    draft_mask_embedding.data_ptr(),
+                    None,
+                    anchor_embed.dtype,
+                    1.0,
+                )
+                if self._cached_mask_embed_key != cache_key:
+                    self._cached_mask_embed = draft_mask_embedding.to(
+                        anchor_embed.dtype
+                    ).view(1, 1, -1)
+                    self._cached_mask_embed_key = cache_key
+                mask = self._cached_mask_embed
+            mask_embeds = mask.expand(bs, draft_block_size - 1, -1)
             noise_embedding = torch.cat((anchor_embed, mask_embeds), dim=1)
         else:
             if self._full_embed_gpu is not None:

@@ -77,20 +77,20 @@ def test_feature_scores_the_selector_row_each_token_was_drawn_from():
     scores = torch.randn(bs, slots, top_k, top_k)
     temperatures = torch.tensor([0.7, 1.3, 1e-5])
     greedy_mask = torch.tensor([False, False, True])
-    tokens, _ = selector.sample_path(
+    tokens, _, path = selector.sample_path(
         candidate_ids=candidate_ids,
         scores=scores,
         uniforms=torch.rand(bs, slots),
         temperatures=temperatures,
         greedy_mask=greedy_mask,
+        return_path_indices=True,
     )
 
     estimator = _RecordingEstimator()
     worker_mod._walked_confidence(
         estimator,
-        candidate_ids=candidate_ids,
+        path=path,
         scores=scores,
-        tokens=tokens,
         temperatures=temperatures,
         greedy_mask=greedy_mask,
     )
