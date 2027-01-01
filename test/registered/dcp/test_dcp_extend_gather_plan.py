@@ -27,7 +27,13 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt import runtime_context as rc
+from sglang.srt.arg_groups import overrides as arg_overrides
+from sglang.srt.arg_groups.attention_hook import _check_ascend_gqa_dcp
 from sglang.srt.hardware_backend.npu import dcp_extend_gather
+from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
+    build_gqa_dcp_extend_layout,
+)
+from sglang.srt.hardware_backend.npu.attention.gqa_dcp import prepare_gqa_dcp_metadata
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     DCP_EXTEND_QUERY_GATHER_MAX_TOKENS,
     build_dcp_extend_gather_plan,
@@ -46,6 +52,176 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+
+class TestAscendGQADCPValidation(CustomTestCase):
+    @staticmethod
+    def _server_args(**overrides):
+        attrs = dict(
+            attention_backend="ascend",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            nnodes=1,
+            pp_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            tp_size=8,
+            dcp_size=2,
+            speculative_algorithm=None,
+            dllm_algorithm=None,
+            disaggregation_mode="null",
+            enable_hierarchical_cache=False,
+            enable_unified_memory=False,
+            dcp_comm_backend="a2a",
+        )
+        attrs.update(overrides)
+        return SimpleNamespace(**attrs)
+
+    @staticmethod
+    def _model_config(**overrides):
+        attrs = dict(
+            get_total_num_kv_heads=lambda: 2,
+            head_dim=256,
+            v_head_dim=256,
+            is_encoder_decoder=False,
+            sliding_window_size=None,
+            attention_chunk_size=None,
+            hf_text_config=SimpleNamespace(is_causal=True),
+            hf_config=SimpleNamespace(is_causal=True),
+        )
+        attrs.update(overrides)
+        return SimpleNamespace(**attrs)
+
+    def test_accepts_causal_gqa_with_a2a(self):
+        _check_ascend_gqa_dcp(self._server_args(), self._model_config())
+
+    def test_rejects_noncausal_attention(self):
+        for model_config in (
+            self._model_config(hf_text_config=SimpleNamespace(is_causal=False)),
+            self._model_config(hf_config=SimpleNamespace(is_causal=False)),
+        ):
+            with self.subTest(model_config=model_config):
+                with self.assertRaisesRegex(ValueError, "causal attention"):
+                    _check_ascend_gqa_dcp(self._server_args(), model_config)
+
+    def test_rejects_dllm(self):
+        with self.assertRaisesRegex(ValueError, "causal attention"):
+            _check_ascend_gqa_dcp(
+                self._server_args(dllm_algorithm="LowConfidence"),
+                self._model_config(),
+            )
+
+    def test_rejects_explicit_ag_rs_comm_backend(self):
+        with self.assertRaisesRegex(ValueError, "--dcp-comm-backend a2a"):
+            _check_ascend_gqa_dcp(
+                self._server_args(dcp_comm_backend="ag_rs"),
+                self._model_config(),
+            )
+
+    def test_comm_backend_default_selects_a2a_for_ascend(self):
+        platform = SimpleNamespace(
+            is_cuda=False, is_hip=False, is_xpu=False, is_npu=True
+        )
+        view = self._server_args(dcp_comm_backend=None)
+        with (
+            patch.object(arg_overrides, "get_platform", return_value=platform),
+            patch.object(arg_overrides, "is_fi_a2a_supported", return_value=False),
+        ):
+            self.assertEqual(
+                arg_overrides._dcp_comm_backend_default(view),
+                {"dcp_comm_backend": "a2a"},
+            )
+
+
+class TestGQADecodeMetadata(CustomTestCase):
+    def test_empty_local_shards(self):
+        page_size = 128
+        dcp_size, dcp_rank = 2, 1
+        page_stride = page_size * dcp_size
+        # Two allocator pages per request, each spanning both ranks.
+        page_ids = torch.tensor([[4, 7], [3, 8], [2, 6]])
+        req_to_token = page_ids[..., None] * page_stride + torch.arange(page_stride)
+        req_to_token = req_to_token.flatten(1)
+        req_to_token[2, page_size:] = 0
+        backend = SimpleNamespace(
+            page_size=page_size,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
+            req_to_token=req_to_token,
+        )
+        req_pool_indices = torch.tensor([2, 0])
+        for lengths, local_lens, block_table, empty_shards in (
+            ([1, 128], [0, 0], [[2], [4]], [True, True]),
+            ([128, 385], [0, 129], [[2, 0], [4, 7]], [True, False]),
+        ):
+            with self.subTest(lengths=lengths):
+                seq_lens = torch.tensor(lengths)
+                cache_locs = localize_dcp_indices(
+                    req_to_token[req_pool_indices, seq_lens - 1],
+                    dcp_size,
+                    dcp_rank,
+                    page_size,
+                )
+                batch = SimpleNamespace(
+                    forward_mode=SimpleNamespace(
+                        is_decode=lambda: True, is_extend=lambda: False
+                    ),
+                    out_cache_loc=cache_locs,
+                    seq_lens=seq_lens,
+                    seq_lens_cpu=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                )
+                meta = prepare_gqa_dcp_metadata(backend, batch)
+                self.assertEqual(meta.local_lens, local_lens)
+                torch.testing.assert_close(
+                    meta.block_table, torch.tensor(block_table, dtype=torch.int32)
+                )
+                torch.testing.assert_close(
+                    meta.empty_shards, torch.tensor(empty_shards)
+                )
+
+
+class TestGQAPagedExtendLayout(CustomTestCase):
+    def test_uneven_request_lengths_round_trip_through_page_table(self):
+        page_size = 128
+        lengths = [127, 0, 129, 257]
+        table, rows, capacity = build_gqa_dcp_extend_layout(lengths, page_size)
+        self.assertEqual(table.dtype, torch.int32)
+        self.assertEqual(capacity, 6 * page_size)
+        original = torch.arange(sum(lengths))
+        packed = torch.full((capacity,), -1).index_copy_(0, rows, original)
+        for request, (length, tokens) in enumerate(
+            zip(lengths, original.split(lengths))
+        ):
+            page_count = (length + page_size - 1) // page_size
+            pages = table[request, :page_count]
+            physical = (pages[:, None] * page_size + torch.arange(page_size)).flatten()
+            torch.testing.assert_close(packed[physical[:length]], tokens)
+        self.assertEqual(int((packed < 0).sum()), capacity - sum(lengths))
+
+    def test_cache_writes_ignore_mlp_sync_padding_and_non_owners(self):
+        for extend_lens, real_owned_rows in (
+            ([127], torch.arange(127)),
+            ([129, 124], torch.cat((torch.arange(128), torch.arange(129, 253)))),
+        ):
+            with self.subTest(extend_lens=extend_lens):
+                num_tokens = sum(extend_lens)
+                cache_locs = torch.zeros((num_tokens + 7) // 8 * 8, dtype=torch.long)
+                cache_locs[:num_tokens] = -1
+                cache_locs[real_owned_rows] = real_owned_rows + 1
+                batch = SimpleNamespace(
+                    forward_mode=SimpleNamespace(
+                        is_decode=lambda: False, is_extend=lambda: True
+                    ),
+                    out_cache_loc=cache_locs,
+                    extend_prefix_lens_cpu=[0] * len(extend_lens),
+                    extend_seq_lens_cpu=extend_lens,
+                    req_pool_indices=torch.arange(len(extend_lens)),
+                )
+                meta = prepare_gqa_dcp_metadata(SimpleNamespace(page_size=128), batch)
+                torch.testing.assert_close(meta.write_rows, real_owned_rows)
+                torch.testing.assert_close(meta.write_locs, real_owned_rows + 1)
+
 
 DCP_SIZES = [1, 2, 3, 4, 16]
 # 1 is the round-robin rule; NPU serves at its page size.
