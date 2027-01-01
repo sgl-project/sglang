@@ -1,4 +1,5 @@
 import io
+import json
 import multiprocessing
 import os
 import re
@@ -15,7 +16,10 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.debug_utils.dumper import (
+    _STRUCTURE_SUBDIR,
     DumperConfig,
+    _active_structure,
+    _build_node_key,
     _collect_parallel_rank_tags,
     _collective_with_timeout,
     _compare_tensors_quick,
@@ -25,6 +29,7 @@ from sglang.srt.debug_utils.dumper import (
     _format_tags,
     _get_default_exp_name,
     _Grafter,
+    _is_name_ancestor,
     _load_function,
     _log,
     _map_tensor,
@@ -34,7 +39,9 @@ from sglang.srt.debug_utils.dumper import (
     _RecomputeStatus,
     _register_forward_hook_or_replace_fn,
     _SGLangPlugin,
+    _StructureTracker,
     _torch_save,
+    _walk_module_tree,
     dumper,
     get_tensor_info,
     get_truncated_value,
@@ -4425,6 +4432,505 @@ class TestGrafterE2eExample:
             f"target's attn_out should be overwritten by baseline's via "
             f"the b->t graft, got {attn_out.tolist()}"
         )
+
+
+class TestStructurePureFunctions:
+    def test_build_node_key(self):
+        assert _build_node_key("model.layers.0", "Layer") == "model.layers.0.Layer."
+        # The root module's name is empty, so the key is class-only.
+        assert _build_node_key("", "OuterModel") == "OuterModel."
+
+    def test_is_name_ancestor(self):
+        # The root's empty name encloses everything.
+        assert _is_name_ancestor("", "model.layers.0")
+        assert _is_name_ancestor("", "")
+        assert _is_name_ancestor("model", "model")
+        assert _is_name_ancestor("model", "model.layers.0")
+        assert not _is_name_ancestor("model.layers.0", "model")
+        # A dotted prefix is not a name prefix: layers.1 does not enclose
+        # layers.10, which is what makes the dot mandatory.
+        assert not _is_name_ancestor("layers.1", "layers.10")
+
+    def test_walk_module_tree_skips_pure_containers(self):
+        class Leaf(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([Leaf(), Leaf()])
+
+        module_types, _ = _walk_module_tree(Root())
+
+        assert module_types[""] == "Root"
+        assert module_types["layers.0"] == "Leaf"
+        assert module_types["layers.1"] == "Leaf"
+        # A ModuleList's forward is never called, so it must not be minted.
+        assert "layers" not in module_types
+
+    def test_walk_module_tree_aliases_shared_child(self):
+        class Block(torch.nn.Module):
+            def __init__(self, act):
+                super().__init__()
+                self.act = act
+
+            def forward(self, x):
+                return self.act(x)
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                act = torch.nn.ReLU()
+                self.b0 = Block(act)
+                self.b1 = Block(act)
+
+        root = Root()
+        shared = root.b0.act
+        _, aliases = _walk_module_tree(root)
+
+        # named_modules() deduplicates the shared instance, so it is only ever
+        # hooked under b0.act; the alias map restores the caller's own name.
+        assert aliases[("b0", id(shared))] == "b0.act"
+        assert aliases[("b1", id(shared))] == "b1.act"
+
+
+def _make_tracker(tmp_path, model=None, **overrides) -> _StructureTracker:
+    """Build a tracker directly, bypassing hook registration."""
+    module_types, aliases = _walk_module_tree(model) if model else ({}, {})
+    kwargs = dict(collect_stack=False, max_forwards=4)
+    kwargs.update(overrides)
+    return _StructureTracker(
+        out_dir=lambda: Path(tmp_path),
+        module_types=module_types,
+        aliases=aliases,
+        **kwargs,
+    )
+
+
+class _StructureFixture:
+    @pytest.fixture(autouse=True)
+    def _clean_active_structure(self):
+        """Keep the process-wide claim stack from leaking across tests."""
+        _active_structure.stack = []
+        yield
+        _active_structure.stack = []
+
+
+class TestStructureTracker(_StructureFixture):
+    def test_parent_edges_and_call_counts(self, tmp_path):
+        tracker = _make_tracker(tmp_path)
+
+        root = tracker.enter("", "OuterModel")
+        first = tracker.enter("layers.0", "Layer")
+        tracker.leave_module("layers.0", "Layer")
+        second = tracker.enter("layers.1", "Layer")
+        tracker.leave_module("layers.1", "Layer")
+        again = tracker.enter("layers.0", "Layer")
+        tracker.leave_module("layers.0", "Layer")
+        tracker.leave_module("", "OuterModel")
+
+        assert root == "OuterModel.forward.0"
+        assert first == "layers.0.Layer.forward.0"
+        # A different dotted name is a different key, so it starts at 0 too.
+        assert second == "layers.1.Layer.forward.0"
+        # Re-entering the same module bumps that module's own call count.
+        assert again == "layers.0.Layer.forward.1"
+        assert tracker.module_node == {
+            root: None,
+            first: root,
+            second: root,
+            again: root,
+        }
+
+    def test_rebuilds_ancestor_invoked_as_forward(self, tmp_path):
+        class Leaf(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        class Mid(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.leaf = Leaf()
+
+            def forward(self, x):
+                return self.leaf(x)
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mid = Mid()
+
+            def forward(self, x):
+                # torch's hooks fire from __call__ only, so `mid` is invisible.
+                return self.mid.forward(x)
+
+        tracker = _make_tracker(tmp_path, Root())
+
+        root = tracker.enter("", "Root")
+        leaf = tracker.enter("mid.leaf", "Leaf")
+
+        # The bypassed ancestor is minted rather than letting the leaf attach
+        # to the root, which would be an edge that never happened.
+        assert tracker.module_node[leaf] == "mid.Mid.forward.0"
+        assert tracker.module_node["mid.Mid.forward.0"] == root
+
+    def test_walks_through_container_without_minting_it(self, tmp_path):
+        class Leaf(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([Leaf()])
+
+            def forward(self, x):
+                return self.layers[0](x)
+
+        tracker = _make_tracker(tmp_path, Root())
+
+        root = tracker.enter("", "Root")
+        leaf = tracker.enter("layers.0", "Leaf")
+
+        assert tracker.module_node[leaf] == root
+        assert not any("ModuleList" in node for node in tracker.module_node)
+
+    def test_synthetic_ancestor_not_inherited_by_sibling(self, tmp_path):
+        class Leaf(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        class Mid(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.leaf = Leaf()
+
+            def forward(self, x):
+                return self.leaf(x)
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mid = Mid()
+                self.other = Leaf()
+
+            def forward(self, x):
+                return self.other(self.mid.forward(x))
+
+        tracker = _make_tracker(tmp_path, Root())
+
+        root = tracker.enter("", "Root")
+        tracker.enter("mid.leaf", "Leaf")
+        # Only the leaf has a post-hook; the synthetic `mid` stays on the stack.
+        tracker.leave_module("mid.leaf", "Leaf")
+        other = tracker.enter("other", "Leaf")
+
+        assert tracker.module_node[other] == root
+
+    def test_resolves_alias_to_the_callers_attribute(self, tmp_path):
+        class Block(torch.nn.Module):
+            def __init__(self, act):
+                super().__init__()
+                self.act = act
+
+            def forward(self, x):
+                return self.act(x)
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                act = torch.nn.ReLU()
+                self.b0 = Block(act)
+                self.b1 = Block(act)
+
+            def forward(self, x):
+                return self.b1(self.b0(x))
+
+        root_model = Root()
+        shared = root_model.b0.act
+        tracker = _make_tracker(tmp_path, root_model)
+
+        tracker.enter("", "Root")
+        tracker.enter("b1", "Block")
+        # The hook carries b0.act (the only name named_modules() kept), but the
+        # call came through b1.
+        node = tracker.enter("b0.act", "ReLU", shared)
+
+        assert node == "b1.act.ReLU.forward.0"
+
+    def test_alias_falls_back_to_registration_name(self, tmp_path):
+        tracker = _make_tracker(tmp_path)
+
+        tracker.enter("", "Root")
+        node = tracker.enter("b0.act", "ReLU", None)
+
+        assert node == "b0.act.ReLU.forward.0"
+
+    def test_leave_matches_registration_name_not_alias(self, tmp_path):
+        class Block(torch.nn.Module):
+            def __init__(self, act):
+                super().__init__()
+                self.act = act
+
+        class Root(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                act = torch.nn.ReLU()
+                self.b0 = Block(act)
+                self.b1 = Block(act)
+
+        root_model = Root()
+        shared = root_model.b0.act
+        tracker = _make_tracker(tmp_path, root_model)
+
+        tracker.enter("", "Root")
+        block = tracker.enter("b1", "Block")
+        tracker.enter("b0.act", "ReLU", shared)
+        # The post-hook knows only the registration name.
+        tracker.leave_module("b0.act", "ReLU")
+
+        assert tracker.current_node == block
+
+    def test_bind_dump_indexes_the_current_node(self, tmp_path):
+        tracker = _make_tracker(tmp_path)
+
+        root = tracker.enter("", "Root")
+        tracker.bind_dump(dump_index=7, name="inputs.0")
+        tracker.bind_dump(dump_index=8, name="inputs.0")
+        tracker.bind_dump(dump_index=9, name="output")
+
+        assert tracker.node_index[root] == {
+            "dump_indexes": [7, 8, 9],
+            # Names are deduplicated; indexes are not.
+            "dump_names": ["inputs.0", "output"],
+        }
+
+    def test_bind_dump_outside_any_module_is_ignored(self, tmp_path):
+        tracker = _make_tracker(tmp_path)
+
+        tracker.bind_dump(dump_index=1, name="free_standing")
+
+        assert tracker.node_index == {}
+
+    def test_budget_disarms_and_flushes_on_the_last_forward(self, tmp_path):
+        tracker = _make_tracker(tmp_path, max_forwards=2)
+        out = Path(tmp_path) / _STRUCTURE_SUBDIR
+
+        for _ in range(2):
+            tracker.new_forward()
+            tracker.enter("", "Root")
+            tracker.leave_module("", "Root")
+            armed_before_end = tracker.armed
+            tracker.end_forward()
+
+        assert armed_before_end
+        assert not tracker.armed
+        assert (out / "construct_rank0.json").exists()
+        assert (out / "node_index_rank0.json").exists()
+
+    def test_budget_is_charged_on_the_way_in(self, tmp_path):
+        """A forward that keeps raising must still spend its budget."""
+        tracker = _make_tracker(tmp_path, max_forwards=1)
+        out = Path(tmp_path) / _STRUCTURE_SUBDIR
+
+        # "Forward raised": the pre-hook ran, the post-hook never did, so
+        # neither leave_module nor end_forward is reached.
+        tracker.new_forward()
+        tracker.enter("", "Root")
+        assert tracker.armed
+
+        tracker.new_forward()
+
+        assert not tracker.armed
+        assert (out / "construct_rank0.json").exists()
+
+    def test_new_forward_clears_a_stale_stack(self, tmp_path):
+        tracker = _make_tracker(tmp_path)
+
+        tracker.new_forward()
+        tracker.enter("", "Root")
+        tracker.enter("mid", "Mid")
+        # No leave_module: the forward raised below `mid`.
+        tracker.new_forward()
+        root = tracker.enter("", "Root")
+
+        assert tracker.module_node[root] is None
+
+    def test_disarmed_tracker_is_inert(self, tmp_path):
+        tracker = _make_tracker(tmp_path)
+        tracker.disarm()
+
+        assert tracker.enter("", "Root") is None
+        tracker.bind_dump(dump_index=1, name="x")
+
+        assert tracker.module_node == {}
+        assert tracker.node_index == {}
+
+    def test_flush_writes_stacks_when_enabled(self, tmp_path):
+        tracker = _make_tracker(tmp_path, collect_stack=True)
+        out = Path(tmp_path) / _STRUCTURE_SUBDIR
+
+        root = tracker.enter("", "Root")
+        tracker.flush(reason="manual", force=True)
+
+        payload = json.loads((out / "stack_rank0.json").read_text())
+        entries = list(payload.values())
+        assert len(entries) == 1
+        nodes, stack_text = entries[0]
+        assert nodes == [root]
+        # The dumper's own frames are filtered out; the caller's remain.
+        assert "test_dumper.py" in stack_text
+        assert "debug_utils/dumper.py" not in stack_text
+
+    def test_flush_is_a_noop_without_an_out_dir(self):
+        tracker = _StructureTracker(out_dir=lambda: None, collect_stack=False)
+        tracker.enter("", "Root")
+
+        assert tracker.flush(reason="manual", force=True) is None
+
+
+class TestStructureNonIntrusive(_StructureFixture, _NonIntrusiveTestBase):
+    @staticmethod
+    def _structure_dir(tmp_path) -> Path:
+        return Path(tmp_path) / "test" / _STRUCTURE_SUBDIR
+
+    def test_disabled_by_default(self, tmp_path):
+        class Inner(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        d = self._make_dumper(tmp_path)
+        model = self._wrap_as_outer(Inner)
+        non_intrusive = d.register_non_intrusive_dumper(model)
+        model(torch.randn(2, 4))
+
+        assert non_intrusive._structure is None
+        assert not self._structure_dir(tmp_path).exists()
+
+    def test_writes_the_executed_tree_joined_to_the_dumps(self, tmp_path):
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        d = self._make_dumper(tmp_path, structure_enable=True, structure_max_forwards=1)
+        model = self._wrap_as_outer(Inner)
+        d.register_non_intrusive_dumper(model)
+        model(torch.randn(2, 4))
+
+        out = self._structure_dir(tmp_path)
+        construct = json.loads((out / "construct_rank0.json").read_text())
+        root = "OuterModel.forward.0"
+        inner = "model.Inner.forward.0"
+        assert construct[root] is None
+        assert construct[inner] == root
+        assert construct["model.linear.Linear.forward.0"] == inner
+
+        node_index = json.loads((out / "node_index_rank0.json").read_text())
+        # The root's own inputs are attributed to the root, not to its parent.
+        assert f"{self._PREFIX}inputs.0" in node_index[root]["dump_names"]
+        assert node_index[root]["dump_indexes"]
+
+    def test_raised_forward_releases_the_claim_for_the_next_model(self, tmp_path):
+        class Raiser(torch.nn.Module):
+            def forward(self, x):
+                raise RuntimeError("boom")
+
+        class Bad(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.raiser = Raiser()
+
+            def forward(self, x):
+                return self.raiser(x)
+
+        class Good(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        d = self._make_dumper(tmp_path, structure_enable=True, structure_max_forwards=4)
+        bad, good = Bad(), Good()
+        d.register_non_intrusive_dumper(bad)
+        good_ni = d.register_non_intrusive_dumper(good)
+
+        x = torch.randn(2, 4)
+        with pytest.raises(RuntimeError, match="boom"):
+            bad(x)
+        good(x)
+
+        assert _active_structure.tracker is None
+        # Without the claim's `finally`, Bad would still own the thread and
+        # Good's graph would come out empty.
+        assert good_ni._structure.module_node == {
+            "Good.forward.0": None,
+            "linear.Linear.forward.0": "Good.forward.0",
+        }
+
+    def test_nested_models_do_not_double_count(self, tmp_path):
+        class Inner(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        class Outer(torch.nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, x):
+                return self.inner(x)
+
+        inner = Inner()
+        outer = Outer(inner)
+        d = self._make_dumper(tmp_path, structure_enable=True, structure_max_forwards=4)
+        outer_ni = d.register_non_intrusive_dumper(outer)
+        inner_ni = d.register_non_intrusive_dumper(inner)
+
+        outer(torch.randn(2, 4))
+
+        outer_nodes = outer_ni._structure.module_node
+        inner_nodes = inner_ni._structure.module_node
+        # Outer records the call *into* the inner model...
+        assert outer_nodes["inner.Inner.forward.0"] == "Outer.forward.0"
+        # ...but the inner model's own subtree belongs to the inner graph only.
+        assert not any("linear" in node for node in outer_nodes)
+        assert inner_nodes["linear.Linear.forward.0"] == "Inner.forward.0"
+
+    def test_second_model_gets_a_labelled_file_set(self, tmp_path):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(4, 4)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        d = self._make_dumper(tmp_path, structure_enable=True, structure_max_forwards=4)
+        target, draft = Model(), Model()
+        d.register_non_intrusive_dumper(target)
+        d.register_non_intrusive_dumper(draft)
+
+        x = torch.randn(2, 4)
+        target(x)
+        draft(x)
+        result = d.flush_structure()
+
+        out = self._structure_dir(tmp_path)
+        assert (out / "construct_rank0.json").exists()
+        # Same class name, so only the label keeps the two sets apart.
+        assert (out / "construct_rank0_m1.json").exists()
+        assert result["dirs"] == [str(out), str(out)]
 
 
 if __name__ == "__main__":
