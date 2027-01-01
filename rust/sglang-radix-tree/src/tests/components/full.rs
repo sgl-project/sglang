@@ -56,7 +56,7 @@ fn evict_walk_setup(tc: &mut UnifiedTreeCore<Vec<i64>>) -> (NodeIdx_, NodeIdx_, 
         tc.arena
             .set_device_value(id, FULL, Tensor::from_slice(&[i as i64]));
         tc.arena.node_mut(id).last_access_counter = ticks[i];
-        tc.evictable_device_leaves.add(id);
+        tc.add_evictable_device_leaf_(id);
         *node = id;
     }
     (nodes[0], nodes[1], nodes[2])
@@ -70,6 +70,15 @@ fn match_params(key: &Vec<i64>) -> MatchPrefixParams<'_, Vec<i64>> {
 }
 
 fn insert(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &Vec<i64>, value: &[i64]) {
+    insert_with_priority(tc, key, value, 0);
+}
+
+fn insert_with_priority(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    key: &Vec<i64>,
+    value: &[i64],
+    priority: i64,
+) {
     tc.insert(&crate::unified_tree_core::InsertParams {
         rotation_base: None,
         key,
@@ -82,7 +91,7 @@ fn insert(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &Vec<i64>, value: &[i64]) {
         swa_evicted_seqlen: 0,
         swa_branching_seqlen: None,
         inserted_len: 0,
-        priority: 0,
+        priority,
         session_id: None,
         track_adopted_ranges: false,
     });
@@ -244,9 +253,9 @@ fn evict_walk_readmits_the_freed_leafs_parent() {
             .set_device_value(id, FULL, Tensor::from_slice(&[tick]));
         tc.arena.node_mut(id).last_access_counter = tick;
     }
-    tc.evictable_device_leaves.add(c);
-    tc.evictable_device_leaves.add(s1);
-    tc.evictable_device_leaves.add(s2);
+    tc.add_evictable_device_leaf_(c);
+    tc.add_evictable_device_leaf_(s1);
+    tc.add_evictable_device_leaf_(s2);
     let (mut tr, mut df, mut hf) = (tracker(), frees(), frees());
     tc.evict_device_start(FULL, /* request_cnt = */ 100);
     let (node, step) = tc.evict_device_next_node(FULL, &tr);
@@ -258,7 +267,7 @@ fn evict_walk_readmits_the_freed_leafs_parent() {
     tc.evictable_device_leaves.discard(c);
     let _ = tc.arena.take_device_value(c, FULL);
     tc.arena.free_leaf(c).unwrap();
-    tc.evictable_device_leaves.add(p);
+    tc.add_evictable_device_leaf_(p);
     let (node, step) = tc.evict_device_next_node(FULL, &tr);
     accumulate_step(step, &mut tr, &mut df, &mut hf);
     assert_eq!(node, Some(tc.arena.node(s1).id));
@@ -325,6 +334,7 @@ fn queued_walk_setup(
     // Matching refreshes the whole path, so stamp the ticks after it.
     for (&node, tick) in nodes.iter().zip([3i64, 1, 2, 10]) {
         tc.arena.node_mut(node).last_access_counter = tick;
+        tc.refresh_full_eviction_priority_(node);
     }
     (nodes[0], nodes[1], nodes[2], nodes[3])
 }
@@ -633,7 +643,7 @@ fn host_walk_setup(tc: &mut UnifiedTreeCore<Vec<i64>>) -> (NodeIdx_, NodeIdx_, N
         tc.arena
             .set_host_value(id, FULL, Tensor::from_slice(&[i as i64]));
         tc.arena.node_mut(id).last_access_counter = ticks[i];
-        tc.evictable_host_leaves.add(id);
+        tc.add_evictable_host_leaf_(id);
         *node = id;
     }
     (nodes[0], nodes[1], nodes[2])
@@ -689,8 +699,8 @@ fn host_drive_stops_when_a_leaf_overshoots_the_budget() {
         .set_host_value(small, FULL, Tensor::from_slice(&[20i64]));
     tc.arena.node_mut(big).last_access_counter = 1;
     tc.arena.node_mut(small).last_access_counter = 2;
-    tc.evictable_host_leaves.add(big);
-    tc.evictable_host_leaves.add(small);
+    tc.add_evictable_host_leaf_(big);
+    tc.add_evictable_host_leaf_(small);
     let (mut tr, mut df, mut hf) = (tracker(), frees(), frees());
     accumulate_step(
         tc.drive_host_eviction(FULL, /* num_tokens = */ 2),
@@ -975,8 +985,8 @@ fn host_drive_readmits_the_freed_leafs_parent() {
             .set_host_value(id, FULL, Tensor::from_slice(&[tick]));
         tc.arena.node_mut(id).last_access_counter = tick;
     }
-    tc.evictable_host_leaves.add(c1);
-    tc.evictable_host_leaves.add(c2);
+    tc.add_evictable_host_leaf_(c1);
+    tc.add_evictable_host_leaf_(c2);
     let (mut tr, mut df, mut hf) = (tracker(), frees(), frees());
     // p only becomes an H-leaf once both children are gone; the readmission
     // after c2 lets one drive drain the whole chain.
@@ -1021,10 +1031,10 @@ fn host_drive_skips_a_stale_heap_entry_for_an_already_freed_leaf() {
         .set_host_value(c, FULL, Tensor::from_slice(&[20i64]));
     tc.arena.node_mut(p).last_access_counter = 2;
     tc.arena.node_mut(c).last_access_counter = 1;
-    // p staged in the set despite its child: the initial heap entry goes
-    // stale once c's eviction readmits (and then frees) p.
-    tc.evictable_host_leaves.add(p);
-    tc.evictable_host_leaves.add(c);
+    // A duplicate entry for c survives its eviction and must be skipped.
+    // Its parent is admitted normally when c is freed.
+    tc.add_evictable_host_leaf_(c);
+    tc.push_evictable_host_leaf_(c);
     let (mut tr, mut df, mut hf) = (tracker(), frees(), frees());
     accumulate_step(
         tc.drive_host_eviction(FULL, /* num_tokens = */ 100),
@@ -1032,7 +1042,7 @@ fn host_drive_skips_a_stale_heap_entry_for_an_already_freed_leaf() {
         &mut df,
         &mut hf,
     );
-    // The duplicate p entry is skipped instead of double-freeing.
+    // The duplicate c entry is skipped instead of double-freeing.
     assert_eq!(tr[&FULL], 2);
     assert_eq!(hf[&FULL].len(), 2);
     assert_eq!(tc.arena.len(), 1);
@@ -1065,7 +1075,7 @@ fn lock_chain(tc: &mut UnifiedTreeCore<Vec<i64>>) -> (NodeIdx_, NodeIdx_) {
     tc.arena
         .set_device_value(n2, FULL, Tensor::from_slice(&[0i64, 1, 2]));
     tc.component_state_mut(FULL).evictable_size = 5;
-    tc.evictable_device_leaves.add(n2);
+    tc.add_evictable_device_leaf_(n2);
     (n1, n2)
 }
 
@@ -1156,7 +1166,7 @@ fn inc_lock_ref_counts_the_evicted_bottom_segment() {
     tc.arena
         .set_device_value(n1, FULL, Tensor::from_slice(&[0i64, 1]));
     tc.component_state_mut(FULL).evictable_size = 2;
-    tc.evictable_device_leaves.add(n1);
+    tc.add_evictable_device_leaf_(n1);
     let result = tc
         .inc_lock_ref(tc.arena.node(n3).id, ComponentSet::EMPTY)
         .expect("live test node");
@@ -1666,7 +1676,7 @@ fn host_lock_anchor(tc: &mut UnifiedTreeCore<Vec<i64>>) -> NodeIdx_ {
         .unwrap();
     tc.arena
         .set_host_value(node, FULL, Tensor::from_slice(&[10i64, 11]));
-    tc.evictable_host_leaves.add(node);
+    tc.add_evictable_host_leaf_(node);
     node
 }
 
@@ -3551,4 +3561,428 @@ fn load_back_commit_without_device_indices_leaves_the_node_evicted() {
     assert!(tc.arena.node(b).evicted());
     assert!(tc.arena.node(c).evicted());
     assert_eq!(tc.full_evictable_size(), 0);
+}
+
+// Reference the current leaf-set contents and priority keys independently of
+// the persistent heaps, including the original slot-index tie break.
+fn scan_full_leaf(tc: &UnifiedTreeCore<Vec<i64>>, host: bool) -> Option<NodeIdx_> {
+    let leaves = if host {
+        &tc.evictable_host_leaves
+    } else {
+        &tc.evictable_device_leaves
+    };
+    leaves
+        .iter()
+        .min_by_key(|&idx| (tc.eviction_strategy.get_priority(tc.arena.node(idx)), idx))
+}
+
+fn policy_core(policy: &str) -> UnifiedTreeCore<Vec<i64>> {
+    UnifiedTreeCore::new(
+        CacheInitParams {
+            eviction_policy: policy.to_owned(),
+            enable_hicache: true,
+            tlru_tail_budget: 2,
+            ..Default::default()
+        },
+        vec![FULL],
+    )
+}
+
+fn insert_host_path(tc: &mut UnifiedTreeCore<Vec<i64>>, key: &[i64]) -> NodeId {
+    let root = tc.arena.node(tc.arena.root()).id;
+    tc.insert_host(
+        root,
+        None,
+        key.to_vec(),
+        Tensor::from_slice(key),
+        key.iter().map(|token| format!("h{token}")).collect(),
+    )
+    .unwrap()
+    .inserted_host_node
+    .unwrap()
+}
+
+// In write-through mode, a backed leaf must have backed ancestors before it
+// can demote. Acknowledge the path's newly committed copies in root order.
+fn back_up_path(tc: &mut UnifiedTreeCore<Vec<i64>>, mut idx: NodeIdx_) {
+    let mut path = Vec::new();
+    while let Some(parent) = tc.arena.node(idx).try_parent() {
+        if !tc.arena.node(idx).backuped() {
+            path.push(idx);
+        }
+        idx = parent;
+    }
+    for idx in path.into_iter().rev() {
+        let node = tc.arena.node(idx);
+        let handle = node.id;
+        let host = node.device_value(FULL).copy();
+        tc.commit_backup(handle, host, HashMap::new()).unwrap();
+        tc.mark_write_through_pending(vec![handle], handle).unwrap();
+        tc.finish_write_through(vec![handle], handle).unwrap();
+    }
+}
+
+fn assert_next_device_leaf(tc: &mut UnifiedTreeCore<Vec<i64>>) -> Option<NodeId> {
+    let expected = scan_full_leaf(tc, false).map(|idx| tc.arena.node(idx).id);
+    let (actual, _) = tc.evict_device_next_node(FULL, &tracker());
+    assert_eq!(actual, expected);
+    actual
+}
+
+fn evict_one_host_leaf_by_scan(tc: &mut UnifiedTreeCore<Vec<i64>>) {
+    let expected = scan_full_leaf(tc, true);
+    let victim = expected.map(|idx| {
+        let node = tc.arena.node(idx);
+        (node.id, node.host_value_len(FULL))
+    });
+    let step = tc.drive_host_eviction(FULL, 1);
+    if let Some((id, len)) = victim {
+        assert_eq!(step.tracker[&FULL], len);
+        assert!(tc.arena.resolve(id).is_err(), "expected host victim {id}");
+    } else {
+        assert_eq!(step.tracker[&FULL], 0);
+    }
+}
+
+#[test]
+fn persistent_full_heaps_match_fresh_leaf_scans_for_all_policies() {
+    for policy in [
+        "lru", "lfu", "fifo", "mru", "filo", "priority", "slru", "tlru",
+    ] {
+        let mut tc = policy_core(policy);
+        for branch in 1..=8 {
+            let key = vec![branch, 10, 11, 12];
+            insert_with_priority(&mut tc, &key, &key, branch % 3);
+            insert_host_path(&mut tc, &[100 + branch, 10, 11, 12]);
+        }
+
+        // Deterministic pseudo-random choices without adding dependencies.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for turn in 0..480 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let branch = 1 + ((state >> 32) % 8) as i64;
+            let variant = ((state >> 40) % 3) as i64;
+            let len = 1 + ((state >> 48) % 4) as usize;
+            let mut key = vec![branch, 10 + variant, 11, 12];
+            key.truncate(len);
+            match (state >> 56) % 9 {
+                0 | 1 => insert_with_priority(&mut tc, &key, &key, variant),
+                2 => {
+                    key[0] += 100;
+                    insert_host_path(&mut tc, &key);
+                }
+                3 => {
+                    if state & 1 != 0 {
+                        key[0] += 100;
+                    }
+                    tc.match_prefix(&match_params(&key));
+                }
+                4 => {
+                    if let Some(idx) = scan_full_leaf(&tc, false) {
+                        let handle = tc.arena.node(idx).id;
+                        let receipt = tc.inc_lock_ref(handle, ComponentSet::EMPTY).unwrap();
+                        tc.evict_device_start(FULL, 1);
+                        let _ = assert_next_device_leaf(&mut tc);
+                        tc.evict_device_end(FULL);
+                        tc.dec_lock_ref(handle, &dec_params(receipt), false).unwrap();
+                    }
+                }
+                5 => {
+                    if let Some(idx) = scan_full_leaf(&tc, true) {
+                        let handle = tc.arena.node(idx).id;
+                        let receipt = tc.inc_host_lock_ref(handle).unwrap();
+                        evict_one_host_leaf_by_scan(&mut tc);
+                        tc.dec_host_lock_ref(handle, &dec_params(receipt)).unwrap();
+                    }
+                }
+                6 | 7 => {
+                    // Exercise readmission of parents within a walk as well
+                    // as heap reuse on the next walk.
+                    tc.evict_device_start(FULL, 100);
+                    for _ in 0..2 {
+                        let Some(handle) = assert_next_device_leaf(&mut tc) else {
+                            break;
+                        };
+                        if state & 2 != 0 {
+                            let idx = tc.arena.resolve(handle).unwrap();
+                            back_up_path(&mut tc, idx);
+                        }
+                        let (backup, step) = tc.evict_device_leaf(handle, false).unwrap();
+                        assert!(backup.is_none() && step.tracker[&FULL] > 0);
+                    }
+                    tc.evict_device_end(FULL);
+                }
+                _ => evict_one_host_leaf_by_scan(&mut tc),
+            }
+            if let Err(error) = tc.try_sanity_check(&[], &[]) {
+                panic!("{policy}, turn {turn}: {error}");
+            }
+        }
+
+        // Drain both tiers to catch any candidate that disappeared from its
+        // heap without leaving the corresponding leaf set.
+        tc.evict_device_start(FULL, usize::MAX);
+        while let Some(handle) = assert_next_device_leaf(&mut tc) {
+            tc.evict_device_leaf(handle, false).unwrap();
+        }
+        tc.evict_device_end(FULL);
+        while !tc.evictable_host_leaves.is_empty() {
+            evict_one_host_leaf_by_scan(&mut tc);
+        }
+        assert_eq!(tc.arena.len(), 1, "{policy}");
+    }
+}
+
+#[test]
+fn full_match_refresh_only_pushes_for_mru() {
+    for policy in [
+        "lru", "lfu", "fifo", "mru", "filo", "priority", "slru", "tlru",
+    ] {
+        let mut tc = policy_core(policy);
+        insert(&mut tc, &vec![1, 2], &[1, 2]);
+        insert(&mut tc, &vec![3, 4], &[3, 4]);
+        insert_host_path(&mut tc, &[5, 6]);
+        insert_host_path(&mut tc, &[7, 8]);
+        let before_device = tc.full_evict_device_heap.len();
+        let before_host = tc.full_evict_host_heap.len();
+        tc.match_prefix(&match_params(&vec![1, 2]));
+        tc.match_prefix(&match_params(&vec![5, 6]));
+        let added = (policy == "mru") as usize;
+        assert_eq!(
+            tc.full_evict_device_heap.len(),
+            before_device + added,
+            "{policy}"
+        );
+        assert_eq!(
+            tc.full_evict_host_heap.len(),
+            before_host + added,
+            "{policy}"
+        );
+        tc.evict_device_start(FULL, 1);
+        let _ = assert_next_device_leaf(&mut tc);
+        tc.evict_device_end(FULL);
+        evict_one_host_leaf_by_scan(&mut tc);
+    }
+}
+
+#[test]
+fn tlru_split_refreshes_a_leaf_that_becomes_tail_safe_in_either_tier() {
+    for host in [false, true] {
+        let mut tc = policy_core("tlru");
+        // Both candidates are initially unsafe. Splitting the newer one
+        // makes its two-token suffix safe and therefore the first victim.
+        let key = vec![1, 2, 3, 4];
+        let sibling = vec![5, 6, 7, 8];
+        let suffix = if host {
+            insert_host_path(&mut tc, &sibling);
+            insert_host_path(&mut tc, &key)
+        } else {
+            insert(&mut tc, &sibling, &sibling);
+            insert(&mut tc, &key, &key);
+            tc.match_prefix(&match_params(&key)).best_match_node_id
+        };
+        let idx = tc.arena.resolve(suffix).unwrap();
+        assert_eq!(
+            tc.eviction_strategy.get_priority(tc.arena.node(idx)).0,
+            0
+        );
+        tc.match_prefix(&match_params(&vec![1, 2]));
+        assert_eq!(
+            tc.eviction_strategy.get_priority(tc.arena.node(idx)).0,
+            -1
+        );
+        assert_eq!(scan_full_leaf(&tc, host), Some(idx));
+        if host {
+            evict_one_host_leaf_by_scan(&mut tc);
+            assert!(tc.arena.resolve(suffix).is_err());
+        } else {
+            tc.evict_device_start(FULL, 1);
+            assert_eq!(assert_next_device_leaf(&mut tc), Some(suffix));
+            tc.evict_device_end(FULL);
+        }
+    }
+}
+
+#[test]
+fn full_device_walk_restores_an_unconsumed_candidate() {
+    let mut tc = core();
+    let (_, b, _) = evict_walk_setup(&mut tc);
+    let expected = Some(tc.arena.node(b).id);
+    tc.evict_device_start(FULL, 1);
+    assert_eq!(tc.evict_device_next_node(FULL, &tracker()).0, expected);
+    // Advancing without consuming the returned candidate must also restore it.
+    assert_eq!(tc.evict_device_next_node(FULL, &tracker()).0, expected);
+    tc.evict_device_end(FULL);
+    assert_eq!(tc.full_evict_device_heap.len(), 3);
+    insert_host_path(&mut tc, &[100]);
+    tc.evict_device_start(FULL, 1);
+    assert_eq!(tc.evict_device_next_node(FULL, &tracker()).0, expected);
+    assert!(tc.evict_device_last_returned.is_some());
+    assert!(!tc.full_evict_host_heap.is_empty());
+    tc.reset();
+    assert!(tc.full_evict_device_heap.is_empty());
+    assert!(tc.full_evict_host_heap.is_empty());
+    assert!(tc.evict_device_last_returned.is_none());
+}
+
+#[test]
+fn full_eviction_heaps_discard_stale_entries_for_recycled_slots() {
+    for host in [false, true] {
+        let mut tc = core();
+        let root = tc.arena.root();
+        let seed = |tc: &mut UnifiedTreeCore<Vec<i64>>, token: i64| {
+            if host {
+                let id = insert_host_path(tc, &[token]);
+                tc.arena.resolve(id).unwrap()
+            } else {
+                tc.add_new_node_(
+                    root,
+                    vec![token],
+                    &Tensor::from_slice(&[token]),
+                    0,
+                    None,
+                )
+            }
+        };
+        let oldest = seed(&mut tc, 1);
+        let old = seed(&mut tc, 2);
+        let middle = seed(&mut tc, 3);
+        let old_id = tc.arena.node(old).id;
+        // Delete old out of heap order, leaving its entry behind the oldest.
+        if host {
+            tc.evict_host_leaf_(
+                old,
+                &mut tracker(),
+                &mut frees(),
+                &mut frees(),
+                &mut Vec::new(),
+            );
+        } else {
+            tc.evict_device_leaf(old_id, false).unwrap();
+        }
+        let fresh = seed(&mut tc, 4);
+        let fresh_id = tc.arena.node(fresh).id;
+        assert_eq!(fresh, old);
+        assert_ne!(fresh_id, old_id);
+        let heap = if host {
+            &tc.full_evict_host_heap
+        } else {
+            &tc.full_evict_device_heap
+        };
+        assert!(
+            heap.iter()
+                .any(|&Reverse((_, idx, id))| idx == old && id == old_id)
+        );
+        // The recycled slot's stale entry must be skipped rather than
+        // re-keyed into an extra entry for the new identity.
+        for victim in [oldest, middle] {
+            let id = tc.arena.node(victim).id;
+            if host {
+                evict_one_host_leaf_by_scan(&mut tc);
+                assert!(tc.arena.resolve(id).is_err());
+            } else {
+                tc.evict_device_start(FULL, 1);
+                assert_eq!(assert_next_device_leaf(&mut tc), Some(id));
+                tc.evict_device_leaf(id, false).unwrap();
+                tc.evict_device_end(FULL);
+            }
+        }
+        let heap = if host {
+            &tc.full_evict_host_heap
+        } else {
+            &tc.full_evict_device_heap
+        };
+        assert_eq!(heap.len(), 1);
+        let &Reverse((_, idx, id)) = heap.peek().unwrap();
+        assert_eq!((idx, id), (fresh, fresh_id));
+        if host {
+            evict_one_host_leaf_by_scan(&mut tc);
+        } else {
+            tc.evict_device_start(FULL, 1);
+            assert_eq!(assert_next_device_leaf(&mut tc), Some(fresh_id));
+            tc.evict_device_leaf(fresh_id, false).unwrap();
+            tc.evict_device_end(FULL);
+        }
+        assert_eq!(tc.arena.len(), 1);
+    }
+}
+
+#[test]
+fn full_heap_compaction_bounds_stale_entries_at_eviction_boundaries() {
+    let mut tc = policy_core("lru");
+    insert(&mut tc, &vec![1], &[1]);
+    insert_host_path(&mut tc, &[2]);
+    for round in 0..3 {
+        let device_key = vec![10 + round];
+        let host_key = vec![20 + round];
+        insert(&mut tc, &device_key, &device_key);
+        let host = insert_host_path(&mut tc, &host_key);
+        let device = tc.match_prefix(&match_params(&device_key)).best_match_node_id;
+
+        // The older member of each tier keeps later duplicates buried.
+        for _ in 0..400 {
+            let receipt = tc.inc_lock_ref(device, ComponentSet::EMPTY).unwrap();
+            tc.match_prefix(&match_params(&device_key));
+            tc.dec_lock_ref(device, &dec_params(receipt), false).unwrap();
+            let receipt = tc.inc_host_lock_ref(host).unwrap();
+            tc.match_prefix(&match_params(&host_key));
+            tc.dec_host_lock_ref(host, &dec_params(receipt)).unwrap();
+        }
+        assert!(tc.full_evict_device_heap.len() > 256);
+        assert!(tc.full_evict_host_heap.len() > 256);
+        tc.evict_device_start(FULL, 1);
+        assert_eq!(
+            tc.full_evict_device_heap.len(),
+            tc.evictable_device_leaves.len()
+        );
+        let victim = assert_next_device_leaf(&mut tc).unwrap();
+        tc.evict_device_leaf(victim, false).unwrap();
+        tc.evict_device_end(FULL);
+        evict_one_host_leaf_by_scan(&mut tc);
+        assert_eq!(tc.full_evict_device_heap.len(), 1);
+        assert_eq!(tc.full_evict_host_heap.len(), 1);
+        tc.sanity_check(&[], &[]);
+    }
+}
+
+#[test]
+fn full_heap_admission_prunes_at_most_eight_dead_entries() {
+    let mut tc = core();
+    insert(&mut tc, &vec![1], &[1]);
+    let device = tc.match_prefix(&match_params(&vec![1])).best_match_node_id;
+    let host = insert_host_path(&mut tc, &[2]);
+
+    // Re-admission produces duplicate entries while the leaf stays allocated.
+    for _ in 0..16 {
+        let receipt = tc.inc_lock_ref(device, ComponentSet::EMPTY).unwrap();
+        tc.dec_lock_ref(device, &dec_params(receipt), false).unwrap();
+        let receipt = tc.inc_host_lock_ref(host).unwrap();
+        tc.dec_host_lock_ref(host, &dec_params(receipt)).unwrap();
+    }
+    let device_count = tc.full_evict_device_heap.len();
+    let host_count = tc.full_evict_host_heap.len();
+    assert!(device_count > 8 && host_count > 8);
+
+    // Direct eviction leaves every heap entry stale. The next admission
+    // recycles the arena slot and can remove only eight old entries.
+    tc.evict_device_leaf(device, false).unwrap();
+    let idx = tc.arena.resolve(host).unwrap();
+    tc.evict_host_leaf_(
+        idx,
+        &mut tracker(),
+        &mut frees(),
+        &mut frees(),
+        &mut Vec::new(),
+    );
+    insert(&mut tc, &vec![3], &[3]);
+    insert_host_path(&mut tc, &[4]);
+    assert_eq!(tc.full_evict_device_heap.len(), device_count - 8 + 1);
+    assert_eq!(tc.full_evict_host_heap.len(), host_count - 8 + 1);
+
+    tc.evict_device_start(FULL, 1);
+    let candidate = assert_next_device_leaf(&mut tc).unwrap();
+    tc.evict_device_leaf(candidate, false).unwrap();
+    tc.evict_device_end(FULL);
+    evict_one_host_leaf_by_scan(&mut tc);
+    assert_eq!(tc.arena.len(), 1);
 }

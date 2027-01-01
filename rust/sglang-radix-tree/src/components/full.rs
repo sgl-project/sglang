@@ -2,7 +2,7 @@
 //! the rest from the `TreeComponent` defaults.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 use tch::{Kind, Tensor};
 
@@ -136,15 +136,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn evict_device_start(&self, tree_core: &mut UnifiedTreeCore<K>, request_cnt: usize) {
         tree_core.set_evict_device_start(FULL, request_cnt);
-        tree_core.full_evict_device_heap.clear();
-        let arena = &tree_core.arena;
-        let strategy = &tree_core.eviction_strategy;
-        tree_core.full_evict_device_heap.extend(
-            tree_core
-                .evictable_device_leaves
-                .iter()
-                .map(|id| Reverse((strategy.get_priority(arena.node(id)), id))),
-        );
+        tree_core.compact_full_evict_device_heap_();
     }
 
     fn evict_device_next_node(
@@ -160,18 +152,14 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
             tree_core.component_state(FULL).is_evict_device_ongoing,
             "Full device eviction not started"
         );
-        // Re-admit the previously returned leaf's parent once it became a
-        // D-leaf; the parent id was captured at return time because the leaf
-        // itself may have been freed by the eviction in between.
+        tree_core.restore_full_evict_device_last_returned_();
+        // Ordinary parents enter the heap on leaf-set admission. A write-back
+        // parent can become eligible earlier, once its last child is queued.
         if let Some(last_node_parent) = tree_core.component_state(FULL).evict_device_cursor
+            && !tree_core.evictable_device_leaves.contains(last_node_parent)
             && tree_core.is_device_walk_candidate_(last_node_parent)
         {
-            let key = tree_core
-                .eviction_strategy
-                .get_priority(tree_core.arena.node(last_node_parent));
-            tree_core
-                .full_evict_device_heap
-                .push(Reverse((key, last_node_parent)));
+            tree_core.push_evictable_device_leaf_(last_node_parent);
         }
         tree_core.component_state_mut(FULL).evict_device_cursor = None;
         // The budget only advances between calls (the driver's evictions fill
@@ -179,11 +167,23 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         if tracker[&ct] >= tree_core.component_state(FULL).evict_device_request_cnt {
             return None;
         }
-        while let Some(Reverse((_, x))) = tree_core.full_evict_device_heap.pop() {
-            if !tree_core.is_device_walk_candidate_(x) {
+        while let Some(Reverse((pushed_key, x, expected_id))) =
+            tree_core.full_evict_device_heap.pop()
+        {
+            if !tree_core.arena.is_allocated(x)
+                || tree_core.arena.node(x).id != expected_id
+                || !tree_core.is_device_walk_candidate_(x)
+            {
                 continue;
             }
-            let last_node_parent = tree_core.arena.node(x).try_parent();
+            let node = tree_core.arena.node(x);
+            let cur_key = tree_core.eviction_strategy.get_priority(node);
+            if cur_key != pushed_key {
+                tree_core.push_evictable_device_leaf_(x);
+                continue;
+            }
+            let last_node_parent = node.try_parent();
+            tree_core.evict_device_last_returned = Some((x, expected_id));
             tree_core.component_state_mut(FULL).evict_device_cursor = last_node_parent;
             return Some(x);
         }
@@ -192,8 +192,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
 
     fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K>) {
         tree_core.set_evict_device_end(FULL);
-        tree_core.full_evict_device_heap.clear();
-        tree_core.full_evict_host_heap = None;
+        tree_core.restore_full_evict_device_last_returned_();
     }
 
     fn reclaim_coexisting_host_values(
@@ -253,35 +252,24 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         cache_actions: &mut CacheActions,
     ) {
         let ct = FULL;
-        if tracker[&ct] >= num_tokens {
-            return;
-        }
-        if tree_core.full_evict_host_heap.is_none() {
-            let arena = &tree_core.arena;
-            let strategy = &tree_core.eviction_strategy;
-            tree_core.full_evict_host_heap = Some(
-                tree_core
-                    .evictable_host_leaves
-                    .iter()
-                    .map(|id| Reverse((strategy.get_priority(arena.node(id)), id)))
-                    .collect(),
-            );
-        }
+        tree_core.compact_full_evict_host_heap_();
         while tracker[&ct] < num_tokens {
-            let Some(Reverse((_, x))) = tree_core
-                .full_evict_host_heap
-                .as_mut()
-                .and_then(BinaryHeap::pop)
+            let Some(Reverse((pushed_key, x, expected_id))) = tree_core.full_evict_host_heap.pop()
             else {
                 break;
             };
-            if !tree_core.evictable_host_leaves.contains(x) {
+            if !tree_core.arena.is_allocated(x)
+                || tree_core.arena.node(x).id != expected_id
+                || !tree_core.evictable_host_leaves.contains(x)
+            {
+                continue;
+            }
+            let cur_key = tree_core.eviction_strategy.get_priority(tree_core.arena.node(x));
+            if cur_key != pushed_key {
+                tree_core.push_evictable_host_leaf_(x);
                 continue;
             }
             tree_core.evict_host_leaf_(x, tracker, device_frees, host_frees, cache_actions);
-        }
-        if !tree_core.component_state(FULL).is_evict_device_ongoing {
-            tree_core.full_evict_host_heap = None;
         }
     }
 
