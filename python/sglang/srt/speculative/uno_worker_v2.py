@@ -72,7 +72,6 @@ class UnoWorkerV2(BaseSpecWorker):
         self.nccl_port = nccl_port
 
         self._target_worker = target_worker
-        self._draft_worker = None
 
         self.model_runner = target_worker.model_runner
         self.lora_manager = self.model_runner.lora_manager
@@ -183,11 +182,6 @@ class UnoWorkerV2(BaseSpecWorker):
 
     def cuda_graph_runners(self) -> list:
         return [self._uno_draft_cuda_graph_runner]
-
-    @property
-    def draft_worker(self):
-        # Both passes use the target runner and its KV pool.
-        return None
 
     @property
     def last_shared_read_runner(self):

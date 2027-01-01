@@ -3,6 +3,7 @@
 import math
 import os
 import re
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -125,6 +126,7 @@ from sglang.srt.models.qwen3_5 import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_forward,
     get_memory,
     get_model,
@@ -2495,6 +2497,25 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         self.layers[self.start_layer].attn_hyper_connection.prewarm_fused_hc()
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prewarm_fused_hc()
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        super().prepare_before_cuda_graph_capture(model_runner)
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            if isinstance(layer, Qwen4ExpAttentionDecoderLayer) and layer.is_qsa:
+                # Every layer runs the same kernels.
+                start = time.perf_counter()
+                model_runner.attn_backend.resolve(
+                    ForwardMode.EXTEND
+                ).precompile_prefill_kernels(
+                    layer.attn, layer.indexer, model_runner.dtype
+                )
+                logger.info(
+                    "Precompiled Qwen4 prefill kernels in %.1f s",
+                    time.perf_counter() - start,
+                )
+                break
 
     def forward(
         self,

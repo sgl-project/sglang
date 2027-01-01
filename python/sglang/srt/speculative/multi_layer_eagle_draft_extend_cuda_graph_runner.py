@@ -93,7 +93,7 @@ if is_npu():
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-        MultiLayerEagleDraftWorker,
+        MultiLayerEagleWorkerV2,
     )
 
 
@@ -144,7 +144,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     exist) attaches them and runs capture.
     """
 
-    def __init__(self, eagle_worker: MultiLayerEagleDraftWorker, step: int):
+    def __init__(self, eagle_worker: MultiLayerEagleWorkerV2, step: int):
         # Parse args
         self.step = step
         self.eagle_worker = eagle_worker
@@ -567,7 +567,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
     rotates_in_graph = False
     captures_proposal = True
 
-    def __init__(self, eagle_worker: MultiLayerEagleDraftWorker):
+    def __init__(self, eagle_worker: MultiLayerEagleWorkerV2):
         if is_npu():
             self.captures_proposal = False
         self.eagle_worker = eagle_worker

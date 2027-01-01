@@ -75,10 +75,9 @@ pub(crate) async fn count_tokens(
         }
     }
     // No raw-text fallback: a count without template and tool overhead is wrong.
-    match ctx.preprocessor.tokenizers().encode_chat_for_worker(
+    match ctx.preprocessor.tokenizers().encode_chat_for_count_tokens(
         model,
         &converted.chat,
-        false,
         mistral_common,
     ) {
         Some(ids) => axum::Json(serde_json::json!({"input_tokens": ids.len()})).into_response(),

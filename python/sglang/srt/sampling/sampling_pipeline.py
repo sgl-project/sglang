@@ -15,7 +15,7 @@ Two entries run it:
   hands the accept to `VerifyStep.commit`.
 
 Each stage reads its launch state from `SamplingBatchInfo`, which the scheduler
-builds at each launch (`set_launch_state`). A verify differs only in what each
+builds at each launch (`for_launch`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
 block, a grammar mask built over the draft tree, and custom logit processors
 that read each row's uncommitted output ids. Penalty and watermark keep
@@ -31,7 +31,6 @@ them.
 
 from __future__ import annotations
 
-import dataclasses
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
@@ -83,14 +82,11 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         forward_batch: ForwardBatch,
         *,
         observer: Optional[SamplingObserver],
-        graph_token_ids: Optional[torch.Tensor],
         uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample the step's next tokens and commit them; logprobs and the
         observer's output land in `logits_output`.
 
-        `graph_token_ids`: tokens a CUDA graph already sampled from these
-        logits; they replace the stages after the watermark.
         `uncommitted_output_ids`: per row, the output ids the queued results have yet to
         append, read by the custom logit processors.
         """
@@ -124,9 +120,6 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                     sampling_info, watermark.request_filtered_rows
                 )
         if next_token_ids is None:
-            next_token_ids = graph_token_ids
-
-        if next_token_ids is None:
             _adjust_after_watermark(
                 logits_output.next_token_logits,
                 sampler_info,
@@ -145,11 +138,8 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                     if forward_batch.forward_mode.is_decode()
                     else forward_batch.seq_lens - 1
                 ),
-                **(
-                    {"logprob_logits": logprob_logits}
-                    if logprob_logits is not None
-                    else {}
-                ),
+                logprob_logits=logprob_logits,
+                forward_batch=forward_batch,
             )
         if observer_state is not None:
             logits_output.auxiliary_device_output = observer.after_sample(
@@ -372,7 +362,7 @@ def _without_request_filters(
     if rows is None:
         return sampling_info
     all_filtered = rows.numel() == sampling_info.top_ps.shape[0]
-    return dataclasses.replace(
+    return msgspec.structs.replace(
         sampling_info,
         request_filtered_rows=rows,
         facts=(

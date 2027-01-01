@@ -154,7 +154,7 @@ def _check_init_model_worker(
                 if isinstance(stmt, ast.Expr) and stmt.value is call:
                     top_stages.append(name)
             elif (
-                receiver in ("tp_worker", "draft_worker")
+                receiver in ("tp_worker", "spec_worker")
                 and name in _REPLAY_ENTRY_POINTS
             ):
                 errors.append(

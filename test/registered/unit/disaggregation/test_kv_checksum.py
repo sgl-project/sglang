@@ -5,6 +5,7 @@ import random
 import re
 import unittest
 import zlib
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1453,7 +1454,9 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
         self.device = torch.device("cuda:0")
-        self.enterContext(
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
             get_context().override_server_args(disable_overlap_schedule=True)
         )
         self.num_pages = 8

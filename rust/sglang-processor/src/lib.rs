@@ -7,7 +7,7 @@
 
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod beam_format;
-#[cfg(feature = "render")]
+#[cfg(any(feature = "render", feature = "openai"))]
 mod chat_protocol;
 #[cfg(all(feature = "render", feature = "openai"))]
 mod deepseek_output;
@@ -24,6 +24,9 @@ mod parser;
 #[cfg(any(feature = "parser", feature = "openai", feature = "render"))]
 #[cfg_attr(not(any(feature = "parser", feature = "openai")), allow(dead_code))]
 mod py;
+#[cfg(any(feature = "render", feature = "openai"))]
+#[path = "render/reasoning.rs"]
+mod reasoning;
 #[cfg(feature = "render")]
 mod render;
 #[cfg(any(feature = "parser", feature = "openai"))]
@@ -33,6 +36,10 @@ mod tokenizer;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod tool_call;
 
+#[cfg(any(feature = "render", feature = "openai"))]
+pub use chat_protocol::{MEDIA_PART_TYPES, has_media_parts, is_media_part_type};
+#[cfg(feature = "render")]
+pub use chat_protocol::{normalize_tokenize_chat_options, parse_chat_input_ids, pydantic_bool};
 #[cfg(all(feature = "render", feature = "openai"))]
 pub use deepseek_output::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutput, DeepSeekOutputOptions, DeepSeekOutputParser,
@@ -52,15 +59,19 @@ pub use parser::{
     dynamo_tool_choice, dynamo_tool_parser_name, is_gemma4_reasoning_parser, parse_tool_calls,
     split_reasoning, tool_call_stream, tool_constraint,
 };
+#[cfg(all(feature = "render", feature = "tokenizer"))]
+pub use render::kimi_k3_chunks;
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, MediaKind,
-    MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, TemplateArgs, TemplateError,
-    ThinkingTemplates, continues_final_message, extract_images, extract_videos,
-    load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, ChatForwardingScope, ChatPrepareOptions,
+    DeepSeekTokenizer, EncodedPrompt, MediaKind, MediaPlaceholders, MediaPrompt, MediaRef,
+    OneOrMany, PreparedChat, TemplateArgs, TemplateError, ThinkingTemplates, ValidatedChat,
+    ValidatedTokenizeChat, continues_final_message, extract_images, extract_videos,
+    has_image_parts, load_chat_formatter, requested_effort, requested_thinking,
+    select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::{ReasoningOptions, continuation_in_reasoning};
+pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]

@@ -65,11 +65,17 @@ print(response.json())
 The server reads the checkpoint's `decision.json` and `decision_template.jinja`
 for answer labels, prompt formatting, calibration temperatures and request
 limits. Options retain their input order. Both endpoints reject unknown request fields
-for this checkpoint. The BF16 checkpoint allows up to
-512 questions per request, 2–501 options or score levels per question, and
-131,072 input tokens per question. The server's context, prefill budget and
-available KV capacity can impose a smaller limit. Longer inputs are rejected
-without truncation or compaction.
+for this checkpoint. The BF16 and NVFP4 checkpoints support
+up to 512 questions per request and 2–256 options or score levels per question.
+Each model read can contain up to 131,072 input tokens. The server's context,
+prefill budget and available KV capacity can impose a smaller limit. Longer
+inputs are rejected without truncation or compaction.
+
+With `state_sees_no_questions`, keep the total across all questions in a
+request at or below 1,024 candidates to stay within the checkpoint's per-read
+budget. SGLang splits packed reads by token count and does not check the
+combined candidate count. For example, send five questions with 256 options
+each as two requests, one with four questions and one with the fifth.
 
 For Nemotron Decision, `config.json` supplies `state_end_token_id` for the prompt
 separator and `decision_attention_layout` for the default layout. Requests on

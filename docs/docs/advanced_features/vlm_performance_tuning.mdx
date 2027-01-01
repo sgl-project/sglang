@@ -16,7 +16,7 @@ Request (text + media)
   ▼
 [Layer 1: Preprocess Cache]  Tokenizer process (CPU RAM, keyed by raw media sha256)
   │  hit  ─▶ skip decode + resize/patchify + scheduler BLAKE3 hashing
-  │  miss ─▶ decode + preprocess + hash; admit on reuse (default)
+  │  miss ─▶ decode + preprocess (identity derived from artifact key, no tensor re-hash); admit on reuse (default)
   ▼
 Feature Transport (/dev/shm for CPU transport, or GPU pool for cuda_ipc / cuda_vmm)
   │

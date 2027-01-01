@@ -249,6 +249,7 @@ class LayerwiseOffloadManager:
         pin_budget: HostPinBudget | None = None,
         pin_component_name: str = "layerwise offload",
         pin_during_initialization: bool = True,
+        prefer_mapped: bool = False,
     ) -> None:
         self.model = model
         self.layers_attr_str = layers_attr_str
@@ -265,6 +266,7 @@ class LayerwiseOffloadManager:
         self._pin_budget = pin_budget if pin_budget is not None else HostPinBudget()
         self._pin_component_name = pin_component_name
         self._pin_during_initialization = pin_during_initialization
+        self._prefer_mapped = prefer_mapped
         self._layer_hosting: Dict[int, str] = {}
         # an explicit MPS zero avoids staging the next layer alongside the
         # active one; MPS has no transfer overlap to recover from that cost
@@ -412,7 +414,10 @@ class LayerwiseOffloadManager:
 
     def _managed_parameter_bytes(self) -> int:
         total_bytes = 0
+        parameter_filter = getattr(self.model, "layerwise_parameter_filter", None)
         for name, tensor in self.model.named_parameters():
+            if parameter_filter is not None and not parameter_filter(name):
+                continue
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
@@ -560,6 +565,8 @@ class LayerwiseOffloadManager:
         device with no host copy, so there is nothing here to host.
         """
         totals, mapped = self._layer_byte_totals(layer_groups)
+        if self._prefer_mapped:
+            return mapped_weights._shared_pool_hosting(totals, mapped), 0
         if host_copies_are_redundant():
             hosting = mapped_weights._shared_pool_hosting(totals, mapped)
             logger.info(
@@ -660,7 +667,10 @@ class LayerwiseOffloadManager:
         # 1. collect and group layer parameters by dtype. Keep buffers resident:
         # shared buffers such as RoPE caches may be referenced by many layers.
         layer_groups: Dict[int, Dict[torch.dtype, List[Tuple[str, torch.Tensor]]]] = {}
+        parameter_filter = getattr(self.model, "layerwise_parameter_filter", None)
         for name, tensor in self.model.named_parameters():
+            if parameter_filter is not None and not parameter_filter(name):
+                continue
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue

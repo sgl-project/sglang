@@ -242,6 +242,19 @@ register_op(
     spec.HIP_ONLY,
     module="dspark_ring_window_hip",
 )
+# gfx950 DeepSeek-V4 attention block (srt/layers/attention/dsv4/hip_attn_block.py).
+register_op(
+    "attention.dsv4_fused_qkv_a_reduce_q_norm_quant",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.q_front_fused_hip:fused_qkv_a_reduce_q_norm_quant",
+)
+register_op(
+    "attention.dsv4_compress_forward_bf16in",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -257,6 +270,15 @@ register_op(
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM90_ONLY,
     module="dsv4.cute_sparse_mla_h16",
+)
+# Only Qwen4-35B-A3B's QSA prefill on SM90 (16 q / 2 KV heads, d 256, bf16 KV, 2051
+# positions per row); sparse_attn's Triton kernels serve every other configuration
+# (gate: srt qsa/sm90_prefill).
+register_op(
+    "attention.qsa_tile_union_prefill_sm90",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_ONLY,
+    module="qsa_prefill.tile_union_sm90",
 )
 for _mod, _fn in (
     ("minicpm_sala.get_block_table", "get_block_table"),
@@ -619,6 +641,18 @@ for _mod, _fn in (
     ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _mod, _fn
+
+for _mod, _fn in (
+    ("verify_prepare", "prepare_verify_members"),
+    ("verify_commit", "commit_verify_pending_cuda"),
+):
+    register_op(
+        f"attention.ling_csa_{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.attention.ling.csa_{_mod}:{_fn}",
+    )
 del _mod, _fn
 
 register_op("attention.ssmax_scale_q", KernelBackend.TRITON, module="ssmax")

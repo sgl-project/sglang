@@ -55,7 +55,7 @@ from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
 
 _GREEDY_VARIANT = "greedy"
 
@@ -118,18 +118,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
     def __init__(
         self,
-        eagle_worker: EagleDraftWorker,
+        eagle_worker: EAGLEWorkerV2,
         *,
         draft_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
     ):
         # Parse args
         self.eagle_worker = eagle_worker
-        if not hasattr(eagle_worker, "model_runner"):
-            # V2: EagleDraftWorker
-            self.model_runner = model_runner = eagle_worker.draft_runner
-        else:
-            self.model_runner = model_runner = eagle_worker.model_runner
+        self.model_runner = model_runner = eagle_worker.draft_runner
 
         # Fields the parent's capture() reads:
         self.device = model_runner.device
@@ -698,7 +694,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 else:
                     buf.zero_()
             if buffers.draft_probs is not None:
-                buffers.draft_probs.zero_()
+                if spec_info.draft_probs is not None:
+                    buffers.draft_probs[raw_bs:bs].zero_()
+                else:
+                    buffers.draft_probs[:bs].zero_()
             if buffers.dsa_seed_topk is not None:
                 buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()

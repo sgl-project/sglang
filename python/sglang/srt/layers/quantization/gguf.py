@@ -713,6 +713,9 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         quant_config: The GGUF quantization config.
     """
 
+    # GGUF applies the routing weights during the final expert reduction.
+    fuse_routed_scaling_factor_in_topk = True
+
     def __init__(self, quant_config: GGUFConfig):
         self.quant_config = quant_config
         self._run_experts = fused_moe_gguf

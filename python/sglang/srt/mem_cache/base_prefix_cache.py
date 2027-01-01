@@ -923,6 +923,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
 
+    def pop_prefetch_rejected_tokens(self, handle: CacheRequestHandle) -> int:
+        """Pop HBM-rejected prefetch tokens, 0 when the cache never tracks them."""
+        return 0
+
     def staged_storage_prefix_end(self, handle: CacheRequestHandle) -> int:
         """Absolute end of a completed storage prefetch held outside the tree
         until admission, or 0 when nothing is staged."""

@@ -41,6 +41,27 @@ def test_rejects_kv_heads_that_do_not_divide_the_query_heads():
         _build(32, 5)
 
 
+@pytest.mark.skipif(
+    not (torch.version.hip and torch.cuda.is_available()), reason="needs a ROCm GPU"
+)
+def test_fp8_gqa_fallback_skips_quantization():
+    """GQA must produce the same BF16 output without advancing the FP8 quantizer."""
+    impl = _build(4, 2)
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    q, k, v = (
+        torch.randn(1, 256, heads, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
+        for heads in (4, 2, 2)
+    )
+    with patch.object(backend, "_use_fp8_attn", False):
+        expected = impl.forward(q, k, v)
+    generation = backend._quant_gen.get(q.device)
+    with patch.object(backend, "_use_fp8_attn", True):
+        out = impl.forward(q, k, v)
+    assert torch.equal(out, expected)
+    assert backend._quant_gen.get(q.device) == generation
+
+
 @pytest.mark.parametrize("racy", [True, False])
 def test_mha_v4_needs_the_aiter_race_fix(racy):
     """ROCm/aiter#6841 fixed the BF16 kernel's races and dropped ``sparse`` here."""
@@ -198,6 +219,35 @@ def test_tail_geometry_with_non_power_of_two_head_dim_runs_one_launch():
     )
     single = backend._flash(q[None], k[None], v[None], head_dim**-0.5)[0]
     assert torch.equal(out, single)
+
+
+def test_forward_into_respects_custom_scale():
+    """The gfx1250 path must write attention at the requested scale into the caller's buffer."""
+    scale = 0.125
+    impl = _impl_cls()(num_heads=1, head_size=HEAD_SIZE, softmax_scale=scale)
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    def flydsl(q, k, v, *, softmax_scale=None, out=None, **kwargs):
+        result = torch.nn.functional.scaled_dot_product_attention(
+            *(x.transpose(1, 2).float() for x in (q, k, v)), scale=softmax_scale
+        ).transpose(1, 2)
+        return result if out is None else out.copy_(result)
+
+    # Logits [0, 8 * scale] and values [0, 1] give sigmoid(8 * scale).
+    q = torch.ones(1, 2, 1, HEAD_SIZE, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    k[:, 1, :, 0] = 8
+    v = torch.zeros_like(q)
+    v[:, 1] = 1
+    out = torch.full_like(q, torch.nan)
+    with (
+        patch.object(backend, "USE_AITER_GFX1250", True),
+        patch.object(backend, "_use_fp8_attn", False),
+        patch.object(backend, "flydsl_flash_attn_batch_fwd", flydsl, create=True),
+    ):
+        assert impl.forward_into(q, k, v, out)
+    expected = torch.sigmoid(torch.tensor(8 * scale)).to(out.dtype)
+    torch.testing.assert_close(out, expected.expand_as(out))
 
 
 class TestBF16AttentionUnderCompile(unittest.TestCase):

@@ -121,3 +121,52 @@ class Magi2RefinerArchConfig(DiTArchConfig):
 @dataclass
 class Magi2RefinerConfig(DiTConfig):
     arch_config: Magi2RefinerArchConfig = field(default_factory=Magi2RefinerArchConfig)
+
+
+@dataclass
+class Magi2BaseArchConfig(DiTArchConfig):
+    """Single-stage MAGI-2. The expert input is wider than the residual branch."""
+
+    num_layers: int = 40
+    hidden_size: int = 6144
+    num_attention_heads: int = 64
+    num_query_groups: int = 8
+    head_dim: int = 128
+    num_channels_latents: int = 48
+    audio_in_channels: int = 64
+    text_in_channels: int = 5120
+    time_channel_dim: int = MAGI2_TIME_CHANNEL_DIM
+    num_stream: int = 4
+    mm_layers: tuple[int, ...] = (0, 1, 38, 39)
+    moe_layers: tuple[int, ...] = tuple(range(2, 38))
+    dense_intermediate_size: int = 16384
+    split_merge_intermediate_size: int = 8192
+    moe_num_heads: int = 16
+    moe_num_experts: int = 256
+    moe_top_k: int = 8
+    moe_route_scale: float = 5.16
+    moe_expert_intermediate_size: int = 2048
+    moe_shared_expert_intermediate_size: int = 2048
+    moe_modality_expert_intermediate_size: int = 2048
+
+    @property
+    def rope_bands(self) -> int:
+        # The four axes use hidden / Q heads (96), not the projected head dim (128).
+        return self.hidden_size // self.num_attention_heads // 8
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.num_attention_heads % self.num_query_groups:
+            raise ValueError("MAGI-2 Q heads must be divisible by KV heads")
+        if not 0 < self.rope_bands * 8 <= self.head_dim:
+            raise ValueError("MAGI-2 four-axis RoPE must fit in the attention head")
+        if not 0 < self.moe_top_k <= self.moe_num_experts:
+            raise ValueError("Invalid MAGI-2 top-k")
+        if self.split_merge_intermediate_size % self.moe_num_heads:
+            raise ValueError("MAGI-2 split width must be divisible by MoE heads")
+
+
+@dataclass
+class Magi2BaseConfig(DiTConfig):
+    arch_config: Magi2BaseArchConfig = field(default_factory=Magi2BaseArchConfig)
+    torch_compile_mode: str = "default"

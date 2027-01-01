@@ -8,6 +8,78 @@ from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import get_context, get_parallel, get_server_args
 
 
+class _MockModelRunner(MagicMock):
+    _draft_attn_tp_size_override = None
+
+    @property
+    def draft_attn_tp_size(self) -> int:
+        if self._draft_attn_tp_size_override is not None:
+            return self._draft_attn_tp_size_override
+        return get_parallel().attn_tp_size
+
+    @draft_attn_tp_size.setter
+    def draft_attn_tp_size(self, value: int) -> None:
+        self._draft_attn_tp_size_override = value
+
+
+def make_draft_runner(
+    target_runner,
+    *,
+    num_layers=1,
+    swa_num_layers=0,
+    model_config=None,
+    kv_cache_dtype=None,
+    kv_cache_dtype_str=None,
+    use_mla_backend=None,
+    spec_algorithm=None,
+):
+    """Build a stub live draft ModelRunner for pool configurator tests."""
+    draft_mc = model_config if model_config is not None else target_runner.model_config
+    draft_use_mla = (
+        use_mla_backend
+        if use_mla_backend is not None
+        else getattr(draft_mc, "attention_arch", None) == AttentionArch.MLA
+    )
+    draft_is_hybrid_swa = swa_num_layers > 0 or bool(
+        getattr(draft_mc, "is_hybrid_swa", False)
+    )
+    if swa_num_layers > 0:
+        swa_ids = list(range(swa_num_layers))
+        full_ids = list(range(swa_num_layers, num_layers))
+    elif draft_is_hybrid_swa:
+        swa_ids = []
+        full_ids = list(range(num_layers))
+    else:
+        swa_ids = None
+        full_ids = None
+    if spec_algorithm is None:
+        spec_algorithm = target_runner.spec_algorithm
+    return SimpleNamespace(
+        model_config=draft_mc,
+        kv_cache_dtype=(
+            target_runner.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
+        ),
+        kv_cache_dtype_str=(
+            getattr(target_runner, "kv_cache_dtype_str", "auto")
+            if kv_cache_dtype_str is None
+            else kv_cache_dtype_str
+        ),
+        use_mla_backend=draft_use_mla,
+        is_hybrid_swa=draft_is_hybrid_swa,
+        sliding_window_size=None,
+        draft_attention_backend=None,
+        spec_algorithm=spec_algorithm,
+        layer_info=SimpleNamespace(
+            start_layer=0,
+            end_layer=num_layers,
+            num_effective_layers=num_layers,
+            swa_attention_layer_ids=swa_ids,
+            full_attention_layer_ids=full_ids,
+            draft_owns_its_depth=False,
+        ),
+    )
+
+
 @contextlib.contextmanager
 def mock_cpu_env(kv_size=2, tp_size=1, swa_eviction_interval=4):
     """Mock GPU-dependent state; swa_eviction_interval is kept small so the
@@ -76,14 +148,14 @@ def make_model_runner(
     swa_qk_rope_head_dim=32,
 ):
     """Create a mock ModelRunner with the fields configurators need."""
-    mr = MagicMock()
+    mr = _MockModelRunner()
 
     mr.use_mla_backend = use_mla_backend
     mr.modelslim_cache_layout = None
     mr.is_draft_worker = False
     mr.sparse_kv_budget_plan = None
-    mr.dflash_draft_cell_size_per_token = None
-    mr.dflash_draft_loc_space_scale = 1
+    mr.draft_runners = ()
+    mr.kv_cache_dtype_str = "auto"
     mr.num_effective_layers = num_layers
     mr.start_layer = 0
     mr.end_layer = num_layers
@@ -103,6 +175,7 @@ def make_model_runner(
     mc.swa_qk_rope_head_dim = swa_qk_rope_head_dim
     mc.attention_arch = AttentionArch.MLA if use_mla_backend else AttentionArch.MHA
     mc.is_hybrid_swa = is_hybrid_swa
+    mc.is_compressed_kv_arch = False
     mc.full_attention_layer_ids = (
         full_attention_layer_ids
         if full_attention_layer_ids is not None
@@ -173,12 +246,6 @@ def make_model_runner(
     mr.attn_dp_size = 1
     mr.pp_size = 1
     mr.pp_group = SimpleNamespace(rank_in_group=0)
-    mr.spec_aux_config = SimpleNamespace(
-        eagle_draft_num_layers=None,
-        eagle_draft_swa_num_layers=None,
-        dflash_draft_num_layers=None,
-        draft_model_config=None,
-    )
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
     mr.fused_entry_bytes.return_value = None

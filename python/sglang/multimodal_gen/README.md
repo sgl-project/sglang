@@ -84,6 +84,60 @@ sglang generate --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
     --save-output
 ```
 
+### MAGI-2 single-stage audio-video generation
+
+Assemble [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) and its
+codecs into a local directory with `base`, `text_encoder`, `turbo_vae` and
+`ear_vae` subdirectories. First-frame and visual reference inputs also require
+`vae/Wan2.2_VAE.pth`. On a Linux host with four B300 GPUs, FlashAttention 4,
+FFmpeg and enough host RAM for a full CPU copy of the sharded transformer
+(about 1 TiB across ranks plus loading overhead), start with a two-second clip.
+
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 4 --ulysses-degree 4 --attention-backend fa \
+  --dit-layerwise-offload --dit-layerwise-resident-layers 34 \
+  --dit-layerwise-residency-lifetime permanent --use-fsdp-inference false \
+  --warmup-mode off --quality exact --seed 42 --num-inference-steps 16 \
+  --width 1280 --height 720 --num-frames 50 --fps 25 --save-output \
+  --prompt "A waterfall in a forest."
+```
+
+The pipeline streams Qwen3.5 on rank zero and uses the same four ranks for
+Ulysses and expert parallelism. Keeping 34 of 40 transformer blocks resident
+leaves room for media encoding and Turbo video decoding. Output includes stereo audio at 44.1 kHz.
+Use a single prompt and a frame count of the form `4n + 2` at 25 fps, counting
+the repeated last frame. Longer clips require additional activation memory.
+Classifier-free guidance is disabled.
+
+The command above generates both video and audio from text (T2VA). For I2VA,
+add `--image-path first.png`. MAGI-2 center-crops this image to the output
+aspect ratio and keeps the first video latent clean throughout denoising.
+
+To condition on reference media, add `--reference-groups` and replace the
+prompt in the example with one that identifies the slots. For example, pass
+these two arguments together.
+
+```bash
+--reference-groups '[{"image_path":"scene.png"},{"video_path":"motion.mp4","audio_path":"motion.mp4"},{"audio_path":"rain.wav"}]' \
+--prompt "Recreate the scene in ref_1 with the motion of ref_2 and the sound of ref_3."
+```
+
+- Slots follow input order starting at `ref_1`. A picture in a group guides
+  appearance without fixing the first frame. You can also pass a separate
+  `--image-path` with the groups.
+- A video alone supplies visual motion. Add `audio_path` to its group for
+  synchronized sound. Use the same file for its own soundtrack or a different
+  file to pair a separate track. An audio-only group occupies its own slot.
+- Supply local paths readable by the worker. The Python sampling parameter
+  `reference_groups` accepts the list directly or its JSON string. The same
+  field is accepted in a video request.
+- The input limits are 50 images, 10 videos and 10 standalone audio clips.
+  Videos and standalone audio clips run 2–30 seconds each, up to 60 seconds
+  total per kind. Memory usage grows with the combined reference and output
+  sequence. The input limits do not guarantee a fit on four GPUs.
+
 ### Component residency
 
 Use `--component-residency COMPONENT=MODE` to choose one runtime mode for each

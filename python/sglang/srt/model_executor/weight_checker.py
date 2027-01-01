@@ -16,6 +16,10 @@ from sglang.srt.model_executor.weight_checker_comparator import (
     compare_weights,
     select_comparable_weight,
 )
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    NCCL_PARAM_NAMES_DIGEST_KEY,
+    compute_nccl_param_names_digest,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
@@ -67,6 +71,8 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "expert_mask_gpu",
     # MRotaryEmbedding's int64 rotary-lane -> position-axis map
     "axis_map",
+    # f32 sigmoid of every BF16 value, for moe.w4a16_experts_gfx942
+    "w4a16_sigmoid_table",
 )
 
 
@@ -125,6 +131,7 @@ class WeightChecker:
         )
         self._snapshot_tensors = None
         self._snapshot_arena = None
+        self._nccl_digest_cache: Optional[tuple[int, str]] = None
 
     def handle(
         self,
@@ -151,6 +158,8 @@ class WeightChecker:
             return self._compute_checksum(skip_tensor_list, role=role)
         elif action == "raw_checksum":
             return self._compute_raw_checksum(names, role=role)
+        elif action == NCCL_PARAM_NAMES_DIGEST_KEY:
+            return self._compute_nccl_param_names_digest(role=role)
         else:
             raise Exception(f"Unsupported {action=}")
 
@@ -264,6 +273,22 @@ class WeightChecker:
             parallelism_info=self._parallelism_info(role=role),
         )
         return info.model_dump()
+
+    def _compute_nccl_param_names_digest(self, *, role: str) -> Dict:
+        model = self._get_model()
+        if not isinstance(model, torch.nn.Module):
+            raise RuntimeError(
+                f"Model on {role} runner does not support NCCL parameter digest."
+            )
+        if self._nccl_digest_cache is None or self._nccl_digest_cache[0] != id(model):
+            digest = compute_nccl_param_names_digest(model)
+            self._nccl_digest_cache = (id(model), digest)
+        checksums = {NCCL_PARAM_NAMES_DIGEST_KEY: self._nccl_digest_cache[1]}
+        return ChecksumInfo(
+            checksums=checksums,
+            per_gpu_checksum=overall_checksum(checksums),
+            parallelism_info=self._parallelism_info(role=role),
+        ).model_dump()
 
     def _parallelism_info(self, *, role: str) -> ParallelismInfo:
         # Read the current WORLD rank because elastic scale-up can change it.

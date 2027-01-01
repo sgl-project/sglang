@@ -357,7 +357,7 @@ def try_get_optimal_moe_config(
             max_block_m = down_config["BLOCK_SIZE_M"]
     else:
         # First try to load optimal config from the file
-        E, _, N = w2_shape
+        E, hidden, N = w2_shape
         block_n = block_shape[0] if block_shape else 0
         block_k = block_shape[1] if block_shape else 0
         configs = get_moe_configs(
@@ -370,7 +370,15 @@ def try_get_optimal_moe_config(
             down_moe=False,
         )
 
-        if configs:
+        # The table key omits hidden size. Both swapped tiles assume 4096.
+        incompatible = (
+            E == 513
+            and N == 320
+            and hidden != 4096
+            and configs is not None
+            and any("SWAP_AB" in tile for tile in configs.values())
+        )
+        if configs and not incompatible:
             # If an optimal configuration map has been found, look up the
             # optimal config
             config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
@@ -379,7 +387,7 @@ def try_get_optimal_moe_config(
             config = get_default_config(
                 M, E, N, w1_shape[2], top_k, dtype, is_marlin, block_shape
             )
-        if return_down_config:
+        if return_down_config and not incompatible:
             down_configs = get_moe_configs(
                 E,
                 N,

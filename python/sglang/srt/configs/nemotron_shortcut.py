@@ -30,6 +30,7 @@ from typing import Optional
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.linear_attn_model_registry import (
     LinearAttnModelSpec,
     register_linear_attn_model,
@@ -232,4 +233,9 @@ register_linear_attn_model(
         support_mamba_cache=True,
         support_mamba_cache_extra_buffer=True,
     )
+)
+
+# Deep-copy: the target's ModelConfig may share this hf_config object.
+register_draft_model_arch(
+    "Nemotron4ForConditionalGeneration", MTP_ARCH, deepcopy_config=True
 )

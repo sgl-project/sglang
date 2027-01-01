@@ -574,7 +574,7 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
   }
 
   const quickStartBody = src.slice(quickStart.index + quickStart[0].length, capabilityHeading.index);
-  if (!quickStartBody.includes("<Deployment config={config} />")) {
+  if (!/<Deployment\s+config=\{config\}(?:\s|\/)/.test(quickStartBody)) {
     fail(where, "Quick start must render the command builder before model capabilities");
   }
   if (!quickStartBody.includes("(/docs/sglang-diffusion/installation)")) {

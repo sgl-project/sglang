@@ -153,7 +153,8 @@ def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
 
 _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
-# it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
+# it measured faster than triton_kernels at every row count timed, from 1 to 64:
+# MiniMax-M3.1 at TP4 on MI300X, at TP2 and TP8 on MI325X.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
 # With the weights in AITER's layout, its grouped GEMMs take over above this many rows.
 _W4A16_EXPERTS_GFX942_PRESHUFFLED_MAX_ROWS = 32
@@ -294,6 +295,17 @@ def _clamped_swiglu_oai(
     gate = gate_up[..., :intermediate_size].clamp(max=limit)
     up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def _clamped_silu_and_mul(
+    gate_up: torch.Tensor, intermediate_size: int, limit: float
+) -> torch.Tensor:
+    """silu(gate) * up over split gate/up halves, both clamped before the SiLU:
+    the swiglu_limit activation of GLM-5.3-Flash."""
+    gate_up = gate_up.view(-1, 2 * intermediate_size)
+    gate = gate_up[..., :intermediate_size].clamp(max=limit)
+    up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
+    return torch.nn.functional.silu(gate) * up
 
 
 def _swizzle_mxfp4(quant_tensor, scale, num_warps):
@@ -1478,17 +1490,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 "Disable --moe-a2a-backend for this path."
             )
         # Resolve the activation once, here, so the eager forward does no per-call
-        # work. The clamped SwiGLU-OAI (up + 1) bias is correct only for the
-        # OpenAI variant, which sets gemm1_alpha; a clamp configured without an
-        # alpha is a different mode and is not supported (it would wrongly apply
-        # the +1 bias, e.g. gate=1, up=0 -> ~0.846 instead of 0).
-        clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
+        # work. With gemm1_alpha a clamp is SwiGLU-OAI. Without it, swiglu_limit
+        # clamps the gate before the SiLU (GLM-5.3-Flash), while gemm1_clamp_limit
+        # alone clamps after it (Ling-3), which this path does not implement.
         alpha = cfg.gemm1_alpha
-        if clamp_limit and alpha is None:
+        if alpha is None and cfg.gemm1_clamp_limit and not cfg.swiglu_limit:
             raise NotImplementedError(
-                "W4A16 clamped MoE supports only the SwiGLU-OAI variant "
-                "(gemm1_alpha set); got a clamp with no alpha."
+                "W4A16 clamped MoE supports gemm1_clamp_limit only with gemm1_alpha "
+                "(SwiGLU-OAI); without it, only swiglu_limit is supported."
             )
+        if alpha is None:
+            clamp_limit = float(cfg.swiglu_limit or 0.0)
+        else:
+            clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
@@ -1531,8 +1545,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows
         )
+        if self._w4a16_experts is not None:
+            self._register_w4a16_tables(layer, sigmoid=self._w4a16_experts.sigmoid)
         # The swizzled copies above own the data now.
         self._drop_loaded_w4a16_weights(layer)
+
+    def _register_w4a16_tables(self, layer: torch.nn.Module, **tables) -> None:
+        # The tables can be allocated in the memory saver's weights region: as
+        # buffers they are restored in place when the weights resume without a backup.
+        for name, table in tables.items():
+            layer.register_buffer(f"w4a16_{name}_table", table, persistent=False)
 
     def _drop_loaded_w4a16_weights(self, layer: torch.nn.Module) -> None:
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
@@ -1556,6 +1578,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if experts is None:
             return False
         grouped.build(experts, self.num_experts, self._w4a16_clamp_limit)
+        self._register_w4a16_tables(layer, sigmoid=experts.sigmoid)
         self._w4a16_experts = experts
         return True
 
@@ -1563,11 +1586,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self, layer: torch.nn.Module, *, w13_rows: str, preshuffle: bool = False
     ):
         cfg = self.moe_runner_config
-        # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
-        # its sums follow the batch's routing, so deterministic inference skips it.
+        # The kernel has only the clamped SwiGLU-OAI and takes top_k routed columns
+        # alone; its sums follow the batch's routing, so deterministic inference
+        # skips it.
         if (
             _arch != "gfx942"
             or not self._w4a16_clamp_limit
+            or self._w4a16_alpha is None
             or cfg.num_fused_shared_experts
             or batch_invariant_or_deterministic()
         ):
@@ -1713,7 +1738,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             gather_indx=gather,
             precision_config=self.w13_precision_config,
         )
-        if self._w4a16_clamp_limit:
+        if self._w4a16_clamp_limit and self._w4a16_alpha is None:
+            act = _clamped_silu_and_mul(
+                gate_up, self.intermediate_size, self._w4a16_clamp_limit
+            ).to(x.dtype)
+        elif self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
                 self.intermediate_size,

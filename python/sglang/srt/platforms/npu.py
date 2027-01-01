@@ -74,6 +74,7 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     capabilities = PlatformCapabilities(
         supports_triton=True,
         graph_capture=True,
+        supports_decode_context_parallel=True,
         supported_speculative_algorithms=frozenset(
             {
                 "EAGLE",

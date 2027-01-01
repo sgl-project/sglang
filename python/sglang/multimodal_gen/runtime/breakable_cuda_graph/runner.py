@@ -34,6 +34,7 @@ import weakref
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, ClassVar
 
+import msgspec
 import torch
 import torch.nn as nn
 
@@ -67,6 +68,10 @@ def in_warmup_forward() -> bool:
     return bool(getattr(forward_batch, "is_warmup", False))
 
 
+def _is_frozen_msgspec_struct(obj: Any) -> bool:
+    return isinstance(obj, msgspec.Struct) and bool(obj.__struct_config__.frozen)
+
+
 def _map_tensors(obj, fn):
     """Rebuild ``obj`` applying ``fn`` to every tensor leaf, recursing into
     list/tuple/dict containers; everything else passes through unchanged."""
@@ -87,6 +92,14 @@ def _map_tensors(obj, fn):
                 for field in fields(obj)
             },
         )
+    if _is_frozen_msgspec_struct(obj):
+        return msgspec.structs.replace(
+            obj,
+            **{
+                name: _map_tensors(getattr(obj, name), fn)
+                for name in obj.__struct_fields__
+            },
+        )
     return obj
 
 
@@ -104,6 +117,9 @@ def _flatten_tensors(obj, out: list):
     elif is_dataclass(obj) and not isinstance(obj, type):
         for field in fields(obj):
             _flatten_tensors(getattr(obj, field.name), out)
+    elif _is_frozen_msgspec_struct(obj):
+        for name in obj.__struct_fields__:
+            _flatten_tensors(getattr(obj, name), out)
 
 
 # not a valid kwarg name, so it cannot collide with a captured input
@@ -137,6 +153,16 @@ def _signature_leaf(obj: Any) -> Any:
             tuple(
                 (field.name, _signature_leaf(getattr(obj, field.name)))
                 for field in fields(obj)
+            ),
+        )
+    if _is_frozen_msgspec_struct(obj):
+        return (
+            "msgspec_struct",
+            type(obj).__module__,
+            type(obj).__qualname__,
+            tuple(
+                (name, _signature_leaf(getattr(obj, name)))
+                for name in obj.__struct_fields__
             ),
         )
     if obj is None or isinstance(obj, (bool, int, float, str)):
@@ -181,7 +207,7 @@ def _signature_summary_leaf(sig: Any, *, depth: int = 0) -> Any:
         if len(items) > 4:
             preview += (("...", len(items) - 4),)
         return (tag, len(items), preview)
-    if tag == "dataclass":
+    if tag in ("dataclass", "msgspec_struct"):
         items = sig[3]
         preview = tuple(
             (name, _signature_summary_leaf(value, depth=depth + 1))

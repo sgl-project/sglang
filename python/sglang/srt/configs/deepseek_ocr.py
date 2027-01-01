@@ -1,7 +1,8 @@
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from PIL import Image, ImageOps
 from torchvision.transforms import InterpolationMode
@@ -116,6 +117,38 @@ class VLChatProcessorOutput(DictOutput):
 
 
 class ImageTransform(VL2ImageTransform):
+    def as_uint8(self, img) -> Optional[torch.Tensor]:
+        """Raw CHW uint8 pixels, or None when only the float transform applies.
+
+        Shipping these instead of the transformed floats is exact: the model maps
+        them through `uint8_lut`, built by this very transform, so it recovers the
+        same float values bit for bit at a quarter of the transfer size.
+        """
+        if not self.normalize:
+            return None
+        if isinstance(img, Image.Image):
+            if img.mode != "RGB":
+                return None
+            arr = np.asarray(img)
+            if arr.dtype != np.uint8 or arr.ndim != 3:
+                return None
+            return torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous()
+        if (
+            isinstance(img, torch.Tensor)
+            and img.dtype == torch.uint8
+            and img.dim() == 3
+        ):
+            return img.contiguous()
+        return None
+
+    def uint8_lut(self) -> torch.Tensor:
+        """float32 [256]: this transform applied to every uint8 value."""
+        ramp = np.arange(256, dtype=np.uint8).reshape(1, 256, 1).repeat(3, axis=2)
+        out = self(Image.fromarray(ramp))
+        lut = out[:, 0, :]
+        assert torch.equal(lut[0], lut[1]) and torch.equal(lut[0], lut[2])
+        return lut[0].contiguous()
+
     def __call__(self, img):
         if isinstance(img, torch.Tensor):
             x = img
@@ -130,6 +163,25 @@ class ImageTransform(VL2ImageTransform):
             return x
         x = self.transform(img)
         return x
+
+
+def unify_pixel_dtype(image_transform: ImageTransform, *lists):
+    """All-uint8 stays uint8; otherwise expand uint8 entries to the float transform."""
+    tensors = [t for lst in lists for t in lst]
+    if all(t.dtype == torch.uint8 for t in tensors):
+        return lists
+    lut = None
+    out = []
+    for lst in lists:
+        conv = []
+        for t in lst:
+            if t.dtype == torch.uint8:
+                if lut is None:
+                    lut = image_transform.uint8_lut()
+                t = lut[t.long()]
+            conv.append(t)
+        out.append(conv)
+    return tuple(out)
 
 
 def find_closest_aspect_ratio(aspect_ratio, target_ratios, width, height, image_size):
@@ -258,6 +310,14 @@ class DeepseekOCRProcessor(ProcessorMixin):
             mean=image_mean, std=image_std, normalize=normalize
         )
         init_vl2_tokenizer(self, tokenizer, pad_token, image_token)
+        # Ship raw uint8 pixels (see ImageTransform.as_uint8) when the model can
+        # rebuild the transform exactly: it does for the shared (0.5, 0.5, 0.5)
+        # mean/std of both DeepSeek-OCR checkpoints.
+        self.uint8_pixels = (
+            normalize
+            and tuple(image_mean) == (0.5, 0.5, 0.5)
+            and tuple(image_std) == (0.5, 0.5, 0.5)
+        )
         self.add_special_token = add_special_token
         self.sft_format = sft_format
         self.mask_prompt = mask_prompt
@@ -433,6 +493,13 @@ class DeepseekOCRProcessor(ProcessorMixin):
 
         return prepare
 
+    def _transform_pixels(self, img):
+        if self.uint8_pixels:
+            raw = self.image_transform.as_uint8(img)
+            if raw is not None:
+                return raw
+        return self.image_transform(img)
+
     def tokenize_with_images(
         self,
         conversation: str,
@@ -488,14 +555,14 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 (self.base_size, self.base_size),
                 tuple(int(x * 255) for x in self.image_transform.mean),
             )
-            images_list.append(self.image_transform(global_view))
+            images_list.append(self._transform_pixels(global_view))
 
             num_width_tiles, num_height_tiles = crop_ratio
             images_spatial_crop.append([num_width_tiles, num_height_tiles])
 
             if num_width_tiles > 1 or num_height_tiles > 1:
                 for i in range(len(images_crop_raw)):
-                    images_crop_list.append(self.image_transform(images_crop_raw[i]))
+                    images_crop_list.append(self._transform_pixels(images_crop_raw[i]))
 
             """add image tokens"""
             num_queries = math.ceil(
@@ -578,6 +645,12 @@ class DeepseekOCRProcessor(ProcessorMixin):
         target_ids = target_ids[:-1]
         images_seq_mask = images_seq_mask[:-1]
 
+        images_list, images_crop_list = unify_pixel_dtype(
+            self.image_transform, images_list, images_crop_list
+        )
+        placeholder_dtype = (
+            images_list[0].dtype if images_list else torch.get_default_dtype()
+        )
         if len(images_list) == 0:
             pixel_values = torch.zeros((1, 3, self.base_size, self.base_size))
             images_spatial_crop = torch.zeros((1, 1), dtype=torch.long)
@@ -591,7 +664,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 images_crop = torch.stack(images_crop_list, dim=0).unsqueeze(0)
             else:
                 images_crop = torch.zeros(
-                    (1, 3, self.image_size, self.image_size)
+                    (1, 3, self.image_size, self.image_size), dtype=placeholder_dtype
                 ).unsqueeze(0)
 
         input_ids = input_ids.unsqueeze(0)

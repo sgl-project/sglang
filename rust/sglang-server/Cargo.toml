@@ -82,6 +82,7 @@ sha2 = "0.10"
 sglang_mm = { package = "sglang-mm", path = "../sglang-mm", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 tonic = { workspace = true }
+tonic-health = { workspace = true }
 tower = { workspace = true }
 tokio-stream = { workspace = true }
 # Request bodies tagged `x-body-compressed: zstd`

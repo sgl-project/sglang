@@ -830,7 +830,10 @@ fn typed_fields(request: &GenerateRequest, keep: &dyn Fn(&str) -> bool) -> Map<S
     };
     set("rid", request.rid.client_facing().into());
     if keep("text") {
-        let chat = request.chat_prompt.as_ref().map(|chat| chat.text());
+        let chat = request
+            .chat_prompt
+            .as_ref()
+            .map(|chat| chat.prompt.as_str().to_owned() + &chat.continuation);
         set("text", chat.or_else(|| request.text.clone()).into());
     }
     if keep("input_ids") {

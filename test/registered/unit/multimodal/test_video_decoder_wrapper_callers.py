@@ -8,8 +8,11 @@ models raised ``AttributeError``.
 
 import asyncio
 import gc
+import threading
 import unittest
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -138,6 +141,140 @@ class TestQwenVLCpuFallback(CustomTestCase):
             "sglang.srt.multimodal.serving_preprocessing.platforms",
             SimpleNamespace(current_platform=SimpleNamespace(empty_cache=empty_cache)),
         )
+
+    def test_async_cuda_decode_uses_io_worker_and_retries_on_cpu(self):
+        """An indexed CUDA reader must use the GPU-aware I/O pool before CPU retry."""
+        from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+        from sglang.srt.runtime_context import get_resources
+
+        vr = self._make_cuda_vr(device="cuda:1")
+        other = self._make_cuda_vr(device="cpu")
+        other._fps = 4.0
+
+        def decode(indices):
+            self.assertIs(threading.current_thread(), io_worker)
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+        def on_cpu():
+            self.assertIs(threading.current_thread(), cpu_worker)
+            return _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+
+        vr.get_frames_as_tensor = decode
+        vr.on_cpu = on_cpu
+        with (
+            ThreadPoolExecutor(max_workers=1) as io_executor,
+            ThreadPoolExecutor(max_workers=1) as cpu_executor,
+            get_resources().override(cpu_video_executor=cpu_executor),
+        ):
+            io_worker = io_executor.submit(threading.current_thread).result(timeout=3)
+            cpu_worker = cpu_executor.submit(threading.current_thread).result(timeout=3)
+            [(frames, metadata), (_, other_metadata)] = asyncio.run(
+                preprocess_video(
+                    [vr, other],
+                    io_executor,
+                    video_config={"nframes": 4},
+                    retry_on_cpu_after_gpu_oom=True,
+                )
+            )
+
+        self.assertEqual(frames.shape[0], 4)
+        self.assertEqual(metadata["total_num_frames"], 16)
+        self.assertEqual((metadata["fps"], other_metadata["fps"]), (8.0, 4.0))
+
+    def test_async_cpu_retry_keeps_original_sampling(self):
+        """A new FPS or frame count on reopen must not change frames or timestamps."""
+        from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+
+        io_executor = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        for count, fps in ((16, 4.0), (20, 8.0)):
+            with self.subTest(count=count, fps=fps):
+                vr = self._make_cuda_vr()
+                vr.get_frames_as_tensor = Mock(
+                    side_effect=torch.cuda.OutOfMemoryError()
+                )
+                vr.on_cpu = partial(_InMemoryVideo, _frames(count, 28, 56), fps=fps)
+                expected_frames, expected_metadata = self._run(vr, True)
+                [(frames, metadata)] = asyncio.run(
+                    preprocess_video(
+                        [vr],
+                        io_executor,
+                        video_config={},
+                        retry_on_cpu_after_gpu_oom=True,
+                    )
+                )
+
+                self.assertEqual((len(frames), metadata["duration"]), (4, 2.0))
+                self.assertEqual(
+                    (metadata["total_num_frames"], metadata["fps"]), (16, 8.0)
+                )
+                np.testing.assert_array_equal(
+                    metadata["frames_indices"], [0, 5, 10, 15]
+                )
+                np.testing.assert_equal(metadata, expected_metadata)
+                self.assertTrue(torch.equal(frames, expected_frames))
+
+    def test_cancel_cpu_retries_queued_behind_regular_decodes(self):
+        """CUDA failures must wait for CPU capacity and stay cancellable while queued."""
+        from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+        from sglang.srt.runtime_context import get_resources
+
+        release = threading.Event()
+        cpu_started = threading.Barrier(3, timeout=5)
+        queued = threading.Event()
+        retry_started = threading.Event()
+
+        def busy_decode(indices):
+            cpu_started.wait()
+            if not release.wait(5):
+                raise TimeoutError("CPU decode was not released")
+            return torch.from_numpy(_frames(len(indices), 28, 56))
+
+        def on_cpu():
+            retry_started.set()
+            return _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+
+        cpu = [self._make_cuda_vr(device="cpu") for _ in range(2)]
+        for vr in cpu:
+            vr.get_frames_as_tensor = busy_decode
+        cuda = [self._make_cuda_vr() for _ in range(4)]
+        for vr in cuda:
+            vr.get_frames_as_tensor = Mock(side_effect=torch.cuda.OutOfMemoryError())
+            vr.on_cpu = on_cpu
+
+        async def run():
+            executor = get_resources().cpu_video_executor
+            submit = executor.submit
+            retries = []
+
+            def track_retry(*args, **kwargs):
+                future = submit(*args, **kwargs)
+                retries.append(future)
+                if len(retries) == len(cuda):
+                    queued.set()
+                return future
+
+            normal = asyncio.create_task(preprocess_video(cpu, pool, video_config={}))
+            try:
+                await asyncio.to_thread(cpu_started.wait)
+                with patch.object(executor, "submit", track_retry):
+                    fallback = asyncio.create_task(
+                        preprocess_video(
+                            cuda, pool, video_config={}, retry_on_cpu_after_gpu_oom=True
+                        )
+                    )
+                    self.assertTrue(await asyncio.to_thread(queued.wait, 2))
+                self.assertFalse(retry_started.is_set())
+                fallback.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(fallback, 2)
+                self.assertTrue(all(future.cancelled() for future in retries))
+            finally:
+                release.set()
+                await normal
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            asyncio.run(run())
+        self.assertFalse(retry_started.is_set())
 
     def test_decode_error_retries_on_cpu(self):
         """Retry fires for both OOM spellings and the NVDEC creation failure,

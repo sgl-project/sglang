@@ -180,24 +180,24 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def _build_runner(self, backend, graph_output=None):
+    def _build_runner(self, backend, graph_output=None, max_bs=CAPTURE_BS):
         runner = EAGLEDraftCudaGraphRunner.__new__(EAGLEDraftCudaGraphRunner)
         runner.deepep_adapter = SimpleNamespace(replay=lambda: None)
         runner.buffers = SimpleNamespace(
-            seq_lens=torch.empty(CAPTURE_BS, dtype=torch.int32),
-            out_cache_loc=torch.empty(CAPTURE_BS * NUM_STEPS, dtype=torch.int64),
-            positions=torch.empty(CAPTURE_BS, dtype=torch.int64),
+            seq_lens=torch.empty(max_bs, dtype=torch.int32),
+            out_cache_loc=torch.empty(max_bs * NUM_STEPS, dtype=torch.int64),
+            positions=torch.empty(max_bs, dtype=torch.int64),
             rids_int=None,
             bootstrap_room_ids_int=None,
-            topk_p=torch.empty(CAPTURE_BS, 1, dtype=torch.float32),
-            topk_index=torch.empty(CAPTURE_BS, 1, dtype=torch.int64),
+            topk_p=torch.empty(max_bs, 1, dtype=torch.float32),
+            topk_index=torch.empty(max_bs, 1, dtype=torch.int64),
             draft_probs=None,
-            hidden_states=torch.empty(CAPTURE_BS, 2, dtype=torch.float32),
-            req_pool_indices=torch.empty(CAPTURE_BS, dtype=torch.int32),
-            seq_lens_cpu=torch.empty(CAPTURE_BS, dtype=torch.int32),
+            hidden_states=torch.empty(max_bs, 2, dtype=torch.float32),
+            req_pool_indices=torch.empty(max_bs, dtype=torch.int32),
+            seq_lens_cpu=torch.empty(max_bs, dtype=torch.int32),
             dsa_seed_topk=None,
         )
-        runner.capture_bs = [1, CAPTURE_BS]
+        runner.capture_bs = [1, max_bs]
         runner.captured_req_width = 1
         runner.speculative_num_steps = NUM_STEPS
         runner.seq_len_fill_value = SEQ_LEN_FILL_VALUE
@@ -347,6 +347,48 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         # The raw batch shape is restored once replay finishes.
         self.assertEqual(forward_batch.batch_size, len(raw_seq_lens))
         self.assertEqual(forward_batch.seq_lens_sum, sum(raw_seq_lens))
+
+    def test_padded_replay_clears_only_selected_graph_draft_probs_rows(self):
+        # max_bs=8, selected bucket bs=3, raw_bs=2: tail rows [3:8] stay untouched
+        max_bs = 8
+        selected_bs = 3
+        raw_bs = 2
+        vocab = 8
+        sentinel = 9.0
+
+        for mode in ("copied", "none"):
+            with self.subTest(mode=mode):
+                backend = _RecordingDraftBackend()
+                runner = self._build_runner(backend, max_bs=max_bs)
+                runner.capture_bs = [1, selected_bs, max_bs]
+                runner.buffers.draft_probs = torch.full(
+                    (max_bs, vocab), sentinel, dtype=torch.float32
+                )
+
+                forward_batch = self._build_forward_batch([10, 11], 21)
+                if mode == "copied":
+                    forward_batch.spec_info.draft_probs = torch.full(
+                        (raw_bs, vocab), 0.25, dtype=torch.float32
+                    )
+                    expected_prefix = torch.full((raw_bs, vocab), 0.25)
+                else:
+                    forward_batch.spec_info.draft_probs = None
+                    expected_prefix = torch.zeros((raw_bs, vocab))
+
+                runner.execute(forward_batch)
+
+                torch.testing.assert_close(
+                    runner.buffers.draft_probs[:raw_bs], expected_prefix
+                )
+                torch.testing.assert_close(
+                    runner.buffers.draft_probs[raw_bs:selected_bs],
+                    torch.zeros((selected_bs - raw_bs, vocab)),
+                )
+                # rows past the selected graph bucket must not be written
+                torch.testing.assert_close(
+                    runner.buffers.draft_probs[selected_bs:],
+                    torch.full((max_bs - selected_bs, vocab), sentinel),
+                )
 
     def test_execute_leaves_graph_output_ownership_to_caller(self):
         backend = _RecordingDraftBackend()

@@ -747,8 +747,7 @@ def _fwd_kernel(
     extend_end = 0 if SKIP_EXTEND else cur_block_m_end
     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
     # so no tile under this floor holds an unmasked element -- tight for any
-    # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-    # their cross-wave tl.max.
+    # BLOCK_M/BLOCK_N.
     extend_start = 0
     if SLIDING_WINDOW_SIZE > 0:
         extend_start = (
@@ -810,7 +809,13 @@ def _fwd_kernel(
             final_mask &= window_mask
 
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or USE_BLOCK_MASK or SLIDING_WINDOW_SIZE > 0:
+        # In causal SWA every visited tile intersects the visible range
+        # [max(0, first_q - window), last_q]. No tile-wide reduction is needed.
+        if (
+            USE_CUSTOM_MASK
+            or USE_BLOCK_MASK
+            or (SLIDING_WINDOW_SIZE > 0 and not IS_CAUSAL)
+        ):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:
@@ -1397,12 +1402,23 @@ def _fwd_kernel_unified(
     e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
 
     start_k, end_k = 0, cur_seq_kv_len
-    if IS_CAUSAL and SLIDING_WINDOW_SIZE > 0 and not USE_CUSTOM_MASK:
+    BOUNDED_SWA: tl.constexpr = (
+        IS_CAUSAL and SLIDING_WINDOW_SIZE > 0 and not USE_CUSTOM_MASK
+    )
+    if BOUNDED_SWA:
         first_query = cur_block_m * BLOCK_M
         last_query = tl.minimum(first_query + BLOCK_M, cur_seq_q_len)
-        start_k = tl.maximum(0, cur_seq_prefix_len + first_query - SLIDING_WINDOW_SIZE)
-        start_k = start_k // BLOCK_N * BLOCK_N
+        first_key = tl.maximum(
+            0, cur_seq_prefix_len + first_query - SLIDING_WINDOW_SIZE
+        )
+        start_k = first_key // BLOCK_N * BLOCK_N
         end_k = tl.minimum(cur_seq_kv_len, cur_seq_prefix_len + last_query)
+        # Match the signed range of k_abs_pos + SLIDING_WINDOW_SIZE below.
+        if (cur_window_start + end_k).dtype == tl.int32:
+            limit = 2147483647 - (SLIDING_WINDOW_SIZE - 1) - cur_window_start
+            end_k = tl.minimum(end_k, limit)
+        # Rounding down must not turn an empty visible interval into a KV load.
+        end_k = tl.where(first_key < end_k, end_k, 0)
     for start_n in range(start_k, end_k, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         mask_n = (start_n + offs_n) < cur_seq_kv_len
@@ -1464,9 +1480,9 @@ def _fwd_kernel_unified(
                 window_mask &= k_abs_pos <= (q_abs_pos + SLIDING_WINDOW_SIZE)
             final_mask &= window_mask
 
-        # Check if we can skip this tile
+        # For plain causal SWA, every visited tile intersects the visible key interval.
         SKIP_TILE = False
-        if USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0:
+        if not BOUNDED_SWA and (USE_CUSTOM_MASK or SLIDING_WINDOW_SIZE > 0):
             SKIP_TILE = tl.max(tl.max(final_mask.to(tl.int32), axis=1), axis=0) == 0
 
         if not SKIP_TILE:

@@ -23,6 +23,8 @@ export const config = (() => {
     if (s.placement && s.placement !== "auto") return s.placement;
     return NVIDIA_DATACENTER.includes(s.hw) ? "resident" : "offload";
   };
+  const isFp8Verified = (s, placement = resolvedPlacementOf(s)) =>
+    ["b200", "b300"].includes(s.hw) && s.variant === "t2v-14b" && placement === "resident";
   const plan = (s) => {
     const small = !s.variant.endsWith("14b");
     const ascend = ["a2", "a3"].includes(s.hw);
@@ -78,6 +80,14 @@ export const config = (() => {
         } else {
           flags.push("--performance-mode speed");
         }
+        if (s.precision === "fp8") {
+          flags.push("--quantization fp8");
+          if (!isFp8Verified(s, placement)) {
+            warnings.push(
+              "Online FP8 (--quantization fp8) is validated for resident single-node B200/B300 T2V A14B; other combinations run unverified.",
+            );
+          }
+        }
         if (s.variant === "t2v-14b") {
           flags.push("--warmup-resolutions 1280x720");
           if (layout.warmupFrames) flags.push("--warmup-num-frames " + layout.warmupFrames);
@@ -119,10 +129,14 @@ export const config = (() => {
     ring_degree: 1,
     variant: "t2v-14b",
     placement: "auto",
+    precision: "bf16",
     lora: "none",
   };
   const nvidiaVerified = (s) =>
-    s.variant === "t2v-14b" && s.lora === "none" && resolvedPlacementOf(s) === "resident";
+    s.variant === "t2v-14b" &&
+    s.lora === "none" &&
+    resolvedPlacementOf(s) === "resident" &&
+    (s.precision === "bf16" || (s.precision === "fp8" && isFp8Verified(s)));
   const nvidiaRecipes = [
     ...["b200", "b300"].flatMap((hw) => [
       { id: `${hw}-resident-1`, hw, nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, verifiedWhen: nvidiaVerified },
@@ -158,7 +172,6 @@ export const config = (() => {
       { id: "a3", label: "Ascend A3", vram: "2 NPUs / card", vendor: "npu" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {
@@ -193,6 +206,31 @@ export const config = (() => {
             id: "offload",
             label: "Layerwise offload",
             description: "Stream DiT layers from host memory (--dit-layerwise-offload true) for lower VRAM.",
+          },
+        ],
+      },
+      {
+        id: "precision",
+        title: "Precision",
+        scope: "serve",
+        docsHref: "/docs/sglang-diffusion/quantization",
+        default: "bf16",
+        showWhen: (s) => NVIDIA_DATACENTER.includes(s.hw),
+        options: [
+          {
+            id: "bf16",
+            label: "BF16",
+            recommended: true,
+            description: "Reference BF16 weights for both 14B experts and the UMT5 text encoder, with native VAE precision (FP32 for T2V A14B).",
+          },
+          {
+            id: "fp8",
+            label: "Online FP8",
+            soft: (s) => !isFp8Verified(s),
+            softReason:
+              "Validated for resident single-node B200/B300 T2V A14B. Other hardware, variants, and placements accept --quantization fp8 but have not been through a verification round.",
+            description:
+              "Online per-channel FP8 quantization of DiT linear weights with dynamic per-token activations (--quantization fp8); dense attention and UMT5 stay BF16, and the VAE keeps native precision (FP32 for T2V A14B).",
           },
         ],
       },
@@ -290,6 +328,7 @@ export const config = (() => {
         if (p.cfg > 1 || flags.includes("--enable-cfg-parallel")) summary.push("CFG 2");
         if (p.placement === "resident") summary.push("Resident");
         else if (p.placement === "offload") summary.push("Layerwise offload");
+        if (NVIDIA_DATACENTER.includes(s.hw) && s.precision === "fp8") summary.push("Online FP8");
         const warnings = [...(p.warnings || [])];
         if (!verified && errors.length === 0) {
           warnings.push("Documented recipe; this exact server and request combination has not been HTTP-verified.");
@@ -314,6 +353,11 @@ export const config = (() => {
                   : p.placement === "offload"
                     ? "Layerwise offload"
                     : undefined,
+              precision: NVIDIA_DATACENTER.includes(s.hw)
+                ? s.precision === "fp8"
+                  ? "Online FP8"
+                  : "BF16"
+                : undefined,
             },
           },
         };
@@ -343,7 +387,7 @@ export const config = (() => {
           ) +
           "'",
       ].join(" \\\n  "),
-    runModes: (s) => (NVIDIA_DATACENTER.includes(s.hw) ? ["docker", "python"] : ["python"]),
+    runModes: (s) => (["b200", "b300", "h200", "h100"].includes(s.hw) ? ["docker", "python"] : ["python"]),
     dockerImages: {
       b200: "lmsysorg/sglang:v1.0.1",
       b300: "lmsysorg/sglang:v1.0.1",

@@ -775,13 +775,17 @@ MoeScratch alloc_moe_scratch(
     int64_t M,
     int64_t N,
     int64_t K,
+    int64_t E,
     int64_t topk,
     int num_threads,
     int64_t align_elems) {
   constexpr int64_t BLOCK_M = block_size_m();
 
   // M-invariant per-thread scratch first so thread slice addresses stay fixed across dynamic M.
-  const int64_t b_bytes = num_threads * btmp_size_per_thread(quant, N, K);
+  // For quantized MoE prefill (INT4 / MXFP4 W4A8 / FP8 W8A16), expand B_tmp to hold Stage 2 pre-unpacked w2
+  // when within kMaxCachedWorkspaceBytes.
+  int64_t b_bytes = num_threads * btmp_size_per_thread(quant, N, K);
+  b_bytes = std::max(b_bytes, moe_b2_unpacked_bytes(quant, M, N, K, E, topk, num_threads));
   const size_t off_B = b_bytes > 0 ? ws.reserve_bytes(static_cast<size_t>(b_bytes)) : 0;
   const size_t off_A = ws.reserve_bytes(static_cast<size_t>(num_threads * BLOCK_M * K * get_act_elem_size(quant)));
 
@@ -977,7 +981,7 @@ at::Tensor fused_experts_cpu(
 
   cpu::Workspace ws;
   const MoeScratch buf =
-      alloc_moe_scratch(ws, static_cast<CPUQuantMethod>(moe_comp_method), M, N, K, topk, num_threads, align_elems);
+      alloc_moe_scratch(ws, static_cast<CPUQuantMethod>(moe_comp_method), M, N, K, E, topk, num_threads, align_elems);
 
   // Keep sorted_ids/expert_ids/total_cnts/cumsums/offsets contiguous; zeroing below spans total_cnts + cumsums.
   int32_t* __restrict__ sorted_ids = buf.align;

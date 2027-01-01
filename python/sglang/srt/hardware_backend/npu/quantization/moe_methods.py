@@ -941,8 +941,17 @@ class NPUW8A8Int8MoEMethod(_NPUInt8MoEMethod):
         # Process weight
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        if prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data):
-            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        # The stacked weight is dead only when both phases run the fused op;
+        # allgather/alltoallv prefill and low_latency decode consume it.
+        if (
+            prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data)
+            and config is not None
+            and config.prefill == "fused_op"
+            and config.decode == "fused_op"
+        ):
             release_mega_moe_stacked_weight(layer, weight_prefix)
         else:
             weight.data = npu_format_cast(weight.data)
@@ -1409,7 +1418,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         return npu_quant_ops.dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
 
     def process_weights_after_loading(
-        self, layer: torch.nn.Module, weight_prefix: str
+        self, layer: torch.nn.Module, weight_prefix: str, *, use_nz: bool = True
     ) -> None:
         self._validate_weight_prefix(layer, weight_prefix)
 
@@ -1437,7 +1446,8 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # llm/probe_mxfp8_moe_nz.py): +1.4% decode, +3.8% prefill against a 0.2-
         # 0.3% noise floor, bit-identical outputs. Set
         # SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT to fall back to plain ND.
-        weight = npu_format_cast(weight)
+        if use_nz:
+            weight = npu_format_cast(weight)
 
         # Both paths hand the grouped matmul weight [E, K, N] and scale
         # [E, K//64, N, 2] as strided transpose views — DO NOT call

@@ -18,6 +18,8 @@
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
+
 
 # ruff: noqa: E501
 class ExaoneConfig(PretrainedConfig):
@@ -187,3 +189,7 @@ class ExaoneConfig(PretrainedConfig):
             tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
+
+
+for _arch in ("ExaoneMoEForCausalLM", "ExaoneMoeForCausalLM"):
+    register_draft_model_arch(_arch, "ExaoneMoEForCausalLMMTP", single_nextn_layer=True)

@@ -99,6 +99,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_holds_whole_heads,
     draft_kv_ring_is_paged,
+    draft_kv_ring_overhead_bytes,
     draft_kv_ring_rows_per_req_from_config,
 )
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
@@ -134,8 +135,10 @@ from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
 from sglang.srt.speculative.draft_worker_common import (
+    alloc_draft_runner_memory_pool,
     build_block_pos_offsets,
-    build_draft_tp_worker,
+    build_draft_model_runner,
+    collect_cuda_graph_runners,
     make_draft_block_spec_info,
     make_draft_input_v2,
     make_draft_sampler_capture_hook,
@@ -673,8 +676,33 @@ class DFlashWorkerV2(BaseSpecWorker):
     def draft_model_runners(self) -> tuple[ModelRunner, ...]:
         return (self.draft_model_runner,) if self._hosts_draft else ()
 
+    def token_indexed_draft_runners(self) -> tuple[ModelRunner, ...]:
+        if not self._hosts_draft:
+            return ()
+        return tuple(
+            runner
+            for runner in self.draft_model_runners()
+            if not (
+                runner is self.draft_model_runner
+                and get_spec().speculative_dflash_draft_kv_ring
+            )
+        )
+
+    def fixed_kv_overhead_bytes(self, req_to_token_rows: int) -> int:
+        return draft_kv_ring_overhead_bytes(
+            self.draft_model_runner if self._hosts_draft else None,
+            draft_parallel_layout=self.draft_parallel_layout,
+            req_to_token_rows=req_to_token_rows,
+        )
+
     def cuda_graph_runners(self) -> list:
-        runners = super().cuda_graph_runners()
+        # Collect only the DFlash runner here so subclasses (DMTPWorkerV2)
+        # that add extra runners via draft_model_runners() do not double-count.
+        runners = (
+            collect_cuda_graph_runners(self.draft_model_runner)
+            if self._hosts_draft
+            else []
+        )
         if self._aux_graph_runner is not None:
             runners.append(self._aux_graph_runner)
         return runners
@@ -746,32 +774,28 @@ class DFlashWorkerV2(BaseSpecWorker):
         # aux hidden states on the PP proxy and sends the prompt's draft KV.
         self._hosts_draft = get_parallel().pp_group.is_last_rank
         if not self._hosts_draft:
-            self._draft_worker = None
             self.draft_model_runner = None
             self.draft_model = None
             return
         # The earlier stages returned above: the load must join no all-rank collective.
         load_group = get_pp_stage_load_group()
         with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
-            bundle = build_draft_tp_worker(
+            self.draft_model_runner = build_draft_model_runner(
                 server_args=server_args,
                 gpu_id=gpu_id,
                 nccl_port=nccl_port,
                 target_model_config=target_worker.model_runner.model_config,
                 algo_label="DFLASH",
-                random_seed=target_worker.random_seed,
                 load_group=load_group,
             )
-        self._draft_worker = bundle.draft_worker
-        self.draft_model_runner = bundle.draft_model_runner
         self._draft_compact_page_size = self._compact_draft_alignment_for_backend(
             self.page_size,
-            bundle.resolved_attention_backend,
+            self.draft_model_runner.draft_attention_backend,
             target_worker.model_runner.model_config.hf_config.architectures,
         )
         self._draft_sampler = None
         self._xpress_eager_sampler = None
-        self.draft_model = bundle.draft_model
+        self.draft_model = self.draft_model_runner.model
         if hasattr(self.draft_model, "prepare_refinement"):
             from sglang.srt.arg_groups.model_override_base import resolved_view
             from sglang.srt.configs.dspine import validate_dspine_runtime
@@ -983,7 +1007,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
-                bundle.resolved_attention_backend,
+                self.draft_model_runner.draft_attention_backend,
                 self.draft_model.__class__.__name__,
                 self.block_size,
                 self.draft_window_size,
@@ -1291,7 +1315,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         # over the same global KV index space, so radix-cache/prefix-hit KV
         # remains reusable while draft attention sees only the recent window.
         with draft_tp_context(self.draft_parallel_layout):
-            self._draft_worker.alloc_memory_pool(
+            alloc_draft_runner_memory_pool(
+                self.draft_model_runner,
                 memory_pool_config=memory_pool_config,
                 req_to_token_pool=(
                     None if self.use_compact_draft_cache else req_to_token_pool
@@ -1356,7 +1381,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_pp_context(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            self._draft_worker.init_attention_backends()
+            self.draft_model_runner.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._need_mamba_verify_commit = mambaish_config(
@@ -1444,7 +1469,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
                 ):
                     self._install_draft_l2_prefetch()
-            self._draft_worker.init_cuda_graphs(
+            self.draft_model_runner.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:

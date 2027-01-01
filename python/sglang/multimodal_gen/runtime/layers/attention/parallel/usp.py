@@ -703,6 +703,39 @@ def _can_use_packed_qkv_a2a_4d(
     )
 
 
+def _usp_input_all_to_all_gqa(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One destination-major BF16 exchange for a single MAGI-2 sequence."""
+    world = get_ulysses_parallel_world_size()
+    if world <= 1:
+        return q, k, v
+    _, rows, heads, dim = q.shape
+    kv_heads = k.shape[2]
+    if (
+        q.shape[0] != 1
+        or k.shape != v.shape
+        or k.shape[:2] != q.shape[:2]
+        or k.shape[-1] != dim
+        or heads % world
+        or kv_heads % world
+    ):
+        return _usp_input_all_to_all_qkv(q, k, v)
+    hq, hk = heads // world, kv_heads // world
+    packed = _a2a_staging_buffer(
+        "usp_gqa_qkv_src", (world, rows, hq + 2 * hk, dim), q.dtype, q.device
+    )
+    for tensor, shard in zip((q, k, v), packed.split((hq, hk, hk), dim=2)):
+        shard.copy_(tensor.reshape(rows, world, -1, dim).transpose(0, 1))
+    received = _usp_all_to_all_single(packed, role="usp_gqa_qkv_recv")
+    return tuple(
+        tensor.contiguous()
+        for tensor in received.reshape(1, world * rows, -1, dim).split(
+            (hq, hk, hk), dim=2
+        )
+    )
+
+
 def _usp_input_all_to_all_qkv(
     q: torch.Tensor,
     k: torch.Tensor,

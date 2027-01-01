@@ -125,12 +125,13 @@ _SP_PAD_MASK_DISABLED = envs.SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK
 # Backends the head-group pipeline runs against: each computes a head
 # independently, so a head group comes out as those heads do in the full call.
 # Supported backends: FlashAttention (Hopper), cuDNN SDPA (Blackwell),
-# and SubBlock sparse attention.
+# SubBlock sparse attention, and AITER (ROCm, with SGLANG_DIFFUSION_SDMA_A2A=1).
 PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.FA,
     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
     AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
     AttentionBackendEnum.FLASHINFER_CUTE_DSL,
+    AttentionBackendEnum.AITER,
 )
 
 

@@ -14,6 +14,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     fp8_ds_mla_row_width,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_gfx1250_supported
 
 
 @triton.jit
@@ -626,6 +627,7 @@ def set_mla_kv_buffer_fp8_quant_kernel(
     DCP_RANK: tl.constexpr = 0,
     DCP_WORLD_SIZE: tl.constexpr = 1,
     USE_GDC: tl.constexpr = False,
+    SATURATE_INF: tl.constexpr = False,
 ):
     """Fuse BF16/FP16->FP8 cast with paged KV write."""
     pid_loc = tl.program_id(0)
@@ -671,6 +673,11 @@ def set_mla_kv_buffer_fp8_quant_kernel(
             other=0.0,
         )
         src = tl.where(is_nope, src_nope, src_rope)
+
+    if SATURATE_INF:
+        # The compares are false for NaN, which stays NaN.
+        src = tl.where(src > 448.0, 448.0, src)
+        src = tl.where(src < -448.0, -448.0, src)
 
     # Destination pointer is FP8-typed view; tl.store performs downcast.
     tl.store(dst_ptr, src, mask=mask & is_valid)
@@ -721,6 +728,8 @@ def set_mla_kv_buffer_triton_fp8_quant(
         BLOCK=BLOCK,
         DCP_RANK=dcp_rank,
         DCP_WORLD_SIZE=dcp_world_size,
+        # gfx1250's cast saturates finite values to 448 but turns infinities into NaN.
+        SATURATE_INF=is_gfx1250_supported() and fp8_dtype == torch.float8_e4m3fn,
         **pdl_kwargs,
     )
 

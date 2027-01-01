@@ -118,6 +118,8 @@ _PRIMS_TS_SWA_MAX_BATCH_SIZE = 64
 # At 4+ KV heads/rank, FlashInfer auto-splits oversubscribe bs=1 short KV
 # (8.04 vs 7.42 us at kv=2048); keep bs=1 on trtllm-gen.
 _PRIMS_TS_TARGET_MULTI_KV_HEAD_MIN_HEADS = 4
+# TRT-LLM GenMHA decode rejects GQA groups above 128 query heads per KV head.
+_TRTLLM_GEN_MAX_GQA_GROUP = 128
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
 
@@ -454,12 +456,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         # True iff ENCODER_ONLY (bidirectional) layers need the expanded
         # TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*). GenMHA with
-        # FP8/BF16 output folds the verify window into the GQA group instead.
-        self.expand_encoder_only_verify = (
-            self.is_xqa_impl or self.uses_trtllm_gen_native_fp4
-        ) and any(
-            getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
-            for module in model_runner.model.modules()
+        # FP8/BF16 output folds the verify window into the GQA group unless
+        # the folded per-TP-rank Q/KV ratio exceeds GenMHA's 128-head limit.
+        self.expand_encoder_only_verify = self._should_expand_encoder_only_verify(
+            model_runner.model
         )
 
         # SWA hybrid models split the KV cache into full and SWA pools with
@@ -921,6 +921,26 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if self._encoder_only_reads_swa:
             return metadata.swa_page_table
         return metadata.page_table
+
+    def _should_expand_encoder_only_verify(self, model: torch.nn.Module) -> bool:
+        encoder_modules = [
+            module
+            for module in model.modules()
+            if getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
+        ]
+        if not encoder_modules:
+            return False
+        if self.is_xqa_impl or self.uses_trtllm_gen_native_fp4:
+            return True
+
+        # Use the widest adaptive tier and the local head counts from forward_extend.
+        max_verify_window = max_speculative_num_draft_tokens() or 1
+        return any(
+            (module.tp_q_head_num // module.tp_k_head_num) * max_verify_window
+            > _TRTLLM_GEN_MAX_GQA_GROUP
+            for module in encoder_modules
+            if isinstance(module, RadixAttention)
+        )
 
     def _alloc_swa_page_table(
         self, max_bs: int, max_num_pages: int

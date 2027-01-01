@@ -42,21 +42,24 @@ _is_cpu = is_cpu()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 if _is_cuda:
-    from sglang.kernels.ops.quantization import sgl_per_token_quant_fp8
     from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
         per_tensor_quant_fp8 as sgl_per_tensor_quant_fp8,
     )
     from sglang.kernels.ops.quantization.per_token_group_quant import (
         per_token_group_quant,
     )
+    from sglang.kernels.ops.quantization.per_token_quant_fp8 import per_token_quant_fp8
 elif _is_xpu:
-    from sgl_kernel import sgl_per_tensor_quant_fp8, sgl_per_token_quant_fp8
+    from sgl_kernel import sgl_per_tensor_quant_fp8
+    from sgl_kernel import sgl_per_token_quant_fp8 as per_token_quant_fp8
 elif _is_musa:
-    from sgl_kernel import sgl_per_token_quant_fp8
+    import sgl_kernel  # noqa: F401 - load the MUSA operator registrations.
 
     from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
         per_tensor_quant_fp8 as sgl_per_tensor_quant_fp8,
     )
+
+    per_token_quant_fp8 = torch.ops.sgl_kernel._musa_per_token_quant_fp8.default
 else:
     # define default functions
     def sgl_per_tensor_quant_fp8(
@@ -73,7 +76,7 @@ else:
         quantized = (x / output_s.reshape(())).clamp(fp8_min, fp8_max).to(fp8_dtype)
         output_q[: input.shape[0]].copy_(quantized)
 
-    def sgl_per_token_quant_fp8(
+    def per_token_quant_fp8(
         input: torch.Tensor,
         output_q: torch.Tensor,
         output_s: torch.Tensor,
@@ -824,7 +827,7 @@ def sglang_per_token_quant_fp8(
         )
     )
 
-    sgl_per_token_quant_fp8(x, x_q, x_s)
+    per_token_quant_fp8(x, x_q, x_s)
 
     return x_q, x_s
 
@@ -1328,7 +1331,7 @@ else:
                 scale = torch.empty(
                     (shape[0], 1), device=input.device, dtype=torch.float32
                 )
-                sgl_per_token_quant_fp8(input, output, scale)
+                per_token_quant_fp8(input, output, scale)
             else:
                 scale = torch.zeros(1, device=input.device, dtype=torch.float32)
                 sgl_per_tensor_quant_fp8(

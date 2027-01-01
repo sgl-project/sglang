@@ -481,7 +481,7 @@ jobs:
             ${{ inputs.timeout_per_file && format('--timeout-per-file {0}', inputs.timeout_per_file) || '' }} \
             $CONTINUE_ON_ERROR_FLAG
 
-      - name: Run extra pytest
+      - name: "Run test: extra pytest"
         if: inputs.extra_pytest_path != ''
         timeout-minutes: 10
         run: python3 -m pytest -q ${{ inputs.extra_pytest_path }}

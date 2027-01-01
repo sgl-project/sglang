@@ -338,6 +338,7 @@ def _fake_fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    paged_expert_info: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if no_combine:
         return hidden_states.new_empty(
@@ -729,7 +730,13 @@ def fused_marlin_moe(
     elif activation == "silu" and not is_gated:
         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:
-        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
+        x = intermediate_cache1.view(-1, N)
+        if clamp_limit is None:
+            intermediate_cache2 = torch.square(F.relu(x))
+        else:
+            from sglang.kernels.ops.moe.shortcut import fused_clamped_relu2
+
+            intermediate_cache2 = fused_clamped_relu2(x, clamp_limit)
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
