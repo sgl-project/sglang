@@ -40,7 +40,6 @@ def _model_identity():
     if (
         args.load_format == "dummy"
         or args.custom_weight_loader
-        or args.modelopt_quant
         or args.rl_quant_profile
         or model.pointer_head is not None
     ):

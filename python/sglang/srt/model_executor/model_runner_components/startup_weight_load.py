@@ -399,10 +399,6 @@ class StartupWeightLoadManager:
         model_rules = (
             (model_config.dtype not in _SUPPORTED_DTYPES, "FP16 or BF16 only"),
             (model_config.quantization is not None, "quantization is not supported"),
-            (
-                bool(getattr(model_config, "modelopt_quant", False)),
-                "ModelOpt is not supported",
-            ),
             (model_config.is_multimodal, "multimodal models are not supported"),
             (not model_config.is_generation, "generation models only"),
             (

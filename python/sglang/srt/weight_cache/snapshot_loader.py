@@ -627,12 +627,6 @@ class WeightSnapshotLoader(BaseModelLoader):
     ) -> SnapshotSelection:
         spec = self._owner_spec or self._build_spec(model_config, device_config)
         reason = snapshot_support(spec)
-        # ModelOpt requests can share an unquantized checkpoint's spec.
-        if reason is None and (
-            getattr(model_config, "modelopt_quant", None)
-            or getattr(self.load_config.modelopt_config, "quant", None)
-        ):
-            reason = "ModelOpt quantization requires a raw load"
         return SnapshotSelection(spec=spec, raw_only_reason=reason)
 
     def _discover_and_agree(

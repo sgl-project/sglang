@@ -107,7 +107,7 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         self.assertIsNone(resolution_result(args, field))
 
     def test_removed_flags_name_their_replacement(self):
-        """A flag removed in SGLang 1.0 stops the launch with a message naming
+        """A removed flag stops the launch with a message naming
         what to pass instead, not argparse's generic "unrecognized arguments";
         so does its key in a YAML `--config` file and its keyword to `Engine`."""
         # A bare flag, and one that took a value.
@@ -120,7 +120,7 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
                     with self.assertRaises(SystemExit):
                         self.parser.parse_args(["--model", "dummy", *argv])
                 self.assertIn(
-                    f"{flag} was removed in SGLang 1.0; {replacement}.",
+                    f"{flag} was removed; {replacement}.",
                     " ".join(stderr.getvalue().split()),
                 )
 
@@ -134,13 +134,12 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
                 )
             self.assertEqual(
                 str(raised.exception),
-                "--show-time-cost was removed in SGLang 1.0; "
-                f"{REMOVED_FLAGS['--show-time-cost']}.",
+                f"--show-time-cost was removed; {REMOVED_FLAGS['--show-time-cost']}.",
             )
 
         with self.assertRaisesRegex(
             TypeError,
-            "enable_dp_attention was removed in SGLang 1.0; use --attn-dp-size",
+            "enable_dp_attention was removed; use --attn-dp-size",
         ):
             reject_removed_kwargs(ServerArgs, {"enable_dp_attention": True})
         # `disable_cuda_graph` is still a field; only its flag was removed.
@@ -159,7 +158,7 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
                     with self.assertRaises(SystemExit):
                         self.parser.parse_args(["--model", "dummy", flag, value])
                 self.assertIn(
-                    f"{value} was removed in SGLang 1.0; use {replacement}",
+                    f"{value} was removed; use {replacement}",
                     " ".join(stderr.getvalue().split()),
                 )
 

@@ -55,9 +55,7 @@ _SLAB_LOAD_FORMATS = frozenset(
         "fastsafetensors",
         "instanttensor",
         "pt",
-        "npcache",
         "mistral",
-        "layered",
         "runai_streamer",
     }
 )

@@ -138,9 +138,6 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
     sharded_weight_loader,
 )
-from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
-    AttnForwardMethod,
-)
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, MoEGate
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3MultiModalProjector,
@@ -278,13 +275,6 @@ def _uses_modelopt_mxfp8(
 ) -> bool:
     resolver = getattr(quant_config, "_resolve_quant_algo", None)
     return resolver is not None and resolver(prefix) == "MXFP8"
-
-
-def _uses_split_gguf_kv_b(
-    quant_config: Optional[QuantizationConfig],
-) -> bool:
-    """Whether a K3 checkpoint stores MLA K/V as separate GGUF tensors."""
-    return bool(getattr(quant_config, "supports_kimi_k3_split_gguf_kv_b", False))
 
 
 def _qkvg_gate_shard_is_float(
@@ -3061,9 +3051,6 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         sp_moe: bool = False,
         dense_dwdp: Optional[DenseDwdp] = None,
     ) -> None:
-        # ModelSlim can quantize K3 latent projections while still storing
-        # MLA kv_b_proj as one dense tensor; only GGUF expert packs split K/V.
-        split_gguf_kv_b = _uses_split_gguf_kv_b(quant_config)
         self.all_reduce_fusion = all_reduce_fusion
         self.use_output_gate = getattr(config, "mla_use_output_gate", False)
         # The fused Ascend split+RMSNorm path is not numerically equivalent for
@@ -3088,51 +3075,6 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             reduce_results=False,
             alt_stream=alt_stream,
         )
-        if split_gguf_kv_b:
-            del self.fused_qkv_a_proj_with_mqa
-            del self.kv_b_proj
-            self.q_a_proj = ReplicatedLinear(
-                config.hidden_size,
-                config.q_lora_rank,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.q_a_proj",
-            )
-            self.kv_a_proj_with_mqa = ReplicatedLinear(
-                config.hidden_size,
-                config.kv_lora_rank + config.qk_rope_head_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.kv_a_proj_with_mqa",
-            )
-            self.has_fused_proj = False
-
-            from sglang.srt.layers.quantization.gguf import GGUFUninitializedParameter
-
-            for role in ("k", "v"):
-                qweight = GGUFUninitializedParameter(requires_grad=False)
-                set_weight_attrs(
-                    qweight,
-                    {
-                        "is_gguf_weight": True,
-                        "weight_loader": self._split_kv_b_weight_loader,
-                    },
-                )
-                self.register_parameter(f"{role}_b_qweight", qweight)
-                qweight_type = nn.Parameter(
-                    torch.empty(1, dtype=torch.uint8), requires_grad=False
-                )
-                set_weight_attrs(
-                    qweight_type,
-                    {
-                        "is_gguf_weight_type": True,
-                        "weight_type": 0,
-                        "ignore_warning": True,
-                        "weight_loader": self._split_kv_b_weight_loader,
-                    },
-                )
-                self.register_parameter(f"{role}_b_qweight_type", qweight_type)
-            self._kimi_split_gguf_kv_b = True
         # Installed before the output-gate wrap below so the gate multiply is
         # applied to x before the fused GEMM+AR sees it.
         if self.all_reduce_fusion and not _o_proj_takes_output(self.o_proj):
@@ -3243,24 +3185,6 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             if self.indexer is not None:
                 mla_projs.append(("indexer.wq_b", "replicated", self.indexer.wq_b))
             dense_dwdp.mla.register(layer_idx, owner=self, projs=mla_projs)
-
-    @staticmethod
-    def _split_kv_b_weight_loader(param, loaded_weight) -> None:
-        from torch.nn.parameter import UninitializedParameter
-
-        if getattr(param, "is_gguf_weight_type", False):
-            param.weight_type = int(loaded_weight.item())
-            param.data.copy_(loaded_weight.reshape_as(param))
-            return
-        if isinstance(param, UninitializedParameter):
-            param.materialize(tuple(loaded_weight.shape), dtype=loaded_weight.dtype)
-        param.data.copy_(loaded_weight)
-
-    def dispatch_attn_forward_method(self, forward_batch) -> AttnForwardMethod:
-        method = super().dispatch_attn_forward_method(forward_batch)
-        if getattr(self, "_kimi_split_gguf_kv_b", False):
-            return AttnForwardMethod.MLA
-        return method
 
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
@@ -3881,30 +3805,18 @@ class KimiK3LinearModel(nn.Module):
             shard_shared = (
                 _replicates_shared_experts() and (config.num_shared_experts or 0) > 0
             )
-            moe_layers = [
-                layer_id
-                for layer_id in range(num_layers)
-                if _is_moe_layer(config, layer_id)
-            ]
+            moe_layers = [l for l in range(num_layers) if _is_moe_layer(config, l)]
             self.dense_dwdp = DenseDwdp(
                 group_size=dwdp_size,
                 kda_layers=(
                     []
                     if tp_only
-                    else [
-                        layer_id
-                        for layer_id in config.linear_layer_ids
-                        if layer_id < num_layers
-                    ]
+                    else [l for l in config.linear_layer_ids if l < num_layers]
                 ),
                 mla_layers=(
                     []
                     if tp_only
-                    else [
-                        layer_id
-                        for layer_id in config.full_attention_layer_ids
-                        if layer_id < num_layers
-                    ]
+                    else [l for l in config.full_attention_layer_ids if l < num_layers]
                 ),
                 shared_expert_layers=moe_layers if shard_shared else (),
                 latent_layers=(
@@ -4604,13 +4516,6 @@ class KimiK3LinearForCausalLM(nn.Module):
             if isinstance(layer, PPMissingLayer):
                 continue
             self_attn = layer.self_attn
-            if getattr(self_attn, "_kimi_split_gguf_kv_b", False):
-                if int(self_attn.k_b_qweight_type.weight_type) != 2:
-                    raise ValueError("Kimi-K3 MLA K projection must remain GGUF Q4_0")
-                if int(self_attn.v_b_qweight_type.weight_type) != 10:
-                    raise ValueError("Kimi-K3 MLA V projection must remain GGUF Q2_K")
-                self_attn.use_deep_gemm_bmm = False
-                continue
             kv_b_weight = _get_k3_dense_weight(self_attn.kv_b_proj)
             scale_folded_into_weight = False
             if _is_hip and kv_b_weight.dtype in (

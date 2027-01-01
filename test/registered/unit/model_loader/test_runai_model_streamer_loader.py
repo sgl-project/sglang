@@ -149,7 +149,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                 runai_loader.load_model(
                     model_config=cast(
                         ModelConfig,
-                        SimpleNamespace(dtype=torch.float16, modelopt_quant=False),
+                        SimpleNamespace(dtype=torch.float16),
                     ),
                     device_config=DeviceConfig(device_type, gpu_id),
                 )
@@ -160,7 +160,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
         )
         with self.assertRaisesRegex(AssertionError, "got hpu"):
             runai_loader.load_model(
-                model_config=cast(ModelConfig, SimpleNamespace(modelopt_quant=False)),
+                model_config=cast(ModelConfig, SimpleNamespace()),
                 device_config=DeviceConfig("hpu"),
             )
 

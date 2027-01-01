@@ -258,30 +258,14 @@ class TestModelOptCheckpointLoader(_CheckpointCase):
     def test_modelopt_quantization_at_load_is_refused(self):
         """Disk and weight-cache loads both refuse to quantize while loading."""
         plain = self.checkpoint("bf16", dict(_LLAMA))
-        restore = LoadConfig(
-            load_format="auto",
-            modelopt_checkpoint_restore_path=os.path.join(self.root, "restore"),
-        )
-        cases = [
-            # unified flag on an unquantized checkpoint: calibration
-            ("modelopt_fp8", LoadConfig(load_format="auto")),
-            # modelopt_fp4 is converted online unless a workflow is requested
-            ("modelopt_fp4", restore),
-        ]
-        for quantization, disk_config in cases:
-            with self.subTest(quantization=quantization):
-                model_config = ModelConfig(model_path=plain, quantization=quantization)
-                self.assertFalse(model_config._is_already_quantized())
-                with self.assertRaisesRegex(ValueError, "In-loader ModelOpt"):
-                    loader_mod.get_model_loader(
-                        load_config=disk_config, model_config=model_config
-                    )
-                client_config = _engine_load_config("client")
-                client_config.modelopt_config = disk_config.modelopt_config
-                with self.assertRaisesRegex(ValueError, "In-loader ModelOpt"):
-                    loader_mod.get_model_loader(
-                        load_config=client_config, model_config=model_config
-                    )
+        model_config = ModelConfig(model_path=plain, quantization="modelopt_fp8")
+        self.assertFalse(model_config._is_already_quantized())
+        for load_config in (LoadConfig(), _engine_load_config("client")):
+            with (
+                self.subTest(load_format=load_config.load_format),
+                self.assertRaisesRegex(ValueError, "Quantize the model offline"),
+            ):
+                loader_mod.get_model_loader(load_config, model_config)
 
     def test_other_choices_unchanged(self):
         """Online modelopt_fp4 and unquantized checkpoints are not refused."""

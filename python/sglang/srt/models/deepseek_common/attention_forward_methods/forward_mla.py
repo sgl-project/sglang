@@ -340,8 +340,6 @@ class DeepseekMLAForwardMixin:
     ) -> bool:
         if self.needs_unfused_mla_qkv:
             return False
-        if getattr(self, "_kimi_split_gguf_kv_b", False):
-            return False
         if self.dcp_size > 1:
             return False
         # Like the DSA indexer eager region, this fusion is enabled for
@@ -372,8 +370,6 @@ class DeepseekMLAForwardMixin:
         if _ENABLE_DSA_Q8KV8_BORN_FP8_Q or _SGLANG_EXPERIMENTAL_LORA_OPTI:
             return False
         if is_kv_b_lora_active(self):
-            return False
-        if getattr(self, "_kimi_split_gguf_kv_b", False):
             return False
         if self.use_deep_gemm_bmm:
             return False
@@ -869,17 +865,6 @@ class DeepseekMLAForwardMixin:
             q_nope_out = a16w16_bmm(q_nope.transpose(0, 1), self.w_kc_qrep).transpose(
                 0, 1
             )
-        elif getattr(self, "_kimi_split_gguf_kv_b", False):
-            from sglang.srt.layers.quantization.gguf import fused_mul_mat_gguf
-
-            k_type = int(self.k_b_qweight_type.weight_type)
-            q_nope_out = torch.stack(
-                [
-                    fused_mul_mat_gguf(q_nope[:, head], self.k_b_qweight[head], k_type)
-                    for head in range(self.num_local_heads)
-                ],
-                dim=1,
-            )
         elif fusion_plan is not None:
             # The composite split op fills q_nope_out_buf and attention reads
             # this transposed alias directly.
@@ -1343,20 +1328,7 @@ class DeepseekMLAForwardMixin:
 
         MLA_ROCM uses its own projection and bypasses this hook.
         """
-        if getattr(self, "_kimi_split_gguf_kv_b", False):
-            from sglang.srt.layers.quantization.gguf import fused_mul_mat_gguf
-
-            v_type = int(self.v_b_qweight_type.weight_type)
-            attn_bmm_output = torch.stack(
-                [
-                    fused_mul_mat_gguf(
-                        attn_output[:, head], self.v_b_qweight[head], v_type
-                    )
-                    for head in range(self.num_local_heads)
-                ],
-                dim=1,
-            ).flatten(1, 2)
-        elif self.use_deep_gemm_bmm:
+        if self.use_deep_gemm_bmm:
             (
                 attn_output_val,
                 attn_output_scale,

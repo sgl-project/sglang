@@ -4226,12 +4226,6 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         device_config: DeviceConfig,
     ) -> nn.Module:
 
-        if hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant:
-            # Load base model using shared method
-            raise NotImplementedError(
-                "Runai Model Streamer Loader does not support ModelOpt quantization yet"
-            )
-
         assert device_config.device_type in ("cuda", "xpu", "cpu"), (
             f"Runai Model Streamer only supports CUDA, XPU and CPU, "
             f"got {device_config.device_type}"
@@ -4261,6 +4255,12 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         return model.eval()
 
 
+# Methods that load only checkpoints already quantized with them.
+_PREQUANTIZED_ONLY_METHODS = frozenset(
+    {"auto-round-int8", "modelopt", "modelopt_fp8", "modelopt_mixed"}
+)
+
+
 def get_model_loader(
     load_config: LoadConfig, model_config: Optional[ModelConfig] = None
 ) -> BaseModelLoader:
@@ -4272,12 +4272,6 @@ def get_model_loader(
     if isinstance(load_config.load_format, type):
         return load_config.load_format(load_config)
 
-    if model_config and model_config.quantization in ["auto-round-int8"]:
-        raise ValueError(
-            "In-loader AutoRound quantization has been removed. "
-            "Run AutoRound offline and pass the exported checkpoint to SGLang."
-        )
-
     if (
         model_config is not None
         and load_config.load_format in (LoadFormat.AUTO, LoadFormat.GGUF)
@@ -4286,38 +4280,15 @@ def get_model_loader(
     ):
         return LiLiCorrGGUFModelLoader(load_config)
 
-    modelopt_config = load_config.modelopt_config
-    modelopt_workflow_requested = modelopt_config is not None and any(
-        (
-            modelopt_config.checkpoint_restore_path,
-            modelopt_config.checkpoint_save_path,
-            modelopt_config.export_path,
+    if (
+        model_config is not None
+        and model_config.quantization in _PREQUANTIZED_ONLY_METHODS
+        and not model_config._is_already_quantized()
+    ):
+        raise ValueError(
+            f"--quantization {model_config.quantization} no longer quantizes while "
+            "loading. Quantize the model offline and pass the exported checkpoint."
         )
-    )
-    modelopt_quantization = model_config and (
-        (hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant)
-        or model_config.quantization
-        in ["modelopt_fp8", "modelopt_fp4", "modelopt_mixed", "modelopt"]
-    )
-    if model_config and modelopt_quantization:
-        legacy_modelopt_quant = bool(
-            hasattr(model_config, "modelopt_quant") and model_config.modelopt_quant
-        )
-        modelopt_fp4_online = (
-            model_config.quantization == "modelopt_fp4"
-            and not model_config._is_already_quantized()
-            and not modelopt_workflow_requested
-        )
-        if (
-            legacy_modelopt_quant
-            or modelopt_workflow_requested
-            or (not modelopt_fp4_online and not model_config._is_already_quantized())
-        ):
-            raise ValueError(
-                "In-loader ModelOpt calibration, checkpoint restore/save, and export "
-                "have been removed. Run ModelOpt offline and pass the exported "
-                "checkpoint to SGLang."
-            )
 
     if load_config.load_format == LoadFormat.SHARDED_STATE:
         return ShardedStateLoader(load_config)
@@ -4330,16 +4301,6 @@ def get_model_loader(
 
     if load_config.load_format == LoadFormat.GGUF:
         return GGUFModelLoader(load_config)
-
-    if load_config.load_format in (
-        LoadFormat.EXPERT_PACK,
-        LoadFormat.LAYERED,
-        LoadFormat.NPCACHE,
-    ):
-        raise ValueError(
-            f"load_format={load_config.load_format.value!r} has been removed. "
-            "Use a raw checkpoint format (auto/safetensors) or snapshot loading."
-        )
 
     # Check for FLASH_RL format early
     # FP8 approach: BF16/FP16 model with native FP8 quantization

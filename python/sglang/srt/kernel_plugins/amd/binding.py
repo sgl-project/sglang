@@ -472,7 +472,7 @@ def install_monokernel_forward(
 
     reasons = list(spec.model_disable_reasons(model, hf_config, copies))
     if spec.load_tensor is not None and not is_load_observed:
-        # e.g. the layered, dummy, sharded-state and remote loaders
+        # e.g. the dummy, sharded-state and remote loaders
         reasons.append(
             f"{spec.name} keeps weight copies at load, and this load path does not "
             "pass checkpoint tensors through monokernel_weights_iterator"

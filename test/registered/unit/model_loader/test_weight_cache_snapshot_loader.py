@@ -16,7 +16,6 @@ import sglang.srt.model_loader.loader as loader_mod
 import sglang.srt.model_loader.utils as loader_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
-from sglang.srt.configs.modelopt_config import ModelOptConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import (
     config,
@@ -1241,19 +1240,6 @@ class TestWeightSnapshotLoader(CustomTestCase):
                 model_config=model_config, device_config=device_config
             )
 
-    def test_modelopt_reader_skips_matching_unquantized_snapshot(self):
-        with mock.patch.object(
-            loader_mod.DefaultModelLoader, "load_model", _load_tiny_model
-        ):
-            model = self._read(
-                load_config=_load_config(modelopt_config=ModelOptConfig(quant="fp8"))
-            )
-        agree = msgspec.msgpack.decode(self.sync.calls[0].agree, type=PreLoadAgree)
-        self.assertFalse(agree.eligible)
-        self.assertEqual(self.transport.fetches, 0)
-        self.assertIs(self.loader.origin, snapshot_loader.WeightsOrigin.RAW)
-        self.assertTrue(model.post_processed)
-
     def test_reader_installs_without_post_processing(self):
         model = self._read(zero_copy=True)
         self.assertIs(model, self.prepared_skeleton)
@@ -2040,18 +2026,8 @@ class TestWeightSnapshotLoader(CustomTestCase):
         class Subclass(loader_mod.DefaultModelLoader):
             pass
 
-        for loader, model_cfg in (
-            (Subclass(LoadConfig()), _model_config()),
-            (
-                loader_mod.DefaultModelLoader(LoadConfig()),
-                _model_config(modelopt_quant="fp8"),
-            ),
-        ):
-            with (
-                self.subTest(loader=type(loader).__name__, cfg=model_cfg),
-                self.assertRaisesRegex(ValueError, "direct checkpoint load"),
-            ):
-                require(loader, model_cfg)
+        with self.assertRaisesRegex(ValueError, "direct checkpoint load"):
+            require(Subclass(LoadConfig()), _model_config())
 
     def test_a_settings_error_reaches_the_sync(self):
         sync = _sync_failing_at()

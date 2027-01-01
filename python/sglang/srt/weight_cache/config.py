@@ -320,10 +320,8 @@ SNAPSHOT_MODELS: dict[str, Literal["dense", "moe"]] = {
 # Formats an owner may publish from: DefaultModelLoader reading the checkpoint
 # files that LoadSpec.checkpoint_id and weight_files name, unchanged. Every other
 # format loads weights that are not those files (DUMMY, REMOTE, REMOTE_INSTANCE,
-# RDMA), transforms them while loading (BITSANDBYTES, GGUF, FLASH_RL), reads
-# other files (SHARDED_STATE, PRESHARDED) or keeps them off the device (LAYERED).
-# NPCACHE reads a numpy copy under download_dir whose freshness checkpoint_id
-# does not cover.
+# RDMA), transforms them while loading (BITSANDBYTES, GGUF, FLASH_RL) or reads
+# other files (SHARDED_STATE, PRESHARDED).
 _SNAPSHOT_CHECKPOINT_FORMATS = frozenset(
     {
         LoadFormat.AUTO,
@@ -470,10 +468,4 @@ def require_checkpoint_loader(
         raise ValueError(
             f"Cannot publish a snapshot from {type(loader).__name__} "
             f"(load format {load_format!s}). A direct checkpoint load is required."
-        )
-    if model_config is not None and getattr(model_config, "modelopt_quant", None):
-        raise ValueError(
-            "Cannot publish a snapshot from a ModelOpt quantization load "
-            f"(modelopt_quant={model_config.modelopt_quant!r}). "
-            "A direct checkpoint load is required."
         )

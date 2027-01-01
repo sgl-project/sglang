@@ -2264,7 +2264,6 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             stack.enter_context(envs.SGLANG_DSV4_FP4_EXPERTS.override(None))
             stack.enter_context(envs.SGLANG_DSV4_FP4_DEQUANT.override(False))
             for name in (
-                "_validate_quantize_and_serve_config",
                 "_maybe_pull_model_for_runai",
                 "_maybe_pull_model_tokenizer_from_remote",
                 "_config_draft_model",

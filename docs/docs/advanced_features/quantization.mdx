@@ -437,10 +437,6 @@ Several limitations currently affect offline quantized model loading in sglang, 
     auto_round:auto_awq and AWQ format:  These work as expected.
     </Accordion>
 
-4. Limited Support for SGlang API Usage
-
-    SGlang API Usage only supports `auto-round-int8` quantization method now, more quantization methods are on the way.
-
 - CPU serving
 
     With [SGLang installed for CPU](../hardware-platforms/cpu_server#installation), AutoRound checkpoints can be served on Intel CPUs with AMX support. The CPU backend supports:
@@ -850,17 +846,6 @@ sglang serve --model-path Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 \
     --tensor-parallel-size 1 \
     --quantization quark_mxfp4
 ```
-
-### Intel® Neural Compressor online quantization method
-
-SGLang supports quantization methods based on the advanced algorithm [auto-round](https://github.com/intel/auto-round) in [Intel® Neural Compressor](https://github.com/intel/neural-compressor). You can simply specify `--quantization auto-round-int8` to use this feature. It will quantize the model on the fly to target format. More online quantization methods are on the way.
-
-#### Available Quantization Methods
-
-| Quantization Method | Schemes | Validated Hardware Environment |
-|:--------------------|:--------|:-------------------------------|
-| auto-round-int8     |INT8 per-channel quantized weight <br /> INT8 per-token dynamic quantized activation | Intel Xeon Scalable processor <br /> Nvidia A100 GPU |
-
 
 ## Diffusion Model Quantization on Ascend NPU
 

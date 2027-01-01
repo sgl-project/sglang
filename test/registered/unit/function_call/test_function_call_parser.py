@@ -6169,9 +6169,7 @@ class TestToolCallParserNames(unittest.TestCase):
 
 class TestRemovedToolCallParser(unittest.TestCase):
     def test_removed_name_names_its_replacement(self):
-        with self.assertRaisesRegex(
-            ValueError, "qwen25 was removed in SGLang 1.0; use qwen"
-        ):
+        with self.assertRaisesRegex(ValueError, "qwen25 was removed; use qwen"):
             FunctionCallParser([], "qwen25")
 
 

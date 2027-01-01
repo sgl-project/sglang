@@ -54,51 +54,6 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 
 
-class TestModelOptModelConfig(CustomTestCase):
-    model_path = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-
-    def test_unified_quantization_flag_support(self):
-        # Test modelopt_fp8
-        config_fp8 = ModelConfig(
-            model_path=self.model_path, quantization="modelopt_fp8"
-        )
-        self.assertEqual(config_fp8._get_modelopt_quant_type(), "fp8")
-
-        # Test modelopt_fp4
-        config_fp4 = ModelConfig(
-            model_path=self.model_path, quantization="modelopt_fp4"
-        )
-        self.assertEqual(config_fp4._get_modelopt_quant_type(), "nvfp4")
-
-        # Test auto-detection
-        config_auto = ModelConfig(model_path=self.model_path, quantization="modelopt")
-        # Should default to fp8 when no config is detected
-        self.assertEqual(config_auto._get_modelopt_quant_type(), "fp8")
-
-    def test_quantize_and_serve_config_validation(self):
-        """Test that quantize_and_serve is properly disabled."""
-        # Test that quantize-and-serve mode raises NotImplementedError
-        with self.assertRaises(NotImplementedError) as context:
-            ModelConfig(
-                model_path=self.model_path,
-                quantization="modelopt_fp8",
-                quantize_and_serve=True,
-            )
-
-        # Verify the error message contains helpful instructions
-        error_msg = str(context.exception)
-        self.assertIn("disabled due to compatibility issues", error_msg)
-        self.assertIn("separate quantize-then-deploy workflow", error_msg)
-
-        # Test invalid configuration - no quantization
-        with self.assertRaises(ValueError) as context:
-            ModelConfig(
-                model_path=self.model_path,
-                quantize_and_serve=True,
-            )
-        self.assertIn("requires ModelOpt quantization", str(context.exception))
-
-
 class TestParseQuantHfConfig(CustomTestCase):
     """Tests for _parse_quant_hf_config and _parse_modelopt_quant_config.
 

@@ -236,7 +236,6 @@ class TestQuantConfigProbeKeepsTheLoadConfig(CustomTestCase):
 
         model_config = SimpleNamespace(
             quantization=None,
-            modelopt_quant=None,
             _is_already_quantized=lambda: False,
         )
         extra = {"presharded_path": "/presharded/target"}

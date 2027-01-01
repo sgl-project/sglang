@@ -135,7 +135,12 @@ from sglang.srt.runtime_context import (
     get_context,
     override_platform,
 )
-from sglang.srt.server_args import PortArgs, ServerArgs, prepare_server_args
+from sglang.srt.server_args import (
+    REMOVED_FLAGS,
+    PortArgs,
+    ServerArgs,
+    prepare_server_args,
+)
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -1106,7 +1111,18 @@ class TestPrepareServerArgs(CustomTestCase):
             (
                 {},
                 {"attention_backend": "nsa"},
-                "--attention-backend: nsa was removed in SGLang 1.0; use dsa.",
+                "--attention-backend: nsa was removed; use dsa.",
+            ),
+            (
+                {},
+                {"load_format": "npcache"},
+                "--load-format: npcache was removed; use auto.",
+            ),
+            (
+                {},
+                {"modelopt_export_path": "/export"},
+                "--modelopt-export-path was removed; "
+                f"{REMOVED_FLAGS['--modelopt-export-path']}.",
             ),
         ]
         for env, fields, message in cases:

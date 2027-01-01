@@ -304,7 +304,6 @@ def maybe_register_debug_tensor_dump_hook(
 
 
 def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
-    from sglang.srt.configs.modelopt_config import ModelOptConfig
     from sglang.srt.model_loader.loader import filter_extra_config_for_load_format
 
     target_load_format = get_model().load_format
@@ -319,13 +318,6 @@ def _model_selection_load_fields(load_format: str | None) -> dict[str, Any]:
         download_dir=get_model().download_dir,
         model_loader_extra_config=extra_config,
         remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
-        modelopt_config=ModelOptConfig(
-            quant=get_model().modelopt_quant,
-            checkpoint_restore_path=get_model().modelopt_checkpoint_restore_path,
-            checkpoint_save_path=get_model().modelopt_checkpoint_save_path,
-            export_path=get_model().modelopt_export_path,
-            quantize_and_serve=get_model().quantize_and_serve,
-        ),
     )
 
 

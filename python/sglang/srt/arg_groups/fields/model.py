@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
     LOAD_FORMAT_CHOICES,
     QUANTIZATION_CHOICES,
+    reject_removed_choice,
 )
 from sglang.srt.utils.common import human_readable_int
 
@@ -107,6 +108,7 @@ class Model(msgspec.Struct):
             "draft); each replaces <model_path>/presharded and still gets a "
             "config subfolder appended. Use a writable path when model_path "
             "is read-only (e.g. HF cache mounts).",
+            type_parser=reject_removed_choice("load_format"),
             choices=LOAD_FORMAT_CHOICES,
         ),
     ] = "auto"
@@ -352,48 +354,13 @@ class Model(msgspec.Struct):
             choices=["auto", "bfloat16", "fp8_e4m3"],
         ),
     ] = "auto"
-    modelopt_quant: A[
-        Optional[Union[str, Dict]],
-        (
-            "The ModelOpt quantization configuration. Supported values: 'fp8', "
-            "'int4_awq', 'w4a8_awq', 'nvfp4', 'nvfp4_awq'. This requires the "
-            "NVIDIA Model Optimizer library to be installed: pip install "
-            "nvidia-modelopt"
-        ),
-    ] = None
-    modelopt_checkpoint_restore_path: A[
-        Optional[str],
-        (
-            "Path to restore a previously saved ModelOpt quantized checkpoint. "
-            "If provided, the quantization process will be skipped and the model "
-            "will be loaded from this checkpoint."
-        ),
-    ] = None
-    modelopt_checkpoint_save_path: A[
-        Optional[str],
-        (
-            "Path to save the ModelOpt quantized checkpoint after quantization. "
-            "This allows reusing the quantized model in future runs."
-        ),
-    ] = None
-    modelopt_export_path: A[
-        Optional[str],
-        (
-            "Path to export the quantized model in HuggingFace format after "
-            "ModelOpt quantization. The exported model can then be used directly "
-            "with SGLang for inference. If not provided, the model will not be "
-            "exported."
-        ),
-    ] = None
-    quantize_and_serve: A[
-        bool,
-        (
-            "Quantize the model with ModelOpt and immediately serve it without "
-            "exporting. This is useful for development and prototyping. For "
-            "production, it's recommended to use separate quantization and "
-            "deployment steps."
-        ),
-    ] = False
+    # Removed with their flags. The slots keep later positional arguments in place,
+    # and `validate_removed_options` rejects a value set through the Python API.
+    modelopt_quant: A[Optional[Union[str, Dict]], Arg(no_cli=True)] = None
+    modelopt_checkpoint_restore_path: A[Optional[str], Arg(no_cli=True)] = None
+    modelopt_checkpoint_save_path: A[Optional[str], Arg(no_cli=True)] = None
+    modelopt_export_path: A[Optional[str], Arg(no_cli=True)] = None
+    quantize_and_serve: A[bool, Arg(no_cli=True)] = False
     rl_quant_profile: A[
         Optional[str],
         "Path to the FlashRL quantization profile. Required when using --load-format flash_rl.",
