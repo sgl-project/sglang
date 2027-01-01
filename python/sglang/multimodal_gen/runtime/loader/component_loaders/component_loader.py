@@ -64,6 +64,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     is_fsdp_managed_module,
 )
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import (
@@ -296,6 +299,9 @@ class ComponentLoader(ABC):
         """Validate that fallback preserves the exact component's runtime contract."""
         pass
 
+    # A collection walks every object of the process, and the ranks of a shared load
+    # wait for the one that it stops.
+    @request_gc.defer()
     def load(
         self,
         component_model_path: str,
