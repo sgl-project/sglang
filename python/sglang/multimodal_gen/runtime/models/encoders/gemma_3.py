@@ -22,7 +22,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import get_rope
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import (
@@ -698,7 +698,7 @@ class Gemma3ForConditionalGeneration(
         n_image_tokens = int(special_image_mask.sum().item())
         special_image_mask = special_image_mask.unsqueeze(-1).expand_as(inputs_embeds)
         n_image_features = int(image_features.shape[0] * image_features.shape[1])
-        if inputs_embeds[special_image_mask].numel() != image_features.numel():
+        if n_image_tokens != n_image_features:
             raise ValueError(
                 f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
             )

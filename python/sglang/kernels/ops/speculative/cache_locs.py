@@ -11,6 +11,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_xpu,
@@ -18,6 +19,7 @@ from sglang.srt.utils import (
 )
 
 _is_cpu = is_cpu()
+_is_mlu = is_mlu()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -53,6 +55,7 @@ def assign_draft_cache_locs_contiguous(
     BS=0,
     WRITE_POSITIONS: tl.constexpr = False,
     WRITE_MROPE: tl.constexpr = False,
+    POS_SHIFT: tl.constexpr = 0,
 ):
     BLOCK_SIZE: tl.constexpr = 128
     pid = tl.program_id(axis=0)
@@ -71,13 +74,14 @@ def assign_draft_cache_locs_contiguous(
         tl.store(out_cache_ptr + copy_offset, data, mask=mask)
 
     if WRITE_POSITIONS:
+        pos_val = kv_start + POS_SHIFT
         topk_offset = tl.arange(0, BLOCK_SIZE)
-        tl.store(positions + pid * topk + topk_offset, kv_start, topk_offset < topk)
+        tl.store(positions + pid * topk + topk_offset, pos_val, topk_offset < topk)
         if WRITE_MROPE:
             for axis in tl.static_range(3):
                 tl.store(
                     mrope + axis * BS * topk + pid * topk + topk_offset,
-                    kv_start,
+                    pos_val,
                     topk_offset < topk,
                 )
 
@@ -91,6 +95,7 @@ def assign_draft_cache_locs_contiguous_func(
     num_cols: int,
     positions: Optional[torch.Tensor] = None,  # mutable
     mrope: Optional[torch.Tensor] = None,  # mutable
+    position_shift: int = 0,
 ):
     """Copy each request's ``topk * num_cols`` slots from ``seq_lens`` on, and
     write the draft positions when ``positions`` is given."""
@@ -120,6 +125,7 @@ def assign_draft_cache_locs_contiguous_func(
         BS=bs,
         WRITE_POSITIONS=positions is not None,
         WRITE_MROPE=mrope is not None,
+        POS_SHIFT=position_shift,
     )
 
 
@@ -640,7 +646,7 @@ def assign_extend_cache_locs_uniform_func(
             and swa_out.is_contiguous()
             and swa_v2p.is_contiguous()
         )
-    if _is_cuda or _is_hip or _is_musa or _is_xpu:
+    if _is_cuda or _is_hip or _is_musa or _is_xpu or _is_mlu:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
             dtype=torch.int64,
@@ -708,7 +714,7 @@ def assign_extend_cache_locs_func(
             device=device,
         )
 
-    if _is_cuda or _is_hip or _is_musa or _is_xpu:
+    if _is_cuda or _is_hip or _is_musa or _is_xpu or _is_mlu:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
             dtype=torch.int64,

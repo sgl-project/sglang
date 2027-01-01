@@ -67,7 +67,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     tensor_model_parallel_all_reduce,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     SpShard,
     build_shard_plan,
     gather_seq,
@@ -80,10 +80,11 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -371,7 +372,10 @@ class Flux3LastLayer(nn.Module):
             vec = vec[:, None, :]
         x = self.norm_final(x)
         projection = self.adaLN_modulation[1]
-        if isinstance(projection, Flux3Fp8RowwiseLinear):
+        # An active unmerged LoRA adds its delta in the wrapper's forward.
+        if isinstance(projection, Flux3Fp8RowwiseLinear) or (
+            isinstance(projection, BaseLayerWithLoRA) and projection.lora_active
+        ):
             shift, scale = self.adaLN_modulation(vec).chunk(2, dim=-1)
             return self.linear(x * (scale + 1) + shift)
         # BF16: two half projections avoid materializing the (L, 2 * hidden) product.
@@ -497,6 +501,7 @@ class Flux3Block(nn.Module):
         self.pre_norm = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         self.attn = USPAttention(
             num_heads=self.local_heads,
+            global_num_heads=num_heads,
             head_size=self.head_dim,
             causal=False,
             supported_attention_backends=supported_attention_backends,

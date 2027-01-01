@@ -4,10 +4,8 @@ members = [
     "sglang-api-codegen",
     "sglang-api-types",
     "sglang-bench",
-    "sglang-grpc",
     "sglang-mm",
     "sglang-processor",
-    "sglang-runtime-v1-types",
     "sglang-server"
 ]
 exclude = ["sglang-radix-tree"]
@@ -44,6 +42,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.14"
 tonic-build = "0.14"
+tonic-health = "0.14"
 tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

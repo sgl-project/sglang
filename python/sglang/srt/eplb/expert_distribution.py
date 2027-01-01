@@ -51,6 +51,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.runtime_context import get_device as get_device_namespace
 from sglang.srt.runtime_context import (
     get_exec,
+    get_parallel,
     get_platform,
     get_schedule,
     logs_expert_balancedness_to_server_log,
@@ -142,20 +143,16 @@ class ExpertDistributionRecorder(ABC):
     ):
         if get_exec().moe.expert_distribution_recorder_mode is not None:
             assert expert_location_metadata is not None, (
-                "ExpertLocationMetadata is required for expert distribution recording. One possible"
+                "ExpertLocationMetadata is required for expert distribution recording. One possible "
+                "reason is that you are using a model that does not support expert distribution "
+                "recording. Try setting `get_model_config_for_expert_location` in your model."
             )
-            "reason is that you are using a model that does not support expert distribution"
-            "recording. Try setting `get_model_config_for_expert_location` in your model."
             return _ExpertDistributionRecorderReal(expert_location_metadata, rank)
         else:
             return _ExpertDistributionRecorderNoop()
 
     @contextmanager
     def with_current_layer(self, layer_idx):
-        yield
-
-    @contextmanager
-    def with_debug_name(self, debug_name):
         yield
 
     @contextmanager
@@ -189,6 +186,9 @@ class ExpertDistributionRecorder(ABC):
     def on_deepep_dispatch_low_latency(
         self, local_physical_count_of_layer: torch.Tensor
     ):
+        pass
+
+    def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
         pass
 
     def start_record(self):
@@ -241,11 +241,20 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             )
             self.start_record()
 
+    def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
+        """Retain graph-written storage at capacity; collect reads the live width."""
+        if not isinstance(previous, _ExpertDistributionRecorderReal):
+            return
+        kept = previous._single_pass_gatherers
+        assert kept.keys() == self._single_pass_gatherers.keys(), (
+            f"{sorted(kept)} != {sorted(self._single_pass_gatherers)}"
+        )
+        for gatherer in kept.values():
+            gatherer.reset()
+        self._single_pass_gatherers = kept
+
     def with_current_layer(self, layer_idx):
         return self._current_layer_idx.with_value(layer_idx)
-
-    def with_debug_name(self, debug_name):
-        return self._current_debug_name.with_value(debug_name)
 
     @contextmanager
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
@@ -609,15 +618,15 @@ class _LayerBasedGpuSinglePassGatherer(_SinglePassGatherer):
         device = get_device()
 
         self._enable_global_physical_experts = enable_global_physical_experts
+        num_experts = self._expert_location_metadata.num_local_physical_experts
+        if enable_global_physical_experts:
+            num_experts = self._expert_location_metadata.num_physical_experts
+            if get_exec().moe.elastic_ep_reuse_cuda_graph:
+                num_experts = (
+                    get_parallel().max_ep_size or self._expert_location_metadata.ep_size
+                ) * self._expert_location_metadata.num_local_physical_experts
         self._data = torch.zeros(
-            (
-                self._expert_location_metadata.num_layers,
-                (
-                    self._expert_location_metadata.num_physical_experts
-                    if enable_global_physical_experts
-                    else self._expert_location_metadata.num_local_physical_experts
-                ),
-            ),
+            (self._expert_location_metadata.num_layers, num_experts),
             dtype=torch.int,
             device=device,
         )
@@ -627,7 +636,10 @@ class _LayerBasedGpuSinglePassGatherer(_SinglePassGatherer):
 
     def collect(self) -> Dict:
         if self._enable_global_physical_experts:
-            global_physical_count = self._data
+            # Wider than the live width after a shrink that kept these gatherers.
+            global_physical_count = self._data[
+                :, : self._expert_location_metadata.num_physical_experts
+            ]
         else:
             # Can optimize if bottleneck
             global_physical_count = _convert_local_to_global_physical_count(
@@ -649,9 +661,7 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
             record_physical_counts(topk_ids, self._data[layer_idx])
             return
         topk_ids = topk_ids.flatten()
-        mask = (topk_ids >= 0) & (
-            topk_ids < self._expert_location_metadata.num_physical_experts
-        )
+        mask = (topk_ids >= 0) & (topk_ids < self._data.shape[1])
         self._data[layer_idx, :].scatter_add_(
             dim=0, index=topk_ids.masked_fill(~mask, 0).long(), src=mask.int()
         )
@@ -932,12 +942,6 @@ class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._records = []
-
-    def get_single_pass_gatherer_keys(self):
-        return super().get_single_pass_gatherer_keys()
-
-    def get_single_pass_gatherer_key(self, debug_name: Optional[str]):
-        return super().get_single_pass_gatherer_key(debug_name)
 
     def append(
         self,

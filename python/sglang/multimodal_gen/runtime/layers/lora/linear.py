@@ -17,7 +17,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     get_tp_rank,
     split_tensor_along_last_dim,
-    tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
@@ -34,9 +33,15 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
+    request_allows,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    HostPinBudget,
+    host_copies_would_not_fit,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+    get_offload_cpu_view,
     write_dense_weight,
 )
 from sglang.multimodal_gen.runtime.utils.precision import get_mixed_precision_state
@@ -84,11 +89,25 @@ def _lora_compute_dtype(x: torch.Tensor, lora_dtype: torch.dtype) -> torch.dtype
     An fp16 adapter on bf16/fp32 activations computes in the activations'
     dtype (the autocast dtype under autocast, e.g. Wan), as a bf16 adapter
     would: cast to fp16, DiT activations beyond 65504 overflow to inf and the
-    output turns into NaN (a black image). Other adapters compute in their own
-    dtype, as before.
+    output turns into NaN (a black image).
+
+    An fp32 adapter on 16-bit activations computes in their dtype at
+    quality="high", exactly as the same adapter saved in that dtype would
+    (e.g. the fp32 and bf16 files of a Lightning LoRA); in fp32 its matmuls
+    miss the tensor cores and cast every activation. Rounding the factors to
+    16 bits loses precision, so "exact" and "lossless" keep fp32. Other
+    adapters compute in their own dtype, as before.
     """
-    if lora_dtype != torch.float16 or x.dtype == torch.float16:
-        return lora_dtype
+    if lora_dtype == torch.float16 and x.dtype != torch.float16:
+        return _activation_dtype(x)
+    if lora_dtype == torch.float32 and request_allows("high"):
+        activation_dtype = _activation_dtype(x)
+        if activation_dtype in (torch.bfloat16, torch.float16):
+            return activation_dtype
+    return lora_dtype
+
+
+def _activation_dtype(x: torch.Tensor) -> torch.dtype:
     if torch.is_autocast_enabled(x.device.type):
         return torch.get_autocast_dtype(x.device.type)
     return x.dtype
@@ -157,24 +176,14 @@ class BaseLayerWithLoRA(nn.Module):
         base_layer: nn.Module,
         lora_rank: int | None = None,
         lora_alpha: int | None = None,
-        snapshot_base: bool = True,
     ):
         super().__init__()
         self.base_layer: nn.Module = base_layer
 
         self.merged: bool = False
-        # Immutable base-weight snapshot; `to("cpu")` may alias CPU storage.
-        # Use `clone()` so in-place merge updates cannot mutate this backup.
-        # With snapshot_base=False the snapshot is a zero-copy view instead:
-        # valid only while every merge on this layer is a copy-merge (the
-        # merged-store path), which never writes the base storage. H3's DiT
-        # backup alone is 38 GB of anonymous memory under clone().
-        if snapshot_base:
-            self.cpu_weight = base_layer.weight.detach().to("cpu").clone()
-            self._base_is_view = False
-        else:
-            self.cpu_weight = base_layer.weight.detach()
-            self._base_is_view = True
+        # Only a merged layer needs a restore target. Even a detached view here
+        # would keep the old storage alive when offload rebinds the parameter.
+        self.cpu_weight: torch.Tensor | None = None
         # indicates adapter weights don't contain this layer
         # (which shouldn't normally happen, but we want to separate it from the case of erroneous merging)
         # Default to True to prevent using uninitialized weights; set to False when weights are loaded
@@ -251,9 +260,13 @@ class BaseLayerWithLoRA(nn.Module):
         if runtime_lora_scale == 0.0:
             return self.base_layer(x)
 
-        out, output_bias = self.base_layer(x)
-        out = self._add_lora_delta(out, x, runtime_lora_scale)
-        return self._add_lora_output_offset(out), output_bias
+        input_parallel = self.base_layer.parallel_input(x)
+        out, output_bias = self.base_layer.apply_quant_method(
+            input_parallel, self.base_layer.bias
+        )
+        out = self._add_lora_delta(out, input_parallel, runtime_lora_scale)
+        out = self._add_lora_output_offset(out)
+        return self.base_layer.collect_output(out), output_bias
 
     def _add_lora_delta(
         self, out: torch.Tensor, x: torch.Tensor, runtime_lora_scale: float
@@ -476,10 +489,10 @@ class BaseLayerWithLoRA(nn.Module):
                           If False, append to existing list (for multi-LoRA support).
             output_offset: Optional constant output term paired with this adapter
         """
-        lora_A_param = torch.nn.Parameter(
-            A
-        )  # share storage with weights in the pipeline
-        lora_B_param = torch.nn.Parameter(B)
+        # Shares storage with the pipeline's adapters. Never trained here, and an adapter
+        # loaded under inference mode cannot get requires_grad=True outside it without a copy.
+        lora_A_param = torch.nn.Parameter(A, requires_grad=False)
+        lora_B_param = torch.nn.Parameter(B, requires_grad=False)
         output_offset_param = (
             torch.nn.Parameter(output_offset, requires_grad=False)
             if output_offset is not None
@@ -533,6 +546,37 @@ class BaseLayerWithLoRA(nn.Module):
         self.has_lora_output_offset = False
         self.lora_path = None
         self.strength = 1.0
+        # keyed by data_ptr, which a later adapter's tensors can reuse
+        self._fused_lora_cache = None
+
+    # Unmerged adapter state; a merged layer also owns its base weights.
+    _LORA_STATE_FIELDS = (
+        "lora_weights_list",
+        "lora_A",
+        "lora_B",
+        "lora_output_offset",
+        "has_lora_output_offset",
+        "lora_path",
+        "strength",
+        "lora_rank",
+        "lora_alpha",
+        "disable_lora",
+        # graphs captured over the fused path replay these exact tensors
+        "_fused_lora_cache",
+    )
+
+    def lora_state(self) -> tuple:
+        """The adapter state ``set_lora_state`` puts back exactly."""
+        return tuple(
+            list(self.lora_weights_list) if name == "lora_weights_list" else value
+            for name, value in (
+                (name, getattr(self, name)) for name in self._LORA_STATE_FIELDS
+            )
+        )
+
+    def set_lora_state(self, state: tuple) -> None:
+        for name, value in zip(self._LORA_STATE_FIELDS, state):
+            setattr(self, name, list(value) if name == "lora_weights_list" else value)
 
     def _active_lora_list(self) -> list[LoRAWeightEntry]:
         if self.lora_weights_list:
@@ -553,30 +597,16 @@ class BaseLayerWithLoRA(nn.Module):
 
     def _materialized_weight_src(self) -> tuple[torch.Tensor, torch.device]:
         """Layerwise CPU view, or the live GPU weight if it is not a (1,) placeholder."""
-        packed = getattr(self.base_layer, "_packed_weight_cpu", None)
-        if packed is None or packed.numel() <= 1:
-            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-                _refresh_packed_from_manager,
-            )
-
-            _refresh_packed_from_manager(self.base_layer)
-            packed = getattr(self.base_layer, "_packed_weight_cpu", None)
         weight = self.base_layer.weight.data
         if weight.numel() <= 1:
-            if packed is None or packed.numel() <= 1:
+            packed = get_offload_cpu_view(self.base_layer)
+            if packed is None:
                 raise RuntimeError(
                     "layerwise LoRA saw a (1,) placeholder with no CPU view; "
-                    "convert_to_lora_layers must bind _packed_weight_cpu first."
+                    "convert_to_lora_layers must bind offload views first."
                 )
             return packed, torch.device("cpu")
         return weight, weight.device
-
-    def _ensure_base_snapshot_owned(self) -> None:
-        """An in-place merge is about to write the base storage; if the
-        snapshot is a zero-copy view into it, materialize the clone now."""
-        if self._base_is_view:
-            self.cpu_weight = self.cpu_weight.to("cpu", copy=True)
-            self._base_is_view = False
 
     @torch.no_grad()
     def _merge_lora_into_data(
@@ -720,7 +750,6 @@ class BaseLayerWithLoRA(nn.Module):
         self.weight.data = merged
         self.merged = True
         self.cpu_weight = base_view.detach()
-        self._base_is_view = True
 
     @torch.no_grad()
     def merge_lora_weights(self, strength: float | None = None) -> None:
@@ -751,11 +780,6 @@ class BaseLayerWithLoRA(nn.Module):
         if self.disable_lora:
             return
 
-        if self.merged:
-            self.unmerge_lora_weights()
-        # Only layers actually merged need a snapshot of the mutable backing store.
-        self._ensure_base_snapshot_owned()
-
         lora_list = self._active_lora_list()
         if not lora_list:
             raise ValueError("LoRA weights not set. Please set them first.")
@@ -767,6 +791,16 @@ class BaseLayerWithLoRA(nn.Module):
             )
 
         merge_in_fp32 = self._should_merge_in_fp32(lora_list)
+
+        if self.merged:
+            # Reuse the restore target across strength changes; do not copy the
+            # base from the device again just to re-merge the same layer.
+            self._restore_base_weight()
+        src = self.base_layer.weight
+        if not isinstance(src, DTensor):
+            src, _ = self._materialized_weight_src()
+        if self.cpu_weight is None:
+            self.cpu_weight = _host_snapshot(src.detach())
 
         if isinstance(self.base_layer.weight, DTensor):
             mesh = self.base_layer.weight.data.device_mesh
@@ -820,7 +854,6 @@ class BaseLayerWithLoRA(nn.Module):
                 offload_policy=offload_policy,
             )
         else:
-            src, _ = self._materialized_weight_src()
             data = src.to(get_local_torch_device())
             self._merge_from_device_data(data, lora_list, merge_in_fp32)
             return
@@ -855,20 +888,33 @@ class BaseLayerWithLoRA(nn.Module):
                 "LoRA weights not merged. Please merge them first before unmerging."
             )
 
-        # avoid precision loss
+        self._restore_base_weight()
+        self.cpu_weight = None
+
+    def _restore_base_weight(self) -> None:
+        assert self.cpu_weight is not None
         if isinstance(self.base_layer.weight, DTensor):
             device = self.base_layer.weight.data.device
             old_weight = self.base_layer.weight
             new_weight_data = self._as_mutable_tensor(
-                self.cpu_weight.to(device, non_blocking=True)
+                self.cpu_weight.to(device, non_blocking=True, copy=True)
             )
             self.base_layer.weight = nn.Parameter(new_weight_data)
             del old_weight
         else:
-            # Update the offload backing store too, not a transient GPU placeholder.
-            # A copy keeps inference-tensor rebinding from aliasing the snapshot.
-            restored = self.cpu_weight.clone()
-            write_dense_weight(self.base_layer, self._as_mutable_tensor(restored))
+            # Move resident weights directly from the snapshot to the device;
+            # cloning on CPU first can exhaust the worker's host headroom.
+            # CPU/offload restores still need owned storage so inference-tensor
+            # rebinding cannot alias a snapshot retained across strength changes.
+            target = get_offload_cpu_view(self.base_layer)
+            if target is None:
+                target = self.base_layer.weight
+            # Allocate a mutable restore tensor directly, even during inference.
+            with torch.inference_mode(False):
+                restored = self.cpu_weight.to(
+                    target.device, non_blocking=True, copy=True
+                )
+            write_dense_weight(self.base_layer, restored)
 
         self.merged = False
 
@@ -876,10 +922,7 @@ class BaseLayerWithLoRA(nn.Module):
     def commit_merged_as_base(self) -> None:
         """Promote the currently merged weights to the permanent base.
 
-        Re-snapshots ``cpu_weight`` so the merged weights become the restore
-        target and resets adapter bookkeeping (``merged=False``). A later dynamic
-        ``set_lora_weights`` then adds its delta on top of the merged base instead
-        of unmerging it.
+        Drop the old restore target. A future merge will snapshot this new base.
         """
         if not self.merged:
             return
@@ -888,11 +931,7 @@ class BaseLayerWithLoRA(nn.Module):
                 "A LoRA with a constant output offset cannot be committed as a "
                 "weight-only base."
             )
-        weight = self.base_layer.weight
-        if isinstance(weight, DTensor):
-            weight = weight.to_local()
-        # clone(): to("cpu") may alias storage; we must not mutate this backup.
-        self.cpu_weight = weight.detach().to("cpu").clone()
+        self.cpu_weight = None
         self.merged = False
         self.disable_lora = True
         self.lora_weights_list = []
@@ -905,29 +944,8 @@ class BaseLayerWithLoRA(nn.Module):
 
 
 class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
-    def forward(self, input_: torch.Tensor) -> torch.Tensor:
-        if self.disable_lora or (self.merged and not self.has_lora_output_offset):
-            return self.base_layer(input_)
-
-        runtime_lora_scale = self._runtime_lora_scale()
-        if runtime_lora_scale == 0.0:
-            return self.base_layer(input_)
-
-        bias = self.base_layer.bias if not self.base_layer.skip_bias_add else None
-        output_parallel = self.base_layer.quant_method.apply(
-            self.base_layer, input_, bias
-        )
-        if not self.merged and not self.disable_lora:
-            output_parallel = self._add_lora_delta(
-                output_parallel, input_, runtime_lora_scale
-            )
-        output_parallel = self._add_lora_output_offset(output_parallel)
-        if self.base_layer.gather_output:
-            output = tensor_model_parallel_all_gather(output_parallel)
-        else:
-            output = output_parallel
-        output_bias = self.base_layer.bias if self.base_layer.skip_bias_add else None
-        return output, output_bias
+    def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
+        return A
 
     def slice_lora_b_weights(self, B: torch.Tensor) -> torch.Tensor:
         tp_rank = get_tp_rank()
@@ -936,6 +954,9 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
         end_idx = (tp_rank + 1) * shard_size
         B = B[start_idx:end_idx, :]
         return B
+
+    # disable the shared body itself, without re-entering its compile wrapper
+    _forward_with_delta = torch.compiler.disable(BaseLayerWithLoRA._forward_with_delta)
 
 
 class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
@@ -1072,6 +1093,14 @@ class LinearWithLoRA(BaseLayerWithLoRA):
     not a tuple of (output, bias).
     """
 
+    @property
+    def in_features(self) -> int:
+        return self.base_layer.in_features
+
+    @property
+    def out_features(self) -> int:
+        return self.base_layer.out_features
+
     @torch.compile()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         runtime_lora_scale = self._runtime_lora_scale()
@@ -1086,12 +1115,44 @@ class LinearWithLoRA(BaseLayerWithLoRA):
         return self._add_lora_output_offset(out)
 
 
-def _use_owned_base_snapshot(
-    snapshot_base: bool, device_type: str, numel: int | None = None
-) -> bool:
-    if numel is not None and numel <= 1:
-        return snapshot_base
-    return snapshot_base or device_type not in ("cpu", "meta")
+def _snapshot_pin_budget() -> HostPinBudget | None:
+    """The worker's pinned-host allowance, or None when --pin-cpu-memory is off
+    or no worker owns a budget yet."""
+    from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+        peek_global_component_residency_manager,
+    )
+
+    manager = peek_global_component_residency_manager()
+    if manager is None or not manager.server_args.pin_cpu_memory:
+        return None
+    return manager.host_pin_budget
+
+
+def _host_snapshot(weight: torch.Tensor) -> torch.Tensor:
+    """Copy a device weight to host memory. The copy is pinned, so restoring it
+    on unmerge is a fast host-to-device copy, only while the worker's pin budget
+    covers it; otherwise it stays pageable."""
+    if weight.device.type == "cuda" and not isinstance(weight, DTensor):
+        budget = _snapshot_pin_budget()
+        size = weight.numel() * weight.element_size()
+        if (
+            budget is not None
+            and size <= budget.spendable_bytes
+            and not host_copies_would_not_fit(size)
+            and budget.request(component_name="lora_snapshot", weight_bytes=size)
+        ):
+            try:
+                host = torch.empty_like(weight, device="cpu", pin_memory=True)
+            except RuntimeError:
+                budget.release(size)
+            else:
+                # the allowance returns when the snapshot's storage is freed
+                budget.track_storage(host.untyped_storage())
+                host.copy_(weight)
+                return host
+    # copy=True copies exactly once: a device weight is not duplicated on the
+    # host again, and a host weight still gets its own storage
+    return weight.to("cpu", copy=True)
 
 
 class WeightOnlyFP8LinearWithLoRA(LinearWithLoRA):
@@ -1131,16 +1192,23 @@ def wrap_with_lora_layer(
     layer: nn.Module,
     lora_rank: int | None = None,
     lora_alpha: int | None = None,
-    snapshot_base: bool = True,
 ) -> BaseLayerWithLoRA | None:
     """
     transform the given layer to its corresponding LoRA layer
     """
+    from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+        Magi2ModalityLinearWithLoRA,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        Magi2ModalityLinear,
+    )
+
     supported_layer_types: dict[type[nn.Module], type[BaseLayerWithLoRA]] = {
         # the order matters
         # Weight-only FP8 LoRA is currently dynamic-only and intended for
         # single-GPU deployments.
         WeightOnlyFP8Linear: WeightOnlyFP8LinearWithLoRA,
+        Magi2ModalityLinear: Magi2ModalityLinearWithLoRA,
         QKVParallelLinear: QKVParallelLinearWithLoRA,
         MergedColumnParallelLinear: MergedColumnParallelLinearWithLoRA,
         ColumnParallelLinear: ColumnParallelLinearWithLoRA,
@@ -1150,16 +1218,7 @@ def wrap_with_lora_layer(
     }
     for src_layer_type, lora_layer_type in supported_layer_types.items():
         if isinstance(layer, src_layer_type):  # type: ignore[arg-type]
-            effective_snapshot_base = _use_owned_base_snapshot(
-                snapshot_base, layer.weight.device.type, layer.weight.numel()
-            )
-            ret = lora_layer_type(
-                layer,
-                lora_rank=lora_rank,
-                lora_alpha=lora_alpha,
-                snapshot_base=effective_snapshot_base,
-            )
-            return ret
+            return lora_layer_type(layer, lora_rank=lora_rank, lora_alpha=lora_alpha)
     return None
 
 

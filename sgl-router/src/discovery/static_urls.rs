@@ -35,6 +35,12 @@ pub async fn spawn(
     cfg: StaticUrlsDiscoveryConfig,
     tx: mpsc::Sender<DiscoveryEvent>,
 ) -> Result<tokio::task::JoinHandle<()>> {
+    if cfg.urls.is_empty() {
+        tracing::info!(
+            "static_urls discovery: no worker URLs configured; the pool starts empty and \
+             inference returns 503 until a worker is registered through the /workers API"
+        );
+    }
     let handle = tokio::spawn(async move {
         for url in cfg.urls {
             let spec = WorkerSpec {
