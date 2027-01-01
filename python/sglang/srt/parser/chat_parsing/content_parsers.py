@@ -184,16 +184,17 @@ def _xml_inline(text: str, args: dict, json_keys: frozenset = frozenset()) -> di
     if tag_pattern is None:
         raise ValueError("xml-inline: 'tag_pattern' content_arg is required")
     value_parser = args.get("value_parser")
-    merge = args.get("merge_duplicates", False)
+    merged_keys = set() if args.get("merge_duplicates", False) else None
 
     out: dict[str, Any] = {}
     for key, raw in _xml_tags(text, tag_pattern, json_keys):
         if key is None:
             raise ValueError(f"xml-inline: tag_pattern must have a named group 'key'. Pattern: {tag_pattern}")
         value = _sub_parse(raw, value_parser)
-        if key in out and merge:
-            if not isinstance(out[key], list):
+        if merged_keys is not None and key in out:
+            if key not in merged_keys:
                 out[key] = [out[key]]
+                merged_keys.add(key)
             out[key].append(value)
         else:
             out[key] = value

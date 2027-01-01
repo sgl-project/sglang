@@ -1260,6 +1260,18 @@ class ToolArgCoercionTest(unittest.TestCase):
         parser._coerce_tool_calls(call)
         self.assertEqual(call["function"]["arguments"], {"hour": [7, "x", 9]})
 
+    def test_merge_duplicates_preserves_array_boundaries(self):
+        """Each repeated parameter contributes one value, even when the first value is an array."""
+        template = copy.deepcopy(qwen3_template)
+        template["fields"]["tool_calls"]["content_args"]["merge_duplicates"] = True
+        text = (
+            "<tool_call><function=plot>"
+            "<parameter=points>[1,2]</parameter><parameter=points>[3,4]</parameter>"
+            "<parameter=origin>[0,0]</parameter></function></tool_call>"
+        )
+        args = _first_tool_args(parse_response(text, template, prefix=""))
+        self.assertEqual(args, {"points": [[1, 2], [3, 4]], "origin": [0, 0]})
+
     def test_already_decoded_array_is_not_cast_element_wise(self):
         tools = _set_alarm_tools(groups={"type": "array", "items": {"type": "string"}})
         call = {
