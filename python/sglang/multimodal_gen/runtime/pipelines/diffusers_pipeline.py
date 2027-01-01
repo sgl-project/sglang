@@ -36,6 +36,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor im
 from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
     SyncExecutor,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
+    normalize_output_seeds,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages import PipelineStage
 from sglang.multimodal_gen.runtime.platforms import (
@@ -282,8 +285,9 @@ class DiffusersExecutionStage(PipelineStage):
         if batch.generator is not None:
             kwargs["generator"] = batch.generator
         elif batch.seed is not None:
-            device = self._get_generator_device(batch)
-            kwargs["generator"] = torch.Generator(device=device).manual_seed(batch.seed)
+            kwargs["generator"] = self._build_generators(
+                batch, self._get_generator_device(batch)
+            )
 
         # Image input for img2img or inpainting
         image = self._load_input_image(batch)
@@ -313,6 +317,26 @@ class DiffusersExecutionStage(PipelineStage):
                     )
 
         return kwargs
+
+    def _build_generators(
+        self, batch: Req, device: str
+    ) -> torch.Generator | list[torch.Generator]:
+        if not isinstance(batch.seed, list):
+            return torch.Generator(device=device).manual_seed(batch.seed)
+        # diffusers consumes one generator per sample, in prompt-major order.
+        num_prompts = len(batch.prompt) if isinstance(batch.prompt, list) else 1
+        num_outputs = int(batch.num_outputs_per_prompt or 1)
+        seeds = [
+            seed
+            for prompt_index in range(num_prompts)
+            for seed in normalize_output_seeds(
+                batch.seed,
+                num_outputs_per_prompt=num_outputs,
+                num_prompts=num_prompts,
+                prompt_index=prompt_index,
+            )
+        ]
+        return [torch.Generator(device=device).manual_seed(int(seed)) for seed in seeds]
 
     def _get_generator_device(self, batch: Req) -> str:
         """Resolve RNG device consistently with the non-diffusers path.
