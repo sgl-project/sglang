@@ -54,8 +54,7 @@ def _limits_worker(rank, path):
 
     from sglang.srt.managers.req_types import FINISH_ABORT
     from sglang.srt.managers.tp_worker import TpModelWorker
-    from sglang.srt.mem_cache import kv_cache_builder
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache import tree_cache_builder
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
@@ -71,10 +70,7 @@ def _limits_worker(rank, path):
     allocator = build_unified_bundle(
         _FULL_WINDOW_STAGES[rank]
     ).token_to_kv_pool_allocator
-    configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
-    configurator.is_hybrid_swa = True
     runner = ModelRunner.__new__(ModelRunner)
-    runner.kv_cache_configurator = configurator
     runner.is_hybrid_swa = True
     runner.max_total_num_tokens = runner.full_max_total_num_tokens = 64
     runner.swa_max_total_num_tokens = 64
@@ -110,7 +106,7 @@ def _limits_worker(rank, path):
             get_memory().override(enable_unified_memory=True),
         ):
             # The scheduler's startup order: the final pool, then its limits.
-            kv_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
+            tree_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
             info = TpModelWorker.get_worker_info(worker)
             max_req_len, max_req_input_len = info[4], info[5]
             outcomes = []
@@ -187,7 +183,7 @@ def _stage_shares_worker(rank, path, geometries, unlike):
 
     import torch.distributed as dist
 
-    from sglang.srt.mem_cache import kv_cache_builder
+    from sglang.srt.mem_cache import tree_cache_builder
     from sglang.srt.runtime_context import get_memory, get_parallel
 
     setup_allocator_context()
@@ -209,7 +205,7 @@ def _stage_shares_worker(rank, path, geometries, unlike):
         ):
             before = None if unlike else _ratio_host_sizes(allocator)
             try:
-                kv_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
+                tree_cache_builder.agree_on_stage_request_capacity(tp_worker=worker)
             except ValueError as error:
                 record = str(error)
             else:
@@ -321,7 +317,6 @@ def _loop_worker(rank, path, level, drift_round):
             self.checkpoint_manager = NS(pp_step=lambda all_ranks: None)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
             self.invariant_checker = NS(run=lambda *args: None)
-            self.new_token_ratio_tracker = NS(current=0.5)
             self.chunked_req = None
             self.forward_ct = 0
             self.waiting_queue = []

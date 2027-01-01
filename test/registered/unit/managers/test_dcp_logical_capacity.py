@@ -81,7 +81,7 @@ def make_worker(dcp_size):
     kv = NS(size=PHYSICAL, mem_usage=8.89)
     runner = ModelRunner.__new__(ModelRunner)
     runner.server_args = NS(dcp_size=dcp_size)
-    runner.kv_cache_configurator = make_configurator()
+    runner.kv_loc_space_scale = make_configurator().loc_space_scale
     runner.is_hybrid_swa = False
     runner.max_total_num_tokens = PHYSICAL
     runner.max_running_requests = 64
@@ -210,10 +210,14 @@ class TestDcpLogicalCapacity(CustomTestCase):
         self.assertEqual(runner.logical_max_total_num_tokens, 64 * 8)
 
         # Draft sizes already carry loc_space_scale; SWA never widens.
-        runner.kv_cache_configurator = make_configurator(is_draft_worker=True)
+        runner.kv_loc_space_scale = make_configurator(
+            is_draft_worker=True
+        ).loc_space_scale
         self.assertEqual(runner.logical_max_total_num_tokens, 64)
         runner.is_hybrid_swa = True
-        runner.kv_cache_configurator = make_configurator(is_hybrid_swa=True)
+        runner.kv_loc_space_scale = make_configurator(
+            is_hybrid_swa=True
+        ).loc_space_scale
         runner.full_max_total_num_tokens = 32
         runner.swa_max_total_num_tokens = 16
         self.assertEqual(runner.logical_max_total_num_tokens, 64)
