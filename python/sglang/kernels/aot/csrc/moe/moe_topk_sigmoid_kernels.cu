@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cfloat>
 #include <torch/all.h>
 
 #ifndef USE_ROCM
@@ -100,7 +101,10 @@ __launch_bounds__(TPB) __global__ void moeSigmoid(
 
 template <int TPB>
 __launch_bounds__(TPB) __global__ void moeTopK(
-    const float* inputs_after_sigmoid,
+    // Non-const: selected experts are masked by value below, so they cannot
+    // be selected again in later iterations. The workspace is a scratch
+    // buffer owned by this call and is discarded afterwards.
+    float* inputs_after_sigmoid,
     const bool* finished,
     float* output,
     int* indices,
@@ -123,22 +127,21 @@ __launch_bounds__(TPB) __global__ void moeTopK(
   const int thread_read_offset = blockIdx.x * num_experts;
   float row_sum_for_renormalize = 0;
   for (int k_idx = 0; k_idx < k; ++k_idx) {
-    thread_kvp.key = 0;
-    thread_kvp.value = -1.f;  // This is OK because inputs are probabilities
+    // The workspace holds sigmoid(logit) + correction_bias, which can fall
+    // below -1 when the bias is very negative, so the sentinel must be
+    // smaller than any finite score. The old {0, -1.f} sentinel beat every
+    // remaining expert, routing the slot to a duplicate expert 0; the
+    // write-back then subtracted correction_bias[0] from -1.f and fabricated
+    // weights above 1. The sentinel key (num_experts) can never be a real
+    // expert, so a sentinel win is also detectable below.
+    thread_kvp.key = num_experts;
+    thread_kvp.value = -FLT_MAX;
 
     cub_kvp inp_kvp;
     for (int expert = threadIdx.x; expert < num_experts; expert += TPB) {
       const int idx = thread_read_offset + expert;
       inp_kvp.key = expert;
       inp_kvp.value = inputs_after_sigmoid[idx];
-
-      for (int prior_k = 0; prior_k < k_idx; ++prior_k) {
-        const int prior_winning_expert = indices[k * block_row + prior_k];
-
-        if (prior_winning_expert == expert) {
-          inp_kvp = thread_kvp;
-        }
-      }
 
       thread_kvp = arg_max(inp_kvp, thread_kvp);
     }
@@ -152,13 +155,23 @@ __launch_bounds__(TPB) __global__ void moeTopK(
 
       const int idx = k * block_row + k_idx;
       float val = result_kvp.value;
-      if (correction_bias != nullptr) {
+      // The sentinel key can only win if every score is -FLT_MAX or lower;
+      // never index correction_bias with it.
+      if (correction_bias != nullptr && expert < num_experts) {
         val -= correction_bias[expert];
       }
       output[idx] = val;
       indices[idx] = should_process_row ? (expert - start_expert) : num_experts;
       assert(indices[idx] >= 0);
       row_sum_for_renormalize += val;
+
+      // Mask the selected expert by value so it cannot be selected again.
+      // Masking by value (rather than by the stored index) also stays
+      // correct when expert-parallel ranges shift the stored indices, and it
+      // covers winners this node does not own.
+      if (expert < num_experts) {
+        inputs_after_sigmoid[thread_read_offset + expert] = -FLT_MAX;
+      }
     }
     __syncthreads();
   }
@@ -359,8 +372,11 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__ void topkGatingSigmoid(
       // Only the thread in the group which produced the max will reset the "winning" value to -inf.
       if (thread_group_idx == thread_to_clear_in_group) {
         const int offset_for_expert = expert % ELTS_PER_LDG;
-        // Safe to set to any negative value since row_chunk values must be between 0 and 1.
-        row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -10000.f;
+        // Mask with the smallest finite float: row_chunk holds
+        // sigmoid(logit) + correction_bias, which can fall below -10000
+        // when the bias is very negative, so -10000.f could be re-selected
+        // as the next maximum and duplicate the expert.
+        row_chunk[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -FLT_MAX;
       }
     }
   }
