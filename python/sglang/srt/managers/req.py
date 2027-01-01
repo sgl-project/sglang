@@ -1081,7 +1081,6 @@ class Req(ReqDllmMixin):
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
             or self.inherits_session_context
-            or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
             or not self.multimodal_inputs.has_causal_image_positions
