@@ -18,7 +18,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _DOC_DIR = Path(__file__).resolve().parents[4] / "docs" / "docs" / "advanced_features"
 _DOC_PATH = _DOC_DIR / "server_arguments.mdx"
@@ -139,6 +139,15 @@ class TestServerArgsDocsCoverage(CustomTestCase):
             "annotation, or Arg(no_cli=True)). Fix or delete the mention:\n  "
             + "\n  ".join(stale),
         )
+
+    def test_cli_help_formats_cleanly(self):
+        """Formatting --help exercises argparse %-interpolation across every
+        registered flag, catching unescaped literal percent signs."""
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        help_text = parser.format_help()
+        self.assertIn("--model-path", help_text)
+        self.assertIn("--mm-preprocess-cache-size-mb", help_text)
 
 
 if __name__ == "__main__":

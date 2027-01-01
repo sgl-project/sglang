@@ -26,10 +26,9 @@ struct HcCombineParams {
  *   a[m, c] = 2 * sigmoid(dot(normed_residual[m, :], inject_weight[c, :]) / kHcCount)
  *   output[m, c*H + i] = residual[m, c*H + i] + a[m, c] * block_output[m, i]
  *
- * One CTA handles one token row. Phase 1 computes the kHcCount gate values with a
- * block reduction over the full HC*H row (fp32 accumulation). Phase 2 streams the
- * HC*H output elements with vectorized 16B accesses; the block_output row is only
- * H elements, so its re-read per branch stays in L2.
+ * A CTA computes all gates for a token or a single branch's gate. Each gate
+ * reduces the full HC*H row in fp32. The CTA then writes the corresponding
+ * output elements with vectorized 16B accesses.
  *
  * \tparam kHcCount    Number of hyper-connection branches (4 in production).
  * \tparam kHiddenSize Per-branch hidden size H. HC*H must be a multiple of
@@ -37,7 +36,7 @@ struct HcCombineParams {
  * \tparam kUsePDL     Whether to emit the PDL wait/trigger pair.
  * \tparam Float       Element type: bf16_t | fp16_t.
  */
-template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
+template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float, bool kPerBranch = false>
 __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams __grid_constant__ params) {
   using namespace device;
   using Float2 = packed_t<Float>;
@@ -50,13 +49,18 @@ __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams _
   constexpr uint32_t kVecsPerBranch = kHiddenSize / kVecLen;      // 320 for 2560
   constexpr uint32_t kNumWarps = kNumThreads / kWarpThreads;
 
+  constexpr uint32_t kOutputIters = kPerBranch ? 1 : kVecsPerThread;
+  constexpr uint32_t kGates = kPerBranch ? 1 : kHcCount;
+  static_assert(!kPerBranch || kVecsPerBranch == kNumThreads);
+  const uint32_t first_branch = kPerBranch ? blockIdx.y : 0;
+
   const auto gmem = tile::Memory<Storage>::cta(kNumThreads);
   const uint32_t m = blockIdx.x;
 
   const auto y_ptr = pointer::offset<Float>(params.block_output, static_cast<int64_t>(m) * kHiddenSize);
   const auto r_ptr = pointer::offset<Float>(params.residual, static_cast<int64_t>(m) * kRowSize);
   const auto n_ptr = pointer::offset<Float>(params.normed_residual, static_cast<int64_t>(m) * kRowSize);
-  const auto w_ptr = static_cast<const Float*>(params.inject_weight);
+  const auto w_ptr = static_cast<const Float*>(params.inject_weight) + first_branch * kRowSize;
   const auto out_ptr = pointer::offset<Float>(params.output, static_cast<int64_t>(m) * kRowSize);
 
   PDLWaitPrimary<kUsePDL>();
@@ -68,9 +72,9 @@ __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams _
     n_vec[j] = gmem.load(n_ptr, j);
   }
 
-  float acc[kHcCount];
+  float acc[kGates];
 #pragma unroll
-  for (int c = 0; c < kHcCount; ++c) {
+  for (int c = 0; c < kGates; ++c) {
     const auto wc_ptr = w_ptr + static_cast<int64_t>(c) * kRowSize;
     float sum = 0.0f;
 #pragma unroll
@@ -86,18 +90,18 @@ __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams _
     acc[c] = warp::reduce_sum(sum);
   }
 
-  __shared__ float smem[kHcCount][kNumWarps];
+  __shared__ float smem[kGates][kNumWarps];
   const uint32_t warp_id = threadIdx.x / kWarpThreads;
   const uint32_t lane = threadIdx.x % kWarpThreads;
   if (lane == 0) {
 #pragma unroll
-    for (int c = 0; c < kHcCount; ++c) {
+    for (int c = 0; c < kGates; ++c) {
       smem[c][warp_id] = acc[c];
     }
   }
   __syncthreads();
-  __shared__ float a_shared[kHcCount];
-  if (threadIdx.x < kHcCount) {
+  __shared__ float a_shared[kGates];
+  if (threadIdx.x < kGates) {
     float total = 0.0f;
 #pragma unroll
     for (uint32_t w = 0; w < kNumWarps; ++w) {
@@ -107,16 +111,15 @@ __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams _
   }
   __syncthreads();
 
-  // Phase 2: stream the output row. Vector `vec_idx` lies entirely inside
-  // branch `vec_idx / kVecsPerBranch` (H is a multiple of kVecLen).
+  // Phase 2: write only the branches whose gates this CTA computed.
 #pragma unroll
-  for (uint32_t j = 0; j < kVecsPerThread; ++j) {
+  for (uint32_t j = 0; j < kOutputIters; ++j) {
     const uint32_t vec_idx = threadIdx.x + j * kNumThreads;
     const uint32_t branch = vec_idx / kVecsPerBranch;
     const uint32_t col_in_branch = (vec_idx % kVecsPerBranch) * kVecLen;
     const float a = a_shared[branch];
 
-    const Storage r_vec = gmem.load(r_ptr, j);
+    const Storage r_vec = gmem.load(r_ptr, first_branch + j);
     Storage y_vec;
     y_vec.load(y_ptr, col_in_branch / kVecLen);
     Storage out_vec;
@@ -126,13 +129,13 @@ __global__ __launch_bounds__(256) void hc_combine_kernel(const HcCombineParams _
       const auto [yx, yy] = cast<fp32x2_t>(y_vec[i]);
       out_vec[i] = cast<Float2>(fp32x2_t{rx + a * yx, ry + a * yy});
     }
-    gmem.store(out_ptr, out_vec, j);
+    gmem.store(out_ptr, out_vec, first_branch + j);
   }
 
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename DType>
+template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename DType, bool kBranchParallel = false>
 struct HcCombineKernel {
   static_assert(sizeof(DType) == 2, "HcCombine only supports 2-byte dtypes");
   static_assert(kHcCount > 0, "kHcCount must be positive");
@@ -142,7 +145,7 @@ struct HcCombineKernel {
   static constexpr uint32_t kBlockSize = 256;
 
   /**
-   * \brief Validate tensors and launch one CTA per token row.
+   * \brief Validate tensors and launch the combine kernel.
    * \param block_output    [M, H] contiguous
    * \param residual        [M, HC * H] contiguous
    * \param normed_residual [M, HC * H] contiguous, same dtype/device as residual
@@ -184,6 +187,16 @@ struct HcCombineKernel {
     };
 
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
+    if constexpr (kBranchParallel) {
+      // SM90, BF16, 4x2048. Each CTA reads the entire normalized row.
+      // Preserve the row kernel when the output aliases a shared input.
+      if (num_tokens <= 32 && params.output != params.normed_residual && params.output != params.block_output) {
+        constexpr auto branch_kernel = hc_combine_kernel<kHcCount, kHiddenSize, kUsePDL, DType, true>;
+        LaunchKernel(dim3(num_tokens, kHcCount), kBlockSize, device.unwrap())
+            .enable_pdl(kUsePDL)(branch_kernel, params);
+        return;
+      }
+    }
     LaunchKernel(num_tokens, kBlockSize, device.unwrap())  //
         .enable_pdl(kUsePDL)(kernel, params);
   }

@@ -14,7 +14,6 @@
 # ==============================================================================
 """Inference-only Qwen3-VL model compatible with HuggingFace weights."""
 
-import math
 from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -37,21 +36,20 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.managers.req_types import MultimodalDataItem
-from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
 from sglang.srt.models.qwen3_vl_moe import (
     Qwen3MoeLLMModel,
+    Qwen3MoeWeightLoader,
     Qwen3VLMoeForConditionalGeneration,
-    load_fused_expert_weights,
 )
 from sglang.srt.multimodal.mrope_rope_index import (
     _get_feat_extract_output_lengths,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import is_cpu, is_npu, logger
 
 _is_cpu = is_cpu()
@@ -103,9 +101,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
         self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.dropout = config.dropout
         self.activation_fn = ACT2FN[config.activation_function]
-        self.activation_dropout = config.activation_dropout
         tp_size = get_parallel().tp_size
         use_replicated = config.encoder_ffn_dim % tp_size != 0
         fc1_cls = ReplicatedLinear if use_replicated else ColumnParallelLinear
@@ -193,12 +189,9 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
 
     def __init__(self, config: Qwen3OmniMoeAudioEncoderConfig, quant_config=None):
         super().__init__(config)
-        self.dropout = config.dropout
 
         embed_dim = config.d_model
-        self.num_mel_bins = config.num_mel_bins
         self.max_source_positions = config.max_source_positions
-        self.embed_scale = math.sqrt(embed_dim) if config.scale_embedding else 1.0
         self.n_window = config.n_window
         self.positional_embedding = SinusoidsPositionEmbedding(
             self.max_source_positions, embed_dim
@@ -245,23 +238,14 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
         self.n_window_infer = self.config.n_window_infer
         self.conv_chunksize = self.config.conv_chunksize
 
-    def get_input_embeddings(self) -> nn.Module:
-        return self.conv1
-
-    def set_input_embeddings(self, value: nn.Module):
-        self.conv1 = value
-
     def forward(
         self,
         input_features,
         feature_lens=None,
-        aftercnn_lens=None,
     ):
         r"""
         feature_lens (`torch.LongTensor` of shape `(batch_size,)`):
             mel length
-        aftercnn_lens (`torch.LongTensor` of shape `(batch_size,)`):
-            mel length after cnn
         """
         aftercnn_lens = _get_feat_extract_output_lengths(feature_lens)
         chunk_num = torch.ceil(feature_lens / (self.n_window * 2)).long()
@@ -350,15 +334,6 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
         hidden_states = self.act(hidden_states)
         hidden_states = self.proj2(hidden_states)[0]
         return BaseModelOutput(last_hidden_state=hidden_states)
-
-    # Ignore copy
-    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor):
-        """
-        Computes the output length of the convolutional layers and the output length of the audio encoder
-        """
-        input_lengths = (input_lengths - 1) // 2 + 1
-        output_lengths = (input_lengths - 2) // 2 + 1
-        return input_lengths, output_lengths
 
 
 class Qwen3OmniMoeVisionPatchMerger(nn.Module):
@@ -469,6 +444,7 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
 
 class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGeneration):
     config: Qwen3OmniMoeThinkerConfig
+    vision_weight_prefixes = ("visual.", "audio_tower.")
 
     def __init__(
         self,
@@ -479,19 +455,23 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
         super().__init__(
             config, quant_config, prefix, language_model_cls=Qwen3MoeLLMModel
         )
-        self.audio_tower = Qwen3OmniMoeAudioEncoder(config.audio_config, quant_config)
-        self.visual = Qwen3OmniMoeVisionEncoder(
-            config.vision_config,
-            quant_config=quant_config,
-            norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-            prefix=add_prefix("visual", prefix),
-        )
-        self.pad_token_id = (
-            self.config.pad_token_id if self.config.pad_token_id is not None else -1
-        )
+        if should_skip_vision_tower(config):
+            self.audio_tower = None
+            self.visual = None
+        else:
+            self.audio_tower = Qwen3OmniMoeAudioEncoder(
+                config.audio_config, quant_config
+            )
+            self.visual = Qwen3OmniMoeVisionEncoder(
+                config.vision_config,
+                quant_config=quant_config,
+                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+                prefix=add_prefix("visual", prefix),
+            )
 
     def get_audio_feature(self, items: List[MultimodalDataItem]):
-        device = next(self.audio_tower.parameters()).device
+        audio_tower = require_vision_tower(self.audio_tower, type(self).__name__)
+        device = next(audio_tower.parameters()).device
         feature_attention_mask = (
             torch.cat([item.feature_attention_mask for item in items], dim=0)
             .type(torch.long)
@@ -502,22 +482,13 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
             .type(self.audio_tower.dtype)
             .to(next(self.audio_tower.parameters()).device)
         )
-        if feature_attention_mask is not None:
-            audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
-            input_features = input_features.permute(0, 2, 1)[
-                feature_attention_mask.bool()
-            ].permute(1, 0)
-        else:
-            audio_feature_lengths = None
-
-        feature_lens = (
-            audio_feature_lengths
-            if audio_feature_lengths is not None
-            else feature_attention_mask.sum(-1)
-        )
+        audio_feature_lengths = torch.sum(feature_attention_mask, dim=1)
+        input_features = input_features.permute(0, 2, 1)[
+            feature_attention_mask.bool()
+        ].permute(1, 0)
         audio_outputs = self.audio_tower(
             input_features,
-            feature_lens=feature_lens,
+            feature_lens=audio_feature_lengths,
         )
         audio_features = audio_outputs.last_hidden_state
 
@@ -525,6 +496,13 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 
 
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
+    vision_weight_prefixes = (
+        "thinker.visual.",
+        "thinker.model.visual.",
+        "thinker.audio_tower.",
+        "thinker.model.audio_tower.",
+    )
+
     def __init__(
         self,
         config: Qwen3VLMoeConfig,
@@ -542,177 +520,24 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         self.forward = self.thinker.forward
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        ]
-
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=self.config.num_experts,
+        loader = Qwen3MoeWeightLoader(
+            self, self.thinker.config.num_experts, skip_missing_experts=True
         )
-
-        # Skip loading extra parameters for GPTQ/modelopt models.
-        ignore_suffixes = (
-            ".bias",
-            "_bias",
-            ".k_scale",
-            "_k_scale",
-            ".v_scale",
-            "_v_scale",
-            ".weight_scale",
-            "_weight_scale",
-            ".input_scale",
-            "_input_scale",
-        )
-
-        is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
-
-        num_experts = self.config.num_experts
-
-        # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
-        params_dict = dict(self.named_parameters())
-
-        for name, loaded_weight in weights:
-            name = name.replace(r"model.language_model.", r"model.")
-
+        for name, weight in weights:
+            if self.thinker.visual is None and name.startswith(
+                self.vision_weight_prefixes
+            ):
+                continue
             if ("talker" in name or "code2wav" in name) and not self.enable_talker:
                 continue
-
             name = name.replace(".self_attn.out_proj", ".self_attn.proj")
-
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if "experts.gate_up_proj" in name or "experts.down_proj" in name:
-                    is_fused_expert = True
-                    expert_params_mapping = fused_expert_params_mapping
-
-                # Skip non-stacked layers and experts (experts handled below).
-                if weight_name not in name:
-                    continue
-                if "visual" in name:
-                    continue
-
-                # We have mlp.experts[0].gate_proj in the checkpoint.
-                # Since we handle the experts below in expert_params_mapping,
-                # we need to skip here BEFORE we update the name, otherwise
-                # name will be updated to mlp.experts[0].gate_up_proj, which
-                # will then be updated below in expert_params_mapping
-                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
-                if "mlp.experts" in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                # Skip loading extra parameters for GPTQ/modelopt models.
-                if name.endswith(ignore_suffixes) and name not in params_dict:
-                    continue
-                # [TODO] Skip layers that are on other devices (check if sglang has a similar function)
-                # if is_pp_missing_parameter(name, self):
-                #     continue
-
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                # Track if this is an expert weight to enable early skipping
-                is_expert_weight = False
-
-                for mapping in expert_params_mapping:
-                    param_name, weight_name, expert_id, shard_id = mapping
-                    if weight_name not in name:
-                        continue
-                    if "visual" in name or "audio_tower" in name:
-                        continue
-                    # Anyway, this is an expert weight and should not be
-                    # attempted to load as other weights later
-                    is_expert_weight = True
-                    name_mapped = name.replace(weight_name, param_name)
-                    if is_fused_expert:
-                        loaded_weight = loaded_weight.transpose(-1, -2)  # no bias
-                        if "experts.gate_up_proj" in name:
-                            loaded_weight = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight[0],
-                                "w1",
-                                num_experts,
-                            )
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight[1],
-                                "w3",
-                                num_experts,
-                            )
-                        else:
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight,
-                                shard_id,
-                                num_experts,
-                            )
-                    else:
-                        # Skip loading extra parameters for GPTQ/modelopt models.
-                        if (
-                            name_mapped.endswith(ignore_suffixes)
-                            and name_mapped not in params_dict
-                        ):
-                            continue
-                        if name_mapped in params_dict.keys():
-                            param = params_dict[name_mapped]
-                        else:
-                            continue
-                        # We should ask the weight loader to return success or
-                        # not here since otherwise we may skip experts with
-                        # # other available replicas.
-                        weight_loader = param.weight_loader
-                        weight_loader(
-                            param,
-                            loaded_weight,
-                            name_mapped,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
-                        )
-                    name = name_mapped
-                    break
-                else:
-                    if is_expert_weight:
-                        # This is an expert weight but not mapped to this rank, skip all remaining processing
-                        continue
-                    if "visual" in name or "audio_tower" in name:
-                        # adapt to VisionAttention
-                        name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
-                        name = name.replace(r"model.visual.", r"visual.")
-                        name = name.replace(r"attn.out_proj.", r"attn.proj.")
-
-                    # Skip loading extra parameters for GPTQ/modelopt models.
-                    if name.endswith(ignore_suffixes) and name not in params_dict:
-                        continue
-
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
-                    else:
-                        logger.warning(
-                            f"Loaded weight with {name=} not found in params_dict"
-                        )
+            if "visual" in name or "audio_tower" in name:
+                name = name.replace("attn.out_proj.", "attn.proj.")
+            missing = loader.load(name, weight)
+            if missing:
+                logger.warning(
+                    "Loaded weight with name=%r not found in params_dict", missing
+                )
 
 
 EntryClass = Qwen3OmniMoeForConditionalGeneration

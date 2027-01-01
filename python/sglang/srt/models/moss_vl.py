@@ -12,7 +12,10 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.activations import ACT2FN
 
-from sglang.srt.environ import envs
+from sglang.media_input.vision_grid import (
+    vision_interpolation_grid,
+    vision_position_ids,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -51,6 +54,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.req_types import MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2_5_vl import Qwen2_5_VisionRotaryEmbedding
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -309,27 +313,7 @@ class MossVLVisionModel(nn.Module):
         return self.patch_embed.proj.weight.device
 
     def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        pos_ids = []
-        for t, h, w in grid_thw:
-            hpos_ids = torch.arange(h).unsqueeze(1).expand(-1, w)
-            hpos_ids = hpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            hpos_ids = hpos_ids.permute(0, 2, 1, 3).flatten()
-
-            wpos_ids = torch.arange(w).unsqueeze(0).expand(h, -1)
-            wpos_ids = wpos_ids.reshape(
-                h // self.spatial_merge_size,
-                self.spatial_merge_size,
-                w // self.spatial_merge_size,
-                self.spatial_merge_size,
-            )
-            wpos_ids = wpos_ids.permute(0, 2, 1, 3).flatten()
-            pos_ids.append(torch.stack([hpos_ids, wpos_ids], dim=-1).repeat(t, 1))
-        pos_ids = torch.cat(pos_ids, dim=0)
+        pos_ids = vision_position_ids(grid_thw, self.spatial_merge_size)
         max_grid_size = int(grid_thw[:, 1:].max())
         # The vision rotary forward takes 1-D position_ids on the input device (grid_thw is CPU).
         rotary_pos_emb_full = self.rotary_pos_emb(
@@ -411,69 +395,18 @@ class MossVLVisionModel(nn.Module):
     def fast_pos_embed_interpolate_vectorized(
         self, grid_thw: torch.Tensor
     ) -> torch.Tensor:
-        """Vectorized fast_pos_embed_interpolate (no per-image loop).
-
-        Same result as the loop version; the cost no longer scales with the number
-        of images.
-        """
         num_grid_per_side = int(self.num_position_embeddings**0.5)
-        m = self.spatial_merge_size
         device = self.pos_embed.weight.device
         dtype = self.pos_embed.weight.dtype
 
-        grid_list = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
-        ts = [int(g[0]) for g in grid_list]
-        hs = [int(g[1]) for g in grid_list]
-        ws = [int(g[2]) for g in grid_list]
-        num_images = len(grid_list)
-
-        hw_list = [h * w for h, w in zip(hs, ws)]
-        thw_list = [t * s for t, s in zip(ts, hw_list)]
-        total_hw = sum(hw_list)
-        total_out = sum(thw_list)
-
-        def _exclusive_prefix(sizes):
-            out, acc = [], 0
-            for s in sizes:
-                out.append(acc)
-                acc += s
-            return torch.tensor(out, device=device, dtype=torch.long)
-
-        hw_off = _exclusive_prefix(hw_list)
-        thw_off = _exclusive_prefix(thw_list)
-        image_arange = torch.arange(num_images, device=device)
-
-        base_image_id = torch.repeat_interleave(
-            image_arange, torch.tensor(hw_list, device=device)
+        h_idxs, w_idxs, frame_indices = vision_interpolation_grid(
+            grid_thw, self.spatial_merge_size, num_grid_per_side, device
         )
-        base_local = torch.arange(total_hw, device=device) - hw_off[base_image_id]
-        w_of = torch.tensor(ws, device=device)[base_image_id]
-        row = base_local // w_of
-        col = base_local % w_of
-
-        uniq_h, inv_h = torch.unique(
-            torch.tensor(hs, device=device), return_inverse=True
-        )
-        uniq_w, inv_w = torch.unique(
-            torch.tensor(ws, device=device), return_inverse=True
-        )
-        h_luts = [
-            torch.linspace(0, num_grid_per_side - 1, int(h), device=device)
-            for h in uniq_h.tolist()
-        ]
-        w_luts = [
-            torch.linspace(0, num_grid_per_side - 1, int(w), device=device)
-            for w in uniq_w.tolist()
-        ]
-        h_lut_off = _exclusive_prefix([len(x) for x in h_luts])
-        w_lut_off = _exclusive_prefix([len(x) for x in w_luts])
-        h_idxs = torch.cat(h_luts)[h_lut_off[inv_h[base_image_id]] + row]
-        w_idxs = torch.cat(w_luts)[w_lut_off[inv_w[base_image_id]] + col]
 
         h_floor = h_idxs.int()
         w_floor = w_idxs.int()
-        h_ceil = (h_idxs.int() + 1).clip(max=num_grid_per_side - 1)
-        w_ceil = (w_idxs.int() + 1).clip(max=num_grid_per_side - 1)
+        h_ceil = (h_floor + 1).clip(max=num_grid_per_side - 1)
+        w_ceil = (w_floor + 1).clip(max=num_grid_per_side - 1)
         dh = h_idxs - h_floor
         dw = w_idxs - w_floor
 
@@ -499,28 +432,7 @@ class MossVLVisionModel(nn.Module):
         ).to(dtype=dtype)
         pe = self.pos_embed(indices) * weights[:, :, None]
         base_embeds = pe[0] + pe[1] + pe[2] + pe[3]  # [total_hw, C]
-
-        out_image_id = torch.repeat_interleave(
-            image_arange, torch.tensor(thw_list, device=device)
-        )
-        pos_in_image = torch.arange(total_out, device=device) - thw_off[out_image_id]
-        hw_of_out = torch.tensor(hw_list, device=device)[out_image_id]
-        frame_idx = pos_in_image // hw_of_out
-        local_idx = pos_in_image % hw_of_out
-        patch = base_embeds[hw_off[out_image_id] + local_idx]
-
-        all_w = torch.tensor(ws, device=device)[out_image_id]
-        rows = local_idx // all_w
-        cols = local_idx % all_w
-        out_within = (
-            frame_idx * hw_of_out
-            + ((rows // m) * (all_w // m) + (cols // m)) * m * m
-            + (rows % m) * m
-            + (cols % m)
-        )
-        merged = torch.empty_like(patch)
-        merged[out_within + thw_off[out_image_id]] = patch
-        return merged
+        return base_embeds if frame_indices is None else base_embeds[frame_indices]
 
     def forward(
         self,
@@ -530,10 +442,7 @@ class MossVLVisionModel(nn.Module):
         x = x.to(device=self.device, dtype=self.dtype)
         x = self.patch_embed(x)
 
-        if (
-            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
-            and grid_thw.shape[0] >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
-        ):
+        if grid_thw.shape[0] >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES:
             pos_embeds = self.fast_pos_embed_interpolate_vectorized(grid_thw)
         else:
             pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
@@ -575,31 +484,6 @@ class MossVLVisionModel(nn.Module):
         # Merger: concatenate last hidden state + deepstack features, then project
         x = self.merger(x, deepstack_features)
         return x
-
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set:
-        stacked_params_mapping = [
-            ("attn.qkv.", "attn.q.", "q"),
-            ("attn.qkv.", "attn.k.", "k"),
-            ("attn.qkv.", "attn.v.", "v"),
-        ]
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
-        loaded_params: set = set()
-
-        for name, loaded_weight in weights:
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            loaded_params.add(name)
-        return loaded_params
 
 
 # ==================== Cross-Attention Components ====================
@@ -801,10 +685,6 @@ class MossVLCrossAttentionDecoderLayer(nn.Module):
             hidden_act=config.hidden_act,
             quant_config=quant_config,
             prefix=add_prefix("mlp", prefix),
-        )
-        self.is_first_cross_attention_layer = (
-            bool(config.cross_attention_layers)
-            and layer_id == config.cross_attention_layers[0]
         )
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -1186,7 +1066,6 @@ class MossVLForConditionalGeneration(nn.Module):
         super().__init__()
         self.config = config
         self.quant_config = quant_config
-        self.prefix = prefix
 
         vision_config = config.vision_config
         text_config = config.text_config
@@ -1312,7 +1191,7 @@ class MossVLForConditionalGeneration(nn.Module):
         pixel_values: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        """Run ViT encoder and insert separator tokens."""
+        """Run the ViT encoder; _insert_separator_tokens adds the separators."""
         hidden_states = self.visual(pixel_values, grid_thw=grid_thw)
         # hidden_states is packed: (total_vision_tokens, hidden_size)
         return hidden_states
@@ -1662,14 +1541,7 @@ class MossVLForConditionalGeneration(nn.Module):
     # ---- Weight Loading ----
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
+        stacked_params_mapping = LLAMA_STACKED_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
 

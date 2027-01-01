@@ -1,6 +1,8 @@
-"""K3 GPU preprocess: shared batched pipeline hook contract (CPU parts)."""
+"""Kimi checkpoint-exact preprocessing: the parts that are checkable on the CPU."""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -8,108 +10,226 @@ import torch
 from PIL import Image
 
 from sglang.srt.multimodal.kimi_k3_image_processing import (
-    fill_transparent_bg as _fill_transparent_bg,
+    composite_transparent_bg,
+    to_chw_uint8,
 )
-from sglang.srt.multimodal.processors.kimi_k25 import _resize_bicubic_if_needed
+from sglang.srt.multimodal.processors import kimi_k3
+from sglang.srt.multimodal.processors.kimi_k3 import (
+    _host_preprocess_frames,
+    _preprocess_k3_video,
+)
+from sglang.srt.multimodal.processors.kimi_k25 import (
+    navit_resize_config,
+    normalization_lut,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+# Kimi-K3's preprocessor_config.json transparent_bg_config.
+_K3_BACKGROUND = {
+    "pattern": "chessboard",
+    "chessboard_square_size": 8,
+    "chessboard_square_on_top_left": True,
+    "chessboard_white_value": 255,
+    "chessboard_gray_value": 180,
+}
 
 
-def _natural_image(height: int, width: int) -> np.ndarray:
-    """Deterministic natural-image-like content: gradients, hard edges,
-    and high-frequency texture (the aliasing-sensitive case)."""
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
-    base = (
-        127
-        + 60 * np.sin(2 * np.pi * xx / (width / 7.3))
-        + 50 * np.cos(2 * np.pi * yy / (height / 5.1))
+def _checkpoint_normalize(x, mean, std):
+    # media_utils.normalize, called with float64 mean and 1 / std arrays.
+    x = (x / 255.0).astype(np.float32)
+    x -= np.array(mean)
+    x *= 1.0 / np.array(std)
+    return x
+
+
+def _checkpoint_fill(rgba, config):
+    # media_utils.fill_transparent_bg_with on np.array(image.convert("RGBA")).
+    height, width = rgba.shape[:2]
+    if config["pattern"] == "chessboard":
+        square = config["chessboard_square_size"]
+        bg = (
+            np.ones((height, width, 3), dtype=np.uint8)
+            * config["chessboard_white_value"]
+        )
+        for y in range(0, height, square):
+            for x in range(0, width, square):
+                if (y // square + x // square) % 2 == (
+                    1 if config["chessboard_square_on_top_left"] else 0
+                ):
+                    bg[y : y + square, x : x + square] = config["chessboard_gray_value"]
+    else:
+        value = {"white": 255, "black": 0, "gray": 128}[config["pattern"]]
+        bg = np.full((height, width, 3), value, dtype=np.uint8)
+    alpha = rgba[:, :, 3].astype(np.float32) / 255.0
+    alpha_3d = np.stack([alpha] * 3, axis=2)
+    return (alpha_3d * rgba[:, :, :3] + (1 - alpha_3d) * bg).astype(np.uint8)
+
+
+def _checkpoint_resize(image, size):
+    # image_to_np with transparent_bg_fill_stage="after_resize", up to the
+    # conversion that precedes compositing.
+    image = image.resize(size, resample=Image.Resampling.BICUBIC)
+    if image.mode == "RGB":
+        return np.asarray(image)
+    has_alpha = "A" in image.getbands() or "transparency" in image.info
+    return np.asarray(image.convert("RGBA" if has_alpha else "RGB"))
+
+
+def _source(mode):
+    rng = np.random.default_rng(len(mode))
+    rgb = rng.integers(0, 256, (61, 47, 3), dtype=np.uint8)
+    alpha = rng.integers(0, 256, (61, 47), dtype=np.uint8)
+    alpha[:20, :20] = 0
+    if mode in ("RGB", "RGB+trns", "CMYK"):
+        image = Image.fromarray(rgb, "RGB")
+        if mode == "CMYK":
+            image = image.convert("CMYK")
+    elif mode in ("RGBA", "LA"):
+        image = Image.fromarray(np.dstack([rgb, alpha]), "RGBA").convert(mode)
+    elif mode in ("L", "L+trns", "1"):
+        image = Image.fromarray(rgb[..., 0], "L").convert(mode[0])
+    else:
+        image = Image.fromarray(rgb, "RGB").quantize(32)
+    if mode.endswith("+trns"):
+        image.info["transparency"] = (
+            tuple(int(v) for v in rgb[0, 0]) if image.mode == "RGB" else 3
+        )
+    return image
+
+
+def test_normalization_lut_matches_checkpoint_normalize():
+    """The checkpoint rounds to float32 after each float64 step; scale and bias do not."""
+    levels = np.repeat(np.arange(256, dtype=np.uint8)[:, None], 3, axis=1)
+    for mean, std in (
+        ((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+        ((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711)),
+    ):
+        expected = _checkpoint_normalize(levels, mean, std).T
+        assert np.array_equal(normalization_lut(mean, std).numpy(), expected)
+
+
+def test_composite_matches_checkpoint_fill():
+    """Same float32 operations as the checkpoint's numpy fill, so uint8 is bit-exact."""
+    rng = np.random.default_rng(0)
+    rgba = rng.integers(0, 256, (37, 45, 4), dtype=np.uint8)
+    rgba[0, :, 3] = np.arange(45) * 5  # spread over alpha's whole range
+    rgba[1, :, 3] = 255 - np.arange(45) * 5
+    for config in (
+        _K3_BACKGROUND,
+        {**_K3_BACKGROUND, "chessboard_square_on_top_left": False},
+        {"pattern": "white"},
+        {"pattern": "gray"},
+    ):
+        ours = composite_transparent_bg(torch.from_numpy(rgba), config)
+        assert np.array_equal(ours.numpy(), _checkpoint_fill(rgba, config)), config
+    dropped = composite_transparent_bg(torch.from_numpy(rgba), None)
+    assert np.array_equal(dropped.numpy(), rgba[..., :3])
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["RGB", "RGBA", "L", "LA", "P", "P+trns", "1", "L+trns", "RGB+trns", "CMYK"],
+)
+def test_staged_pixels_resize_like_the_checkpoint(mode):
+    """K3 resizes in the source mode and converts afterwards: staging may convert
+    first only where that commutes (P and 1 resize nearest-neighbor)."""
+    image = _source(mode)
+    config = {"new_width": 29, "new_height": 23}
+    size = (config["new_width"], config["new_height"])
+    staged = to_chw_uint8(image, config).permute(1, 2, 0).numpy()
+    # resize_rgb reproduces Image.resize on the staged RGB or RGBA pixels.
+    resized = np.asarray(Image.fromarray(staged).resize(size, Image.Resampling.BICUBIC))
+    assert np.array_equal(resized, _checkpoint_resize(image, size))
+
+
+@pytest.mark.parametrize("patch_limit", [16, 16384])
+def test_video_frames_match_checkpoint_image_preprocessing(patch_limit):
+    """Each video frame goes through the checkpoint's image path, resized or not."""
+    rng = np.random.default_rng(patch_limit)
+    frames = rng.integers(0, 256, (4, 61, 47, 3), dtype=np.uint8)
+    config = navit_resize_config(47, 61, 14, 2, patch_limit, 512, None)
+    mean, std = (
+        (0.48145466, 0.4578275, 0.40821073),
+        (0.26862954, 0.26130258, 0.27577711),
     )
-    edges = 255.0 * ((xx // 9 + yy // 7) % 2)
-    tex = 30.0 * np.sin(xx * 12.9898 + yy * 78.233)
-    img = np.clip(0.55 * base + 0.30 * edges + 0.15 * (127 + tex), 0, 255)
-    return np.stack(
-        [img, np.roll(img, 13, axis=0), np.roll(img, 29, axis=1)], axis=-1
-    ).astype(np.uint8)
+    size = (config["new_width"], config["new_height"])
+    expected = []
+    for frame in frames:
+        pixels = np.asarray(
+            Image.fromarray(frame).resize(size, Image.Resampling.BICUBIC)
+        )
+        pixels = np.pad(
+            pixels, ((0, config["pad_height"]), (0, config["pad_width"]), (0, 0))
+        )
+        x = _checkpoint_normalize(pixels, mean, std)
+        h, w = x.shape[:2]
+        patches = x.reshape(h // 14, 14, w // 14, 14, 3).transpose(0, 2, 4, 1, 3)
+        expected.append(patches.reshape(-1, 3, 14, 14))
+    ours = _host_preprocess_frames(
+        frames, config, lut=normalization_lut(mean, std), patch_size=14
+    )
+    assert np.array_equal(ours.numpy(), np.concatenate(expected))
 
 
-def test_resize_matches_pil_bicubic_golden():
-    """The GPU resize must reproduce the checkpoint processor's
-    PIL.Image.resize(..., BICUBIC) downscale: PIL antialiases (kernel support
-    scales with the ratio) and returns uint8. Without antialias=True the
-    difference on textured content reaches tens of pixel levels."""
-    arr = _natural_image(1200, 1600)
-    for target_w, target_h in ((800, 600), (1120, 840)):
-        golden = np.asarray(
-            Image.fromarray(arr).resize((target_w, target_h), Image.Resampling.BICUBIC)
-        ).astype(np.float32)
+class _Video:
+    avg_fps = 2.0
 
-        x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
-        ours = (
-            _resize_bicubic_if_needed(x, target_h, target_w)
-            .squeeze(0)
-            .permute(1, 2, 0)
-            .numpy()
+    def __init__(self, frames):
+        self._frames = frames
+        self.frame_shape = frames.shape[1:3]
+
+    def __len__(self):
+        return len(self._frames)
+
+    def get_frames_at(self, indices):
+        return [self._frames[i] for i in indices]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_video_chunks_gather_in_the_transport_dtype(dtype):
+    """Each chunk gathers from a normalization table cast once to the transport
+    dtype, and holds the bits of the fp32 chunk cast afterwards."""
+    video = _Video(
+        np.random.default_rng(0).integers(0, 256, (6, 61, 47, 3), dtype=np.uint8)
+    )
+    media_proc_cfg = {
+        "timestamp_mode": "hh:mm:ss.fff",
+        "in_patch_limit_each_frame": 16384,
+        "in_patch_limit_video": 1 << 20,
+        "max_num_frames_each_video": None,
+        "sample_fps": 2.0,
+        "temporal_merge_kernel_size": 4,
+    }
+    config = SimpleNamespace(
+        patch_size=14,
+        merge_kernel_size=2,
+        patch_limit_on_one_side=512,
+        fixed_output_tokens=None,
+        image_mean=(0.48145466, 0.4578275, 0.40821073),
+        image_std=(0.26862954, 0.26130258, 0.27577711),
+    )
+    *_, expected = _preprocess_k3_video(video, media_proc_cfg, config, None)
+
+    lut_dtypes = []
+
+    def recording_preprocess(frames, resize_config, *, lut, patch_size):
+        lut_dtypes.append(lut.dtype)
+        return _host_preprocess_frames(
+            frames, resize_config, lut=lut, patch_size=patch_size
         )
 
-        diff = np.abs(ours - golden)
-        # Integer pixel domain: everything within 1 level, most pixels exact.
-        assert diff.max() <= 1.0, f"max |diff|={diff.max()} at {target_w}x{target_h}"
-        assert (diff == 0).mean() > 0.7, f"bitwise ratio={(diff == 0).mean():.3f}"
+    with patch.object(kimi_k3, "_host_preprocess_frames", recording_preprocess):
+        *_, chunks = _preprocess_k3_video(video, media_proc_cfg, config, dtype)
 
-
-def test_fill_transparent_bg_matches_checkpoint_composite():
-    """Composite + truncation must match the checkpoint's numpy reference:
-    alpha * rgb + (1 - alpha) * chessboard, then astype(np.uint8)."""
-    cfg = {
-        "pattern": "chessboard",
-        "chessboard_square_size": 8,
-        "chessboard_square_on_top_left": True,
-        "chessboard_white_value": 255,
-        "chessboard_gray_value": 180,
-    }
-    rgba = _natural_image(32, 40)
-    alpha = ((np.mgrid[0:32, 0:40][0] * 6) % 256).astype(np.uint8)
-    img = np.concatenate([rgba, alpha[..., None]], axis=-1)
-
-    # Checkpoint reference (media_utils.fill_transparent_bg_with).
-    bg = np.ones((32, 40, 3), dtype=np.uint8) * 255
-    for y in range(0, 32, 8):
-        for x0 in range(0, 40, 8):
-            if (y // 8 + x0 // 8) % 2 == 1:
-                bg[y : y + 8, x0 : x0 + 8] = 180
-    a3 = np.stack([alpha.astype(np.float32) / 255.0] * 3, axis=2)
-    golden = (a3 * img[:, :, :3] + (1 - a3) * bg).astype(np.uint8)
-
-    x = torch.from_numpy(img).float().permute(2, 0, 1).unsqueeze(0)
-    ours = _fill_transparent_bg(x, cfg).squeeze(0).permute(1, 2, 0).numpy()
-    assert np.array_equal(ours, golden.astype(np.float32))
-
-
-def test_fill_transparent_bg_batch_matches_per_image():
-    """Compositing a batch must be bitwise identical to per-image calls
-    (the batched pipeline applies it to whole resize groups)."""
-    torch.manual_seed(0)
-    batch = torch.rand(3, 4, 8, 6) * 255.0
-    cfg = {"pattern": "chessboard", "chessboard_square_size": 2}
-
-    batched = _fill_transparent_bg(batch, cfg)
-    per_image = torch.cat(
-        [_fill_transparent_bg(batch[i : i + 1], cfg) for i in range(batch.shape[0])]
-    )
-    assert torch.equal(batched, per_image)
-
-
-def test_fill_transparent_bg_rgb_passthrough_batch():
-    batch = torch.rand(2, 3, 4, 4) * 255.0
-    assert _fill_transparent_bg(batch, {"pattern": "white"}) is batch
-
-
-def test_fill_transparent_bg_no_config_drops_alpha():
-    batch = torch.rand(2, 4, 4, 4) * 255.0
-    out = _fill_transparent_bg(batch, None)
-    assert out.shape == (2, 3, 4, 4)
-    assert torch.equal(out, batch[:, :3])
+    assert len(chunks) == len(expected) == 2
+    assert lut_dtypes == [dtype] * len(chunks)
+    for (pixels, grid), (fp32_pixels, fp32_grid) in zip(chunks, expected):
+        assert grid == fp32_grid and pixels.dtype == dtype
+        assert torch.equal(
+            pixels.view(torch.int16), fp32_pixels.to(dtype).view(torch.int16)
+        )
 
 
 if __name__ == "__main__":

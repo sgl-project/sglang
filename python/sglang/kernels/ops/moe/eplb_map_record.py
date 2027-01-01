@@ -48,10 +48,14 @@ def _eplb_map_record_hist_kernel(
     in_range = (
         valid_row & valid_logical & (physical_id >= 0) & (physical_id < num_physical)
     )
-    bin_idx = tl.where(in_range, physical_id, num_physical).to(tl.int32)
-    histogram = tl.histogram(bin_idx, NUM_BINS)
+    histogram = tl.histogram(physical_id.to(tl.int32), NUM_BINS, mask=in_range)
     bins = tl.arange(0, NUM_BINS)
-    tl.atomic_add(load_ptr + bins, histogram, mask=bins < num_physical)
+    tl.atomic_add(
+        load_ptr + bins,
+        histogram,
+        mask=(bins < num_physical) & (histogram != 0),
+        sem="relaxed",
+    )
 
 
 def _launch_map_record_hist(
@@ -77,7 +81,7 @@ def _launch_map_record_hist(
         HAS_VALID_COUNT=num_token_non_padded is not None,
         WRITE_IDS=output is not None,
         BLOCK=256,
-        NUM_BINS=1 << num_physical.bit_length(),
+        NUM_BINS=triton.next_power_of_2(num_physical),
         TOP_K=topk_ids.shape[-1],
     )
 
