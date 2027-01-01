@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Optional
 
+from sglang.srt.layers.cp.seed_rows import gather_seed_rows
 from sglang.srt.layers.cp.utils import cp_gather_after_forward, is_cp_active
 from sglang.srt.model_executor.forward_context import get_attn_backend
 
@@ -64,6 +65,46 @@ class IndexTopKShareState:
 
         self._topk_indices = topk_indices
 
+    def publish_nextn(self, topk_indices: Optional[torch.Tensor]) -> None:
+        """NextN consumes no further layers after publishing the draft seed."""
+        batch = self._forward_batch
+        if (
+            topk_indices is not None
+            and topk_indices.device.type == "npu"
+            and not self.enabled
+            and self._seed_buf is not None
+            and is_cp_active(batch)
+        ):
+            from sglang.srt.layers.cp.interleave import (
+                attn_cp_interleave_gather,
+                is_interleave_extend,
+            )
+            from sglang.srt.runtime_context import get_parallel
+
+            select = batch.spec_info.dsa_seed_topk_select
+            meta = batch.attn_cp_metadata
+            size = get_parallel().attn_cp_size
+            # Only a regular, dense interleave has owner=i%size, row=i//size.
+            # A padded shard would wrap negative indices past the last live row.
+            if (
+                is_interleave_extend(batch)
+                and select is not None
+                and select.ndim == 1
+                and meta.total_seq_lens % size == 0
+                and topk_indices.shape[0] * size == meta.total_seq_lens
+                and 0 < select.numel() < meta.total_seq_lens // size
+                and meta.per_rank_actual_token == [meta.total_seq_lens // size] * size
+                and meta.gather_index is None
+                and meta.per_rank_logical_token is None
+            ):
+                selected = gather_seed_rows(
+                    topk_indices, select, size, attn_cp_interleave_gather
+                )
+                _copy_seed(batch, self._seed_buf, selected)
+                return
+        self.update(topk_indices)
+        self.publish()
+
     def publish(self) -> None:
         if self._topk_indices is None or not self.should_publish:
             return
@@ -107,6 +148,12 @@ def write_mtp_seed(
     """
     select = forward_batch.spec_info.dsa_seed_topk_select
     src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]
+    _copy_seed(forward_batch, seed_buf, src)
+
+
+def _copy_seed(
+    forward_batch: ForwardBatch, seed_buf: torch.Tensor, src: torch.Tensor
+) -> None:
     backend = get_attn_backend().resolve(forward_batch.forward_mode)
     prepare_seed = getattr(backend, "prepare_mtp_seed_indices", None)
     if prepare_seed is not None:
