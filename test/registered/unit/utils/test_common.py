@@ -21,6 +21,7 @@ from sglang.srt.utils.device import (
     is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
+    is_integrated_gpu,
 )
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -274,13 +275,13 @@ class TestHipProbes(CustomTestCase):
     """These probes run at import time; a ROCm build with no visible GPU
     (CPU-only workers, routers) must get False instead of a CUDA init error."""
 
-    PROBES = (
-        is_hip,
+    ARCH_PROBES = (
         is_gfx95_supported,
         is_gfx115_supported,
         is_gfx942_supported,
         is_gfx1250_supported,
     )
+    PROBES = (is_cuda, is_hip, *ARCH_PROBES, is_integrated_gpu)
 
     def setUp(self):
         for probe in self.PROBES:
@@ -302,7 +303,7 @@ class TestHipProbes(CustomTestCase):
                 ("gfx1100", None),
             ):
                 props.return_value.gcnArchName = arch
-                for probe in self.PROBES[1:]:
+                for probe in self.ARCH_PROBES:
                     probe.cache_clear()
                     with self.subTest(arch=arch, probe=probe.__name__):
                         self.assertEqual(probe(), probe is expected)
@@ -319,6 +320,44 @@ class TestHipProbes(CustomTestCase):
             for probe in self.PROBES:
                 with self.subTest(probe=probe.__name__):
                     self.assertFalse(probe())
+
+
+class TestIntegratedGpuProbe(CustomTestCase):
+    def setUp(self):
+        for probe in (is_cuda, is_hip, is_integrated_gpu):
+            probe.cache_clear()
+            self.addCleanup(probe.cache_clear)
+
+    def test_reads_device_properties_on_rocm(self):
+        # ROCm builds have torch.version.cuda=None, so checking is_cuda()
+        # misclassified gfx1151 as discrete even when props.is_integrated=1.
+        cases = [
+            ("rocm", True, True),
+            ("rocm", False, False),
+            ("cuda", True, True),
+            ("cuda", False, False),
+        ]
+        for build, integrated, expected in cases:
+            with self.subTest(build=build, integrated=integrated):
+                with (
+                    mock.patch.object(
+                        torch.version, "cuda", "12.9" if build == "cuda" else None
+                    ),
+                    mock.patch.object(
+                        torch.version, "hip", "7.2" if build == "rocm" else None
+                    ),
+                    mock.patch.object(torch.cuda, "is_available", return_value=True),
+                    mock.patch.object(
+                        torch.cuda,
+                        "get_device_properties",
+                        return_value=mock.Mock(is_integrated=integrated),
+                    ) as get_props,
+                ):
+                    is_cuda.cache_clear()
+                    is_hip.cache_clear()
+                    is_integrated_gpu.cache_clear()
+                    self.assertEqual(is_integrated_gpu(), expected)
+                    get_props.assert_called_once_with(0)
 
 
 class TestDeclaredBoolEnvSpellings(CustomTestCase):
