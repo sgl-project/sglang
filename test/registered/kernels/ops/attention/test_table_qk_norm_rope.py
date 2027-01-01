@@ -200,6 +200,29 @@ def test_hybrid_ownership_and_native_parity(d, dtype, batch):
 
 
 @pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("pos_dtype", [torch.int32, torch.int64])
+def test_hybrid_negative_positions_clamped_to_zero(d, pos_dtype):
+    """Negative positions (e.g. -1 padding in empty-query MIS) clamp to table row 0."""
+    _, x, pos, qw, kw, cache = inputs(d, 5, 7, 2, 37, position_dtype=pos_dtype)
+    # Include -1 at index 0 so both valid rows and any padded half-warp row hit it.
+    pos[0] = -1
+    pos[2] = -1
+    pos[4] = -5
+    clamped_pos = pos.clamp(min=0)
+
+    expected = x.clone()
+    q_exp, k_exp, _ = expected.split([7 * d, 2 * d, 2 * d], dim=-1)
+    out_exp = qk_norm_rope(q_exp, k_exp, qw, kw, cache, clamped_pos, d, 1e-6)
+
+    actual = x.clone()
+    q_act, k_act, _ = actual.split([7 * d, 2 * d, 2 * d], dim=-1)
+    out_act = qk_norm_rope(q_act, k_act, qw, kw, cache, pos, d, 1e-6)
+
+    assert_same_bits(out_act, out_exp)
+    assert_same_bits(k_act, k_exp)
+
+
+@pytest.mark.parametrize("d", [64, 128, 256])
 @pytest.mark.parametrize("batch,hq,hk", [(1, 32, 8), (16, 8, 1), (129, 7, 2)])
 @pytest.mark.parametrize(
     "match_cuda,use_kv_out", [(False, False), (False, True), (True, False)]

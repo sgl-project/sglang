@@ -4,7 +4,7 @@ import dataclasses
 import re
 import unittest
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 from torch import nn
@@ -18,9 +18,10 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.configs.device_config import DeviceConfig
-from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.model_runner_components import load_model_utils
 from sglang.srt.model_executor.model_runner_components.startup_weight_load import (
     ModelStorageManifest,
     StartupWeightLoadManager,
@@ -29,8 +30,18 @@ from sglang.srt.model_executor.model_runner_components.startup_weight_load impor
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import initialize_capture_safe_weights
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.platforms.device_mixin import DeviceCapability
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_model,
+    get_parallel,
+    get_spec,
+    publish,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.weight_cache import coordinator
+from sglang.srt.weight_cache.coordinator import RankMessage
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -499,6 +510,147 @@ class TestStartupWeightLoadManager(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "from state"):
             manager.start_prefetch()
         self.assertEqual(trace.count("start_prefetch"), 1)
+
+
+class TestLoadSync(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", tp_size=2), role="tokenizer")
+
+    def test_preflight_checks_resolved_settings_before_loader_collectives(self):
+        """Raw BF16 loads can span devices with different compute capabilities."""
+        group = Mock(world_size=2, ranks=[4, 5])
+        config = LoadConfig(load_group=group, tp_rank=0)
+        model = _make_model_config(is_draft_model=False, revision="v1")
+
+        def check():
+            load_model_utils.sync_before_load(model_config=model, load_config=config)
+
+        with (
+            patch.object(torch.distributed, "get_backend", return_value="gloo"),
+            patch.object(torch.distributed, "monitored_barrier") as barrier,
+            patch.object(
+                load_model_utils.current_platform,
+                "get_device_capability",
+                return_value=DeviceCapability(10, 0),
+            ) as capability,
+        ):
+            group.all_gather_object.side_effect = lambda local: [local, local]
+            check()
+            peer = group.all_gather_object.call_args.args[0]
+            self.assertLess(barrier.call_args.kwargs["timeout"].total_seconds(), 480)
+            group.all_gather_object.side_effect = lambda local: [peer, local]
+            config.tp_rank = 1
+            capability.return_value = DeviceCapability(10, 3)
+            check()  # rank-local settings are allowed to differ
+            for target, key, value in (
+                (model, "dtype", torch.float32),
+                (model, "revision", "v2"),
+                (config, "load_format", LoadFormat.IPC_CACHE),
+            ):
+                with (
+                    self.subTest(key=key),
+                    patch.object(target, key, value),
+                    self.assertRaisesRegex(RuntimeError, "conflicting agreement"),
+                ):
+                    check()
+
+    def test_preflight_compares_requested_checkpoints_across_cache_roots(self):
+        """The same ModelScope repo can resolve to different local directories."""
+        group = Mock(world_size=2, ranks=[0, 1])
+        config = LoadConfig(load_group=group)
+
+        def check(model, root, *, target="dummy", draft="org/draft"):
+            args = ServerArgs(
+                model_path=target, speculative_draft_model_path=draft, tp_size=2
+            )
+            publish(args, role="tokenizer")
+            with (
+                get_model().override(model_path=f"{root}/target"),
+                get_spec().override(speculative_draft_model_path=f"{root}/draft"),
+            ):
+                load_model_utils.sync_before_load(
+                    model_config=model, load_config=config
+                )
+
+        for is_draft, changed in (
+            (False, {"target": "none"}),
+            (True, {"draft": "org/other"}),
+        ):
+            model = _make_model_config(is_draft_model=is_draft, revision="v1")
+            with (
+                self.subTest(is_draft=is_draft),
+                patch.object(torch.distributed, "get_backend", return_value="gloo"),
+                patch.object(torch.distributed, "monitored_barrier"),
+            ):
+                group.all_gather_object.side_effect = lambda local: [local, local]
+                check(model, "/node-a")
+                peer = group.all_gather_object.call_args.args[0]
+                group.all_gather_object.side_effect = lambda local: [peer, local]
+                check(model, "/node-b")
+                with self.assertRaisesRegex(RuntimeError, "conflicting agreement"):
+                    check(model, "/node-a", **changed)
+
+    def test_target_readiness_reports_failure_on_another_pipeline_stage(self):
+        """At TP=1, a stage-local barrier would miss the other stage's failure."""
+        publish(ServerArgs(model_path="dummy", pp_size=2, tp_size=1), role="tokenizer")
+        world = Mock(world_size=2, ranks=[0, 1])
+        world.all_gather_object.return_value = [
+            RankMessage(),
+            RankMessage(error="invalid scales"),
+        ]
+        with (
+            get_parallel().override(world_group=world, tp_group=Mock(world_size=1)),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "get_backend", return_value="gloo"),
+            patch.object(torch.distributed, "monitored_barrier"),
+            self.assertRaisesRegex(RuntimeError, r"\[rank 1\] invalid scales"),
+            load_model_utils.sync_after_load(load_group=_DEFAULT_LOAD_GROUP),
+        ):
+            pass
+
+    def test_sentinels_and_mooncake_joiners_do_not_report_readiness(self):
+        with (
+            get_parallel().override(tp_group=Mock(world_size=2)),
+            patch.object(coordinator, "sync_ranks") as sync,
+        ):
+            with load_model_utils.sync_after_load(load_group=None, deferred=True):
+                pass
+            with (
+                get_exec().moe.override(
+                    elastic_ep_backend="mooncake", is_ep_joiner=True
+                ),
+                self.assertRaisesRegex(ValueError, "local failure"),
+                load_model_utils.sync_after_load(load_group=None),
+            ):
+                raise ValueError("local failure")
+            sync.assert_not_called()
+
+    def test_commit_failure_on_either_rank_keeps_startup_pending(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        group = Mock(world_size=2, ranks=[0, 1])
+        for failed_rank in (0, 1):
+            manager = Mock()
+            runner = SimpleNamespace(startup_weight_load=manager, load_group=group)
+            if failed_rank == 0:
+                manager.finalize.side_effect = ValueError("sentinel left")
+                peer = RankMessage()
+            else:
+                peer = RankMessage(error="sentinel left")
+            group.all_gather_object.side_effect = lambda message: [message, peer]
+            with (
+                self.subTest(failed_rank=failed_rank),
+                patch.object(torch.distributed, "get_backend", return_value="gloo"),
+                patch.object(torch.distributed, "monitored_barrier"),
+                self.assertRaisesRegex(
+                    RuntimeError, rf"\[rank {failed_rank}\].*sentinel left"
+                ),
+            ):
+                ModelRunner.finalize_startup_weight_load(runner)
+            manager.finalize.assert_called_once_with()
+            self.assertIs(runner.startup_weight_load, manager)
 
 
 class TestModelStorageManifest(CustomTestCase):

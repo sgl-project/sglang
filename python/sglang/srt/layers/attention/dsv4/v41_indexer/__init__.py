@@ -99,7 +99,8 @@ def make_full_topk_indexer(
     selector: TopKSelector,
 ) -> FullTopKIndexer:
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
-    # reproduces the DeepGEMM path: bf16 head weights, 32 or 64 index heads, a supported top-k.
+    # reproduces and beats the DeepGEMM + DeepSelect path: bf16 head weights, 32 index heads, a supported top-k.
+    # 64 heads remains supported by the kernel but is disabled here until it beats dense DeepGEMM + DeepSelect at long context.
     # It fuses its own selection, so FlashInfer keeps the dense path.
     use_prefill_lite_topk = (
         selector.backend.is_sgl_kernel()
@@ -107,7 +108,7 @@ def make_full_topk_indexer(
         and _use_deep_gemm_prefill()
         and is_fp4_indexer_supported()
         and index_weights_dtype() == torch.bfloat16
-        and index_heads in (32, 64)
+        and index_heads == 32
         and index_topk in (512, 1024, 2048)
     )
     return FullTopKIndexer(

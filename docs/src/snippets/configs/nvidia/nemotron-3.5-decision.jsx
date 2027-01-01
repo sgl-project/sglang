@@ -15,7 +15,6 @@ export const config = {
   placeholders: {
     HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },
     PORT: { target: "command", label: "Bind port", default: "30000" },
-    HF_TOKEN: { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
     CURL_HOST: { target: "curl", label: "Server host", default: "localhost" },
     CURL_PORT: { target: "curl", label: "Server port", default: "30000" },
   },
@@ -24,12 +23,12 @@ export const config = {
   -d '{"model":"{{MODEL_NAME}}","state":{"ticket":"The service is down."},"questions":{"team":{"type":"choice","instructions":"Which team should handle this ticket?","criteria":{"billing":"Payments and invoices","operations":"Service outages"}}}}'`,
   github: { cookbookModel: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16" },
   dockerImages: {
-    h100: "lmsysorg/sglang:dev",
-    b200: "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
-    rtxpro6000: "lmsysorg/sglang:dev",
-    a100: "lmsysorg/sglang:dev",
-    "dgx-spark": "lmsysorg/sglang:dev",
+    h100: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
+    rtxpro6000: "lmsysorg/sglang-nightly:dev",
+    a100: "lmsysorg/sglang-nightly:dev",
+    "dgx-spark": "lmsysorg/sglang-nightly:dev",
   },
   playgroundFeatures: {
     attention: {
