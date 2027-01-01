@@ -1787,6 +1787,13 @@
                     ]
                   },
                   {
+                    "group": "Meta",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/diffusion/Meta/DINOv3"
+                    ]
+                  },
+                  {
                     "group": "MiniMax",
                     "tag": "NEW",
                     "pages": [

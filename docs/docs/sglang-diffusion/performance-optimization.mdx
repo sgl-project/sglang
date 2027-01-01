@@ -83,7 +83,7 @@ to:
 
 | Flag | Default | Effect of turning it off |
 | --- | --- | --- |
-| `--allow-cudnn-tf32` | `true` (PyTorch's own default) | fp32 convolutions run on fp32 CUDA cores instead of TF32 tensor cores. Affects the VAE decoders that default to `vae_precision="fp32"` |
+| `--allow-cudnn-tf32` | `true` (PyTorch's own default) | fp32 convolutions run on fp32 CUDA cores instead of TF32 tensor cores. Affects the VAE decoders that default to `vae_precision="fp32"`. DINOv3 turns it off unless the flag is given |
 | `--allow-bf16-reduced-precision-reduction` | `true` (PyTorch's own default) | bf16 GEMMs accumulate split-K partials at fp32 |
 
 The defaults keep PyTorch's values so that `exact` is no slower than it was
