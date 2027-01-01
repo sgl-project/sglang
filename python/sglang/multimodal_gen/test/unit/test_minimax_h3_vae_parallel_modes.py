@@ -511,6 +511,46 @@ def test_fused_decoder_runs_only_under_the_fast_path_gate():
     torch.testing.assert_close(fused, eager, rtol=1e-3, atol=1e-3)
 
 
+@requires_cuda
+def test_fused_decoder_on_cuda_is_bit_equal_to_fp32_normed_rows():
+    """The CUDA fused blocks store the scale-add normed rows in the autocast
+    dtype (vae_vit._run_fused_transformer_blocks); that rounds each row
+    exactly as the linear's autocast input cast, so the decoder output stays
+    bit-equal to storing every row in FP32."""
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
+        vae_vit,
+    )
+
+    decoder = _h3_shaped_decoder()
+    latent = torch.randn(2, 4, 1, 2, 2, device="cuda", dtype=torch.float16)
+    gate = VaeFastPathGate()
+    gate.enabled = True
+    decoder._sgl_gate = gate
+
+    def fp32_rows(blocks, hidden_states, rotary_pos_emb):
+        pending = pending_scale = None
+        for block in blocks:
+            hidden_states, pending, pending_scale = block(
+                hidden_states,
+                rotary_pos_emb,
+                fused_norm=True,
+                pending=pending,
+                pending_scale=pending_scale,
+                out_dtype=None,
+            )
+        return vae_vit._scaled_residual_add(hidden_states, pending, pending_scale)
+
+    with (
+        torch.no_grad(),
+        torch.autocast("cuda", dtype=torch.float16),
+        set_forward_context(current_timestep=0, attn_metadata=None),
+    ):
+        fused = decoder(latent)
+        with mock.patch.object(vae_vit, "_run_fused_transformer_blocks", fp32_rows):
+            reference = decoder(latent)
+    assert torch.equal(fused, reference)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_fused_decoder_is_disabled_off_cuda_and_rocm():
     decoder = _h3_shaped_decoder()
@@ -585,16 +625,22 @@ def test_fused_residual_adds_match_the_eager_fp32_add(dtype):
     torch.testing.assert_close(normed, reference, rtol=1e-5, atol=1e-5)
 
     # stored in the autocast dtype, the rows round exactly as the linear's input
-    # cast; only ROCm stores it (vae_vit.py), and only there is it bit-equal
-    if not current_platform.is_rocm():
+    # cast; the fused decoder does this on CUDA and ROCm (vae_vit.py)
+    if not (current_platform.is_rocm() or current_platform.is_cuda()):
         return
     with torch.no_grad():
         _, normed_half = h3_vae_scale_add_rmsnorm(
             residual.clone(), update, scale, weight, 1e-5, out_dtype=dtype
         )
+    assert torch.equal(normed_half, normed.to(dtype))
+    if not current_platform.is_rocm():
+        # CUDA's standalone RMSNorm low-precision store rounds a few rows
+        # differently from its FP32 twin, so the decoder keeps that norm (the
+        # first block) in FP32 there; ROCm matches on both kernels.
+        return
+    with torch.no_grad():
         first = h3_vae_rmsnorm(residual, weight, 1e-5)
         first_half = h3_vae_rmsnorm(residual, weight, 1e-5, out_dtype=dtype)
-    assert torch.equal(normed_half, normed.to(dtype))
     assert first.dtype == torch.float32
     assert torch.equal(first_half, first.to(dtype))
 
