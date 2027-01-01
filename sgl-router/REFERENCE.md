@@ -345,6 +345,15 @@ to the whole pool rather than rejecting every request, and failures reopen
 them. `--disable-circuit-breaker` turns it off; a worker that stops answering
 then keeps its share of traffic.
 
+### TCP accept queue
+
+Each HTTP and native gRPC listener opens its socket with `--listen-backlog`
+(default `65535`, must be greater than zero). Linux caps the effective queue at
+`net.core.somaxconn` per network namespace when `listen()` is called, so raise
+that sysctl before starting the router (or per pod in Kubernetes) when bursts of new
+connections overflow the accept queue and clients see connection resets, SYN
+retransmits, or connect timeouts while workers still have capacity.
+
 ### Request body size
 
 The router buffers each inference request body in full before routing it, so

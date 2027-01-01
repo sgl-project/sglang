@@ -356,6 +356,7 @@ pub struct ServerConfig {
     pub port: u16,
     /// Native gRPC listener on `host`; `None` disables it.
     pub grpc_port: Option<u16>,
+    pub listen_backlog: NonZeroU32,
     /// Require local lowering for HTTP requests served through OpenAI chat or completions.
     pub strict_openai_lowering: bool,
     /// Pause after SIGTERM with `/readyz` returning 503 before stopping accepts.
@@ -385,6 +386,8 @@ pub fn default_port() -> u16 {
     30000
 }
 
+pub const DEFAULT_LISTEN_BACKLOG: NonZeroU32 = NonZeroU32::new(65_535).unwrap();
+
 pub fn default_shutdown_drain_secs() -> u64 {
     30
 }
@@ -396,6 +399,7 @@ impl Default for ServerConfig {
             host: default_host(),
             port: default_port(),
             grpc_port: None,
+            listen_backlog: DEFAULT_LISTEN_BACKLOG,
             strict_openai_lowering: false,
             shutdown_drain_secs: default_shutdown_drain_secs(),
             termination_grace_secs: None,
