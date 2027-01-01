@@ -98,6 +98,7 @@ class TestHostTableWarmStart(CustomTestCase):
 
         collapse.assert_called_once_with(tries=1)
         drop.assert_not_called()
+        self.assertFalse(engram_module._page_cache_dropped)
 
     def test_fallback_order_and_drop_idempotence(self):
         events = []
