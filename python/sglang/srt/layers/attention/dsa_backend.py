@@ -1287,10 +1287,20 @@ class DeepseekSparseAttnBackend(
             )
             # the indexer returns only this rank's local KV slots, which top-k capture can't use
             assert not get_exec().features.enable_return_indexer_topk
-            if not init_dcp_topk_merge(max_rows, self.dsa_index_topk):
+            use_dcp_v2 = (
+                self.use_fused_topk and self.dsa_topk_backend.should_use_topk_v2()
+            )
+            if not (use_dcp_v2 and init_dcp_topk_merge(max_rows, self.dsa_index_topk)):
                 init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
             # gfx950's DCP top-k takes the fused top-k's place
-            if envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get() or _IS_GFX95:
+            use_dcp_fused = (
+                use_dcp_v2 and envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get()
+            ) or (
+                _IS_GFX95
+                and self.use_fused_topk
+                and self.dsa_topk_backend.is_sgl_kernel()
+            )
+            if use_dcp_fused:
                 init_dcp_fused_topk(
                     max_rows,
                     self.dsa_index_topk,

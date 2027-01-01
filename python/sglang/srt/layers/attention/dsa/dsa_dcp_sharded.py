@@ -60,6 +60,12 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    _as_i32_contig,
+    _flashinfer_ragged_topk,
+    _flashinfer_tie_break_value,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
@@ -399,8 +405,46 @@ def dcp_localize_compact(
     return out, lengths
 
 
+@triton.jit
+def _pack_candidates_kernel(
+    logits,
+    logits_stride,
+    local_idx,
+    local_idx_stride,
+    out,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    in_row = offs < TOPK
+    idx = tl.load(
+        local_idx + row.to(tl.int64) * local_idx_stride + offs,
+        mask=in_row,
+        other=-1,
+    )
+    valid = in_row & (idx >= 0)
+    score = tl.load(
+        logits + row.to(tl.int64) * logits_stride + idx,
+        mask=valid,
+        other=0.0,
+    ).to(tl.float32)
+    score_bits = score.to(tl.int32, bitcast=True).to(tl.uint32).to(tl.uint64)
+    gpos = tl.where(valid, idx * WORLD + RANK, -1).to(tl.uint32).to(tl.uint64)
+    tl.store(
+        out + row.to(tl.int64) * TOPK + offs,
+        (score_bits | (gpos << 32)).to(tl.int64),
+        mask=in_row,
+    )
+
+
 def _local_candidates(
-    logits: torch.Tensor, local_lens: torch.Tensor, topk: int
+    logits: torch.Tensor,
+    local_lens: torch.Tensor,
+    topk: int,
+    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL,
 ) -> torch.Tensor:
     # [rows, topk, 2] int32 (fp32 score bits, global position or -1); row i of
     # logits scores its request's local positions 0 .. local_lens[i]-1
@@ -412,15 +456,44 @@ def _local_candidates(
     if logits.shape[1] == 0:
         out[..., 1] = -1
         return out
-    # v2 ragged top-k with the candidate epilogue: local positions ascend
-    # with global ones, so its tie order matches the merge's
-    topk_transform_candidates_v2(
+    if topk_backend.should_use_topk_v2():
+        # v2 ragged top-k with the candidate epilogue: local positions ascend
+        # with global ones, so its tie order matches the merge's
+        topk_transform_candidates_v2(
+            logits,
+            local_lens,
+            out_candidates=out,
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
+            deterministic=True,
+        )
+        return out
+    if not topk_backend.is_flashinfer():
+        raise ValueError(
+            "Sharded DCP top-k requires fused sgl-kernel v2 or flashinfer, "
+            f"got {topk_backend.value!r}."
+        )
+    # Local index l maps monotonically to global index l * dcp_size + dcp_rank.
+    # Default unset FlashInfer tie-break to small (1) with deterministic=True so
+    # local and global stages share the same total tie order across DCP ranks.
+    local_idx = _flashinfer_ragged_topk(
         logits,
         local_lens,
-        out_candidates=out,
-        dcp_size=parallel.attn_dcp_size,
-        dcp_rank=parallel.attn_dcp_rank,
+        topk,
         deterministic=True,
+        tie_break=_flashinfer_tie_break_value() or 1,
+    )
+    block = min(1024, triton.next_power_of_2(max(topk, 1)))
+    _pack_candidates_kernel[(rows, triton.cdiv(topk, block))](
+        logits,
+        logits.stride(0),
+        local_idx,
+        local_idx.stride(0),
+        out.view(torch.int64),
+        WORLD=parallel.attn_dcp_size,
+        RANK=parallel.attn_dcp_rank,
+        TOPK=topk,
+        BLOCK=block,
     )
     return out
 
@@ -432,7 +505,8 @@ def dcp_global_topk(
     page_table: torch.Tensor,
     topk: int,
     page_size: int,
-    plan: torch.Tensor,
+    plan: Optional[torch.Tensor],
+    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL,
 ) -> torch.Tensor:
     """Decode: global top-k over the DCP group as widened KV slots, -1 padded.
 
@@ -441,8 +515,8 @@ def dcp_global_topk(
     rank's physical page ids, which are the widened page ids of the request:
     global position p maps to slot ``page_table[p // span] * span + p % span``
     with span ``page_size * dcp_size``. ``plan``: the v2 top-k plan of
-    ``global_lens``. Every rank must call this with the same number of rows,
-    also when it has no local keys.
+    ``global_lens`` (None when v2 is not active). Every rank must call this with
+    the same number of rows, also when it has no local keys.
 
     With ``DcpTopKMerge`` the result holds only this rank's slots, which is all
     ``dcp_localize_compact`` keeps.
@@ -450,17 +524,24 @@ def dcp_global_topk(
     parallel = get_parallel()
     rows = local_lens.shape[0]
     span = page_size * parallel.attn_dcp_size
-    global_lens = global_lens.to(torch.int32)
+    global_lens = _as_i32_contig(global_lens, logits.device)
     out = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
     if rows == 0:
         return out
-    if _TOPK_MERGE is not None and _TOPK_MERGE.usable(rows):
-        candidates = _local_candidates(logits, local_lens, topk)
+    use_v2 = topk_backend.should_use_topk_v2()
+    if not (use_v2 or topk_backend.is_flashinfer()):
+        raise ValueError(
+            "Sharded DCP top-k requires fused sgl-kernel v2 or flashinfer, "
+            f"got {topk_backend.value!r}."
+        )
+    if use_v2 and _TOPK_MERGE is not None and _TOPK_MERGE.usable(rows):
+        candidates = _local_candidates(logits, local_lens, topk, topk_backend)
         _TOPK_MERGE(candidates, global_lens, page_table, out, span)
         return out
     workspace = _CANDIDATE_ALL_GATHER
     compact_prefix = (
-        workspace is not None
+        use_v2
+        and workspace is not None
         and workspace.prefix_handle is not None
         and rows <= workspace.max_rows
         and topk == workspace.topk
@@ -476,6 +557,9 @@ def dcp_global_topk(
     # and the all-gather, which run on a side stream. The fill is captured
     # first so that a CUDA graph continues on this stream after the join.
     width = triton.cdiv(page_table.shape[1] * span, 4) * 4
+    if width == 0:
+        out.fill_(-1)
+        return out
     dense = (
         workspace.merge_scores(rows, width)
         if workspace is not None
@@ -486,7 +570,7 @@ def dcp_global_topk(
     side.wait_stream(stream)
     _fill_visible_kernel[(rows, 16)](dense, dense.stride(0), global_lens, BLOCK=2048)
     with torch.cuda.stream(side):
-        candidates = _local_candidates(logits, local_lens, topk)
+        candidates = _local_candidates(logits, local_lens, topk, topk_backend)
         gathered = all_gather(candidates)
     stream.wait_stream(side)
     block = 1024
@@ -501,9 +585,35 @@ def dcp_global_topk(
         TOPK=topk,
         BLOCK=block,
     )
-    topk_transform_paged_v2(
-        dense, global_lens, page_table, out, span, plan, deterministic=True
-    )
+    if use_v2:
+        topk_transform_paged_v2(
+            dense, global_lens, page_table, out, span, plan, deterministic=True
+        )
+    else:
+        import flashinfer
+
+        # Every DCP rank localizes independently from the global top-k, so all
+        # ranks must agree on cutoff ties (defaulting unset tie-break to small=1).
+        tie_break = _flashinfer_tie_break_value() or 1
+        if span > 0 and (span & (span - 1)) == 0:
+            flashinfer.top_k_page_table_transform(
+                dense,
+                page_table[:rows],
+                global_lens,
+                topk,
+                deterministic=True,
+                tie_break=tie_break,
+                dsa_graph_safe=True,
+                page_size=span,
+                out=out,
+            )
+        else:
+            global_pos = _flashinfer_ragged_topk(
+                dense, global_lens, topk, deterministic=True, tie_break=tie_break
+            )
+            pos = global_pos.clamp_min(0)
+            pages = page_table[:rows].gather(1, (pos // span).to(torch.int64))
+            out.copy_(torch.where(global_pos >= 0, pages * span + (pos % span), -1))
     return out
 
 
@@ -514,19 +624,30 @@ def dcp_local_topk(
     page_table: torch.Tensor,
     topk: int,
     page_size: int,
-    plan: torch.Tensor,
+    plan: Optional[torch.Tensor],
     out_len: torch.Tensor,
+    topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL,
 ) -> torch.Tensor:
     """Decode: what DCP decode attention reads, this rank's keys of the global
     top-k as local KV slots compacted to the front (-1 after); their counts go
     to ``out_len`` [rows]. Arguments otherwise as for ``dcp_global_topk``."""
     rows = local_lens.shape[0]
     assert out_len.shape[0] == rows, (out_len.shape, rows)
-    if _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
+    use_fused = topk_backend.should_use_topk_v2() or (
+        get_platform().is_gfx95 and topk_backend.is_sgl_kernel()
+    )
+    if use_fused and _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
         slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
         return _FUSED_TOPK(logits, local_lens, global_lens, page_table, slots, out_len)
     slots = dcp_global_topk(
-        logits, local_lens, global_lens, page_table, topk, page_size, plan
+        logits,
+        local_lens,
+        global_lens,
+        page_table,
+        topk,
+        page_size,
+        plan,
+        topk_backend=topk_backend,
     )
     return dcp_localize_compact(slots, out_len)[0]
 

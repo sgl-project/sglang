@@ -19,6 +19,24 @@ _FLASHINFER_TIE_BREAK_VALUES = {
     "small": 1,
     "large": 2,
 }
+_ZERO_I32_BUF: Dict[torch.device, torch.Tensor] = {}
+
+
+def _as_i32_contig(t: torch.Tensor, device: torch.device) -> torch.Tensor:
+    if t.dtype == torch.int32 and t.device == device and t.is_contiguous():
+        return t
+    return t.to(dtype=torch.int32, device=device).contiguous()
+
+
+def _zero_i32(num_rows: int, device: torch.device) -> torch.Tensor:
+    buf = _ZERO_I32_BUF.get(device)
+    if buf is not None and buf.shape[0] >= num_rows:
+        return buf[:num_rows]
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return torch.zeros(num_rows, dtype=torch.int32, device=device)
+    buf = torch.zeros(max(num_rows, 4096), dtype=torch.int32, device=device)
+    _ZERO_I32_BUF[device] = buf
+    return buf[:num_rows]
 
 
 def _sort_valid_indices(indices: torch.Tensor) -> torch.Tensor:
@@ -85,21 +103,7 @@ class DSATopKBackend(Enum):
                 topk_op_kwargs={"dim": -1},
             )
         if self.is_flashinfer():
-            import flashinfer
-
-            return _topk_unfused(
-                score,
-                lengths,
-                topk,
-                row_starts=row_starts,
-                topk_op=flashinfer.top_k,
-                topk_op_kwargs={
-                    "sorted": False,
-                    "deterministic": envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    "tie_break": _flashinfer_tie_break_value(),
-                    "dsa_graph_safe": True,
-                },
-            )
+            return _flashinfer_ragged_topk(score, lengths, topk, row_starts=row_starts)
         raise RuntimeError(f"Unsupported {self = }.")
 
     def topk_transform(
@@ -272,26 +276,55 @@ class DSATopKBackend(Enum):
         if self.is_flashinfer():
             import flashinfer
 
+            if logits.shape[0] == 0 or topk == 0 or logits.shape[1] == 0:
+                return logits.new_full((logits.shape[0], topk), -1, dtype=torch.int32)
+
+            lengths_i32 = _as_i32_contig(lengths, logits.device)
+            row_starts_i32 = (
+                None
+                if row_starts is None
+                else _as_i32_contig(row_starts, logits.device)
+            )
+            deterministic = (
+                envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get()
+                or is_batch_invariant_mode_enabled()
+            )
+            tie_break = _flashinfer_tie_break_value()
+
             if topk_transform_method == TopkTransformMethod.PAGED:
                 row_to_batch, page_table_row_starts = _build_flashinfer_paged_args(
                     attn_metadata=attn_metadata,
-                    row_starts=row_starts,
+                    row_starts=row_starts_i32,
                     cu_seqlens_q_topk=cu_seqlens_q_topk,
                     batch_idx_list=batch_idx_list,
                     device=logits.device,
                     num_rows=logits.shape[0],
                 )
+                src_page_table = attn_metadata.page_table_1
+                if row_to_batch is None and src_page_table.shape[0] > logits.shape[0]:
+                    src_page_table = src_page_table[: logits.shape[0]]
+                score_input = (
+                    logits
+                    if logits.stride(-1) == 1 and logits.stride(0) >= logits.shape[1]
+                    else logits.contiguous()
+                )
+                if src_page_table.stride(-1) != 1:
+                    src_page_table = src_page_table.contiguous()
                 return flashinfer.top_k_page_table_transform(
-                    logits.contiguous(),
-                    attn_metadata.page_table_1.contiguous(),
-                    lengths.contiguous(),
+                    score_input,
+                    src_page_table,
+                    lengths_i32,
                     topk,
                     row_to_batch=row_to_batch,
-                    deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    tie_break=_flashinfer_tie_break_value(),
+                    deterministic=deterministic,
+                    tie_break=tie_break,
                     dsa_graph_safe=True,
-                    row_starts=row_starts,
-                    page_table_row_starts=page_table_row_starts,
+                    row_starts=row_starts_i32,
+                    page_table_row_starts=(
+                        None
+                        if page_table_row_starts is None
+                        else _as_i32_contig(page_table_row_starts, logits.device)
+                    ),
                 )
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
@@ -299,14 +332,11 @@ class DSATopKBackend(Enum):
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
-                return flashinfer.top_k_ragged_transform(
-                    logits.contiguous(),
-                    topk_indices_offset.contiguous(),
-                    lengths.contiguous(),
+                return _flashinfer_ragged_topk(
+                    logits,
+                    lengths,
                     topk,
-                    deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
-                    tie_break=_flashinfer_tie_break_value(),
-                    dsa_graph_safe=True,
+                    offsets=topk_indices_offset,
                     row_starts=row_starts,
                 )
             raise RuntimeError(f"Unsupported {topk_transform_method = }.")
@@ -646,6 +676,47 @@ def _build_flashinfer_paged_args(
         )
 
     return row_to_batch, page_table_row_starts
+
+
+def _flashinfer_ragged_topk(
+    score: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    offsets: Optional[torch.Tensor] = None,
+    row_starts: Optional[torch.Tensor] = None,
+    deterministic: Optional[bool] = None,
+    tie_break: Optional[int] = None,
+) -> torch.Tensor:
+    import flashinfer
+
+    if score.shape[0] == 0 or topk == 0 or score.shape[1] == 0:
+        return score.new_full((score.shape[0], topk), -1, dtype=torch.int32)
+    lengths_i32 = _as_i32_contig(lengths, score.device)
+    offsets_i32 = (
+        _zero_i32(score.shape[0], score.device)
+        if offsets is None
+        else _as_i32_contig(offsets, score.device)
+    )
+    row_starts_i32 = (
+        None if row_starts is None else _as_i32_contig(row_starts, score.device)
+    )
+    if deterministic is None:
+        deterministic = (
+            envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get()
+            or is_batch_invariant_mode_enabled()
+        )
+    if tie_break is None:
+        tie_break = _flashinfer_tie_break_value()
+    return flashinfer.top_k_ragged_transform(
+        score.contiguous(),
+        offsets_i32,
+        lengths_i32,
+        topk,
+        deterministic=deterministic,
+        tie_break=tie_break,
+        dsa_graph_safe=True,
+        row_starts=row_starts_i32,
+    )
 
 
 def _flashinfer_tie_break_value() -> int:

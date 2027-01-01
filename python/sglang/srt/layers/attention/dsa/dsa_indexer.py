@@ -1192,8 +1192,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # indexer's output itself and therefore expects logical positions, so
         # handing it slots would index the page table with slot ids and corrupt
         # the gather with no error anywhere.
-        if metadata.force_unfused_topk:
-            _decline_fused("the top-k transform is forced unfused")
+        if metadata.force_unfused_topk or not metadata.topk_backend.is_sgl_kernel():
+            _decline_fused("the top-k transform is forced unfused or non-sgl-kernel")
             return None
         # CP gathers K outside the kernel, which this path writes itself.
         if forward_batch.attn_cp_metadata is not None:
@@ -2199,6 +2199,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 page_size,
                 metadata.attn_metadata.topk_v2_plan,
                 metadata.attn_metadata.dcp_topk_length,
+                topk_backend=metadata.topk_backend,
             )
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
@@ -2465,6 +2466,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if (
             self.sampled_prefill_topk is not None
             and isinstance(metadata, DSAIndexerMetadata)
+            and metadata.topk_backend.is_sgl_kernel()
             and not metadata.force_unfused_topk
         ):
             row_lo, row_hi = 0, q_offset
