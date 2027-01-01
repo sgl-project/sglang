@@ -238,7 +238,7 @@ async def eval_mmmu(args) -> None:
     eval_result(
         model_answer_path=args.output_path,
         answer_dict=answer_dict,
-        eval_output_path="./val_sglang.json",
+        eval_output_path=eval_args.result_filename,
     )
 
 
