@@ -4,6 +4,7 @@
 
 import functools
 import logging
+import os
 
 import aiter
 import torch
@@ -264,15 +265,33 @@ def _load_mha_v4():
     return aiter_mha_v4._load_mha_v4(USE_AITER_GFX95)
 
 
-# SGLANG_ROCM_MHA_V4=1 is set on the serve command line by whoever wants MHA v4 for
-# BF16 head-dim-128 dense attention on ROCm (Wan2.2 A14B). It is off by default
-# because its output differs from fmha v3 at BF16 rounding, and a 40-step Wan2.2 run
-# has not matched the default path yet.
-_ROCM_MHA_V4_ENABLED = envs.SGLANG_ROCM_MHA_V4
+# Default to MHA v4 for BF16 head-dim-128 dense attention on AMD CDNA 4 (gfx950),
+# validated on full 20-clip 40-step Wan2.2 720p and 49-step MiniMax-H3 VGX C1 runs.
+# Setting SGLANG_ROCM_MHA_V4 explicitly (0/1) still overrides the default.
+_ROCM_MHA_V4_DEFAULT_GFX95 = True
+_ROCM_MHA_V4_ENABLED = (
+    envs.SGLANG_ROCM_MHA_V4
+    if os.getenv("SGLANG_ROCM_MHA_V4") is not None
+    else (USE_AITER_GFX95 and _ROCM_MHA_V4_DEFAULT_GFX95)
+)
 
 # Split the final partial wave of the batch kernel across key ranges.
 _TAIL_MAX_TILES = 96
 _TAIL_KEY_CHUNKS = 8
+_TAIL_MAX_WAVES_ROCM = 64
+_TAIL_MAX_SPLIT_ROWS = 2048
+_SUSPEND_TAIL_SPLIT = False
+
+
+def _tail_split_chunks(rows: int, heads: int, device: torch.device) -> int:
+    """Choose key-chunk fan-out for the final partial wave on ROCm."""
+    cus = _num_cus(device.index)
+    _, rem = divmod(heads * -(-rows // _TILE_ROWS), cus)
+    if rem <= 16:
+        return 16
+    if rem <= 32:
+        return 8
+    return 4
 
 
 def _tail_split_rows(
@@ -284,16 +303,40 @@ def _tail_split_rows(
         return None
     cus = _num_cus(device.index)
     waves, rem = divmod(heads * -(-rows // _TILE_ROWS), cus)
-    if not 0 < waves <= _TAIL_MAX_WAVES or rem == 0 or rem > _TAIL_MAX_TILES:
+    max_w = max(_TAIL_MAX_WAVES, _TAIL_MAX_WAVES_ROCM)
+    if not 0 < waves <= max_w or rem == 0 or rem > _TAIL_MAX_TILES:
         return None
-    return waves * cus // heads * _TILE_ROWS
+    full_rows = waves * cus // heads * _TILE_ROWS
+    if rows - full_rows > _TAIL_MAX_SPLIT_ROWS:
+        return None
+    return full_rows
 
 
-def _flash(q, k, v, softmax_scale, return_lse=False, out=None):
+def _flash(q, k, v, softmax_scale, return_lse=False, out=None, kv_splits=1):
     """Non-causal BSHD attention, written into ``out`` when given; with
     return_lse also the [B, H, S] softmax LSE. q/k/v need a unit-stride head
     dim only. MHA v4 for BF16 head dim 128, else fmha v3."""
     if _MHA_V4 is not None and q.dtype == torch.bfloat16 and q.shape[-1] == 128:
+        if (
+            kv_splits == "auto"
+            and not return_lse
+            and q.is_contiguous()
+            and k.is_contiguous()
+            and v.is_contiguous()
+        ):
+            bf16 = _MHA_V4.AttentionFormat.BF16
+            return _MHA_V4.mha_v4(
+                q,
+                k,
+                v,
+                bf16,
+                bf16,
+                bf16,
+                softmax_scale=softmax_scale,
+                out=out,
+                return_lse=False,
+                kv_splits="auto",
+            )
         result = _mha_v4_bf16_packed(
             q, k, v, softmax_scale, out=out, return_lse=return_lse
         )
@@ -317,10 +360,10 @@ def _flash(q, k, v, softmax_scale, return_lse=False, out=None):
 
 def _tail_split_attention(q, k, v, softmax_scale, out, full_rows):
     """q/k/v [1, S, H, D] -> out [S, H, D]: rows [:full_rows] in one launch,
-    the rest with keys split in _TAIL_KEY_CHUNKS ranges, merged by LSE."""
+    the rest with keys split across adaptive chunks, merged by LSE."""
     _flash(q[:, :full_rows], k, v, softmax_scale, out=out[None, :full_rows])
     tail_rows, keys = q.shape[1] - full_rows, k.shape[1]
-    chunks = _TAIL_KEY_CHUNKS
+    chunks = _tail_split_chunks(q.shape[1], q.shape[2], q.device)
     size = keys // chunks
     split = chunks * size
     q_tail = q[:, full_rows:]
@@ -512,7 +555,29 @@ class AITerImpl(AttentionImpl):
             and query.shape[-1] == 128
             and key.shape[2] == query.shape[2]
         ):
-            return _flash(query, key, value, self.softmax_scale)
+            if (
+                query.shape[0] == 1
+                and not _SUSPEND_TAIL_SPLIT
+                and (
+                    full_rows := _tail_split_rows(
+                        query.shape[1], query.shape[2], value.shape[-1], query.device
+                    )
+                )
+            ):
+                output = query.new_empty(
+                    query.shape[0], query.shape[1], query.shape[2], value.shape[-1]
+                )
+                _tail_split_attention(
+                    query, key, value, self.softmax_scale, output[0], full_rows
+                )
+                return output
+            return _flash(
+                query,
+                key,
+                value,
+                self.softmax_scale,
+                kv_splits=1 if _SUSPEND_TAIL_SPLIT else "auto",
+            )
         extra = (
             {"window_size": self.window_size} if self.window_size != (-1, -1) else {}
         )
@@ -630,9 +695,13 @@ class AITerImpl(AttentionImpl):
                     live = apply_attention_sink(res[0][0], res[1][0], self.sinks)
                 else:
                     live = res[0]
-            elif self.sinks is None and (
-                full_rows := _tail_split_rows(
-                    used, query.shape[1], value.shape[-1], query.device
+            elif (
+                self.sinks is None
+                and not _SUSPEND_TAIL_SPLIT
+                and (
+                    full_rows := _tail_split_rows(
+                        used, query.shape[1], value.shape[-1], query.device
+                    )
                 )
             ):
                 output = query.new_empty(query.shape[0], query.shape[1], value.shape[2])
@@ -646,7 +715,13 @@ class AITerImpl(AttentionImpl):
                     o_b, lse_b = _flash(q, k, v, self.softmax_scale, return_lse=True)
                     live = apply_attention_sink(o_b[0], lse_b[0], self.sinks)
                 else:
-                    live = _flash(q, k, v, self.softmax_scale)[0]
+                    live = _flash(
+                        q,
+                        k,
+                        v,
+                        self.softmax_scale,
+                        kv_splits=1 if _SUSPEND_TAIL_SPLIT else "auto",
+                    )[0]
             if used == query.shape[0]:
                 return live
             output = query.new_empty(query.shape[0], query.shape[1], value.shape[2])
@@ -694,6 +769,20 @@ class AITerImpl(AttentionImpl):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Attend packed [T, H, D] queries to one rotated KV chunk; returns
         the output and the [H, Tq] softmax LSE."""
+        if (
+            _ROCM_MHA_V4_ENABLED
+            and _MHA_V4 is not None
+            and not self.causal
+            and self.dropout_p == 0.0
+            and self.window_size == (-1, -1)
+            and query.dtype == torch.bfloat16
+            and query.shape[-1] == 128
+            and key.shape[1] == query.shape[1]
+        ):
+            o_b, lse_b = _flash(
+                query[None], key[None], value[None], self.softmax_scale, return_lse=True
+            )
+            return o_b[0], lse_b[0]
         output, lse = aiter.flash_attn_varlen_func(
             q=query.contiguous(),
             k=key.contiguous(),

@@ -5,6 +5,7 @@
 """Custom normalization layers."""
 
 import functools
+import os
 import weakref
 from typing import Optional, Tuple, Union
 
@@ -42,7 +43,10 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import rope_positions
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
+from sglang.multimodal_gen.runtime.platforms.aiter import (
+    USE_AITER,
+    USE_AITER_GFX95,
+)
 from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -57,11 +61,14 @@ _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
 _use_rocm_flydsl = envs.SGLANG_USE_ROCM_FLYDSL
-# SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=true is set on the serve command line by whoever
-# wants the FP32-compute Triton LayerNorm + scale/shift on ROCm Wan. It is off by
-# default because its output differs from the default norm at BF16 rounding, and a
-# 40-step Wan2.2 run has not matched the default path yet.
-_use_rocm_triton_norm = _is_rocm and envs.SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT
+# Default to the FP32-compute Triton LayerNorm + scale/shift on AMD CDNA 4 (gfx950),
+# validated on full 20-clip 40-step Wan2.2 720p VGX C1 runs. Setting
+# SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT explicitly still overrides the default.
+_use_rocm_triton_norm = _is_rocm and (
+    envs.SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT
+    if os.getenv("SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT") is not None
+    else USE_AITER_GFX95
+)
 if _use_rocm_triton_norm:
     from sglang.kernels.ops.diffusion.norm.rocm_norm_scale_shift_triton import (
         rocm_norm_scale_shift,

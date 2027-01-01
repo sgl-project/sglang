@@ -65,12 +65,15 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
 from sglang.multimodal_gen.runtime.models.vaes.resample import AvgDown3D
 from sglang.multimodal_gen.runtime.models.vaes.resample import DupUp3D as DupUp3DBase
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 if (
     current_platform.is_cuda()
     or current_platform.is_xpu()
-    or (current_platform.is_rocm() and is_gfx1250_supported())
+    or (
+        current_platform.is_rocm()
+        and (is_gfx95_supported() or is_gfx1250_supported())
+    )
 ):
     try:
         from sglang.kernels.ops.diffusion import (
@@ -2306,26 +2309,40 @@ class AutoencoderKLWan(ParallelTiledVAE):
                     with forward_context(
                         feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
                     ):
+                        _discard_out = (
+                            current_platform.is_rocm()
+                            and on_frames is not None
+                            and getattr(on_frames, "discard_returned_frames", False)
+                        )
                         out_chunks = []
+                        last_chunk = None
                         for i in range(iter_):
                             feat_idx.set(0)
                             first_chunk.set(i == 0)
-                            out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
+                            chunk = self.decoder(x[:, :, i : i + 1, :, :])
                             # with the causal cache these frames are final, and full
                             # height even under spatial-parallel decode
                             if on_frames is not None:
-                                on_frames(self._output_frames(out_chunks[-1]))
-                        out = (
-                            torch.cat(out_chunks, 2)
-                            if len(out_chunks) > 1
-                            else out_chunks[0]
-                        )
+                                on_frames(self._output_frames(chunk))
+                            if _discard_out:
+                                last_chunk = chunk
+                            else:
+                                out_chunks.append(chunk)
+                        if _discard_out:
+                            out = last_chunk[:0] if last_chunk is not None else x[:0]
+                        else:
+                            out = (
+                                torch.cat(out_chunks, 2)
+                                if len(out_chunks) > 1
+                                else out_chunks[0]
+                            )
 
-                if self.config.patch_size is not None:
-                    out = unpatchify(out, patch_size=self.config.patch_size)
+                if not _discard_out:
+                    if self.config.patch_size is not None:
+                        out = unpatchify(out, patch_size=self.config.patch_size)
 
-                out = out.float()
-                out.clamp_(min=-1.0, max=1.0)
+                    out = out.float()
+                    out.clamp_(min=-1.0, max=1.0)
         else:
             tile_latent_min_num_frames = (
                 self.tile_sample_min_num_frames // self.temporal_compression_ratio
