@@ -102,6 +102,7 @@ class EagerExecutor:
                 merged=merged,
                 hidden_states=dispatch_output.hidden_states,
                 routed_scaling_factor=self.routed_scaling_factor,
+                topk_output=topk_output,
             )
         )
 
@@ -216,5 +217,6 @@ class DeviceExecutor:
                 merged=partial,
                 hidden_states=dispatch_output.hidden_states,
                 routed_scaling_factor=self.routed_scaling_factor,
+                topk_output=topk_output,
             )
         )

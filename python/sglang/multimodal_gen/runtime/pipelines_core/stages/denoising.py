@@ -225,7 +225,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", LINGBOT_VIDEO_RMSNORM),
     ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),
     ("lossless", HELIOS_GATED_RESIDUAL),
-    ("lossless", KANDINSKY6_FUSED_OPS),
+    ("high", KANDINSKY6_FUSED_OPS),
     ("lossless", MINIMAX_H3_NORM_MODULATE),
     ("lossless", VIDU_S3_FUSED_OPS),
     # the first attention GEMM takes BF16 inputs where the reference
@@ -1190,7 +1190,8 @@ class DenoisingStage(PipelineStage):
                 )
             return
         self._cache_dit_request_overrides = resolve_cache_dit_request_overrides(
-            batch.sampling_params.cache_dit_params
+            batch.sampling_params.cache_dit_params,
+            transformer=self.transformer if requested else None,
         )
         has_separate_cfg = requested and self._cache_dit_has_separate_cfg(batch)
         desired_key = (
@@ -2932,7 +2933,9 @@ class DenoisingStage(PipelineStage):
         dropped = sum(len(runner.entries) for runner in self._bcg_runners.values())
         for runner in self._bcg_runners.values():
             runner.reset(disabled_reason=reason)
-        if dropped:
+        if dropped and reason == "scheduler shutdown":
+            logger.debug("[Diffusion BCG] %s: dropped %d graph(s)", reason, dropped)
+        elif dropped:
             logger.warning(
                 "[Diffusion BCG] %s after capture: dropped %d graph(s); "
                 "requests run eager until restart.",

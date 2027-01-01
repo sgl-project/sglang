@@ -33,9 +33,6 @@ from sglang.kernels.ops.diffusion.norm.kandinsky6_triton import (
     kandinsky6_head_rmsnorm_rope_,
     kandinsky6_layernorm_scale_shift,
 )
-from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
-    get_fused_linear_gelu_zero_bias,
-)
 from sglang.multimodal_gen.configs.models.dits.kandinsky6 import (
     Kandinsky6ArchConfig,
     Kandinsky6VideoAudioConfig,
@@ -557,21 +554,17 @@ class Kandinsky6FeedForward(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("fc_out", prefix),
         )
+        KANDINSKY6_FUSED_OPS.mark(self)
         FUSED_LINEAR_GELU.mark(self.mlp, "fc_in")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if FUSED_LINEAR_GELU.is_enabled(self.mlp) and can_use_linear_gelu(
-            self.mlp.fc_in, x
+        if (
+            KANDINSKY6_FUSED_OPS.is_enabled(self)
+            and FUSED_LINEAR_GELU.is_enabled(self.mlp)
+            and can_use_linear_gelu(self.mlp.fc_in, x)
         ):
             fc_in = self.mlp.fc_in
-            bias = (
-                fc_in.bias
-                if fc_in.bias is not None
-                else get_fused_linear_gelu_zero_bias(
-                    x.device, x.dtype, fc_in.weight.shape[0]
-                )
-            )
-            x = fused_linear_gelu_tanh(x, fc_in.weight, bias)
+            x = fused_linear_gelu_tanh(x, fc_in.weight, fc_in.bias)
             x, _ = self.mlp.fc_out(x)
             return x
         x, _ = self.mlp.fc_in(x)

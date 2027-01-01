@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Quality-gated fused Triton norm/residual/QK-RoPE sites for Kandinsky6.
 
-All fused kernels behind ``KANDINSKY6_FUSED_OPS`` perform RMSNorm, LayerNorm,
-interleaved RoPE, modulation, and gated residual updates in FP32 while keeping
-BF16/FP16 inputs and outputs resident in HBM (eliminating ``x.float()`` copies
-and separate residual/norm/RoPE launches). Mounted at batch boundaries for
-``quality="lossless"`` and ``"high"`` requests; ``quality="exact"`` keeps the
-unmodified eager reference path bit-for-bit.
+Mounted for high quality only. Fused rounding can accumulate across video frames.
 """
 
 from __future__ import annotations

@@ -282,10 +282,10 @@ class GenerateSampler(SamplerBase):
         self.generate_url = f"{root}/generate"
 
         # `/generate` serves the loaded model and ignores a model field, so `model`
-        # is informational only; fill it from `/get_model_info` when unset.
+        # is informational only; fill it from `/model_info` when unset.
         if model is None:
             try:
-                info = self.client.get(f"{root}/get_model_info").json()
+                info = self.client.get(f"{root}/model_info").json()
                 model = info.get("model_path")
             except Exception:
                 model = None

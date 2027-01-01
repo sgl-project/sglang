@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
+    KANDINSKY6_FUSED_OPS,
     can_use_linear_gelu,
     residual_gate_fp32,
 )
@@ -165,6 +166,10 @@ def test_kandinsky6_rope_cos_sin_matches_matrix():
 @pytest.mark.usefixtures("single_process_model_parallel")
 @torch.no_grad()
 def test_kandinsky6_feedforward_fused_gelu_and_lora_safety():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+        toggle_quality_fusions,
+    )
+
     torch.manual_seed(2)
     ffn = Kandinsky6FeedForward(256, 512).cuda().to(torch.bfloat16).eval()
     for p in ffn.parameters():
@@ -178,7 +183,11 @@ def test_kandinsky6_feedforward_fused_gelu_and_lora_safety():
     y_ref, _ = ffn.mlp.fc_out(ffn.mlp.act(h))
     assert torch.equal(y_exact, y_ref)
 
-    assert FUSED_LINEAR_GELU.mount(ffn)
+    toggle_quality_fusions([ffn], "lossless")
+    assert not KANDINSKY6_FUSED_OPS.is_enabled(ffn)
+    assert torch.equal(ffn(x), y_exact)
+    toggle_quality_fusions([ffn], "high")
+    assert KANDINSKY6_FUSED_OPS.is_enabled(ffn)
     assert FUSED_LINEAR_GELU.is_enabled(ffn.mlp)
     y_fused = ffn(x)
     torch.testing.assert_close(y_fused, y_ref, atol=2e-2, rtol=2e-2)

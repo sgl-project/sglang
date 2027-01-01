@@ -15,7 +15,7 @@ with ``FUSED_LINEAR_GELU.mark`` (unmounted: bit-exact reference path), and the
 denoising stage mounts it at batch boundaries for ``quality="lossless"`` (the
 default) and ``"high"`` requests and unmounts it for ``"exact"``. Mounting is
 all-or-nothing per transformer: if any marked site fails the static guards
-(quantized weights, missing bias, non-half dtype, ...) no site on that
+(quantized weights, non-half dtype, ...) no site on that
 transformer is fused. A mounted site still runs its linear's forward while a
 LoRA adapter on that linear adds output: the epilogue multiplies only the base
 weight.
@@ -34,8 +34,10 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.diffusion.common.platform import platform_key
-from sglang.kernels.ops.diffusion.sites.quality_gate import QualityGatedFusion
+from sglang.kernels.ops.diffusion.sites.quality_gate import (
+    LinearQualityGatedFusion,
+    is_unquantized_linear,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 # ``torch._addmm_activation`` is the (private but stable) entry point to the
@@ -45,7 +47,7 @@ _HAS_ADDMM_ACTIVATION = hasattr(torch, "_addmm_activation")
 
 
 def _fused_linear_gelu_tanh_fake(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -56,7 +58,7 @@ def _fused_linear_gelu_tanh_fake(
     fake_impl=_fused_linear_gelu_tanh_fake,
 )
 def fused_linear_gelu_tanh(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor:
     """``gelu_tanh(x @ weight.T + bias)`` fused in the cublasLt GELU epilogue.
 
@@ -64,6 +66,8 @@ def fused_linear_gelu_tanh(
     as a custom op so it is opaque under torch.compile.
     """
     x2d = x.reshape(-1, x.shape[-1])
+    if bias is None:
+        bias = _zero_bias(x.device, x.dtype, weight.shape[0])
     out = torch._addmm_activation(bias, x2d, weight.t(), use_gelu=True)
     return out.view(*x.shape[:-1], weight.shape[0])
 
@@ -71,7 +75,7 @@ def fused_linear_gelu_tanh(
 _ZERO_BIAS_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
 
 
-def get_fused_linear_gelu_zero_bias(
+def _zero_bias(
     device: torch.device, dtype: torch.dtype, out_features: int
 ) -> torch.Tensor:
     """Return a cached zero bias vector so bias-free linears can use cublasLt GELU+bias."""
@@ -83,27 +87,11 @@ def get_fused_linear_gelu_zero_bias(
     return buf
 
 
-def _is_unquantized(linear: Any) -> bool:
-    """True iff ``linear`` carries plain, unquantized weights."""
-    # Quantized checkpoints can leave selected layers unquantized via their
-    # exclude list; keep every layer of a quantized model on the reference
-    # path (all-or-nothing would reject the model anyway).
-    if getattr(linear, "quant_config", None) is not None:
-        return False
-    quant_method = getattr(linear, "quant_method", None)
-    if quant_method is None:
-        # Plain nn.Linear has no quant_method.
-        return True
-    from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
-
-    return isinstance(quant_method, UnquantizedLinearMethod)
-
-
 def _static_reject_reason(linear: Any) -> str | None:
     """Why ``linear`` may never use the epilogue, or None if it may.
 
     Input-independent guards: requires the fused API and an unquantized,
-    bias'd, non-bias-deferring linear with a half-precision 2D weight. A
+    non-bias-deferring linear with a half-precision 2D weight. A
     column-parallel layer that gathers across multiple ranks is excluded (the
     per-shard fused op would skip the cross-rank gather);
     ``gather_output=False`` sharded layers are fine because the local shard is
@@ -119,7 +107,7 @@ def _static_reject_reason(linear: Any) -> str | None:
         linear = linear.base_layer
     if not _HAS_ADDMM_ACTIVATION:
         return "torch._addmm_activation unavailable"
-    if not _is_unquantized(linear):
+    if not is_unquantized_linear(linear):
         return "quantized linear"
     if getattr(linear, "skip_bias_add", False):
         return "skip_bias_add (bias returned separately)"
@@ -214,27 +202,12 @@ def _site_reject_reason(site: nn.Module) -> str | None:
     return "missing linear" if linear is None else _static_reject_reason(linear)
 
 
-class _LinearGeluFusion(QualityGatedFusion):
-    def mark(self, module: nn.Module, metadata: Any = True) -> None:
-        # The cublasLt GELU epilogue is CUDA-only.
-        if platform_key() in ("npu", "musa"):
-            return
-        super().mark(module, metadata)
-
-    def mount(self, root: nn.Module) -> bool:
-        _VERDICTS.clear()
-        return super().mount(root)
-
-    def unmount(self, root: nn.Module) -> None:
-        _VERDICTS.clear()
-        super().unmount(root)
-
-
 # A site's marker metadata names its up-projection linear, whose output feeds
 # ``F.gelu(..., approximate="tanh")``.
-FUSED_LINEAR_GELU = _LinearGeluFusion(
+FUSED_LINEAR_GELU = LinearQualityGatedFusion(
     name="fused linear+GELU",
     marker_attr="_sgl_fused_gelu_linear_attr",
     enabled_attr="_sgl_fused_gelu_enabled",
+    verdicts=_VERDICTS,
     reject_reason=_site_reject_reason,
 )
