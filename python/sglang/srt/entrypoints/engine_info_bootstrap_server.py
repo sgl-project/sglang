@@ -30,7 +30,7 @@ class EngineInfoBootstrapServer:
 
     Runs in a daemon thread on node_rank==0. Each ModelRunner registers one rank-info record via HTTP PUT after
     model initialization: its parallelism config and, when its weights are registered with a transfer engine, their
-    locations and the session to reach them. External consumers query via HTTP GET. Each model runner of a rank
+    locations and the transport info to reach them. External consumers query via HTTP GET. Each model runner of a rank
     registers under its weight-update role (``target``, or a draft role such as ``draft``), so a speculative draft
     never replaces its target's entry.
     """
@@ -55,12 +55,21 @@ class EngineInfoBootstrapServer:
                 role = data["role"]
                 tp_rank = data["tp_rank"]
                 rank_info = data["rank_info"]
-                with self.lock:
-                    self.rank_info[(role, tp_rank)] = rank_info
+                if not isinstance(rank_info, dict):
+                    raise TypeError("rank_info must be a dict")
+                for required_key in (
+                    "parallelism_config",
+                    "weight_locations",
+                    "transfer_engine_info",
+                ):
+                    if required_key not in rank_info:
+                        raise KeyError(required_key)
                 transfer_info = rank_info["transfer_engine_info"]
                 transport = (
                     None if transfer_info is None else transfer_info["transport"]
                 )
+                with self.lock:
+                    self.rank_info[(role, tp_rank)] = rank_info
                 logger.info(
                     f"Registered rank info for role={role} tp_rank={tp_rank}, "
                     f"transport={transport}"

@@ -602,7 +602,7 @@ class ServerArgs:
         )
 
     def publishes_rank_info(self) -> bool:
-        """Whether this rank publishes its rank info (parallelism config, weight locations) to the bootstrap server."""
+        """Whether this rank publishes its rank info to the bootstrap server."""
         return (
             self.remote_instance_weight_loader_use_transfer_engine()
             or resolving_view(self).remote_instance_weight_loader_start_seed_via_nixl
