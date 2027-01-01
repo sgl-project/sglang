@@ -164,6 +164,8 @@ class IndexedReqList(ReqList):
         # pass.
         self._items: List[Any] = []
         self._num_left = 0
+        # A reorder preserves membership, even when wrappers change.
+        self.membership_revision = 0
 
     def tracked_items(self) -> Optional[set[Req]]:
         """Requests matching ``track_predicate``, or None if untracked."""
@@ -186,6 +188,7 @@ class IndexedReqList(ReqList):
         self._compact()
         adopted = [self._req_of(item) for item in items]
         self._adopt(adopted)
+        self.membership_revision += 1
         if self._track_predicate is not None:
             for req in adopted:
                 if self._track_predicate(req):
@@ -207,6 +210,7 @@ class IndexedReqList(ReqList):
 
     def _leave(self, reqs: Iterable[Req]) -> None:
         """Drop the items of the given requests; ones not in are ignored."""
+        self.membership_revision += 1
         if self._on_leave is not None:
             reqs = list(reqs)
             self._on_leave([req for req in reqs if req.owner_list is self])

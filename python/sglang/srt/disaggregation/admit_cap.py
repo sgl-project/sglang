@@ -40,10 +40,10 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.checksum import is_health_check_req
+from sglang.srt.managers.scheduler_components.request_list import IndexedReqList
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.managers.scheduler_components.request_list import IndexedReqList
 
 logger = logging.getLogger(__name__)
 
@@ -122,42 +122,59 @@ class DecodeAdmitCap:
         self._stats = _AdmitCapStats(now=clock())
         # rid -> time the request was first seen in the waiting queue.
         self._waiting_since: Dict[str, float] = {}
+        self._observed: Optional[tuple[IndexedReqList, int]] = None
         # Requests the last allowance() let past the cap (guard, health check,
         # or resumed request).
         self._guarded = 0
 
-    def front_resumed(self, waiting_queue: IndexedReqList) -> None:
+    def front_resumed(self, waiting_queue: IndexedReqList) -> bool:
         """Move requests resumed after a retraction to the head of
         ``waiting_queue``, keeping the order within each group, so that
-        ``allowance`` lets them in ahead of new arrivals."""
+        ``allowance`` lets them in ahead of new arrivals. Return whether any
+        resumed requests are present."""
         if not any(req.retracted_stain for req in waiting_queue):
-            return
+            return False
         waiting_queue.reorder(
             [req for req in waiting_queue if req.retracted_stain]
             + [req for req in waiting_queue if not req.retracted_stain]
         )
+        return True
 
     def allowance(
         self,
         *,
-        waiting_queue: Sequence[Req],
+        waiting_queue: Sequence[Req] | IndexedReqList,
         running_reqs: Sequence[Req],
         free_slots: int,
     ) -> int:
         """How many requests from the head of ``waiting_queue`` may join this
         iteration; ``free_slots`` is max_running_requests minus the running batch."""
+        # First-seen times survive priority sorting. A retraction is marked
+        # before rejoining, so only a membership change can add a resumed
+        # request. While one is present, each sort may undo its promotion.
+        membership = (
+            (waiting_queue, waiting_queue.membership_revision)
+            if isinstance(waiting_queue, IndexedReqList)
+            else None
+        )
+        refresh = membership is None or membership != self._observed
+        if refresh and membership is not None and self.front_resumed(membership[0]):
+            membership = None
         now = self._clock()
-        # Rebuilt each call so requests that left the queue unadmitted drop out.
-        self._waiting_since = {
-            req.rid: self._waiting_since.get(req.rid, now) for req in waiting_queue
-        }
+        if refresh:
+            self._waiting_since = {
+                req.rid: self._waiting_since.get(req.rid, now) for req in waiting_queue
+            }
+            self._observed = membership
         num_running = sum(1 for req in running_reqs if not req.finished())
         under_cap = max(0, self.k - num_running)
         self._guarded = 0
         if len(waiting_queue) <= under_cap or free_slots <= under_cap:
             return free_slots
 
-        extra = self._num_exempt_after(waiting_queue, start=under_cap, now=now)
+        extra = self._num_exempt_after(
+            waiting_queue, start=under_cap, stop=free_slots, now=now
+        )
         allowed = min(free_slots, under_cap + extra)
         if allowed < min(len(waiting_queue), free_slots):
             self._stats.held_iters += 1
@@ -165,13 +182,19 @@ class DecodeAdmitCap:
         return allowed
 
     def _num_exempt_after(
-        self, waiting_queue: Sequence[Req], *, start: int, now: float
+        self,
+        waiting_queue: Sequence[Req] | IndexedReqList,
+        *,
+        start: int,
+        stop: int,
+        now: float,
     ) -> int:
         """Leading requests from ``start`` that skip the cap: health checks,
         resumed requests, or requests past the max wait. Rank-uniform when a
         guard is set."""
         extra = 0
-        for req in itertools.islice(waiting_queue, start, None):
+        # Even the slowest rank can admit only the prefix that fits.
+        for req in itertools.islice(waiting_queue, start, stop):
             if is_health_check_req(req) or req.retracted_stain:
                 extra += 1
             elif now - self._waiting_since[req.rid] >= self.max_wait_s:
@@ -188,6 +211,8 @@ class DecodeAdmitCap:
 
     def on_admitted(self, admitted: Sequence[Req]) -> None:
         now = self._clock()
+        if admitted:
+            self._observed = None
         guarded, self._guarded = self._guarded, 0
         for req in admitted:
             since = self._waiting_since.pop(req.rid, None)
