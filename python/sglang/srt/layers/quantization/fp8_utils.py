@@ -393,6 +393,8 @@ if _use_aiter_ck:
     )
 
 _use_aiter_mxfp8_gfx1250 = False
+_use_aiter_native_mxfp8_gfx1250 = False
+_use_aiter_flydsl_splitk_gfx1250 = False
 if use_aiter() and _is_gfx1250_supported:
     try:
         from aiter import dtypes as aiter_dtypes
@@ -405,6 +407,31 @@ if use_aiter() and _is_gfx1250_supported:
         _use_aiter_mxfp8_gfx1250 = True
     except ImportError:
         pass
+    try:
+        from aiter import dtypes as aiter_dtypes
+        from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
+        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_mxfp8 as aiter_gemm_a8w8_mxfp8
+        from aiter.ops.quant import (
+            SCALE_LAYOUT_M32K4_SUPPORTED,
+        )
+        from aiter.ops.quant import per_group_quant_hip as aiter_per_group_quant
+        from aiter.ops.shuffle import shuffle_mxfp8fp4_scale  # noqa: F401
+        from aiter.ops.shuffle import (  # noqa: F401
+            shuffle_weight as aiter_shuffle_weight,
+        )
+
+        _use_aiter_native_mxfp8_gfx1250 = bool(
+            SCALE_LAYOUT_M32K4_SUPPORTED and is_gfx1250_asm_supported()
+        )
+    except ImportError:
+        pass
+    if _use_aiter_native_mxfp8_gfx1250:
+        try:
+            import flydsl.expr  # noqa: F401
+
+            _use_aiter_flydsl_splitk_gfx1250 = True
+        except ImportError:
+            pass
 
 
 if _is_cuda:
@@ -564,6 +591,8 @@ class Mxfp8DenseGemmBackend(Enum):
     GFX95_MXFP8_NATIVE = "gfx95_mxfp8_native"
     # gfx950 aiter MXFP8 GEMM: plain fp8 weight + compact 32x32 ue8m0 block scale bytes
     GFX95_MXFP8_AITER = "gfx95_mxfp8_aiter"
+    # gfx1250 native 1x32 MXFP8: B-preshuffled fp8 weight + 32x4-shuffled e8m0 scale
+    GFX1250_MXFP8_NATIVE = "gfx1250_mxfp8_native"
     # Intel XPU: torch scaled_mm BlockWise1x32 on plain fp8 weight + [N, K // 32] ue8m0 bytes
     XPU_SCALED_MM = "xpu_scaled_mm"
     UNSUPPORTED = "unsupported"
@@ -594,6 +623,9 @@ class Mxfp8DenseGemmBackend(Enum):
 
     def is_gfx95_mxfp8_aiter(self) -> bool:
         return self == Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER
+
+    def is_gfx1250_mxfp8_native(self) -> bool:
+        return self == Mxfp8DenseGemmBackend.GFX1250_MXFP8_NATIVE
 
     def is_gfx95(self) -> bool:
         return self in (
@@ -1185,6 +1217,29 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
     if _is_hip and _is_gfx95_supported:
         return Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
 
+    if _is_hip and _is_gfx1250_supported:
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            batch_invariant_or_deterministic,
+        )
+
+        is_det = batch_invariant_or_deterministic()
+        if backend.is_aiter():
+            if is_det:
+                raise ValueError(
+                    "MXFP8 dense GEMM requested via --fp8-gemm-backend=aiter on "
+                    "gfx1250 is incompatible with deterministic/batch-invariant mode."
+                )
+            if not _use_aiter_native_mxfp8_gfx1250:
+                raise RuntimeError(
+                    "MXFP8 dense GEMM requested via --fp8-gemm-backend=aiter on "
+                    "gfx1250, but AITER native MXFP8 ASM support is unavailable on "
+                    "this device/build."
+                )
+            return Mxfp8DenseGemmBackend.GFX1250_MXFP8_NATIVE
+        if _use_aiter_native_mxfp8_gfx1250 and not backend.is_triton() and not is_det:
+            return Mxfp8DenseGemmBackend.GFX1250_MXFP8_NATIVE
+        return Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
+
     if _is_xpu:
         return Mxfp8DenseGemmBackend.XPU_SCALED_MM
 
@@ -1203,7 +1258,7 @@ def _unsupported_mxfp8_linear(*args, **kwargs) -> torch.Tensor:
     raise RuntimeError(
         "No MXFP8 dense GEMM kernel is available on this device. MXFP8 dense linear "
         "requires Blackwell (SM100/SM103/SM110/SM120) with FlashInfer, Hopper (SM90) "
-        "with DeepGEMM, ROCm gfx95, or Intel XPU."
+        "with DeepGEMM, ROCm gfx95/gfx1250, or Intel XPU."
     )
 
 
@@ -1367,6 +1422,8 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
         )
 
         return halops_w8a8_mxfp8_linear_with_fallback
+    elif backend.is_gfx1250_mxfp8_native():
+        return aiter_gfx1250_native_mxfp8_linear
     elif backend.is_xpu_scaled_mm():
         return xpu_mxfp8_scaled_mm_linear
     elif backend.is_unsupported():
@@ -1377,6 +1434,107 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
     )
 
     return dot_scaled_mxfp8_blockscaled_linear
+
+
+def _select_gfx1250_mxfp8_splitk(m: int, n: int, k: int) -> Optional[int]:
+    if not _use_aiter_flydsl_splitk_gfx1250:
+        # AITER splitK > 1 partial reduction requires optional flydsl.
+        return 1
+    if m > 64:
+        # Preserve AITER tuned CSV splitK for prefill shapes.
+        return None
+    # gfx1250 ASM tile 64x512, K/sk >= 512 and %128, cap at 256 CTAs.
+    tiles = ((m + 63) // 64) * ((n + 511) // 512)
+    candidates = (8, 4, 2) if k >= 4096 else ((4, 2) if k >= 2048 else ())
+    for sk in candidates:
+        if k % (128 * sk) == 0 and (k // sk) >= 512 and tiles * sk <= 256:
+            return sk
+    return None
+
+
+@register_custom_op(
+    op_name="aiter_gfx1250_native_mxfp8_gemm",
+    mutates_args=[],
+    fake_impl=lambda x_2d, weight, weight_scale: x_2d.new_empty(
+        (x_2d.shape[0], weight.shape[0]), dtype=torch.bfloat16
+    ),
+)
+def _aiter_gfx1250_native_mxfp8_gemm(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    if not x_2d.is_contiguous() or x_2d.data_ptr() % 32 != 0:
+        x_2d = x_2d.contiguous()
+        if x_2d.data_ptr() % 32 != 0:
+            x_2d = x_2d.clone()
+    m, k = x_2d.shape
+    n = weight.shape[0]
+    if m == 0:
+        return x_2d.new_empty((0, n), dtype=torch.bfloat16)
+    if m == 1 and x_2d.stride(0) != k:
+        # PyTorch marks (1, K) slices contiguous regardless of stride(0),
+        # while AITER m32k4 quant checks stride(-2) % 16 == 0.
+        x_2d = x_2d.as_strided((1, k), (k, 1))
+    sk = _select_gfx1250_mxfp8_splitk(m, n, k)
+    q_x, s_x = aiter_per_group_quant(
+        x_2d,
+        quant_dtype=aiter_dtypes.fp8,
+        group_size=32,
+        scale_type=aiter_dtypes.fp8_e8m0,
+        scale_layout_m32k4=True,
+    )
+    ws_e8m0 = weight_scale.view(aiter_dtypes.fp8_e8m0)
+    return aiter_gemm_a8w8_mxfp8(
+        q_x,
+        weight,
+        s_x,
+        ws_e8m0,
+        dtype=torch.bfloat16,
+        a_preshuffle=False,
+        splitk=sk,
+    )
+
+
+def aiter_gfx1250_native_mxfp8_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    output_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """Native 1x32 MXFP8 dense linear on gfx1250 via fused scale_layout_m32k4
+    quant + B-preshuffled ASM gemm_a8w8_mxfp8 (a_preshuffle=False)."""
+    if input_scale is not None:
+        raise NotImplementedError(
+            "aiter_gfx1250_native_mxfp8_linear expects unquantized activations "
+            "(input_scale=None)."
+        )
+    out_dtype = output_dtype or input.dtype
+    if input.dtype not in (torch.bfloat16, torch.float16) or out_dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    ):
+        raise NotImplementedError(
+            f"aiter_gfx1250_native_mxfp8_linear supports bfloat16/float16, "
+            f"got input={input.dtype}, output={out_dtype}."
+        )
+    orig_shape = input.shape
+    k = orig_shape[-1]
+    n = weight.shape[0]
+    if k != weight.shape[1]:
+        raise ValueError(
+            f"aiter_gfx1250_native_mxfp8_linear: input K={k} != weight K={weight.shape[1]}."
+        )
+    output_shape = [*orig_shape[:-1], n]
+    x_2d = input.reshape(-1, k)
+    out = _aiter_gfx1250_native_mxfp8_gemm(x_2d, weight, weight_scale)
+    if out.dtype != out_dtype:
+        out = out.to(out_dtype)
+    if bias is not None:
+        out = out + (bias if bias.dtype == out_dtype else bias.to(out_dtype))
+    return out.view(*output_shape)
 
 
 def xpu_mxfp8_scaled_mm_linear(

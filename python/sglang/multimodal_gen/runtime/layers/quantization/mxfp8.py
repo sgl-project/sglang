@@ -113,6 +113,21 @@ class ComfyMXFP8LinearMethod(SRTFp8LinearMethod):
     ``layer_markers is None`` and keeps SRT's behaviour byte for byte.
     """
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_mxfp8 and self.quant_config.layer_markers is not None:
+            backend = self.mxfp8_dense_backend
+            if self.convert_mxfp8_to_block or (
+                backend is not None
+                and not (
+                    backend.is_flashinfer_cutlass() or backend.is_flashinfer_cutedsl()
+                )
+            ):
+                raise NotImplementedError(
+                    "ComfyMXFP8LinearMethod SWIZZLE_32_4_4 checkpoints are only "
+                    "supported on FlashInfer CUTLASS/CuTeDSL without block conversion."
+                )
+        super().process_weights_after_loading(layer)
+
     def _process_mxfp8_linear_weight_scale(
         self, layer: torch.nn.Module, scale_u8: torch.Tensor | None = None
     ) -> None:

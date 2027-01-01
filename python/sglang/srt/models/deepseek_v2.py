@@ -2645,6 +2645,14 @@ class DeepseekV2AttentionMLA(
             prefix=add_prefix("kv_b_proj", prefix),
             parallel_group="attn_tp",
         )
+        qm = self.kv_b_proj.quant_method
+        if (
+            isinstance(qm, Fp8LinearMethod)
+            and qm.mxfp8_dense_backend is not None
+            and qm.mxfp8_dense_backend.is_gfx1250_mxfp8_native()
+        ):
+            # MLA absorption reads checkpoint-layout weights and scales.
+            self.kv_b_proj.keep_plain_weight_layout = True
         # O projection.
         self.o_proj = RowParallelLinear(
             self.num_heads * self.v_head_dim,

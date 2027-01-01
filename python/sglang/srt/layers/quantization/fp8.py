@@ -347,6 +347,23 @@ class Fp8Config(QuantizationConfig):
     def get_name(self) -> str:
         return "mxfp8" if self.use_mxfp8 else "fp8"
 
+    @property
+    def derived_weight_cache_error(self) -> Optional[str]:
+        if not self.use_mxfp8:
+            return None
+        per_config = self.convert_mxfp8_to_block_fp8
+        convert = (
+            (
+                _mxfp8_to_block_fp8_required
+                or (_is_hip and envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get())
+            )
+            if per_config is None
+            else per_config
+        )
+        if not convert and resolve_mxfp8_dense_gemm_backend().is_gfx1250_mxfp8_native():
+            return "gfx1250 native preshuffled MXFP8 layers do not support online weight updates."
+        return None
+
     def can_fuse_shared_expert(self) -> bool:
         if not self.ignored_layers:
             return True
@@ -1346,19 +1363,25 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         return True
 
-    def _mxfp8_below_flashinfer_min(self, layer: Module) -> bool:
-        return (
-            self.use_mxfp8
-            and self.mxfp8_dense_backend.is_flashinfer_cutlass()
-            and min(layer.weight.shape) < _FLASHINFER_CUTLASS_MXFP8_MIN_DIM
-        )
+    def _mxfp8_needs_bf16_dequant(self, layer: Module) -> bool:
+        if not self.use_mxfp8:
+            return False
+        backend = self.mxfp8_dense_backend
+        if backend is None:
+            return False
+        n, k = layer.weight.shape
+        if backend.is_flashinfer_cutlass():
+            return min(n, k) < _FLASHINFER_CUTLASS_MXFP8_MIN_DIM
+        if backend.is_gfx1250_mxfp8_native():
+            return n % 32 != 0 or k % 128 != 0
+        return False
 
     def _process_mxfp8_linear_weight_scale(
         self, layer: Module, scale_u8: Optional[torch.Tensor] = None
     ) -> None:
         if not (self.use_mxfp8 or scale_u8 is not None):
             return
-        if self._mxfp8_below_flashinfer_min(layer):
+        if self._mxfp8_needs_bf16_dequant(layer):
             from sglang.srt.layers.quantization.mxfp8_block_convert import (
                 dequant_mxfp8_2d_to_bf16,
             )
@@ -1370,8 +1393,14 @@ class Fp8LinearMethod(LinearMethodBase):
                     layer.weight.data, layer.weight_scale_inv.data
                 ),
             )
+            layer._use_mxfp8_dequant_weight = True
+            if self.mxfp8_dense_backend.is_gfx1250_mxfp8_native():
+                err = "Untiled gfx1250 MXFP8 BF16-dequant layers do not support online updates or export."
+                layer._derived_weight_cache_error = err
+                layer._weight_export_error = err
             return
 
+        layer._use_mxfp8_dequant_weight = False
         backend = self.mxfp8_dense_backend
         if backend.is_flashinfer_trtllm():
             from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
@@ -1433,6 +1462,33 @@ class Fp8LinearMethod(LinearMethodBase):
             return
         elif backend.is_gfx95():
             fp8_hip.process_dense_weights(self, layer, scale_u8)
+        elif backend.is_gfx1250_mxfp8_native():
+            from aiter.ops.shuffle import (
+                shuffle_mxfp8fp4_scale,
+                shuffle_weight,
+            )
+
+            weight = layer.weight.data
+            if scale_u8 is None:
+                scale_u8 = layer.weight_scale_inv.data
+            n, k = weight.shape
+            scale_u8 = scale_u8.contiguous().view(torch.uint8).reshape(n, k // 32)
+            w_sh = shuffle_weight(weight.contiguous(), layout=(16, 16))
+            ws_sh = shuffle_mxfp8fp4_scale(scale_u8)
+            err = "gfx1250 native preshuffled MXFP8 layers do not support online updates or export."
+            layer._derived_weight_cache_error = err
+            layer._weight_export_error = err
+            if getattr(layer, "keep_plain_weight_layout", False):
+                copy_or_rebind_param(layer, "weight_mxfp8_shuffled", w_sh)
+                copy_or_rebind_param(layer, "weight_scale_inv_shuffled", ws_sh)
+            else:
+                copy_or_rebind_param(layer, "weight", w_sh)
+                copy_or_rebind_param(layer, "weight_scale_inv", ws_sh)
+                layer.weight_mxfp8_shuffled = None
+                layer.weight_scale_inv_shuffled = None
+                layer.aiter_bpreshuffled = True
+                layer.aiter_m32k4_scale = True
+                layer.weight.is_shuffled = True
         elif backend.is_deep_gemm():
             from sglang.srt.layers.deep_gemm_wrapper.configurer import (
                 DEEPGEMM_SCALE_UE8M0,
@@ -1833,8 +1889,17 @@ class Fp8LinearMethod(LinearMethodBase):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False
         if mxfp8_view:
-            if self._mxfp8_below_flashinfer_min(layer):
-                return F.linear(x, layer.mxfp8_dequant_weight.to(x.dtype), bias)
+            if getattr(layer, "_use_mxfp8_dequant_weight", False):
+                if isinstance(x, tuple):
+                    raise NotImplementedError(
+                        "Untiled MXFP8 BF16-dequant fallback expects unquantized "
+                        "activations, not a pre-quantized tuple."
+                    )
+                return F.linear(
+                    x,
+                    layer.mxfp8_dequant_weight.to(x.dtype),
+                    None if bias is None else bias.to(x.dtype),
+                )
             backend = self.mxfp8_dense_backend
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:
@@ -1842,6 +1907,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 num_tokens = input_tensor.numel() // input_tensor.shape[-1]
                 if num_tokens >= self.mxfp8_prefill_autotune_min_tokens:
                     extra_kwargs["pin_tactic"] = batch_invariant_or_deterministic()
+            weight = layer.weight
             if backend.is_flashinfer_cutlass() or backend.is_flashinfer_cutedsl():
                 weight_scale = layer.weight_scale_inv_swizzled
             elif backend.is_flashinfer_trtllm():
@@ -1849,6 +1915,12 @@ class Fp8LinearMethod(LinearMethodBase):
             elif backend.is_deep_gemm():
                 weight_scale = layer.weight_scale_inv_deepgemm
                 extra_kwargs["weight_scale_swizzled"] = layer.weight_scale_inv_swizzled
+            elif backend.is_gfx1250_mxfp8_native():
+                if layer.weight_mxfp8_shuffled is not None:
+                    weight = layer.weight_mxfp8_shuffled
+                    weight_scale = layer.weight_scale_inv_shuffled
+                else:
+                    weight_scale = layer.weight_scale_inv
             elif backend.is_halops():
                 # SfAtom-swizzled weight scale prepared at load time; keep the
                 # canonical UE8M0 scale as the FlashInfer fallback scale. None
@@ -1860,7 +1932,7 @@ class Fp8LinearMethod(LinearMethodBase):
             if isinstance(x, tuple):
                 return self.w8a8_mxfp8_linear(
                     input=x[0],
-                    weight=layer.weight,
+                    weight=weight,
                     weight_scale=weight_scale,
                     input_scale=x[1],
                     bias=bias,
@@ -1868,7 +1940,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
             out = self.w8a8_mxfp8_linear(
                 input=x,
-                weight=layer.weight,
+                weight=weight,
                 weight_scale=weight_scale,
                 input_scale=None,
                 bias=bias,

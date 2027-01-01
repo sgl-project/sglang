@@ -165,6 +165,21 @@ class CpDecodeAttnTpContext:
         logical = unshuffle_aiter_fp8_weight(tensor)
         return shuffle_weight(self._slice(logical, 1), layout=(16, 16))
 
+    def _slice_aiter_m32k4_scale(self, tensor: torch.Tensor, dim: int) -> torch.Tensor:
+        from aiter.ops.shuffle import shuffle_mxfp8fp4_scale
+
+        n, sf_k = tensor.shape
+        logical = (
+            tensor.view(n // 32, sf_k // 4, 32, 4).permute(0, 2, 1, 3).reshape(n, sf_k)
+        )
+        shard = self._slice(logical, dim, is_scale=True)
+        if shard.shape[0] % 32 != 0 or shard.shape[1] % 4 != 0:
+            raise ValueError(
+                f"CP decode attn TP: m32k4 MXFP8 scale shard {tuple(shard.shape)} "
+                "must be divisible by (32, 4)."
+            )
+        return shuffle_mxfp8fp4_scale(shard.contiguous())
+
     # ==================== Unified activate/restore ====================
 
     def _activate(self, obj, attr_name: str, dim: int):
@@ -189,6 +204,10 @@ class CpDecodeAttnTpContext:
                 and getattr(obj, "aiter_bpreshuffled", False)
             ):
                 sliced = self._slice_aiter_bpreshuffled_weight(raw)
+            elif attr_name == "weight_scale_inv" and getattr(
+                obj, "aiter_m32k4_scale", False
+            ):
+                sliced = self._slice_aiter_m32k4_scale(raw, dim)
             else:
                 sliced = self._slice(
                     raw, dim, is_scale=attr_name in ("weight_scale_inv", "weight_scale")
@@ -228,6 +247,8 @@ class CpDecodeAttnTpContext:
         attrs = [(linear_instance, "weight", dim)]
         if getattr(linear_instance, "_block_fp8_bf16_weight", None) is not None:
             attrs.append((linear_instance, "_block_fp8_bf16_weight", dim))
+        if getattr(linear_instance, "mxfp8_dequant_weight", None) is not None:
+            attrs.append((linear_instance, "mxfp8_dequant_weight", dim))
         for scale_name in ("weight_scale_inv", "weight_scale"):
             scale = getattr(linear_instance, scale_name, None)
             if scale is None:
