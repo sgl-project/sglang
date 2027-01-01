@@ -6,7 +6,7 @@ from sglang_live_update.plan import FileChange, plan
 from sglang_live_update.records import StageRecord
 from sglang_live_update.stage_defaults import default_stage, unobserved_stage
 
-from sglang.srt.live_update.lifecycle import Level, ProcessRole, Stage
+from sglang.srt.live_update.lifecycle import API_VERSION, Level, ProcessRole, Stage
 
 PATH = "srt/models/example.py"
 KEY = f"{PATH}::Model.forward"
@@ -16,6 +16,9 @@ RANK = ProcessRole.RANK
 RECORD = StageRecord(
     role=RANK,
     pid=123,
+    base_digest="base",
+    capability_epoch="epoch",
+    api_version=API_VERSION,
     coverage_complete=True,
     loaded_files=(PATH,),
     functions={KEY: {Stage.FWD: ("run",), Stage.GRAPHS: ("capture",)}},
@@ -26,6 +29,8 @@ ROSTER = [(RANK, 0, 123, 0)]
 def preview(changes=(EDIT,), records=(RECORD,), **options):
     options.setdefault("expected_processes", ROSTER)
     options.setdefault("backend_certified", True)
+    options.setdefault("base_digest", "base")
+    options.setdefault("capability_epoch", "epoch")
     return plan(changes, records, **options)
 
 
@@ -95,6 +100,9 @@ def test_defaults_explain_unobserved_edits_without_authorizing_them():
 @pytest.mark.parametrize(
     "fields",
     [
+        {"base_digest": "other"},
+        {"capability_epoch": "previous"},
+        {"api_version": API_VERSION - 1},
         {"coverage_complete": False},
         {"coverage_gap": True},
         {"monitoring_gap": True},
@@ -145,6 +153,8 @@ def test_batch_never_releases_partial_or_broader_actions():
     assert_refused(preview([EDIT, EDIT]))
     assert_refused(preview(backend_certified=False))
     assert_refused(preview(weight_changed=True))
+    assert preview(base_digest=None).stale
+    assert preview(capability_epoch=None).stale
     assert preview(base_digest="unverified").stale
     assert preview(capability_epoch="outdated").stale
 
@@ -174,6 +184,7 @@ def test_triton_requires_matching_owner_and_observation():
     result = preview([edit], [record], kernels=[Triton()])
     assert result.live_eligible and result.rebuild_graphs
     assert result.kernel_paths == (path,)
+    assert result.kernel_targets == (f"{path}::add",)
     assert result.kernel_families == ((path, "triton.jit"),)
     assert result.role_files == {RANK: (path,)}
     assert not result.functions

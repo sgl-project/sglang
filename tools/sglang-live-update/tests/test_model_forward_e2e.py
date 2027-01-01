@@ -104,10 +104,15 @@ def test_qwen3_forward_recapture_and_undo():
 
     try:
         session = ForwardSession(engine)
+        generate()
+        assert session.finish_warmup().success
         baseline = generate()
         assert baseline != [43, 42, 42, 42]
         preview = session.check(files)
         assert preview.success, preview
+        assert preview.tree_digest and preview.capabilities["capability_epoch"]
+        assert not session.check(files, capability_epoch="stale").success
+        assert not session.apply(files, capability_epoch="stale").success
         assert preview.plan.level == Level.MODEL_FORWARD
         assert generate() == baseline
         assert not session.apply({path: source + "\nNEW_CONSTANT = 42\n"}).success

@@ -48,6 +48,10 @@ class ForwardSession:
                 raise TimeoutError(reply.message)
             time.sleep(0.05)
 
+    def finish_warmup(self) -> LiveUpdateReply:
+        """Seal startup observations before timing the original workload."""
+        return self._run(ForwardEdit(operation="seal"))
+
     def check(
         self,
         files: Mapping[str, str | None],
@@ -63,10 +67,17 @@ class ForwardSession:
             deadline_s,
         )
 
-    def apply(self, files: dict[str, str]) -> LiveUpdateReply:
+    def apply(
+        self, files: dict[str, str], *, capability_epoch: str = ""
+    ) -> LiveUpdateReply:
         """Apply one eligible batch and return its undo ID after recapture."""
         return self._run(
-            ForwardEdit(operation="apply", files=files, tx_id=uuid.uuid4().hex)
+            ForwardEdit(
+                operation="apply",
+                files=files,
+                tx_id=uuid.uuid4().hex,
+                capability_epoch=capability_epoch,
+            )
         )
 
     def undo(self, tx_id: str) -> LiveUpdateReply:

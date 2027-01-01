@@ -61,7 +61,10 @@ class RankScheduler(Protocol):
         ...
 
     def stash_cuda_graphs(
-        self, epoch: str, baseline_sig: bytes, *, reuse: bool = False
+        self,
+        epoch: str,
+        baseline_sig: bytes,
+        reuse: bool = False,
     ) -> None:
         """Save active graphs with their epoch and baseline signature for rollback.
 
@@ -74,7 +77,9 @@ class RankScheduler(Protocol):
         ...
 
     def release_cuda_graphs(
-        self, *, evict_stash: bool = True, reuse: bool = False
+        self,
+        evict_stash: bool = True,
+        reuse: bool = False,
     ) -> None:
         """Release active graphs, preserving the rollback slot if evict_stash is False.
 

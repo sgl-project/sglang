@@ -6,6 +6,7 @@ import hashlib
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +17,7 @@ from sglang.srt.live_update.lifecycle import ProcessRole
 from . import monitor, swap
 from .kernels import TritonKernelAdapter
 from .plan import FileChange, plan
+from .records import has_complete_coverage
 from .source_tree import validate_rel_path
 from .transactions import LiveUpdateReply
 
@@ -23,7 +25,7 @@ from .transactions import LiveUpdateReply
 class ForwardEdit(
     msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True
 ):
-    operation: Literal["check", "apply", "undo"]
+    operation: Literal["check", "apply", "undo", "seal"]
     files: dict[str, str | None] = {}
     capability_epoch: str = ""
     tx_id: str = ""
@@ -61,6 +63,12 @@ class ForwardUpdater:
                 if file.is_file() and file.resolve().is_relative_to(root):
                     self.baseline[path] = file.read_text(encoding="utf-8")
 
+        self.base_digest = hashlib.sha256(
+            msgspec.json.Encoder(order="sorted").encode(self.baseline)
+        ).hexdigest()
+        self.capability_epoch = uuid.uuid4().hex
+        monitor.bind_revision(self.base_digest, self.capability_epoch)
+
     def _preflight(self):
         from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -89,6 +97,14 @@ class ForwardUpdater:
             return self._undo()
         if self.active:
             raise ValueError("Undo the active trial before starting another")
+        if edit.capability_epoch and edit.capability_epoch != self.capability_epoch:
+            return LiveUpdateReply(
+                success=False,
+                error_code="stale_capability",
+                message="Engine epoch changed",
+            )
+        if edit.operation == "seal" and edit.files:
+            raise ValueError("Sealing warmup takes no edits")
         changes = []
         for path, text in sorted(edit.files.items()):
             validate_rel_path(path)
@@ -99,20 +115,36 @@ class ForwardUpdater:
         # using observations collected while a different candidate was installed.
         if self.record is None:
             self.record = monitor.serving_snapshot()
+        if edit.operation == "seal":
+            complete = has_complete_coverage(
+                self.record,
+                base_digest=self.base_digest,
+                capability_epoch=self.capability_epoch,
+            )
+            return LiveUpdateReply(
+                success=complete,
+                message="" if complete else "Incomplete warmup coverage",
+            )
         preview = plan(
             changes,
             [self.record],
             expected_processes=[(ProcessRole.RANK, 0, os.getpid(), 0)],
             kernels=(TritonKernelAdapter(),),
             backend_certified=True,
-            capability_epoch=edit.capability_epoch or None,
+            base_digest=self.base_digest,
+            capability_epoch=self.capability_epoch,
         )
         if not preview.live_eligible:
             return LiveUpdateReply(
                 success=False, plan=preview, message=", ".join(preview.refused)
             )
         if edit.operation == "check":
-            return LiveUpdateReply(success=True, plan=preview)
+            return LiveUpdateReply(
+                success=True,
+                plan=preview,
+                tree_digest=self.base_digest,
+                capabilities={"capability_epoch": self.capability_epoch},
+            )
         if not edit.tx_id:
             raise ValueError("Missing transaction ID")
         return self._apply(edit, preview)
