@@ -230,6 +230,7 @@ class ChatEncodingOutputAdapter(Protocol):
         finish_reason: Optional[dict[str, Any]],
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> tuple[str, str, list[ToolCallItem]]: ...
 
     def new_responses_stream(
@@ -239,6 +240,7 @@ class ChatEncodingOutputAdapter(Protocol):
         require_reasoning: bool,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> ResponsesOutputStream: ...
 
 

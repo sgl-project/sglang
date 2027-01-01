@@ -48,7 +48,7 @@ ARG PYTORCH_VERSION="2.13.0"
 ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
-ARG MINDIESD_VERSION="3.3.4"
+ARG MINDIESD_VERSION="3.4.1"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
@@ -131,7 +131,7 @@ RUN ${PIP_INSTALL} \
     evalscope \
     pytest \
     msgpack \
-    cannbot-dsl==0.8.0
+    cannbot-dsl==0.8.5
 
 ### Install PyTorch and PTA
 RUN set -eux; \
@@ -162,6 +162,19 @@ RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3
 RUN ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
+
+# Install after pinned PyTorch so tilelang reuses torch==${PYTORCH_VERSION}+cpu.
+RUN ${PIP_INSTALL} \
+    apache-tvm-ffi==0.1.12 \
+    tilelang==0.1.15
+
+RUN if [ "${TARGETARCH}" = "arm64" ]; then \
+        ${PIP_INSTALL} \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/deep_select-1.1.0%2Be90f113.20261222.63804-cp312-cp312-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/flash_mla-1.0.0%2Bd19c68a-cp310-abi3-linux_aarch64.whl \
+            https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/sglang/deepinfer/sgl_deepgemm_ascend-0.1.6%2Bsgl.e6f54c1d3b4e.torch2.13.0.cann92.nosyrk-cp312-cp312-linux_aarch64.whl \
+            tile-kernels==2.2.0; \
+    fi
 
 #Install SGLang
 RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \

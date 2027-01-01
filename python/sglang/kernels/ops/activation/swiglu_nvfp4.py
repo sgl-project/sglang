@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import _mx_scale_offsets
 
 
@@ -76,7 +77,7 @@ def _silu_mul_nvfp4_kernel(
 
 
 def can_use_silu_mul_nvfp4(x: torch.Tensor) -> bool:
-    return (
+    if not (
         x.is_cuda
         and x.dtype == torch.bfloat16
         and x.ndim == 2
@@ -85,8 +86,10 @@ def can_use_silu_mul_nvfp4(x: torch.Tensor) -> bool:
         and x.shape[1] in (14336, 28672)
         and x.is_contiguous()
         and not torch.compiler.is_compiling()
-        and torch.cuda.get_device_capability(x.device) in ((10, 0), (10, 3))
-    )
+    ):
+        return False
+    arch = current_arch()
+    return arch.cuda is not None and arch.cuda.sm_version in (100, 103)
 
 
 def silu_mul_nvfp4(
