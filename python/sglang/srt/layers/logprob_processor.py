@@ -1176,4 +1176,9 @@ class OutputLogprobProcessor:
             ) = get_token_ids_logprobs(
                 logprobs, token_ids_logprobs, no_copy_to_cpu=True
             )
+
+        # Match decode's finite scores for masked tokens without rewriting the
+        # full vocabulary. Both gathers return lists of device tensors.
+        scores = (result.top_logprobs_val or []) + (result.token_ids_logprobs_val or [])
+        torch._foreach_clamp_min_(scores, torch.finfo(logprobs.dtype).min)
         return result
