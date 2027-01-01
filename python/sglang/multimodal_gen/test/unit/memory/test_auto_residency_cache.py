@@ -11,6 +11,7 @@ invalidation on validation rollback or GPUWorker runtime OOM demotion.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import stat
@@ -300,12 +301,15 @@ def test_cache_key_exclusion_list_model_metadata_and_dirty_git_bypass(tmp_path):
 
     # Any non-excluded ServerArgs field (including LoRA, quantization, and
     # parallelism serialized once through _serialize_server_args_for_key) or
-    # hardware change invalidates the key.
+    # hardware change invalidates the key. Copy avoids probing GPU 1 on 1-GPU hosts.
+    parallel_variant = copy.copy(base)
+    parallel_variant.num_gpus = 2
+    parallel_variant.tp_size = 2
     for variant in (
         ServerArgs(model_path=str(model_dir), allow_cudnn_tf32=False),
         ServerArgs(model_path=str(model_dir), lora_scale=0.5),
         ServerArgs(model_path=str(model_dir), quantization="fp8"),
-        ServerArgs(model_path=str(model_dir), num_gpus=2, tp_size=2),
+        parallel_variant,
     ):
         k_variant = compute_calibration_cache_key(
             variant, runtime_hw=_TEST_HW, repo_root=repo
