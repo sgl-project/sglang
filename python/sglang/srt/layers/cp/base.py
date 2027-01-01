@@ -31,6 +31,7 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, List, Literal, Optional, Tuple
 
 from sglang.srt.arg_groups.choices import add_cp_kv_layout_choices
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -286,6 +287,7 @@ def disable_cp_strategy():
         _STRATEGY = strategy
 
 
+@mark_stage(Stage.CONSTRUCT)
 def init_cp_strategy(
     *,
     enable_prefill_cp: bool,

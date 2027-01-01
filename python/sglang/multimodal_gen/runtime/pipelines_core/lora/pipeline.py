@@ -7,6 +7,7 @@ from collections.abc import Callable, Hashable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, ClassVar
 
+import msgspec
 import torch
 import torch.distributed as dist
 from safetensors.torch import load_file
@@ -38,7 +39,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
-    iter_materialized_weights,
+    bind_layerwise_lora_views,
     refresh_layerwise_targets,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
@@ -75,6 +76,18 @@ logger = init_logger(__name__)
 
 # Request LoRA state after a failed switch: the next batch re-applies its own.
 _REQUEST_LORA_UNKNOWN = object()
+
+
+class _ModuleLoRAUpdate(msgspec.Struct, frozen=True):
+    module_name: str
+    lora_layers: dict[str, BaseLayerWithLoRA]
+    nicknames: list[str]
+    paths: list[str | None]
+    strengths: list[float]
+    merge_weights: bool
+    adapter_updated: bool
+    adapter_identities: tuple[tuple[str, int | None, int | None], ...]
+
 
 # merge_mode "auto" keeps an adapter unmerged when merging it into the base
 # weights would round away more than this share of its update (by norm), i.e.
@@ -121,6 +134,12 @@ def merge_rounding_loss(lora_layers: dict) -> float | None:
         if norms is not None:
             lost += norms[0]
             total += norms[1]
+    if dist.is_initialized():
+        group = get_replica_group()
+        if group.world_size > 1:
+            totals = torch.tensor([lost, total], dtype=torch.float64, device="cpu")
+            dist.all_reduce(totals, op=dist.ReduceOp.SUM, group=group.cpu_group)
+            lost, total = float(totals[0].item()), float(totals[1].item())
     return (lost / total) ** 0.5 if total > 0 else None
 
 
@@ -393,6 +412,9 @@ class LoRAPipeline(ComposedPipelineBase):
         self.cur_adapter_strength = {}
         # Track full LoRA config: {module_name: (nickname_list, strength_list)}
         self.cur_adapter_config = {}
+        self._applied_adapter_identity_store: dict[
+            str, tuple[tuple[str, int | None, int | None], ...]
+        ] = {}
         self.lora_layers = {}
         self.lora_layers_critic = {}
         self.lora_layers_transformer_2 = {}
@@ -490,27 +512,19 @@ class LoRAPipeline(ComposedPipelineBase):
         sizes = getattr(getattr(layer, "base_layer", layer), "output_sizes", None)
         return list(sizes) if sizes else None
 
-    def _has_layerwise_offload(
-        self,
-        target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]] | None = None,
-    ) -> bool:
-        names: list[str]
-        if target_modules is not None:
-            names = [module_name for module_name, _ in target_modules]
-        else:
-            names = ["transformer", "transformer_2", "critic"]
-        return any(
-            is_layerwise_offloaded_module(self._lora_module(name)) for name in names
-        )
-
     def _weight_update_context(
         self,
-        target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]] | None = None,
+        target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
     ):
-        """Do not load_all when layerwise is on."""
-        if self._has_layerwise_offload(target_modules):
+        """Skip disable_offload for layerwise modules while still restoring snapshots."""
+        non_layerwise = [
+            (module_name, layers)
+            for module_name, layers in target_modules
+            if not is_layerwise_offloaded_module(self._lora_module(module_name))
+        ]
+        if not non_layerwise:
             return nullcontext()
-        return self._temporarily_disable_offload(target_modules=target_modules)
+        return self._temporarily_disable_offload(target_modules=non_layerwise)
 
     @contextmanager
     def _temporarily_disable_offload(
@@ -589,19 +603,18 @@ class LoRAPipeline(ComposedPipelineBase):
         target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
         merge_weights_by_module: dict[str, bool],
     ) -> bool:
-
         for module_name, lora_layers_dict in target_modules:
+            module = self._lora_module(module_name)
+            if module is not None and is_layerwise_offloaded_module(module):
+                continue
             if merge_weights_by_module[module_name]:
                 return True
             if any(layer.merged for layer in lora_layers_dict.values()):
                 return True
-            module = self._lora_module(module_name)
             if (
                 isinstance(module, torch.nn.Module)
                 and weight_snapshot(module) is not None
             ):
-                return True
-            if module is not None and is_layerwise_offloaded_module(module):
                 return True
         return False
 
@@ -624,12 +637,12 @@ class LoRAPipeline(ComposedPipelineBase):
         Returns:
             The number of layers converted.
         """
+        # Wrapping renames `proj.weight` -> `proj.base_layer.weight`; restore any
+        # live component snapshot first so its parameter keys still match, without
+        # disabling layerwise offload managers.
+        if isinstance(module, torch.nn.Module):
+            restore_weight_snapshot(module)
         converted_count = 0
-        materialized = (
-            dict(iter_materialized_weights(module))
-            if is_layerwise_offloaded_module(module)
-            else {}
-        )
         for name, layer in module.named_modules():
             if not self.is_target_layer(name):
                 continue
@@ -647,30 +660,13 @@ class LoRAPipeline(ComposedPipelineBase):
                 lora_alpha=self.lora_alpha,
             )
             if lora_layer is not None:
-                self._bind_lora_offload_view(
-                    module,
-                    name,
-                    lora_layer,
-                    materialized,
-                )
                 target_lora_layers[name] = lora_layer
                 replace_submodule(self.modules[module_name], name, lora_layer)
                 converted_count += 1
 
         if converted_count and is_layerwise_offloaded_module(module):
             refresh_layerwise_targets(module)
-            materialized = dict(iter_materialized_weights(module))
-            bound = 0
-            for name, lora_layer in target_lora_layers.items():
-                self._bind_lora_offload_view(
-                    module,
-                    name,
-                    lora_layer,
-                    materialized,
-                )
-                packed = getattr(lora_layer.base_layer, "_packed_weight_cpu", None)
-                if packed is not None and packed.numel() > 1:
-                    bound += 1
+            bound = bind_layerwise_lora_views(module)
             logger.info(
                 "Layerwise LoRA bind: %d/%d layers have a CPU view after wrap",
                 bound,
@@ -678,25 +674,6 @@ class LoRAPipeline(ComposedPipelineBase):
             )
 
         return converted_count
-
-    def _bind_lora_offload_view(
-        self,
-        module: torch.nn.Module,
-        name: str,
-        lora_layer: BaseLayerWithLoRA,
-        materialized: dict[str, torch.Tensor],
-    ) -> None:
-        """Bind LoRA to the manager CPU view, not the (1,) GPU placeholder."""
-        if not materialized:
-            return
-        weight = materialized.get(f"{name}.weight")
-        if weight is None:
-            return
-        data = weight.detach()
-        base = lora_layer.base_layer
-        base._offload_root = module
-        base._offload_param_prefix = name
-        base._packed_weight_cpu = data
 
     def _reject_lora_on_packed_weights(self) -> None:
         """Fail before any layer is replaced if a target has no plain weight.
@@ -844,6 +821,34 @@ class LoRAPipeline(ComposedPipelineBase):
             raise ValueError("lora_alpha values must be positive integers or null")
         return lora_nicknames, lora_paths, strengths, targets, lora_alphas
 
+    @property
+    def _applied_adapter_identities(
+        self,
+    ) -> dict[str, tuple[tuple[str, int | None, int | None], ...]]:
+        store = self.__dict__.get("_applied_adapter_identity_store")
+        if store is None:
+            store = {}
+            self.__dict__["_applied_adapter_identity_store"] = store
+        return store
+
+    def _adapter_identities(
+        self,
+        nicknames: list[str],
+        paths: list[str | None],
+    ) -> tuple[tuple[str, int | None, int | None], ...]:
+        return tuple(
+            (
+                str(path or self.loaded_adapter_paths.get(nickname, "")),
+                self.loaded_adapter_alphas.get(nickname),
+                (
+                    id(adapter)
+                    if (adapter := self.lora_adapters.get(nickname)) is not None
+                    else None
+                ),
+            )
+            for nickname, path in zip(nicknames, paths)
+        )
+
     def _check_lora_config_matches(
         self,
         module_name: str,
@@ -851,6 +856,7 @@ class LoRAPipeline(ComposedPipelineBase):
         target_strengths: list[float],
         target_merge_weights: bool,
         adapter_updated: bool,
+        target_identities: tuple[tuple[str, int | None, int | None], ...] | None = None,
     ) -> bool:
         """
         Check if current LoRA configuration matches the target configuration.
@@ -872,6 +878,12 @@ class LoRAPipeline(ComposedPipelineBase):
 
         stored_config = self.cur_adapter_config.get(module_name)
         if stored_config is None:
+            return False
+
+        if (
+            target_identities is not None
+            and self._applied_adapter_identities.get(module_name) != target_identities
+        ):
             return False
 
         stored_nicknames, stored_strengths = stored_config
@@ -1332,6 +1344,16 @@ class LoRAPipeline(ComposedPipelineBase):
         self.loaded_adapter_alphas[lora_nickname] = adapter_lora_alpha
         logger.debug("Rank %d: read LoRA adapter %s", rank, lora_path)
 
+    def _resolve_adapter_target_modules(
+        self,
+        nickname: str,
+        target: str,
+        candidate_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
+    ) -> list[tuple[str, dict[str, BaseLayerWithLoRA]]]:
+        """Resolve which candidate modules should receive ``nickname`` for ``target``."""
+        del nickname, target
+        return candidate_modules
+
     def _check_adapter_matches_lora_layers(
         self,
         nickname: str,
@@ -1382,6 +1404,121 @@ class LoRAPipeline(ComposedPipelineBase):
             if (module := self.modules.get(name)) is not None
         )
 
+    def _module_has_lora_state(
+        self,
+        module_name: str,
+        lora_layers: dict[str, BaseLayerWithLoRA],
+    ) -> bool:
+        return (
+            self.is_lora_merged.get(module_name, False)
+            or module_name in self.cur_adapter_name
+            or module_name in self.cur_adapter_config
+            or any(
+                layer.merged
+                or not layer.disable_lora
+                or layer.lora_A is not None
+                or bool(layer.lora_weights_list)
+                for layer in lora_layers.values()
+            )
+        )
+
+    def _clear_module_lora_state(
+        self,
+        module_name: str,
+        lora_layers: dict[str, BaseLayerWithLoRA],
+    ) -> None:
+        for layer in lora_layers.values():
+            if layer.merged:
+                layer.unmerge_lora_weights()
+            layer.clear_lora_weights()
+            layer.disable_lora = True
+        self.is_lora_merged[module_name] = False
+        for state in (
+            self.cur_adapter_name,
+            self.cur_adapter_path,
+            self.cur_adapter_strength,
+            self.cur_adapter_config,
+            self._applied_adapter_identities,
+        ):
+            state.pop(module_name, None)
+
+    def _plan_set_lora_updates(
+        self,
+        selected_modules: dict[str, dict[str, BaseLayerWithLoRA]],
+        module_to_indices: dict[str, list[int]],
+        lora_nicknames: list[str],
+        lora_paths: list[str | None],
+        strengths: list[float],
+        merge_mode: str,
+        rank: int,
+        updated: set[str],
+    ) -> tuple[
+        list[tuple[str, dict[str, BaseLayerWithLoRA]]],
+        list[_ModuleLoRAUpdate],
+        dict[str, bool],
+    ]:
+        modules_to_clear: list[tuple[str, dict[str, BaseLayerWithLoRA]]] = []
+        modules_to_apply: list[_ModuleLoRAUpdate] = []
+        merge_weights_by_module: dict[str, bool] = {}
+
+        for module_name, lora_layers_dict in selected_modules.items():
+            idx_list = module_to_indices[module_name]
+            if not idx_list:
+                if self._module_has_lora_state(module_name, lora_layers_dict):
+                    modules_to_clear.append((module_name, lora_layers_dict))
+                    merge_weights_by_module[module_name] = False
+                continue
+
+            tgt_nicknames = [lora_nicknames[i] for i in idx_list]
+            tgt_paths = [
+                lora_paths[i] or self.loaded_adapter_paths.get(lora_nicknames[i])
+                for i in idx_list
+            ]
+            tgt_strengths = [strengths[i] for i in idx_list]
+            effective_merge = self._should_merge_lora_for_layers(
+                module_name, lora_layers_dict, merge_mode
+            )
+            module_updated = any(n in updated for n in tgt_nicknames)
+            target_identities = self._adapter_identities(tgt_nicknames, tgt_paths)
+            if self._check_lora_config_matches(
+                module_name,
+                tgt_nicknames,
+                tgt_strengths,
+                effective_merge
+                # auto already kept this adapter unmerged; that state matches
+                and not (
+                    merge_mode == "auto"
+                    and self._auto_merge_rounds_away(
+                        module_name,
+                        lora_layers_dict,
+                        tgt_nicknames,
+                        tgt_paths,
+                        rank,
+                        tgt_strengths,
+                        measure=False,
+                    )
+                ),
+                module_updated,
+                target_identities=target_identities,
+            ):
+                continue
+
+            modules_to_apply.append(
+                _ModuleLoRAUpdate(
+                    module_name=module_name,
+                    lora_layers=lora_layers_dict,
+                    nicknames=tgt_nicknames,
+                    paths=tgt_paths,
+                    strengths=tgt_strengths,
+                    merge_weights=effective_merge,
+                    adapter_updated=module_updated,
+                    adapter_identities=target_identities,
+                )
+            )
+            merge_weights_by_module[module_name] = effective_merge
+
+        return modules_to_clear, modules_to_apply, merge_weights_by_module
+
     def set_lora(
         self,
         lora_nickname: str | list[str],
@@ -1426,17 +1563,21 @@ class LoRAPipeline(ComposedPipelineBase):
         if not self.lora_initialized:
             self.convert_to_lora_layers()
 
-        target_to_indices = {}
         modules_by_target = {}
-        for idx, tgt in enumerate(targets):
+        selected_modules: dict[str, dict[str, BaseLayerWithLoRA]] = {}
+        for tgt in targets:
             if tgt not in modules_by_target:
                 modules_by_target[tgt], error = self._get_target_lora_layers(tgt)
                 if error:
                     raise ValueError(error)
-            target_to_indices.setdefault(tgt, []).append(idx)
+            for module_name, layers in modules_by_target[tgt]:
+                selected_modules.setdefault(module_name, layers)
 
         rank = get_replica_group().rank_in_group if dist.is_initialized() else 0
         updated = set()
+        module_to_indices: dict[str, list[int]] = {
+            module_name: [] for module_name in selected_modules
+        }
         # loaders replace cache entries; keep their old references (not tensor copies)
         # until every adapter in the request has been validated for its selected target
         with ExitStack() as rollback:
@@ -1468,73 +1609,40 @@ class LoRAPipeline(ComposedPipelineBase):
                         path or cached_path, nickname, rank, lora_alpha=alpha
                     )
                     updated.add(nickname)
-            for nickname, tgt in zip(lora_nicknames, targets):
+            for idx, (nickname, tgt) in enumerate(zip(lora_nicknames, targets)):
+                resolved = self._resolve_adapter_target_modules(
+                    nickname, tgt, modules_by_target[tgt]
+                )
                 self._check_adapter_matches_lora_layers(
                     nickname,
                     tgt,
-                    modules_by_target[tgt],
+                    resolved,
                     report_unused=rank == 0 and nickname in updated,
                 )
+                for module_name, _ in resolved:
+                    module_to_indices[module_name].append(idx)
             rollback.pop_all()
 
         self._invalidate_lora_conditioning()
         adapted_count = 0
-        for tgt, idx_list in target_to_indices.items():
-            target_modules = modules_by_target[tgt]
-
-            tgt_nicknames = [lora_nicknames[i] for i in idx_list]
-            tgt_paths = [
-                lora_paths[i] or self.loaded_adapter_paths.get(lora_nicknames[i])
-                for i in idx_list
-            ]
-            tgt_strengths = [strengths[i] for i in idx_list]
-
-            merged_name = (
-                ",".join(tgt_nicknames) if len(tgt_nicknames) > 1 else tgt_nicknames[0]
+        modules_to_clear, modules_to_apply, merge_weights_by_module = (
+            self._plan_set_lora_updates(
+                selected_modules,
+                module_to_indices,
+                lora_nicknames,
+                lora_paths,
+                strengths,
+                merge_mode,
+                rank,
+                updated,
             )
-
-            # Skip if LoRA configuration matches exactly (including order and strength)
-            first_module_name, first_lora_layers_dict = target_modules[0]
-            first_effective_merge_weights = self._should_merge_lora_for_layers(
-                first_module_name, first_lora_layers_dict, merge_mode
-            )
-
-            merge_weights_by_module = {}
-            for module_name, lora_layers_dict in target_modules:
-                merge_weights_by_module[module_name] = (
-                    first_effective_merge_weights
-                    if module_name == first_module_name
-                    else self._should_merge_lora_for_layers(
-                        module_name, lora_layers_dict, merge_mode
-                    )
-                )
-
-            if all(
-                self._check_lora_config_matches(
-                    module_name,
-                    tgt_nicknames,
-                    tgt_strengths,
-                    merge_weights_by_module[module_name]
-                    # auto already kept this adapter unmerged; that state matches
-                    and not (
-                        merge_mode == "auto"
-                        and self._auto_merge_rounds_away(
-                            module_name,
-                            lora_layers_dict,
-                            tgt_nicknames,
-                            tgt_paths,
-                            rank,
-                            tgt_strengths,
-                            measure=False,
-                        )
-                    ),
-                    bool(updated),
-                )
-                for module_name, lora_layers_dict in target_modules
-            ):
-                logger.info("LoRA configuration matches exactly, skipping")
-                continue
-
+        )
+        target_modules = modules_to_clear + [
+            (update.module_name, update.lora_layers) for update in modules_to_apply
+        ]
+        if not target_modules:
+            logger.info("LoRA configuration matches exactly, skipping")
+        else:
             # merged LoRA and offloaded modules update backing weights; dynamic
             # reactivation only toggles wrapper metadata when cached tensors match
             if self._needs_lora_weight_update_context(
@@ -1545,9 +1653,20 @@ class LoRAPipeline(ComposedPipelineBase):
                 weight_update_context = nullcontext()
 
             with weight_update_context:
-                # Apply LoRA to modules for this target
-                for module_name, lora_layers_dict in target_modules:
-                    effective_merge_weights = merge_weights_by_module[module_name]
+                for module_name, lora_layers_dict in modules_to_clear:
+                    self._clear_module_lora_state(module_name, lora_layers_dict)
+                for update in modules_to_apply:
+                    module_name = update.module_name
+                    lora_layers_dict = update.lora_layers
+                    tgt_nicknames = update.nicknames
+                    tgt_paths = update.paths
+                    tgt_strengths = update.strengths
+                    merged_name = (
+                        ",".join(tgt_nicknames)
+                        if len(tgt_nicknames) > 1
+                        else tgt_nicknames[0]
+                    )
+                    effective_merge_weights = update.merge_weights
                     if (
                         effective_merge_weights
                         and merge_mode == "auto"
@@ -1562,7 +1681,7 @@ class LoRAPipeline(ComposedPipelineBase):
                     ):
                         effective_merge_weights = False
                     count = None
-                    if not effective_merge_weights and not updated:
+                    if not effective_merge_weights and not update.adapter_updated:
                         count = self._reactivate_cached_dynamic_lora_layers(
                             module_name,
                             lora_layers_dict,
@@ -1604,6 +1723,9 @@ class LoRAPipeline(ComposedPipelineBase):
                     self.cur_adapter_config[module_name] = (
                         tgt_nicknames.copy(),
                         tgt_strengths.copy(),
+                    )
+                    self._applied_adapter_identities[module_name] = (
+                        update.adapter_identities
                     )
 
         from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
@@ -1773,6 +1895,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 self.is_lora_merged[module_name] = False
                 self.cur_adapter_strength.pop(module_name, None)
                 self.cur_adapter_config.pop(module_name, None)
+                self._applied_adapter_identities.pop(module_name, None)
                 logger.info("LoRA weights deactivated for %s", module_name)
 
     def _record_merge_strength(self, module_name: str, strength: float) -> None:
@@ -1891,6 +2014,7 @@ class LoRAPipeline(ComposedPipelineBase):
                             layer.disable_lora = True
                     self.cur_adapter_strength.pop(module_name, None)
                     self.cur_adapter_config.pop(module_name, None)
+                    self._applied_adapter_identities.pop(module_name, None)
                     logger.info("Unmerged LoRA weights deactivated for %s", module_name)
                 else:
                     logger.warning(
@@ -1920,6 +2044,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 self.is_lora_merged[module_name] = False
                 self.cur_adapter_strength.pop(module_name, None)
                 self.cur_adapter_config.pop(module_name, None)
+                self._applied_adapter_identities.pop(module_name, None)
             logger.info("LoRA weights unmerged for %s", module_name)
         from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,
@@ -2002,23 +2127,31 @@ class LoRAPipeline(ComposedPipelineBase):
 
         modules, _ = self._get_target_lora_layers("all")
         report = get_replica_group().rank_in_group == 0
+        resolved_by_adapter: list[set[str]] = []
         for adapter, nickname in zip(adapters, nicknames):
+            candidates = [
+                (name, layers)
+                for name, layers in modules
+                if adapter.target in ("all", name)
+            ]
+            resolved = self._resolve_adapter_target_modules(
+                nickname, adapter.target, candidates
+            )
             self._check_adapter_matches_lora_layers(
                 nickname,
                 adapter.target,
-                [
-                    (name, layers)
-                    for name, layers in modules
-                    if adapter.target in ("all", name)
-                ],
+                resolved,
                 report_unused=report and nickname in newly_loaded,
             )
+            resolved_by_adapter.append({name for name, _ in resolved})
         plan = []
         for module_name, layers in modules:
             chosen = [
                 (nickname, adapter.scale)
-                for adapter, nickname in zip(adapters, nicknames)
-                if adapter.target in ("all", module_name)
+                for adapter, nickname, resolved_names in zip(
+                    adapters, nicknames, resolved_by_adapter
+                )
+                if module_name in resolved_names
             ]
             plan.append(
                 (

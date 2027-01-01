@@ -531,7 +531,10 @@ def _auto_mmap_vae(
         (WanT2V480PConfig, "vae", "AutoencoderKLWan"),
     ):
         return False
-    return torch.cuda.get_device_name(device) == "NVIDIA B200"
+    return torch.version.hip is None and torch.cuda.get_device_capability(device) in (
+        (10, 0),
+        (10, 3),
+    )
 
 
 def _assign_direct_gpu_vae_state(
