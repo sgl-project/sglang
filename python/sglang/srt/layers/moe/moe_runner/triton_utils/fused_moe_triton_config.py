@@ -297,8 +297,8 @@ def get_default_config(
         config = {
             "BLOCK_SIZE_M": 64,
             "BLOCK_SIZE_N": 64,
-            # Unquantized on RTX 5090 (Triton 3.8): K 64 is 1.3x faster than 32
-            # at M 129 to 1024. Neutral on sm86, other cards not measured.
+            # Unquantized on RTX 5090 (Triton 3.9): K 64 is 1.10x to 1.35x as fast as
+            # 32 at M 129 to 1024. Neutral on sm86, other cards not measured.
             "BLOCK_SIZE_K": 64 if dtype is None and is_sm120() else 32,
             "GROUP_SIZE_M": 8,
         }
