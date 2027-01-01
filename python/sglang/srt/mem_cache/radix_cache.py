@@ -137,8 +137,11 @@ class RadixKey:
         Keep in sync with ``from_req`` and ``child_key_at`` namespacing."""
         if is_mm_page_proof_namespace(req.cache_salt):
             token_ids = req.cache_key_token_ids(token_ids)
+        # Use one fixed-width encoding even when callers supply narrower IDs.
+        if not isinstance(token_ids, array) or token_ids.typecode != "q":
+            token_ids = array("q", token_ids)
         return (
-            tuple(token_ids),
+            token_ids.tobytes(),
             req.extra_key,
             req.cache_salt or None,
             req.media_prefix_identity.slice(0, len(token_ids)).boundaries,
