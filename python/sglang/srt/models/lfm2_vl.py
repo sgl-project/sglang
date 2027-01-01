@@ -135,6 +135,11 @@ class Lfm2VlMultiModalProjector(nn.Module):
 class Lfm2VlForConditionalGeneration(nn.Module):
     """LFM2-VL Vision-Language Model."""
 
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["w1", "w3"],
+    }
+
     def __init__(
         self,
         config,
