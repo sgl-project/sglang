@@ -4,6 +4,10 @@ import asyncio
 import unittest
 from unittest.mock import Mock
 
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
+
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.entrypoints.openai.protocol import V1RerankReqInput
 from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
@@ -54,8 +58,12 @@ class _DummyTokenizerManager:
     model_config = _DummyModelConfig()
 
     def __init__(self, chat_template, captured):
-        self.tokenizer = Mock()
-        self.tokenizer.chat_template = chat_template
+        backend = Tokenizer(
+            WordLevel({"[UNK]": 0, "yes": 1, "no": 2}, unk_token="[UNK]")
+        )
+        self.tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend, unk_token="[UNK]", chat_template=chat_template
+        )
         self._captured = captured
 
     async def score_prompts(self, prompts, label_token_ids, apply_softmax, request):
