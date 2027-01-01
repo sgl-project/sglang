@@ -45,6 +45,81 @@ def test_tied_bf16_logits_return_a_valid_selection():
     torch.testing.assert_close(gathered.cpu(), vals.cpu())
 
 
+def _assert_unique_in_vocab(tokens: torch.Tensor, vocab: int) -> None:
+    ids = tokens.cpu()
+    assert torch.all((ids >= 0) & (ids < vocab))
+    for row in ids:
+        assert row.unique().numel() == row.numel()
+
+
+def test_sparse_finite_logits_with_neg_inf_keep_lse_and_unique_ids():
+    """Masked rows must keep a finite LSE and K unique in-vocab IDs."""
+    vocab, k = 151936, 8
+    logits = torch.full((2, vocab), float("-inf"), device="cuda", dtype=torch.float32)
+    logits[0, 42] = 5.0
+    logits[0, 100] = 3.0
+    logits[1, 7] = 1.5
+    logits[1, 151935] = 0.25
+
+    vals, tokens, lse = lilicorr_topk_lse(logits, k)
+    ref_vals, ref_tokens = torch.topk(logits, k, dim=-1)
+    ref_lse = torch.logsumexp(logits, dim=-1)
+
+    assert not torch.isnan(lse).any()
+    torch.testing.assert_close(lse, ref_lse)
+    torch.testing.assert_close(vals[:, :2], ref_vals[:, :2])
+    torch.testing.assert_close(tokens[:, :2], ref_tokens[:, :2])
+    _assert_unique_in_vocab(tokens, vocab)
+    gathered = torch.gather(logits, 1, tokens)
+    torch.testing.assert_close(gathered, vals)
+    assert torch.isneginf(vals[:, 2:]).all()
+
+
+def test_all_neg_inf_row_returns_neg_inf_lse_and_unique_ids():
+    """A fully masked row must emit LSE=-inf and K unique IDs in [0, V)."""
+    vocab, k = 151936, 8
+    logits = torch.full((3, vocab), float("-inf"), device="cuda", dtype=torch.float32)
+
+    vals, tokens, lse = lilicorr_topk_lse(logits, k)
+
+    assert not torch.isnan(lse).any()
+    assert torch.isneginf(lse).all()
+    assert torch.isneginf(vals).all()
+    _assert_unique_in_vocab(tokens, vocab)
+
+
+@pytest.mark.parametrize("vocab", [1025, 2047, 3072])
+def test_non_tile_multiple_vocab_masked_and_finite_rows(vocab):
+    """Partial tiles and the torch fallback must keep top-k/LSE invariants."""
+    k = 8
+    torch.manual_seed(vocab)
+    finite = torch.randn(2, vocab, device="cuda", dtype=torch.float32)
+    sparse = torch.full((1, vocab), float("-inf"), device="cuda", dtype=torch.float32)
+    sparse[0, 0] = 4.0
+    sparse[0, vocab - 1] = 2.0
+    masked = torch.full((1, vocab), float("-inf"), device="cuda", dtype=torch.float32)
+    logits = torch.cat([finite, sparse, masked], dim=0)
+
+    vals, tokens, lse = lilicorr_topk_lse(logits, k)
+    ref_vals, ref_tokens, _ = _topk_lse_torch(finite.cpu(), k)
+    ref_lse = torch.logsumexp(logits, dim=-1)
+
+    torch.testing.assert_close(vals[:2].cpu(), ref_vals)
+    torch.testing.assert_close(tokens[:2].cpu(), ref_tokens)
+    assert not torch.isnan(lse).any()
+    torch.testing.assert_close(lse, ref_lse)
+    torch.testing.assert_close(vals[2, :2], sparse[0, [0, vocab - 1]])
+    torch.testing.assert_close(
+        tokens[2, :2], torch.tensor([0, vocab - 1], device="cuda")
+    )
+    _assert_unique_in_vocab(tokens, vocab)
+    gathered = torch.gather(logits, 1, tokens)
+    torch.testing.assert_close(gathered, vals)
+    assert torch.isneginf(vals[2, 2:]).all()
+    assert torch.isneginf(vals[3]).all()
+    assert torch.isneginf(lse[3])
+
+
 def _walk_reference(
     log_start, log_pair, candidate_tokens, uniforms, temperatures, greedy_mask
 ):
