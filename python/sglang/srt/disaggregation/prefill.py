@@ -1381,13 +1381,17 @@ class SchedulerDisaggregationPrefillMixin:
             or get_disagg().disaggregation_decode_allocation_policy != "prefill_start"
         ):
             return
+        signaled_rids: List[str] = []
         for req in batch.reqs:
             if (
                 req.pending_bootstrap
                 and not is_aborted(req)
                 and req.disagg_kv_sender is not None
             ):
-                req.disagg_kv_sender.signal_decode_readiness()
+                if req.disagg_kv_sender.signal_decode_readiness():
+                    signaled_rids.append(req.rid)
+        if signaled_rids and self.rust_server is not None:
+            self.rust_server.push_prefill_started(signaled_rids)
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_disagg_prefill_batch_to_run(
@@ -1777,7 +1781,6 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
-        assert batch.spec_info is result.next_draft_input
         draft_topk_p = None
         draft_topk_index = None
         draft_hidden_states = None

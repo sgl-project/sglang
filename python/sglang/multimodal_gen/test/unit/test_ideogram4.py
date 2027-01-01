@@ -1638,7 +1638,11 @@ class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
         self.assertEqual([(r.width, r.height) for r in reqs], [(1920, 1072)])
 
 
-def _tiny_ideogram_dit():
+def _tiny_ideogram_dit(*, version: str = "4", dtype: torch.dtype = torch.bfloat16):
+    from sglang.multimodal_gen.runtime.models.dits.ideogram import (
+        Ideogram46Transformer2DModel,
+    )
+
     config = Ideogram4DistilledDiTConfig()
     for key, value in dict(
         adaln_dim=16,
@@ -1655,13 +1659,221 @@ def _tiny_ideogram_dit():
         "sglang.multimodal_gen.runtime.layers.attention.layer.get_ring_parallel_world_size",
         return_value=1,
     ):
-        model = Ideogram4Transformer2DModel(config, {})
+        if version == "4.6":
+            model = Ideogram46Transformer2DModel(config, {"ref_in_channels": 8})
+        else:
+            model = Ideogram4Transformer2DModel(config, {})
     generator = torch.Generator().manual_seed(0)
     with torch.no_grad():
         for param in model.parameters():
             param.copy_(0.2 * torch.randn(param.shape, generator=generator))
     model.post_load_weights()
-    return model.to(torch.bfloat16)
+    return model.to(dtype)
+
+
+def test_ideogram46_sp_sequence_sharding_matches_single_rank_and_rejects_ring(request):
+    """SP must shard joint Ideogram 4/4.6 sequences across ranks (including
+    non-divisible lengths, reference latents, and left-padded batches) rather
+    than feeding full sequences into USPAttention, and reject ring_degree > 1."""
+    import threading
+
+    from sglang.multimodal_gen.runtime.distributed.parallelism import (
+        sequence as sp_seq_mod,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention import layer as attn_layer_mod
+    from sglang.multimodal_gen.runtime.models.dits import ideogram as ideogram_mod
+    from sglang.multimodal_gen.runtime.pipelines.ideogram import Ideogram4Pipeline
+
+    request.getfixturevalue("single_process_model_parallel")
+    sp_size = 4
+    kv_args = _fake_server_args()
+    kv_args.sp_degree = sp_size
+    kv_args.ulysses_degree = 1
+    kv_args.kv_gather_degree = sp_size
+    kv_args.sp_split_auto = False
+
+    with _global_server_args(_fake_server_args()):
+        ref_model = _tiny_ideogram_dit(version="4.6", dtype=torch.float32)
+    with _global_server_args(kv_args):
+        sp_model = _tiny_ideogram_dit(version="4.6", dtype=torch.float32)
+    sp_model.load_state_dict(ref_model.state_dict())
+
+    gen = torch.Generator().manual_seed(42)
+    # Case 1: B=1, non-divisible all-valid sequence with text + ref + image (S=11, SP=4).
+    ind_1 = torch.tensor([[3, 3, 3, 5, 5, 2, 2, 2, 2, 2, 2]], dtype=torch.long)
+    seg_1 = torch.ones(1, 11, dtype=torch.long)
+    pos_1 = torch.arange(11).view(1, 11, 1).expand(1, 11, 3)
+    llm_1 = torch.randn(1, 3, 24, generator=gen)
+    ref_1 = torch.randn(1, 2, 8, generator=gen)
+    cond_1 = ref_model.project_conditioning(llm_1, ind_1, ref_1)
+    x_1 = torch.randn(1, 11, 8, generator=gen)
+    t_1 = torch.tensor([0.4])
+
+    # Case 2: B=2, non-divisible sequence with left padding on row 0 (S=13, SP=4).
+    ind_2 = torch.tensor(
+        [
+            [0, 0, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2],
+            [3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2],
+        ],
+        dtype=torch.long,
+    )
+    seg_2 = torch.tensor(
+        [[-1, -1] + [1] * 11, [1] * 13],
+        dtype=torch.long,
+    )
+    pos_2 = torch.arange(13).view(1, 13, 1).expand(2, 13, 3)
+    cond_2 = ref_model.project_llm_features(torch.randn(2, 5, 24, generator=gen), ind_2)
+    x_2 = torch.randn(2, 13, 8, generator=gen)
+    t_2 = torch.tensor([0.6, 0.2])
+
+    cases = [
+        (x_1, t_1, pos_1, seg_1, ind_1, cond_1),
+        (x_2, t_2, pos_2, seg_2, ind_2, cond_2),
+    ]
+    with (
+        _global_server_args(_fake_server_args()),
+        torch.no_grad(),
+        set_forward_context(current_timestep=0, attn_metadata=None),
+    ):
+        expected_outputs = [
+            ref_model(
+                x=x,
+                t=t,
+                position_ids=pos,
+                segment_ids=seg,
+                indicator=ind,
+                llm_cond=cond,
+            )
+            for x, t, pos, seg, ind, cond in cases
+        ]
+
+    local_state = threading.local()
+    barrier = threading.Barrier(sp_size)
+    gather_slots: list[torch.Tensor | None] = [None] * sp_size
+    observed_q_lens: dict[int, list[int]] = {r: [] for r in range(sp_size)}
+
+    def _threaded_all_gather(tensor: torch.Tensor, dim: int = 1) -> torch.Tensor:
+        rank = local_state.rank
+        gather_slots[rank] = tensor.contiguous()
+        barrier.wait(timeout=5.0)
+        gathered = torch.cat(gather_slots, dim=dim)
+        barrier.wait(timeout=5.0)
+        return gathered
+
+    orig_attn_forward = sp_model.layers[0].attention.attn.forward
+
+    def _recording_attn_forward(q, *args, **kwargs):
+        observed_q_lens[local_state.rank].append(q.shape[1])
+        return orig_attn_forward(q, *args, **kwargs)
+
+    with (
+        _global_server_args(kv_args),
+        patch.object(
+            torch.cuda,
+            "is_current_stream_capturing",
+            side_effect=AssertionError("CPU SP must not query CUDA stream capture"),
+        ),
+        patch.object(ideogram_mod, "model_parallel_is_initialized", return_value=True),
+        patch.object(ideogram_mod, "get_sp_world_size", return_value=sp_size),
+        patch.object(ideogram_mod, "get_ring_parallel_world_size", return_value=1),
+        patch.object(sp_seq_mod, "get_sp_world_size", return_value=sp_size),
+        patch.object(
+            sp_seq_mod, "get_sp_parallel_rank", side_effect=lambda: local_state.rank
+        ),
+        patch.object(
+            sp_seq_mod,
+            "sequence_model_parallel_all_gather",
+            side_effect=_threaded_all_gather,
+        ),
+        patch.object(
+            attn_layer_mod, "get_sequence_parallel_world_size", return_value=sp_size
+        ),
+        patch.object(attn_layer_mod, "get_sp_world_size", return_value=sp_size),
+        patch.object(
+            attn_layer_mod, "get_sp_parallel_rank", side_effect=lambda: local_state.rank
+        ),
+        patch.object(attn_layer_mod, "get_ring_parallel_world_size", return_value=1),
+        patch.object(attn_layer_mod, "get_ulysses_ctx", return_value=(1, 0)),
+        patch.object(
+            attn_layer_mod,
+            "get_kv_gather_ctx",
+            side_effect=lambda: (sp_size, local_state.rank),
+        ),
+        patch.object(
+            attn_layer_mod,
+            "sequence_model_parallel_all_gather",
+            side_effect=_threaded_all_gather,
+        ),
+        patch.object(
+            sp_model.layers[0].attention.attn,
+            "forward",
+            side_effect=_recording_attn_forward,
+        ),
+        set_forward_context(current_timestep=0, attn_metadata=None),
+    ):
+        for (x, t, pos, seg, ind, cond), expected in zip(cases, expected_outputs):
+            for rec in observed_q_lens.values():
+                rec.clear()
+            outputs: dict[int, torch.Tensor] = {}
+            errors: list[BaseException] = []
+
+            def _run_rank(rank: int) -> None:
+                local_state.rank = rank
+                try:
+                    with torch.no_grad():
+                        outputs[rank] = sp_model(
+                            x=x,
+                            t=t,
+                            position_ids=pos,
+                            segment_ids=seg,
+                            indicator=ind,
+                            llm_cond=cond,
+                        )
+                except BaseException as exc:
+                    errors.append(exc)
+                    barrier.abort()
+
+            threads = [
+                threading.Thread(target=_run_rank, args=(r,)) for r in range(sp_size)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5.0)
+                assert not thread.is_alive()
+            assert not errors
+
+            expected_local_len = (x.shape[1] + sp_size - 1) // sp_size
+            valid = seg > 0
+            for rank in range(sp_size):
+                assert observed_q_lens[rank] == [expected_local_len]
+                assert outputs[rank].shape == expected.shape
+                torch.testing.assert_close(
+                    outputs[rank][valid], expected[valid], atol=1e-5, rtol=1e-5
+                )
+
+    # Ring SP (>1) must fail fast on Ideogram's masked attention path.
+    with (
+        patch.object(ideogram_mod, "model_parallel_is_initialized", return_value=True),
+        patch.object(ideogram_mod, "get_sp_world_size", return_value=2),
+        patch.object(ideogram_mod, "get_ring_parallel_world_size", return_value=2),
+        torch.no_grad(),
+        set_forward_context(current_timestep=0, attn_metadata=None),
+    ):
+        with pytest.raises(NotImplementedError, match="ring_degree"):
+            sp_model(
+                x=x_1,
+                t=t_1,
+                position_ids=pos_1,
+                segment_ids=seg_1,
+                indicator=ind_1,
+                llm_cond=cond_1,
+            )
+
+    with pytest.raises(NotImplementedError, match="ring_degree"):
+        Ideogram4Pipeline.create_pipeline_stages(
+            SimpleNamespace(), SimpleNamespace(ring_degree=2)
+        )
 
 
 def test_llm_conditioning_is_projected_once_per_branch(request):

@@ -5,10 +5,7 @@ export const config = (() => {
       turbo: "baidu/ERNIE-Image-Turbo",
     })[s.checkpoint || "standard"];
   const plan = (s) => {
-    const flags = [
-      "--model-path " + modelOf(s),
-      ...(s.hw === "xeon" ? ["--port {{PORT}}"] : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
-    ];
+    const flags = ["--model-path " + modelOf(s), "--port {{PORT}}"];
     let gpus = 1;
     let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
     const env = s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [];
