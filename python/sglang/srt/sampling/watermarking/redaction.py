@@ -97,6 +97,12 @@ def redact_watermark_secrets(value: Any, *, in_watermark_config: bool = False) -
 def redact_watermark_command_line(
     argv: Sequence[str], watermark_config: Optional[str] = None
 ) -> str:
+    return " ".join(redact_watermark_cli_args(argv, watermark_config))
+
+
+def redact_watermark_cli_args(
+    argv: Sequence[str], watermark_config: Optional[str] = None
+) -> list[str]:
     result = []
     redact_next = False
     for argument in argv:
@@ -118,4 +124,4 @@ def redact_watermark_command_line(
             result.append("--watermark-config=<redacted>")
         else:
             result.append(argument)
-    return " ".join(result)
+    return result
