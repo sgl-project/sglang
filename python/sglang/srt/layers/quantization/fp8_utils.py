@@ -2021,7 +2021,13 @@ def _ue8m0_deepgemm_skips_block32(
 
 
 def _fp8_block_gemv_enabled() -> bool:
-    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
+    if not (envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90):
+        return False
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    return not batch_invariant_or_deterministic()
 
 
 def _use_blackwell_fp8_block_gemv(
@@ -2050,8 +2056,7 @@ def _use_fp8_block_gemv(
     block_size: List[int],
 ) -> bool:
     return (
-        _fp8_block_gemv_enabled()
-        and input_2d.is_cuda
+        input_2d.is_cuda
         and input_2d.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and weight.dtype == torch.float8_e4m3fn
         and weight_scale.dtype == torch.float32
@@ -2079,17 +2084,8 @@ def _use_fp8_block32_gemv(
     block_size: List[int],
 ) -> bool:
     return (
-        _fp8_block_gemv_enabled()
-        and input_2d.is_cuda
-        and input_2d.dtype in (torch.bfloat16, torch.float8_e4m3fn)
-        and weight.dtype == torch.float8_e4m3fn
+        weight.dtype == torch.float8_e4m3fn
         and weight_scale.dtype == torch.float32
-        and weight.device == input_2d.device == weight_scale.device
-        and weight.is_contiguous()
-        and weight_scale.is_contiguous()
-        and input_2d.is_contiguous()
-        and input_2d.shape[1] == weight.shape[1]
-        and weight_scale.shape == ((weight.shape[0] + 31) // 32, weight.shape[1] // 32)
         and use_hopper_fp8_block32_gemv(
             input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
         )
@@ -2157,7 +2153,8 @@ def fp8_block_gemv_with_side(
     act_scale_ue8m0: bool = False,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     if not (
-        input_2d.dtype == torch.bfloat16
+        _fp8_block_gemv_enabled()
+        and input_2d.dtype == torch.bfloat16
         and _use_fp8_block_gemv(input_2d, weight, weight_scale, block_size)
         and side_weight.device == input_2d.device
         and use_hopper_fp8_block_gemv_side(side_weight, input_2d.shape[1])
@@ -2231,68 +2228,72 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     def _finish(result: torch.Tensor) -> torch.Tensor:
         return result if output is None else output.copy_(result)
 
-    if (
-        input_scale is not None
-        and input_scale.dtype == torch.float32
-        and input_scale.device == input.device
-        and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // block_size[1])
-        and input_scale.is_contiguous()
-        and _use_fp8_block_gemv(input_2d, weight, weight_scale, block_size)
-    ):
-        result = hopper_fp8_block_gemv(input_2d, input_scale, weight, weight_scale)
-        if bias is not None:
-            result += bias
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
-    if input_scale is None and _use_fp8_block_gemv(
-        input_2d, weight, weight_scale, block_size
-    ):
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d, block_size[1], scale_ue8m0=act_scale_ue8m0
-        )
-        result = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
-        if bias is not None:
-            result += bias
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
-    if (
-        input_scale is not None
-        and input_scale.dtype == torch.float32
-        and input_scale.device == input.device
-        and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // block_size[1])
-        and input_scale.is_contiguous()
-        and _use_fp8_block32_gemv(input_2d, weight, weight_scale, block_size)
-    ):
-        result = hopper_fp8_block32_gemv_fp8(
-            input_2d, input_scale, weight, weight_scale, out=gemm_out
-        )
-        if bias is not None:
-            result += bias
-        if direct:
-            return output
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
-    if (
-        input_scale is None
-        and act_scale_ue8m0
-        and input_2d.dtype == torch.bfloat16
-        and _use_fp8_block32_gemv(input_2d, weight, weight_scale, block_size)
-    ):
-        if (input_2d.shape[0] <= 8 and input_2d.shape[1] <= 1280) or input_2d.shape[
-            1
-        ] <= 576:
-            result = hopper_fp8_block32_gemv_bf16(
-                input_2d, weight, weight_scale, out=gemm_out
-            )
-        else:
-            q_input, x_scale = sglang_per_token_group_quant_fp8(
-                input_2d, block_size[1], scale_ue8m0=True
-            )
-            result = hopper_fp8_block32_gemv_fp8(
-                q_input, x_scale, weight, weight_scale, out=gemm_out
-            )
-        if bias is not None:
-            result += bias
-        if direct:
-            return output
-        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+    if _fp8_block_gemv_enabled():
+        block_size_tuple = tuple(block_size)
+        if block_size_tuple == (128, 128) and _use_fp8_block_gemv(
+            input_2d, weight, weight_scale, block_size
+        ):
+            if (
+                input_scale is not None
+                and input_scale.dtype == torch.float32
+                and input_scale.device == input.device
+                and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // 128)
+                and input_scale.is_contiguous()
+            ):
+                result = hopper_fp8_block_gemv(
+                    input_2d, input_scale, weight, weight_scale, out=gemm_out
+                )
+            elif input_scale is None:
+                q_input, x_scale = sglang_per_token_group_quant_fp8(
+                    input_2d, 128, scale_ue8m0=act_scale_ue8m0
+                )
+                result = hopper_fp8_block_gemv(
+                    q_input, x_scale, weight, weight_scale, out=gemm_out
+                )
+            else:
+                result = None
+            if result is not None:
+                if bias is not None:
+                    result += bias
+                if direct:
+                    return output
+                return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+        elif block_size_tuple == (32, 32) and _use_fp8_block32_gemv(
+            input_2d, weight, weight_scale, block_size
+        ):
+            if (
+                input_scale is not None
+                and input_2d.dtype == torch.float8_e4m3fn
+                and input_scale.dtype == torch.float32
+                and input_scale.is_contiguous()
+            ):
+                result = hopper_fp8_block32_gemv_fp8(
+                    input_2d, input_scale, weight, weight_scale, out=gemm_out
+                )
+            elif (
+                input_scale is None
+                and act_scale_ue8m0
+                and input_2d.dtype == torch.bfloat16
+            ):
+                if input_2d.shape[1] <= 1280:
+                    result = hopper_fp8_block32_gemv_bf16(
+                        input_2d, weight, weight_scale, out=gemm_out
+                    )
+                else:
+                    q_input, x_scale = sglang_per_token_group_quant_fp8(
+                        input_2d, 32, scale_ue8m0=True
+                    )
+                    result = hopper_fp8_block32_gemv_fp8(
+                        q_input, x_scale, weight, weight_scale, out=gemm_out
+                    )
+            else:
+                result = None
+            if result is not None:
+                if bias is not None:
+                    result += bias
+                if direct:
+                    return output
+                return _finish(result.view(*input.shape[:-1], weight.shape[0]))
 
     # DeepGEMM accepts a partial final K block when both operands carry ceil(K / 128)
     # scales; its TMA descriptors need 16-byte-aligned base pointers and fp8 row strides.

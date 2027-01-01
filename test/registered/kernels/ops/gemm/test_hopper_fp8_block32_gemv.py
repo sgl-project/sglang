@@ -14,7 +14,10 @@ from sglang.kernels.ops.gemm.hopper_fp8_block32_gemv import (
     hopper_fp8_block32_gemv_fp8,
     use_hopper_fp8_block32_gemv,
 )
-from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import use_hopper_fp8_block_gemv
+from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
+    hopper_fp8_block_gemv,
+    use_hopper_fp8_block_gemv,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -157,7 +160,7 @@ def test_hopper_fp8_block32_gemv_dispatch_and_cuda_graph(monkeypatch, m, n, k):
         output=out_buf,
     )
     assert res is out_buf
-    expect_fused = (m <= 8 and k <= 1280) or k <= 576
+    expect_fused = k <= 1280
     assert calls["bf16"] == (1 if expect_fused else 0)
     assert calls["fp8"] == (0 if expect_fused else 1)
 
@@ -209,9 +212,12 @@ def test_hopper_fp8_block32_gemv_dispatch_and_cuda_graph(monkeypatch, m, n, k):
 def test_hopper_fp8_gemv_predicates():
     # Block-32 GEMV predicate boundaries.
     assert use_hopper_fp8_block32_gemv(1, 16, 128, [32, 32])
-    assert use_hopper_fp8_block32_gemv(16, 5120, 5120, (32, 32))
+    assert use_hopper_fp8_block32_gemv(8, 5120, 5120, (32, 32))
+    assert use_hopper_fp8_block32_gemv(16, 1792, 5120, (32, 32))
+    assert not use_hopper_fp8_block32_gemv(9, 5120, 5120, (32, 32))
+    assert not use_hopper_fp8_block32_gemv(9, 1792, 1280, (32, 32))
     assert not use_hopper_fp8_block32_gemv(0, 5120, 5120, [32, 32])
-    assert not use_hopper_fp8_block32_gemv(17, 5120, 5120, [32, 32])
+    assert not use_hopper_fp8_block32_gemv(17, 1792, 5120, [32, 32])
     assert not use_hopper_fp8_block32_gemv(8, 5120, 5120, [128, 128])
     assert not use_hopper_fp8_block32_gemv(8, 5120, 96, [32, 32])
     assert not use_hopper_fp8_block32_gemv(8, 5120, 6144, [32, 32])
@@ -222,6 +228,65 @@ def test_hopper_fp8_gemv_predicates():
     assert use_hopper_fp8_block_gemv(8, 8192, 5120, [128, 128])
     assert not use_hopper_fp8_block_gemv(9, 4096, 5120, [128, 128])
     assert not use_hopper_fp8_block_gemv(4, 10240, 5120, [128, 128])
+
+
+def test_hopper_fp8_gemv_respects_deterministic_mode(monkeypatch):
+    from sglang.srt.layers.quantization import fp8_utils, mxfp8_input
+
+    monkeypatch.setattr(
+        fp8_utils.envs.SGLANG_ENABLE_FP8_BLOCK_GEMV, "get", lambda: True
+    )
+    monkeypatch.setattr(
+        fp8_utils, "get_platform", lambda: type("P", (), {"is_sm90": True})()
+    )
+    monkeypatch.setattr(mxfp8_input, "batch_invariant_or_deterministic", lambda: False)
+    assert fp8_utils._fp8_block_gemv_enabled()
+
+    monkeypatch.setattr(mxfp8_input, "batch_invariant_or_deterministic", lambda: True)
+    assert not fp8_utils._fp8_block_gemv_enabled()
+
+
+@pytest.mark.usefixtures("cuda_sm90")
+@pytest.mark.parametrize("m", [1, 8])
+@pytest.mark.parametrize("n", [2048, 5120])
+def test_hopper_fp8_block128_gemv_k5120_parity(m, n):
+    k = 5120
+    g = torch.Generator(device="cuda").manual_seed(m * 71 + n)
+    xq = (2.0 * torch.randn((m, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
+    wq = (2.0 * torch.randn((n, k), device="cuda", generator=g)).to(torch.float8_e4m3fn)
+    xs = (
+        (
+            torch.randint(
+                121, 127, (m, k // 128), device="cuda", dtype=torch.int32, generator=g
+            )
+            << 23
+        )
+        .view(torch.float32)
+        .contiguous()
+    )
+    ws = (
+        (
+            torch.randint(
+                121,
+                127,
+                ((n + 127) // 128, k // 128),
+                device="cuda",
+                dtype=torch.int32,
+                generator=g,
+            )
+            << 23
+        )
+        .view(torch.float32)
+        .contiguous()
+    )
+
+    out = hopper_fp8_block_gemv(xq, xs, wq, ws)
+    x_deq = xq.double() * xs.double().repeat_interleave(128, dim=1)
+    w_deq = wq.double() * ws.double().repeat_interleave(128, dim=0)[
+        :n
+    ].repeat_interleave(128, dim=1)
+    ref = (x_deq @ w_deq.T).bfloat16()
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ _MAX_K = 5120
 
 def _config_b32(m: int, n: int, k: int) -> tuple[int, int, int, int]:
     """(max_m, row_tiles_per_block, k_split_warps, k_pair_unroll)."""
-    max_m = 8 if m <= 8 else (16 if m <= 16 else 24)
+    max_m = 8 if m <= 8 else 16
     npairs = k // 64
     tiles = (n + 15) // 16
     row_tiles = 2 if tiles >= 256 else 1
@@ -35,7 +35,7 @@ def _jit_hopper_fp8_block32_gemv_module(
 ) -> Module:
     args = make_cpp_args(max_m, row_tiles, k_split, pair_unroll)
     return load_jit(
-        "hopper_fp8_block32_gemv_v2",
+        "hopper_fp8_block32_gemv",
         *args,
         cuda_files=["gemm/hopper_fp8_block32_gemv.cuh"],
         cuda_wrappers=[
@@ -49,13 +49,17 @@ def _jit_hopper_fp8_block32_gemv_module(
 def use_hopper_fp8_block32_gemv(
     m: int, n: int, k: int, block_size: Sequence[int]
 ) -> bool:
-    return (
+    if not (
         1 <= m <= _MAX_M
         and tuple(block_size) == (32, 32)
         and 128 <= k <= _MAX_K
         and k % 64 == 0
         and n >= 16
-    )
+    ):
+        return False
+    # Past M=8 a second MMA column group doubles compute and shared memory;
+    # on H200 it beats DeepGEMM only on narrow-N, wide-K shapes.
+    return m <= 8 or (n <= 2048 and k >= 4096)
 
 
 def hopper_fp8_block32_gemv_bf16(

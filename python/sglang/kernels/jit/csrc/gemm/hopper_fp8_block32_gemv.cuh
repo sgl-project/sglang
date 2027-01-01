@@ -4,9 +4,11 @@
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cuda_fp8.h>
 
@@ -16,7 +18,10 @@ using namespace device;
 
 constexpr uint32_t kFp8Block32 = 32;
 
-__device__ __forceinline__ void mma_m16n8k32_e4m3_b32(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+// Both MMA operands relabel k identically across the 32-element scale block
+// (lane t holds consecutive bytes [t*8 .. t*8+7] in its two 32-bit fragments),
+// so the dot product is exact without per-element shuffles.
+SGL_DEVICE void mma_m16n8k32_e4m3_b32(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -24,14 +29,14 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_b32(float (&d)[4], const uint3
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-__device__ __forceinline__ uint32_t cvt_fp32x4_to_e4m3x4(float a, float b, float c, float d) {
+SGL_DEVICE uint32_t cvt_fp32x4_to_e4m3x4(float a, float b, float c, float d) {
   const uint16_t lo = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));
   const uint16_t hi = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3));
   return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
 
 // Compute exact UE8M0 power-of-two scale matching sglang_per_token_group_quant_fp8(scale_ue8m0=True).
-__device__ __forceinline__ void ue8m0_scale_from_amax(float amax, float& scale, float& inv_scale) {
+SGL_DEVICE void ue8m0_scale_from_amax(float amax, float& scale, float& inv_scale) {
   const float raw = fmaxf(amax, 1e-10f) * (1.0f / 448.0f);
   const uint32_t bits = __float_as_uint(raw);
   const uint32_t exp_up = (bits + 0x7FFFFFu) & 0x7F800000u;
@@ -42,13 +47,13 @@ __device__ __forceinline__ void ue8m0_scale_from_amax(float amax, float& scale, 
 // Unpack a coalesced 64-byte uint4 load across quarter-warp lanes t=0..3:
 // lanes t=0,1 hold 32 bytes of block kb; lanes t=2,3 hold 32 bytes of block kb+1.
 // Returns the 8-byte uint2 slice [t*8 .. t*8+7] for block kb (half=0) or kb+1 (half=1).
-__device__ __forceinline__ uint2 unpack_pair_u4(const uint4 v, const uint32_t lane, const uint32_t half) {
+SGL_DEVICE uint2 unpack_pair_u4(const uint4 v, const uint32_t lane, const uint32_t half) {
   const uint32_t t = lane & 3u;
-  const uint32_t src = (lane & ~3u) | (half * 2u + (t >> 1u));
-  const uint32_t lo_x = __shfl_sync(0xffffffff, v.x, src);
-  const uint32_t lo_y = __shfl_sync(0xffffffff, v.y, src);
-  const uint32_t hi_x = __shfl_sync(0xffffffff, v.z, src);
-  const uint32_t hi_y = __shfl_sync(0xffffffff, v.w, src);
+  const uint32_t src = half * 2u + (t >> 1u);
+  const uint32_t lo_x = warp::broadcast<4>(v.x, src);
+  const uint32_t lo_y = warp::broadcast<4>(v.y, src);
+  const uint32_t hi_x = warp::broadcast<4>(v.z, src);
+  const uint32_t hi_y = warp::broadcast<4>(v.w, src);
   return (t & 1u) ? make_uint2(hi_x, hi_y) : make_uint2(lo_x, lo_y);
 }
 
@@ -105,7 +110,7 @@ __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block32_g
   load(buf_a, kb_begin);
 
   if constexpr (kFusedQuant) {
-    // Uniform warp-level loop so __shfl_xor_sync(0xffffffff, ...) NEVER diverges!
+    // Uniform warp-level loop so warp::reduce_max NEVER diverges.
     const uint32_t qw = tid / 4;
     const uint32_t qt = tid % 4;
     const uint32_t total_groups = kMaxM * nkb;
@@ -131,8 +136,7 @@ __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block32_g
           amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
         }
       }
-      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
-      amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+      amax = warp::reduce_max<1, 4>(amax);
       if (in_bounds) {
         if (live) {
           float scale, inv_scale;
@@ -169,7 +173,7 @@ __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block32_g
   }
   __syncthreads();
 
-  const float* wsrow = ws + static_cast<size_t>(row_base / kFp8Block32) * nkb;
+  const float* wsrow = ws + static_cast<size_t>(min(row_base, N - 1) / kFp8Block32) * nkb;
 
   float acc[kMGroups][4];
 #pragma unroll
@@ -261,7 +265,7 @@ __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block32_g
 template <uint32_t kMaxM, uint32_t kRowTiles, uint32_t kKSplit, uint32_t kPairUnroll>
 struct HopperFp8Block32GemvKernel {
   static_assert(kRowTiles >= 1 && kKSplit >= 1 && kRowTiles * kKSplit <= 32, "block too large");
-  static_assert(kMaxM == 8 || kMaxM == 16 || kMaxM == 24, "kMaxM must be 8, 16, or 24");
+  static_assert(kMaxM == 8 || kMaxM == 16, "kMaxM must be 8 or 16");
 
   static uint32_t compute_sx_stride(uint32_t K) {
     const uint32_t rem = K & 127u;
@@ -283,9 +287,9 @@ struct HopperFp8Block32GemvKernel {
       bf16_t* out) {
     using namespace host;
     const uint32_t nkb = k / kFp8Block32;
-    RuntimeCheck(m >= 1 && m <= kMaxM, "m out of range for kMaxM");
-    RuntimeCheck(
-        k % 64 == 0 && nkb % (kKSplit * 2 * kPairUnroll) == 0, "k not divisible by kKSplit * 2 * kPairUnroll * 32");
+    CHECK_HOST(m >= 1 && m <= kMaxM) << "M must be in [1, " << kMaxM << "], got " << m;
+    CHECK_HOST(k % 64 == 0 && nkb % (kKSplit * 2 * kPairUnroll) == 0)
+        << "K must be divisible by " << kKSplit * 2 * kPairUnroll * kFp8Block32 << ", got " << k;
     const uint32_t sx_stride = compute_sx_stride(k);
     constexpr uint32_t kMGroups = kMaxM / 8;
     const size_t smem =
@@ -294,9 +298,20 @@ struct HopperFp8Block32GemvKernel {
     const uint32_t num_blocks = host::div_ceil(n, 16u * kRowTiles);
     constexpr uint32_t kThreads = 32 * kRowTiles * kKSplit;
     auto kernel = hopper_fp8_block32_gemv_kernel<kMaxM, kRowTiles, kKSplit, kPairUnroll, kFusedQuant>;
-    if (smem > 48 * 1024) {
-      RuntimeDeviceCheck(
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+    constexpr size_t kDefaultSmemBytes = 48 * 1024;
+    if (smem > kDefaultSmemBytes) {
+      static std::atomic<size_t> s_smem_opt_in[runtime::kNumStaticMaxDevice]{};
+      const auto dev_id = static_cast<uint32_t>(dev.device_id);
+      const size_t prev =
+          dev_id < runtime::kNumStaticMaxDevice ? s_smem_opt_in[dev_id].load(std::memory_order_relaxed) : 0;
+      if (smem > prev) {
+        runtime::set_max_dynamic_smem(kernel, smem);
+        if (dev_id < runtime::kNumStaticMaxDevice) {
+          size_t cur = prev;
+          while (cur < smem && !s_smem_opt_in[dev_id].compare_exchange_weak(cur, smem, std::memory_order_relaxed)) {
+          }
+        }
+      }
     }
     LaunchKernel(num_blocks, kThreads, dev, static_cast<uint32_t>(smem))(
         kernel, out, x_bf16, xq, xs, wq, ws, m, n, k, sx_stride);
@@ -322,7 +337,9 @@ struct HopperFp8Block32GemvKernel {
     const uint32_t m = static_cast<uint32_t>(M.unwrap());
     const uint32_t n = static_cast<uint32_t>(N.unwrap());
     const uint32_t k = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(KB.unwrap() == k / kFp8Block32 && NB.unwrap() == host::div_ceil(n, kFp8Block32), "bad scale shape");
+    CHECK_HOST(KB.unwrap() == k / kFp8Block32 && NB.unwrap() == host::div_ceil(n, kFp8Block32))
+        << "weight scale shape must be (" << host::div_ceil(n, kFp8Block32) << ", " << k / kFp8Block32 << "), got ("
+        << NB.unwrap() << ", " << KB.unwrap() << ")";
     launch_common<true>(
         m,
         n,
@@ -358,7 +375,9 @@ struct HopperFp8Block32GemvKernel {
     const uint32_t m = static_cast<uint32_t>(M.unwrap());
     const uint32_t n = static_cast<uint32_t>(N.unwrap());
     const uint32_t k = static_cast<uint32_t>(K.unwrap());
-    RuntimeCheck(KB.unwrap() == k / kFp8Block32 && NB.unwrap() == host::div_ceil(n, kFp8Block32), "bad scale shape");
+    CHECK_HOST(KB.unwrap() == k / kFp8Block32 && NB.unwrap() == host::div_ceil(n, kFp8Block32))
+        << "weight scale shape must be (" << host::div_ceil(n, kFp8Block32) << ", " << k / kFp8Block32 << "), got ("
+        << NB.unwrap() << ", " << KB.unwrap() << ")";
     launch_common<false>(
         m,
         n,
