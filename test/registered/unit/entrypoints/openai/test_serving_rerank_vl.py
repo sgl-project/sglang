@@ -16,6 +16,7 @@ import math
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.configs.embedding_model_spec import RerankInputFormat
 from sglang.srt.entrypoints.openai.protocol import V1RerankReqInput
 from sglang.srt.entrypoints.openai.serving_rerank import OpenAIServingRerank
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -43,7 +44,11 @@ class _TokenizerManager:
     server_args = object()
     tokenizer = _Tokenizer()
     model_config = SimpleNamespace(
-        is_generation=True, model_path="Qwen/Qwen3-VL-Reranker-2B"
+        is_generation=True,
+        model_path="Qwen/Qwen3-VL-Reranker-2B",
+        embedding_model_spec=SimpleNamespace(
+            rerank_input_format=RerankInputFormat.DEFAULT
+        ),
     )
 
     def __init__(self, p_yes_by_doc, delay_by_doc=None, wait_for=None):
