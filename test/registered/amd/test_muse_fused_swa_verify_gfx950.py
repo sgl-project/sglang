@@ -403,7 +403,6 @@ class TestMuseFusedSwaVerifyGfx950(CustomTestCase):
         ks = torch.tensor([0.5], dtype=torch.float32, device=dev)
         vs = torch.tensor([1.0], dtype=torch.float32, device=dev)
 
-        # Enabled ("swa_fused" in kernels)
         out_on = torch.empty((t, qh, 64), dtype=torch.bfloat16, device=dev)
         VERIFY_REDUCE_DEFERRAL.requested = True
         VERIFY_REDUCE_DEFERRAL.set_norm_gate(gate, _EPS, None, True)
@@ -424,7 +423,9 @@ class TestMuseFusedSwaVerifyGfx950(CustomTestCase):
                 ks,
                 vs,
                 None,
-                frozenset(("swa_fused", "swa_fly", "swa_splitkv", "swa_gqa")),
+                fp8=False,
+                tlx=False,
+                swa_fused=True,
             )
         finally:
             VERIFY_REDUCE_DEFERRAL.clear_request()
@@ -432,7 +433,7 @@ class TestMuseFusedSwaVerifyGfx950(CustomTestCase):
         self.assertTrue(handled)
         self.assertIs(st_on, FUSED_NORM_GATE_DONE)
 
-        # Disabled ("swa_fused" omitted, corresponding to SGLANG_ROCM_MUSE_FUSED_SWA_VERIFY=0)
+        # SGLANG_ROCM_MUSE_FUSED_SWA_VERIFY=0 keeps the existing SWA path.
         out_off = torch.empty((t, qh, 64), dtype=torch.bfloat16, device=dev)
         VERIFY_REDUCE_DEFERRAL.requested = True
         VERIFY_REDUCE_DEFERRAL.set_norm_gate(gate, _EPS, None, True)
@@ -453,7 +454,9 @@ class TestMuseFusedSwaVerifyGfx950(CustomTestCase):
                 ks,
                 vs,
                 None,
-                frozenset(("swa_fly", "swa_splitkv", "swa_gqa")),
+                fp8=False,
+                tlx=False,
+                swa_fused=False,
             )
         finally:
             VERIFY_REDUCE_DEFERRAL.clear_request()
@@ -498,7 +501,9 @@ class TestMuseFusedSwaVerifyGfx950(CustomTestCase):
                 ks,
                 vs,
                 None,
-                frozenset(("swa_fused", "swa_splitkv")),
+                fp8=False,
+                tlx=False,
+                swa_fused=True,
             )
         finally:
             VERIFY_REDUCE_DEFERRAL.clear_request()

@@ -4,15 +4,17 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Runtime, start};
 use crate::message::config::{
     ApiKeys, AuthLevel, DeploymentInfo, ModelConfig, RuntimeConfig, RustServerEndpoint,
-    RustServerServerArgs, ServerArgs,
+    RustServerServerArgs, ServerArgs, TlsConfig,
 };
 use crate::message::response::{BatchHeader, frame_decode_batch_cols};
-use crate::{AbortHook, GenerateBodyHook, GenerateHook, HttpLayer, MmProcessor};
+use crate::{
+    AbortHook, ClientIdentityExtractor, GenerateBodyHook, GenerateHook, HttpLayer, MmProcessor,
+};
 
 /// A frontend serving HTTP on one address, whose scheduler is the test.
 pub struct SchedulerlessServer(Runtime);
@@ -32,6 +34,11 @@ pub struct Extensions {
     /// A multimodal model's processor, run by one MM worker (a model without
     /// one when `None`).
     pub mm_processor: Option<Arc<dyn MmProcessor>>,
+    /// The `--ssl-port` listener: its address and settings (none when
+    /// `None`), and the package's reader of its client identities (see
+    /// `Server::start_with_extensions`).
+    pub tls: Option<(SocketAddr, TlsConfig)>,
+    pub client_identity_extractor: Option<Arc<dyn ClientIdentityExtractor>>,
 }
 
 /// One message that reached the scheduler: its type (`AbortReq`,
@@ -62,6 +69,7 @@ impl SchedulerlessServer {
                     .map(|(rank, addr)| RustServerEndpoint {
                         dp_rank: rank as u32,
                         endpoint: format!("http://{addr}"),
+                        tls_endpoint: None,
                         // Every listener of the test deployment derives the
                         // same table, so the tokens must not be random.
                         peer_token: Some(format!("test-peer-token-{rank}")),
@@ -75,6 +83,7 @@ impl SchedulerlessServer {
         let cfg = RuntimeConfig {
             rust_server_args: RustServerServerArgs {
                 http_addr: listeners[dp_rank],
+                tls_addr: extensions.tls.as_ref().map(|(addr, _)| *addr),
                 http_api_worker_num: 1,
                 ..Default::default()
             },
@@ -90,6 +99,7 @@ impl SchedulerlessServer {
                     declared_levels: extensions.auth_levels,
                     ..Default::default()
                 },
+                tls: extensions.tls.map(|(_, tls)| tls),
                 ..Default::default()
             }),
             generate_hook: extensions.generate_hook,
@@ -98,6 +108,7 @@ impl SchedulerlessServer {
             abort_hook: extensions.abort_hook,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: extensions.client_identity_extractor,
         };
         let runtime = start(cfg, extensions.http_layer)?;
         if let Some(processor) = extensions.mm_processor {
@@ -122,12 +133,34 @@ impl SchedulerlessServer {
         self.0.pushed.unpushed_requests()
     }
 
-    /// The next message on the scheduler ring, waiting up to `timeout`.
+    /// The scheduler's waker ([`crate::Server::scheduler_waker`]).
+    pub fn scheduler_waker(&self) -> crate::SchedulerWaker {
+        self.0.to_scheduler_rx.waker()
+    }
+
+    /// Park as the idle scheduler does (`wait_request`), up to `timeout`;
+    /// whether a message or a wake ended it.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        self.0.to_scheduler_rx.wait(timeout)
+    }
+
+    /// The next message on the scheduler ring, waiting up to `timeout`. A
+    /// wake with no message (see [`Self::scheduler_waker`]) keeps waiting for
+    /// the rest of `timeout`.
     pub fn next_message(&self, timeout: Duration) -> Option<SchedulerMessage> {
-        if !self.0.to_scheduler_rx.wait(timeout) {
-            return None;
-        }
-        let request = self.0.to_scheduler_rx.drain(1).pop()?;
+        let deadline = Instant::now() + timeout;
+        let request = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !self.0.to_scheduler_rx.wait(left) {
+                return None;
+            }
+            if let Some(request) = self.0.to_scheduler_rx.drain(1).pop() {
+                break request;
+            }
+            if left.is_zero() {
+                return None;
+            }
+        };
         let header = rmpv::decode::read_value(&mut &request.header[..]).ok()?;
         let field = |i: usize| header.as_array()?.get(i)?.as_str().map(str::to_owned);
         Some(SchedulerMessage {

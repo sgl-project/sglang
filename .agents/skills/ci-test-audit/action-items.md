@@ -10,20 +10,27 @@ the pipeline around the tests.
 
 ## A. Should this test exist in this form?
 
-**A1. Every case answers "what future diff would turn this red?"; if the only answer is editing the test, delete it.**
-The [admission criteria](../../../.claude/rules/unit-test-admission.md) apply to existing
-cases as much as new ones. Spot: a test for a code path or kernel that no longer exists;
-assertions that only check a mock was called; a stress loop that cannot reproduce the
-failure it claims to guard; a case whose every assertion is also made by another case in
-the group; a structural assertion written so hackily that no real structure stands behind
-it -- an expression extracted from source and `eval`-ed, a match on literal code text or
-an exact count of call sites, an AST check tied to how one function body is written, a
-`hasattr` check that a monkeypatch did not happen. A structural rule with one
-enforcement point ("only methods of X write field Y", an import ratchet, registry
-completeness) is fine. Not this pattern: the rule's own carve-outs -- an external-source literal, or
-a completeness / negative-branch contract -- are bookkeeping, even when the code is a
-one-liner; and a path that was renamed is not a path that no longer exists, so check
-before declaring a test orphaned. Examples: #53964, #34464, #34667, #39013, #38881.
+**A1. Default to deletion: keep a unit case only when it meets the four admission categories.**
+The [admission criteria](../../../.claude/rules/unit-test-admission.md) (including its
+Counterexamples and falsification check) apply to existing cases as much as new ones:
+keep only bug regressions with a concrete failure mechanism, consistency checks or
+non-trivial invariants, security boundaries, and clean repo-wide structural rules. If
+you cannot name the concrete production deletion that turns a case red -- or if
+replacing the function under test with a stub returning the mocked value still passes --
+delete it. Spot: a test for a code path or kernel that no longer exists; `__new__`
+constructor bypasses with hand-set attributes; echoed constants, defaults, or
+Python-itself checks (`nn.Identity()`, `hasattr`); assertions whose only evidence is
+`assert_called*`, `call_args*`, `call_count`, `called`, `mock_calls`, or echoing a
+mock's own return value; boilerplate `"""Unit tests for foo.py."""` coverage-padding
+files; a stress loop that cannot reproduce the failure it claims to guard; a case whose
+every assertion is also made by another case in the group; AST or source-string
+code-shape scans (`ast.parse`, `inspect.getsource`, `ast.parse` + `exec` method
+extraction, `.read_text()` on `__file__` / `.py` paths, literal code fragments);
+single-model or niche-hardware cases in `base-a-test-cpu` (including `@skipUnless` on
+hardware that never runs on CPU CI). A repo-wide structural rule belongs in
+`scripts/lint/` as a pre-commit hook or in one dedicated enforcement point. Note: a path
+that was renamed is not a path that no longer exists, so check before declaring a test
+orphaned. Examples: #53964, #58205, #61021, #34464, #34667, #39013, #38881.
 
 **A2. A test earns its cost by what it protects; a guard on a standalone, rarely touched, rarely used surface can be deleted outright.**
 A test's value scales with how often the code changes, how many users hit it, and how

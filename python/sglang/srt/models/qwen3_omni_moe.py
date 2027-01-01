@@ -36,20 +36,15 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.managers.req_types import MultimodalDataItem
-from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
-from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
 from sglang.srt.models.qwen3_vl_moe import (
-    QWEN_VL_FUSED_EXPERT_PARAMS_MAPPING,
-    QWEN_VL_IGNORE_SUFFIXES,
     Qwen3MoeLLMModel,
+    Qwen3MoeWeightLoader,
     Qwen3VLMoeForConditionalGeneration,
-    load_fused_expert_weights,
 )
 from sglang.srt.multimodal.mrope_rope_index import (
     _get_feat_extract_output_lengths,
@@ -525,155 +520,24 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         self.forward = self.thinker.forward
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = VL_STACKED_MAPPING.mappings
-
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=self.config.num_experts,
+        loader = Qwen3MoeWeightLoader(
+            self, self.thinker.config.num_experts, skip_missing_experts=True
         )
-
-        # Skip loading extra parameters for GPTQ/modelopt models.
-        ignore_suffixes = QWEN_VL_IGNORE_SUFFIXES
-
-        is_fused_expert = False
-        fused_expert_params_mapping = QWEN_VL_FUSED_EXPERT_PARAMS_MAPPING
-
-        # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
-        params_dict = dict(self.named_parameters())
-
-        for name, loaded_weight in weights:
+        for name, weight in weights:
             if self.thinker.visual is None and name.startswith(
                 self.vision_weight_prefixes
             ):
                 continue
-            name = name.replace(r"model.language_model.", r"model.")
-
             if ("talker" in name or "code2wav" in name) and not self.enable_talker:
                 continue
-
             name = name.replace(".self_attn.out_proj", ".self_attn.proj")
-
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if "experts.gate_up_proj" in name or "experts.down_proj" in name:
-                    is_fused_expert = True
-                    expert_params_mapping = fused_expert_params_mapping
-
-                # Skip non-stacked layers and experts (experts handled below).
-                if weight_name not in name:
-                    continue
-                if "visual" in name:
-                    continue
-
-                # We have mlp.experts[0].gate_proj in the checkpoint.
-                # Since we handle the experts below in expert_params_mapping,
-                # we need to skip here BEFORE we update the name, otherwise
-                # name will be updated to mlp.experts[0].gate_up_proj, which
-                # will then be updated below in expert_params_mapping
-                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
-                if "mlp.experts" in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                # Skip loading extra parameters for GPTQ/modelopt models.
-                if name.endswith(ignore_suffixes) and name not in params_dict:
-                    continue
-                # [TODO] Skip layers that are on other devices (check if sglang has a similar function)
-                # if is_pp_missing_parameter(name, self):
-                #     continue
-
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                # Track if this is an expert weight to enable early skipping
-                is_expert_weight = False
-
-                for mapping in expert_params_mapping:
-                    param_name, weight_name, expert_id, shard_id = mapping
-                    if weight_name not in name:
-                        continue
-                    if "visual" in name or "audio_tower" in name:
-                        continue
-                    # Anyway, this is an expert weight and should not be
-                    # attempted to load as other weights later
-                    is_expert_weight = True
-                    name_mapped = name.replace(weight_name, param_name)
-                    if is_fused_expert:
-                        loaded_weight = loaded_weight.transpose(-1, -2)  # no bias
-                        if "experts.gate_up_proj" in name:
-                            loaded_weight = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight[0],
-                                "w1",
-                            )
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight[1],
-                                "w3",
-                            )
-                        else:
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight,
-                                shard_id,
-                            )
-                    else:
-                        # Skip loading extra parameters for GPTQ/modelopt models.
-                        if (
-                            name_mapped.endswith(ignore_suffixes)
-                            and name_mapped not in params_dict
-                        ):
-                            continue
-                        if name_mapped in params_dict.keys():
-                            param = params_dict[name_mapped]
-                        else:
-                            continue
-                        # We should ask the weight loader to return success or
-                        # not here since otherwise we may skip experts with
-                        # # other available replicas.
-                        weight_loader = param.weight_loader
-                        weight_loader(
-                            param,
-                            loaded_weight,
-                            name_mapped,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
-                        )
-                    name = name_mapped
-                    break
-                else:
-                    if is_expert_weight:
-                        # This is an expert weight but not mapped to this rank, skip all remaining processing
-                        continue
-                    if "visual" in name or "audio_tower" in name:
-                        # adapt to VisionAttention
-                        name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
-                        name = name.replace(r"model.visual.", r"visual.")
-                        name = name.replace(r"attn.out_proj.", r"attn.proj.")
-
-                    # Skip loading extra parameters for GPTQ/modelopt models.
-                    if name.endswith(ignore_suffixes) and name not in params_dict:
-                        continue
-
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, loaded_weight)
-                    else:
-                        logger.warning(
-                            f"Loaded weight with {name=} not found in params_dict"
-                        )
+            if "visual" in name or "audio_tower" in name:
+                name = name.replace("attn.out_proj.", "attn.proj.")
+            missing = loader.load(name, weight)
+            if missing:
+                logger.warning(
+                    "Loaded weight with name=%r not found in params_dict", missing
+                )
 
 
 EntryClass = Qwen3OmniMoeForConditionalGeneration

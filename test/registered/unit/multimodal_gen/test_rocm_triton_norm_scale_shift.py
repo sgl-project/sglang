@@ -77,6 +77,17 @@ class TestRocmNormScaleShiftTriton(unittest.TestCase):
         torch.testing.assert_close(residual_out, ref_res, atol=3e-2, rtol=3e-2)
         torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
 
+    def test_strided_affine_falls_back_to_none(self):
+        """A strided weight or bias must fall back to native LayerNorm."""
+        affine = torch.stack((self.weight, self.bias), dim=1)
+        for name, weight, bias in (
+            ("weight", affine[:, 0], self.bias),
+            ("bias", self.weight, affine[:, 1]),
+        ):
+            with self.subTest(strided=name):
+                out = self.kernel(self.x, weight, bias, self.scale, self.shift, EPS)
+                self.assertIsNone(out)
+
     def test_unsupported_dtype_falls_back_to_none(self):
         out = self.kernel(
             self.x.float(), self.weight, self.bias, self.scale, self.shift, EPS

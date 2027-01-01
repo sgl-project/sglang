@@ -468,6 +468,7 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         self.assertFalse(reqs[1].metrics.suppress_stage_breakdown)
         self.assertTrue(reqs[1].metrics.auto_residency_calibration)
         self.assertEqual(reqs[1].num_inference_steps, 4)
+        self.assertEqual(reqs[2].num_inference_steps, 2)
         self.assertIn(
             "auto residency probe (1280x720x81f, 4/35 steps)",
             format_warmup_req(reqs[1]),
@@ -1522,12 +1523,12 @@ class TestCfgParallelServesOneBranch(unittest.TestCase):
     """
 
     def _run_on_rank(self, cfg_rank: int, n_branches: int = 1, world_size: int = 2):
-        from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
+        from sglang.multimodal_gen.configs.cfg_policy import (
             CFGBranch,
             CFGPolicy,
         )
 
-        mod = "sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils"
+        mod = "sglang.multimodal_gen.runtime.distributed.parallelism.cfg"
         branches = [CFGBranch(f"b{i}", i == 0, {"tag": i}) for i in range(n_branches)]
         policy = CFGPolicy(branches=branches)
         seen: list[int] = []
@@ -1550,7 +1551,7 @@ class TestCfgParallelServesOneBranch(unittest.TestCase):
             patch(f"{mod}.get_local_torch_device", return_value=torch.device("cpu")),
             patch(f"{mod}.cfg_model_parallel_all_gather", side_effect=fake_all_gather),
         ):
-            from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
+            from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
                 run_cfg_parallel,
             )
 
@@ -1575,7 +1576,7 @@ class TestCfgParallelServesOneBranch(unittest.TestCase):
         self.assertTrue(torch.equal(preds[0], torch.zeros(1, 2)))
 
     def test_two_branches_still_split_across_the_ranks(self):
-        from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
+        from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
             dispatch_branches,
         )
 

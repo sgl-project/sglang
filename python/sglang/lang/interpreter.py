@@ -485,7 +485,7 @@ class StreamExecutor:
         elif isinstance(other, SglVarScopeEnd):
             self._execute_var_scope_end(other)
         elif isinstance(other, SglCommitLazy):
-            self._execute_commit_lazy_operations(other)
+            self._execute_commit_lazy_operations()
         elif isinstance(other, SglConcateAndAppend):
             if (
                 global_config.enable_parallel_encoding
@@ -720,7 +720,7 @@ class StreamExecutor:
         self.variables[expr.name] = self.text_[self.variables[expr.name] :]
         self.variable_event[expr.name].set()
 
-    def _execute_commit_lazy_operations(self, expr: SglCommitLazy):
+    def _execute_commit_lazy_operations(self):
         self.backend.commit_lazy_operations(self)
 
     def _execute_concatenate_and_append_text(self, expr: SglConcateAndAppend):

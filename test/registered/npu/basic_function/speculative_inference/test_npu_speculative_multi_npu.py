@@ -108,7 +108,6 @@ class TestNpuSpeculativeDraftParams(CustomTestCase):
         self.assertEqual(health_resp.status_code, 200)
 
         # 2. Get server info and assert parameter values
-        # Note: /get_server_info is deprecated, use /server_info instead.
         info_resp = requests.get(f"{self.base_url}/server_info", timeout=10)
         self.assertEqual(info_resp.status_code, 200)
         info = info_resp.json()
