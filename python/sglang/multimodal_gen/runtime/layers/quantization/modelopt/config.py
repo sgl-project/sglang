@@ -89,10 +89,6 @@ def _select_sm100_fp4_gemm_backend(
     """Use cuDNN for very large SM100 GEMMs sharing the 128x4 TMA weight layout."""
     if flashinfer_backend != "cutlass" or not x_fp4.is_cuda:
         return flashinfer_backend
-    from sglang.multimodal_gen import envs
-
-    if envs.SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND is not None:
-        return flashinfer_backend
     m = x_fp4.shape[0]
     if m < 16384:
         return flashinfer_backend
@@ -100,8 +96,11 @@ def _select_sm100_fp4_gemm_backend(
     k = x_fp4.shape[1] * 2
     if m * n * k < 200_000_000_000:
         return flashinfer_backend
-    dev_idx = 0 if x_fp4.device.index is None else x_fp4.device.index
-    if _cudnn_fp4_available_on_sm100(dev_idx):
+    from sglang.multimodal_gen import envs
+
+    if envs.SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND is not None:
+        return flashinfer_backend
+    if _cudnn_fp4_available_on_sm100(x_fp4.device.index):
         return "cudnn"
     return flashinfer_backend
 
