@@ -125,7 +125,7 @@ def get_diffusion_perf_log_dir() -> str:
     """
     Determines the directory for performance logs.
     """
-    log_dir = os.environ.get("SGLANG_PERF_LOG_DIR")
+    log_dir = envs.SGLANG_PERF_LOG_DIR
     if log_dir:
         return os.path.abspath(log_dir)
     if log_dir is None:
@@ -325,7 +325,7 @@ class StageProfiler:
         device time of each stage, not its launch time.
         """
         if (
-            os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
+            envs.SGLANG_DIFFUSION_SYNC_STAGE_PROFILING
             or (self.metrics is not None and self.metrics.auto_residency_calibration)
         ) and torch.get_device_module().is_available():
             torch.get_device_module().synchronize()
