@@ -266,6 +266,13 @@ def _update_and_read_residual_aiter_fp8_per_token(
     )
 
 
+def _resolved_forward_method(norm):
+    method = norm._forward_method
+    if method is None:
+        method = norm._forward_method = norm._resolve_forward_method()
+    return method
+
+
 def _update_and_read_residual_cuda_fp8_group(
     norm, hidden_states, residual, post_residual_addition
 ):
@@ -292,7 +299,7 @@ def _update_and_read_residual_cuda_fp8_group(
         or norm.override_orig_dtype is not None
         or norm.fp32_residual
         or norm.variance_size_override is not None
-        or (norm._forward_method or norm._resolve_forward_method()) != norm.forward_cuda
+        or _resolved_forward_method(norm) != norm.forward_cuda
         or norm.is_torch_compile
         or bool(norm._forward_hooks)
         or bool(norm._forward_pre_hooks)
@@ -429,6 +436,48 @@ class NormQuantReadout:
     reads_before_dp_gather: bool = False
     reads_after_attn_tp_gather = False
     fp8_input: Optional[Fp8Input] = None
+    nvfp4_consumer: Optional[torch.nn.Module] = None
+    nvfp4_keep_bf16: bool = False
+
+    def _try_nvfp4_read(self, norm, x, residual, quant_format, post_residual_addition):
+        if (
+            quant_format != "nvfp4"
+            or self.nvfp4_consumer is None
+            or post_residual_addition is not None
+            or type(norm) is not GemmaRMSNorm
+            or _resolved_forward_method(norm) != norm.forward_cuda
+            or norm.is_torch_compile
+            or bool(norm._forward_hooks)
+            or bool(norm._forward_pre_hooks)
+            or bool(nn.modules.module._global_forward_hooks)
+            or bool(nn.modules.module._global_forward_pre_hooks)
+            or norm.weight.dtype != torch.bfloat16
+        ):
+            return None
+        from sglang.kernels.fused_op import get_fused_op_backend
+        from sglang.srt.layers.quantization.nvfp4_norm_quant_fusion import (
+            can_run_nvfp4_norm_quant,
+            get_nvfp4_input_scale,
+        )
+
+        if get_fused_op_backend() is not None or not can_run_nvfp4_norm_quant(
+            self.nvfp4_consumer, x, residual
+        ):
+            return None
+        from sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant import (
+            fused_gemma_rmsnorm_nvfp4_quant,
+        )
+
+        fp4_pair, normed = fused_gemma_rmsnorm_nvfp4_quant(
+            x,
+            norm.weight,
+            get_nvfp4_input_scale(self.nvfp4_consumer),
+            norm.variance_epsilon,
+            residual=residual,
+            return_normed=self.nvfp4_keep_bf16,
+        )
+        out = (normed, fp4_pair) if self.nvfp4_keep_bf16 else fp4_pair
+        return out, x if residual is None else residual
 
     def init_residual(self, hidden_states):
         return hidden_states
@@ -436,6 +485,11 @@ class NormQuantReadout:
     def read(self, residual, norm, quant_format="", post_residual_addition=None):
         if residual.shape[0] == 0:
             return residual, residual
+        fused = self._try_nvfp4_read(
+            norm, residual, None, quant_format, post_residual_addition
+        )
+        if fused is not None:
+            return fused
         return _norm_quant_kernel(quant_format)(norm, residual, None, None)
 
     def update_and_read(
@@ -451,6 +505,11 @@ class NormQuantReadout:
             return self.read(update.update(hidden_states, residual), norm, quant_format)
         if hidden_states.shape[0] == 0:
             return hidden_states, hidden_states
+        fused = self._try_nvfp4_read(
+            norm, hidden_states, residual, quant_format, post_residual_addition
+        )
+        if fused is not None:
+            return fused
         return _norm_quant_kernel(quant_format)(
             norm, hidden_states, residual, post_residual_addition
         )

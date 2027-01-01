@@ -284,6 +284,9 @@ class EntryPath(msgspec.Struct, frozen=True):
     preserves_residual: Optional[Callable] = None
     # Bound from a local successor at construction; no runtime plan lookup.
     capture_preserves_residual: Optional[Callable] = None
+    # Whether every bound step hands its read directly to compute without a
+    # subsequent row move; computed once when planning the stage.
+    reads_quantized: bool = False
 
 
 class ExitFacts(msgspec.Struct, frozen=True):

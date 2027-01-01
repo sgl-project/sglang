@@ -61,6 +61,12 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
         return
     mlp._enable_silu_fp4_quant_fusion = True
     mlp.down_proj._accepts_prequantized_fp4 = True
+    if isinstance(mlp.down_proj, torch.nn.Module):
+        cuda_device = next(
+            (p.device for p in mlp.down_proj.parameters() if p.is_cuda), None
+        )
+        if cuda_device is not None and not torch.cuda.is_current_stream_capturing():
+            _ensure_masked_m_table(cuda_device)
     print_info_once("Enabled fused SiLU+mul+FP4-quant for dense MLP down_proj input.")
 
 
@@ -76,6 +82,19 @@ def can_run_silu_fp4_quant_fusion(
         # Must follow the LoRA check: the wrapper has no params_dtype.
         and gate_up.dtype == mlp.down_proj.params_dtype
     )
+
+
+_MASKED_M_TABLE_SIZE = 65537
+_MASKED_M_TABLES: dict[torch.device, torch.Tensor] = {}
+_MASKED_M_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _ensure_masked_m_table(device: torch.device) -> torch.Tensor:
+    table = _MASKED_M_TABLES.get(device)
+    if table is None:
+        table = torch.arange(_MASKED_M_TABLE_SIZE, dtype=torch.int32, device=device)
+        _MASKED_M_TABLES[device] = table
+    return table
 
 
 def silu_and_mul_fp4_quant(
@@ -96,10 +115,21 @@ def silu_and_mul_fp4_quant(
             scale = down.input_scale_inv
         mlp._down_input_scale_inv_1d = scale.reshape(1)
     num_tokens = gate_up.shape[0]
-    masked_m = mlp._masked_m_cache.get(num_tokens)
+    device = gate_up.device
+    key = (device, num_tokens)
+    masked_m = _MASKED_M_CACHE.get(key)
     if masked_m is None:
-        masked_m = torch.tensor([num_tokens], dtype=torch.int32, device=gate_up.device)
-        mlp._masked_m_cache[num_tokens] = masked_m
+        capturing = gate_up.is_cuda and torch.cuda.is_current_stream_capturing()
+        table = _MASKED_M_TABLES.get(device)
+        if table is None and not capturing:
+            table = _ensure_masked_m_table(device)
+        if table is not None and num_tokens < table.numel():
+            masked_m = table[num_tokens : num_tokens + 1]
+            _MASKED_M_CACHE[key] = masked_m
+        else:
+            masked_m = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
+            if not capturing:
+                _MASKED_M_CACHE[key] = masked_m
     y_fp4, y_sf = silu_and_mul_scaled_nvfp4_experts_quantize(
         gate_up.unsqueeze(0),
         masked_m,

@@ -89,6 +89,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     can_run_silu_fp4_quant_fusion,
+    maybe_enable_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -304,7 +305,6 @@ class Qwen2MoeMLP(nn.Module):
         # fused path replaces act_fn + the down_proj input quantization with a
         # single kernel and hands down_proj a prequantized (fp4, scale) tuple.
         self._enable_silu_fp4_quant_fusion = False
-        self._masked_m_cache: dict = {}
         # Lazily derived after weight load (input_scale_inv does not exist yet
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None
@@ -493,6 +493,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     else {}
                 ),
             )
+            maybe_enable_silu_fp4_quant_fusion(self.shared_expert)
         else:
             self.shared_expert = None
         if _is_cpu and _is_cpu_amx_available:
@@ -620,11 +621,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
 
     def _forward_shared_experts(
-        self, hidden_states: torch.Tensor, apply_gate: bool = True
+        self,
+        hidden_states: torch.Tensor,
+        apply_gate: bool = True,
+        shared_fp4: Optional[tuple] = None,
     ):
         shared_output = None
         if self.shared_expert is not None:
-            shared_output = self.shared_expert(hidden_states)
+            shared_output = self.shared_expert(
+                shared_fp4 if shared_fp4 is not None else hidden_states
+            )
             if self.shared_expert_gate is not None and apply_gate:
                 if use_intel_amx_backend(self.shared_expert_gate):
                     shared_output = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
@@ -832,6 +838,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         use_fused_gate: bool = False,
         defer_finalize: bool = False,
         fused_finalize_gate: bool = False,
+        shared_fp4: Optional[tuple] = None,
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
 
@@ -844,7 +851,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             with torch.cuda.stream(self.alt_stream):
                 shared_output = self._forward_shared_experts(
-                    hidden_states, apply_gate=False
+                    hidden_states, apply_gate=False, shared_fp4=shared_fp4
                 )
                 if defer_finalize and shared_output is not None:
                     shared_output = self._gate_shared_output_out_of_place(
@@ -857,13 +864,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if self.shared_expert is not None:
             shared_input = (
                 hidden_states.clone()
-                if getattr(
+                if shared_fp4 is None
+                and getattr(
                     getattr(self.experts, "moe_runner_config", None), "inplace", True
                 )
                 else hidden_states
             )
             shared_output = self._forward_shared_experts(
-                shared_input, apply_gate=not use_fused_gate
+                shared_input, apply_gate=not use_fused_gate, shared_fp4=shared_fp4
             )
         else:
             shared_output = None
@@ -901,6 +909,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
         defer_finalize: bool = False,
     ) -> torch.Tensor:
+        shared_fp4 = None
+        if isinstance(hidden_states, tuple):
+            hidden_states, shared_fp4 = hidden_states
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         if defer_finalize and num_tokens == 0:
@@ -957,10 +968,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 use_fused_gate=use_fused_gate,
                 defer_finalize=defer_finalize,
                 fused_finalize_gate=fused_finalize_gate,
+                shared_fp4=shared_fp4,
             )
         else:
             shared_output = self._forward_shared_experts(
-                hidden_states, apply_gate=not use_fused_gate and not defer_finalize
+                hidden_states,
+                apply_gate=not use_fused_gate and not defer_finalize,
+                shared_fp4=shared_fp4,
             )
             if defer_finalize and shared_output is not None:
                 shared_output = self._gate_shared_output_out_of_place(

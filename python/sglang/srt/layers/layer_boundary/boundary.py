@@ -67,8 +67,10 @@ from sglang.srt.layers.layer_boundary.prepare import (
     _tp_reduce_scatter_update_read_gather,
     _tp_sum_with_residual_read,
     _update_read,
+    entry_reads_quantized,
 )
 from sglang.srt.layers.layer_boundary.residual import ResidualReadout
+from sglang.srt.layers.layer_boundary.residual.add_norm import NormQuantReadout
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -337,6 +339,18 @@ def _bind_entry_path(
         preserves_residual = entry.ffn_fusions[0].preserves_residual
     declared_sum = edge.produced.group if edge.produced.always_partial else None
     capture_move, capture_move_allocates = _capture_move(edge)
+    can_read_quantized = entry_reads_quantized(
+        entry.input_move, entry.step, completed_step, written_step
+    )
+    default_quant_format = (
+        "nvfp4"
+        if (
+            can_read_quantized
+            and isinstance(edge.need.read, NormQuantReadout)
+            and edge.need.read.nvfp4_consumer is not None
+        )
+        else ""
+    )
     return EntryPath(
         prepare=partial(
             _run_entry,
@@ -354,6 +368,7 @@ def _bind_entry_path(
             expected_sum=declared_sum,
             completed_step=completed_step,
             written_step=written_step,
+            default_quant_format=default_quant_format,
         ),
         input_rows=input_rows(edge),
         input_move=entry.input_move,
@@ -364,6 +379,7 @@ def _bind_entry_path(
         capture_move_allocates=capture_move_allocates,
         declared_sum=declared_sum,
         preserves_residual=preserves_residual,
+        reads_quantized=can_read_quantized,
     )
 
 
