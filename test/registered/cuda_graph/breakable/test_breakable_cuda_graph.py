@@ -6,7 +6,13 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups.deepseek_v4_hook import validate_deepseek_v41_features
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
@@ -16,7 +22,9 @@ from sglang.srt.model_executor.runner_utils.forward_batch import (
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     prefill_graph_scope,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils.device import is_cuda, is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
@@ -498,6 +506,59 @@ class TestBreakableCudaGraphRecapture(CustomTestCase):
                 torch.cuda.synchronize()
                 torch.testing.assert_close(out, torch.full_like(out, 2.0 * (n + 1)))
                 backend.cleanup()
+
+
+class TestEncoderReplayPrefillGraphGate(CustomTestCase):
+    def _validate(self, prefill_backend, *, cp_size=1, dp_size=1, mode="null"):
+        args = ServerArgs(
+            model_path="local-deepseek-v41",
+            attention_backend="dsv4",
+            tp_size=cp_size * dp_size,
+            attn_dp_size=dp_size,
+            attn_cp_size=cp_size,
+            enable_prefill_cp=cp_size > 1,
+            cp_strategy="interleave",
+            disaggregation_mode=mode,
+            enable_encoder_swa_bounded_replay=True,
+            enable_decoder_swa_bounded_replay=False,
+            cuda_graph_config=CudaGraphConfig(
+                prefill=PhaseConfig(backend=prefill_backend)
+            ),
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+        validate_deepseek_v41_features(args)
+
+    @unittest.skipUnless(is_cuda(), "Requires CUDA")
+    def test_cuda_accepts_only_the_breakable_prefill_graph(self):
+        self._validate(Backend.BREAKABLE)
+        for backend in (Backend.FULL, Backend.TC_PIECEWISE):
+            with (
+                self.subTest(backend=backend),
+                self.assertRaisesRegex(ValueError, "other than breakable"),
+            ):
+                self._validate(backend)
+
+    @unittest.skipUnless(is_cuda(), "Requires CUDA")
+    def test_eager_cuda_interleave_cp_can_replay_but_graphs_and_pd_cannot(self):
+        self._validate(Backend.DISABLED, cp_size=8)
+        with self.assertRaisesRegex(ValueError, "outside eager CUDA interleave"):
+            self._validate(Backend.BREAKABLE, cp_size=8)
+        with self.assertRaisesRegex(ValueError, "outside eager CUDA interleave"):
+            self._validate(Backend.DISABLED, cp_size=8, mode="prefill")
+
+    @unittest.skipUnless(is_cuda(), "Requires CUDA")
+    def test_cuda_accepts_attention_dp(self):
+        self._validate(Backend.DISABLED, dp_size=4)
+
+    @unittest.skipUnless(is_gfx95_supported(), "Requires ROCm gfx95")
+    def test_rocm_requires_eager_replay_without_attention_dp(self):
+        self._validate(Backend.DISABLED)
+        with self.assertRaisesRegex(ValueError, "prefill CUDA graph on ROCm"):
+            self._validate(Backend.BREAKABLE)
+        with self.assertRaisesRegex(ValueError, "DP attention on ROCm"):
+            self._validate(Backend.DISABLED, dp_size=4)
 
 
 class TestBreakableCudaGraph(CustomTestCase):
