@@ -433,6 +433,11 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         images_spatial_crop = torch.cat(
             [item.images_spatial_crop for item in mm_items], dim=0
         ).type(torch.long)
+        # On NPU the processor exposes the page axis for the generic item
+        # splitter, which leaves one [1, 2] row per page. Restore the page axis
+        # expected by the shared image-input loop.
+        if images_spatial_crop.dim() == 2:
+            images_spatial_crop = images_spatial_crop.unsqueeze(1)
         return images_crop, images_spatial_crop
 
     def _encode_ocr1_features(self, images: torch.Tensor) -> torch.Tensor:
@@ -493,6 +498,7 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         images_crop: torch.Tensor,
         images_spatial_crop: torch.Tensor,
         has_local_crops: Optional[List[bool]] = None,
+        spatial_crop_shapes: Optional[List[Tuple[int, int]]] = None,
     ):
         """Trim crop padding, encode pages in batches, then assemble each page."""
         n = images_spatial_crop.size(0)
@@ -500,7 +506,11 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         local_tiles = {}
         for j in range(n):
             patches = images_crop[j][0].to(torch.bfloat16)
-            crop_shape = images_spatial_crop[j][0]
+            crop_shape = (
+                spatial_crop_shapes[j]
+                if spatial_crop_shapes is not None
+                else images_spatial_crop[j][0]
+            )
             n_tiles = int(crop_shape[0]) * int(crop_shape[1])
             if 0 < n_tiles < patches.shape[0]:
                 patches = patches[:n_tiles]
@@ -528,9 +538,12 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
                     self.view_seperator[None, :],
                 ]
                 if j in local_feats:
-                    local = self._format_ocr1_local_features(
-                        local_feats[j], images_spatial_crop[j][0]
+                    crop_shape = (
+                        spatial_crop_shapes[j]
+                        if spatial_crop_shapes is not None
+                        else images_spatial_crop[j][0]
                     )
+                    local = self._format_ocr1_local_features(local_feats[j], crop_shape)
                     parts.insert(0, local)
                 pages.append(torch.cat(parts, dim=0))
         return pages
