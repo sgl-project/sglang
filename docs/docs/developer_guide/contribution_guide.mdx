@@ -35,6 +35,28 @@ pre-commit run --all-files
 - Documentation links and anchors are checked with Mintlify in CI. To run the same version locally, install it with `npm install -g mint@4.2.559`, then run `cd docs && mint broken-links --check-anchors --check-redirects`.
 - The manual `lychee` pre-commit hook checks links in the repository-level `README.md`: `pre-commit run --hook-stage manual lychee --all-files`.
 
+### License headers
+
+For new original SGLang code, use this header within the first 30 lines.
+Use `//` for C++, CUDA, MUSA and Rust. The copyright line is optional.
+
+```
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+```
+
+Preserve existing copyright, license and attribution notices. For third-party
+code, verify the upstream terms before adding a header. The checker accepts
+`Apache-2.0`, `MIT`, `BSD-2-Clause` and `BSD-3-Clause`. If the terms are
+unclear or conflict with the header, request review before proceeding.
+Do not replace an upstream license with the project default to pass CI.
+
+CI checks changed, nonempty source files, including vendored paths excluded
+from local pre-commit hooks. The checker flags common
+restrictive notices added in comments, even alongside an approved header.
+An unchanged notice at the same path does not establish permission to reuse
+the code elsewhere. The checker does not verify ownership or redistribution rights.
+
 ## Run and add unit tests
 
 **Default to no new unit test.** Verify straightforward changes with existing tests, E2E suites (`/rerun-test`), or a local repro script. Add a new unit test only when it meets [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) (bug regression verified red on pre-fix code, non-trivial invariant, security boundary, or repo-wide structural rule) -- never for line coverage.
