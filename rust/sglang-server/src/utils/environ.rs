@@ -3,12 +3,12 @@
 //! parser per type — call sites pass their variable name + default instead of
 //! each hand-rolling a reader.
 
-/// Python `EnvBool.parse`: true = `true/1/yes/y`, false = `false/0/no/n`
+/// Python `EnvBool.parse`: true = `true/1/yes/y/on`, false = `false/0/no/n/off`
 /// (case-insensitive); anything else is invalid.
 pub fn env_bool(name: &str, default: bool) -> bool {
     read(name, default, |raw| match raw.to_lowercase().as_str() {
-        "true" | "1" | "yes" | "y" => Some(true),
-        "false" | "0" | "no" | "n" => Some(false),
+        "true" | "1" | "yes" | "y" | "on" => Some(true),
+        "false" | "0" | "no" | "n" | "off" => Some(false),
         _ => None,
     })
 }
@@ -58,28 +58,32 @@ mod tests {
     use super::*;
 
     /// The accepted literal sets are copied from Python `EnvBool.parse`
-    /// (`true/1/yes/y` / `false/0/no/n`, case-insensitive; invalid → default) —
-    /// parity pins, not this crate's invention.
+    /// (`true/1/yes/y/on` / `false/0/no/n/off`, case-insensitive; invalid →
+    /// default) — parity pins, not this crate's invention.
     #[test]
     fn env_bool_matches_python_envbool_parse() {
         // Unique var name per case: tests in this binary run concurrently and
         // share the process environment.
-        for (raw, want) in [
-            ("true", true),
-            ("1", true),
-            ("YES", true),
-            ("y", true),
-            ("false", false),
-            ("0", false),
-            ("No", false),
-            ("n", false),
-            // Invalid → default (here: true), matching the warn-and-default path.
-            ("off", true),
-            ("2", true),
+        // A valid value must beat the opposite default; an invalid one keeps it.
+        for (raw, want, default) in [
+            ("true", true, false),
+            ("1", true, false),
+            ("YES", true, false),
+            ("y", true, false),
+            ("on", true, false),
+            ("ON", true, false),
+            ("false", false, true),
+            ("0", false, true),
+            ("No", false, true),
+            ("n", false, true),
+            ("off", false, true),
+            ("OFF", false, true),
+            ("maybe", true, true),
+            ("2", true, true),
         ] {
             let name = format!("SGLANG_TEST_ENV_BOOL_{raw}");
             unsafe { std::env::set_var(&name, raw) };
-            assert_eq!(env_bool(&name, true), want, "value {raw:?}");
+            assert_eq!(env_bool(&name, default), want, "value {raw:?}");
         }
         assert!(env_bool("SGLANG_TEST_ENV_BOOL_UNSET", true));
         assert!(!env_bool("SGLANG_TEST_ENV_BOOL_UNSET", false));
