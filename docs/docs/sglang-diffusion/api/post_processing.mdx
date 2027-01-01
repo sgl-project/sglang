@@ -45,19 +45,19 @@ frames, so the output frame count follows the formula:
   </thead>
   <tbody>
     <tr>
-      <td><code>--enable-frame-interpolation</code></td>
+      <td><code>{"--enable-frame-interpolation"}</code></td>
       <td>Enable frame interpolation. Model weights are downloaded automatically on first use.</td>
     </tr>
     <tr>
-      <td><code>--frame-interpolation-exp &#123;EXP&#125;</code></td>
+      <td><code>{"--frame-interpolation-exp {EXP}"}</code></td>
       <td>Interpolation exponent — <code>1</code> = 2× temporal resolution, <code>2</code> = 4×, etc. (default: <code>1</code>)</td>
     </tr>
     <tr>
-      <td><code>--frame-interpolation-scale &#123;SCALE&#125;</code></td>
+      <td><code>{"--frame-interpolation-scale {SCALE}"}</code></td>
       <td>RIFE inference scale; use <code>0.5</code> for high-resolution inputs to save memory (default: <code>1.0</code>)</td>
     </tr>
     <tr>
-      <td><code>--frame-interpolation-model-path &#123;PATH&#125;</code></td>
+      <td><code>{"--frame-interpolation-model-path {PATH}"}</code></td>
       <td>Local directory or HuggingFace repo ID containing RIFE <code>flownet.pkl</code> weights (default: <code>elfgum/RIFE-4.22.lite</code>, downloaded automatically)</td>
     </tr>
   </tbody>
@@ -134,15 +134,15 @@ are downloaded automatically on first use and cached for subsequent runs.
   </thead>
   <tbody>
     <tr>
-      <td><code>--enable-upscaling</code></td>
+      <td><code>{"--enable-upscaling"}</code></td>
       <td>Enable post-generation upscaling using Real-ESRGAN.</td>
     </tr>
     <tr>
-      <td><code>--upscaling-scale &#123;SCALE&#125;</code></td>
+      <td><code>{"--upscaling-scale {SCALE}"}</code></td>
       <td>Desired upscaling factor (default: <code>4</code>). The 4× model is used internally; if a different scale is requested, a bicubic resize is applied after the network output.</td>
     </tr>
     <tr>
-      <td><code>--upscaling-model-path &#123;PATH&#125;</code></td>
+      <td><code>{"--upscaling-model-path {PATH}"}</code></td>
       <td>Local <code>.pth</code> file, HuggingFace repo ID, or <code>repo_id:filename</code> for Real-ESRGAN weights (default: <code>ai-forever/Real-ESRGAN</code> with <code>RealESRGAN_x4.pth</code>, downloaded automatically). Use the <code>repo_id:filename</code> format to specify a custom weight file from a HuggingFace repo (e.g. <code>my-org/my-esrgan:weights.pth</code>).</td>
     </tr>
   </tbody>
@@ -197,7 +197,7 @@ Generate a 1024×1024 image and upscale to 4096×4096:
 sglang generate \
   --model-path black-forest-labs/FLUX.2-dev \
   --prompt "A cat sitting on a windowsill" \
-  --output-size 1024x1024 \
+  --height 1024 --width 1024 \
   --enable-upscaling \
   --save-output
 ```

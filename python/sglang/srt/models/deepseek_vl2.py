@@ -35,7 +35,7 @@ class DeepseekVL2MlpProjector(nn.Module):
         self.config = config
 
         if config.projector_type == "identity":
-            modules = nn.Identity()
+            self.layers = nn.ModuleList([nn.Identity()])
 
         elif config.projector_type == "linear":
             self.layers = nn.ModuleList(
@@ -188,8 +188,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
         super().__init__()
 
         # ----------- vision encoder ------------
-        vision_config = config.vision_config
-        self.vision = self._init_vision_module(vision_config, quant_config)
+        self.vision = self._init_vision_module()
 
         # ----------- vl projector ------------
         projector_config = config.projector_config
@@ -219,9 +218,7 @@ class DeepseekVL2ForCausalLM(nn.Module):
             # deepseek-vl2-tiny forbids mla
             self.language_model = DeepseekForCausalLM(language_config)
 
-    def _init_vision_module(
-        self, vision_config, quant_config: Optional[QuantizationConfig]
-    ) -> nn.Module:
+    def _init_vision_module(self) -> nn.Module:
         # TODO: refactor vision model through timm wrapper from transformers
         try:
             import timm
@@ -257,14 +254,6 @@ class DeepseekVL2ForCausalLM(nn.Module):
         return hs
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        ]
         params_dict = dict(self.named_parameters())
         weights = list(weights)
         for name, loaded_weight in weights:

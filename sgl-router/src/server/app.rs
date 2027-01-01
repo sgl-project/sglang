@@ -4,7 +4,7 @@
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use crate::server::metrics::{outcome_from_status, RequestLogContext};
-use crate::server::routes::chat::MAX_CHAT_BODY_BYTES;
+use crate::server::routes::chat::max_chat_body_bytes;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -14,6 +14,7 @@ use axum::routing::{any, get, post, MethodRouter};
 use axum::Router;
 use std::sync::{Arc, OnceLock};
 use tower_http::catch_panic::CatchPanicLayer;
+use tracing::Instrument;
 
 /// Infra endpoints whose *successful* polls are logged at DEBUG rather than
 /// INFO. They are polled constantly — Prometheus scrapes `/metrics`, the kubelet
@@ -128,8 +129,17 @@ async fn access_log_and_record(
 
     ctx.metrics.record_ingress(&route, method_label);
     let inflight = ctx.inflight_http.enter();
-    let resp = next.run(req).await;
+    // No span for an infra path: they are polled constantly and would be
+    // most of the exported volume.
+    let span = if is_infra_path(&path) {
+        tracing::Span::none()
+    } else {
+        crate::server::spans::http_span(&method, req.uri(), &route, req.headers())
+    };
+    let resp = next.run(req).instrument(span.clone()).await;
     let status = resp.status();
+    crate::server::spans::set_response_status(&span, status.as_u16());
+    let trace_ids = crate::server::spans::trace_ids(&span);
     let latency_ms = start.elapsed().as_millis() as u64;
     ctx.metrics
         .record_response(&route, method_label, status.as_u16());
@@ -169,10 +179,16 @@ async fn access_log_and_record(
             videos = log_ctx.map_or(0, |c| c.media.videos),
             audios = log_ctx.map_or(0, |c| c.media.audios),
             latency_ms,
+            trace_id = %trace_ids.trace_id(),
+            span_id = %trace_ids.span_id(),
             "http_request",
         );
     }
-    resp.map(|body| crate::server::inflight::track_body(body, inflight))
+    // The root span rides the body too: for a streaming completion the handler
+    // returning is the start of the wait, not the end.
+    resp.map(|body| {
+        crate::server::inflight::track_body(crate::server::spans::trace_body(body, span), inflight)
+    })
 }
 
 /// Middleware: log 413 PAYLOAD_TOO_LARGE responses with the request method and
@@ -196,9 +212,12 @@ async fn log_413(req: Request, next: Next) -> Response {
 }
 
 /// A Messages route: body limit, 413 logging and the Anthropic 413 envelope.
-fn messages_route(route: MethodRouter<Arc<AppContext>>) -> MethodRouter<Arc<AppContext>> {
+fn messages_route(
+    route: MethodRouter<Arc<AppContext>>,
+    max_body_bytes: usize,
+) -> MethodRouter<Arc<AppContext>> {
     route
-        .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(log_413))
         .layer(middleware::from_fn(
             crate::server::routes::messages::envelope_413,
@@ -206,11 +225,17 @@ fn messages_route(route: MethodRouter<Arc<AppContext>>) -> MethodRouter<Arc<AppC
 }
 
 pub fn build_router(ctx: Arc<AppContext>) -> Router {
+    build_router_with_body_limit(ctx, max_chat_body_bytes())
+}
+
+/// [`build_router`] with an explicit request-body cap on the inference routes,
+/// in place of the one resolved from the environment.
+pub fn build_router_with_body_limit(ctx: Arc<AppContext>, max_body_bytes: usize) -> Router {
     let router = Router::new()
         .route("/healthz", get(crate::server::routes::health::healthz))
         .route("/readyz", get(crate::server::routes::health::readyz))
-        // The same probes under the engine's `/health` and sgl-model-gateway's
-        // `/liveness` and `/readiness`.
+        // Aliases of the probes above: the engine's `/health`, and the
+        // `/liveness` and `/readiness` paths deployments poll.
         .route("/health", get(crate::server::routes::health::healthz))
         .route("/liveness", get(crate::server::routes::health::healthz))
         .route("/readiness", get(crate::server::routes::health::readyz))
@@ -218,6 +243,17 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route(
             "/v1/models",
             get(crate::server::routes::models::list_models),
+        )
+        .route(
+            "/workers",
+            get(crate::server::routes::workers::list_workers)
+                .post(crate::server::routes::workers::create_worker),
+        )
+        .route(
+            "/workers/{*id}",
+            get(crate::server::routes::workers::get_worker)
+                .put(crate::server::routes::workers::replace_worker)
+                .delete(crate::server::routes::workers::remove_worker),
         )
         .route(
             "/v1/tokenize",
@@ -230,47 +266,59 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route(
             "/v1/chat/completions",
             post(crate::server::routes::chat::chat_completions)
-                .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
+                .layer(DefaultBodyLimit::max(max_body_bytes))
+                .layer(middleware::from_fn(log_413)),
+        )
+        .route(
+            "/v1/responses",
+            post(crate::server::routes::responses::responses)
+                .layer(DefaultBodyLimit::max(max_body_bytes))
                 .layer(middleware::from_fn(log_413)),
         )
         .route(
             "/v1/messages",
-            messages_route(post(crate::server::routes::messages::messages)),
+            messages_route(
+                post(crate::server::routes::messages::messages),
+                max_body_bytes,
+            ),
         )
         .route(
             "/v1/messages/count_tokens",
-            messages_route(post(crate::server::routes::messages::count_tokens)),
+            messages_route(
+                post(crate::server::routes::messages::count_tokens),
+                max_body_bytes,
+            ),
         )
         .route(
             "/v1/completions",
             post(crate::server::routes::chat::completions)
-                .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
+                .layer(DefaultBodyLimit::max(max_body_bytes))
                 .layer(middleware::from_fn(log_413)),
         )
         .route(
             "/generate",
             post(crate::server::routes::chat::generate)
                 .put(crate::server::routes::chat::generate)
-                .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
+                .layer(DefaultBodyLimit::max(max_body_bytes))
                 .layer(middleware::from_fn(log_413)),
         )
         .route(
             "/v1/embeddings",
             post(crate::server::routes::chat::embeddings)
-                .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
+                .layer(DefaultBodyLimit::max(max_body_bytes))
                 .layer(middleware::from_fn(log_413)),
         )
         .route(
             "/v1/classify",
             post(crate::server::routes::chat::classify)
-                .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
+                .layer(DefaultBodyLimit::max(max_body_bytes))
                 .layer(middleware::from_fn(log_413)),
         )
         .route(
             "/v1/rerank",
             post(crate::server::routes::chat::rerank)
                 .put(crate::server::routes::chat::rerank)
-                .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES))
+                .layer(DefaultBodyLimit::max(max_body_bytes))
                 .layer(middleware::from_fn(log_413)),
         )
         .route(
@@ -292,15 +340,6 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route(
             "/health_generate",
             get(crate::server::routes::worker_info::health_generate),
-        )
-        // The `/get_` names are the engine's older aliases.
-        .route(
-            "/get_server_info",
-            get(crate::server::routes::worker_info::server_info),
-        )
-        .route(
-            "/get_model_info",
-            get(crate::server::routes::worker_info::model_info),
         );
     let router = crate::server::routes::unsupported::UNSUPPORTED_PATHS
         .iter()
@@ -718,5 +757,57 @@ mod tests {
             !m.contains("BREW"),
             "the raw verb must never reach a metric label: {m}",
         );
+    }
+
+    /// `build_router` takes its body cap from `SGLANG_ROUTER_MAX_BODY_BYTES`.
+    /// The cap is resolved once per process, so the check runs in a child copy
+    /// of this test binary with the variable set.
+    #[test]
+    fn build_router_takes_the_body_cap_from_the_env() {
+        use crate::server::routes::chat::{max_chat_body_bytes, SGLANG_ROUTER_MAX_BODY_BYTES};
+        const CHILD: &str = "SGL_ROUTER_TEST_BODY_CAP_CHILD";
+        const CAP: usize = 4096;
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::app::tests::build_router_takes_the_body_cap_from_the_env",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(SGLANG_ROUTER_MAX_BODY_BYTES, CAP.to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(max_chat_body_bytes(), CAP);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let status = |len: usize| {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(vec![b' '; len]))
+                .unwrap();
+            runtime.block_on(async {
+                build_router(Arc::new(AppContext::stub()))
+                    .oneshot(req)
+                    .await
+                    .unwrap()
+                    .status()
+            })
+        };
+        assert_eq!(status(CAP + 1), StatusCode::PAYLOAD_TOO_LARGE);
+        // At the cap the body reaches the handler, which rejects the blank JSON.
+        assert_ne!(status(CAP), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

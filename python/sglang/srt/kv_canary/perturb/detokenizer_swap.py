@@ -6,13 +6,13 @@ import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Final, Optional
 
+from sglang.srt.constants import is_health_check_request
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.canary_info.aux_output import CANARY_INFOS_KEY
 from sglang.srt.kv_canary.perturb.utils import (
     advance_delivered_counts,
-    is_health_check_rid,
 )
-from sglang.srt.managers.io_struct import unwrap_from_pickle, wrap_as_pickle
+from sglang.srt.managers.io_struct import decode_customized_info, encode_customized_info
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import BatchTokenIDOutput
@@ -93,7 +93,7 @@ def _swap_due_pairs(*, recv_obj: BatchTokenIDOutput, swap_at_output: int) -> Non
     due = [
         index
         for index, rid in enumerate(recv_obj.rids)
-        if not is_health_check_rid(rid)
+        if not is_health_check_request(rid)
         and rid not in _swapped_rids
         and recv_obj.output_ids_offsets[index + 1] > recv_obj.output_ids_offsets[index]
         and _delivered_counts.get(rid, 0) >= swap_at_output
@@ -101,7 +101,7 @@ def _swap_due_pairs(*, recv_obj: BatchTokenIDOutput, swap_at_output: int) -> Non
     if len(due) < 2:
         return
 
-    customized_info = unwrap_from_pickle(recv_obj.customized_info)
+    customized_info = decode_customized_info(recv_obj.customized_info)
     canary_infos = (
         None
         if customized_info is None or CANARY_INFOS_KEY not in customized_info
@@ -128,7 +128,7 @@ def _swap_due_pairs(*, recv_obj: BatchTokenIDOutput, swap_at_output: int) -> Non
         _swapped_rids.update((record.a.rid, record.b.rid))
         logger.info(record.format())
     if canary_infos is not None:
-        recv_obj.customized_info = wrap_as_pickle(customized_info)
+        recv_obj.customized_info = encode_customized_info(customized_info)
 
 
 def _swap_side(recv_obj: BatchTokenIDOutput, index: int) -> DetokenizerSwapSide:
