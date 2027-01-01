@@ -416,6 +416,8 @@ class CudaVideoEncoder:
 
     def write(self, frames: torch.Tensor) -> None:
         """Queue [3, t, H, W] frames; raise once the encoder has failed."""
+        if self._finished:
+            raise RuntimeError("video encoder is closed")
         if frames.dim() == 3:
             frames = frames.unsqueeze(1)
         if (
@@ -492,6 +494,8 @@ class CudaVideoEncoder:
         # never blocks for good: after a failure the writer keeps draining
         if self._error is not None:
             raise RuntimeError("video encoder failed") from self._error
+        if self._finished:
+            raise RuntimeError("video encoder is closed")
         self._queue.put(item)
 
     def _stop_thread(self) -> None:

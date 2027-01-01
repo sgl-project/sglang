@@ -530,10 +530,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         hidden_states_device = running_state["hidden_states_device"]
         hidden_states_shape = running_state["hidden_states_shape"]
         m_indices = runner_input.m_indices
-        trace_deepep_v2_contig = (
-            envs.SGLANG_DEEPEP_V2_TRACE_CONTIG.get()
-            and running_state.get("deepep_v2_expanded", False)
-        )
 
         N = quant_info.w13_weight.size(1)
         K = hidden_states_shape[1]
@@ -542,8 +538,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             scale_block_size = quant_info.w2_block_shape[1]
 
         if all_tokens == 0:
-            if trace_deepep_v2_contig:
-                logger.warning("DeepEP v2 expanded contig runner empty return")
             dispose_tensor(hidden_states)
             dispose_tensor(hidden_states_scale)
             return torch.empty(
@@ -578,9 +572,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_a=recipe_a,
             recipe_b=recipe_b,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig gateup GEMM returned")
 
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
@@ -805,9 +796,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 )
                 del down_input
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig activation returned")
 
         deepep_v2_expanded = running_state.get("deepep_v2_expanded", False)
         # Folding the row weight into down_input_scale needs a non-power-of-two
@@ -855,9 +843,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_a=recipe_a_down,
             recipe_b=recipe_b_down,
         )
-        if trace_deepep_v2_contig:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 expanded contig down GEMM returned")
 
         return down_output
 
@@ -980,22 +965,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         w2_scale = quant_info.w2_scale
 
         hidden_states_device = running_state["hidden_states_device"]
-        trace_deepep_v2_masked = envs.SGLANG_DEEPEP_V2_TRACE_MASKED.get()
-        if trace_deepep_v2_masked:
-            logger.warning(
-                "DeepEP v2 masked runner enter: hidden=%s hidden_stride=%s "
-                "scale=%s scale_stride=%s masked_m=%s expected_m=%s",
-                tuple(hidden_states.shape),
-                hidden_states.stride(),
-                (
-                    None
-                    if hidden_states_scale is None
-                    else tuple(hidden_states_scale.shape)
-                ),
-                None if hidden_states_scale is None else hidden_states_scale.stride(),
-                masked_m.detach().cpu().tolist(),
-                expected_m,
-            )
 
         use_mxfp8 = quant_info.use_mxfp8
         scale_block_size = quant_info.block_shape[1] if quant_info.block_shape else 128
@@ -1048,9 +1017,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_a=recipe_a,
             recipe_b=recipe_b,
         )
-        if trace_deepep_v2_masked:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 masked runner gateup GEMM returned")
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
@@ -1101,9 +1067,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 num_real_tokens=num_real_tokens,
                 silu_mul_keep_fp32=self.config.silu_mul_keep_fp32,
             )
-        if trace_deepep_v2_masked:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 masked runner activation returned")
         del gateup_output
 
         # GroupGemm-1
@@ -1160,9 +1123,6 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_b=recipe_b_down,
             **gemm_overlap_args_dict,
         )
-        if trace_deepep_v2_masked:
-            torch.cuda.synchronize()
-            logger.warning("DeepEP v2 masked runner down GEMM returned")
         meta_overlap_args = running_state.get("meta_overlap_args", None)
         # Returns (block_m, threshold) only with down-gemm overlap, else None;
         # meta_overlap_args may be set without overlap, so guard the unpack.
