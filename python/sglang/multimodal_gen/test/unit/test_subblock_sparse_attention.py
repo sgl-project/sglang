@@ -20,6 +20,9 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.metadata import (
+    _cached_block_sizes,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.router import (
     BUDGET_GRANULARITY,
     SubBlockRouter,
@@ -28,8 +31,6 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.rou
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
     SubBlockSparseAttentionImpl,
     SubBlockSparseSchedule,
-    _block_sizes_cache_entry,
-    _cached_block_sizes,
     _dit_layer_index,
     _run_subblock_sparse_attention,
     _sm90_sparse_attention,
@@ -232,8 +233,8 @@ class TestSubBlockMetadataCache(unittest.TestCase):
     def test_cache_hit_on_cpu_skips_cuda_stream_sync(self):
         device = torch.device("cpu")
         expected = torch.tensor([64, 64, 2], dtype=torch.int32, device=device)
-        _block_sizes_cache_entry.cache_clear()
-        self.addCleanup(_block_sizes_cache_entry.cache_clear)
+        _cached_block_sizes.cache_clear()
+        self.addCleanup(_cached_block_sizes.cache_clear)
         first = _cached_block_sizes(130, device)
         second = _cached_block_sizes(130, device)
         self.assertIs(first, second)
@@ -251,8 +252,8 @@ class TestSubBlockMetadataCache(unittest.TestCase):
             torch.cuda._sleep(100_000_000)
             return sizes.copy_(expected)
 
-        _block_sizes_cache_entry.cache_clear()
-        self.addCleanup(_block_sizes_cache_entry.cache_clear)
+        _cached_block_sizes.cache_clear()
+        self.addCleanup(_cached_block_sizes.cache_clear)
         self.addCleanup(torch.cuda.synchronize)
         with patch.object(
             SubBlockRouter, "block_sizes", side_effect=delayed_block_sizes

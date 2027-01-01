@@ -328,7 +328,9 @@ def view_aiter_fused_rms_transposed_fp8_scale_tuple(
     return (value[0], view_aiter_fused_rms_transposed_fp8_scale(value[1]), *value[2:])
 
 
-def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> bool:
+def emit_transposed_bpreshuffle_scale(
+    m: int, *, on_bpreshuffle_gfx95: bool, bpreshuffled_gfx942: bool = False
+) -> bool:
     """Whether a producer should emit its fp8 scale already transposed.
 
     Producer sites choose between two equivalent gfx95 bpreshuffle scale layouts:
@@ -338,9 +340,11 @@ def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> 
     zero-copy path is only taken on gfx95 bpreshuffle and only for M(tokens) >= 2:
     at M == 1 the ``[1, G]`` and ``[G, 1]`` byte orders coincide, so the transposed
     emit buys nothing and the materialize path is used. Centralizes the gate shared
-    by the gfx95 bpreshuffle producer sites.
+    by the gfx95 bpreshuffle producer sites. ``bpreshuffled_gfx942`` opts in a
+    producer whose consumer runs the gfx942 preshuffled CK GEMM, which reads the
+    same layout.
     """
-    return on_bpreshuffle_gfx95 and m >= 2
+    return (on_bpreshuffle_gfx95 or bpreshuffled_gfx942) and m >= 2
 
 
 def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
@@ -1231,6 +1235,23 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
+def _uses_b12x_for_block_fp8_mxfp8(backend: Mxfp8DenseGemmBackend) -> bool:
+    return (
+        backend.is_flashinfer_cutlass()
+        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+    )
+
+
+def block_fp8_mxfp8_k_alignment(backend: Mxfp8DenseGemmBackend) -> int:
+    """Minimum K alignment for serving a 32-wide-K ue8m0 block-fp8 linear via MXFP8.
+
+    On SM12x, FlashInfer's b12x kernel requires K % 128 == 0; falling back to
+    CUTLASS MXFP8 for K % 128 != 0 is 2-3x slower than keeping the layer on the
+    Triton block-FP8 kernel.
+    """
+    return 128 if _uses_b12x_for_block_fp8_mxfp8(backend) else 32
+
+
 def _b12x_or_cutlass_mxfp8_linear(
     input, weight, *args, pin_tactic: bool = True, **kwargs
 ):
@@ -1244,10 +1265,7 @@ def _b12x_or_cutlass_mxfp8_linear(
 
 def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
-    if (
-        backend.is_flashinfer_cutlass()
-        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
-    ):
+    if _uses_b12x_for_block_fp8_mxfp8(backend):
         return _b12x_or_cutlass_mxfp8_linear
     if backend.is_flashinfer_cutlass():
         return partial(
@@ -2305,10 +2323,32 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
 
     if get_platform().is_sm90 and act_scale_ue8m0:
         # Keep the checkpoint's power-of-two activation quantization. SM90
-        # consumes fp32 scales; DeepGEMM aligns their storage for TMA.
-        q_input, x_scale = sglang_per_token_group_quant_fp8(
-            input_2d, block_size[1], scale_ue8m0=True
-        )
+        # consumes fp32 col-major TMA-aligned scales; emitting that layout
+        # directly avoids deep_gemm::transpose_fp32 on every GEMM.
+        if (
+            input_2d.dtype == torch.bfloat16
+            and block_size[1] == 32
+            and input_2d.data_ptr() % 32 == 0
+        ):
+            from sglang.kernels.ops.quantization.fp8_kernel import (
+                create_per_token_group_quant_fp8_output_scale,
+            )
+
+            x_scale = create_per_token_group_quant_fp8_output_scale(
+                x_shape=input_2d.shape,
+                device=input_2d.device,
+                group_size=block_size[1],
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=False,
+            )
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], scale_ue8m0=True, output_s=x_scale
+            )
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], scale_ue8m0=True
+            )
     elif not _is_musa and not _is_sail:
         q_input, x_scale = sglang_per_token_group_quant_fp8(
             input_2d,

@@ -2777,9 +2777,13 @@ def hc_mix_stats_sinkhorn_bf16x3(
 ):
     m, k = x.shape
     mix = (2 + hc_mult) * hc_mult
-    hopper_medium = get_platform().is_sm90 and 32 <= m < 4096
+    hopper_medium = get_platform().is_sm90 and 2 <= m < 4096
     if decode_grid:
-        slices, block_m = 64, 64
+        if get_platform().is_sm90:
+            slices = 32
+            block_m = 16 if m <= 64 else 32
+        else:
+            slices, block_m = 64, 64
     else:
         slices = _HC_MIX_COMPENSATED_SLICES
         block_m = 64 if hopper_medium else _HC_MIX_BF16X3_BLOCK_M
@@ -2794,7 +2798,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
     if (
         decode_grid
         and sm103_packed is not None
-        and current_arch().is_sm(10, 3)
+        and (current_arch().is_sm(10, 3) or current_arch().is_sm(9, 0))
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda
         and 0 < m <= 256
