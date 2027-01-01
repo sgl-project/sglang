@@ -30,6 +30,12 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadata,
     trailing_padding_used_len,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.cudnn_sm120_dsl import (
+    sm120_cudnn_dsl_frontend_available,
+    sm120_cudnn_dsl_min_seq_len,
+    try_sm120_cudnn_dsl_attention,
+    try_sm120_cudnn_dsl_attention_into,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
 )
@@ -444,6 +450,41 @@ class CudnnSDPAImpl(SDPAImpl):
             return sdpa_kernel(SDPBackend.CUDNN_ATTENTION)
         return nullcontext()
 
+    def forward_into(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_metadata: AttentionMetadata,
+    ) -> bool:
+        if (
+            out is not None
+            and not self.causal
+            and self.dropout == 0.0
+            and not _request_quality_is_exact()
+            and try_sm120_cudnn_dsl_attention_into(
+                query, key, value, out, softmax_scale=self.softmax_scale
+            )
+        ):
+            return True
+        return super().forward_into(query, key, value, out, attn_metadata)
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+    ) -> torch.Tensor:
+        if not self.causal and self.dropout == 0.0 and not _request_quality_is_exact():
+            out = try_sm120_cudnn_dsl_attention(
+                query, key, value, softmax_scale=self.softmax_scale
+            )
+            if out is not None:
+                return out
+        return super().forward(query, key, value, attn_metadata)
+
 
 # B300/sm_103 self-attention at head_dim 128 from this many tokens runs faster on
 # FA4 (hardware exp2) than on cuDNN under a sustained, power-capped load: 1.5-2%
@@ -557,6 +598,19 @@ def _use_cudnn_sdpa_for_shape(
         short_side, long_side = sorted((sq, skv))
         return short_side >= 128 or long_side < 128
     if impl._is_sm120:
+        if head_dim > 128:
+            # PyTorch SDPBackend.CUDNN_ATTENTION rejects head_dim > 128.
+            # Route D=256 on SM120 only when the cuDNN Frontend DSL path
+            # handles it so short varlen tails stay on FA2 without failing
+            # cuDNN and pinning _cudnn_failed for the layer.
+            min_seq = sm120_cudnn_dsl_min_seq_len(head_dim)
+            return (
+                head_dim == 256
+                and sq >= min_seq
+                and skv >= min_seq
+                and not _request_quality_is_exact()
+                and sm120_cudnn_dsl_frontend_available()
+            )
         # SM12.x: cuDNN's sm120 SDPA kernel beats PyTorch's FA2 kernel on
         # dense non-causal diffusion attention, self- and cross-attn (a
         # MiniMax-H3 DiT step on 2x RTX PRO 6000 TP2 is 4.3% faster end to
@@ -1134,6 +1188,8 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             except RuntimeError as e:
                 self._handle_flashinfer_error(query, key, value, e)
                 return False
+        if out is not None and self._use_cudnn_sdpa(query, key, value):
+            return self.cudnn_impl.forward_into(query, key, value, out, attn_metadata)
         if self._use_cudnn_sdpa(query, key, value) or self._use_flashinfer_cute_dsl(
             query, key, value
         ):
