@@ -2352,8 +2352,21 @@ class GroupCoordinator:
             )
 
         # ---- 3. Batch exchange all tensors ----
+        # batch_isend_irecv requires every P2POp in one call to share a process
+        # group. CPU tensors use metadata_group and device tensors use group, so
+        # each non-empty group is submitted separately. Both ranks post CPU ops
+        # before device ops, and wait only after every batch is in flight.
         if tensor_ops:
-            reqs = torch.distributed.batch_isend_irecv(tensor_ops)
+            reqs = []
+            if metadata_group is group:
+                reqs = torch.distributed.batch_isend_irecv(tensor_ops)
+            else:
+                cpu_tensor_ops = [op for op in tensor_ops if op.group is metadata_group]
+                device_tensor_ops = [op for op in tensor_ops if op.group is group]
+                if cpu_tensor_ops:
+                    reqs.extend(torch.distributed.batch_isend_irecv(cpu_tensor_ops))
+                if device_tensor_ops:
+                    reqs.extend(torch.distributed.batch_isend_irecv(device_tensor_ops))
             for req in reqs:
                 req.wait()
 
