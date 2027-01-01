@@ -58,8 +58,11 @@ pub fn to_chat(
     let max_tokens = match req.get("max_tokens") {
         None | Some(Value::Null) if count_only => None,
         None | Some(Value::Null) => return Err("max_tokens: field required".into()),
-        Some(v) if v.as_u64().is_some_and(|n| n >= 1) => Some(v.clone()),
-        Some(v) => return Err(format!("max_tokens: must be a positive integer, got {v}")),
+        Some(v) => Some(
+            lax_int(v)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("max_tokens: must be a positive integer, got {v}"))?,
+        ),
     };
 
     let mut system = system_text(req.get("system"), "system")?;
@@ -129,7 +132,7 @@ pub fn to_chat(
         );
     }
     if let Some(mt) = max_tokens {
-        chat.insert("max_tokens".into(), mt);
+        chat.insert("max_tokens".into(), mt.into());
     }
 
     let stop_sequences = match req.get("stop_sequences") {
@@ -226,6 +229,19 @@ pub fn to_chat(
         },
         stream,
     })
+}
+
+/// A whole number as the engine's lax `int` reads it: `128`, `128.0` or `"128"`.
+fn lax_int(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let n: f64 = match v {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse().ok()?,
+        _ => return None,
+    };
+    (n.fract() == 0.0 && (0.0..u64::MAX as f64).contains(&n)).then_some(n as u64)
 }
 
 fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
@@ -944,6 +960,26 @@ mod tests {
             false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn max_tokens_reads_as_the_engine_coerces_it() {
+        for max_tokens in [json!(128.0), json!(" 128 ")] {
+            let c = chat(json!({"model": "m", "max_tokens": max_tokens,
+                                "messages": [{"role": "user", "content": "x"}]}));
+            assert_eq!(c["max_tokens"], 128, "{max_tokens}");
+        }
+        for max_tokens in [json!(12.5), json!(0.0), json!("abc")] {
+            let err = to_chat(
+                json!({"model": "m", "max_tokens": max_tokens,
+                       "messages": [{"role": "user", "content": "x"}]}),
+                false,
+                false,
+                false,
+            )
+            .expect_err(&max_tokens.to_string());
+            assert!(err.contains("positive integer"), "{max_tokens}: {err}");
+        }
     }
 
     fn req(messages: Value) -> Value {
