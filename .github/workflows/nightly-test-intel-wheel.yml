@@ -124,7 +124,7 @@ jobs:
               --local-dir /sglang-checkout/olmOCR-bench'
 
       - name: PR CI suite (extra-test-1-gpu-xpu)
-        # Same suite and budget as pr-test-xpu.yml.
+        # Same suites and budget as scheduled pr-test-xpu.yml runs (incl. extra-scheduled-test-1-gpu-xpu).
         timeout-minutes: 180
         run: |
           touch github_summary_ci.md
@@ -135,7 +135,7 @@ jobs:
             GITHUB_STEP_SUMMARY=/sglang-checkout/github_summary_ci.md \
             SGLANG_IS_IN_CI=true \
             ${{ inputs.ref && 'SGLANG_TEST_METRICS_FILE=/sglang-checkout/$suite-metrics.jsonl' || '' }} \
-            python3 run_suite.py --hw xpu --suite $suite --timeout-per-file 600 --retry-timeout-increase 0 --enable-retry ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
+            python3 run_suite.py --hw xpu --suite $suite,extra-scheduled-test-1-gpu-xpu --timeout-per-file 600 --retry-timeout-increase 0 --enable-retry ${{ (github.event_name == 'schedule' || inputs.continue_on_error) && '--continue-on-error' || '' }}
           " || TEST_EXIT_CODE=$?
           echo "$(<github_summary_ci.md)" >> $GITHUB_STEP_SUMMARY || true
           exit ${TEST_EXIT_CODE:-0}

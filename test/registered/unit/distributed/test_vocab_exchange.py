@@ -1,10 +1,15 @@
+import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
+from sglang.srt.distributed.device_communicators import vocab_exchange
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    distributed_argmax,
+    row_all_to_all,
+)
 from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
@@ -34,6 +39,46 @@ class _FakeGroup:
                 ]
             )
         )
+
+
+def _row_argmax(logits, softcap, valid, start, split_rows=True):
+    """softcap_row_argmax on finite logits, without its CUDA kernel."""
+    value, index = logits[:, :valid].max(dim=-1)
+    return torch.stack([value, (index + start).float()], dim=-1)
+
+
+class TestDistributedArgmax(CustomTestCase):
+    def test_each_rank_gets_the_top1_of_its_own_rows(self):
+        # 4 ranks with 3 rows and 8 columns each; the last shard has 6 valid ones.
+        gathered = torch.randn(12, 32)
+        want = gathered[:, :30].argmax(dim=-1, keepdim=True)
+        slices = [
+            VocabSlice(start=start, valid=min(8, 30 - start), vocab_size=30)
+            for start in range(0, 32, 8)
+        ]
+        shards = gathered.split(8, dim=1)
+        pairs = [_row_argmax(x, None, s.valid, s.start) for x, s in zip(shards, slices)]
+        # Whole blocks, blocks padded by one row, and rows every rank shares.
+        for rank, local_rows in itertools.product(range(4), (3, 2, None)):
+            layout = LogitsLayout(
+                kind="vocab", group="tp", vocab=slices[rank], local_rows=local_rows
+            )
+            group = Mock(world_size=4, rank_in_group=rank)
+            group.all_gather.return_value = torch.cat(pairs)
+            with (
+                self.subTest(rank=rank, local_rows=local_rows),
+                patch.object(vocab_exchange, "softcap_row_argmax", _row_argmax),
+            ):
+                got = distributed_argmax(shards[rank], layout, group=group)
+                torch.testing.assert_close(
+                    group.all_gather.call_args.args[0], pairs[rank]
+                )
+                own = (
+                    slice(None)
+                    if local_rows is None
+                    else slice(rank * 3, rank * 3 + local_rows)
+                )
+                self.assertEqual(got.tolist(), want[own].tolist())
 
 
 class TestRowAllToAll(CustomTestCase):

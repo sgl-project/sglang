@@ -97,7 +97,7 @@ def _run(streams):
 
 def _ring(world_size, staging_bytes=4096):
     staging = [torch.zeros(staging_bytes, dtype=torch.uint8) for _ in range(world_size)]
-    flags = [torch.zeros(2, dtype=torch.int32) for _ in range(world_size)]
+    flags = [torch.zeros(ce._NUM_WORDS, dtype=torch.int32) for _ in range(world_size)]
     return [
         ce.PPCopyEngineTransport(
             staging=staging[rank],
@@ -163,7 +163,8 @@ class TestCopyEngineProtocol(CustomTestCase):
         first, _ = sender.send(empty, ready_event=_Event(done=True))
         out, _ = receiver.recv(first, device="cpu")
         for stream in (sender._send_stream, receiver._recv_stream):
-            self.assertNotIn("copy", [op[0] for op in stream.ops])
+            copies = [op for op in stream.ops if op[0] == "copy"]
+            self.assertEqual([nbytes for *_, nbytes in copies], [4], "only the flag")
         self.assertEqual(out["hidden_states"].shape, (0, 6))
         tensors = _message(1)
         second, _ = sender.send(tensors, ready_event=_Event(done=True))
@@ -182,18 +183,31 @@ class TestCopyEngineProtocol(CustomTestCase):
         receiver.recv(first, device="cpu")
 
     def test_publish_follows_the_copies_and_the_receive_never_waits_for_a_forward(self):
-        """The full flag is written on the staging stream after every copy, so stream
-        order puts it behind the data; the pull waits only on its own flag, never on
-        an event (a forward), so it can be posted early."""
+        """A flag goes out on the stream of its copies, behind all of them, and through
+        the fenced write of an own word: stream order alone does not make the data
+        visible to another GPU. The pull waits only on its own flag, never on an
+        event (a forward), so it can be posted early."""
         sender, receiver = _ring(2)
         forward_done = _Event()
         descriptor, staged = sender.send(_message(0), ready_event=forward_done)
         kinds = [op[0] for op in sender._send_stream.ops]
-        self.assertEqual(kinds, ["wait_event", "copy", "copy", "write", "record"])
+        self.assertEqual(
+            kinds, ["wait_event", "copy", "copy", "write", "copy", "record"]
+        )
         self.assertIs(staged.recorded_on, sender._send_stream)
         receiver.recv(descriptor, device="cpu")
         kinds = [op[0] for op in receiver._recv_stream.ops]
-        self.assertEqual(kinds, ["wait", "copy", "copy", "write", "record"])
+        self.assertEqual(kinds, ["wait", "copy", "copy", "write", "copy", "record"])
+        for stream, own, peer in (
+            (sender._send_stream, sender._own_sent, receiver._own_full),
+            (receiver._recv_stream, receiver._own_pulled, sender._own_empty),
+        ):
+            write, flag = list(stream.ops)[-3:-1]
+            self.assertEqual(write, ("write", own, 1))
+            self.assertEqual(flag, ("copy", peer, own, 4))
+        for rank in (sender, receiver):
+            words = (rank._own_full, rank._own_empty, rank._own_sent, rank._own_pulled)
+            self.assertEqual(len(set(words)), 4)
 
     def test_message_larger_than_the_staging_is_refused_before_anything_is_queued(self):
         """The caller then sends it over NCCL: a flag wait or a used sequence number
@@ -316,11 +330,12 @@ class TestCopyEngineScheduling(CustomTestCase):
 
 
 class TestCopyEngineSelection(CustomTestCase):
-    def test_auto_picks_the_copy_engine_only_on_a_pd_prefill_server(self):
+    def test_copy_engine_runs_only_when_asked_for_on_a_pd_prefill_server(self):
         cases = (
             ({}, True),
             (dict(disaggregation_mode="null"), False),
             (dict(disaggregation_mode="decode"), False),
+            (dict(backend="auto"), False),
             (dict(backend="nccl"), False),
             (dict(on_cuda=False), False),
             (dict(attn_tp_size=2), False),
@@ -329,7 +344,7 @@ class TestCopyEngineSelection(CustomTestCase):
         )
         for overrides, allowed in cases:
             args = dict(
-                backend="auto",
+                backend="copy_engine",
                 disaggregation_mode="prefill",
                 on_cuda=True,
                 attn_tp_size=1,

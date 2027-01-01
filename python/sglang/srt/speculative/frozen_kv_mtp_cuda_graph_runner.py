@@ -45,7 +45,7 @@ from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 if TYPE_CHECKING:
-    from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPDraftWorker
+    from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPWorkerV2
 
 
 @dataclass
@@ -58,7 +58,7 @@ class FrozenKVMTPInputBuffers(ForwardInputBuffers):
     topk_p: torch.Tensor
     topk_index: torch.Tensor
     hidden_states: torch.Tensor
-    # Consumed by the captured seed iter; see `FrozenKVMTPDraftWorker.draft_forward`.
+    # Consumed by the captured seed iter; see `FrozenKVMTPWorkerV2.draft_forward`.
     bonus_tokens: torch.Tensor
     global_num_tokens_gpu: Optional[torch.Tensor]
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
@@ -81,9 +81,9 @@ class FrozenKVMTPCudaGraphRunner(DecodeCudaGraphRunner):
     capture() / backend contract.
     """
 
-    def __init__(self, frozen_kv_mtp_worker: FrozenKVMTPDraftWorker):
+    def __init__(self, frozen_kv_mtp_worker: FrozenKVMTPWorkerV2):
         self.frozen_kv_mtp_worker = frozen_kv_mtp_worker
-        self.model_runner = model_runner = frozen_kv_mtp_worker.draft_model_runner
+        self.model_runner = model_runner = frozen_kv_mtp_worker.draft_runner
 
         self.device = model_runner.device
         self.device_module = torch.get_device_module(self.device)

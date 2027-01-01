@@ -43,7 +43,7 @@ dependencies = [
   "ninja",
   "numba==0.65.1",
   "numpy",
-  "openai==2.6.1",
+  "openai==2.8.0",
   "openai-harmony==0.0.4",
   "outlines==0.1.11",
   "outlines_core==0.1.26",
@@ -65,7 +65,7 @@ dependencies = [
   "sentencepiece==0.2.1",  # 0.2.2 rejects null pieces in InternVL tokenizers.
   "setproctitle",
   "sgl-deepseek-recipe==0.2.3 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
-  "sglang-kernel-xpu==0.8.0",
+  "sglang-kernel-xpu==0.9.0",
   "soundfile==0.13.1",
   "tiktoken",
   "timm==1.0.25",

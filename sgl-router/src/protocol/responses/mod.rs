@@ -296,6 +296,16 @@ pub(crate) fn message_item(id: &str, text: &str, status: &str) -> Value {
     })
 }
 
+/// Item id prefix for a call to chat function `name`: `tsc` for the client
+/// `tool_search` tool, as the engine's own `/v1/responses` mints it.
+pub(crate) fn call_id_prefix(name: &str, tools: &ToolMap) -> &'static str {
+    if tools.get(name).is_some_and(|t| t.search) {
+        "tsc"
+    } else {
+        "fc"
+    }
+}
+
 /// A tool call output item; `name` is the chat function name, mapped back to
 /// the declared tool.
 pub(crate) fn call_item(
@@ -310,6 +320,9 @@ pub(crate) fn call_item(
         return json!({"id": id, "type": "function_call", "call_id": call_id, "name": name,
                       "arguments": arguments, "status": status});
     };
+    if t.search {
+        return tool_search_call_item(id, call_id, arguments, status);
+    }
     let mut item = if t.custom {
         json!({"id": id, "type": "custom_tool_call", "call_id": call_id, "name": t.name,
                "input": custom_input(arguments), "status": status})
@@ -321,6 +334,21 @@ pub(crate) fn call_item(
         item["namespace"] = Value::String(ns.clone());
     }
     item
+}
+
+/// A client tool search call. `arguments` is reported as the object it is,
+/// as the engine does: `{}` while the call streams, and `{}` with status
+/// `incomplete` when the finished arguments are not a JSON object.
+fn tool_search_call_item(id: &str, call_id: &str, arguments: &str, status: &str) -> Value {
+    let parsed = serde_json::from_str::<Value>(arguments)
+        .ok()
+        .filter(Value::is_object);
+    let status = match (&parsed, status) {
+        (None, "completed") => "incomplete",
+        _ => status,
+    };
+    json!({"id": id, "type": "tool_search_call", "call_id": call_id, "execution": "client",
+           "arguments": parsed.unwrap_or_else(|| json!({})), "status": status})
 }
 
 /// A custom tool's raw input, unwrapped from `{"input": ...}`.
