@@ -281,12 +281,19 @@ def temporary_module_dtype(
     enabled: bool = True,
     restore_dtype: Optional[torch.dtype] = None,
 ) -> Iterator:
+    """Temporarily cast a module's parameters and buffers to ``dtype``.
+
+    On exit the original tensors, dtypes, values and shared-tensor identity are
+    restored. A cast is not reversed by converting its result back: a lossy cast
+    such as fp32 -> bf16 would leave the rounded values behind. Passing
+    ``restore_dtype`` converts the whole module to that dtype instead.
+    """
     if not enabled:
         yield module
         return
 
-    original_dtypes = (
-        _snapshot_tensor_dtypes(module)
+    tensor_snapshot = (
+        _snapshot_tensor_state(module)
         if restore_dtype is None and isinstance(module, torch.nn.Module)
         else []
     )
@@ -295,18 +302,23 @@ def temporary_module_dtype(
     try:
         yield module
     finally:
-        if original_dtypes:
-            _restore_tensor_dtypes(original_dtypes)
+        if tensor_snapshot:
+            _restore_tensor_state(tensor_snapshot)
         else:
             module.to(dtype=original_dtype)
 
 
-def _snapshot_tensor_dtypes(
+def _snapshot_tensor_state(
     module: torch.nn.Module,
-) -> list[tuple[dict, str, torch.dtype]]:
-    # named_parameters()/named_buffers() skip duplicates; module.to() converts each.
+) -> list[tuple[dict, str, torch.Tensor, torch.Tensor]]:
+    # named_parameters()/named_buffers() skip duplicates; module.to() converts
+    # each registration. Converting a parameter replaces its .data (or the
+    # parameter object), leaving the original data tensor intact; converting a
+    # buffer replaces the dict entry. Holding the original tensor and data
+    # objects restores exact values without a copy, including buffers
+    # registered by several submodules.
     return [
-        (tensors, name, tensor.dtype)
+        (tensors, name, tensor, tensor.data)
         for _, submodule in module.named_modules(remove_duplicate=False)
         for tensors in (submodule._parameters, submodule._buffers)
         for name, tensor in tensors.items()
@@ -314,15 +326,12 @@ def _snapshot_tensor_dtypes(
     ]
 
 
-def _restore_tensor_dtypes(dtypes: list[tuple[dict, str, torch.dtype]]) -> None:
-    for tensors, name, dtype in dtypes:
-        tensor = tensors.get(name)
-        if tensor is None or tensor.dtype == dtype:
-            continue
-        if isinstance(tensor, torch.nn.Parameter):
-            tensor.data = tensor.data.to(dtype)
-        else:
-            tensors[name] = tensor.to(dtype)
+def _restore_tensor_state(
+    snapshot: list[tuple[dict, str, torch.Tensor, torch.Tensor]],
+) -> None:
+    for tensors, name, tensor, original_data in snapshot:
+        tensor.data = original_data
+        tensors[name] = tensor
 
 
 @dataclass
