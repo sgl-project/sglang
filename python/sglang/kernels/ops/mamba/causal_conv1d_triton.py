@@ -17,6 +17,7 @@ from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,16 @@ CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
 @triton.jit(do_not_specialize=["total_tokens", "num_cache_lines"])
+def _gfx1250_conv():
+    if is_gfx1250_supported():
+        try:
+            from sglang.kernels.ops.mamba import causal_conv1d_gfx1250
+        except ImportError:
+            return None
+        return causal_conv1d_gfx1250
+    return None
+
+
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
@@ -1573,6 +1584,30 @@ def causal_conv1d_update(
         and stride_inter_step == stride_inter_win
     )
 
+    gluon = _gfx1250_conv() if dedup_conv_window and not compiling else None
+    if gluon is not None and gluon.supports(
+        x=x,
+        conv_state=conv_state,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+        conv_state_indices=conv_state_indices,
+        num_accept_tokens=num_accept_tokens,
+        window=intermediate_conv_window,
+        window_indices=intermediate_state_indices,
+    ):
+        gluon.launch(
+            x=x,
+            conv_state=conv_state,
+            weight=weight,
+            conv_state_indices=conv_state_indices,
+            window=intermediate_conv_window,
+            window_indices=intermediate_state_indices,
+            out=out,
+            pad_slot_id=pad_slot_id,
+        )
+        return out
+
     # prepare retrieve next token buffer strides if provided
     if retrieve_next_token is not None:
         stride_retrieve_next_token_seq, stride_retrieve_next_token_token = (
@@ -1601,6 +1636,11 @@ def causal_conv1d_update(
         stride_retrieve_parent_token_seq = stride_retrieve_parent_token_token = 0
 
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    block_n, launch_kwargs = 256, {}
+    if dedup_conv_window and is_gfx1250_supported() and not compiling:
+        # At decode batches 256-channel programs leave most of gfx1250 idle. Channels are
+        # independent, so every tile gives the same bits.
+        block_n, launch_kwargs = 128, {"num_warps": 2}
 
     conv_state_storage, window_storage, out_storage = (
         conv_state,
@@ -1669,13 +1709,14 @@ def causal_conv1d_update(
         NP2_STATELEN=np2_statelen,
         NP2_SEQLEN=np2_seqlen,
         USE_PAD_SLOT=pad_slot_id is not None,
-        BLOCK_N=256,
+        BLOCK_N=block_n,
         SAVE_INTERMEDIATE=intermediate_conv_window is not None,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_next_token is not None,
         DEDUP_CONV_WINDOW=dedup_conv_window,
         NP2_WINDOW_COLS=(
             triton.next_power_of_2(seqlen + width - 2) if dedup_conv_window else 1
         ),
+        **launch_kwargs,
         **pdl_kwargs,
     )
     if unsqueeze:
