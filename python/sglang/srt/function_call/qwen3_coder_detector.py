@@ -38,8 +38,13 @@ class Qwen3CoderDetector(BaseFormatDetector):
             r"<function=(.*?)</function>|<function=(.*)$", re.DOTALL
         )
         self.tool_call_parameter_regex = re.compile(
-            r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)",
+            r"<parameter=(.*?)(</parameter>|(?=<parameter=)|(?=</function>)|$)",
             re.DOTALL,
+        )
+        # Constrained decoding only locks the "</parameter" prefix, so a value may close
+        # with "</parameter1>" or a bare "</parameter"; drop once xgrammar#651 is fixed.
+        self.malformed_parameter_end_regex = re.compile(
+            r"</parameter(?!>)[^<>]*>?\s*", re.DOTALL
         )
 
         # Streaming State
@@ -103,6 +108,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
         tag_start = value.rfind("<", max(start, end - max(map(len, tags))))
         if tag_start != -1 and any(t.startswith(value[tag_start:]) for t in tags):
             end = tag_start
+        # Or a drifted one, until the next tag shows whether it ends the value.
+        end = self._drifted_end(value, start, end)
         return end - int(end > start and value[end - 1] == "\n"), 0, False
 
     def has_tool_call(self, text: str) -> bool:
@@ -137,6 +144,22 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     return {}, {}
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
         return {}, {}
+
+    def _drifted_end(self, value: str, start: int, end: int) -> int:
+        """Return where a drifted end marker starts that `value[start:end]` ends with, or `end`."""
+        marker = value.rfind("</parameter", start, end)
+        if marker != -1 and self.malformed_parameter_end_regex.fullmatch(
+            value, marker, end
+        ):
+            return marker
+        return end
+
+    def _clean_param_value(self, raw_value: str, closed: bool) -> str:
+        # Only a value that no real </parameter> closed can end in a drifted
+        # marker; a properly closed value may itself end in e.g. "</parameters>".
+        if not closed:
+            raw_value = raw_value[: self._drifted_end(raw_value, 0, len(raw_value))]
+        return raw_value.removeprefix("\n").removesuffix("\n")
 
     def _get_param_type(self, param_schema: Any) -> str:
         """Infer the parser conversion type from a JSON schema parameter."""
@@ -266,17 +289,16 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     )
                     parsed_params = {}
 
-                    for p_match in self.tool_call_parameter_regex.findall(params_str):
+                    for p_match, p_close in self.tool_call_parameter_regex.findall(
+                        params_str
+                    ):
                         if ">" not in p_match:
                             continue
                         p_idx = p_match.index(">")
                         p_name = p_match[:p_idx]
-                        p_val = p_match[p_idx + 1 :]
-                        # Remove prefixing and trailing \n
-                        if p_val.startswith("\n"):
-                            p_val = p_val[1:]
-                        if p_val.endswith("\n"):
-                            p_val = p_val[:-1]
+                        p_val = self._clean_param_value(
+                            p_match[p_idx + 1 :], closed=bool(p_close)
+                        )
 
                         parsed_params[p_name] = self._convert_param_value(
                             p_val, p_name, param_config, func_name, parameters
@@ -330,6 +352,8 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 end, tag_length, closed = self._parameter_boundary(current_slice)
                 value = current_slice[:end]
                 if closed:
+                    if not tag_length:
+                        value = value[: self._drifted_end(value, 0, end)]
                     value = value.removesuffix("\n")
                 fragment = json.dumps(value, ensure_ascii=False)[1:-1]
                 if fragment or closed:
@@ -426,13 +450,10 @@ class Qwen3CoderDetector(BaseFormatDetector):
                         self.parsed_pos += value_start_idx
                         continue
                     else:
-                        raw_value = current_slice[value_start_idx:end_pos]
-
-                        # Cleanup value
-                        if raw_value.startswith("\n"):
-                            raw_value = raw_value[1:]
-                        if raw_value.endswith("\n"):
-                            raw_value = raw_value[:-1]
+                        raw_value = self._clean_param_value(
+                            current_slice[value_start_idx:end_pos],
+                            closed=end_token_len > 0,
+                        )
 
                         # JSON Construction
                         if not self.json_started:
