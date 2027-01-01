@@ -3103,6 +3103,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     scale_param.data = torch.stack(new_scales).float()
                     scale_param.format_ue8m0 = False
                 self.is_fp4_expert = False
+                # cast_e2m1fn_to_e4m3fn reblocks both experts into 128x128
+                # FP8 tiles, independently of the checkpoint's block size.
+                self.weight_block_size = [128, 128]
+                self.w2_weight_block_size = None
                 logger.warning_once("Dequantized FP4 expert weights to FP8.")
 
             if self.is_fp4_expert:
