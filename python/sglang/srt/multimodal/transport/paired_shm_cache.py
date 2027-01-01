@@ -308,7 +308,15 @@ class _ShmRemover:
         job.on_before_unlink = job.on_done = None
         try:
             if on_before is not None:
-                on_before()
+                try:
+                    on_before()
+                except Exception as exc:
+                    logger.warning(
+                        "SHM pre-unlink callback failed for %s: %s: %s",
+                        job.shm_path,
+                        type(exc).__name__,
+                        str(exc),
+                    )
             on_before = None
             if job.shm_path is not None:
                 try:
@@ -322,12 +330,29 @@ class _ShmRemover:
             # never call mapping.close() under torch.frombuffer views
             on_before = job.tensor = job.mapping = None
             if on_done is not None:
-                on_done()
+                try:
+                    on_done()
+                except Exception as exc:
+                    logger.warning(
+                        "SHM post-unlink callback failed for %s: %s: %s",
+                        job.shm_path,
+                        type(exc).__name__,
+                        str(exc),
+                    )
 
     def _worker_loop(self, q: queue.SimpleQueue) -> None:
         while (item := q.get()) is not None:
-            item.set() if isinstance(item, threading.Event) else self._run_job(item)
-            item = None  # drop job before blocking in q.get()
+            try:
+                item.set() if isinstance(item, threading.Event) else self._run_job(item)
+            except Exception as exc:
+                logger.error(
+                    "Unhandled error in SHM remover %s: %s: %s",
+                    self._name,
+                    type(exc).__name__,
+                    str(exc),
+                )
+            finally:
+                item = None  # drop job before blocking in q.get()
 
     def _ensure_thread(self) -> Optional[queue.SimpleQueue]:
         with self._lock:
@@ -973,11 +998,23 @@ class ShmFeatureSenderCache:
     ) -> None:
         pc = self._preprocess_cache if demote else None
         shm_t, name, nb = e.tensor, e.shm_name, e.nbytes
-        before = (
-            (lambda: pc.demote_feature_tensor(shm_t))
-            if (pc and shm_t is not None)
-            else None
-        )
+        before: Optional[Callable[[], None]] = None
+        if pc is not None and shm_t is not None:
+
+            def before() -> None:
+                try:
+                    pc.demote_feature_tensor(shm_t)
+                except Exception:
+                    try:
+                        if hasattr(pc, "evict_feature_tensor"):
+                            pc.evict_feature_tensor(shm_t)
+                    except Exception as evict_exc:
+                        logger.warning(
+                            "Failed to evict SHM-backed preprocess cache entry after demotion failure: %s: %s",
+                            type(evict_exc).__name__,
+                            str(evict_exc),
+                        )
+                    raise
 
         def on_done() -> None:
             with self._lock:

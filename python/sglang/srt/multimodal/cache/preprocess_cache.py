@@ -288,20 +288,30 @@ class MultimodalPreprocessCache(Generic[K, V]):
                 return False
             swapped, reclaimed = False, 0
             old_bytes = old_tensor.untyped_storage().nbytes()
-            for key in keys:
-                entry = self._entries.get(key)
-                if (
-                    entry is None
-                    or _extract_feature_tensor(entry.value) is not old_tensor
-                ):
-                    continue
-                updated = _replace_feature_tensor_value(entry.value, new_tensor)
-                if updated is entry.value:
-                    continue
-                entry.value = updated
-                self._index_feature_tensor_locked(key, updated)
-                reclaimed += old_bytes
-                swapped = True
+            remaining = set(keys)
+            try:
+                for key in keys:
+                    entry = self._entries.get(key)
+                    if (
+                        entry is None
+                        or _extract_feature_tensor(entry.value) is not old_tensor
+                    ):
+                        remaining.discard(key)
+                        continue
+                    updated = _replace_feature_tensor_value(entry.value, new_tensor)
+                    if updated is entry.value:
+                        continue
+                    entry.value = updated
+                    remaining.discard(key)
+                    self._index_feature_tensor_locked(key, updated)
+                    reclaimed += old_bytes
+                    swapped = True
+            finally:
+                entry = None
+                if remaining:
+                    self._tensor_keys.setdefault(id(old_tensor), set()).update(
+                        remaining
+                    )
             if swapped and reclaimed > 0:
                 self._bytes_since_trim += reclaimed
                 if self._bytes_since_trim >= _TRIM_THRESHOLD_BYTES:
@@ -311,12 +321,44 @@ class MultimodalPreprocessCache(Generic[K, V]):
             _trim_host_heap(blocking=False)
         return swapped
 
+    def evict_feature_tensor(self, tensor: torch.Tensor) -> bool:
+        """drop cached entries still backed by tensor so its storage can be freed"""
+        should_trim = False
+        with self._lock:
+            keys = self._tensor_keys.pop(id(tensor), None)
+            if not keys:
+                return False
+            evicted, reclaimed = False, 0
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is None or _extract_feature_tensor(entry.value) is not tensor:
+                    continue
+                self._entries.pop(key)
+                self.current_size_bytes -= entry.size_bytes
+                self.evictions += 1
+                reclaimed += entry.size_bytes
+                evicted = True
+            entry = None
+            if evicted and reclaimed > 0:
+                self._bytes_since_trim += reclaimed
+                if self._bytes_since_trim >= _TRIM_THRESHOLD_BYTES:
+                    self._bytes_since_trim = 0
+                    should_trim = True
+        if should_trim:
+            _trim_host_heap(blocking=False)
+        return evicted
+
     def demote_feature_tensor(self, shm_tensor: torch.Tensor) -> bool:
         """move a shared-memory feature back to host heap before unlinking its file"""
         with self._lock:
             if id(shm_tensor) not in self._tensor_keys:
                 return False
-        return self.replace_feature_tensor(shm_tensor, shm_tensor.clone())
+        try:
+            cloned = shm_tensor.clone()
+            return self.replace_feature_tensor(shm_tensor, cloned)
+        except Exception:
+            self.evict_feature_tensor(shm_tensor)
+            raise
 
     def get_if_present(
         self,

@@ -1,7 +1,10 @@
 import asyncio
 import base64
+import dataclasses
+import gc
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -545,6 +548,84 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
             ):
                 self.assertTrue(cache.put("b", _Payload(), size_bytes=chunk))
                 self.assertEqual(dead_at_trim, [(False, True)])
+
+    def test_demote_feature_tensor_evicts_entries_on_clone_failure(self):
+        @dataclasses.dataclass(frozen=True)
+        class _Artifact:
+            feature: torch.Tensor
+
+            def cache_size_items(self):
+                return (self.feature,)
+
+        t_shm = torch.arange(64, dtype=torch.float32)
+        t_other = torch.arange(32, dtype=torch.float32)
+        tw = weakref.ref(t_shm)
+        cache = MultimodalPreprocessCache[str, _Artifact](
+            max_size_bytes=4096, admission="all"
+        )
+        self.assertTrue(cache.put("k1", _Artifact(t_shm)))
+        self.assertTrue(cache.put("k2", _Artifact(t_shm)))
+        self.assertTrue(cache.put("other", _Artifact(t_other)))
+        other_bytes = t_other.untyped_storage().nbytes()
+
+        with patch.object(torch.Tensor, "clone", side_effect=MemoryError("host OOM")):
+            with self.assertRaises(MemoryError):
+                cache.demote_feature_tensor(t_shm)
+
+        self.assertNotIn("k1", cache)
+        self.assertNotIn("k2", cache)
+        self.assertIn("other", cache)
+        self.assertEqual(cache.current_size_bytes, other_bytes)
+        self.assertEqual(cache.evictions, 2)
+        self.assertFalse(cache.evict_feature_tensor(t_shm))
+        self.assertEqual(cache.evictions, 2)
+
+        del t_shm
+        gc.collect()
+        self.assertIsNone(tw())
+
+    def test_demote_feature_tensor_partial_replace_failure_evicts_unreplaced(self):
+        @dataclasses.dataclass(frozen=True)
+        class _Artifact:
+            feature: torch.Tensor
+
+            def cache_size_items(self):
+                return (self.feature,)
+
+        t_shm = torch.arange(64, dtype=torch.float32)
+        tw = weakref.ref(t_shm)
+        cache = MultimodalPreprocessCache[str, _Artifact](
+            max_size_bytes=4096, admission="all"
+        )
+        self.assertTrue(cache.put("k1", _Artifact(t_shm)))
+        self.assertTrue(cache.put("k2", _Artifact(t_shm)))
+
+        orig_replace = cache_module._replace_feature_tensor_value
+        calls = 0
+
+        def fail_second(value, new_tensor):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("replace failed")
+            return orig_replace(value, new_tensor)
+
+        with patch.object(
+            cache_module, "_replace_feature_tensor_value", side_effect=fail_second
+        ):
+            with self.assertRaises(RuntimeError):
+                cache.demote_feature_tensor(t_shm)
+
+        self.assertEqual(len(cache), 1)
+        self.assertEqual(cache.evictions, 1)
+        surviving_key = "k1" if "k1" in cache else "k2"
+        surviving = cache.get(surviving_key).feature
+        self.assertIsNot(surviving, t_shm)
+        self.assertTrue(torch.equal(surviving, t_shm))
+
+        del t_shm
+        gc.collect()
+        self.assertIsNone(tw())
 
 
 if __name__ == "__main__":
