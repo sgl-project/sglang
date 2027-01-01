@@ -652,12 +652,44 @@ def test_simulated_manager_rejects_unmodelled_allocation(transport_modules, role
     manager_class = utils.get_kv_class("mooncake", "manager")
     assert issubclass(manager_class, original_manager)
     assert not hasattr(original_manager, "deferred_bootstrap")
-    with pytest.raises(ValueError, match="decode allocation policy 'early'"):
+    with pytest.raises(ValueError, match="does not model decode allocation policy"):
         manager_class(
             None,
             role,
-            SimpleNamespace(disaggregation_decode_allocation_policy="prefill_complete"),
+            SimpleNamespace(disaggregation_decode_allocation_policy="just_in_time"),
         )
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_offline_manager_accepts_prefill_complete(transport_modules, role):
+    utils, *_ = transport_modules
+    disaggregation.install_transport_hooks()
+    manager = utils.get_kv_class("mooncake", "manager")(
+        "args",
+        role,
+        SimpleNamespace(disaggregation_decode_allocation_policy="prefill_complete"),
+    )
+    # The deferred handoff is modelled by the KV plan and the Decode gate.
+    assert manager.kv_args == "args"
+    assert manager.deferred_bootstrap is None
+
+
+@pytest.mark.parametrize(
+    ("policy", "blocking", "message"),
+    [
+        ("early", False, None),
+        ("early", True, None),
+        ("prefill_complete", False, None),
+        ("prefill_complete", True, "BLOCKING PD simulation requires"),
+        ("just_in_time", False, "does not model"),
+    ],
+)
+def test_allocation_policy_support_by_mode(policy, blocking, message):
+    if message is None:
+        disaggregation.check_allocation_policy(policy, blocking=blocking)
+    else:
+        with pytest.raises(ValueError, match=message):
+            disaggregation.check_allocation_policy(policy, blocking=blocking)
 
 
 @pytest.mark.parametrize("method", ["_poll_with_metadata_gate", "_poll_with_staging"])
@@ -697,6 +729,59 @@ def test_transfer_gate_handles_req_list_without_extend(monkeypatch, method):
     clock[0] = 5
     assert getattr(queue, method)() == [polls.Success]
     assert pending == {}
+
+
+# The planned handoff ends 5 s after the decode-pass arrival (created_time 0).
+@pytest.mark.parametrize(
+    ("after_alloc", "allocated_at", "done"),
+    [
+        # early: prefill sends ahead of a late allocation; the plan stands.
+        (False, 4.0, 5.0),
+        # prefill_complete: the handoff starts when Decode allocates.
+        (True, 0.0, 5.0),
+        (True, 2.0, 7.0),
+        (True, 4.0, 9.0),
+    ],
+)
+def test_transfer_gate_shifts_a_deferred_handoff_to_the_allocation(
+    monkeypatch, after_alloc, allocated_at, done
+):
+    polls = SimpleNamespace(Success=1, Transferring=2, Failed=0)
+    module(monkeypatch, "sglang.srt.disaggregation.base.conn", KVPoll=polls)
+    clock = [allocated_at]
+    pending = {}
+    state = disaggregation.StateManager
+    monkeypatch.setattr(state, "get_global_clock", lambda: clock[0])
+    monkeypatch.setattr(state, "get_pending_transfer_completion", pending.get)
+    monkeypatch.setattr(state, "set_pending_transfer_completion", pending.__setitem__)
+    monkeypatch.setattr(
+        state, "clear_pending_transfer_completion", lambda rid: pending.pop(rid, None)
+    )
+
+    class Queue:
+        def _poll_with_metadata_gate(self):
+            return [polls.Success]
+
+        def _poll_with_staging(self):
+            return [polls.Success]
+
+    simulation = {"created_time": 0, "kv_xfer_visible_s": 5}
+    if after_alloc:
+        simulation["kv_xfer_after_alloc"] = True
+    req = SimpleNamespace(
+        rid="r",
+        sampling_params=SimpleNamespace(custom_params={"simulation": simulation}),
+    )
+    disaggregation.C_DecodeTransferQueueHook.hook(Queue)
+    queue = Queue()
+    queue.queue = SimpleNamespace(items=lambda: [SimpleNamespace(req=req)])
+    # The first poll comes right after Decode allocated the request's KV.
+    assert queue._poll_with_metadata_gate() == [polls.Transferring]
+    assert pending == {"r": done}
+    clock[0] = done - 0.01
+    assert queue._poll_with_metadata_gate() == [polls.Transferring]
+    clock[0] = done
+    assert queue._poll_with_metadata_gate() == [polls.Success]
 
 
 @pytest.mark.parametrize("raises", [False, True])
@@ -980,6 +1065,39 @@ def test_disabled_chunking_degrades_to_one_wave():
     assert [(wave.emit, wave.tokens) for wave in waves] == [(0.4, 10240)]
 
 
+@pytest.mark.parametrize("chunked_prefill", [True, False])
+def test_prefill_complete_sends_the_whole_prompt_after_prefill(chunked_prefill):
+    options = resolve_wave_options(
+        {"bootstrap_alpha_s": 0.05, "chunked_prefill": chunked_prefill},
+        chunked_prefill_size=8192,
+        page_size=256,
+        bytes_per_token=1.0,
+        decode_allocation_policy="prefill_complete",
+    )
+    waves = waves_from_chunks(
+        [PrefillChunk(t=0.1, extend_end=16384), PrefillChunk(t=0.4, extend_end=20480)],
+        req_id="r",
+        created_time=0.0,
+        input_length=20480,
+        options=options,
+    )
+    # Nothing leaves before prefill ends, not even a prefix hit sent ahead.
+    assert [(wave.emit, wave.tokens) for wave in waves] == [
+        (pytest.approx(0.45), 20480)
+    ]
+
+
+def test_unknown_allocation_policy_is_rejected():
+    with pytest.raises(ValueError, match="decode allocation policy"):
+        resolve_wave_options(
+            {},
+            chunked_prefill_size=8192,
+            page_size=256,
+            bytes_per_token=1.0,
+            decode_allocation_policy="just_in_time",
+        )
+
+
 LAYOUT = {"page_size": 256, "bytes_per_token": 2.0, "chunked_prefill_size": 256}
 
 
@@ -1016,6 +1134,242 @@ def test_plan_without_a_kv_layout_is_an_error():
         _plan(layouts=[None])
     with pytest.raises(ValueError, match="transfer_queues"):
         _plan(transfer_queues=0)
+
+
+def _two_chunk_stats():
+    # 512 tokens in two 256-token chunks; each chunk's 512 bytes take 0.512 s.
+    return {
+        "r0": {
+            "created_time": 0.0,
+            "input_length": 512,
+            "last_event_time": 1.0,
+            "kv_prefill_chunks": [
+                {"t": 0.5, "extend_end": 256},
+                {"t": 1.0, "extend_end": 512},
+            ],
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("policy", "wave_tokens", "visible"),
+    [
+        # The first chunk's send hides behind the second chunk's compute.
+        ("early", [256, 256], 0.524),
+        # The whole prompt is sent after prefill, so none of it is hidden.
+        ("prefill_complete", [512], 1.024),
+    ],
+)
+def test_prefill_complete_gives_up_the_overlap_with_chunked_prefill(
+    policy, wave_tokens, visible
+):
+    plan = plan_kv_transfers(
+        _two_chunk_stats(),
+        {"r0": (0, 0)},
+        [LAYOUT],
+        {"bandwidth_gbps": 1e-6},
+        rooms={"r0": 0},
+        decode_allocation_policy=policy,
+    )
+    transfer = plan.transfers["r0"]
+    assert transfer.wave_tokens == wave_tokens
+    assert transfer.visible_s == pytest.approx(visible)
+    assert transfer.send_s == pytest.approx(1.024)
+
+
+@pytest.mark.parametrize("policy", ["early", "prefill_complete"])
+def test_prefill_complete_decode_inputs_start_the_handoff_at_allocation(
+    monkeypatch, policy
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator import pd_bench_runner
+
+    config = pd_bench_runner.ConfigManager
+    monkeypatch.setattr(
+        config,
+        "get_kv_transfer_config",
+        lambda: {"bandwidth_gbps": 1e-6, "visible_scale": 0.5},
+    )
+    monkeypatch.setattr(
+        config,
+        "get_accelerator_info",
+        lambda: SimpleNamespace(inter_node_bandwidth_gb=None),
+    )
+    runner = object.__new__(pd_bench_runner.PDDisaggBenchmarkRunner)
+    runner.decode_allocation_policy = policy
+    runner.prefill_stats = _two_chunk_stats()
+    runner.routes = {"r0": (0, 0)}
+    req = GenericRequest(
+        token_ids=[1] * 512,
+        input_length=512,
+        output_length=2,
+        extra_args={"rid": "r0", "bootstrap_room": 0},
+    )
+    assert runner.annotate_kv_transfers(SimpleDataset(reqs=[req]), [LAYOUT]) == 1
+    assert req.custom_params["kv_xfer_visible_s"] == pytest.approx(
+        0.5 * (0.524 if policy == "early" else 1.024)
+    )
+    if policy == "early":
+        assert "kv_xfer_after_alloc" not in req.custom_params
+    else:
+        assert req.custom_params["kv_xfer_after_alloc"] is True
+
+
+@pytest.mark.parametrize(
+    ("decode_args", "message"),
+    [
+        ({"attn_cp_size": 2}, "attention context parallelism"),
+        ({"pp_size": 2}, "decode pipeline parallelism"),
+        ({"decoupled_spec_role": "draft"}, "decoupled speculation"),
+        ({"enable_pd_role_switch": True}, "runtime PD role switching"),
+        ({"language_only": True}, "encoder disaggregation"),
+        ({"enable_hisparse": True}, "HiSparse"),
+        ({"disaggregation_decode_host_receive_threshold": 0.5}, "host KV buffering"),
+        ({"disaggregation_decode_enable_radix_cache": True}, "decode radix cache"),
+        ({"enable_hierarchical_cache": True}, "decode HiCache"),
+    ],
+)
+def test_prefill_complete_rejects_what_sglang_rejects_on_decode(
+    monkeypatch, decode_args, message
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator import pd_bench_runner
+
+    factory = Mock()
+    monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", factory)
+    policy = {"disaggregation_decode_allocation_policy": "prefill_complete"}
+    with pytest.raises(ValueError, match=message):
+        pd_bench_runner.PDDisaggBenchmarkRunner(
+            [SimpleNamespace(**policy)],
+            [SimpleNamespace(**policy, **decode_args)],
+            router=object(),
+        )
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
+def test_simulated_decode_refuses_to_defer_outside_the_pd_runner(monkeypatch, mode):
+    from sglang_simulator.compat import apply_simulator_server_args
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", mode)
+    prefill = {
+        "disaggregation_mode": "prefill",
+        "disaggregation_transfer_backend": "mooncake",
+        "disaggregation_decode_allocation_policy": "prefill_complete",
+    }
+    decode = {**prefill, "disaggregation_mode": "decode"}
+    # Prefill keeps what SGLang validates.
+    apply_simulator_server_args(prefill)
+    assert prefill["disaggregation_decode_allocation_policy"] == "prefill_complete"
+    assert prefill["disaggregation_transfer_backend"] == "mooncake"
+    # Decode on the fake transport would otherwise silently run as `early`.
+    with pytest.raises(ValueError, match="cannot defer KV allocation"):
+        apply_simulator_server_args(decode)
+
+
+@pytest.mark.parametrize("namespace", [False, True])
+def test_pd_runner_launches_deferred_decode_instances_as_early(monkeypatch, namespace):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from msgspec.structs import asdict
+    from sglang_simulator.compat import apply_simulator_server_args
+
+    from benchmark.simulator import pd_bench_runner
+    from sglang.srt.server_args import ServerArgs
+
+    factory = Mock()
+    monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", factory)
+    make = SimpleNamespace if namespace else ServerArgs
+    common = {
+        "model_path": "unused",
+        "disaggregation_transfer_backend": "mooncake",
+        "disaggregation_decode_allocation_policy": "prefill_complete",
+    }
+    prefill = make(disaggregation_mode="prefill", **common)
+    decode = make(disaggregation_mode="decode", **common)
+    runner = pd_bench_runner.PDDisaggBenchmarkRunner(
+        [prefill], [decode], router=object()
+    )
+    assert runner.decode_allocation_policy == "prefill_complete"
+    launched = [call.args[0] for call in factory.call_args_list]
+    assert launched[0] is prefill
+    assert launched[1].disaggregation_decode_allocation_policy == "early"
+    assert launched[1].disaggregation_mode == "decode"
+    # The caller's arguments are left as given.
+    assert decode.disaggregation_decode_allocation_policy == "prefill_complete"
+    if not namespace:
+        # The decode copy passes the simulator's own launch-time check.
+        fields = asdict(launched[1])
+        apply_simulator_server_args(fields)
+        assert fields["disaggregation_transfer_backend"] == "fake"
+
+
+@pytest.mark.parametrize(
+    ("state_types", "rejected"), [([], False), (["dsa"], False), (["mamba"], True)]
+)
+def test_offline_prefill_complete_supports_full_attention_and_dsa_pools(
+    transport_modules, state_types, rejected
+):
+    utils, *_ = transport_modules
+    disaggregation.install_transport_hooks()
+    manager_class = utils.get_kv_class("mooncake", "manager")
+    args = SimpleNamespace(state_types=state_types)
+    server_args = SimpleNamespace(
+        disaggregation_decode_allocation_policy="prefill_complete"
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="full-attention and DSA"):
+            manager_class(args, "prefill", server_args)
+    else:
+        assert manager_class(args, "prefill", server_args).kv_args is args
+
+
+def test_pd_instances_share_one_allocation_policy(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator import pd_bench_runner
+
+    factory = Mock()
+    monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", factory)
+    runner_class = pd_bench_runner.PDDisaggBenchmarkRunner
+
+    def args(policy):
+        return SimpleNamespace(disaggregation_decode_allocation_policy=policy)
+
+    with pytest.raises(ValueError, match="same disaggregation_decode_allocation"):
+        runner_class([args("early")], [args("prefill_complete")], router=object())
+    with pytest.raises(ValueError, match="does not model"):
+        runner_class([args("just_in_time")], [args("just_in_time")], router=object())
+    factory.assert_not_called()
+    runner = runner_class(
+        [args("prefill_complete")], [args("prefill_complete")], router=object()
+    )
+    assert runner.decode_allocation_policy == "prefill_complete"
+    # Arguments without the field keep SGLang's default.
+    default = runner_class([object()], [object()], router=object())
+    assert default.decode_allocation_policy == "early"
+
+
+def test_decode_requests_forward_both_transfer_waits(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    from benchmark.simulator.bench_runner import SGLangBenchmarkRunner
+
+    runner = object.__new__(SGLangBenchmarkRunner)
+    req = GenericRequest(
+        token_ids=[1],
+        input_length=1,
+        output_length=1,
+        custom_params={
+            "created_time": 2.0,
+            "kv_xfer_visible_s": 0.5,
+            "kv_xfer_after_alloc": True,
+        },
+    )
+    [(_, params)] = list(runner.get_request(SimpleDataset(reqs=[req])))
+    assert params == {
+        "total_request": 1,
+        "created_time": 2.0,
+        "kv_xfer_visible_s": 0.5,
+        "kv_xfer_after_alloc": True,
+    }
 
 
 # With four queues, rooms 0 and 1 land on queues 3 and 1; rooms 1 and 3 share queue 1.

@@ -1,9 +1,11 @@
 """Turn Prefill EXTEND chunks into KV transfer waves and schedule them.
 
-Every chunk that finishes after the Decode bootstrap becomes one page-aligned
-wave, as ``send_kv_chunk`` sends it. Waves of one request are serial; waves of
-different requests share ``max_inflight_waves`` FIFO slots on their transfer
-queue, and queues share the bandwidth of the nodes they send from and to.
+Under the ``early`` decode allocation policy, every chunk that finishes after
+the Decode bootstrap becomes one page-aligned wave, as ``send_kv_chunk`` sends
+it. Under ``prefill_complete``, the whole prompt is one wave sent after prefill
+ends. Waves of one request are serial; waves of different requests share
+``max_inflight_waves`` FIFO slots on their transfer queue, and queues share the
+bandwidth of the nodes they send from and to.
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ DEFAULT_MAX_INFLIGHT_WAVES = 1
 # SGLANG_DISAGGREGATION_QUEUE_SIZE: each prefill rank shards its sends over this
 # many queues by bootstrap room, so one decode instance can use every queue.
 DEFAULT_TRANSFER_QUEUES = 4
+# Values of --disaggregation-decode-allocation-policy the OFFLINE model supports.
+DECODE_ALLOCATION_POLICIES = ("early", "prefill_complete")
 _UINT64_MASK = (1 << 64) - 1
 
 
@@ -39,6 +43,7 @@ class WaveOptions:
     page_size: int
     bytes_per_token: float
     bootstrap_alpha_s: float = 0.0
+    decode_allocation_policy: str = "early"
 
 
 def resolve_wave_options(
@@ -47,17 +52,24 @@ def resolve_wave_options(
     chunked_prefill_size: Optional[int],
     page_size: int,
     bytes_per_token: float,
+    decode_allocation_policy: str = "early",
 ) -> WaveOptions:
     serving_chunks = chunked_prefill_size is not None and chunked_prefill_size > 0
     bootstrap_alpha_s = float(kv_transfer_config.get("bootstrap_alpha_s", 0.0))
     if not math.isfinite(bootstrap_alpha_s) or bootstrap_alpha_s < 0:
         raise ValueError("bootstrap_alpha_s must be finite and non-negative")
+    if decode_allocation_policy not in DECODE_ALLOCATION_POLICIES:
+        raise ValueError(
+            "PD simulation does not model decode allocation policy "
+            f"{decode_allocation_policy!r}; expected one of {DECODE_ALLOCATION_POLICIES}"
+        )
     return WaveOptions(
         enabled=serving_chunks
         and bool(kv_transfer_config.get("chunked_prefill", True)),
         page_size=max(int(page_size), 1),
         bytes_per_token=float(bytes_per_token),
         bootstrap_alpha_s=bootstrap_alpha_s,
+        decode_allocation_policy=decode_allocation_policy,
     )
 
 
@@ -135,6 +147,12 @@ def waves_from_chunks(
         pages = -(-(end - start) // page_size)
         nbytes = round(pages * page_size * options.bytes_per_token)
         return Wave(req_id, index, emit, end - start, nbytes)
+
+    if options.decode_allocation_policy == "prefill_complete":
+        # Prefill signals readiness after its final chunk; Decode then allocates
+        # and returns destinations, so the whole prompt leaves in one send after
+        # that handshake, with no overlap between chunked prefill and transfer.
+        return [wave(0, chunks[-1].t + options.bootstrap_alpha_s, 0, input_length)]
 
     # Chunks done before the Decode bootstrap are merged into the next send; a
     # prefill that finishes first sends everything once the bootstrap is done.
@@ -315,12 +333,15 @@ def plan_kv_transfers(
     *,
     rooms: Mapping[str, int],
     accelerator_bandwidth: Optional[float] = None,
+    decode_allocation_policy: str = "early",
 ) -> KVTransferPlan:
     """Schedule the KV waves of every routed request after the Prefill pass.
 
     A request uses queue ``room_transfer_queue(rooms[req_id], transfer_queues)``
     of its prefill instance. Queues share node bandwidth across decode instances,
-    so no single instance can compute its own transfers.
+    so no single instance can compute its own transfers. The plan assumes Decode
+    allocates as soon as it can be asked to: at the bootstrap under ``early``,
+    and at the end of prefill under ``prefill_complete``.
     """
     transfer_queues = int(config.get("transfer_queues", DEFAULT_TRANSFER_QUEUES))
     if transfer_queues < 1:
@@ -344,7 +365,9 @@ def plan_kv_transfers(
                     f"Prefill instance {p_index} reported no KV cache layout, "
                     f"so KV transfers cannot be sized: {layout!r}"
                 )
-            options[p_index] = resolve_wave_options(config, **layout)
+            options[p_index] = resolve_wave_options(
+                config, **layout, decode_allocation_policy=decode_allocation_policy
+            )
         waves = waves_from_chunks(
             [PrefillChunk(**chunk) for chunk in stat["kv_prefill_chunks"]],
             req_id=req_id,

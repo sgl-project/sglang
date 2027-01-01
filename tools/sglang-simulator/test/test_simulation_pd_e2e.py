@@ -3,7 +3,9 @@
 Runs prefill and decode instances on the bundled model config and checks that
 every request survives both passes, that its chunked prefill becomes one KV wave
 per chunk with a Prefill prefix hit sent ahead of them, and that the decode pass
-starts at the end of its own prefill rather than at the request's arrival.
+starts at the end of its own prefill rather than at the request's arrival. Under
+the prefill_complete allocation policy, each prompt is instead one KV wave sent
+after its prefill.
 """
 
 import json
@@ -76,10 +78,11 @@ def sim_config(tmp_path_factory):
     return config_path
 
 
-def _server_args(mode: str, index: int):
+def _server_args(mode: str, index: int, allocation_policy: str = "early"):
     from sglang.srt.server_args import ServerArgs
 
     return ServerArgs(
+        disaggregation_decode_allocation_policy=allocation_policy,
         model_path=str(ASSETS / "qwen3-8b"),
         load_format="dummy",
         tp_size=2,
@@ -246,6 +249,45 @@ def test_pd_disagg_runs_every_instance(
             # Prefill takes simulated time, so every request must enter the
             # decode pass strictly later than it arrived. Equality would mean
             # the pairing silently fell back to the arrival time.
+            assert decode[rid]["created_time"] > arrival
+    finally:
+        runner.shutdown()
+
+
+def test_pd_prefill_complete_sends_each_prompt_once_after_prefill(sim_config, tmp_path):
+    from benchmark.simulator.pd_bench_runner import (
+        PDDisaggBenchmarkRunner,
+        RecordedPDRouter,
+    )
+
+    policy = "prefill_complete"
+    runner = PDDisaggBenchmarkRunner(
+        [_server_args("prefill", 0, policy)],
+        [_server_args("decode", 0, policy)],
+        output_dir=str(tmp_path / "out"),
+        router=RecordedPDRouter({"pd-0": (0, 0), "pd-1": (0, 0)}),
+    )
+    try:
+        dataset = _dataset(2, output_length=2)
+        arrivals = [req.custom_params["created_time"] for req in dataset]
+
+        metrics = runner.benchmark(
+            BenchmarkConfig(ignore_request_timestamp=False), dataset
+        )
+
+        assert metrics["completed"] == metrics["paired_requests"] == 2
+        decode = {stat["rid"]: stat for stat in runner.get_decode_request_stats()}
+        combined = {stat["rid"]: stat for stat in runner.get_request_stats()}
+        for index, arrival in enumerate(arrivals):
+            rid = f"pd-{index}"
+            # The prefix hit and every chunk leave together after prefill ends.
+            assert combined[rid]["kv_xfer_wave_tokens"] == [INPUT_LENGTH]
+            # So no part of the send hides behind prefill compute.
+            visible = combined[rid]["kv_xfer_visible_s"]
+            assert visible >= combined[rid]["kv_xfer_send_s"] - 1e-9
+            assert decode[rid]["queue_end"] - decode[rid]["created_time"] >= (
+                visible - 1e-9
+            )
             assert decode[rid]["created_time"] > arrival
     finally:
         runner.shutdown()
