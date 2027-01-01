@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_device, get_parallel
@@ -67,11 +68,7 @@ class TestPostForwardDropsTboSplit(CustomTestCase):
             _original_num_tokens=None,
             tbo_children=[object(), object()],
         )
-        logits = SimpleNamespace(
-            next_token_logits=torch.zeros(2, 4),
-            hidden_states=None,
-            last_hidden_states=None,
-        )
+        logits = LogitsProcessorOutput(next_token_logits=torch.zeros(2, 4))
         ForwardBatch.post_forward_mlp_sync_batch(batch, logits)
         self.assertIsNone(batch.tbo_children)
 
