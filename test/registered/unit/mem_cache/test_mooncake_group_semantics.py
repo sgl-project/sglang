@@ -521,7 +521,7 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         call's sessions open."""
         store, fake_store = _make_store()
         never = threading.Event()
-        opened = []
+        begun, opened = [], []
 
         def exist(keys):
             if keys[0] == "0":
@@ -529,6 +529,7 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             return [int(int(key) % 3 == 0) for key in keys]
 
         def start(keys):
+            begun.extend(keys)
             if keys[0] == "0":
                 raise RuntimeError("Injected session failure")
             never.wait(0.2)
@@ -542,7 +543,45 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "Injected session failure"):
             store.start_get_sessions(keys)
-        self.assertCountEqual(opened, keys[256:])
+        self.assertCountEqual(opened, [key for key in begun if int(key) >= 256])
+
+    def test_split_metadata_calls_wait_for_a_hung_master_once(self):
+        """Every call to a hung master ends in its own RPC timeout. Sending the
+        rest after the first timeout would block the scheduler thread for one
+        timeout per round of parallel calls instead of one in total."""
+        store, fake_store = _make_store()
+        never, calls = threading.Event(), []
+
+        def time_out(keys):
+            calls.append(len(keys))
+            never.wait(0.2)
+            return [-901] * len(keys)
+
+        fake_store.batch_is_exist = time_out
+        result = store._batch_exist([str(i) for i in range(16 * 1024)])
+        self.assertLessEqual(len(calls), 4)
+        self.assertEqual(len(result), 16 * 1024)
+        self.assertLess(max(result), 0)
+
+    def test_split_metadata_calls_do_not_queue_behind_another_thread(self):
+        """A load thread opening many sessions can hold every helper thread. The
+        scheduler thread's lookup must go on without them."""
+        store, fake_store = _make_store()
+        from sglang.srt.mem_cache.storage.mooncake_store import mooncake_store
+
+        fake_store.batch_is_exist = lambda keys: [1] * len(keys)
+        release = threading.Event()
+        busy = [
+            mooncake_store.METADATA_EXECUTOR.submit(release.wait, 10)
+            for _ in range(mooncake_store.METADATA_HELPERS)
+        ]
+        try:
+            self.assertEqual(
+                store._batch_exist([str(i) for i in range(3000)]), [1] * 3000
+            )
+            self.assertFalse(any(future.done() for future in busy))
+        finally:
+            release.set()
 
     def test_default_local_buffer_size_is_preserved(self):
         _, fake_store = _make_store()

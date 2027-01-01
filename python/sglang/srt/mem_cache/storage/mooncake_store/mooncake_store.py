@@ -47,8 +47,11 @@ DEFAULT_TENANT_ID = "default"
 # per key, so shorter ones would spend their time on the call itself.
 EXIST_KEYS_PER_CALL = 1024
 SESSION_KEYS_PER_CALL = 256
-METADATA_EXECUTOR = ThreadPoolExecutor(4, thread_name_prefix="mooncake-metadata")
-# This thread's request context, for a call that finishes on other threads.
+METADATA_HELPERS = 3
+METADATA_EXECUTOR = ThreadPoolExecutor(
+    METADATA_HELPERS, thread_name_prefix="mooncake-metadata"
+)
+# This thread's request context, for the helper threads of a split call.
 _REQUEST_CONTEXT: ContextVar[Optional[dict]] = ContextVar(
     "mooncake_request_context", default=None
 )
@@ -2422,27 +2425,50 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def _split_metadata_call(
         self, call, key_strs: List[str], keys_per_call: int
     ) -> List[int]:
-        """``call(key_strs)`` as parallel calls of ``keys_per_call`` keys: the master
-        serves a call on one thread."""
+        """``call(key_strs)`` as calls of ``keys_per_call`` keys, made by this thread
+        and by idle helper threads: the master serves a call on one thread."""
         if len(key_strs) <= keys_per_call:
             return list(call(key_strs))
         context = _REQUEST_CONTEXT.get()
-
-        def call_in_context(keys: List[str]) -> List[int]:
-            if context is None:
-                return call(keys)
-            with self.request_context(**context):
-                return call(keys)
-
-        futures = [
-            METADATA_EXECUTOR.submit(
-                call_in_context, key_strs[start : start + keys_per_call]
-            )
+        calls = [
+            key_strs[start : start + keys_per_call]
             for start in range(0, len(key_strs), keys_per_call)
         ]
-        # No call may outlive this one: a caller closes the sessions it opened.
-        wait(futures)
-        return [result for future in futures for result in future.result()]
+        results = [[-1] * len(keys) for keys in calls]
+        pending = iter(range(len(calls)))
+
+        def make_calls() -> None:
+            try:
+                for index in pending:
+                    results[index] = call(calls[index])
+                    if max(results[index], default=-1) < 0:
+                        break
+            finally:
+                # After a call that failed as a whole the rest stays failed: each
+                # further call could wait for its own RPC timeout.
+                for _ in pending:
+                    pass
+
+        def help_in_context() -> None:
+            with (
+                self.request_context(**context) if context else contextlib.nullcontext()
+            ):
+                make_calls()
+
+        helpers = [
+            METADATA_EXECUTOR.submit(help_in_context)
+            for _ in range(min(METADATA_HELPERS, len(calls) - 1))
+        ]
+        try:
+            make_calls()
+        finally:
+            # No call may outlive this one: a caller closes the sessions it opened.
+            # A helper that is still queued has nothing left to do.
+            helpers = [helper for helper in helpers if not helper.cancel()]
+            wait(helpers)
+        for helper in helpers:
+            helper.result()
+        return [result for call_results in results for result in call_results]
 
     def _batch_exist_pool_pages(
         self, keys: List[str], prepared: list, kv_pages: int, probe: bool

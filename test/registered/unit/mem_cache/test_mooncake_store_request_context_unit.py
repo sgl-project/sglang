@@ -176,8 +176,10 @@ class TestMooncakeStoreReadPathWrapping(unittest.TestCase):
             contexts, "request_id", context["request_id"]
         )
         seen = []
+        on_three_threads = threading.Barrier(3, timeout=10)
 
         def batch_is_exist(keys):
+            on_three_threads.wait()
             seen.append(getattr(contexts, "request_id", None))
             return [1] * len(keys)
 
