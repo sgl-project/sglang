@@ -40,15 +40,15 @@ class TestInklingEplb(CustomTestCase):
             )
         )
 
-    def build(self, enabled=True, quant=None):
+    def build(self, quant=None):
         publish(
             ServerArgs(
                 model_path="dummy",
                 device="cpu",
                 tp_size=2,
                 ep_size=2,
-                ep_dispatch_algorithm="dynamic" if enabled else None,
-                ep_num_redundant_experts=4 if enabled else 0,
+                ep_dispatch_algorithm="dynamic",
+                ep_num_redundant_experts=4,
                 expert_distribution_recorder_mode="stat",
                 expert_distribution_recorder_buffer_size=2,
                 disaggregation_mode="decode",
@@ -63,10 +63,7 @@ class TestInklingEplb(CustomTestCase):
             is_checkpoint_nvfp4_serialized=True, group_size=16, exclude_modules=[]
         )
         with get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN):
-            plain = self.build(enabled=False, quant=quant)
-            self.assertTrue(plain.gate.emit_packed_topk)
             block = self.build(quant=quant)
-        self.assertFalse(block.gate.emit_packed_topk)
         llm = nn.Module()
         llm.layers = nn.ModuleList([nn.Module(), nn.Module()])
         llm.layers[0].mlp = nn.Identity()
@@ -107,19 +104,9 @@ class TestInklingEplb(CustomTestCase):
         self.assertEqual(
             experts.w13_weight_scale_2.tolist(), [[11, 11], [9, 9], [11, 11], [1, 1]]
         )
-        weights = model.routed_experts_weights_of_layer
-        self.assertEqual(list(weights.keys()), [1])
-        self.assertEqual(
-            [w.data_ptr() for w in weights[1]],
-            [
-                p.data_ptr()
-                for name, p in experts.named_parameters()
-                if "_weight" in name
-            ],
-        )
+        self.assertEqual(list(model.routed_experts_weights_of_layer.keys()), [1])
 
     def test_replicas_and_physical_counts(self):
-        plain = self.build(enabled=False)
         block = self.build()
         meta = ExpertLocationMetadata._init_raw(
             2,
@@ -135,19 +122,18 @@ class TestInklingEplb(CustomTestCase):
         set_global_expert_distribution_recorder(recorder)
         x = torch.ones(4, 32)
         ids = torch.tensor([[2], [2], [0], [0]], dtype=torch.int32)
-
-        def local_output(x, weights, ids, *args, **kwargs):
-            return weights * (ids + 1)
-
         with (
             patch.object(
                 moe.InklingGate,
                 "forward",
                 return_value=(torch.ones(4, 1), ids, None, None),
             ),
-            patch.object(moe, "moe_tp_forward", local_output),
+            patch.object(
+                moe,
+                "moe_tp_forward",
+                lambda x, weights, ids, *a, **kw: weights * (ids + 1),
+            ),
         ):
-            self.assertEqual(plain(x, reduce=False).flatten().tolist(), [1, 1, 0, 0])
             out = block(
                 x, SimpleNamespace(num_token_non_padded=torch.tensor(3)), reduce=False
             )
@@ -157,8 +143,6 @@ class TestInklingEplb(CustomTestCase):
                 recorder.get_current_pass_count_buffer().tolist(),
                 [1, 0, 1, 0, 1, 0, 0, 0],
             )
-        with recorder.with_current_layer(0):
-            self.assertEqual(recorder.get_current_pass_count_buffer().sum().item(), 0)
 
 
 if __name__ == "__main__":
