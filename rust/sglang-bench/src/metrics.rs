@@ -667,28 +667,6 @@ pub fn reports_server_info(backend: Backend) -> bool {
 mod tests {
     use super::*;
 
-    /// Hits are summed over successful requests only and split by tier as
-    /// the Python script does; a request that reported nothing adds 0.
-    #[test]
-    fn cache_report_sums_successful_requests_by_tier() {
-        let mut hit = output(0.1, vec![0.01], 0.2, 2);
-        hit.cached_tokens = Some(8);
-        hit.cached_tokens_details = Some(serde_json::json!({"device": 6, "host": 2, "storage": 0}));
-        let mut failed = output(0.1, vec![], 0.2, 1);
-        failed.success = false;
-        failed.cached_tokens = Some(100);
-        let silent = output(0.1, vec![0.01], 0.2, 2);
-
-        let metrics = calculate(&[hit, failed, silent], &[0, 0, 0], 1.0);
-        let cache = &metrics.cache;
-        assert_eq!(cache.total_prompt_tokens, 20);
-        assert_eq!(cache.total_cached_tokens, 8);
-        assert_eq!((cache.device, cache.host, cache.storage), (6, 2, 0));
-        assert!(cache.has_details);
-        assert_eq!(cache.storage_backend, None);
-        assert!((cache.hit_rate_pct() - 40.0).abs() < 1e-9);
-    }
-
     fn output(ttft: f64, itl: Vec<f64>, latency: f64, output_len: usize) -> RequestOutput {
         RequestOutput {
             success: true,

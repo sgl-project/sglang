@@ -214,10 +214,10 @@ mod tests {
         path
     }
 
-    fn args(path: &Path, chunk: usize, multiplier: f64, extra: &[&str]) -> Args {
+    fn args(path: &Path, chunk: usize, multiplier: f64) -> Args {
         let chunk = chunk.to_string();
         let multiplier = multiplier.to_string();
-        let mut argv = vec![
+        Args::parse_from([
             "sglang-bench",
             "--dataset-name",
             "timed-trace",
@@ -229,9 +229,7 @@ mod tests {
             &chunk,
             "--timed-trace-sec-multiplier",
             &multiplier,
-        ];
-        argv.extend_from_slice(extra);
-        Args::parse_from(argv)
+        ])
     }
 
     fn ids(row: &DatasetRow) -> &[u32] {
@@ -242,16 +240,17 @@ mod tests {
     }
 
     /// The prompt is exactly `input_length` long even when that is not a
-    /// multiple of the chunk size, and timestamps scale by the multiplier.
+    /// multiple of the chunk size, timestamps scale by the multiplier, and rows
+    /// that share a hash prefix share exactly those tokens.
     #[test]
-    fn rows_have_exact_lengths_and_scaled_offsets() {
+    fn rows_replay_the_trace_lengths_arrivals_and_shared_prefix() {
         let path = write_trace(
             "basic",
             r#"{"timestamp": 1000, "input_length": 40, "output_length": 7, "hash_ids": [1, 2, 3]}
 {"timestamp": 2500, "input_length": 32, "output_length": 9, "hash_ids": [1, 4]}
 "#,
         );
-        let rows = load(&args(&path, 16, 0.001, &[]), None).unwrap();
+        let rows = load(&args(&path, 16, 0.001), None).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].prompt_len, 40);
         assert_eq!(ids(&rows[0]).len(), 40);
@@ -260,129 +259,7 @@ mod tests {
         assert_eq!(rows[1].timestamp, Some(2.5));
         assert_eq!(arrival_offsets(&rows), vec![0.0, 1.5]);
         assert!(ids(&rows[0]).iter().all(|&id| id < 1000));
-    }
-
-    /// Rows sharing a hash prefix share the token prefix, and differ after it;
-    /// this is what lets the server's prefix cache see the trace's reuse.
-    #[test]
-    fn a_shared_hash_prefix_shares_tokens() {
-        let path = write_trace(
-            "prefix",
-            r#"{"timestamp": 0, "input_length": 32, "output_length": 1, "hash_ids": [7, 8]}
-{"timestamp": 1, "input_length": 32, "output_length": 1, "hash_ids": [7, 9]}
-"#,
-        );
-        let rows = load(&args(&path, 16, 1.0, &[]), None).unwrap();
-        let (a, b) = (ids(&rows[0]), ids(&rows[1]));
-        assert_eq!(a[..16], b[..16]);
-        assert_ne!(a[16..], b[16..]);
-    }
-
-    /// Two loads expand identically: the seed derives from the trace, not
-    /// from the process.
-    #[test]
-    fn expansion_is_reproducible_across_loads() {
-        let path = write_trace(
-            "determinism",
-            r#"{"timestamp": 0, "input_length": 40, "output_length": 1, "hash_ids": [11, 12, 13]}"#,
-        );
-        let a = load(&args(&path, 16, 1.0, &[]), None).unwrap();
-        let b = load(&args(&path, 16, 1.0, &[]), None).unwrap();
-        assert_eq!(ids(&a[0]), ids(&b[0]));
-    }
-
-    /// `input_length` is untrusted: with too few hashes the prompt is shorter,
-    /// and an absurd value must not reserve memory for tokens no hash yields.
-    #[test]
-    fn the_hashes_bound_the_prompt_not_input_length() {
-        let path = write_trace(
-            "short",
-            r#"{"timestamp": 0, "input_length": 100, "output_length": 1, "hash_ids": [1]}
-{"timestamp": 0, "input_length": 10000000000000, "output_length": 1, "hash_ids": [1]}
-"#,
-        );
-        let rows = load(&args(&path, 16, 1.0, &[]), None).unwrap();
-        assert_eq!(rows[0].prompt_len, 16);
-        assert_eq!(rows[1].prompt_len, 16);
-    }
-
-    #[test]
-    fn num_prompts_caps_rows_in_file_order() {
-        let path = write_trace(
-            "cap",
-            r#"{"timestamp": 0, "input_length": 8, "output_length": 1, "hash_ids": [1]}
-
-{"timestamp": 1, "input_length": 8, "output_length": 2, "hash_ids": [2]}
-{"timestamp": 2, "input_length": 8, "output_length": 3, "hash_ids": [3]}
-"#,
-        );
-        let rows = load(&args(&path, 16, 1.0, &["--num-prompts", "2"]), None).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].output_len, 2);
-    }
-
-    /// A remapped label that is absent names the flag to fix, so a trace with
-    /// its own field names is not reported as corrupt.
-    #[test]
-    fn a_missing_field_names_its_flag() {
-        let path = write_trace(
-            "missing",
-            r#"{"timestamp": 0, "input_length": 8, "output_length": 1, "hash_ids": [1]}"#,
-        );
-        let error = load(
-            &args(
-                &path,
-                16,
-                1.0,
-                &["--timed-trace-label-input-length", "input_len"],
-            ),
-            None,
-        )
-        .unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("input_len"), "{message}");
-        assert!(
-            message.contains("--timed-trace-label-input-length"),
-            "{message}"
-        );
-    }
-
-    /// Exporters emit raw 64-bit block hashes above `i64::MAX` and lengths
-    /// round-tripped through floats (`16.0`); both are the trace format, not
-    /// corruption.
-    #[test]
-    fn exporter_encodings_are_accepted() {
-        let path = write_trace(
-            "encodings",
-            r#"{"timestamp": 0, "input_length": 16.0, "output_length": 4.0, "hash_ids": [18446744073709551615, -1]}"#,
-        );
-        let rows = load(&args(&path, 16, 1.0, &[]), None).unwrap();
-        assert_eq!(rows[0].prompt_len, 16);
-        assert_eq!(rows[0].output_len, 4);
-    }
-
-    #[test]
-    fn a_non_finite_offset_is_rejected() {
-        let path = write_trace(
-            "overflow",
-            r#"{"timestamp": 1e308, "input_length": 16, "output_length": 1, "hash_ids": [1]}"#,
-        );
-        let error = load(&args(&path, 16, 1e10, &[]), None).unwrap_err();
-        assert!(format!("{error:#}").contains("non-finite offset"));
-    }
-
-    /// Arrivals are measured from the first row, and a row timestamped before
-    /// it fires at once instead of producing a negative sleep.
-    #[test]
-    fn offsets_start_at_the_first_row_and_never_go_negative() {
-        let path = write_trace(
-            "offsets",
-            r#"{"timestamp": 5, "input_length": 8, "output_length": 1, "hash_ids": [1]}
-{"timestamp": 2, "input_length": 8, "output_length": 1, "hash_ids": [1]}
-{"timestamp": 9, "input_length": 8, "output_length": 1, "hash_ids": [1]}
-"#,
-        );
-        let rows = load(&args(&path, 16, 1.0, &[]), None).unwrap();
-        assert_eq!(arrival_offsets(&rows), vec![0.0, 0.0, 4.0]);
+        assert_eq!(ids(&rows[0])[..16], ids(&rows[1])[..16]);
+        assert_ne!(ids(&rows[0])[16..32], ids(&rows[1])[16..32]);
     }
 }

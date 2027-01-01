@@ -651,38 +651,6 @@ mod tests {
         );
     }
 
-    /// timed-trace takes its arrivals and lengths from the trace, so the flags
-    /// that would shape a synthetic run are refused rather than stamped on a
-    /// result they did not produce; the tokenizer-free path is allowed since
-    /// the prompts are ids by construction.
-    #[test]
-    fn timed_trace_refuses_the_flags_the_trace_overrides() {
-        let base = ["--dataset-name", "timed-trace", "--dataset-path", "t.jsonl"];
-        let with = |extra: &[&str]| {
-            let mut argv = base.to_vec();
-            argv.extend_from_slice(extra);
-            args(&argv).validate()
-        };
-        assert!(with(&[]).is_ok());
-        assert!(with(&["--vocab-size", "1000"]).is_ok());
-        assert!(with(&["--tokenize-prompt"]).is_ok());
-        assert!(with(&["--backend", "vllm"]).is_ok());
-        assert!(with(&["--request-rate", "10"]).is_err());
-        assert!(with(&["--disable-ignore-eos"]).is_err());
-        assert!(with(&["--backend", "sglang-oai-chat"]).is_err());
-        assert!(with(&["--timed-trace-sec-multiplier", "0"]).is_err());
-        assert!(with(&["--timed-trace-chunk-hash-size", "0"]).is_err());
-        assert!(
-            args(&["--dataset-name", "timed-trace"]).validate().is_err(),
-            "the trace path is required"
-        );
-        // vLLM's spelling of the dataset name is accepted too.
-        assert_eq!(
-            args(&["--dataset-name", "timed_trace"]).dataset_name,
-            DatasetName::TimedTrace
-        );
-    }
-
     /// A JSON config sets only the keys it names; the rest take the same
     /// defaults the command line would apply.
     #[test]

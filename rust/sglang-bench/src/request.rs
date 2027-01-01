@@ -810,9 +810,6 @@ mod tests {
         assert_eq!(output.generated_text, "think!");
     }
 
-    /// An empty body and a 200 that generated nothing are both failures: the
-    /// first has no latency to report, the second no TTFT, and counting either
-    /// as a success would pull every percentile toward zero.
     /// The native route reports hits in `meta_info`, the OpenAI routes under
     /// `sglext`; a server that reports neither leaves `None`, not a zero that
     /// would read as a miss.
@@ -850,6 +847,9 @@ mod tests {
         assert_eq!(silent.cached_tokens_details, None);
     }
 
+    /// An empty body and a 200 that generated nothing are both failures: the
+    /// first has no latency to report, the second no TTFT, and counting either
+    /// as a success would pull every percentile toward zero.
     #[test]
     fn a_response_without_tokens_is_a_failure() {
         let empty = feed_all(Api::SglangGenerate, &[]);
