@@ -1204,6 +1204,7 @@ class AnthropicServing:
             "max_tokens": anthropic_request.max_tokens,
             "stream": anthropic_request.stream or False,
             "cache_salt": anthropic_request.cache_salt,
+            "priority": anthropic_request.priority,
             **anthropic_request.pd_routing_kwargs(),
         }
 

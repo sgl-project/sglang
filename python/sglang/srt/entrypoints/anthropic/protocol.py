@@ -462,6 +462,7 @@ class AnthropicMessagesRequest(PDRoutingFields):
     top_k: Optional[int] = None
     top_p: Optional[float] = None
     cache_salt: Optional[str] = None
+    priority: Optional[int] = None
     # Claude 4.7 fields. The Anthropic SDK / Claude Code attach these even
     # when targeting non-Anthropic backends, so the schema must accept them.
     output_config: Optional[AnthropicOutputConfig] = None
