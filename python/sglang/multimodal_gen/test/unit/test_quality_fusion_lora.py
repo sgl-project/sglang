@@ -25,6 +25,7 @@ from sglang.kernels.ops.diffusion import (
     MINIMAX_H3_NORM_MODULATE,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
+    QWEN_SM90_QUACK_FUSIONS,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
     VIDU_S3_FUSED_OPS,
@@ -49,6 +50,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenImageCrossAttention,
+    QwenImageGELU,
 )
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import _WanGELUMLP
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
@@ -117,10 +119,21 @@ def _minimax_h3_swiglu_mlp():
     return site, ("fc1",), lambda site, x: site(x.reshape(-1, DIM)).view_as(x)
 
 
+def _qwen_sm90_quack_gelu():
+    site = QwenImageGELU(DIM, 4 * DIM, quant_config=None, prefix="")
+    return site, ("proj",), lambda site, x: site(x)
+
+
 # a site builder returns (site, names of its LoRA-wrappable linears, call)
 _LORA_SITES = [
     pytest.param(
         FUSED_LINEAR_GELU, _wan_gelu_mlp, id="linear_gelu", marks=requires_cuda
+    ),
+    pytest.param(
+        QWEN_SM90_QUACK_FUSIONS,
+        _qwen_sm90_quack_gelu,
+        id="qwen_sm90_quack_fusions",
+        marks=requires_cuda,
     ),
     pytest.param(
         FUSED_LINEAR_SWIGLU,
