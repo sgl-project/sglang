@@ -36,39 +36,17 @@ class TestTp4PeerPartial(unittest.TestCase):
                 layer.reduce_results = False
                 self.assertFalse(tpp.defers_reduce(layer, allow_tp4=True))
 
-    def test_retired_buffers_retained_when_captured_in_graph(self):
+    def test_capture_pins_buffers_and_larger_shapes_fall_back(self):
         state = tpp.Tp4PeerPartials()
-        state.inited = True
-        state.rank = 0
-        state.group = object()
-        state.cpu_group = object()
-        state.semaphores = (torch.zeros(32, dtype=torch.int32),) * 4
-        p_small = (torch.zeros(64, dtype=torch.bfloat16),) * 4
-        r_small = (torch.zeros(64, dtype=torch.bfloat16),) * 4
-        state.buffers[torch.bfloat16] = [p_small, r_small, 64, False]
-
+        partials = tuple(torch.empty(64, dtype=torch.bfloat16) for _ in range(4))
+        state.buffers[torch.bfloat16] = [partials, partials, 64, False]
         with patch("torch.cuda.is_current_stream_capturing", return_value=True):
-            self.assertIsNotNone(state.next_buffers(32, torch.bfloat16))
-            self.assertIsNone(state.next_buffers(128, torch.bfloat16))
-
-        p_big = torch.zeros(128, dtype=torch.bfloat16)
-        r_big = torch.zeros(128, dtype=torch.bfloat16)
-        with (
-            patch("torch.cuda.is_current_stream_capturing", return_value=False),
-            patch("torch.cuda.synchronize"),
-            patch("torch.distributed.barrier"),
-            patch("torch.distributed.all_reduce"),
-            patch.object(tpp, "ipc_shareable_zeros", side_effect=[p_big, r_big]),
-            patch.object(
-                tpp,
-                "_open_all_peers",
-                side_effect=lambda t, *_: (t,) * 4,
-            ),
-        ):
-            res_big = state.next_buffers(128, torch.bfloat16)
-        self.assertIsNotNone(res_big)
-        self.assertIs(state._retired_buffers[0][0], p_small)
-        self.assertIs(state._retired_buffers[0][1], r_small)
+            captured = state.next_buffers(32, torch.bfloat16)
+        self.assertIsNone(state.next_buffers(128, torch.bfloat16))
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            reused = state.next_buffers(64, torch.bfloat16)
+        for a, b in zip(captured[0], reused[0]):
+            self.assertEqual(a.data_ptr(), b.data_ptr())
 
     def test_can_use_residual_gate_add_tp4_rejects_cpu_and_fp32(self):
         r = torch.randn(4, 16, dtype=torch.bfloat16)

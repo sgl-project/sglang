@@ -376,87 +376,63 @@ _TP4_ALIGN_ELEMS = 16
 _TP4_CHUNK_BYTES = 64 * 1024 * 1024
 
 
-def _open_all_peers(
-    t: torch.Tensor, group, rank: int, world_size: int
-) -> tuple[torch.Tensor, ...]:
-    """Export ``t`` over CUDA IPC to all ranks in ``group`` and return a
-    rank-ordered tuple ``(peer_0, ..., peer_{W-1})`` with ``t`` at ``rank``."""
-    from torch.multiprocessing.reductions import reduce_tensor
+def _tp4_agree(group, ok: bool) -> bool:
+    vote = torch.tensor([int(ok)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+    return bool(vote.item())
 
-    handle = None
-    error = None
+
+def _open_all_peers(t: torch.Tensor, group, rank: int) -> tuple[torch.Tensor, ...]:
+    """Exchange IPC handles using the same wire format as the TP2 path."""
     try:
-        handle = reduce_tensor(t)
-    except Exception as e:
-        error = e
-    handles: list = [None] * world_size
-    dist.all_gather_object(handles, handle, group=group)
+        handle = export_peer_tensor(t)
+    except (RuntimeError, TypeError) as exc:
+        logger.warning("TP4 IPC export failed on rank %d: %s", rank, exc)
+        handle = None
+    handles = [None] * 4
+    gather_values(handles, handle, group=group)
     if any(h is None for h in handles):
-        raise _Unsupported(
-            "a peer rank could not export its CUDA IPC buffer"
-        ) from error
-    # An IPC import can fail on just one rank. Vote before the next
-    # collective so every participant takes the same fallback.
-    error = None
-    out = []
-    dev = torch.cuda.current_device()
+        raise _Unsupported("a rank could not export its TP4 buffer")
+
     try:
-        for r, (fn, args) in enumerate(handles):
-            if r == rank:
-                out.append(t)
-                continue
-            args = list(args)
-            for i, v in enumerate(args):
-                if isinstance(v, torch.device):
-                    args[i] = torch.device(f"cuda:{dev}")
-                elif isinstance(v, int) and i == 6:
-                    args[i] = dev
-            out.append(fn(*args))
-    except Exception as exc:
-        error = exc
-    agreed = torch.tensor([int(error is None)], dtype=torch.int32)
-    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
-    if not agreed.item():
-        raise _Unsupported("could not map all TP4 peer buffers") from error
-    return tuple(out)
+        peers = tuple(
+            t if r == rank else open_peer_tensor(h) for r, h in enumerate(handles)
+        )
+    except RuntimeError as exc:
+        logger.warning("TP4 IPC import failed on rank %d: %s", rank, exc)
+        peers = None
+    if not _tp4_agree(group, peers is not None):
+        raise _Unsupported("could not map all TP4 peer buffers")
+    return peers
 
 
 def _all_peer_signals_delivered(memops, peers, group, rank: int) -> bool:
-    """Verify stream writes from every rank arrive in every other rank's IPC memory."""
+    """Check that every rank can signal all peers before using the fused kernel."""
     import time
 
-    world_size = len(peers)
-    probe = peers[rank][:world_size]
-    local_error = None
-    try:
-        torch.cuda.synchronize()
-        dist.barrier(group=group)
-        stream = torch.cuda.Stream()
-        for r in range(world_size):
-            if r != rank:
-                memops.write(
-                    stream, peers[r][rank : rank + 1], _PEER_SIGNAL_PROBE_VALUE
-                )
-    except Exception as e:
-        # Every rank must join the vote, including one that failed to signal.
-        local_error = e
+    probe = peers[rank][:4]
     delivered = False
-    deadline = time.monotonic() + _PEER_SIGNAL_TIMEOUT_S
-    while local_error is None and time.monotonic() < deadline:
-        vals = probe.tolist()
-        if all(
-            vals[r] == _PEER_SIGNAL_PROBE_VALUE for r in range(world_size) if r != rank
-        ):
-            delivered = True
-            break
-        time.sleep(0.001)
-    torch.cuda.synchronize()
-    agreed = torch.tensor([int(local_error is None and delivered)], dtype=torch.int32)
-    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
-    if local_error is not None:
-        raise local_error
-    probe.zero_()
-    return bool(agreed.item())
+    try:
+        stream = torch.cuda.Stream()
+        for r, peer in enumerate(peers):
+            if r != rank:
+                memops.write(stream, peer[rank : rank + 1], _PEER_SIGNAL_PROBE_VALUE)
+        deadline = time.monotonic() + _PEER_SIGNAL_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if all(
+                v == _PEER_SIGNAL_PROBE_VALUE
+                for r, v in enumerate(probe.tolist())
+                if r != rank
+            ):
+                delivered = True
+                break
+            time.sleep(0.001)
+        probe.zero_()
+        torch.cuda.synchronize()
+    except RuntimeError as exc:
+        logger.warning("TP4 signal probe failed on rank %d: %s", rank, exc)
+        delivered = False
+    return _tp4_agree(group, delivered)
 
 
 class Tp4PeerPartials:
@@ -475,9 +451,6 @@ class Tp4PeerPartials:
         self.semaphores = None
         # dtype -> [partials_tuple, reduced_tuple, partial_cap, used_in_graph]
         self.buffers: dict[torch.dtype, list] = {}
-        # IPC buffers referenced by captured CUDA graphs must remain mapped if
-        # a later larger shape regrows self.buffers[dtype].
-        self._retired_buffers: list = []
         self.oom_elems = float("inf")
         self.failed = False
         self.inited = False
@@ -492,6 +465,7 @@ class Tp4PeerPartials:
             device_id_to_physical_device_id,
             query_nvlink_connected,
         )
+        from sglang.multimodal_gen.third_party import pynvml
 
         group = tp_group.device_group
         if dist.get_world_size(group=group) != 4:
@@ -518,13 +492,13 @@ class Tp4PeerPartials:
                 if p_dev != dev:
                     cudart.cudaDeviceEnablePeerAccess(p_dev, 0)
             sem_local = ipc_shareable_zeros(_TP4_SEMAPHORE_INTS, dtype=torch.int32)
-        except Exception as exc:
+            # Finish zeroing the semaphore before any rank can signal it.
+            torch.cuda.synchronize()
+        except (RuntimeError, ValueError, OSError, IndexError, pynvml.NVMLError) as exc:
             error = exc
-        agreed = torch.tensor([int(error is None)], dtype=torch.int32)
-        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.cpu_group)
-        if not agreed.item():
+        if not _tp4_agree(self.cpu_group, error is None):
             raise _Unsupported("TP4 peer setup failed") from error
-        self.semaphores = _open_all_peers(sem_local, self.cpu_group, self.rank, 4)
+        self.semaphores = _open_all_peers(sem_local, self.cpu_group, self.rank)
         if not _all_peer_signals_delivered(
             memops, self.semaphores, self.cpu_group, self.rank
         ):
@@ -545,18 +519,13 @@ class Tp4PeerPartials:
             return True
         if torch.cuda.is_current_stream_capturing():
             return False
-        ok = True
         try:
             self.init(tp_group)
-        except _Unsupported as e:
-            logger.info("TP4 peer partials unavailable (%s); using all-reduce", e)
-            ok = False
-        except Exception as e:
-            logger.warning("TP4 peer partials unavailable (%s); using all-reduce", e)
-            ok = False
-        agreed = torch.tensor([int(ok)], dtype=torch.int32)
-        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=tp_group.cpu_group)
-        if agreed.item() == 0:
+        except _Unsupported as exc:
+            logger.info(
+                "TP4 peer partials unavailable (%s), using all-reduce",
+                exc.__cause__ or exc,
+            )
             self.reset()
             self.failed = True
             return False
@@ -590,40 +559,40 @@ class Tp4PeerPartials:
                 tuple(r[:inbox_numel] for r in reduced),
                 self.semaphores,
             )
-        if torch.cuda.is_current_stream_capturing() or numel >= self.oom_elems:
+        # One IPC allocation per dtype. Captured graphs keep its addresses.
+        if (
+            (entry is not None and entry[3])
+            or torch.cuda.is_current_stream_capturing()
+            or numel >= self.oom_elems
+        ):
             return None
-        torch.cuda.synchronize()
-        dist.barrier(group=self.group)
-        old_entry = self.buffers.pop(dtype, None)
-        if old_entry is not None and old_entry[3]:
-            self._retired_buffers.append(old_entry)
+        # Finish all peer reads before releasing a mapping, even on a resize.
+        error = None
+        try:
+            torch.cuda.synchronize()
+        except RuntimeError as exc:
+            error = exc
+        if not _tp4_agree(self.cpu_group, error is None):
+            raise RuntimeError("could not synchronize TP4 buffers") from error
+        self.buffers.pop(dtype, None)
+        del entry
         cap = ((numel + _TP4_ALIGN_ELEMS - 1) // _TP4_ALIGN_ELEMS) * _TP4_ALIGN_ELEMS
         shard_cap = min(cap, chunk_max)
         p_local = r_local = None
         try:
             p_local = ipc_shareable_zeros(cap, dtype=dtype)
             r_local = ipc_shareable_zeros(shard_cap, dtype=dtype)
-        except RuntimeError as e:
-            if not is_out_of_memory_error(e):
-                raise
-            logger.warning(
-                "TP4 peer partials buffer OOM (%s); falling back to all-reduce for >= %d elems",
-                e,
-                numel,
-            )
+        except RuntimeError as exc:
+            logger.warning("TP4 allocation failed on rank %d: %s", self.rank, exc)
             p_local = r_local = None
-        agreed = torch.tensor(
-            [int(p_local is not None and r_local is not None)], dtype=torch.int32
-        )
-        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.cpu_group)
-        if not agreed.item():
+        if not _tp4_agree(self.cpu_group, p_local is not None and r_local is not None):
             del p_local, r_local
             self.oom_elems = min(self.oom_elems, numel)
             torch.cuda.empty_cache()
             return None
         try:
-            partials = _open_all_peers(p_local, self.cpu_group, self.rank, 4)
-            reduced = _open_all_peers(r_local, self.cpu_group, self.rank, 4)
+            partials = _open_all_peers(p_local, self.cpu_group, self.rank)
+            reduced = _open_all_peers(r_local, self.cpu_group, self.rank)
         except _Unsupported as exc:
             logger.warning("TP4 IPC unavailable (%s); falling back to all-reduce", exc)
             self.failed = True
