@@ -105,9 +105,29 @@ def _mla_decode_kv_splits_cap(
     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
 
 
-def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv):
-    if not is_gfx95_supported() or topk != 1:
+# Draft rows per request the windowed verify kernel is tested with on gfx942.
+_GFX942_WINDOW_VERIFY_MAX_ROWS = 8
+
+
+def _should_use_verify_shared_kv(
+    model_config,
+    topk,
+    use_mla,
+    use_verify_splitkv,
+    sliding_window_size=None,
+    num_draft_rows=0,
+):
+    if topk != 1:
         return False
+    if not is_gfx95_supported():
+        # gfx942: measured on the MiniMax-M3.1 draft's sliding window only
+        return (
+            _is_gfx942
+            and not use_mla
+            and (sliding_window_size or 0) > 0
+            and num_draft_rows <= _GFX942_WINDOW_VERIFY_MAX_ROWS
+            and _hip.is_minimax_m31_dspark_draft(model_config.hf_config)
+        )
     if use_mla:
         return is_kimi_k3(model_config.hf_config)
     if is_dspark_draft(model_config.hf_config):
@@ -353,13 +373,15 @@ class TritonAttnBackend(AttentionBackend):
         # verify degrades linearly with prefix length.
         self.use_verify_splitkv = (_is_cuda or is_gfx95_supported()) and self.topk == 1
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
-        # The grouped-head verify kernel is tuned for Kimi-K3 MLA and Qwen3.5
-        # GQA with exactly one TP-local KV head.
+        # The grouped-head verify kernel is tuned for Kimi-K3 MLA, Qwen3.5 GQA with
+        # exactly one TP-local KV head, and DSpark drafts (gfx942: MiniMax-M3.1's only).
         self.use_verify_shared_kv = _should_use_verify_shared_kv(
             model_runner.model_config,
             self.topk,
             self.use_mla,
             self.use_verify_splitkv,
+            self.sliding_window_size,
+            self.target_verify_num_tokens_per_req,
         )
         # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
         # SWA verify kernel + one-launch verify metadata.
@@ -2321,7 +2343,7 @@ class TritonAttnBackend(AttentionBackend):
         # sliding-window / ragged / topk>1), so we fall through to
         # extend_attention_fwd below. Correctness is never at risk.
         # Route target-verify to the grouped-head kernel when eligible, else the
-        # per-head split-KV kernel.
+        # per-head split-KV kernel. None of them returns the lse.
         verify_options = {}
         if self.verify_mla_draft_fwd is not None:
             verify_fwd = self.verify_mla_draft_fwd
@@ -2335,6 +2357,7 @@ class TritonAttnBackend(AttentionBackend):
         if (
             verify_fwd is not None
             and score_mod is None
+            and not return_lse
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
