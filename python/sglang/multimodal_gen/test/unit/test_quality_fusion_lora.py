@@ -11,18 +11,25 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
+    ERNIE_IMAGE_SM120_GEMM,
     FLUX2_NVFP4_SWIGLU_QUANT,
+    FLUX2_SM120_SINGLE_STREAM,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
     FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
+    HIDREAM_O1_SM120_GEMM,
     HUNYUAN_QKNORM,
+    JOY_IMAGE_SM120_GEMM,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
+    LONGCAT_SM120_GEMM,
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
+    LTX2_SM120_GEMM,
     MINIMAX_H3_NORM_MODULATE,
+    MOSS_IMAGE_SM120_GEMM,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
@@ -46,7 +53,16 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     wrap_with_lora_layer,
 )
+from sglang.multimodal_gen.runtime.models.dits.ernie_image import ErnieImageMLP
+from sglang.multimodal_gen.runtime.models.dits.flux_2 import (
+    Flux2ParallelSelfAttention,
+)
+from sglang.multimodal_gen.runtime.models.dits.hidream_o1_image import HiDreamO1MLP
+from sglang.multimodal_gen.runtime.models.dits.joy_image import MMDoubleStreamBlock
+from sglang.multimodal_gen.runtime.models.dits.longcat_image import _LongCatFFN
+from sglang.multimodal_gen.runtime.models.dits.ltx_2 import LTX2FeedForward
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
+from sglang.multimodal_gen.runtime.models.dits.moss_image import _Block as _MossBlock
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenImageCrossAttention,
 )
@@ -117,8 +133,90 @@ def _minimax_h3_swiglu_mlp():
     return site, ("fc1",), lambda site, x: site(x.reshape(-1, DIM)).view_as(x)
 
 
+def _flux2_sm120_single_stream():
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+
+    site = Flux2ParallelSelfAttention(
+        query_dim=DIM,
+        num_heads=2,
+        dim_head=DIM // 2,
+        bias=False,
+        out_bias=False,
+        mlp_ratio=2.0,
+    )
+
+    def _run(site, x):
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            return site(x)
+
+    return site, ("to_qkv_mlp_proj", "to_out"), _run
+
+
+def _ltx2_sm120_gemm_ff():
+    site = LTX2FeedForward(dim=DIM, mult=4, bias=True)
+    return site, ("proj_in", "proj_out"), lambda site, x: site(x)
+
+
+def _moss_sm120_gemm_block():
+    site = _MossBlock(dim=DIM, ffn_dim=2 * DIM, heads=2)
+    return site, ("proj.ffn_up_gate", "proj.ffn_down"), lambda site, x: site._ffn(x)
+
+
+def _hidream_o1_sm120_gemm_mlp():
+    site = HiDreamO1MLP(hidden_size=DIM, intermediate_size=2 * DIM, hidden_act="silu")
+    return site, ("gate_up_proj", "down_proj"), lambda site, x: site(x)
+
+
+def _ernie_image_sm120_gemm_mlp():
+    site = ErnieImageMLP(hidden_size=DIM, ffn_hidden_size=2 * DIM)
+    return site, ("gate_up_proj", "linear_fc2"), lambda site, x: site(x)
+
+
+def _longcat_sm120_gemm_ffn():
+    site = _LongCatFFN(dim=DIM, mult=4)
+    return site, ("net.0.proj", "net.2"), lambda site, x: site(x)
+
+
+def _joy_image_sm120_gemm_block():
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+
+    site = MMDoubleStreamBlock(hidden_size=DIM, heads_num=2, mlp_width_ratio=2.0)
+
+    def _run(site, x):
+        txt = x[:, :16]
+        vec = x[:, 0]
+        vis_freqs = torch.ones(
+            x.shape[1], DIM // 2, device=x.device, dtype=torch.float32
+        )
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            img_out, _ = site(x, txt, vec, vis_freqs_cis=vis_freqs)
+            return img_out
+
+    return (
+        site,
+        ("img_attn_qkv", "img_attn_proj", "img_mlp.fc_in", "img_mlp.fc_out"),
+        _run,
+    )
+
+
 # a site builder returns (site, names of its LoRA-wrappable linears, call)
 _LORA_SITES = [
+    pytest.param(
+        ERNIE_IMAGE_SM120_GEMM,
+        _ernie_image_sm120_gemm_mlp,
+        id="ernie_image_sm120_gemm",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        FLUX2_SM120_SINGLE_STREAM,
+        _flux2_sm120_single_stream,
+        id="flux2_sm120_single_stream",
+        marks=requires_cuda,
+    ),
     pytest.param(
         FUSED_LINEAR_GELU, _wan_gelu_mlp, id="linear_gelu", marks=requires_cuda
     ),
@@ -126,6 +224,36 @@ _LORA_SITES = [
         FUSED_LINEAR_SWIGLU,
         _minimax_h3_swiglu_mlp,
         id="linear_swiglu",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        HIDREAM_O1_SM120_GEMM,
+        _hidream_o1_sm120_gemm_mlp,
+        id="hidream_o1_sm120_gemm",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        JOY_IMAGE_SM120_GEMM,
+        _joy_image_sm120_gemm_block,
+        id="joy_image_sm120_gemm",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        LONGCAT_SM120_GEMM,
+        _longcat_sm120_gemm_ffn,
+        id="longcat_sm120_gemm",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        LTX2_SM120_GEMM,
+        _ltx2_sm120_gemm_ff,
+        id="ltx2_sm120_gemm",
+        marks=requires_cuda,
+    ),
+    pytest.param(
+        MOSS_IMAGE_SM120_GEMM,
+        _moss_sm120_gemm_block,
+        id="moss_image_sm120_gemm",
         marks=requires_cuda,
     ),
     pytest.param(QWEN_IMAGE_ADDED_QKV, _qwen_image_added_qkv, id="qwen_added_qkv"),
@@ -141,7 +269,9 @@ def _attach_dynamic_lora(site: nn.Module, name: str) -> BaseLayerWithLoRA:
         torch.randn(out_features, LORA_RANK, device=DEVICE, dtype=torch.bfloat16) * 0.1,
         merge_weights=False,
     )
-    site.register_module(name, wrapper)
+    parent_name, _, attr = name.rpartition(".")
+    parent = site.get_submodule(parent_name) if parent_name else site
+    parent.register_module(attr, wrapper)
     return wrapper
 
 

@@ -25,6 +25,13 @@ from transformers.utils import TransformersKwargs, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.diffusion import (
+    SENSENOVA_SM120_GEMM,
+    can_use_sensenova_sm120_qkv,
+    can_use_sensenova_sm120_swiglu,
+    sensenova_sm120_bf16_linear,
+    sensenova_sm120_linear_swiglu,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.layernorm import RMSNorm
 
@@ -398,6 +405,7 @@ class Qwen3MLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
         self._npu_gate_up_weight = None
+        SENSENOVA_SM120_GEMM.mark(self)
 
     def _pack_npu_gate_up_weights(self) -> torch.Tensor:
         reference = self.gate_proj.weight
@@ -442,6 +450,12 @@ class Qwen3MLP(nn.Module):
         if self._use_npu_fused_mlp(x):
             gate_up = F.linear(x, self._pack_npu_gate_up_weights())
             return self.down_proj(npu_activation_ops.swiglu(gate_up))
+        if SENSENOVA_SM120_GEMM.is_enabled(self) and can_use_sensenova_sm120_swiglu(
+            self, x
+        ):
+            packed = self._pack_npu_gate_up_weights()
+            intermediate = sensenova_sm120_linear_swiglu(x, packed)
+            return _generation_projection(self.down_proj, intermediate, paired_cfg)
         intermediate = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
         return _generation_projection(self.down_proj, intermediate, paired_cfg)
 
@@ -717,6 +731,8 @@ class Qwen3Attention(nn.Module):
             config.num_key_value_heads * self.head_dim,
             bias=config.attention_bias,
         )
+        self._packed_mot_gen_qkv_weight = None
+        SENSENOVA_SM120_GEMM.mark(self)
         self.o_proj = nn.Linear(
             config.num_attention_heads * self.head_dim,
             config.hidden_size,
@@ -981,6 +997,30 @@ class Qwen3Attention(nn.Module):
     #     attn_output = self.o_proj_mot_gen(attn_output)
     #     return attn_output, attn_weights
 
+    def _pack_mot_gen_qkv_weights(self) -> torch.Tensor:
+        q_w = self.q_proj_mot_gen.weight
+        k_w = self.k_proj_mot_gen.weight
+        v_w = self.v_proj_mot_gen.weight
+        packed = self._packed_mot_gen_qkv_weight
+        if (
+            packed is not None
+            and packed.device == q_w.device
+            and packed.dtype == q_w.dtype
+            and packed.untyped_storage().data_ptr() == q_w.untyped_storage().data_ptr()
+            and packed.untyped_storage().data_ptr() == k_w.untyped_storage().data_ptr()
+            and packed.untyped_storage().data_ptr() == v_w.untyped_storage().data_ptr()
+        ):
+            return packed
+        with torch.no_grad():
+            packed = torch.cat([q_w, k_w, v_w], dim=0).contiguous()
+            q_end = q_w.shape[0]
+            k_end = q_end + k_w.shape[0]
+            q_w.set_(packed[:q_end])
+            k_w.set_(packed[q_end:k_end])
+            v_w.set_(packed[k_end:])
+        self._packed_mot_gen_qkv_weight = packed
+        return packed
+
     def forward_gen(
         self,
         hidden_states: torch.Tensor,
@@ -1001,17 +1041,34 @@ class Qwen3Attention(nn.Module):
         #   q/k/v: [B, S, H, D]
         # -----------------------------
         paired_cfg = kwargs.get("paired_cfg", False)
-        q_raw = _generation_projection(
-            self.q_proj_mot_gen, hidden_states, paired_cfg
-        ).view(hidden_shape)
-        k_raw = _generation_projection(
-            self.k_proj_mot_gen, hidden_states, paired_cfg
-        ).view(hidden_shape)
-        value_states = (
-            _generation_projection(self.v_proj_mot_gen, hidden_states, paired_cfg)
-            .view(hidden_shape)
-            .transpose(1, 2)
-        )  # [B,H,S,D]
+        if SENSENOVA_SM120_GEMM.is_enabled(self) and can_use_sensenova_sm120_qkv(
+            self, hidden_states
+        ):
+            packed_qkv = self._pack_mot_gen_qkv_weights()
+            qkv = sensenova_sm120_bf16_linear(hidden_states, packed_qkv)
+            q_dim = self.q_proj_mot_gen.out_features
+            k_dim = self.k_proj_mot_gen.out_features
+            v_dim = self.v_proj_mot_gen.out_features
+            q_flat, k_flat, v_flat = qkv.split((q_dim, k_dim, v_dim), dim=-1)
+            if self._can_fuse_qknorm_3d_rope:
+                q_raw = q_flat.contiguous().view(hidden_shape)
+                k_raw = k_flat.contiguous().view(hidden_shape)
+            else:
+                q_raw = q_flat.view(hidden_shape)
+                k_raw = k_flat.view(hidden_shape)
+            value_states = v_flat.view(hidden_shape).transpose(1, 2)
+        else:
+            q_raw = _generation_projection(
+                self.q_proj_mot_gen, hidden_states, paired_cfg
+            ).view(hidden_shape)
+            k_raw = _generation_projection(
+                self.k_proj_mot_gen, hidden_states, paired_cfg
+            ).view(hidden_shape)
+            value_states = (
+                _generation_projection(self.v_proj_mot_gen, hidden_states, paired_cfg)
+                .view(hidden_shape)
+                .transpose(1, 2)
+            )  # [B,H,S,D]
 
         precomputed_rope = kwargs.get("precomputed_rope")
         if precomputed_rope is not None:
@@ -1030,6 +1087,8 @@ class Qwen3Attention(nn.Module):
         if (
             self._can_fuse_qknorm_3d_rope
             and q_raw.is_cuda
+            and q_raw.is_contiguous()
+            and k_raw.is_contiguous()
             and current_arch().is_sm_at_least(8, 0)
             and q_raw.dtype in (torch.bfloat16, torch.float16)
             and q_raw.dtype == self.q_norm_mot_gen.weight.dtype

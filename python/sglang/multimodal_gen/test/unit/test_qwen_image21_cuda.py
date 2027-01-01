@@ -879,3 +879,96 @@ def test_hidden4096_gated_resnorm_mismatch_restores_eager(
     with set_forward_context(None, None):
         torch.testing.assert_close(bf16_model_h4096(**kwargs), expected, atol=0, rtol=0)
     assert bad_gate.disabled and not bad_gate.verified
+
+
+@torch.inference_mode()
+def test_sm120_quack_swiglu_and_linear_fp64_parity_and_exact_fallback():
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.test.quality_tier_admission import (
+        assert_error_no_worse_than_reference,
+    )
+
+    if not model_module._is_sm120_quack_supported(0):
+        pytest.skip("SM120 188-SM GPU with QuACK required")
+
+    lossless_batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(quality="lossless")
+    )
+    exact_batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+
+    # 1. SwiGLU FP64 oracle parity + quality="exact" fallback
+    for m in (1024, 4096):
+        x = torch.randn(1, m, 4096, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(24576, 4096, device="cuda", dtype=torch.bfloat16) / 64.0
+        with set_forward_context(
+            None, None, forward_batch=exact_batch, quality="exact"
+        ):
+            assert model_module._try_sm120_quack_swiglu(x, w) is None
+        with set_forward_context(
+            None, None, forward_batch=lossless_batch, quality="lossless"
+        ):
+            out = model_module._try_sm120_quack_swiglu(x, w)
+        assert out is not None
+        g_b, u_b = torch.nn.functional.linear(x, w).chunk(2, dim=-1)
+        baseline = torch.nn.functional.silu(g_b) * u_b
+        g_r, u_r = torch.nn.functional.linear(x.double(), w.double()).chunk(2, dim=-1)
+        reference_fp64 = torch.nn.functional.silu(g_r) * u_r
+        assert_error_no_worse_than_reference(
+            reference_fp64=reference_fp64, baseline=baseline, candidate=out
+        )
+
+    # 2. Packed QKV out= direct slice write preserves prefix rows and passes FP64 gate
+    prefix, seq = 64, 1024
+    x = torch.randn(seq, 4096, device="cuda", dtype=torch.bfloat16)
+    w_qkv = torch.randn(12288, 4096, device="cuda", dtype=torch.bfloat16) / 64.0
+    buf = torch.randn(1, prefix + seq, 12288, device="cuda", dtype=torch.bfloat16)
+    prefix_orig = buf[:, :prefix].clone()
+    with set_forward_context(
+        None, None, forward_batch=lossless_batch, quality="lossless"
+    ):
+        written = model_module._try_sm120_quack_linear(x, w_qkv, out=buf[0, prefix:])
+    assert written is not None
+    assert torch.equal(buf[:, :prefix], prefix_orig)
+    assert_error_no_worse_than_reference(
+        reference_fp64=torch.nn.functional.linear(x.double(), w_qkv.double()),
+        baseline=torch.nn.functional.linear(x, w_qkv),
+        candidate=buf[0, prefix:],
+    )
+
+    # 3. Cold CUDA graph capture protection -> warm eager -> graph replay
+    model_module._SM120_QUACK_WARMED.discard(("swiglu", 0, 256, 24576, 4096))
+    x_g = torch.randn(1, 256, 4096, device="cuda", dtype=torch.bfloat16)
+    w_g = torch.randn(24576, 4096, device="cuda", dtype=torch.bfloat16) / 64.0
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with (
+        torch.cuda.stream(stream),
+        set_forward_context(
+            None, None, forward_batch=lossless_batch, quality="lossless"
+        ),
+    ):
+        torch.nn.functional.linear(x_g, w_g)
+        stream.synchronize()
+        cold = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cold, stream=stream):
+            cold_out = model_module._try_sm120_quack_swiglu(x_g, w_g)
+            _ = torch.nn.functional.linear(x_g, w_g)
+        assert cold_out is None
+        warm_out = model_module._try_sm120_quack_swiglu(x_g, w_g)
+        assert warm_out is not None
+        hot = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(hot, stream=stream):
+            hot_out = model_module._try_sm120_quack_swiglu(x_g, w_g)
+        x_g.mul_(0.5)
+        hot.replay()
+        stream.synchronize()
+        g_ref, u_ref = torch.nn.functional.linear(x_g.float(), w_g.float()).chunk(
+            2, dim=-1
+        )
+        torch.testing.assert_close(
+            hot_out.float(),
+            torch.nn.functional.silu(g_ref) * u_ref,
+            rtol=0.02,
+            atol=0.03,
+        )

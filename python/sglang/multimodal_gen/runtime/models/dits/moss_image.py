@@ -38,21 +38,26 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.diffusion import (
+    MOSS_IMAGE_SM120_GEMM,
     BitExactFusionGate,
     can_defer_moss_gated_residual,
     can_use_fused_situ_softcap_mul,
     can_use_moss_gated_resnorm,
+    can_use_moss_linear_situ,
     can_use_moss_norm_modulate,
     can_use_moss_qk_rmsnorm_rope,
+    can_use_moss_sm120_linear,
     can_use_rmsnorm_cast_before_weight,
     can_use_rmsnorm_cast_before_weight_modulate,
     can_use_rmsnorm_cast_before_weight_rope,
     fused_rope_rotate_half_bitexact,
     fused_situ_softcap_mul_bitexact,
     modulate_scale_shift,
+    moss_fused_linear_situ,
     moss_gated_resnorm_modulate_raw,
     moss_norm_modulate_raw,
     moss_qk_rmsnorm_rope_raw,
+    moss_sm120_bf16_linear,
     residual_gate_add,
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_cast_before_weight_modulate_bitexact,
@@ -393,15 +398,36 @@ class _Block(nn.Module):
         )
         self.proj["ffn_up_gate"] = nn.Linear(dim, 2 * ffn_dim, bias=False)
         self.proj["ffn_down"] = nn.Linear(ffn_dim, dim, bias=False)
+        MOSS_IMAGE_SM120_GEMM.mark(self)
+
+    @staticmethod
+    def _base_weight(linear):
+        from sglang.multimodal_gen.runtime.layers.lora.linear import (
+            BaseLayerWithLoRA,
+        )
+
+        return (
+            linear.base_layer.weight
+            if isinstance(linear, BaseLayerWithLoRA)
+            else linear.weight
+        )
+
+    def _project_linear(self, key: str, x: torch.Tensor) -> torch.Tensor:
+        linear = self.proj[key]
+        if MOSS_IMAGE_SM120_GEMM.is_enabled(self) and can_use_moss_sm120_linear(
+            linear, x
+        ):
+            return moss_sm120_bf16_linear(x, self._base_weight(linear))
+        return linear(x)
 
     def _project_qkv(self, y, fuse_qkv):
-        dtype = self.proj["qkv"].weight.dtype
+        qkv = self.proj["qkv"]
+        dtype = self._base_weight(qkv).dtype
         y = y.to(dtype)
         if fuse_qkv:
-            return self.proj["qkv"](y).chunk(3, -1)
+            return self._project_linear("qkv", y).chunk(3, -1)
         return tuple(
-            nn.functional.linear(y, weight)
-            for weight in self.proj["qkv"].weight.chunk(3)
+            nn.functional.linear(y, weight) for weight in self._base_weight(qkv).chunk(3)
         )
 
     def _attend_heads(self, q4, k4, v, attn_mask_meta=None):
@@ -419,15 +445,24 @@ class _Block(nn.Module):
             y = _norm_modulate(self.norm1, x, scale_a, shift_a)
         q, k, v = self._project_qkv(y, fuse_qkv)
         q4, k4 = _qk_norm_rope(self.q_norm, self.k_norm, q, k, rope, self.heads)
-        return x, self.proj["o"](self._attend_heads(q4, k4, v, attn_mask_meta))
+        return x, self._project_linear(
+            "o", self._attend_heads(q4, k4, v, attn_mask_meta)
+        )
 
     def _attention_block(self, x, rope, params, attn_mask_meta=None, fuse_qkv=False):
         x, attn_out = self._attention_proj(x, rope, params, attn_mask_meta, fuse_qkv)
         return residual_gate_add(x, attn_out, params[2][:, None])
 
     def _ffn(self, y):
-        hidden, gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
-        return self.proj["ffn_down"](_situ(hidden, gate))
+        up_gate = self.proj["ffn_up_gate"]
+        if MOSS_IMAGE_SM120_GEMM.is_enabled(self) and can_use_moss_linear_situ(
+            up_gate, y
+        ):
+            act = moss_fused_linear_situ(y, self._base_weight(up_gate))
+        else:
+            hidden, gate = up_gate(y).chunk(2, -1)
+            act = _situ(hidden, gate)
+        return self._project_linear("ffn_down", act)
 
     def _forward_paired_concat(
         self,
@@ -456,11 +491,11 @@ class _Block(nn.Module):
         out_neg = self._attend_heads(
             q4_pair[:, n_pos:], k4_pair[:, n_pos:], v_pair[:, n_pos:]
         )
-        o_pair = self.proj["o"](torch.cat((out_pos, out_neg), dim=1))
+        o_pair = self._project_linear("o", torch.cat((out_pos, out_neg), dim=1))
         y2_pair, x_pair = _gated_resnorm_modulate(
             x_pair, o_pair, gate_a, self.norm2, scale_f, shift_f
         )
-        dtype = self.proj["qkv"].weight.dtype
+        dtype = self._base_weight(self.proj["qkv"]).dtype
         ffn_out = self._ffn(y2_pair.to(dtype))
         if (
             defer_output_residual
@@ -483,7 +518,7 @@ class _Block(nn.Module):
     ):
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
         attn_params = shift_a, scale_a, gate_a
-        dtype = self.proj["qkv"].weight.dtype
+        dtype = self._base_weight(self.proj["qkv"]).dtype
         if uncond is not None:
             # Attention needs each branch's own RoPE and token count; all four
             # linear projections and norms act token-wise with shared modulation.

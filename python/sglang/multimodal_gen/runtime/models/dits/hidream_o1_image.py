@@ -15,7 +15,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.diffusion import (
+    HIDREAM_O1_SM120_GEMM,
     BitExactFusionGate,
+    can_use_hidream_o1_sm120_linear,
+    can_use_hidream_o1_sm120_swiglu,
+    hidream_o1_sm120_bf16_linear,
+    hidream_o1_sm120_linear_swiglu,
     tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
@@ -146,10 +151,20 @@ class HiDreamO1MLP(nn.Module):
             prefix=f"{prefix}.down_proj",
         )
         self.act_fn = SiluAndMul()
+        HIDREAM_O1_SM120_GEMM.mark(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x, _ = self.gate_up_proj(x)
-        x = self.act_fn(x)
+        if HIDREAM_O1_SM120_GEMM.is_enabled(self) and can_use_hidream_o1_sm120_swiglu(
+            self.gate_up_proj, self.act_fn, x
+        ):
+            x = hidream_o1_sm120_linear_swiglu(x, self.gate_up_proj.weight)
+        else:
+            x, _ = self.gate_up_proj(x)
+            x = self.act_fn(x)
+        if HIDREAM_O1_SM120_GEMM.is_enabled(self) and can_use_hidream_o1_sm120_linear(
+            self.down_proj, x
+        ):
+            return hidream_o1_sm120_bf16_linear(x, self.down_proj.weight)
         x, _ = self.down_proj(x)
         return x
 
@@ -243,6 +258,7 @@ class HiDreamO1Attention(nn.Module):
             # The exact-length graph owns the mixed mask and its SDPA shape.
             capture_dense_attention=True,
         )
+        HIDREAM_O1_SM120_GEMM.mark(self)
 
     def _masked_attention(self, q, k, v, mask):
         def repeated():
@@ -305,7 +321,12 @@ class HiDreamO1Attention(nn.Module):
         num_causal_tokens: int = 0,
     ) -> torch.Tensor:
         batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
-        qkv, _ = self.qkv_proj(hidden_states)
+        if HIDREAM_O1_SM120_GEMM.is_enabled(self) and can_use_hidream_o1_sm120_linear(
+            self.qkv_proj, hidden_states
+        ):
+            qkv = hidream_o1_sm120_bf16_linear(hidden_states, self.qkv_proj.weight)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         q = self.q_norm(q.reshape(batch_size, seq_len, self.num_heads, self.head_dim))
@@ -343,7 +364,12 @@ class HiDreamO1Attention(nn.Module):
             attn_output = _mixed_attention(q, k, v, num_causal_tokens, self.scaling)
         else:
             attn_output = self._masked_attention(q, k, v, attention_mask)
-        output, _ = self.o_proj(attn_output.reshape(batch_size, seq_len, -1))
+        attn_flat = attn_output.reshape(batch_size, seq_len, -1)
+        if HIDREAM_O1_SM120_GEMM.is_enabled(self) and can_use_hidream_o1_sm120_linear(
+            self.o_proj, attn_flat
+        ):
+            return hidream_o1_sm120_bf16_linear(attn_flat, self.o_proj.weight)
+        output, _ = self.o_proj(attn_flat)
         return output
 
 

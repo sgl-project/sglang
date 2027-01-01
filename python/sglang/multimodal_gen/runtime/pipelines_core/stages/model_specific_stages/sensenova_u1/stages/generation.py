@@ -6,7 +6,9 @@ from typing import Any
 
 import torch
 
+from sglang.kernels.ops.diffusion import SENSENOVA_SM120_GEMM
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     DEFAULT_CFG_INTERVAL,
     DEFAULT_CFG_NORM,
@@ -135,6 +137,17 @@ class SenseNovaU1GenerationStage(PipelineStage):
         active = (graph, batch.is_warmup) if graph is not None else None
         # Only high quality allows changing the projection batch dimension.
         pair_cfg = active is not None and batch.sampling_params.quality == "high"
+        sampling_params = getattr(batch, "sampling_params", None)
+        quality = getattr(sampling_params, "quality", None)
+        is_nn_module = isinstance(self.model, torch.nn.Module)
+        mount_sm120 = (
+            is_nn_module and quality is not None and quality_allows(quality, "lossless")
+        )
+        if is_nn_module:
+            if mount_sm120:
+                SENSENOVA_SM120_GEMM.mount(self.model)
+            else:
+                SENSENOVA_SM120_GEMM.unmount(self.model)
         token = generation_graph.set(None if pair_cfg else active)
         try:
             out = self.model.t2i_generate(
@@ -155,6 +168,8 @@ class SenseNovaU1GenerationStage(PipelineStage):
             )
         finally:
             generation_graph.reset(token)
+            if mount_sm120:
+                SENSENOVA_SM120_GEMM.unmount(self.model)
         think_text = None
         if options.think_mode:
             images, think_text = out

@@ -39,6 +39,15 @@ from sglang.kernels.ops.diffusion import (
     can_use_fused_inplace_qknorm_rope,
     can_use_linear_gelu,
     fused_linear_gelu_tanh,
+    LONGCAT_SM120_GEMM,
+    can_use_longcat_sm120_linear_gated_residual,
+    can_use_longcat_sm120_linear_gelu,
+    can_use_longcat_sm120_linear_gelu_into_cat,
+    can_use_longcat_sm120_packed_qkv,
+    longcat_sm120_bf16_linear,
+    longcat_sm120_linear_gated_residual,
+    longcat_sm120_linear_gelu_tanh,
+    longcat_sm120_linear_gelu_tanh_into_cat,
     residual_gate_add,
     tensors_equal,
 )
@@ -214,8 +223,19 @@ def _apply_longcat_qknorm_rope(
         and k.dtype == q.dtype
         and q_norm.weight.dtype == q.dtype
         and k_norm.weight.dtype == k.dtype
-        and q.is_contiguous()
-        and k.is_contiguous()
+        and (
+            (q.is_contiguous() and k.is_contiguous())
+            or (
+                q.ndim == 4
+                and k.ndim == 4
+                and q.stride(-1) == 1
+                and q.stride(-2) == head_dim
+                and k.stride(-1) == 1
+                and k.stride(-2) == head_dim
+                and q.stride(0) == q.shape[1] * q.stride(1)
+                and k.stride(0) == k.shape[1] * k.stride(1)
+            )
+        )
         and can_use_fused_inplace_qknorm_rope(
             head_dim=head_dim,
             rope_dim=head_dim,
@@ -248,6 +268,7 @@ def _apply_longcat_qknorm_rope(
                 positions=positions,
                 round_norm_before_rope=True,
                 cache_has_full_width=True,
+                allow_strided_qk=True,
             )
         except Exception as exc:
             _LONGCAT_QKNORM_ROPE.on_exception(exc, logger=logger)
@@ -333,10 +354,22 @@ class _LongCatFFN(nn.Module):
         # default; the denoising stage mounts it per batch. The ModuleDict holds
         # `proj` in _modules, so getattr resolves it for the fusion helper.
         FUSED_LINEAR_GELU.mark(self.net[0], "proj")
+        LONGCAT_SM120_GEMM.mark(self)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        residual: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         proj = self.net[0]["proj"]
-        if FUSED_LINEAR_GELU.is_enabled(self.net[0]) and can_use_linear_gelu(
+        use_sm120 = LONGCAT_SM120_GEMM.is_enabled(self)
+        if use_sm120 and can_use_longcat_sm120_linear_gelu(proj, hidden_states):
+            hidden_states = longcat_sm120_linear_gelu_tanh(
+                hidden_states, proj.weight, proj.bias
+            )
+        elif FUSED_LINEAR_GELU.is_enabled(self.net[0]) and can_use_linear_gelu(
             proj, hidden_states
         ):
             hidden_states = fused_linear_gelu_tanh(
@@ -345,6 +378,19 @@ class _LongCatFFN(nn.Module):
         else:
             hidden_states, _ = proj(hidden_states)
             hidden_states = self.act(hidden_states)
+        if residual is not None and gate is not None:
+            if use_sm120 and can_use_longcat_sm120_linear_gated_residual(
+                self.net[2], hidden_states, residual, gate
+            ):
+                return longcat_sm120_linear_gated_residual(
+                    hidden_states,
+                    self.net[2].weight,
+                    self.net[2].bias,
+                    residual,
+                    gate,
+                )
+            hidden_states, _ = self.net[2](hidden_states)
+            return residual_gate_add(residual, hidden_states, gate.unsqueeze(1))
         hidden_states, _ = self.net[2](hidden_states)
         return hidden_states
 
@@ -444,6 +490,7 @@ class _LongCatJointAttention(nn.Module):
             head_size=attention_head_dim,
             causal=False,
         )
+        LONGCAT_SM120_GEMM.mark(self)
 
     def forward(
         self,
@@ -452,15 +499,32 @@ class _LongCatJointAttention(nn.Module):
         image_rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
         positions: Optional[torch.Tensor] = None,
+        *,
+        img_residual: Optional[torch.Tensor] = None,
+        img_gate: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         txt_seq_len = encoder_hidden_states.shape[1]
-
-        q, _ = self.to_q(hidden_states)
-        k, _ = self.to_k(hidden_states)
-        v, _ = self.to_v(hidden_states)
-        q = q.unflatten(-1, (self.num_local_heads, self.head_dim))
-        k = k.unflatten(-1, (self.num_local_heads, self.head_dim))
-        v = v.unflatten(-1, (self.num_local_heads, self.head_dim))
+        use_sm120 = LONGCAT_SM120_GEMM.is_enabled(self)
+        packed_qkv = (
+            can_use_longcat_sm120_packed_qkv(
+                self.to_q, self.to_k, self.to_v, hidden_states
+            )
+            if use_sm120
+            else None
+        )
+        if packed_qkv is not None:
+            qkv = longcat_sm120_bf16_linear(hidden_states, packed_qkv[0], packed_qkv[1])
+            q, k, v = [
+                t.unflatten(-1, (self.num_local_heads, self.head_dim))
+                for t in qkv.chunk(3, dim=-1)
+            ]
+        else:
+            q, _ = self.to_q(hidden_states)
+            k, _ = self.to_k(hidden_states)
+            v, _ = self.to_v(hidden_states)
+            q = q.unflatten(-1, (self.num_local_heads, self.head_dim))
+            k = k.unflatten(-1, (self.num_local_heads, self.head_dim))
+            v = v.unflatten(-1, (self.num_local_heads, self.head_dim))
 
         eq, _ = self.add_q_proj(encoder_hidden_states)
         ek, _ = self.add_k_proj(encoder_hidden_states)
@@ -510,7 +574,24 @@ class _LongCatJointAttention(nn.Module):
         encoder_out, hidden_out = x.split_with_sizes(
             [txt_seq_len, x.shape[1] - txt_seq_len], dim=1
         )
-        hidden_out, _ = self.to_out[0](hidden_out)
+        if img_residual is not None and img_gate is not None:
+            if use_sm120 and can_use_longcat_sm120_linear_gated_residual(
+                self.to_out[0], hidden_out, img_residual, img_gate
+            ):
+                hidden_out = longcat_sm120_linear_gated_residual(
+                    hidden_out,
+                    self.to_out[0].weight,
+                    self.to_out[0].bias,
+                    img_residual,
+                    img_gate,
+                )
+            else:
+                hidden_out, _ = self.to_out[0](hidden_out)
+                hidden_out = residual_gate_add(
+                    img_residual, hidden_out, img_gate.unsqueeze(1)
+                )
+        else:
+            hidden_out, _ = self.to_out[0](hidden_out)
         encoder_out, _ = self.to_add_out(encoder_out)
         return hidden_out, encoder_out
 
@@ -564,6 +645,7 @@ class _LongCatSingleAttention(nn.Module):
             head_size=attention_head_dim,
             causal=False,
         )
+        LONGCAT_SM120_GEMM.mark(self)
 
     def forward(
         self,
@@ -573,12 +655,26 @@ class _LongCatSingleAttention(nn.Module):
         cos_sin_cache: Optional[torch.Tensor] = None,
         positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self.to_q(hidden_states)
-        k, _ = self.to_k(hidden_states)
-        v, _ = self.to_v(hidden_states)
-        q = q.unflatten(-1, (self.num_local_heads, self.head_dim))
-        k = k.unflatten(-1, (self.num_local_heads, self.head_dim))
-        v = v.unflatten(-1, (self.num_local_heads, self.head_dim))
+        packed_qkv = (
+            can_use_longcat_sm120_packed_qkv(
+                self.to_q, self.to_k, self.to_v, hidden_states
+            )
+            if LONGCAT_SM120_GEMM.is_enabled(self)
+            else None
+        )
+        if packed_qkv is not None:
+            qkv = longcat_sm120_bf16_linear(hidden_states, packed_qkv[0], packed_qkv[1])
+            q, k, v = [
+                t.unflatten(-1, (self.num_local_heads, self.head_dim))
+                for t in qkv.chunk(3, dim=-1)
+            ]
+        else:
+            q, _ = self.to_q(hidden_states)
+            k, _ = self.to_k(hidden_states)
+            v, _ = self.to_v(hidden_states)
+            q = q.unflatten(-1, (self.num_local_heads, self.head_dim))
+            k = k.unflatten(-1, (self.num_local_heads, self.head_dim))
+            v = v.unflatten(-1, (self.num_local_heads, self.head_dim))
 
         q, k = _apply_longcat_qknorm_rope(
             q,
@@ -625,6 +721,7 @@ class _SingleTransformerBlock(nn.Module):
         # lossless/high site: proj_mlp GEMM + tanh-GELU epilogue,
         # mounted per batch by the denoising stage; off (bit-exact) by default.
         FUSED_LINEAR_GELU.mark(self, "proj_mlp")
+        LONGCAT_SM120_GEMM.mark(self)
         # each rank consumes independently sharded attention and MLP inputs
         self.proj_out = RowParallelLinear(
             dim + self.mlp_hidden_dim,
@@ -658,32 +755,69 @@ class _SingleTransformerBlock(nn.Module):
         norm_hidden_states, gate = self.norm(
             hidden_states, emb=temb, modulation_cache=modulation_cache
         )
-        gelu_in_projection = FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
-            self.proj_mlp, norm_hidden_states
-        )
-        if gelu_in_projection:
-            mlp_hidden_states = fused_linear_gelu_tanh(
-                norm_hidden_states, self.proj_mlp.weight, self.proj_mlp.bias
+        use_sm120 = LONGCAT_SM120_GEMM.is_enabled(self)
+        attn_dim = norm_hidden_states.shape[-1]
+        if use_sm120 and can_use_longcat_sm120_linear_gelu_into_cat(
+            self.proj_mlp, norm_hidden_states, attn_dim
+        ):
+            cat_buf = longcat_sm120_linear_gelu_tanh_into_cat(
+                norm_hidden_states,
+                self.proj_mlp.weight,
+                self.proj_mlp.bias,
+                attn_dim,
             )
-        else:
-            mlp_hidden_states, _ = self.proj_mlp(norm_hidden_states)
-        attn_output = self.attn(
-            hidden_states=norm_hidden_states,
-            image_rotary_emb=image_rotary_emb,
-            # Text is replicated per SP rank; keep it out of the all-to-all.
-            num_replicated_prefix=text_seq_len,
-            cos_sin_cache=cos_sin_cache,
-            positions=positions,
-        )
-        if gelu_in_projection:
-            hidden_states = torch.cat([attn_output, mlp_hidden_states], dim=2)
-        else:
-            hidden_states = _longcat_gelu_cat(
-                attn_output, mlp_hidden_states, self.act_mlp
+            attn_output = self.attn(
+                hidden_states=norm_hidden_states,
+                image_rotary_emb=image_rotary_emb,
+                # Text is replicated per SP rank; keep it out of the all-to-all.
+                num_replicated_prefix=text_seq_len,
+                cos_sin_cache=cos_sin_cache,
+                positions=positions,
             )
-        gate = gate.unsqueeze(1)
-        hidden_states, _ = self.proj_out(hidden_states)
-        hidden_states = residual_gate_add(residual, hidden_states, gate)
+            cat_buf[..., :attn_dim].copy_(attn_output)
+            hidden_states = cat_buf
+            if can_use_longcat_sm120_linear_gated_residual(
+                self.proj_out, hidden_states, residual, gate
+            ):
+                hidden_states = longcat_sm120_linear_gated_residual(
+                    hidden_states,
+                    self.proj_out.weight,
+                    self.proj_out.bias,
+                    residual,
+                    gate,
+                )
+            else:
+                hidden_states, _ = self.proj_out(hidden_states)
+                hidden_states = residual_gate_add(
+                    residual, hidden_states, gate.unsqueeze(1)
+                )
+        else:
+            gelu_in_projection = FUSED_LINEAR_GELU.is_enabled(
+                self
+            ) and can_use_linear_gelu(self.proj_mlp, norm_hidden_states)
+            if gelu_in_projection:
+                mlp_hidden_states = fused_linear_gelu_tanh(
+                    norm_hidden_states, self.proj_mlp.weight, self.proj_mlp.bias
+                )
+            else:
+                mlp_hidden_states, _ = self.proj_mlp(norm_hidden_states)
+            attn_output = self.attn(
+                hidden_states=norm_hidden_states,
+                image_rotary_emb=image_rotary_emb,
+                # Text is replicated per SP rank; keep it out of the all-to-all.
+                num_replicated_prefix=text_seq_len,
+                cos_sin_cache=cos_sin_cache,
+                positions=positions,
+            )
+            if gelu_in_projection:
+                hidden_states = torch.cat([attn_output, mlp_hidden_states], dim=2)
+            else:
+                hidden_states = _longcat_gelu_cat(
+                    attn_output, mlp_hidden_states, self.act_mlp
+                )
+            gate = gate.unsqueeze(1)
+            hidden_states, _ = self.proj_out(hidden_states)
+            hidden_states = residual_gate_add(residual, hidden_states, gate)
         if hidden_states.dtype == torch.float16:
             hidden_states = hidden_states.clip(-65504, 65504)
 
@@ -738,24 +872,21 @@ class _TransformerBlock(nn.Module):
             )
         )
 
-        attn_output, context_attn_output = self.attn(
+        hidden_states, context_attn_output = self.attn(
             hidden_states=norm_hidden_states,
             encoder_hidden_states=norm_encoder_hidden_states,
             image_rotary_emb=image_rotary_emb,
             cos_sin_cache=cos_sin_cache,
             positions=positions,
-        )
-
-        hidden_states = residual_gate_add(
-            hidden_states, attn_output, gate_msa.unsqueeze(1)
+            img_residual=hidden_states,
+            img_gate=gate_msa,
         )
 
         norm_hidden_states = _longcat_norm_modulate(
             self.norm2, hidden_states, scale_mlp, shift_mlp
         )
-        ff_output = self.ff(norm_hidden_states)
-        hidden_states = residual_gate_add(
-            hidden_states, ff_output, gate_mlp.unsqueeze(1)
+        hidden_states = self.ff(
+            norm_hidden_states, residual=hidden_states, gate=gate_mlp
         )
 
         encoder_hidden_states = residual_gate_add(
