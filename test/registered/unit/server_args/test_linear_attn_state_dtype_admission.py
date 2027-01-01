@@ -191,11 +191,16 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                     ):
                         self._handle(
                             enable_linear_replayssm_spec=True,
+                            speculative_algorithm="NEXTN",
                             **source,
                             **{f"linear_attn_{phase}_backend": "flashinfer"},
                         )
             with self.subTest(source=source, phase="default"):
-                server_args = self._handle(enable_linear_replayssm_spec=True, **source)
+                server_args = self._handle(
+                    enable_linear_replayssm_spec=True,
+                    speculative_algorithm="NEXTN",
+                    **source,
+                )
                 self.assertIsNone(
                     resolution_result(server_args, "linear_attn_decode_backend")
                 )
@@ -222,6 +227,20 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
             linear_attn_prefill_backend="cutedsl",
         )
 
+    def test_replayssm_spec_without_speculative_algorithm_is_rejected(self):
+        """ReplaySSM-spec budgets its ring from speculative defaults, so a GDN
+        or KDA model must fail fast without --speculative-algorithm."""
+        for hf_config in (Qwen3NextConfig(), KimiLinearConfig()):
+            with (
+                self.subTest(model=type(hf_config).__name__),
+                self.assertRaisesRegex(ValueError, "requires --speculative-algorithm"),
+            ):
+                self._handle(
+                    hf_config=hf_config,
+                    enable_linear_replayssm_spec=True,
+                    mamba_ssm_dtype="bfloat16",
+                )
+
     def test_kda_replayssm_spec_handles_flashinfer_verify(self):
         """Inherited FlashInfer verify falls back to Triton on KDA ReplaySSM
         spec while keeping FlashInfer decode; explicit FlashInfer verify fails
@@ -239,6 +258,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                 server_args = self._handle(
                     hf_config=hf_config,
                     enable_linear_replayssm_spec=True,
+                    speculative_algorithm="NEXTN",
                     mamba_ssm_dtype="bfloat16",
                     **extra,
                 )
@@ -259,6 +279,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                 self._handle(
                     hf_config=hf_config,
                     enable_linear_replayssm_spec=True,
+                    speculative_algorithm="NEXTN",
                     mamba_ssm_dtype="bfloat16",
                     linear_attn_verify_backend="flashinfer",
                 )
@@ -266,6 +287,7 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         gdn = self._handle(
             hf_config=Qwen3NextConfig(),
             enable_linear_replayssm_spec=True,
+            speculative_algorithm="NEXTN",
             mamba_ssm_dtype="bfloat16",
             linear_attn_decode_backend="flashinfer",
         )

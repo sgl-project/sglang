@@ -721,6 +721,11 @@ def handle_linear_attn_backend(server_args: Any):
                 f"{cfg.linear_replayssm_cache_len}."
             )
 
+    if cfg.enable_linear_replayssm_spec and cfg.speculative_algorithm is None:
+        raise ValueError(
+            "--enable-linear-replayssm-spec requires --speculative-algorithm."
+        )
+
     # ReplaySSM spec-verify (Part B of #28511): linear-chain target verify via
     # compact cached replay. Verify stores normalized keys, update vectors,
     # and fp32 log-decays; accepted BF16 windows are materialized with
@@ -823,10 +828,6 @@ def _validate_mamba2_replayssm_spec(cfg: Any, server_args: Any) -> None:
         read_ragged_verify_mode,
     )
 
-    if cfg.speculative_algorithm is None:
-        raise ValueError(
-            "--enable-linear-replayssm-spec requires --speculative-algorithm."
-        )
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError(
             "--enable-linear-replayssm-spec requires a linear draft chain "
