@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 
 import requests
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 import sglang as sgl
 from sglang.utils import terminate_process
@@ -48,7 +49,7 @@ async def generate_text(request: Request):
     """FastAPI endpoint to handle text generation requests."""
     global engine
     if not engine:
-        return {"error": "Engine not initialized"}, 503
+        return JSONResponse({"error": "Engine not initialized"}, status_code=503)
 
     try:
         data = await request.json()
@@ -57,7 +58,7 @@ async def generate_text(request: Request):
         temperature = data.get("temperature", 0.7)
 
         if not prompt:
-            return {"error": "Prompt is required"}, 400
+            return JSONResponse({"error": "Prompt is required"}, status_code=400)
 
         # Use async_generate for non-blocking generation
         state = await engine.async_generate(
@@ -71,7 +72,7 @@ async def generate_text(request: Request):
 
         return {"generated_text": state["text"]}
     except Exception as e:
-        return {"error": str(e)}, 500
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 
 # Helper function to start the server
@@ -139,6 +140,7 @@ def send_requests(server_url, prompts, max_new_tokens, temperature):
 
         try:
             response = requests.post(f"{server_url}/generate", json=payload, timeout=60)
+            response.raise_for_status()
 
             result = response.json()
 
