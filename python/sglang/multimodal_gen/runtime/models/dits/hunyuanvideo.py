@@ -79,6 +79,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 
@@ -150,6 +151,45 @@ def _hunyuan_pack_qkv(
         cos.dtype,
         sin.dtype,
     )
+    if img_q.device.type == "npu":
+        from sglang.kernels.ops.diffusion.rope.hunyuan_qkv_pack_npu_triton import (
+            can_use_hunyuan_qkv_rope_pack_npu,
+            hunyuan_qkv_rope_pack_npu,
+        )
+
+        verified = sig in _HUNYUAN_QKV_PACK_SIGS
+        can_attempt = (
+            not _HUNYUAN_QKV_PACK.disabled
+            and can_use_hunyuan_qkv_rope_pack_npu(
+                img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+            )
+            and (verified or not is_device_stream_capturing(img_q.device))
+        )
+        if not can_attempt:
+            return _hunyuan_pack_qkv_reference(
+                img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+            )
+        try:
+            out = hunyuan_qkv_rope_pack_npu(
+                img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+            )
+        except Exception as exc:
+            _HUNYUAN_QKV_PACK.on_exception(exc, logger=logger)
+            return _hunyuan_pack_qkv_reference(
+                img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+            )
+        if verified:
+            return out
+        return _HUNYUAN_QKV_PACK.accept_or_fallback(
+            out,
+            _hunyuan_pack_qkv_reference(
+                img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+            ),
+            sig=sig,
+            equal=tensors_equal,
+            logger=logger,
+        )
+
     verified = sig in _HUNYUAN_QKV_PACK_SIGS
     can_attempt = (
         not _HUNYUAN_QKV_PACK.disabled
