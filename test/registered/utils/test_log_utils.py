@@ -9,7 +9,10 @@ import unittest
 import uuid
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+from sglang.srt.utils import log_utils
 from sglang.srt.utils.log_utils import create_log_targets, log_json
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -75,6 +78,55 @@ class TestLogUtils(unittest.TestCase):
             self.assertEqual(stdout_data["event"], "multi.event")
             self.assertEqual(file_data["event"], "multi.event")
             self.assertEqual(stdout_data["x"], file_data["x"])
+
+
+class TestRank0Logging(unittest.TestCase):
+    def test_logs_when_distributed_is_not_initialized(self):
+        logger = MagicMock()
+        with patch.object(
+            log_utils.torch.distributed, "is_initialized", return_value=False
+        ):
+            log_utils.log_info_on_rank0(logger, "hello")
+            log_utils.log_debug_on_rank0(logger, "hello")
+        logger.info.assert_called_once_with("hello")
+        logger.debug.assert_called_once_with("hello")
+
+    def test_logs_only_on_tp_rank_zero_when_initialized(self):
+        for tp_rank, called in ((0, True), (1, False)):
+            with self.subTest(tp_rank=tp_rank):
+                logger = MagicMock()
+                with (
+                    patch.object(
+                        log_utils.torch.distributed, "is_initialized", return_value=True
+                    ),
+                    patch.object(
+                        log_utils,
+                        "get_parallel",
+                        return_value=SimpleNamespace(tp_rank=tp_rank),
+                    ),
+                ):
+                    log_utils.log_info_on_rank0(logger, "hello")
+                    log_utils.log_debug_on_rank0(logger, "hello")
+                if called:
+                    logger.info.assert_called_once_with("hello")
+                    logger.debug.assert_called_once_with("hello")
+                else:
+                    logger.info.assert_not_called()
+                    logger.debug.assert_not_called()
+
+    def test_falls_back_to_rank_zero_when_rank_check_fails(self):
+        logger = MagicMock()
+        with (
+            patch.object(
+                log_utils.torch.distributed, "is_initialized", return_value=True
+            ),
+            patch.object(log_utils, "get_parallel", side_effect=RuntimeError("boom")),
+            patch.object(log_utils.torch.distributed, "get_rank", return_value=0),
+        ):
+            log_utils.log_info_on_rank0(logger, "hello")
+            log_utils.log_debug_on_rank0(logger, "hello")
+        logger.info.assert_called_once_with("hello (rank-check failed: boom)")
+        logger.debug.assert_called_once_with("hello (rank-check failed: boom)")
 
 
 class TestConfigureLoggerFromConfigPath(unittest.TestCase):
