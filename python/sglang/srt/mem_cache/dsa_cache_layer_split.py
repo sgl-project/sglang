@@ -18,7 +18,9 @@
 KV/indexer cache layers across context-parallel (CP) ranks so that each rank
 only materializes the layers it owns, reducing per-rank KV memory. When a rank
 needs to read a layer it does not own, the owning rank broadcasts that layer's
-buffer into a small per-rank remote scratch buffer.
+buffer into a small per-rank remote scratch buffer. The DSA backend names the
+pool rows a forward reads (``set_read_set``), and a broadcast moves only those
+rows of the layer instead of its whole buffer.
 
 This subclass keeps the core ``KVCache`` / ``MLATokenToKVPool`` /
 ``DSATokenToKVPool`` pools untouched: all sharding, broadcast, and remote-scratch
@@ -31,7 +33,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
@@ -49,6 +51,9 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
 logger = logging.getLogger(__name__)
+
+# Upper bound on the staging buffer one owner-broadcast chunk allocates.
+_BROADCAST_CHUNK_BYTES = 16 << 20
 
 
 class LayerSplitIndexKeyCache(IndexKeyCache):
@@ -147,6 +152,10 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
 class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
     """DSA KV pool that shards layers across CP ranks with owner-broadcast reads."""
 
+    # Pool rows the current forward reads; None moves a layer's whole buffer.
+    read_set_slots: Optional[torch.Tensor] = None
+    read_set_pages: Optional[torch.Tensor] = None
+
     def __init__(
         self,
         *args,
@@ -231,11 +240,11 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         src_tensor: Optional[torch.Tensor] = None,
         use_layer_broadcast_comm: bool = False,
     ) -> torch.Tensor:
+        """Copy the owner's layer into ``tensor`` on every rank: the rows of the
+        read set when there is one, else the layer's whole buffer."""
         owner_rank = self._get_layer_owner_rank(layer_id)
-        if self.layer_shard_rank == owner_rank:
-            assert src_tensor is not None
-            if tensor.data_ptr() != src_tensor.data_ptr():
-                tensor.copy_(src_tensor)
+        is_owner = self.layer_shard_rank == owner_rank
+        rows = self._read_set_rows(tensor)
 
         cp_group = get_parallel().attn_cp_group
         comm = (
@@ -250,12 +259,78 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             # stale remote buffers, corrupting layer-split attention. Mirror the
             # standard usage in parallel_state.py.
             with comm.change_state(enable=True):
-                comm.broadcast(tensor, src=owner_rank)
+                self._broadcast_layer(
+                    tensor,
+                    src_tensor,
+                    rows,
+                    is_owner,
+                    lambda payload: comm.broadcast(payload, src=owner_rank),
+                )
         else:
-            torch.distributed.broadcast(
-                tensor, src=owner_rank, group=cp_group.cpu_group
+            self._broadcast_layer(
+                tensor,
+                src_tensor,
+                rows,
+                is_owner,
+                lambda payload: torch.distributed.broadcast(
+                    payload, src=owner_rank, group=cp_group.cpu_group
+                ),
             )
         return tensor
+
+    def _broadcast_layer(
+        self,
+        tensor: torch.Tensor,
+        src_tensor: Optional[torch.Tensor],
+        rows: Optional[torch.Tensor],
+        is_owner: bool,
+        broadcast_fn: Callable[[torch.Tensor], None],
+    ) -> None:
+        if rows is None:
+            if is_owner:
+                assert src_tensor is not None
+                if tensor.data_ptr() != src_tensor.data_ptr():
+                    tensor.copy_(src_tensor)
+            broadcast_fn(tensor)
+            return
+        # Every rank splits the same read set the same way: a collective's
+        # size must match on all of them.
+        row_bytes = tensor[0].numel() * tensor.element_size()
+        chunk_rows = max(1, _BROADCAST_CHUNK_BYTES // row_bytes)
+        staging = tensor.new_empty((min(rows.shape[0], chunk_rows), *tensor.shape[1:]))
+        for begin in range(0, rows.shape[0], chunk_rows):
+            chunk = rows[begin : begin + chunk_rows]
+            payload = staging[: chunk.shape[0]]
+            if is_owner:
+                assert src_tensor is not None
+                torch.index_select(src_tensor, 0, chunk, out=payload)
+            broadcast_fn(payload)
+            tensor.index_copy_(0, chunk, payload)
+
+    def set_read_set(self, slots: torch.Tensor) -> None:
+        """Name the pool rows the current forward reads.
+
+        Owner broadcasts move exactly these rows until the next call. The
+        remote copies hold rows of the previous read set, so drop them.
+        """
+        self._finalize_pending_kv_broadcast(set_remote_layer_id=False)
+        self.remote_kv_layer_id = None
+        self.index_key_cache.remote_layer_id = None
+        self.read_set_slots = slots.long()
+        self.read_set_pages = None
+
+    def _read_set_rows(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        """Rows of the read set to move into ``tensor``: the pool rows for the
+        latent KV buffer, the pages holding them for the index-K buffer. None
+        moves a layer's whole buffer (no read set, or a CUDA graph capture).
+        """
+        if self.read_set_slots is None or torch.cuda.is_current_stream_capturing():
+            return None
+        if tensor is not self.index_key_cache.remote_buffer:
+            return self.read_set_slots
+        if self.read_set_pages is None:
+            self.read_set_pages = torch.unique(self.read_set_slots // self.page_size)
+        return self.read_set_pages
 
     # ---- buffer allocation (owned-only + remote scratch) ------------------
 

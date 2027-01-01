@@ -5,7 +5,8 @@ Spawns ``world`` processes forming a single attention-CP group, builds a tiny
 every owned layer, then verifies that reading ANY layer (owned or not) returns
 the *owning* rank's bytes -- i.e. the owner-broadcast in
 ``_get_broadcastable_kv_buffer`` / ``prefetch_kv_buffer`` surfaces correct
-contents. Also exercises the DSA indexer broadcast and the async prefetch path.
+contents. Also exercises the DSA indexer broadcast and the async prefetch path,
+and that a broadcast delivers exactly the rows of the latest read set.
 
 Registered as a base-c 4-gpu-b200 unit test; uses up to 4 GPUs and skips when
 fewer than 2 are visible. Run directly on 2+ GPUs:
@@ -137,6 +138,53 @@ def _run(rank: int, world: int, port: int):
                 print(f"[rank {rank}] prefetch layer {layer_id}: got {got}")
                 ok = False
         assert ok, f"rank {rank} prefetch path returned incorrect contents"
+
+        # Read-set broadcast. Owned rows now hold their own row id (index-K pages
+        # their page id).
+        for layer_id in range(LAYER_NUM):
+            if pool._is_layer_owned(layer_id):
+                kv_layer = pool.kv_buffer[layer_id]
+                kv_layer[:, 0, 0].copy_(
+                    torch.arange(kv_layer.shape[0], device=kv_layer.device)
+                )
+                index_buf = pool.get_index_k_with_scale_buffer(layer_id)
+                for page in range(index_buf.shape[0]):
+                    index_buf[page].fill_(page)
+        torch.cuda.synchronize()
+        torch.distributed.barrier()
+
+        def rows_match(buf: torch.Tensor, rows: torch.Tensor) -> bool:
+            return bool(torch.equal(buf[rows][:, 0, 0].long(), rows))
+
+        row_ids = torch.tensor([3, 64, 65, SIZE - 1], device=pool.device)
+        later_row_ids = torch.tensor([7, 100, 200], device=pool.device)
+        for layer_id in range(LAYER_NUM):
+            # Rows named after the layer's remote copy is cached must still arrive.
+            for rows in (row_ids, later_row_ids):
+                pool.set_read_set(rows)
+                if not rows_match(pool._get_broadcastable_kv_buffer(layer_id), rows):
+                    print(
+                        f"[rank {rank}] layer {layer_id}: rows {rows.tolist()} not delivered"
+                    )
+                    ok = False
+            pool.set_read_set(row_ids)
+            pool.prefetch_kv_buffer(layer_id)
+            if not rows_match(pool._get_broadcastable_kv_buffer(layer_id), row_ids):
+                print(f"[rank {rank}] layer {layer_id}: prefetched rows not delivered")
+                ok = False
+            for page_ids in (
+                torch.tensor([1, 2], device=pool.device),
+                torch.tensor([0, 3], device=pool.device),
+            ):
+                pool.set_read_set(page_ids * PAGE_SIZE + 1)
+                buf = pool._get_broadcastable_index_buffer(layer_id)
+                for page in page_ids.tolist():
+                    if abs(buf[page].float().mean().item() - page) > 1e-3:
+                        print(
+                            f"[rank {rank}] layer {layer_id}: index page {page} not delivered"
+                        )
+                        ok = False
+        assert ok, f"rank {rank} read-set broadcast returned incorrect contents"
 
         print(f"[rank {rank}] OK: all {LAYER_NUM} layers read correct owner contents")
         torch.distributed.barrier()
