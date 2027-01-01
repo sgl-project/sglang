@@ -2,6 +2,7 @@
 """Shared task and output types for pipeline capabilities and requests."""
 
 from enum import Enum, auto
+from typing import Optional
 
 
 class DataType(Enum):
@@ -124,3 +125,28 @@ def get_request_task_type(batch, pipeline_config) -> ModelTaskType:
     return ModelTaskType.parse(
         getattr(batch, "task_type", None) or pipeline_config.task_type
     )
+
+
+# Image-conditioned video pipelines (SVD has no "ImageToVideo" in its name).
+_DIFFUSERS_I2V_INDICATORS = (
+    "imagetovideo",
+    "image2video",
+    "i2v",
+    "stablevideodiffusion",
+)
+# No bare "hunyuan": HunyuanDiT / HunyuanImage are image pipelines.
+_DIFFUSERS_T2V_INDICATORS = ("video", "animat", "wan")
+
+
+def infer_task_type_from_diffusers_class_name(
+    class_name: str,
+) -> Optional[ModelTaskType]:
+    """Map a diffusers pipeline ``_class_name`` to a task type, or None if unknown."""
+    name = class_name.lower()
+    if any(ind in name for ind in _DIFFUSERS_I2V_INDICATORS):
+        return ModelTaskType.I2V
+    if any(ind in name for ind in _DIFFUSERS_T2V_INDICATORS):
+        return ModelTaskType.T2V
+    if "img2img" in name or "imagetoimage" in name:
+        return ModelTaskType.I2I
+    return None

@@ -67,7 +67,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -107,8 +107,8 @@ sgl-eval run aime25 \\
 
   dockerImages: {
     h200:  "lmsysorg/sglang:latest",
-    b300:  "lmsysorg/sglang:dev",
-    gb300: "lmsysorg/sglang:dev",
+    b300:  "lmsysorg/sglang-nightly:dev",
+    gb300: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {

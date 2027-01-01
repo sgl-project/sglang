@@ -34,10 +34,10 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 class TestDsaFp4IndexerDcp1(CustomTestCase):
@@ -214,7 +214,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             head_dim=128,
             block_size=128,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         kimi_indexer = SimpleNamespace(
             skip_rope=True,
@@ -224,7 +223,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             block_size=128,
             n_heads=32,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         bad_heads_indexer = SimpleNamespace(
             skip_rope=True,
@@ -234,7 +232,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             block_size=128,
             n_heads=24,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         hadamard_indexer = SimpleNamespace(
             skip_rope=True,
@@ -244,7 +241,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             block_size=128,
             n_heads=32,
             rocm_nope_prologue=None,
-            use_prefill_lite_topk=True,
         )
         with (
             published_topology(),
@@ -273,7 +269,6 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
                 dsa_indexer_hip.init_indexer_hip(kimi_indexer, config=SimpleNamespace())
             self.assertIsInstance(kimi_indexer.rocm_nope_prologue, RocmNoPEPrologue)
             self.assertTrue(kimi_indexer.fp4_index_k)
-            self.assertFalse(kimi_indexer.use_prefill_lite_topk)
             self.assertIsNone(kimi_indexer._hist_topk)
 
             self.assertTrue(kimi_indexer.rocm_nope_prologue.allow_draft_extend_v2)
@@ -387,9 +382,10 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
     ):
         observed = {}
 
-        def fake_store_fp4(key, pay, sc, loc):
+        def fake_store_fp4(key, pay, sc, loc, skip_reserved=False):
             observed["stored_key"] = key.clone()
             observed["stored_loc"] = loc.clone()
+            observed["skip_reserved"] = skip_reserved
 
         def fake_q_fp4(q, gate, scale):
             observed["q_fp4_input_shape"] = tuple(q.shape)
@@ -488,6 +484,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
         self.assertTrue(torch.all(out == 11))
         self.assertEqual(tuple(observed["stored_key"].shape), (rows, 128))
         self.assertTrue(torch.equal(observed["stored_loc"], out_cache_loc))
+        self.assertTrue(observed["skip_reserved"])
         self.assertEqual(observed["q_fp4_input_shape"], (rows, 32, 128))
         self.assertEqual(observed["logits_query_type"], "Fp4IndexQuery")
         self.assertEqual(observed["logits_row_ends"], [253, 254, 255, 256])
@@ -693,6 +690,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             linear = SimpleNamespace(
                 needs_cpu_seq_lens=False,
                 supports_prefill_graph_extend=lambda: False,
+                supports_retained_recurrent_state=False,
             )
             attn_backend = HybridLinearAttnBackend(dsa, linear, [0])
         else:

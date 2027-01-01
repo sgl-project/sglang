@@ -1,9 +1,10 @@
 """PR3: aiter SWA KV-pool resolver + paged-decode sliding-window guard.
 
 ``resolve_window_kv_pool`` returns the active pool for every non-draft worker
-(behaviour-preserving), skips the target SWA mapping for EAGLE draft workers
-(which own a separate draft pool), and falls back to the allocator's KV cache
-for FROZEN_KV MTP. ``_reject_paged_decode_sliding_window`` fails loudly when a
+(behaviour-preserving), skips the target SWA mapping for draft workers that own
+a separate non-SWA draft pool, and resolves directly through ``active_pool``
+when a draft worker borrows the target's SWA pool (e.g. FROZEN_KV MTP).
+``_reject_paged_decode_sliding_window`` fails loudly when a
 sliding-window layer would reach ``paged_attention_ragged`` (which has no window
 argument) instead of silently returning full-context (wrong) results.
 
@@ -32,11 +33,10 @@ def _pool(*, window: bool):
     )
 
 
-def _model_runner(active_pool, *, is_draft=False, frozen_kv_mtp=False, alloc_pool=None):
+def _model_runner(active_pool, *, is_draft=False, alloc_pool=None):
     return SimpleNamespace(
         token_to_kv_pool=active_pool,
         is_draft_worker=is_draft,
-        spec_algorithm=SimpleNamespace(is_frozen_kv_mtp=lambda: frozen_kv_mtp),
         token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: alloc_pool),
     )
 
@@ -57,22 +57,19 @@ class TestResolveSwaKvPool(CustomTestCase):
         self.assertIsNone(resolve_window_kv_pool(mr))
 
     def test_eagle_draft_worker_skips_target_mapping(self):
-        # Draft worker that is NOT frozen-KV MTP owns its own draft pool -> None,
-        # even if the allocator holds an SWA pool.
+        # A draft worker with a non-SWA active pool returns None even if the
+        # allocator holds an SWA pool.
         mr = _model_runner(
             _pool(window=False),
             is_draft=True,
-            frozen_kv_mtp=False,
             alloc_pool=_pool(window=True),
         )
         self.assertIsNone(resolve_window_kv_pool(mr))
 
-    def test_frozen_kv_mtp_draft_worker_uses_allocator_pool(self):
-        alloc_swa = _pool(window=True)
-        mr = _model_runner(
-            _pool(window=False), is_draft=True, frozen_kv_mtp=True, alloc_pool=alloc_swa
-        )
-        self.assertIs(resolve_window_kv_pool(mr), alloc_swa)
+    def test_borrowing_draft_worker_returns_active_swa_pool(self):
+        borrowed_swa = _pool(window=True)
+        mr = _model_runner(borrowed_swa, is_draft=True, alloc_pool=_pool(window=False))
+        self.assertIs(resolve_window_kv_pool(mr), borrowed_swa)
 
 
 class TestPagedDecodeSlidingWindowGuard(CustomTestCase):

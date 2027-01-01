@@ -6,6 +6,8 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable, List, Optional, TypeVar
 
+import torch
+
 T = TypeVar("T")
 
 
@@ -26,6 +28,10 @@ def parallel_compile(
     builders = list(builders)
     if len(builders) <= 1:
         return [build() for build in builders]
+    # PyTorch's first device query is not thread-safe (on ROCm, concurrent
+    # amdsmi_init aborts the process); making it here caches the device count.
+    if torch.cuda.is_available():
+        torch.cuda.get_device_properties(torch.cuda.current_device())
     workers = max_workers or min(len(builders), (os.cpu_count() or 1) + 4)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="jit-build") as ex:
         futures = [ex.submit(build) for build in builders]

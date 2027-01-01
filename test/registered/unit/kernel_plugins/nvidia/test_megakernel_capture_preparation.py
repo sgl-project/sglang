@@ -16,6 +16,7 @@ DEFAULT = tuple(range(6, 65, 6))
 
 class TestNativeCapturePreparation(CustomTestCase):
     def test_request_pool_clamps_oversized_capture_bucket(self):
+        from sglang.srt.arg_groups.auto_kv_sizing import AutoKVSizingDecision
         from sglang.srt.arg_groups.cuda_graph_hook import parse_cuda_graph_config
         from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -45,6 +46,10 @@ class TestNativeCapturePreparation(CustomTestCase):
             ),
             patch(
                 "sglang.srt.arg_groups.memory_hook.use_mla_backend", return_value=True
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.auto_kv_sizing_candidate",
+                return_value=AutoKVSizingDecision(active=False, reason="test"),
             ),
         ):
             handle_gpu_memory_settings(args)
