@@ -1,4 +1,5 @@
 import math
+import weakref
 from typing import List, Optional, Union
 
 import numpy as np
@@ -205,7 +206,7 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         device: torch.device,
         max_cache_len: int = 4096,
     ):
-        self.text_encoder = text_encoder
+        self.text_encoder = weakref.proxy(text_encoder)
         self.lm = text_encoder.model.language_model
         self.device = _normalize_device(device)
         self.max_cache_len = max_cache_len
@@ -523,9 +524,6 @@ class QwenImageLayeredBeforeDenoisingStage(PipelineStage):
         self.latent_channels = self.vae.z_dim
         # (dtype, device) -> latent mean/std, uploaded once
         self.latent_stats = {}
-        self._caption_cg_decoder: _Qwen25VLMultimodalCaptionCUDAGraphDecoder | None = (
-            None
-        )
         self._caption_cg_disabled: bool = False
 
         self.prompt_template_encode = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
@@ -572,36 +570,44 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
 
         return split_result
 
+    def _caption_encoder(self):
+        from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl import (
+            Qwen2_5_VLForConditionalGeneration,
+        )
+
+        if isinstance(self.text_encoder, Qwen2_5_VLForConditionalGeneration):
+            return self.text_encoder
+        return None
+
+    def drop_breakable_cuda_graphs(self, reason: str) -> None:
+        encoder = self._caption_encoder()
+        if encoder is not None:
+            encoder.release_cuda_graphs()
+
     def _get_or_init_caption_cg_decoder(
         self, device: torch.device, required_len: int
     ) -> _Qwen25VLMultimodalCaptionCUDAGraphDecoder | None:
-        if self._caption_cg_disabled:
+        encoder = self._caption_encoder()
+        if self._caption_cg_disabled or encoder is None:
             return None
-        # Replay depends on the captured encoder weights staying resident.
         if self.server_args.residency_mode("text_encoder") != RESIDENT:
-            self._caption_cg_decoder = None
+            encoder.release_cuda_graphs()
             return None
         resolved = _normalize_device(device)
-        if self._caption_cg_decoder is not None:
-            if (
-                self._caption_cg_decoder.text_encoder is self.text_encoder
-                and self._caption_cg_decoder.device == resolved
-                and required_len <= self._caption_cg_decoder.max_cache_len
-            ):
-                return self._caption_cg_decoder
-            if self._caption_cg_decoder.device != resolved:
-                self._caption_cg_decoder = None
-            else:
-                return None
-        if not _can_use_qwen25vl_caption_cuda_graph(self.text_encoder, resolved):
+        if encoder.caption_decoder is not None:
+            if encoder.caption_decoder.device == resolved:
+                decoder = encoder.caption_decoder
+                return decoder if required_len <= decoder.max_cache_len else None
+            encoder.release_cuda_graphs()
+        if not _can_use_qwen25vl_caption_cuda_graph(encoder, resolved):
             self._caption_cg_disabled = True
             return None
         max_cache_len = max(4096, required_len)
         if max_cache_len > 8192:
             return None
         try:
-            self._caption_cg_decoder = _Qwen25VLMultimodalCaptionCUDAGraphDecoder(
-                self.text_encoder, resolved, max_cache_len=max_cache_len
+            encoder.caption_decoder = _Qwen25VLMultimodalCaptionCUDAGraphDecoder(
+                encoder, resolved, max_cache_len=max_cache_len
             )
             logger.info(
                 "QwenImageLayeredBeforeDenoisingStage: enabled SM90 FA3 multimodal caption CUDA Graph decode (max_cache_len=%d).",
@@ -614,7 +620,7 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
             )
             self._caption_cg_disabled = True
             return None
-        return self._caption_cg_decoder
+        return encoder.caption_decoder
 
     def get_image_caption(
         self, prompt_image, use_en_prompt=True, device=None, *, quality: str = "exact"
