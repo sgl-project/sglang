@@ -1,5 +1,6 @@
 """Unit tests for Inkling2 MTP disaggregated prefill/decode state transfer."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -559,3 +560,7 @@ def test_process_batch_result_disagg_prefill_dspark_on_device_and_host():
 
     req_empty = _run(False, None)
     assert req_empty.hidden_states_tensor is None
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
