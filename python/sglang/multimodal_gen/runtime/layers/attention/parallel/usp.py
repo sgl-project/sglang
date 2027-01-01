@@ -722,6 +722,61 @@ def _can_use_packed_qkv_a2a_4d(
     )
 
 
+def _expand_kv_heads_for_ulysses(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_q_heads: int,
+    world_size: int,
+    head_dim: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replicate KV heads along ``head_dim`` so Ulysses can shard them evenly.
+
+    Uses the minimal factor ``lcm(kv_heads, world_size) // kv_heads``:
+    - ``kv_heads % world_size == 0``: unchanged (zero overhead).
+    - ``world_size % kv_heads == 0``: ``world_size`` KV heads (1 KV head/rank).
+    - Mixed GQA ratios (e.g. 48Q/12KV at U=8, 6Q/3KV at U=2): ``lcm(kv_heads, U)``
+      KV heads, preserving exact Q-to-KV head grouping on every rank.
+    """
+    kv_heads = k.shape[head_dim]
+    if (
+        world_size <= 1
+        or kv_heads % world_size == 0
+        or num_q_heads % world_size != 0
+        or num_q_heads % kv_heads != 0
+    ):
+        return k, v
+    repeat_factor = math.lcm(kv_heads, world_size) // kv_heads
+    return (
+        k.repeat_interleave(repeat_factor, dim=head_dim),
+        v.repeat_interleave(repeat_factor, dim=head_dim),
+    )
+
+
+def _pad_heads_for_ulysses(
+    tensors: tuple[torch.Tensor, ...], pad_heads: int
+) -> tuple[torch.Tensor, ...]:
+    """Zero-pad dim=2 by ``pad_heads`` for MHA Ulysses head divisibility."""
+    if torch.is_grad_enabled() or torch.compiler.is_compiling():
+        return tuple(
+            torch.cat(
+                [t, t.new_zeros((*t.shape[:2], pad_heads, t.shape[3]))],
+                dim=2,
+            )
+            for t in tensors
+        )
+    padded = []
+    for index, tensor in enumerate(tensors):
+        heads = tensor.shape[2]
+        shape = (*tensor.shape[:2], heads + pad_heads, tensor.shape[3])
+        buf = _a2a_staging_buffer(
+            f"usp_pad_{index}", shape, tensor.dtype, tensor.device
+        )
+        buf[:, :, :heads].copy_(tensor)
+        buf[:, :, heads:].zero_()
+        padded.append(buf)
+    return tuple(padded)
+
+
 def _usp_input_all_to_all_gqa(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -773,6 +828,8 @@ def _usp_input_all_to_all_qkv(
     world_size = get_ulysses_parallel_world_size()
     if world_size <= 1:
         return q, k, v
+
+    k, v = _expand_kv_heads_for_ulysses(k, v, q.shape[2], world_size, head_dim=2)
 
     if q.is_cuda and not _UNCACHED_STAGING:
         fast = flashinfer_ulysses.exchange_qkv(q, k, v, get_sp_group().ulysses_group)
