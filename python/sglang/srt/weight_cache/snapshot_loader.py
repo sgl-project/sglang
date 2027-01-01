@@ -61,7 +61,8 @@ from sglang.srt.weight_cache.coordinator import (
 )
 from sglang.srt.weight_cache.legacy_ipc import LegacyIpcReader
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest, StorageMeta
-from sglang.srt.weight_cache.transport import VmmWeightStorage, WeightTransport
+from sglang.srt.weight_cache.transports.base import WeightTransport
+from sglang.srt.weight_cache.transports.ipc import VmmWeightStorage
 from sglang.srt.weight_cache.utils import (
     MetaDeviceGuard,
     load_format_identity,

@@ -61,7 +61,7 @@ from sglang.srt.weight_cache.sources.local_daemon import (
     LocalDaemonPublisher,
     LocalDaemonSource,
 )
-from sglang.srt.weight_cache.transport import (
+from sglang.srt.weight_cache.transports.ipc import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,

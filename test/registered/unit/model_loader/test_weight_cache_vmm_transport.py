@@ -16,10 +16,10 @@ from test_weight_cache_vmm_fd import (
 )
 
 from sglang.srt.utils import cuda_vmm_utils
-from sglang.srt.weight_cache import transport
 from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
-from sglang.srt.weight_cache.transport import VmmWeightStorage
+from sglang.srt.weight_cache.transports import ipc as transport
+from sglang.srt.weight_cache.transports.ipc import VmmWeightStorage
 from sglang.srt.weight_cache.transports.vmm import VmmTransport, _check_layout
 from sglang.srt.weight_cache.vmm_layout import plan_vmm_pack
 from sglang.test.ci.ci_register import register_cpu_ci

@@ -31,7 +31,7 @@ from ..protocol import (
 )
 from ..schema import LoadSpec, SnapshotManifest
 from ..snapshot_loader import SnapshotLookupResult, SnapshotPublisher, SnapshotSource
-from ..transport import (
+from ..transports.ipc import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     VmmFdTransportBackend,

@@ -43,8 +43,8 @@ from sglang.srt.weight_cache.snapshot_loader import (
     SnapshotLookupResult,
 )
 from sglang.srt.weight_cache.sources import peer as peer_mod
-from sglang.srt.weight_cache.transport import WeightTransport
 from sglang.srt.weight_cache.transports import mooncake
+from sglang.srt.weight_cache.transports.base import WeightTransport
 from sglang.srt.weight_cache.utils import resolve_load_group, shares_weights
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
