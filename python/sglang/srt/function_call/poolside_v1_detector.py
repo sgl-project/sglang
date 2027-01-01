@@ -220,11 +220,13 @@ class PoolsideV1Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=text)
 
         tool_indices = self._get_tool_indices(tools)
-        first_idx = text.find(self.tool_call_start_token)
-        normal_text = text[:first_idx] if first_idx > 0 else ""
-
+        normal_parts: List[str] = []
         calls: List[ToolCallItem] = []
-        for body in self.tool_call_regex.findall(text):
+        last_end = 0
+        for match in self.tool_call_regex.finditer(text):
+            normal_parts.append(text[last_end : match.start()])
+            last_end = match.end()
+            body = match.group(1)
             # _find_name_boundary searches for `\n` / `<arg_key>` /
             # `</tool_call>`, but the regex already stripped `</tool_call>`,
             # so a no-arg call without a trailing newline
@@ -253,7 +255,9 @@ class PoolsideV1Detector(BaseFormatDetector):
                 )
             )
 
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+        # Keep the prose before any unfinished tool call at the end.
+        normal_parts.append(text[last_end:].partition(self.tool_call_start_token)[0])
+        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
     # ---------- Streaming ----------
 
