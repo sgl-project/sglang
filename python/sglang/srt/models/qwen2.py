@@ -734,7 +734,9 @@ class Qwen2ForCausalLM(nn.Module):
 
     def set_embed_and_head(self, embed, head):
         del self.model.embed_tokens.weight
-        del self.lm_head.weight
+        # Tied embeddings: lm_head is embed_tokens, whose weight is gone.
+        if self.lm_head is not self.model.embed_tokens:
+            del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
         current_platform.empty_cache()
