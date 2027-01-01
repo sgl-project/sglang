@@ -152,5 +152,68 @@ def test_deepep_empty_forward_does_not_append_shared_slot_twice():
     assert captured["topk_weights_shape"] == (0, 9)
 
 
+@pytest.mark.parametrize("bad_id", [-1, 4])
+def test_hash_topk_torch_rejects_out_of_range_input_id(monkeypatch, bad_id):
+    # tid2eid has vocab_size=4 rows. id == 4 used to read past the table in
+    # the fused kernels; id == -1 silently wrapped to the last row in the
+    # torch fallback. Both must fail loudly.
+    monkeypatch.setattr(hash_topk_module, "_use_aiter", False)
+    monkeypatch.setattr(hash_topk_module, "_is_xpu", False)
+    topk = HashTopK(topk=2, num_experts=8, vocab_size=4, scoring_func="sqrtsoftplus")
+
+    with (
+        hash_topk_module.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
+        pytest.raises(ValueError, match="input_ids out of range"),
+    ):
+        topk(
+            hidden_states=torch.empty(1, 4),
+            router_logits=torch.ones(1, 8),
+            input_ids=torch.tensor([bad_id], dtype=torch.int64),
+        )
+
+
+def test_hash_topk_torch_accepts_last_valid_input_id(monkeypatch):
+    monkeypatch.setattr(hash_topk_module, "_use_aiter", False)
+    monkeypatch.setattr(hash_topk_module, "_is_xpu", False)
+    topk = HashTopK(topk=2, num_experts=8, vocab_size=4, scoring_func="sqrtsoftplus")
+
+    with hash_topk_module.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False):
+        output = topk(
+            hidden_states=torch.empty(1, 4),
+            router_logits=torch.ones(1, 8),
+            input_ids=torch.tensor([3], dtype=torch.int64),
+        )
+
+    assert output.topk_ids.shape == (1, 2)
+
+
+def test_hash_topk_triton_passes_vocab_size_for_range_guard(monkeypatch):
+    # The Triton kernel asserts 0 <= input_id < vocab_size on-device; make
+    # sure the launcher actually passes tid2eid's row count. (The kernel
+    # itself needs a GPU, so capture the launch instead of running it.)
+    from sglang.kernels.ops.moe import triton_hash_topk as triton_module
+
+    captured = {}
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                captured.update(kwargs)
+
+            return launch
+
+    monkeypatch.setattr(triton_module, "_hash_topk_triton_kernel", FakeKernel())
+    triton_module.hash_topk_triton(
+        router_logits=torch.ones(2, 8),
+        input_ids=torch.tensor([0, 3], dtype=torch.int64),
+        tid2eid=torch.zeros(4, 2, dtype=torch.int32),
+        num_fused_shared_experts=0,
+        routed_scaling_factor=1.0,
+        scoring_func="sqrtsoftplus",
+    )
+
+    assert captured["vocab_size"] == 4
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
