@@ -255,6 +255,30 @@ autoupdater/telemetry/error reporting. The attribution header is a separate code
 `CLAUDE_CODE_ATTRIBUTION_HEADER=0` for it.
 </Note>
 
+## Using Nodecode
+
+[Nodecode](https://nodecode.ai) is an open-source terminal AI agent that speaks the Anthropic Messages
+API. Point its `anthropic` provider at the server's `/v1` base in `~/.nodecode/config.jsonc`:
+
+```jsonc
+{
+  "general": { "default_model": { "provider": "anthropic", "model": "zai-org/GLM-5.2-FP8" } },
+  "providers": {
+    "anthropic": { "sdk": "anthropic", "base_url": "http://127.0.0.1:30000/v1" }
+  }
+}
+```
+
+Then start Nodecode:
+
+```bash Command
+nodecode
+```
+
+Nodecode appends `/messages` to `base_url`, so requests land on `POST http://127.0.0.1:30000/v1/messages`.
+With no key configured it sends `public` as the key; when the server runs with `--api-key`, add
+`"api_key": "<key>"` to the `anthropic` provider (Nodecode sends it as `x-api-key`).
+
 ## Troubleshooting
 
 **Connection refused / `fetch failed`** — Ensure the server is up and the port in `ANTHROPIC_BASE_URL`
