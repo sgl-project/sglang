@@ -1,5 +1,6 @@
 from transformers.configuration_utils import PreTrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.hy_v4_vl_processing import HYV4VLProcessor
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
@@ -385,3 +386,9 @@ class HYV4VLConfig(PreTrainedConfig):
 
 
 __all__ = ["HYV4Config", "HYV4VLConfig", "HYV4VLVisionConfig"]
+
+for _arch in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration"):
+    register_draft_model_arch(_arch, "HYV4ForCausalLMNextN", single_nextn_layer=True)
+    register_draft_model_arch(
+        _arch, "HYV4ForCausalLMDFly", speculative_algorithm="DFLY"
+    )

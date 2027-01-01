@@ -399,7 +399,7 @@ try:
     # move torch.cpu._is_amx_tile_supported() from cpu_has_amx_support
     # to support torch compile
     is_amx_tile_supported = torch.cpu._is_amx_tile_supported()
-except:
+except Exception:
     is_amx_tile_supported = False
 
 
@@ -487,7 +487,23 @@ def get_available_gpu_memory(
             # memory metric instead.
             free_gpu_memory = psutil.virtual_memory().available
         else:
-            free_gpu_memory, _ = torch.cuda.mem_get_info(gpu_id)
+            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info(gpu_id)
+            if is_hip():
+                # ROCm/KFD accounting can be corrupted so that mem_get_info()
+                # reports MORE free than physically exists: registering the same
+                # GPU buffer as an RDMA MR (ibv_reg_mr / PeerDirect) across
+                # multiple NICs makes KFD under-count used memory by one buffer
+                # per extra NIC, inflating "free" (and underflowing "used").
+                # Downstream KV-pool sizing then over-allocates and OOMs.
+                # Cap free at a physically-sound upper bound: total minus what
+                # this process has actually allocated via torch. This clamps the
+                # inflated value without affecting a healthy driver, where
+                # free <= total - allocated already holds.
+                used_memory = float(torch.cuda.memory_allocated(gpu_id))
+                free_gpu_memory = min(
+                    float(free_gpu_memory),
+                    max(0.0, float(total_gpu_memory) - used_memory),
+                )
 
     elif device == "mlu":
         num_gpus = torch.mlu.device_count()
@@ -1420,6 +1436,22 @@ def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
     return major, minor
 
 
+@lru_cache(maxsize=1)
+def get_xpu_arch() -> Optional[str]:
+    """The sgl-kernel-xpu backend this XPU loads: "xe2" (BMG), "xe3p" (CRI) or None."""
+    if not is_xpu():
+        return None
+    try:
+        from sgl_kernel import is_xe2_arch, is_xe3_arch
+
+        if is_xe2_arch():
+            return "xe2"
+        return "xe3p" if is_xe3_arch() else None
+    except (ImportError, RuntimeError):
+        # sgl_kernel has no build for this architecture, or predates these probes.
+        return None
+
+
 def get_compiler_backend(mode=None) -> str:
     # OOT platforms provide their own compile backend.
     if current_platform.is_out_of_tree():
@@ -1467,14 +1499,16 @@ def set_cuda_arch():
         )
 
 
-@lru_cache(maxsize=1)
-def is_gfx95_supported():
-    """Whether the device is an AMD gfx95 GPU (the MX-capable ROCm arch).
+@lru_cache(maxsize=None)
+def is_gfx95_supported(device_index: int = 0):
+    """Whether GPU ``device_index`` is an AMD gfx95 GPU (the MX-capable ROCm arch).
 
-    False on every non-HIP build, so callers do not need their own is_hip().
+    A node may mix architectures, so code that runs on a worker's GPU passes its
+    index; the result is cached per index. False on every non-HIP build, so
+    callers do not need their own is_hip().
     """
     if is_hip():
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = torch.cuda.get_device_properties(device_index).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx95"])
     else:
         return False

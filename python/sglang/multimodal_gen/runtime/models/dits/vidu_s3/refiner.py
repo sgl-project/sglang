@@ -29,6 +29,11 @@ from sglang.kernels.ops.diffusion import (
     vidu_refiner_residual_norm_quantize,
 )
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+from sglang.multimodal_gen.runtime.distributed.communication_op import (
+    gather_sequence,
+    sequence_counts,
+    split_sequence,
+)
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import (
     load_weights,
@@ -38,11 +43,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
-    gather_sequence,
     heads_to_sequence,
-    sequence_counts,
     sequence_to_heads,
-    split_sequence,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger

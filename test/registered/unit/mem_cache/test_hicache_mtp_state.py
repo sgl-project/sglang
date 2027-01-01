@@ -46,10 +46,10 @@ def test_shared_target_state_is_not_packed_twice(monkeypatch, has_state):
     target, runners = _plan_inputs(
         monkeypatch, SimpleNamespace(num_nextn_predict_layers=3), pool, (pool,) * 3
     )
-    target.mtp_draft_mamba_pools = (object(),)
     plan = plan_mod.build_hicache_draft_plan(target, runners)
     assert plan.mode == plan_mod.HiCacheDraftMode.PACKED
-    assert target.mtp_draft_mamba_pools == ()
+    assert plan.mamba_pools == ()
+    assert not hasattr(target, "mtp_draft_mamba_pools")
 
 
 def _dsv4_pool_stub(swa_row_bytes):

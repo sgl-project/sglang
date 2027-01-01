@@ -1034,10 +1034,7 @@ class AiterAttnBackend(AttentionBackend):
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
         self.gfx1250_mla_asm_decode = self._init_gfx1250_mla_asm_decode(model_runner)
 
-        # sliding window attention. Resolve the SWA pool rather than reading it
-        # straight off the active pool: a frozen-KV MTP draft worker's active
-        # pool is its own draft pool, but its draft path reads target KV, so the
-        # SWA mapping must still come from the target allocator.
+        # Sliding window attention.
         self.swa_kv_pool = resolve_window_kv_pool(model_runner)
         # The window id space of that pool, which these reads map through.
         self.swa_space = resolve_window_id_space(model_runner, self.swa_kv_pool)
