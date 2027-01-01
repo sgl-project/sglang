@@ -27,7 +27,8 @@ KIMI_K3_IMAGE_SLOT = "<|media_pad|>"
 KIMI_K3_VIDEO_SLOT = "<|media_content|>"
 
 
-# OpenAI effort tiers mapped onto the nearest K3 level; K3.1 adds "medium".
+# OpenAI effort tiers mapped onto the nearest K3 level. K3 and K3.1 share the
+# same levels: their encoders (encoding_k3.py) assert on anything else.
 _KIMI_K3_LEVEL_BY_TIER = {
     "minimal": "low",
     "low": "low",
@@ -37,7 +38,6 @@ _KIMI_K3_LEVEL_BY_TIER = {
     "ultra": "max",
     "max": "max",
 }
-_KIMI_K31_LEVEL_BY_TIER = {**_KIMI_K3_LEVEL_BY_TIER, "medium": "medium"}
 
 
 _KIMI_K3_THINKING_TYPES = (None, "enabled", "disabled", "adaptive")
@@ -117,11 +117,7 @@ class KimiK3ChatEncodingAdapter:
 
     def __init__(self, *, tokenizer: Any, hf_config: Any, chat_hooks: ChatOutputHooks):
         self._tokenizer = tokenizer
-        self._level_by_tier = (
-            _KIMI_K31_LEVEL_BY_TIER
-            if hf_config.model_type == "kimi_k31"
-            else _KIMI_K3_LEVEL_BY_TIER
-        )
+        self._level_by_tier = _KIMI_K3_LEVEL_BY_TIER
         self._hooks = chat_hooks
         self.wire = KimiK3ChatWire(tokenizer=tokenizer)
 
