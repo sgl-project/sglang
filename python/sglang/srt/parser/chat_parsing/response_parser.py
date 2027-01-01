@@ -446,7 +446,17 @@ class ResponseParser:
         grow (the fast path that keeps literal delimiters zero-latency); anything
         else (regex delimiters, prefix-overlapping literal lists) might."""
         if m.end() != len(self._buffer):
-            return False
+            # The match ended before the buffer edge, but a longer literal in the
+            # same set may start at the same position and still be incomplete: the
+            # alternation reports the shorter complete literal while the longer one
+            # is only partially present. Hold while the buffered text from the match
+            # start is a strict prefix of such a longer literal; once it diverges,
+            # the shorter match is final.
+            literals = field.open_literals if kind == "open" else field.close_literals
+            if not literals:
+                return False
+            buffered = self._buffer[m.start() :]
+            return any(len(s) > len(buffered) and s.startswith(buffered) for s in literals)
         if m.start() == m.end():
             return True
         literals, can_extend = (
