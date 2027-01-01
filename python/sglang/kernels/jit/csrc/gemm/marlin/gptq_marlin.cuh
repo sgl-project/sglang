@@ -482,9 +482,19 @@ exec_config_t determine_exec_config(
   int thread_configs_size = thread_m_blocks > 1 ? sizeof(large_batch_thread_configs) / sizeof(thread_config_t)
                                                 : sizeof(small_batch_thread_configs) / sizeof(thread_config_t);
 
-  for (int i = 0; i < thread_configs_size; i++) {
-    thread_config_t th_config = thread_configs[i];
+  // The default large-batch config (thread_n = 256, 256 threads) leaves most
+  // SMs idle on small-N GEMMs: K/V (N = 256) gets one N tile, and Q/Gate
+  // (N = 4096) at small M gets 16 tiles on a 108-SM GPU. When the 4x more N
+  // tiles of the narrow thread_n = 64 config still fit in one wave, prefer it;
+  // measured on A100 fp16 NVFP4 decode, larger N/K and multi-wave M regress.
+  bool prefer_narrow = false;
+  if (thread_m_blocks > 1 && prob_n <= 4096 && prob_n % 256 == 0) {
+    int m_tiles = div_ceil(prob_m, thread_m_blocks * 16);
+    int default_tiles = (prob_n / 256) * m_tiles;
+    prefer_narrow = 4 * default_tiles <= sms;
+  }
 
+  auto try_config = [&](const thread_config_t& th_config) -> bool {
     if (!is_valid_config(
             th_config,
             thread_m_blocks,
@@ -498,21 +508,8 @@ exec_config_t determine_exec_config(
             has_zp,
             is_zp_float,
             max_shared_mem)) {
-      continue;
+      return false;
     }
-
-    int cache_size = get_kernel_cache_size(
-        th_config,
-        thread_m_blocks,
-        prob_m,
-        prob_n,
-        prob_k,
-        num_bits,
-        group_size,
-        has_act_order,
-        is_k_full,
-        has_zp,
-        is_zp_float);
 
     int group_blocks = 0;
     if (!has_act_order) {
@@ -531,13 +528,21 @@ exec_config_t determine_exec_config(
         th_config.num_threads,
         is_zp_float);
 
-    if (kernel == MarlinDefault) continue;
+    return kernel != MarlinDefault;
+  };
 
-    // int m_tiles = div_ceil(prob_m, thread_m_blocks * 16);
-    // int n_tiles = prob_n / th_config.thread_n;
-    // int k_tiles = prob_k / th_config.thread_k;
+  if (prefer_narrow) {
+    for (int i = 0; i < thread_configs_size; i++) {
+      if (thread_configs[i].thread_n == 64 && try_config(thread_configs[i])) {
+        return {1, thread_configs[i]};
+      }
+    }
+  }
 
-    return {1, th_config};
+  for (int i = 0; i < thread_configs_size; i++) {
+    if (try_config(thread_configs[i])) {
+      return {1, thread_configs[i]};
+    }
   }
 
   return exec_cfg;

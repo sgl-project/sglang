@@ -19,8 +19,8 @@ from sglang.srt.utils.device import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import make_nvfp4_weight_and_ref
 
-register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-large")
-register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=36, stage="base-b", runner_config="1-gpu-small")
 
 
 @pytest.mark.skipif(
@@ -49,19 +49,9 @@ def test_nvfp4_marlin_support_and_scale_transforms_sm80_sm90_sm120(dtype):
         assert actual_global_scale.item() == 2.0**119
 
 
-@pytest.mark.skipif(
-    not (is_sm80_supported() or is_sm90_supported() or is_sm120_supported()),
-    reason="NVFP4 Marlin dense numeric test requires CUDA SM80, SM86, SM90 or SM120",
-)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
-    torch.manual_seed(0)
-
-    size_m = 17
-    size_k = 256
-    size_n = 192
-    group_size = 16
-
+def _run_nvfp4_marlin_dense_case(
+    dtype, size_m, size_k, size_n, group_size=16, rtol=0.04, atol=0.04
+):
     a_input = torch.randn((size_m, size_k), dtype=dtype, device="cuda") / 10
     fp4_weight, scales, global_scale, weight_ref = make_nvfp4_weight_and_ref(
         size_n, size_k, dtype, group_size=group_size
@@ -93,7 +83,41 @@ def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
     output_ref = torch.matmul(a_input, weight_ref.T)
     torch.cuda.synchronize()
 
-    torch.testing.assert_close(output, output_ref, rtol=0.04, atol=0.04)
+    torch.testing.assert_close(output, output_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(
+    not (is_sm80_supported() or is_sm90_supported() or is_sm120_supported()),
+    reason="NVFP4 Marlin dense numeric test requires CUDA SM80, SM86, SM90 or SM120",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
+    torch.manual_seed(0)
+    _run_nvfp4_marlin_dense_case(dtype, size_m=17, size_k=256, size_n=192)
+
+
+@pytest.mark.skipif(
+    not (is_sm80_supported() or is_sm90_supported() or is_sm120_supported()),
+    reason="NVFP4 Marlin dense numeric test requires CUDA SM80, SM86, SM90 or SM120",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "size_n,size_k",
+    [
+        (256, 6656),
+        (4096, 6656),
+    ],
+)
+def test_nvfp4_marlin_dense_small_n_decode_shapes(dtype, size_n, size_k):
+    """Small-N decode shapes (K/V N=256, Q/Gate N=4096 at M=32) cover the
+    narrow thread_n=64 large-batch config."""
+    torch.manual_seed(0)
+    # K = 6656 accumulates more bf16 rounding error than the small-K default
+    # case; keep the same relative tolerance with a looser absolute floor.
+    atol = 0.25 if dtype == torch.bfloat16 else 0.04
+    _run_nvfp4_marlin_dense_case(
+        dtype, size_m=32, size_k=size_k, size_n=size_n, atol=atol
+    )
 
 
 if __name__ == "__main__":
