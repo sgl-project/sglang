@@ -1,6 +1,5 @@
 //! TokenizerManager
 
-pub mod byte_tables;
 pub mod channel;
 pub mod detokenizer;
 mod family_admission;

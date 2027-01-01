@@ -510,13 +510,14 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // `skip_tokenizer_init` — `load_tokenizer` rejects a non-skip server with no
     // tokenizer.
     let detokenizer_backend = match &dyn_tokenizer {
-        Some(t) => detokenizer::DetokenizerBackend::for_tokenizer(
+        Some(t) => sglang_processor::detokenize::DetokenizerBackend::for_tokenizer(
             t.clone(),
             &cfg.server_args.tokenizer_path,
             cfg.server_args.revision.as_deref(),
-            crate::tokenizer_manager::byte_tables::enabled(),
+            // Keep the env name inline so `rust_server/parity.py`'s static env scan sees it.
+            crate::utils::environ::env_bool("SGLANG_DETOKENIZER_BYTE_TABLES", true),
         ),
-        None => detokenizer::DetokenizerBackend::Skip,
+        None => sglang_processor::detokenize::DetokenizerBackend::skip(),
     };
     let mm_tokenizer = tokenizer.clone();
 

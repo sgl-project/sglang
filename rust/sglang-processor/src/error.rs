@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// A rendering, tokenization, or output-parsing failure. Hosts map it onto
-/// their own transport and engine error types.
+/// A rendering, tokenization, detokenization, or output-parsing failure. Hosts
+/// map it onto their own transport and engine error types.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ProcessorError {
     /// The request cannot be rendered or constrained as given.
@@ -12,6 +12,8 @@ pub enum ProcessorError {
     InvalidRequest(String),
     #[error("tokenize failed: {0}")]
     Tokenize(String),
+    #[error("detokenize failed: {0}")]
+    Detokenize(String),
     /// Output processing reached a state the request could not have caused.
     #[error("{0}")]
     Internal(String),

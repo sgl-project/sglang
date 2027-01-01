@@ -10,24 +10,17 @@
 //! stray bytes end in U+FFFD) costs O(output length) per token.
 //!
 //! [`build`] makes the tables once at startup and checks them against the
-//! tokenizer's own decode: every id, ids past the vocabulary, and
-//! [`CHECK_SEQUENCES`] random sequences, with special tokens kept and skipped.
-//! A tokenizer it does not cover, or any difference, yields no tables.
+//! tokenizer's own decode: every id, ids past the vocabulary, and 512 random
+//! sequences, with special tokens kept and skipped. A tokenizer it does not
+//! cover, or any difference, yields no tables.
 
 use std::collections::HashMap;
 
-use sglang_processor::dynamo_tokenizers::Tokenizer;
+use dynamo_tokenizers::Tokenizer;
 
-/// Set to false to decode with `DecodeStream` for every tokenizer. Read with
-/// `utils::environ::env_bool` (default on; an invalid value warns and keeps the
-/// default, as Python's `EnvBool.get` does).
-pub const ENV: &str = "SGLANG_DETOKENIZER_BYTE_TABLES";
-
-/// Whether [`ENV`] allows byte-table decoding (default: true).
-pub fn enabled() -> bool {
-    // A bare `ENV` keeps this read visible to the Rust-server parity scan.
-    crate::utils::environ::env_bool(ENV, true)
-}
+/// Environment variable name to disable byte-table decoding and fall back to
+/// `DecodeStream` for every tokenizer (default: enabled).
+pub(super) const ENV: &str = "SGLANG_DETOKENIZER_BYTE_TABLES";
 
 /// Random id sequences checked at startup, on top of every single id.
 const CHECK_SEQUENCES: usize = 512;
@@ -68,14 +61,14 @@ impl Table {
 }
 
 /// Every id's bytes, with special tokens kept and skipped.
-pub struct ByteTables {
+pub(super) struct ByteTables {
     keep: Table,
     skip: Table,
 }
 
 impl ByteTables {
     /// The bytes `id` decodes to.
-    pub fn bytes(&self, skip_special_tokens: bool, id: i64) -> &[u8] {
+    pub(super) fn bytes(&self, skip_special_tokens: bool, id: i64) -> &[u8] {
         if skip_special_tokens {
             self.skip.bytes(id)
         } else {
@@ -87,12 +80,12 @@ impl ByteTables {
 /// Byte tables for the tokenizer file `tokenizer_path` resolves to, checked
 /// against `tokenizer`, which was loaded from it. `Ok` carries a summary for
 /// the startup log, `Err` the reason there are no tables.
-pub fn build(
+pub(super) fn build(
     tokenizer_path: &str,
     revision: Option<&str>,
     tokenizer: &Tokenizer,
 ) -> Result<(ByteTables, String), String> {
-    let file = sglang_processor::resolve_tokenizer_file(tokenizer_path, revision)
+    let file = crate::resolve_tokenizer_file(tokenizer_path, revision)
         .ok_or_else(|| format!("no tokenizer file found for {tokenizer_path:?}"))?;
     if !file.ends_with(".json") {
         return Err(format!("{file} is not a Hugging Face tokenizer.json"));
@@ -174,8 +167,8 @@ fn checked_tables(
     // An id with no token string in the file (a special token that only
     // tokenizer_config.json declares) has only its decoded text to go by. That
     // text is its bytes unless it holds U+FFFD, which may stand for bytes the
-    // lossy decode replaced (content "XÃ" is bytes 58 C3 and decodes to "X�"):
-    // then the bytes are unknown and there are no tables.
+    // lossy decode replaced (e.g. bytes 0x58 0xC3 decode to "X" + U+FFFD): then
+    // the bytes are unknown and there are no tables.
     let mut unfiled = Vec::new();
     let keep = (0..end)
         .map(|id| match tokens.by_id.get(&id) {
@@ -308,7 +301,7 @@ fn token_bytes(token: &str, char_bytes: &HashMap<char, u8>) -> Vec<u8> {
 }
 
 /// Deterministic, so that a failing startup check reproduces.
-pub(crate) struct SplitMix64(pub(crate) u64);
+pub(super) struct SplitMix64(pub(super) u64);
 
 impl SplitMix64 {
     fn next(&mut self) -> u64 {
@@ -319,7 +312,7 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    pub(crate) fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
@@ -332,13 +325,13 @@ impl SplitMix64 {
 /// the text of the whole, while only the bytes of an incomplete trailing
 /// character (at most 3) wait for the next piece.
 #[derive(Default)]
-pub struct Utf8Tail {
+pub(super) struct Utf8Tail {
     pending: Vec<u8>,
 }
 
 impl Utf8Tail {
     /// Append the text of `bytes`, after any pending bytes, to `out`.
-    pub fn push(&mut self, bytes: &[u8], out: &mut String) {
+    pub(super) fn push(&mut self, bytes: &[u8], out: &mut String) {
         let joined;
         let bytes = if self.pending.is_empty() {
             bytes
@@ -365,12 +358,12 @@ impl Utf8Tail {
     }
 
     /// Whether the bytes pushed so far end inside a character.
-    pub fn is_inside_char(&self) -> bool {
+    pub(super) fn is_inside_char(&self) -> bool {
         !self.pending.is_empty()
     }
 
     /// End the stream: an incomplete trailing character becomes U+FFFD.
-    pub fn finish(&mut self, out: &mut String) {
+    pub(super) fn finish(&mut self, out: &mut String) {
         if !self.pending.is_empty() {
             self.pending.clear();
             out.push(char::REPLACEMENT_CHARACTER);
@@ -379,49 +372,49 @@ impl Utf8Tail {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
+pub(super) mod test_support {
     use super::*;
 
     /// Single-byte tokens (ids 0-255), then multi-byte ones, then added tokens.
-    pub(crate) const MULTI_BYTE_TOKENS: &[&[u8]] = &[
-        "é".as_bytes(),
-        // The end of one "é" and the start of the next: every boundary of a
+    pub(in crate::detokenize) const MULTI_BYTE_TOKENS: &[&[u8]] = &[
+        "\u{00E9}".as_bytes(),
+        // The end of one U+00E9 and the start of the next: every boundary of a
         // run of these falls inside a character.
         &[0xA9, 0xC3],
         // The two halves of U+1F600.
         &[0xF0, 0x9F],
         &[0x98, 0x80],
         " hi".as_bytes(),
-        "中".as_bytes(),
+        "\u{4E2D}".as_bytes(),
         "ST".as_bytes(),
         "OP".as_bytes(),
     ];
     /// (content, special) of the added tokens, after the multi-byte tokens.
-    pub(crate) const ADDED_TOKENS: &[(&str, bool)] =
+    pub(in crate::detokenize) const ADDED_TOKENS: &[(&str, bool)] =
         &[("<eot>", true), ("<|reserved_0|>", true), ("<tool>", false)];
 
     /// Id of a single byte's token.
-    pub(crate) fn byte_id(byte: u8) -> u32 {
+    pub(in crate::detokenize) fn byte_id(byte: u8) -> u32 {
         u32::from(byte)
     }
 
     /// Id of `MULTI_BYTE_TOKENS[i]`.
-    pub(crate) fn multi_byte_id(i: usize) -> u32 {
+    pub(in crate::detokenize) fn multi_byte_id(i: usize) -> u32 {
         256 + i as u32
     }
 
     /// Id of `ADDED_TOKENS[i]`.
-    pub(crate) fn added_id(i: usize) -> u32 {
+    pub(in crate::detokenize) fn added_id(i: usize) -> u32 {
         (256 + MULTI_BYTE_TOKENS.len() + i) as u32
     }
 
-    pub(crate) fn vocab_size() -> u32 {
+    pub(in crate::detokenize) fn vocab_size() -> u32 {
         added_id(ADDED_TOKENS.len())
     }
 
     /// Write a byte-level BPE `tokenizer.json` into a fresh directory named
     /// after `name` and load it; returns the file path and the tokenizer.
-    pub(crate) fn byte_level_tokenizer(name: &str) -> (String, Tokenizer) {
+    pub(in crate::detokenize) fn byte_level_tokenizer(name: &str) -> (String, Tokenizer) {
         let to_char: HashMap<u8, char> = byte_level_char_bytes()
             .into_iter()
             .map(|(c, b)| (b, c))
@@ -504,14 +497,24 @@ mod tests {
 
     #[test]
     fn a_tokenizer_without_a_byte_level_decoder_gets_no_tables() {
-        let fuse = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/testdata/special_token_tokenizer.json"
-        );
+        let fuse = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 3, "content": "<eot>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 4, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": {"type": "Fuse"},
+            "model": {"type": "WordLevel", "vocab": {"a": 0, "b": 1, "c": 2, "<eot>": 3, "[UNK]": 4}, "unk_token": "[UNK]"},
+        });
         let dir = std::env::temp_dir().join(format!("byte-tables-fuse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("test dir");
         let path = dir.join("tokenizer.json");
-        std::fs::copy(fuse, &path).expect("test tokenizer.json");
+        std::fs::write(&path, fuse.to_string()).expect("test tokenizer.json");
         let path = path.to_string_lossy().into_owned();
         let tokenizer = Tokenizer::from_file(&path).expect("tokenizer");
         let Err(reason) = build(&path, None, &tokenizer) else {
@@ -593,8 +596,8 @@ mod tests {
     }
 
     /// The bytes of a token that only `tokenizer_config.json` declares are
-    /// unknown when its lone decode holds U+FFFD: "XÃ" is bytes 58 C3, so
-    /// [it, A9] decodes to "Xé", but its lone decode "X�" says only 58 EF BF BD.
+    /// unknown when its lone decode holds U+FFFD: bytes 0x58 0xC3 followed by 0xA9
+    /// decode to "X" + U+00E9, but the lone decode only exposes 0x58 0xEF 0xBF 0xBD.
     #[test]
     fn a_config_only_token_with_a_lossy_decode_gets_no_tables() {
         let (path, tokenizer) = config_only_token("config-only-lossy", "X\u{fffd}");
@@ -660,7 +663,7 @@ mod tests {
     #[test]
     fn utf8_tail_matches_a_whole_lossy_decode() {
         let streams: &[&[u8]] = &[
-            "aé中😀".as_bytes(),
+            "a\u{00E9}\u{4E2D}\u{1F600}".as_bytes(),
             &[0xC0, 0x41, 0xFF, 0xC3],
             &[0xA9, 0xC3, 0xA9, 0xC3, 0xA9],
             &[0xF0, 0x9F, 0x98, 0x41, 0xE4, 0xB8],

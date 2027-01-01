@@ -173,7 +173,7 @@ jobs:
 
       - name: Test individual features and host feature subsets
         run: |
-          for features in parser render tokenizer mm openai render,tokenizer render,openai parser,openai; do
+          for features in detokenize parser render tokenizer mm openai render,tokenizer render,openai parser,openai; do
             cargo test --locked -p sglang-processor --no-default-features --features "$features"
           done
 
