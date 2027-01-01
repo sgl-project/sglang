@@ -2267,7 +2267,7 @@ class ServerArgs(DisaggServerArgsMixin):
         return self.__dict__.get("_auto_residency_modes", {}).get(component_name)
 
     def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
-        if mode not in (RESIDENT, COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD):
+        if mode not in COMPONENT_RESIDENCY_MODES:
             raise ValueError(f"invalid auto residency mode {mode!r}")
         owner = self._required_resident_components.get(component_name)
         if owner is not None and mode != RESIDENT:

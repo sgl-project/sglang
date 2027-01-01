@@ -9,6 +9,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
+    SNAPSHOT_OFFLOAD,
 )
 
 GIB_BYTES = 1024**3
@@ -48,6 +49,9 @@ DISK_MISS_COST_MULTIPLIER = 24
 # offer them only for small, heavily reused components.
 SHARED_POOL_STAGE_RESIDENT_MAX_BYTES = 16 * GIB_BYTES
 SHARED_POOL_STAGE_RESIDENT_MIN_USES = 4
+# Minimum exposed share of a pinned streamed layer's H2D time even when layer
+# compute exceeds H2D, accounting for PCIe/HBM contention, event sync, and hooks.
+OVERLAPPED_LAYER_RESIDUAL_FRACTION = 0.20
 AUTO_PLACEMENT_LATENCY_TOLERANCE_NS = 0
 # Allow normal measurement noise, but undo a round whose same-shape probe wall
 # time is materially slower than the original layout.
@@ -185,6 +189,12 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
     # Page cache returned to a shared host/device pool when this target stops
     # streaming its layers from the checkpoint mapping.
     released_cache_bytes: int = 0
+    # Overlappable pinned streamed-layer traffic (prefetch_size >= 1, uses > 1),
+    # excluding the cold first-layer load, plus total managed layer calls.
+    overlappable_streamed_bytes: int = 0
+    overlappable_streamed_transfers: int = 0
+    total_managed_layer_calls: int = 0
+    unclamped_h2d_bytes_per_request: int | None = None
 
     def target_mode(self) -> str:
         if self.target_residency_mode is not None:
@@ -205,6 +215,8 @@ class ResidencyTarget(msgspec.Struct, frozen=True):
         target_mode = self.target_mode()
         if target_mode == COMPONENT_OFFLOAD:
             return f"{self.component_name}:component-offload"
+        if target_mode == SNAPSHOT_OFFLOAD:
+            return f"{self.component_name}:snapshot-offload"
         if self.target_layerwise_resident_layers is None:
             return f"{self.component_name}:resident"
         layer_counts = ",".join(
@@ -328,6 +340,8 @@ class AppliedResidencyChange(msgspec.Struct, frozen=True):
     previous_host_pin_budget_state: tuple[int, int] | None = None
     pinned_host_changed: bool = False
     applied_device_delta_bytes: int = 0
+    previous_snapshot_pinned: bool = False
+    target_residency_mode: str | None = None
 
 
 def residency_device_growth_bytes(candidate: ResidencyTarget) -> int:

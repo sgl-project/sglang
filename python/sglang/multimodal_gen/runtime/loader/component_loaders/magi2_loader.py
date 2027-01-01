@@ -41,6 +41,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_sp_group,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+    resolve_magi2_base_dense_dir,
+    resolve_magi2_base_transformer_dir,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
@@ -2312,9 +2316,10 @@ def load_magi2_base_dit(
         quantizer = Magi2NpuQuantizer(
             quantization, "Magi2BaseDiT", device, policy=expert_mxfp4
         )
+    resolved_transformer_dir = resolve_magi2_base_transformer_dir(component_path)
     path = (
-        os.path.join(component_path, "base")
-        if os.path.isdir(os.path.join(component_path, "base"))
+        str(resolved_transformer_dir)
+        if resolved_transformer_dir is not None
         else component_path
     )
     from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -2443,7 +2448,8 @@ def load_magi2_base_dit(
             if gptq:
                 reader.stream_heads = stream_heads
             if comfy and dense_dir:
-                reader.use_bf16_dense(_read_weight_map(dense_dir))
+                resolved_dense_dir = resolve_magi2_base_dense_dir(dense_dir)
+                reader.use_bf16_dense(_read_weight_map(resolved_dense_dir))
             prefetch = (
                 expert_prefetch
                 and reader.stream_heads
@@ -2650,7 +2656,16 @@ def load_magi2_base_dit(
                             if i in arch.moe_layers:
                                 block.mlp.moe_mlp.experts.prepare_grouped_fp8_offload()
                         if device.type == "cuda" and (i + 1) % 8 == 0:
-                            torch.cuda.empty_cache()
+                            next_bytes = (
+                                block_bytes(i + 1) if i + 1 < len(model.blocks) else 0
+                            )
+                            low_mem_thresh = max(8 << 30, 2 * next_bytes + (4 << 30))
+                            try:
+                                free_b, _ = torch.cuda.mem_get_info(quant_device)
+                            except Exception:
+                                free_b = 0
+                            if free_b < low_mem_thresh:
+                                torch.cuda.empty_cache()
             finally:
                 if pending is not None:
                     pool.abort_pending(pending)
@@ -2978,7 +2993,16 @@ def load_magi2_turbo_vae(
     }
     _assert_full_coverage(vae, set(state))
     vae.load_state_dict(state, strict=True, assign=True)
-    return vae.eval()
+    vae = vae.eval()
+    if torch.cuda.is_available():
+        from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
+            should_warmup_magi2_vae_on_load,
+        )
+
+        vae.enable_gpu_ndhwc_fast_path()
+        if should_warmup_magi2_vae_on_load(device):
+            vae.warmup_gpu()
+    return vae
 
 
 def load_magi2_audio_vae(
@@ -3003,7 +3027,11 @@ def load_magi2_audio_vae(
 
     # The module remaps and loads strict, so key drift either way raises there.
     audio_vae.load_weights(raw.items())
-    return audio_vae.to(device=device, dtype=param_dtype).eval()
+    audio_vae = audio_vae.to(device=device, dtype=param_dtype).eval()
+    audio_vae.fold_weight_norm()
+    if torch.cuda.is_available():
+        audio_vae.enable_gpu_fast_path()
+    return audio_vae
 
 
 # MAGI-2 trained with each of these split into its own pre-token; Qwen's grouping

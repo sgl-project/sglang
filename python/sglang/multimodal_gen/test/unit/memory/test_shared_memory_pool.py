@@ -54,6 +54,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
+    SNAPSHOT_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime import (
     plan_peak_vram_savings_bytes,
@@ -368,9 +369,7 @@ def _patch_shared_pool_worker_env(
     monkeypatch.setattr(
         gpu_worker_mod,
         "get_global_component_residency_manager",
-        lambda *_a, **_kw: SimpleNamespace(
-            components_with_mixed_use_dtypes=lambda *_a, **_kw: set()
-        ),
+        lambda *_a, **_kw: SimpleNamespace(component_use_dtypes=lambda *_a, **_kw: {}),
     )
     monkeypatch.setattr(
         targets_mod, "_module_weight_bytes", lambda module: module.full_weight_bytes
@@ -797,8 +796,8 @@ def test_shared_pool_direct_read_vs_page_cache_fallback(monkeypatch):
             if c.component_name == "transformer" and c.permanent_residency
         )
         assert fallback_dit.released_cache_bytes == 50 * GIB_BYTES
-        # Page-cache hit: streamed mapped cost is 0 (coarse offload is 1x full weights).
-        assert fallback_dit.h2d_bytes_per_request == 50 * GIB_BYTES
+        # Page-cache hit: streamed mapped cost is 0 (coarse offload is 1x H2D + 1x D2H).
+        assert fallback_dit.h2d_bytes_per_request == 2 * 50 * GIB_BYTES
 
 
 def test_shared_pool_oversized_mapping_recovery_keeps_disk_streaming_feasible(
@@ -1094,7 +1093,11 @@ def test_shared_pool_demoting_resident_without_managers_reports_no_fake_savings(
 
     discrete_plan, discrete_savings = _solve_under_denoise_pressure(shared=False)
     assert discrete_plan.skip_reason is None
-    assert [c.target_mode() for c in discrete_plan.changes] == [COMPONENT_OFFLOAD]
+    assert len(discrete_plan.changes) == 1
+    assert discrete_plan.changes[0].target_mode() in (
+        COMPONENT_OFFLOAD,
+        SNAPSHOT_OFFLOAD,
+    )
     assert discrete_savings == encoder_bytes
 
 
