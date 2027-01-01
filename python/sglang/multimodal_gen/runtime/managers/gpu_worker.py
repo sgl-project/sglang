@@ -503,7 +503,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ensure_h2d_bandwidth=self._ensure_auto_residency_h2d_bandwidth,
             resolve_cache_key=self._resolve_calibration_cache_key,
             cache_enabled=lambda: bool(envs.SGLANG_AUTO_RESIDENCY_CACHE),
-            get_h2d_bandwidth=lambda: self._auto_residency_h2d_bandwidth,
             world_size=self.server_args.num_gpus,
         )
         self._auto_residency_warmup_budget_bytes = 0

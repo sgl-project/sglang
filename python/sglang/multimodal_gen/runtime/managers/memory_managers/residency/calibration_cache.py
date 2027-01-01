@@ -113,13 +113,13 @@ class CalibrationCacheEntry(msgspec.Struct, frozen=True):
     world_size: int
     probe_a_signature: ProbeASignature
     records: list[WarmupMemoryRecord]
-    h2d_bandwidth_hint_bytes_per_s: float | None = None
 
 
 class ProbeAValidationResult(msgspec.Struct, frozen=True):
     """Outcome of validating a live Probe A record against a cached entry."""
 
     valid: bool
+    matched_index: int | None = None
     reason: str | None = None
     soft_drift_notes: tuple[str, ...] = ()
 
@@ -283,11 +283,6 @@ def _collect_dir_metadata_stats(
     out: dict[str, tuple[int, int]],
     scan_children: bool,
 ) -> None:
-    def record(file_path: Path, rel_label: str) -> None:
-        stat_pair = _stat_file(file_path)
-        if stat_pair is not None:
-            out[rel_label] = stat_pair
-
     try:
         entries = sorted(os.scandir(root), key=lambda entry: entry.name)
     except OSError:
@@ -299,8 +294,9 @@ def _collect_dir_metadata_stats(
             name in ("model_index.json", "config.json")
             or name.endswith(".safetensors.index.json")
         ):
-            rel = f"{prefix}/{name}" if prefix else name
-            record(Path(entry.path), rel)
+            stat_pair = _stat_file(Path(entry.path))
+            if stat_pair is not None:
+                out[f"{prefix}/{name}" if prefix else name] = stat_pair
         elif scan_children and entry.is_dir():
             child_prefix = f"{prefix}/{name}" if prefix else name
             _collect_dir_metadata_stats(
@@ -405,44 +401,7 @@ def _collect_model_fingerprint(server_args: Any) -> dict[str, Any]:
 
     return {
         "model_path": resolved_model_path,
-        "revision": server_args.revision,
-        "model_subfolder": server_args.model_subfolder,
-        "model_variant": server_args.model_variant,
         "files": sorted_files,
-        "lora": {
-            "lora_path": server_args.lora_path,
-            "lora_nickname": server_args.lora_nickname,
-            "lora_scale": server_args.lora_scale,
-            "lora_alpha": server_args.lora_alpha,
-            "lora_merge_mode": server_args.lora_merge_mode,
-            "lora_weight_name": server_args.lora_weight_name,
-            "lora_target_modules": _canonicalize_for_key(
-                server_args.lora_target_modules
-            ),
-            "lora_paths": _canonicalize_for_key(server_args.lora_paths),
-        },
-        "quantization": {
-            "quantization": server_args.quantization,
-            "quantization_ignored_layers": _canonicalize_for_key(
-                server_args.quantization_ignored_layers
-            ),
-            "quantization_overrides": _canonicalize_for_key(
-                server_args.quantization_overrides
-            ),
-            "component_quantizations": _canonicalize_for_key(
-                server_args.component_quantizations
-            ),
-            "component_quantization_ignored_layers": _canonicalize_for_key(
-                server_args.component_quantization_ignored_layers
-            ),
-            "component_precisions": _canonicalize_for_key(
-                server_args.component_precisions
-            ),
-            "nunchaku_config": _canonicalize_for_key(server_args.nunchaku_config),
-            "kv_cache_quant_config": _canonicalize_for_key(
-                server_args.kv_cache_quant_config
-            ),
-        },
     }
 
 
@@ -464,36 +423,29 @@ def _canonicalize_for_key(value: Any) -> Any:
             if canon is not _SKIP:
                 result[str(key)] = canon
         return result
-    if isinstance(value, (list, tuple)):
-        items = []
-        for item in value:
-            canon = _canonicalize_for_key(item)
-            if canon is not _SKIP:
-                items.append(canon)
-        return items
-    if isinstance(value, (set, frozenset)):
-        items = []
-        for item in value:
-            canon = _canonicalize_for_key(item)
-            if canon is not _SKIP:
-                items.append(canon)
-        items.sort(key=lambda elem: msgspec.json.encode(elem, order="deterministic"))
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [
+            canon
+            for item in value
+            if (canon := _canonicalize_for_key(item)) is not _SKIP
+        ]
+        if isinstance(value, (set, frozenset)):
+            items.sort(
+                key=lambda elem: msgspec.json.encode(elem, order="deterministic")
+            )
         return items
     if isinstance(value, msgspec.Struct):
-        struct_dict: dict[str, Any] = {"__type__": type(value).__qualname__}
-        for field_name in value.__struct_fields__:
-            canon = _canonicalize_for_key(getattr(value, field_name))
-            if canon is not _SKIP:
-                struct_dict[field_name] = canon
-        return struct_dict
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        dc_dict: dict[str, Any] = {"__type__": type(value).__qualname__}
-        for dc_field in dataclasses.fields(value):
-            canon = _canonicalize_for_key(getattr(value, dc_field.name))
-            if canon is not _SKIP:
-                dc_dict[dc_field.name] = canon
-        return dc_dict
-    return _SKIP
+        field_names: tuple[str, ...] = value.__struct_fields__
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        field_names = tuple(dc_field.name for dc_field in dataclasses.fields(value))
+    else:
+        return _SKIP
+    obj_dict: dict[str, Any] = {"__type__": type(value).__qualname__}
+    for field_name in field_names:
+        canon = _canonicalize_for_key(getattr(value, field_name))
+        if canon is not _SKIP:
+            obj_dict[field_name] = canon
+    return obj_dict
 
 
 def _serialize_server_args_for_key(server_args: Any) -> dict[str, Any]:
@@ -555,16 +507,6 @@ def compute_calibration_cache_key(
         "compute_capability": (
             list(hw.compute_capability) if hw.compute_capability is not None else None
         ),
-        "world_size": server_args.num_gpus,
-        "tp_size": server_args.tp_size,
-        "sp_size": server_args.sp_degree,
-        "ulysses_degree": server_args.ulysses_degree,
-        "ring_degree": server_args.ring_degree,
-        "kv_gather_degree": server_args.kv_gather_degree,
-        "dp_size": server_args.dp_size,
-        "pp_size": server_args.pp_size,
-        "cfg_parallel": server_args.enable_cfg_parallel,
-        "cfg_parallel_degree": server_args.cfg_parallel_degree,
     }
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
@@ -595,12 +537,10 @@ def save_calibration_cache_entry(
     target_path = calibration_cache_entry_path(
         entry.cache_key, rank=entry.rank, cache_root=cache_root
     )
-    residency_dir = target_path.parent.parent
     entry_dir = target_path.parent
-    os.makedirs(residency_dir, mode=0o700, exist_ok=True)
-    os.chmod(residency_dir, 0o700)
-    os.makedirs(entry_dir, mode=0o700, exist_ok=True)
-    os.chmod(entry_dir, 0o700)
+    for directory in (entry_dir.parent, entry_dir):
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
 
     encoded = msgspec.json.format(msgspec.json.encode(entry), indent=2) + b"\n"
     fd, tmp_path = tempfile.mkstemp(
@@ -695,10 +635,10 @@ def invalidate_calibration_cache(
 
 def _find_cached_probe_a(
     records: Sequence[WarmupMemoryRecord], signature: ProbeASignature
-) -> WarmupMemoryRecord | None:
-    for record in records:
+) -> tuple[int, WarmupMemoryRecord] | None:
+    for idx, record in enumerate(records):
         if probe_a_signature_of(record) == signature:
-            return record
+            return idx, record
     return None
 
 
@@ -713,27 +653,24 @@ def _within_phase_drift_tolerance(live_bytes: int, cached_bytes: int) -> bool:
 def _collect_soft_duration_notes(
     live: WarmupMemoryRecord, cached: WarmupMemoryRecord
 ) -> tuple[str, ...]:
-    notes: list[str] = []
-    if cached.total_duration_ms > 0 and live.total_duration_ms > 0:
-        ratio = (live.total_duration_ms - cached.total_duration_ms) / (
-            cached.total_duration_ms
+    pairs = [("total_duration_ms", cached.total_duration_ms, live.total_duration_ms)]
+    pairs.extend(
+        (
+            f"stage {stage_name}",
+            cached.stage_duration_ms[stage_name],
+            live.stage_duration_ms[stage_name],
         )
-        if abs(ratio) > SOFT_DURATION_DRIFT_LOG_FRACTION:
-            notes.append(
-                f"total_duration_ms {cached.total_duration_ms:.1f} -> "
-                f"{live.total_duration_ms:.1f} ({ratio:+.1%})"
-            )
-    for stage_name in sorted(
-        set(live.stage_duration_ms) & set(cached.stage_duration_ms)
-    ):
-        cached_ms = cached.stage_duration_ms[stage_name]
-        live_ms = live.stage_duration_ms[stage_name]
+        for stage_name in sorted(
+            set(live.stage_duration_ms) & set(cached.stage_duration_ms)
+        )
+    )
+    notes: list[str] = []
+    for label, cached_ms, live_ms in pairs:
         if cached_ms > 0 and live_ms > 0:
             ratio = (live_ms - cached_ms) / cached_ms
             if abs(ratio) > SOFT_DURATION_DRIFT_LOG_FRACTION:
                 notes.append(
-                    f"stage {stage_name}: {cached_ms:.1f}ms -> "
-                    f"{live_ms:.1f}ms ({ratio:+.1%})"
+                    f"{label}: {cached_ms:.1f}ms -> {live_ms:.1f}ms ({ratio:+.1%})"
                 )
     return tuple(notes)
 
@@ -764,11 +701,12 @@ def validate_probe_a(
             reason=f"Probe A signature mismatch: live={live_sig}, cached={entry.probe_a_signature}",
         )
 
-    cached_probe_a = _find_cached_probe_a(entry.records, entry.probe_a_signature)
-    if cached_probe_a is None or not cached_probe_a.succeeded:
+    found = _find_cached_probe_a(entry.records, entry.probe_a_signature)
+    if found is None or not found[1].succeeded:
         return ProbeAValidationResult(
             valid=False, reason="cached entry missing succeeded Probe A record"
         )
+    matched_index, cached_probe_a = found
 
     if live_probe_a.layerwise_layer_uses != cached_probe_a.layerwise_layer_uses:
         return ProbeAValidationResult(
@@ -821,6 +759,7 @@ def validate_probe_a(
 
     return ProbeAValidationResult(
         valid=True,
+        matched_index=matched_index,
         soft_drift_notes=_collect_soft_duration_notes(live_probe_a, cached_probe_a),
     )
 
@@ -829,17 +768,13 @@ def merge_cached_records_with_live_probe_a(
     cached_records: Sequence[WarmupMemoryRecord],
     live_probe_a: WarmupMemoryRecord,
     *,
-    probe_a_signature: ProbeASignature,
+    probe_a_index: int,
 ) -> list[WarmupMemoryRecord]:
-    """Return cached records with the Probe A entry replaced by ``live_probe_a``."""
-    merged: list[WarmupMemoryRecord] = []
-    replaced = False
-    for record in cached_records:
-        if not replaced and probe_a_signature_of(record) == probe_a_signature:
-            merged.append(live_probe_a)
-            replaced = True
-        else:
-            merged.append(record)
-    if not replaced:
-        merged.insert(0, live_probe_a)
+    """Return cached records with the validated Probe A slot replaced."""
+    if not 0 <= probe_a_index < len(cached_records):
+        raise IndexError(
+            f"probe_a_index={probe_a_index} out of range for {len(cached_records)} records"
+        )
+    merged = list(cached_records)
+    merged[probe_a_index] = live_probe_a
     return merged

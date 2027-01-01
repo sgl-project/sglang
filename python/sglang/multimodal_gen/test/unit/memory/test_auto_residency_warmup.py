@@ -120,10 +120,14 @@ def _make_controller(
     modes: dict[str, str] | None = None,
     reports: list[RankResidencyReport] | None = None,
     rank: int = 0,
-    is_output_rank: bool = True,
+    is_output_rank: bool | None = None,
     all_gather=None,
     ensure_h2d_bandwidth=None,
     workload: DefaultWorkload | None = None,
+    resolve_cache_key=None,
+    cache_root=None,
+    world_size: int = 1,
+    seen_records: list[list[WarmupMemoryRecord]] | None = None,
 ) -> tuple[AutoResidencyController, _ResidencyTestServerArgs, list[list[str]]]:
     server_args = _ResidencyTestServerArgs(modes=modes)
     resolved_modules = (
@@ -133,12 +137,14 @@ def _make_controller(
     invalidated: list[list[str]] = []
     default_workload = workload or DefaultWorkload(64, 64, 1, 10)
 
-    def build_report(**_kwargs):
+    def build_report(**kwargs):
+        if seen_records is not None:
+            seen_records.append(list(kwargs["records"]))
         return next(report_iter)
 
     controller = AutoResidencyController(
         rank=rank,
-        is_output_rank=is_output_rank,
+        is_output_rank=(rank == 0) if is_output_rank is None else is_output_rank,
         server_args=server_args,
         get_modules=lambda: resolved_modules,
         build_report=build_report,
@@ -146,6 +152,9 @@ def _make_controller(
         invalidate_strategies=lambda names: invalidated.append(list(names)),
         ensure_h2d_bandwidth=ensure_h2d_bandwidth,
         resolve_workload=lambda _args: default_workload,
+        resolve_cache_key=resolve_cache_key,
+        cache_root=cache_root,
+        world_size=world_size,
     )
     return controller, server_args, invalidated
 
@@ -154,6 +163,7 @@ def _warmup_args(
     *,
     task_type: ModelTaskType = ModelTaskType.T2V,
     calibrate_explicit: bool = False,
+    scheduler_endpoints: list[str] | None = None,
 ) -> SimpleNamespace:
     pipeline_config = PipelineConfig(
         task_type=task_type,
@@ -161,6 +171,7 @@ def _warmup_args(
     )
     pipeline_config.adjust_num_frames = lambda value, **_kwargs: value
     return SimpleNamespace(
+        warmup_mode="server",
         warmup_steps=1,
         warmup_num_frames=None,
         warmup_resolutions=None,
@@ -170,12 +181,16 @@ def _warmup_args(
         enable_breakable_cuda_graph=False,
         pipeline_class_name=None,
         num_gpus=1,
+        scheduler_endpoints=scheduler_endpoints or ["replica-0"],
+        scheduler_rpc_timeout=None,
         pipeline_config=pipeline_config,
         is_arg_explicitly_set=lambda _name: False,
     )
 
 
-def _vae_promotion_report(*, include_savings: bool = True) -> RankResidencyReport:
+def _vae_promotion_report(
+    *, include_savings: bool = True, rank: int = 0
+) -> RankResidencyReport:
     candidate = ResidencyTarget(
         component_name="vae",
         residency_mode=COMPONENT_OFFLOAD,
@@ -202,7 +217,7 @@ def _vae_promotion_report(*, include_savings: bool = True) -> RankResidencyRepor
         else {}
     )
     return RankResidencyReport(
-        rank=0,
+        rank=rank,
         budget_bytes=30 * GIB_BYTES,
         estimated_peak_bytes=10 * GIB_BYTES,
         target_workload_measured=True,
@@ -996,7 +1011,7 @@ def test_probe_oom_raises_without_degrading_and_fatal_error_takes_precedence():
         asyncio.run(server_warmup.run_async_client_warmup(single_args, forward_oom))
 
 
-@pytest.mark.parametrize("action", ["apply", "validate", "rollback"])
+@pytest.mark.parametrize("action", ["check_cache", "apply", "validate", "rollback"])
 def test_auto_residency_req_roundtrips_over_ipc_wire(action):
     req = AutoResidencyReq(action=action)
     decoded = decode_message(encode_message(req), local_types())

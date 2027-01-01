@@ -5,7 +5,7 @@ Guards the exclusion-list SHA-256 key contract and dirty-git-tree bypass,
 atomic JSON persistence with 0700/0600 permissions and fail-closed decoding,
 Probe A hard/soft validation boundaries, replica-wide and DP consensus vetoes,
 Probe A -> check_cache warmup short-circuiting, and immediate cache
-invalidation on validation rollback or P6 runtime OOM demotion.
+invalidation on validation rollback or GPUWorker runtime OOM demotion.
 """
 
 from __future__ import annotations
@@ -17,29 +17,23 @@ import stat
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import msgspec
 import pytest
+import torch
 import torch.nn as nn
 
-from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    decode_message,
-    encode_message,
-    local_types,
-)
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     AutoResidencyReq,
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
-    _merge_auto_residency_results,
+    AsyncSchedulerClient,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
-    HostPinBudget,
-)
+from sglang.multimodal_gen.runtime.managers import gpu_worker as gw
+from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.calibration_cache import (
     CACHE_SCHEMA_VERSION,
     PROBE_A_PHASE_DRIFT_FRACTION,
@@ -56,15 +50,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.calibratio
     save_calibration_cache_entry,
     validate_probe_a,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.residency.orchestrator import (
-    AutoResidencyController,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime import (
-    RuntimeResidencyGovernor,
+    ForwardOOM,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     GIB_BYTES,
@@ -74,20 +65,23 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     PLACEMENT_STATUS_ROLLED_BACK,
     PLACEMENT_STATUS_SKIPPED,
     PLACEMENT_STATUS_VALIDATED,
-    AppliedResidencyChange,
-    AutoResidencyPlan,
     DefaultWorkload,
-    H2DBandwidth,
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
-    Req,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.warmup import request_builder
 from sglang.multimodal_gen.runtime.warmup import server as server_warmup
+from sglang.multimodal_gen.test.unit.memory._helpers import _FakeDeviceModule
+from sglang.multimodal_gen.test.unit.memory.test_auto_residency_warmup import (
+    _make_controller,
+    _vae_promotion_report,
+    _warmup_args,
+)
 
 _TEST_HW = RuntimeHardwareInfo(
     torch_version="2.6.0",
@@ -99,31 +93,14 @@ _TEST_HW = RuntimeHardwareInfo(
     compute_capability=(9, 0),
 )
 
-
-class _CacheTestServerArgs:
-    """Real ServerArgs double implementing the residency controller contract."""
-
-    def __init__(self, modes: dict[str, str] | None = None) -> None:
-        self._configured = dict(modes or {})
-        self._auto: dict[str, str] = {}
-        self._host_pin_budget = HostPinBudget(available_bytes=0, reserve_bytes=0)
-
-    def residency_mode(self, component_name: str) -> str:
-        if component_name in self._auto:
-            return self._auto[component_name]
-        return self._configured.get(component_name, COMPONENT_OFFLOAD)
-
-    def auto_residency_mode(self, component_name: str) -> str | None:
-        return self._auto.get(component_name)
-
-    def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
-        self._auto[component_name] = mode
-
-    def clear_auto_residency_mode(self, component_name: str) -> None:
-        self._auto.pop(component_name, None)
-
-    def host_pin_budget(self) -> HostPinBudget:
-        return self._host_pin_budget
+_VIDEO_DEFAULTS = SamplingParams(
+    width=1280,
+    height=720,
+    num_frames=81,
+    num_inference_steps=35,
+    adjust_frames=False,
+    supported_resolutions=[(1280, 720), (832, 480)],
+)
 
 
 def _make_model_dir(root: Path) -> Path:
@@ -214,7 +191,7 @@ def _entry(
     *,
     rank: int = 0,
     world_size: int = 1,
-    h2d_hint: float | None = 25.0 * GIB_BYTES,
+    probe_a_record: WarmupMemoryRecord | None = None,
 ) -> CalibrationCacheEntry:
     return CalibrationCacheEntry(
         schema_version=CACHE_SCHEMA_VERSION,
@@ -222,87 +199,60 @@ def _entry(
         created_at_unix=1_798_632_000,
         rank=rank,
         world_size=world_size,
-        probe_a_signature=probe_a_signature_of(records[0]),
+        probe_a_signature=probe_a_signature_of(probe_a_record or records[0]),
         records=records,
-        h2d_bandwidth_hint_bytes_per_s=h2d_hint,
     )
 
 
-def _vae_promotion_report(*, rank: int = 0) -> RankResidencyReport:
+def _resident_report(
+    *,
+    component_name: str = "vae",
+    rank: int = 0,
+    budget_bytes: int = 30 * GIB_BYTES,
+    estimated_peak_bytes: int = 10 * GIB_BYTES,
+    demote_savings_bytes: int | None = None,
+    active_components: tuple[str, ...] | None = None,
+) -> RankResidencyReport:
     current = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
-        target_resident_weight_bytes=0,
-        h2d_bytes_per_request=0,
-        target_residency_mode=COMPONENT_OFFLOAD,
-        current_placement=True,
-    )
-    promote = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
+        component_name=component_name,
+        residency_mode=RESIDENT,
         target_resident_weight_bytes=64,
-        h2d_bytes_per_request=10 * GIB_BYTES,
+        h2d_bytes_per_request=0,
         permanent_residency=True,
         target_residency_mode=RESIDENT,
+        current_placement=True,
         target_device_weight_bytes=64,
     )
+    candidates = [current]
+    weight_bytes = demote_savings_bytes or (8 * GIB_BYTES)
+    if demote_savings_bytes is not None:
+        candidates.append(
+            ResidencyTarget(
+                component_name=component_name,
+                residency_mode=RESIDENT,
+                target_resident_weight_bytes=0,
+                h2d_bytes_per_request=0,
+                device_transition_delta_bytes=-demote_savings_bytes,
+                active_device_delta_bytes=-demote_savings_bytes,
+                present_device_delta_bytes=-demote_savings_bytes,
+                inactive_device_delta_bytes=-demote_savings_bytes,
+                target_residency_mode=COMPONENT_OFFLOAD,
+            )
+        )
+    active = active_components or (component_name,)
+    weights = {name: weight_bytes for name in active}
     return RankResidencyReport(
         rank=rank,
-        budget_bytes=30 * GIB_BYTES,
-        estimated_peak_bytes=10 * GIB_BYTES,
+        budget_bytes=budget_bytes,
+        estimated_peak_bytes=estimated_peak_bytes,
+        estimated_peak_bytes_by_phase={"denoise": estimated_peak_bytes},
+        active_components_by_phase={"denoise": active},
+        used_components_by_phase={"denoise": ("vae",)},
+        current_device_weight_bytes_by_component=weights,
+        current_active_weight_bytes_by_component=weights,
         target_workload_measured=True,
-        estimated_request_duration_ns=10_000_000_000,
-        candidate_latency_savings_ns={
-            current.option_key(): 0,
-            promote.option_key(): 1_000_000_000,
-        },
-        candidates=[current, promote],
+        candidates=candidates,
     )
-
-
-def _make_controller(
-    *,
-    cache_root: Path,
-    cache_key: str | None,
-    reports: list[RankResidencyReport],
-    rank: int = 0,
-    world_size: int = 1,
-    all_gather=None,
-    modes: dict[str, str] | None = None,
-    cache_enabled: bool = True,
-    bypass_reason: str | None = None,
-) -> tuple[
-    AutoResidencyController, _CacheTestServerArgs, list[list[WarmupMemoryRecord]]
-]:
-    server_args = _CacheTestServerArgs(modes=modes or {"vae": COMPONENT_OFFLOAD})
-    modules = {"vae": nn.Linear(4, 4, bias=False)}
-    report_iter = iter(reports)
-    seen_records: list[list[WarmupMemoryRecord]] = []
-
-    def build_report(**kwargs):
-        seen_records.append(list(kwargs["records"]))
-        return next(report_iter)
-
-    controller = AutoResidencyController(
-        rank=rank,
-        is_output_rank=(rank == 0),
-        server_args=server_args,
-        get_modules=lambda: modules,
-        build_report=build_report,
-        all_gather=all_gather or (lambda value: [value]),
-        invalidate_strategies=lambda _names: None,
-        resolve_workload=lambda _args: DefaultWorkload(832, 480, 17, 20),
-        resolve_cache_key=lambda: CacheKeyResolution(
-            cache_key=cache_key, bypass_reason=bypass_reason
-        ),
-        cache_enabled=lambda: cache_enabled,
-        cache_root=cache_root,
-        get_h2d_bandwidth=lambda: H2DBandwidth(
-            pinned_bytes_per_second=28.0 * GIB_BYTES
-        ),
-        world_size=world_size,
-    )
-    return controller, server_args, seen_records
 
 
 def test_cache_key_exclusion_list_model_metadata_and_dirty_git_bypass(tmp_path):
@@ -341,25 +291,30 @@ def test_cache_key_exclusion_list_model_metadata_and_dirty_git_bypass(tmp_path):
     # Runtime auto-residency modes mutated after apply must not perturb the key.
     same_compute.set_auto_residency_mode("vae", RESIDENT)
 
-    changed_compute = ServerArgs(
-        model_path=str(model_dir),
-        allow_cudnn_tf32=False,
-    )
-    changed_hw = msgspec.structs.replace(_TEST_HW, driver_version="575.10")
-
     k_base = compute_calibration_cache_key(base, runtime_hw=_TEST_HW, repo_root=repo)
     k_same = compute_calibration_cache_key(
         same_compute, runtime_hw=_TEST_HW, repo_root=repo
     )
-    k_compute = compute_calibration_cache_key(
-        changed_compute, runtime_hw=_TEST_HW, repo_root=repo
-    )
-    k_hw = compute_calibration_cache_key(base, runtime_hw=changed_hw, repo_root=repo)
-
     assert k_base.cache_key is not None and len(k_base.cache_key) == 32
     assert k_base.cache_key == k_same.cache_key
-    assert k_base.cache_key != k_compute.cache_key
-    assert k_base.cache_key != k_hw.cache_key
+
+    # Any non-excluded ServerArgs field (including LoRA, quantization, and
+    # parallelism serialized once through _serialize_server_args_for_key) or
+    # hardware change invalidates the key.
+    for variant in (
+        ServerArgs(model_path=str(model_dir), allow_cudnn_tf32=False),
+        ServerArgs(model_path=str(model_dir), lora_scale=0.5),
+        ServerArgs(model_path=str(model_dir), quantization="fp8"),
+        ServerArgs(model_path=str(model_dir), num_gpus=2, tp_size=2),
+    ):
+        k_variant = compute_calibration_cache_key(
+            variant, runtime_hw=_TEST_HW, repo_root=repo
+        )
+        assert k_variant.cache_key != k_base.cache_key
+
+    changed_hw = msgspec.structs.replace(_TEST_HW, driver_version="575.10")
+    k_hw = compute_calibration_cache_key(base, runtime_hw=changed_hw, repo_root=repo)
+    assert k_hw.cache_key != k_base.cache_key
 
     # Modifying a checkpoint metadata file changes the key without reading weights.
     (model_dir / "transformer" / "config.json").write_text('{"num_layers": 8}')
@@ -448,10 +403,10 @@ def test_probe_a_validation_hard_boundaries_and_soft_timing_drift():
         stage_duration_ms={"DenoisingStage": 2000.0},
     )
     cached_c = _record(width=1280, height=720, num_frames=81, num_inference_steps=4)
-    entry = _entry(key, [cached_a, cached_c])
+    entry = _entry(key, [cached_c, cached_a], probe_a_record=cached_a)
 
     # Boundary pass: exact 256 MiB on small phase, exact 3% on large phase,
-    # plus 2x timing drift (soft only).
+    # plus 2x timing drift (soft only), with matched_index pointing at slot 1.
     large_limit = int(PROBE_A_PHASE_DRIFT_FRACTION * large_phase)
     live_ok = _record(
         phase_peaks={
@@ -463,6 +418,7 @@ def test_probe_a_validation_hard_boundaries_and_soft_timing_drift():
     )
     ok_res = validate_probe_a(live_ok, entry)
     assert ok_res.valid is True
+    assert ok_res.matched_index == 1
     assert len(ok_res.soft_drift_notes) == 2
 
     # 1 byte past the 256 MiB floor fails.
@@ -500,121 +456,225 @@ def test_probe_a_validation_hard_boundaries_and_soft_timing_drift():
     )
     assert validate_probe_a(live_bad_stage_uses, entry).valid is False
 
-    # Merging replaces only Probe A with the live record.
+    # Merging replaces the validated slot directly without re-scanning.
     merged = merge_cached_records_with_live_probe_a(
-        entry.records, live_ok, probe_a_signature=entry.probe_a_signature
+        entry.records, live_ok, probe_a_index=ok_res.matched_index
     )
-    assert merged == [live_ok, cached_c]
+    assert merged == [cached_c, live_ok]
+    with pytest.raises(IndexError):
+        merge_cached_records_with_live_probe_a(entry.records, live_ok, probe_a_index=2)
 
 
-def test_multi_rank_consensus_veto_and_dp_merge_precedence(tmp_path):
-    """Any rank miss vetoes the replica hit and clears stale local files;
-    DP fan-out merge treats any replica miss as a miss; check_cache round-trips
-    over the IPC wire."""
+def test_multi_rank_veto_and_dp_mixed_hit_miss_restart(tmp_path, monkeypatch):
+    """A peer rank miss vetoes the replica hit and deletes stale local files;
+    a DP=2 mixed hit/miss restart fans out through AsyncSchedulerClient, runs
+    remaining probes on both replicas, discards the hitting replica's staged
+    cache records, and saves fresh measurements on both replicas."""
+    monkeypatch.setenv("SGLANG_AUTO_RESIDENCY_CACHE", "1")
     key = "c" * 32
     probe_a = _record(num_inference_steps=4)
-    probe_c = _record(width=1280, height=720, num_frames=81, num_inference_steps=4)
-    probe_b = _record(num_inference_steps=2)
-    path = save_calibration_cache_entry(
-        _entry(key, [probe_a, probe_c, probe_b], rank=0, world_size=2),
-        cache_root=tmp_path,
+    stale_c = _record(
+        width=1280,
+        height=720,
+        num_frames=81,
+        num_inference_steps=4,
+        peak_bytes=12 * GIB_BYTES,
     )
-    assert path.exists()
+    probe_b = _record(num_inference_steps=2)
 
-    # Rank 0 validates locally, but peer rank 1 reports a miss -> replica vetoes.
-    controller, _, _ = _make_controller(
-        cache_root=tmp_path,
-        cache_key=key,
+    # 1. Intra-replica multi-rank veto clears rank 0's local cache file.
+    rank_root = tmp_path / "intra_replica"
+    rank_path = save_calibration_cache_entry(
+        _entry(key, [probe_a, stale_c, probe_b], rank=0, world_size=2),
+        cache_root=rank_root,
+    )
+    assert rank_path.exists()
+    vetoed_ctrl, _, _ = _make_controller(
+        cache_root=rank_root,
+        resolve_cache_key=lambda: CacheKeyResolution(cache_key=key),
         reports=[],
         rank=0,
         world_size=2,
         all_gather=lambda local: [local, (False, "peer cache miss")],
     )
-    resp = controller.check_cache_round([probe_a])
+    resp = vetoed_ctrl.check_cache_round([probe_a])
     assert resp.output["status"] == PLACEMENT_STATUS_CACHE_MISS
-    assert not path.exists()
+    assert not rank_path.exists()
 
-    # DP merge: any cache_miss wins over cache_hit.
-    hit = OutputBatch(output={"status": PLACEMENT_STATUS_CACHE_HIT, "cache_key": key})
-    miss = OutputBatch(output={"status": PLACEMENT_STATUS_CACHE_MISS, "reason": "miss"})
-    assert _merge_auto_residency_results([hit, miss]) is miss
-    assert _merge_auto_residency_results([hit, hit]) is hit
+    # 2. DP=2 mixed hit/miss restart through real AsyncSchedulerClient fan-out
+    #    and run_async_client_warmup. Replica 0 has a valid cache; replica 1 misses.
+    dp_root = tmp_path / "dp_replicas"
+    save_calibration_cache_entry(
+        _entry(key, [probe_a, stale_c, probe_b], rank=0, world_size=2),
+        cache_root=dp_root,
+    )
+    seen_by_replica: list[list[list[WarmupMemoryRecord]]] = [[], []]
+    controllers = [
+        _make_controller(
+            cache_root=dp_root,
+            resolve_cache_key=lambda: CacheKeyResolution(cache_key=key),
+            reports=[_resident_report(rank=replica)],
+            modes={"vae": RESIDENT},
+            rank=replica,
+            world_size=2,
+            workload=DefaultWorkload(832, 480, 17, 20),
+            seen_records=seen_by_replica[replica],
+        )[0]
+        for replica in (0, 1)
+    ]
+    recorded_by_replica: list[list[WarmupMemoryRecord]] = [[], []]
+    endpoints = ["tcp://replica-0", "tcp://replica-1"]
+    args = _warmup_args(task_type=ModelTaskType.T2V, scheduler_endpoints=endpoints)
+    client = AsyncSchedulerClient()
+    client.context = object()
+    client.server_args = args
+    client.request_logger = MagicMock()
 
-    # Wire serialization round-trip for check_cache.
-    wire_req = AutoResidencyReq(action="check_cache")
-    assert decode_message(encode_message(wire_req), local_types()) == wire_req
+    async def forward_one(endpoint, item, _timeout_ms):
+        replica = endpoints.index(endpoint)
+        ctrl = controllers[replica]
+        if isinstance(item, AutoResidencyReq):
+            if item.action == "check_cache":
+                return ctrl.check_cache_round(recorded_by_replica[replica])
+            if item.action == "apply":
+                return ctrl.apply_round(recorded_by_replica[replica])
+            raise AssertionError(f"Unexpected action: {item.action}")
+        # Mirror GPUWorker._record_auto_residency_warmup: live probes discard
+        # any staged cache hit before appending the new measurement.
+        ctrl.discard_pending_cache_hit()
+        live_peak = 15 * GIB_BYTES if item.num_frames == 81 else 8 * GIB_BYTES
+        recorded_by_replica[replica].append(
+            _record(
+                width=item.width,
+                height=item.height,
+                num_frames=item.num_frames,
+                num_inference_steps=item.num_inference_steps,
+                peak_bytes=live_peak,
+            )
+        )
+        return OutputBatch()
+
+    client._forward_one = forward_one
+
+    with (
+        patch.object(
+            request_builder,
+            "get_model_sampling_defaults",
+            return_value=_VIDEO_DEFAULTS,
+        ),
+        patch.object(
+            request_builder, "auto_residency_args_skip_reason", return_value=None
+        ),
+        patch.object(
+            server_warmup, "auto_residency_args_skip_reason", return_value=None
+        ),
+    ):
+        asyncio.run(server_warmup.run_async_client_warmup(args, client.forward))
+        apply_res = asyncio.run(client.forward(AutoResidencyReq(action="apply")))
+
+    assert apply_res.output["status"] == PLACEMENT_STATUS_SKIPPED
+    # Both replicas ran all 3 live probes and planned from live (not stale 12 GiB) data.
+    for replica in (0, 1):
+        assert len(recorded_by_replica[replica]) == 3
+        assert seen_by_replica[replica][0][1].peak_allocated_bytes == 15 * GIB_BYTES
+        saved = load_calibration_cache_entry(
+            key, rank=replica, expected_world_size=2, cache_root=dp_root
+        )
+        assert saved is not None
+        assert saved.records[1].peak_allocated_bytes == 15 * GIB_BYTES
 
 
 @pytest.mark.parametrize(
     "cache_enabled,check_status,expected_sequence",
     [
-        (True, PLACEMENT_STATUS_CACHE_HIT, ["probe-a", "check_cache"]),
+        (True, PLACEMENT_STATUS_CACHE_HIT, [((832, 480, 17), 4), "check_cache"]),
         (
             True,
             PLACEMENT_STATUS_CACHE_MISS,
-            ["probe-a", "check_cache", "probe-c", "probe-b"],
+            [
+                ((832, 480, 17), 4),
+                "check_cache",
+                ((1280, 720, 81), 4),
+                ((832, 480, 17), 2),
+            ],
         ),
-        (False, PLACEMENT_STATUS_CACHE_HIT, ["probe-a", "probe-c", "probe-b"]),
+        (
+            False,
+            PLACEMENT_STATUS_CACHE_HIT,
+            [((832, 480, 17), 4), ((1280, 720, 81), 4), ((832, 480, 17), 2)],
+        ),
     ],
     ids=["cache-hit-skips-b-c", "cache-miss-runs-b-c", "cache-disabled-runs-all"],
 )
 def test_warmup_splits_probe_a_check_cache_and_remaining_probes(
     monkeypatch, cache_enabled, check_status, expected_sequence
 ):
-    """Initial auto-residency warmup runs Probe A, queries check_cache, and
-    skips Probes B/C only on a confirmed cache hit."""
+    """Initial auto-residency warmup builds real probes via build_warmup_reqs,
+    runs Probe A, queries check_cache, and skips Probes B/C only on a hit."""
     monkeypatch.setenv("SGLANG_AUTO_RESIDENCY_CACHE", "1" if cache_enabled else "0")
-    reqs = []
-    for label in ("probe-a", "probe-c", "probe-b"):
-        req = Req(sampling_params=SamplingParams(prompt=label, width=64, height=64))
-        req.set_as_warmup(4 if label != "probe-b" else 2)
-        req.metrics.auto_residency_calibration = True
-        reqs.append(req)
-
-    args = SimpleNamespace(
-        scheduler_endpoints=["replica-0"],
-        pipeline_config=PipelineConfig(task_type=ModelTaskType.T2V),
-    )
-    events: list[str] = []
+    args = _warmup_args(task_type=ModelTaskType.T2V)
+    events: list[object] = []
 
     async def forward(item, **_kwargs):
         if isinstance(item, AutoResidencyReq):
             events.append(item.action)
             return OutputBatch(output={"status": check_status})
-        events.append(item.prompt)
+        events.append(
+            ((item.width, item.height, item.num_frames), item.num_inference_steps)
+        )
         return OutputBatch()
 
     with (
-        patch.object(server_warmup, "auto_residency_skip_reason", return_value=None),
-        patch.object(server_warmup, "build_client_warmup_reqs", return_value=reqs),
-        patch.object(server_warmup, "should_include_warmup_image", return_value=False),
-        patch.object(server_warmup, "should_include_warmup_audio", return_value=False),
+        patch.object(
+            request_builder,
+            "get_model_sampling_defaults",
+            return_value=_VIDEO_DEFAULTS,
+        ),
+        patch.object(
+            request_builder, "auto_residency_args_skip_reason", return_value=None
+        ),
+        patch.object(
+            server_warmup, "auto_residency_args_skip_reason", return_value=None
+        ),
     ):
         asyncio.run(server_warmup.run_async_client_warmup(args, forward))
 
     assert events == expected_sequence
 
 
-def test_validate_rollback_and_p6_oom_demotion_invalidate_active_cache(tmp_path):
-    """A cached startup placement invalidated by either startup validate
-    rollback or a P6 runtime OOM demotion immediately removes its disk entry
-    and clears active_cache_key; failed rounds never write cache files."""
+def test_startup_cache_lifecycle_save_reuse_and_rollback_invalidation(tmp_path):
+    """Fresh misses persist only after validation commits (or optimal skip),
+    restarts feed merged records into planning, and validation rollback deletes
+    cached entries without writing rolled-back measurements."""
     key = "d" * 32
     probe_a = _record(num_inference_steps=4)
     probe_c = _record(width=1280, height=720, num_frames=81, num_inference_steps=4)
     probe_b = _record(num_inference_steps=2)
+    cache_path = calibration_cache_entry_path(key, rank=0, cache_root=tmp_path)
+    workload = DefaultWorkload(832, 480, 17, 20)
 
-    # 1. Cache miss -> apply -> validate commit saves startup records to disk.
+    def resolve_key() -> CacheKeyResolution:
+        return CacheKeyResolution(cache_key=key)
+
     ok_validate = RankResidencyReport(
         rank=0,
         budget_bytes=30 * GIB_BYTES,
         estimated_peak_bytes=10 * GIB_BYTES,
         target_workload_measured=True,
     )
+    shortfall_validate = RankResidencyReport(
+        rank=0,
+        budget_bytes=30 * GIB_BYTES,
+        estimated_peak_bytes=29 * GIB_BYTES,
+        target_workload_measured=True,
+    )
+
+    # 1. Cache miss -> apply -> validate commit saves startup records to disk.
     miss_ctrl, _, _ = _make_controller(
         cache_root=tmp_path,
-        cache_key=key,
+        resolve_cache_key=resolve_key,
         reports=[_vae_promotion_report(), ok_validate],
+        workload=workload,
     )
     assert (
         miss_ctrl.check_cache_round([probe_a]).output["status"]
@@ -624,8 +684,6 @@ def test_validate_rollback_and_p6_oom_demotion_invalidate_active_cache(tmp_path)
         miss_ctrl.apply_round([probe_a, probe_c, probe_b]).output["status"]
         == PLACEMENT_STATUS_ADJUSTED
     )
-    # Not persisted until validate commits.
-    cache_path = calibration_cache_entry_path(key, rank=0, cache_root=tmp_path)
     assert not cache_path.exists()
     assert (
         miss_ctrl.apply_round([probe_a], validate_only=True).output["status"]
@@ -634,19 +692,20 @@ def test_validate_rollback_and_p6_oom_demotion_invalidate_active_cache(tmp_path)
     assert cache_path.exists()
     assert miss_ctrl.active_cache_key == key
 
-    # 2. Restart hits cache -> P6 non-OOM demotion preserves cache -> P6 OOM
-    #    demotion immediately deletes disk entry and clears active_cache_key.
-    hit_ctrl, _, seen_records = _make_controller(
+    # 2. Restart hits cache and passes the merged 3-record set into planning.
+    seen_records: list[list[WarmupMemoryRecord]] = []
+    hit_ctrl, _, _ = _make_controller(
         cache_root=tmp_path,
-        cache_key=key,
+        resolve_cache_key=resolve_key,
         reports=[_vae_promotion_report(), ok_validate],
+        workload=workload,
+        seen_records=seen_records,
     )
     assert (
         hit_ctrl.check_cache_round([probe_a]).output["status"]
         == PLACEMENT_STATUS_CACHE_HIT
     )
     assert hit_ctrl.apply_round([probe_a]).output["status"] == PLACEMENT_STATUS_ADJUSTED
-    # Planner received the merged 3-record calibration set, not just Probe A.
     assert len(seen_records[0]) == 3
     assert (
         hit_ctrl.apply_round([probe_a], validate_only=True).output["status"]
@@ -654,36 +713,12 @@ def test_validate_rollback_and_p6_oom_demotion_invalidate_active_cache(tmp_path)
     )
     assert hit_ctrl.active_cache_key == key
 
-    governor = RuntimeResidencyGovernor(
-        on_oom_demotion=hit_ctrl.invalidate_active_cache
-    )
-    governor.calibrate([probe_a, probe_c], budget_bytes=30 * GIB_BYTES)
-    dummy_plan = AutoResidencyPlan()
-    dummy_applied = [AppliedResidencyChange("vae", RESIDENT)]
-    governor.record_round(dummy_plan, dummy_applied, from_oom=False)
-    assert cache_path.exists()
-    assert hit_ctrl.active_cache_key == key
-
-    governor.record_round(dummy_plan, dummy_applied, from_oom=True)
-    assert not cache_path.exists()
-    assert hit_ctrl.active_cache_key is None
-
-    # 3. Startup validate rollback invalidates a cached entry and never writes
-    #    rolled-back records back to disk.
-    save_calibration_cache_entry(
-        _entry(key, [probe_a, probe_c, probe_b]), cache_root=tmp_path
-    )
-    assert cache_path.exists()
-    shortfall_validate = RankResidencyReport(
-        rank=0,
-        budget_bytes=30 * GIB_BYTES,
-        estimated_peak_bytes=29 * GIB_BYTES,
-        target_workload_measured=True,
-    )
+    # 3. Startup validate rollback invalidates an active cached entry.
     rb_ctrl, _, _ = _make_controller(
         cache_root=tmp_path,
-        cache_key=key,
+        resolve_cache_key=resolve_key,
         reports=[_vae_promotion_report(), shortfall_validate],
+        workload=workload,
     )
     assert (
         rb_ctrl.check_cache_round([probe_a]).output["status"]
@@ -698,8 +733,9 @@ def test_validate_rollback_and_p6_oom_demotion_invalidate_active_cache(tmp_path)
     # 4. A fresh miss that rolls back during validate never writes a cache file.
     no_write_ctrl, _, _ = _make_controller(
         cache_root=tmp_path,
-        cache_key=key,
+        resolve_cache_key=resolve_key,
         reports=[_vae_promotion_report(), shortfall_validate],
+        workload=workload,
     )
     assert (
         no_write_ctrl.check_cache_round([probe_a]).output["status"]
@@ -716,30 +752,13 @@ def test_validate_rollback_and_p6_oom_demotion_invalidate_active_cache(tmp_path)
     assert not cache_path.exists()
     assert no_write_ctrl.active_cache_key is None
 
-    # 5. A fresh miss with no-change (plan optimal) saves the cache cleanly.
-    no_change_report = RankResidencyReport(
-        rank=0,
-        budget_bytes=30 * GIB_BYTES,
-        estimated_peak_bytes=10 * GIB_BYTES,
-        target_workload_measured=True,
-        candidates=[
-            ResidencyTarget(
-                component_name="vae",
-                residency_mode=RESIDENT,
-                target_resident_weight_bytes=64,
-                h2d_bytes_per_request=0,
-                permanent_residency=True,
-                target_residency_mode=RESIDENT,
-                current_placement=True,
-                target_device_weight_bytes=64,
-            )
-        ],
-    )
+    # 5. A fresh miss with no-change (baseline optimal) saves the cache cleanly.
     skip_ctrl, _, _ = _make_controller(
         cache_root=tmp_path,
-        cache_key=key,
-        reports=[no_change_report],
+        resolve_cache_key=resolve_key,
+        reports=[_resident_report()],
         modes={"vae": RESIDENT},
+        workload=workload,
     )
     assert (
         skip_ctrl.check_cache_round([probe_a]).output["status"]
@@ -751,3 +770,114 @@ def test_validate_rollback_and_p6_oom_demotion_invalidate_active_cache(tmp_path)
     )
     assert cache_path.exists()
     assert skip_ctrl.active_cache_key == key
+
+
+def test_gpu_worker_oom_recovery_propagates_cache_invalidation(tmp_path, monkeypatch):
+    """Real GPUWorker wiring keeps the active calibration cache on proactive
+    non-OOM demotion and deletes the rank JSON file on OOM recovery demotion."""
+    key = "e" * 32
+    model_dir = _make_model_dir(tmp_path)
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("SGLANG_DIFFUSION_CACHE_ROOT", str(cache_root))
+    monkeypatch.setenv("SGLANG_AUTO_RESIDENCY_CACHE", "1")
+
+    probe_a = _record(num_inference_steps=4)
+    probe_c = _record(width=1280, height=720, num_frames=81, num_inference_steps=4)
+    probe_b = _record(num_inference_steps=2)
+    cache_path = save_calibration_cache_entry(
+        _entry(key, [probe_a, probe_c, probe_b]), cache_root=cache_root
+    )
+
+    vae = nn.Linear(4, 4, bias=False)
+    text_encoder = nn.Linear(4, 4, bias=False)
+    fake_group = SimpleNamespace(cpu_group=None, world_size=1)
+    monkeypatch.setattr(
+        GPUWorker,
+        "init_device_and_model",
+        lambda self: setattr(
+            self,
+            "pipeline",
+            SimpleNamespace(
+                modules={"vae": vae, "text_encoder": text_encoder},
+                stages=[],
+                component_residency_strategies={},
+            ),
+        ),
+    )
+    for getter in (
+        "get_sp_group",
+        "get_tp_group",
+        "get_cfg_group",
+        "get_pp_group",
+        "get_replica_group",
+    ):
+        monkeypatch.setattr(gw, getter, lambda g=fake_group: g)
+    monkeypatch.setattr(torch, "get_device_module", lambda: _FakeDeviceModule)
+
+    server_args = ServerArgs(model_path=str(model_dir))
+    server_args.set_auto_residency_mode("vae", RESIDENT)
+    server_args.set_auto_residency_mode("text_encoder", RESIDENT)
+    worker = GPUWorker(local_rank=0, rank=0, master_port=30005, server_args=server_args)
+    worker._auto_residency._resolve_cache_key = lambda: CacheKeyResolution(
+        cache_key=key
+    )
+    worker._auto_residency._resolve_workload = lambda _a: DefaultWorkload(
+        832, 480, 17, 20
+    )
+    worker._auto_residency._ensure_h2d_bandwidth = None
+
+    # Activate the cached entry through GPUWorker's real startup cache hit path.
+    worker._auto_residency_warmup_records = [probe_a]
+    assert (
+        worker.check_auto_residency_cache().output["status"]
+        == PLACEMENT_STATUS_CACHE_HIT
+    )
+    worker._auto_residency._build_report = lambda **_kw: _resident_report()
+    assert worker.apply_auto_residency().output["status"] == PLACEMENT_STATUS_SKIPPED
+    assert worker._auto_residency.active_cache_key == key
+    assert len(worker._auto_residency_warmup_records) == 3
+
+    worker._runtime_residency.calibrate(
+        worker._auto_residency_warmup_records,
+        budget_bytes=20 * GIB_BYTES,
+        residents=frozenset({"vae", "text_encoder"}),
+    )
+    workload = DefaultWorkload(1280, 720, 81, 20)
+    shape = (1280, 720, 81)
+
+    # Proactive non-OOM demotion moves text_encoder off GPU but preserves the cache.
+    worker._build_auto_residency_report = lambda **_kw: _resident_report(
+        component_name="text_encoder",
+        budget_bytes=16 * GIB_BYTES,
+        estimated_peak_bytes=18 * GIB_BYTES,
+        demote_savings_bytes=4 * GIB_BYTES,
+        active_components=("text_encoder", "vae"),
+    )
+    assert worker._demote_runtime_residency(
+        workload=workload,
+        measured_need_bytes=18 * GIB_BYTES,
+        required_savings_bytes=2 * GIB_BYTES,
+        reason="proactive shrink",
+    )
+    assert server_args.auto_residency_mode("text_encoder") == COMPONENT_OFFLOAD
+    assert cache_path.exists()
+    assert worker._auto_residency.active_cache_key == key
+
+    # Live OOM recovery propagates from_oom=True -> governor -> invalidate_active_cache.
+    worker._auto_residency_budget_bytes = lambda: 12 * GIB_BYTES
+    worker._build_auto_residency_report = lambda **_kw: _resident_report(
+        budget_bytes=12 * GIB_BYTES,
+        estimated_peak_bytes=18 * GIB_BYTES,
+        demote_savings_bytes=8 * GIB_BYTES,
+    )
+    worker._last_forward_oom = ForwardOOM(
+        failed_bytes=1 * GIB_BYTES,
+        observed_peak_bytes=17 * GIB_BYTES,
+        live_allocated_bytes=17 * GIB_BYTES,
+        traceback="tb",
+        budget_bytes=12 * GIB_BYTES,
+    )
+    assert worker._demote_after_oom(workload=workload, shape=shape)
+    assert server_args.auto_residency_mode("vae") == COMPONENT_OFFLOAD
+    assert not cache_path.exists()
+    assert worker._auto_residency.active_cache_key is None

@@ -7,6 +7,8 @@ import os
 import time
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
+import msgspec
+
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply import (
     apply_residency_changes,
     commit_residency_changes,
@@ -160,6 +162,19 @@ def format_calibration_timing(records: Sequence[WarmupMemoryRecord]) -> str:
     )
 
 
+class _LocalCacheProbe(msgspec.Struct, frozen=True):
+    """Per-rank calibration cache inspection result gathered across the replica."""
+
+    cache_key: str | None = None
+    merged_records: list[WarmupMemoryRecord] | None = None
+    has_file: bool = False
+    reason: str | None = None
+
+    @property
+    def hit(self) -> bool:
+        return self.merged_records is not None
+
+
 class AutoResidencyController:
     """Coordinates replica-wide apply, validation, commit, and rollback rounds."""
 
@@ -180,7 +195,6 @@ class AutoResidencyController:
         resolve_cache_key: Callable[[], CacheKeyResolution] | None = None,
         cache_enabled: Callable[[], bool] | None = None,
         cache_root: str | os.PathLike[str] | None = None,
-        get_h2d_bandwidth: Callable[[], H2DBandwidth | None] | None = None,
         world_size: int = 1,
     ) -> None:
         self.rank = rank
@@ -195,7 +209,6 @@ class AutoResidencyController:
         self._resolve_cache_key = resolve_cache_key
         self._cache_enabled = cache_enabled or (lambda: True)
         self._cache_root = cache_root
-        self._get_h2d_bandwidth = get_h2d_bandwidth
         self._world_size = world_size
         self.applied: list[AppliedResidencyChange] = []
         self.last_applied_plan: AutoResidencyPlan | None = None
@@ -209,14 +222,7 @@ class AutoResidencyController:
     def _probe_local_cache(
         self,
         records: Sequence[WarmupMemoryRecord],
-    ) -> tuple[
-        str | None,
-        CalibrationCacheEntry | None,
-        WarmupMemoryRecord | None,
-        bool,
-        bool,
-        str | None,
-    ]:
+    ) -> _LocalCacheProbe:
         """Inspect this rank's cache file against the live Probe A record.
 
         Fenced so any local exception becomes a miss before ``_all_gather``.
@@ -225,43 +231,23 @@ class AutoResidencyController:
         local_has_file = False
         try:
             if not self._cache_enabled():
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    False,
-                    "disabled via SGLANG_AUTO_RESIDENCY_CACHE",
+                return _LocalCacheProbe(
+                    reason="disabled via SGLANG_AUTO_RESIDENCY_CACHE"
                 )
             if self._resolve_cache_key is None:
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    False,
-                    "calibration cache key resolver not configured",
+                return _LocalCacheProbe(
+                    reason="calibration cache key resolver not configured"
                 )
             resolution = self._resolve_cache_key()
             local_key = resolution.cache_key
             if local_key is None:
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    False,
-                    resolution.bypass_reason or "cache key unavailable",
+                return _LocalCacheProbe(
+                    reason=resolution.bypass_reason or "cache key unavailable"
                 )
             live_probe_a = records[-1] if records else None
             if live_probe_a is None:
-                return (
-                    local_key,
-                    None,
-                    None,
-                    False,
-                    False,
-                    "no Probe A measurement recorded",
+                return _LocalCacheProbe(
+                    cache_key=local_key, reason="no Probe A measurement recorded"
                 )
             entry_path = calibration_cache_entry_path(
                 local_key, rank=self.rank, cache_root=self._cache_root
@@ -279,16 +265,15 @@ class AutoResidencyController:
                     if local_has_file
                     else "cache miss"
                 )
-                return local_key, None, live_probe_a, False, local_has_file, reason
+                return _LocalCacheProbe(
+                    cache_key=local_key, has_file=local_has_file, reason=reason
+                )
             validation = validate_probe_a(live_probe_a, entry)
-            if not validation.valid:
-                return (
-                    local_key,
-                    entry,
-                    live_probe_a,
-                    False,
-                    local_has_file,
-                    validation.reason or "Probe A validation failed",
+            if not validation.valid or validation.matched_index is None:
+                return _LocalCacheProbe(
+                    cache_key=local_key,
+                    has_file=local_has_file,
+                    reason=validation.reason or "Probe A validation failed",
                 )
             for note in validation.soft_drift_notes:
                 logger.debug(
@@ -296,7 +281,16 @@ class AutoResidencyController:
                     self.rank,
                     note,
                 )
-            return local_key, entry, live_probe_a, True, local_has_file, None
+            merged = merge_cached_records_with_live_probe_a(
+                entry.records,
+                live_probe_a,
+                probe_a_index=validation.matched_index,
+            )
+            return _LocalCacheProbe(
+                cache_key=local_key,
+                merged_records=merged,
+                has_file=local_has_file,
+            )
         except Exception as error:
             reason = describe_error(error)
             logger.warning(
@@ -305,7 +299,9 @@ class AutoResidencyController:
                 reason,
                 exc_info=True,
             )
-            return local_key, None, None, False, local_has_file, reason
+            return _LocalCacheProbe(
+                cache_key=local_key, has_file=local_has_file, reason=reason
+            )
 
     def check_cache_round(
         self,
@@ -321,48 +317,34 @@ class AutoResidencyController:
         self._pending_cache_key = None
         self._miss_cache_key = None
 
-        (
-            local_key,
-            local_entry,
-            local_live_probe_a,
-            local_hit,
-            local_has_file,
-            local_reason,
-        ) = self._probe_local_cache(records)
-
-        gathered = self._all_gather((local_hit, local_reason))
+        probe = self._probe_local_cache(records)
+        gathered = self._all_gather((probe.hit, probe.reason))
         all_hit = bool(gathered) and all(hit for hit, _ in gathered)
 
         if all_hit:
-            assert local_entry is not None
-            assert local_live_probe_a is not None
-            assert local_key is not None
-            merged = merge_cached_records_with_live_probe_a(
-                local_entry.records,
-                local_live_probe_a,
-                probe_a_signature=local_entry.probe_a_signature,
-            )
-            self._pending_cached_records = merged
-            self._pending_cache_key = local_key
+            assert probe.merged_records is not None
+            assert probe.cache_key is not None
+            self._pending_cached_records = probe.merged_records
+            self._pending_cache_key = probe.cache_key
             if self.is_output_rank:
                 logger.info(
                     "Auto residency: calibration cache hit (key=%s, %d records); "
                     "skipping remaining probes.",
-                    local_key[:12],
-                    len(merged),
+                    probe.cache_key[:12],
+                    len(probe.merged_records),
                 )
             return OutputBatch(
                 output={
                     "status": PLACEMENT_STATUS_CACHE_HIT,
-                    "cache_key": local_key,
+                    "cache_key": probe.cache_key,
                 }
             )
 
-        if local_key is not None and local_has_file:
+        if probe.cache_key is not None and probe.has_file:
             invalidate_calibration_cache(
-                local_key, rank=self.rank, cache_root=self._cache_root
+                probe.cache_key, rank=self.rank, cache_root=self._cache_root
             )
-        self._miss_cache_key = local_key
+        self._miss_cache_key = probe.cache_key
         first_reason = next(
             (reason for hit, reason in gathered if not hit and reason),
             "cache miss",
@@ -404,9 +386,6 @@ class AutoResidencyController:
             return False
         if not records or not all(record.succeeded for record in records):
             return False
-        h2d_bandwidth = (
-            self._get_h2d_bandwidth() if self._get_h2d_bandwidth is not None else None
-        )
         entry = CalibrationCacheEntry(
             schema_version=CACHE_SCHEMA_VERSION,
             cache_key=cache_key,
@@ -415,11 +394,6 @@ class AutoResidencyController:
             world_size=self._world_size,
             probe_a_signature=probe_a_signature_of(records[0]),
             records=list(records),
-            h2d_bandwidth_hint_bytes_per_s=(
-                h2d_bandwidth.pinned_bytes_per_second
-                if h2d_bandwidth is not None
-                else None
-            ),
         )
         try:
             save_calibration_cache_entry(entry, cache_root=self._cache_root)
