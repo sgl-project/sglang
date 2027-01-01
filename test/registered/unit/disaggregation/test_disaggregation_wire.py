@@ -19,7 +19,7 @@ import msgspec
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -4686,6 +4686,238 @@ class _MoriTestCase(CustomTestCase):
         with self.assertLogs(self.mori_conn.logger, level="ERROR") as logs:
             manager._serve_control_messages(recv, parse, handle)
         return logs.records
+
+
+class _MoriLoopbackEngine:
+    """An in-process byte-copy boundary for MoRI's transport, not its routing."""
+
+    def __init__(self):
+        self.memory = {}
+        self.next_uid = 0
+
+    def get_engine_desc(self):
+        return SimpleNamespace(key="local")
+
+    def register_memory(self, ptr, length, device, location):
+        self.memory[ptr] = np.frombuffer(
+            (ctypes.c_ubyte * length).from_address(ptr), np.uint8
+        )
+        return ptr, length
+
+    def deregister_memory(self, desc):
+        pass
+
+    def allocate_transfer_uid(self):
+        self.next_uid += 1
+        return self.next_uid
+
+    def batch_write(
+        self, src_descs, src_offsets, dst_descs, dst_offsets, lengths, uids
+    ):
+        for src, dst, src_runs, dst_runs, sizes in zip(
+            src_descs, dst_descs, src_offsets, dst_offsets, lengths
+        ):
+            source, target = self.memory[src[0]], self.memory[dst[0]]
+            for begin, end, size in zip(src_runs, dst_runs, sizes):
+                if (
+                    min(begin, end) < 0
+                    or begin + size > source.size
+                    or end + size > target.size
+                ):
+                    raise ValueError("MoRI copy range is outside the registered buffer")
+                target[end : end + size] = source[begin : begin + size]
+        return [Mock() for _ in uids]
+
+
+class TestMoriGroupedMlaPP(_MoriTestCase):
+    """Grouped descriptors of a PP stage must address matching full-model peer
+    regions instead of treating the descriptor list as one entry per layer."""
+
+    LAYOUTS = {
+        "fused": "K0 K1 K3 K5 I0 I1 I3 I5 R2 R4".split(),
+        "split": "K0 K1 K3 K5 P0 P1 P3 P5 S0 S1 S3 S5 R2 R4".split(),
+    }
+    DEST_INDICES = {
+        "fused": [2, 3, 6, 7, 8, 9],
+        "split": [2, 3, 6, 7, 10, 11, 12, 13],
+    }
+
+    def _sender(self, layout):
+        names = self.LAYOUTS[layout]
+        indices = self.DEST_INDICES[layout]
+        local_names = [names[index] for index in indices]
+        sources = {
+            name: np.full((16, 8 * (local_names.index(name) + 1)), index + 1, np.uint8)
+            for index, name in enumerate(local_names)
+        }
+        local_widths = {name: array.shape[1] for name, array in sources.items()}
+        full_locals = {
+            "fused": ["K3", "K5", "K3", "K5", "I3", "I5", "I3", "I5", "R2", "R4"],
+            "split": [
+                "K3",
+                "K5",
+                "K3",
+                "K5",
+                "P3",
+                "P5",
+                "P3",
+                "P5",
+                "S3",
+                "S5",
+                "S3",
+                "S5",
+                "R2",
+                "R4",
+            ],
+        }[layout]
+        destinations = {
+            name: np.full((16, local_widths[local]), 0xEE, dtype=np.uint8)
+            for name, local in zip(names, full_locals)
+        }
+        engine = _MoriLoopbackEngine()
+        conn = self.mori_conn
+        transport = conn.MoriTransport(engine=engine)
+        with (
+            get_context().override_server_args(
+                host="127.0.0.1",
+                disaggregation_transfer_backend="mori",
+                enable_trace=False,
+            ),
+            patch.object(conn.MoriKVManager, "register_to_bootstrap"),
+            patch(
+                "sglang.srt.disaggregation.common.conn.PPConsensusStore",
+                return_value={},
+            ),
+            get_parallel().override(
+                pp_size=2,
+                pp_rank=1,
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dp_rank=0,
+                attn_dcp_rank=0,
+                enable_dsa_cache_layer_split=False,
+                pp_group=None,
+            ),
+            patch.object(conn.MoriKVManager, "_start_bootstrap_thread"),
+            patch(
+                "sglang.srt.disaggregation.mori.transport.MemoryLocationType",
+                SimpleNamespace(CPU=-1, GPU=0),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                return_value=(1000, Mock()),
+            ),
+            patch.object(
+                conn.MoriKVManager,
+                "init_engine",
+                new=lambda self: setattr(self, "transport", transport),
+            ),
+        ):
+            args = KVArgs()
+            args.engine_rank = args.gpu_id = args.system_dp_rank = 0
+            args.pp_rank = 1
+            args.kv_data_ptrs = [array.ctypes.data for array in sources.values()]
+            args.kv_data_lens = [array.nbytes for array in sources.values()]
+            args.kv_item_lens = [array.shape[1] for array in sources.values()]
+            args.kv_layer_ids = []
+            args.kv_cache_dtype_str = "bf16"
+            args.kv_layout = None
+            args.watermark_policy = None
+            args.ib_device = ""
+            args.num_draft_entries = 0
+            args.aux_data_ptrs = args.aux_data_lens = args.aux_item_lens = []
+            args.state_types = args.state_data_ptrs = args.state_data_lens = []
+            args.is_hybrid_mla_backend = False
+            args.swa_kv_cache_layout = None
+            args.kv_head_num = args.total_kv_head_num = 1
+            args.page_size = 1
+            args.prefill_start_layer = args.prefill_swa_start_layer = 2
+            args.prefill_end_layer = 6
+            args.mla_compression_ratios = [4, 4, 128, 4, 128, 4]
+            manager = conn.MoriKVManager(
+                args,
+                DisaggregationMode.PREFILL,
+                SimpleNamespace(enable_pd_role_switch=True),
+                is_mla_backend=True,
+            )
+        self.addCleanup(manager.teardown)
+        self.assertIs(manager.transport, transport)
+        keys = conn.BufferKeys.for_buffers([0] * len(destinations), [], [])
+        for key, array in zip(keys.kv, destinations.values()):
+            engine.memory[array.ctypes.data] = array.reshape(-1)
+        manager._peers["decode"] = conn.PeerBuffers(
+            remote=conn.MoriRemoteBuffers(
+                descs={
+                    key: (array.ctypes.data, array.nbytes)
+                    for key, array in zip(keys.kv, destinations.values())
+                }
+            ),
+            keys=keys,
+        )
+        return manager, local_names, sources, destinations
+
+    def test_noncontiguous_pages_reach_the_matching_group_destinations(self):
+        """Fused and split index groups copy only the requested rows into all
+        corresponding peer groups; unrelated layers retain their contents."""
+        for layout, names in self.LAYOUTS.items():
+            with self.subTest(layout=layout):
+                manager, local_names, sources, destinations = self._sender(layout)
+                expected = {name: array.copy() for name, array in destinations.items()}
+                for local, full in zip(local_names, self.DEST_INDICES[layout]):
+                    expected[names[full]][[7, 8, 11]] = sources[local][[1, 2, 5]]
+                handles = manager.send_kvcache(
+                    SimpleNamespace(engine_key="decode", dst_kv_layer_ids=[]),
+                    np.array([1, 2, 5], dtype=np.int32),
+                    np.array([7, 8, 11], dtype=np.int32),
+                )
+                self.assertEqual(len(handles), len(sources))
+                for name, array in destinations.items():
+                    np.testing.assert_array_equal(array, expected[name], err_msg=name)
+
+    def test_route_precedence_and_plain_mla_fallback(self):
+        """Explicit-ID and equality routes stay ahead of grouped slicing,
+        and the plain-MLA fallback retains its original interval."""
+        manager, _, _, _ = self._sender("split")
+        local = manager._local_keys.kv
+        src, dst, count = manager._get_mla_kv_key_slices(local, [])
+        self.assertEqual((src, dst, count), (local, local, len(local)))
+
+        peer_keys = manager._peers["decode"].keys.kv
+        manager.kv_args.kv_layer_ids = [3, 5] * 3 + [2, 4]
+        dst_ids = [3, 5] * 4 + [2, 4] + [0, 0, 0, 0]
+        src, dst, count = manager._get_mla_kv_key_slices(peer_keys, dst_ids)
+        self.assertEqual(dst[:6], list(peer_keys[:6]))
+        self.assertEqual(dst[6:], list(peer_keys[8:10]))
+        self.assertEqual(count, len(local))
+
+        manager.kv_args.mla_compression_ratios = None
+        manager.kv_args.kv_layer_ids = []
+        src, dst, count = manager._get_mla_kv_key_slices(peer_keys, [])
+        self.assertEqual(list(dst), list(peer_keys[2:10]))
+        self.assertEqual(count, len(local))
+
+    def test_incomplete_group_mapping_rejects_before_any_peer_write(self):
+        """A grouped peer missing a source layer must not receive partial writes."""
+        manager, _, _, destinations = self._sender("fused")
+        before = {name: array.copy() for name, array in destinations.items()}
+        peer = manager._peers["decode"]
+        descs = peer.remote.descs
+        keys = self.mori_conn.BufferKeys.for_buffers([0] * 9, [], [])
+        manager._peers["decode"] = self.mori_conn.PeerBuffers(
+            remote=self.mori_conn.MoriRemoteBuffers(
+                descs={key: descs[old] for key, old in zip(keys.kv, descs)}
+            ),
+            keys=keys,
+        )
+        with self.assertRaisesRegex(RuntimeError, "mapping is incomplete"):
+            manager.send_kvcache(
+                SimpleNamespace(engine_key="decode", dst_kv_layer_ids=[]),
+                np.array([1, 2], dtype=np.int32),
+                np.array([7, 8], dtype=np.int32),
+            )
+        self.assertEqual(manager.transport._engine.next_uid, 0)
+        for name, array in destinations.items():
+            np.testing.assert_array_equal(array, before[name], err_msg=name)
 
 
 class TestMoriLegacyControlMessages(_MoriTestCase):
