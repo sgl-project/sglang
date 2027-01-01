@@ -1,6 +1,8 @@
-"""Tests for deferred chunked-prefill aborts."""
+"""Tests for aborts of queued requests and deferred chunked-prefill aborts."""
 
+import itertools
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -23,7 +25,11 @@ from sglang.srt.disaggregation.common.conn import (  # noqa: E402
 )
 from sglang.srt.disaggregation.common.messages import AckTarget  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
-from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
+from sglang.srt.managers.io_struct import (  # noqa: E402
+    AbortReq,
+    BatchTokenIDOutput,
+    row_output_ids,
+)
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
@@ -33,7 +39,12 @@ from sglang.srt.managers.scheduler_components import (  # noqa: E402
 from sglang.srt.managers.scheduler_components.inflight_steps import (  # noqa: E402
     InflightSteps,
 )
+from sglang.srt.managers.scheduler_components.output_streamer import (  # noqa: E402
+    SchedulerOutputStreamer,
+)
 from sglang.srt.managers.scheduler_components.request_list import move  # noqa: E402
+from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 from sglang.test.scheduler_test_utils import (  # noqa: E402
     FakeReq,
     empty_request_lists,
@@ -206,6 +217,118 @@ class TestPendingChunkedAbortRace(CustomTestCase):
                 self.assertEqual(
                     abort_req.finished_reason, req.finished_reason.to_json()
                 )
+
+
+class TestAbortReturnsUnsentOutput(CustomTestCase):
+    """REGRESSION: a client abort of a retracted request returns every token the
+    request generated, as the abort of a running request does, not only the
+    tokens already sent at the last stream interval."""
+
+    def setUp(self):
+        enter_scope(self, published_topology())
+
+    def _abort_retracted(
+        self,
+        num_outputs,
+        *,
+        stream=False,
+        stream_interval=None,
+        return_routed_experts=False,
+        between_chunks=False,
+        make_abort=lambda rid: AbortReq(rid=rid),
+    ):
+        """Generate, retract and abort one request; return the rows sent to the
+        detokenizer and the messages sent to the tokenizer."""
+        req = Req(
+            rid="retracted",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2, 3]),
+            sampling_params=SamplingParams(stream_interval=stream_interval),
+            stream=stream,
+            return_routed_experts=return_routed_experts,
+        )
+        sched = _make_scheduler(None, chunked_req=None, running_reqs=[])
+        sched.output_streamer = SchedulerOutputStreamer(
+            send_to_detokenizer=sched.ipc_channels.send_to_detokenizer,
+            tree_cache=sched.tree_cache,
+            server_args=Mock(),
+            is_generation=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            skip_tokenizer_init=False,
+            enable_hicache_storage=lambda: False,
+        )
+        sched.init_request_retirer()
+        for token in range(100, 100 + num_outputs):
+            req.output_ids.append(token)
+            sched.output_streamer.stream_output([req], return_logprob=False)
+        req.reset_for_retract()
+
+        move([req], sched.chunked_reqs if between_chunks else sched.waiting_queue)
+        sched.abort_request(make_abort(req.rid))
+        sched.process_pending_chunked_abort()
+
+        self.assertIsNone(req.owner_list)
+        channels = sched.ipc_channels
+        rows = [
+            (list(row_output_ids(output, i)), output.finished_reasons[i])
+            for (output,), _ in channels.send_to_detokenizer.send_output.call_args_list
+            if isinstance(output, BatchTokenIDOutput)
+            for i in range(len(output.rids))
+        ]
+        to_tokenizer = [
+            call.args[0] for call in channels.send_to_tokenizer.send_output.mock_calls
+        ]
+        return rows, to_tokenizer
+
+    def test_every_token_is_returned_once_and_in_order(self):
+        """The end must travel behind the tokens: the tokenizer drops what
+        arrives after it, and a separate abort message skips the detokenizer."""
+        modes = (
+            dict(stream=False),
+            dict(stream=True, stream_interval=7),
+            dict(stream=True, stream_interval=7, return_routed_experts=True),
+        )
+        # Without streaming nothing is sent before the 50th token, and 50 leaves
+        # no token unsent: only the end may then overtake the last send.
+        for mode, num_outputs, between_chunks in itertools.product(
+            modes, (1, 49, 50, 60), (False, True)
+        ):
+            with self.subTest(**mode, n=num_outputs, between_chunks=between_chunks):
+                rows, to_tokenizer = self._abort_retracted(
+                    num_outputs, between_chunks=between_chunks, **mode
+                )
+
+                self.assertEqual(
+                    [token for tokens, _ in rows for token in tokens],
+                    list(range(100, 100 + num_outputs)),
+                )
+                self.assertEqual(
+                    [reason for _, reason in rows if reason is not None],
+                    [FINISH_ABORT("Abort in waiting queue").to_json()],
+                )
+                self.assertIsNotNone(rows[-1][1])
+                self.assertEqual(to_tokenizer, [])
+
+    def test_other_aborts_keep_the_abort_message(self):
+        """No tokens to return, tokens whose routed experts are gone, and an
+        abort that answers with an error."""
+        cases = (
+            ("no output", 0, {}, None),
+            ("routed experts", 60, dict(return_routed_experts=True), None),
+            ("timeout", 60, dict(make_abort=_timeout_abort), 503),
+        )
+        for (name, num_outputs, fields, status), between_chunks in itertools.product(
+            cases, (False, True)
+        ):
+            with self.subTest(name, between_chunks=between_chunks):
+                rows, to_tokenizer = self._abort_retracted(
+                    num_outputs, between_chunks=between_chunks, **fields
+                )
+
+                self.assertEqual([reason for _, reason in rows if reason], [])
+                (abort_req,) = to_tokenizer
+                reason = abort_req.finished_reason
+                self.assertEqual(reason and reason["status_code"], status)
 
 
 class _SendBookkeeping(CommonKVManager):
