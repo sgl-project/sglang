@@ -24,6 +24,7 @@ import triton
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.diffusion import (
+    apply_ltx2_interleaved_rotary_emb,
     apply_ltx2_split_rotary_emb,
     can_use_fused_inplace_qknorm_rope,
     can_use_fused_rope_rotate_half_fp32,
@@ -631,6 +632,38 @@ def test_ltx2_split_rotary_matches_eager(seq_len, layout):
     x, cos, sin = _ltx2_split_rope_inputs(2, seq_len, layout)
     out = apply_ltx2_split_rotary_emb(x, cos, sin)
     torch.testing.assert_close(out, _ltx2_split_rope_reference(x, cos, sin))
+
+
+def _ltx2_interleaved_rotary_reference(x, cos, sin):
+    """The eager path of ``apply_interleaved_rotary_emb`` in ``dits/ltx_2.py``."""
+    x_real, x_imag = x.unflatten(2, (-1, 2)).unbind(-1)
+    x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(2)
+    return x * cos + x_rotated * sin
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "token_broadcast", "tp_sliced"])
+@pytest.mark.parametrize("seq_len", [1, 57, 64])
+def test_ltx2_interleaved_rotary_matches_eager(seq_len, layout):
+    """Every eager BF16 rounding boundary is kept, including masked tail tiles."""
+    batch, inner_dim = 2, 512
+    generator = torch.Generator(device="cuda").manual_seed(0)
+
+    def randn(*shape):
+        return torch.randn(
+            shape, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+
+    x = randn(batch, seq_len, inner_dim)
+    rows = 1 if layout == "token_broadcast" else seq_len
+    if layout == "tp_sliced":
+        wide = randn(batch, rows, 2 * inner_dim)
+        cos, sin = wide[:, :, :inner_dim], wide[:, :, inner_dim:]
+    else:
+        cos, sin = randn(batch, rows, inner_dim), randn(batch, rows, inner_dim)
+    out = apply_ltx2_interleaved_rotary_emb(x, cos, sin)
+    expected = _ltx2_interleaved_rotary_reference(x, cos, sin)
+    assert out.is_contiguous()
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
 if __name__ == "__main__":
