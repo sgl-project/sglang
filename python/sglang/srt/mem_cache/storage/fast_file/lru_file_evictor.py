@@ -316,6 +316,13 @@ class LRUFileEvictor:
             self._lru[suffixed_key] = size
             self._total_bytes += size
 
+    def is_tracked(self, suffixed_key: str) -> bool:
+        """Whether this instance accounts for the key, including reservations."""
+        if not self._eviction_enabled:
+            return False
+        with self._lock:
+            return suffixed_key in self._lru
+
     def forget(self, suffixed_key: str) -> bool:
         """Drop the accounting of a page that is missing or was removed.
 
