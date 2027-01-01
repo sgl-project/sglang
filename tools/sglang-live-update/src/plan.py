@@ -51,7 +51,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     """Rank work and diagnostics for one complete batch.
 
     The Model Forward planner emits Python targets in functions and Triton
-    targets in kernel_families. Refusals leave role_files and rerun empty.
+    names in kernel_targets. Refusals leave role_files and rerun empty.
     Check live_eligible before acting on any level or individual function.
     """
 
@@ -59,6 +59,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     rerun: tuple[Stage, ...] = ()
     functions: tuple[FunctionPlan, ...] = ()
     kernel_paths: tuple[str, ...] = ()
+    kernel_targets: tuple[str, ...] = ()
     kernel_families: tuple[tuple[str, str], ...] = ()
     target_roles: tuple[ProcessRole, ...] = ()
     role_files: dict[ProcessRole, tuple[str, ...]] = {}
@@ -260,6 +261,7 @@ def _classify(
     functions = []
     paths = set()
     families = set()
+    kernel_targets = set()
     pinned = {key.partition(".<locals>.")[0] for key in record.pinned}
     bindings = {
         key.partition(".<locals>.")[0]
@@ -290,6 +292,7 @@ def _classify(
                     "LU_KERNEL_UNCERTIFIED", f"No owner for {family}", path, name
                 )
             families.add((path, family))
+            kernel_targets.add(f"{path}::{name}")
 
         for name in diff.symbols:
             key = f"{path}::{name}"
@@ -349,6 +352,7 @@ def _classify(
         functions=tuple(functions),
         kernel_paths=tuple(sorted({path for path, _ in families})),
         kernel_families=tuple(sorted(families)),
+        kernel_targets=tuple(sorted(kernel_targets)),
         target_roles=(ProcessRole.RANK,),
         role_files={ProcessRole.RANK: files},
         semantic_files=files,

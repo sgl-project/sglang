@@ -184,6 +184,7 @@ def test_triton_requires_matching_owner_and_observation():
     result = preview([edit], [record], kernels=[Triton()])
     assert result.live_eligible and result.rebuild_graphs
     assert result.kernel_paths == (path,)
+    assert result.kernel_targets == (f"{path}::add",)
     assert result.kernel_families == ((path, "triton.jit"),)
     assert result.role_files == {RANK: (path,)}
     assert not result.functions
