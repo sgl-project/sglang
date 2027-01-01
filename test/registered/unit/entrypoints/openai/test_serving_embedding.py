@@ -69,7 +69,8 @@ class _MockTokenizerManager:
         self.model_config.is_multimodal = False
         self.server_args = Mock()
         self.server_args.enable_cache_report = False
-        self.model_path = "test-model"
+        self.model_path = "/models/checkpoint"
+        self.served_model_name = "test-model"
 
         # Mock tokenizer
         self.tokenizer = Mock()
@@ -326,7 +327,7 @@ class ServingEmbeddingTestCase(unittest.TestCase):
                 self.image_only_multimodal_req
             )
 
-    def test_base64_embedding_response_uses_little_endian_float32(self):
+    def test_base64_embedding_response_model_usage_and_little_endian_float32(self):
         response = self.serving_embedding._build_embedding_response(
             [{"embedding": [0.25, -1.5], "meta_info": {"prompt_tokens": 2}}],
             encoding_format="base64",
@@ -338,6 +339,7 @@ class ServingEmbeddingTestCase(unittest.TestCase):
             struct.unpack("<2f", base64.b64decode(encoded_embedding)), (0.25, -1.5)
         )
         self.assertEqual(response.usage.prompt_tokens, 2)
+        self.assertEqual(response.model, "test-model")
 
     def test_rejects_unknown_embedding_encoding_format(self):
         invalid_request = EmbeddingRequest(
