@@ -43,6 +43,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         max_running_requests: int,
         device: str,
         max_decode_tokens: int = 0,
+        context_len: int = 0,
     ):
         self.num_indexer_layers = num_indexer_layers
         self.index_topk = index_topk
@@ -52,8 +53,15 @@ class IndexerTopkCapturer(BaseTopkCapturer):
 
         # DP-attention capture is per-rank-local: each rank writes [:local_batch, ...]
         # to its own device_cache, so the buffer only needs to fit one rank's batch.
+        schedule = get_schedule()
+        prefill = schedule.chunked_prefill_size
+        if prefill is None or prefill <= 0:
+            prefill = min(
+                max(schedule.max_prefill_tokens or 0, context_len) or num_tokens,
+                num_tokens,
+            )
         max_batch_size = max(
-            get_schedule().chunked_prefill_size,
+            prefill,
             max_running_requests,
             max_decode_tokens,
         )
@@ -120,12 +128,8 @@ def create_indexer_capturer(
     num_tokens: int,
     max_running_requests: int,
     device: str,
-    is_draft_worker: bool = False,
     max_decode_tokens: int = 0,
 ) -> Optional[IndexerTopkCapturer]:
-    if is_draft_worker:
-        return None
-
     enable = get_exec().features.enable_return_indexer_topk
     # Producer wiring is CUDA/NPU-only; other backends
     # would create a capturer but never feed it.
@@ -146,6 +150,7 @@ def create_indexer_capturer(
         num_tokens=num_tokens,
         max_running_requests=max_running_requests,
         device=device,
+        context_len=model_config.context_len if enable else 0,
         max_decode_tokens=max_decode_tokens,
     )
 
@@ -158,6 +163,7 @@ def _create_indexer_capturer_raw(
     max_running_requests: int,
     device: str,
     max_decode_tokens: int = 0,
+    context_len: int = 0,
 ) -> Optional[IndexerTopkCapturer]:
     if not enable:
         return None
@@ -176,4 +182,5 @@ def _create_indexer_capturer_raw(
         max_running_requests=max_running_requests,
         device=device,
         max_decode_tokens=max_decode_tokens,
+        context_len=context_len,
     )
