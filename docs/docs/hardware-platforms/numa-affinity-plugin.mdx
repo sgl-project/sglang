@@ -1,0 +1,66 @@
+---
+title: "NUMA Affinity Plugin"
+metatags:
+    description: "Resolve a device-to-NUMA mapping on platforms that cannot provide one through SGLang's built-in discovery."
+---
+
+## Overview
+
+SGLang can bind each worker to the NUMA node nearest its accelerator when
+`SGLANG_AUTO_NUMA_BIND=1` is set. Built-in discovery covers a fixed set of
+backends; a platform that can serve inference but cannot report a reliable
+device-to-NUMA mapping gets no automatic binding.
+
+The `kpaffinity` plugin fills that gap. It is a general plugin
+(`sglang.srt.plugins` entry point) that wraps
+`numa_utils.get_numa_node_if_available` and adds a generic fallback: it maps a
+visible device to its PCI BDF and walks the Linux PCIe parent chain to the NUMA
+node. It never performs binding itself — SGLang's existing `numactl` or in-process
+path still does — and it leaves explicit configuration and valid native results
+untouched.
+
+## Enable
+
+The plugin is installed but inert until `KUNPENG_AFFINITY_MODE` is set to
+`auto` or `strict`:
+
+```bash
+export KUNPENG_AFFINITY_MODE=auto     # required: the default off leaves the plugin inert
+export SGLANG_AUTO_NUMA_BIND=1        # SGLang's own switch; without it the plugin is inert
+export SGLANG_PLUGINS=kpaffinity      # select the plugin if other plugins are installed
+sglang serve --model-path <model>
+```
+
+Activation requires a platform whose visible device list SGLang exposes (for
+example through `ASCEND_RT_VISIBLE_DEVICES` on Ascend). The plugin reports the
+mapping as unavailable, and SGLang starts unbound, when it cannot produce a
+complete mapping.
+
+## Configuration
+
+| Environment variable | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `KUNPENG_AFFINITY_MODE` | `off`, `auto`, `strict` | `off` | `off` disables the hook; `auto` warns and falls back; `strict` raises on discovery failure |
+| `KUNPENG_AFFINITY_PROVIDER` | `auto`, `sglang-runtime-pci`, `ascend-sysfs-pci` | `auto` | Selects the identity provider |
+| `KUNPENG_AFFINITY_CPU_POLICY` | `node` | `node` | `exact` is rejected; the plugin does not select CPU subsets |
+| `KUNPENG_AFFINITY_CONFIG` | path | unset | JSON configuration file; environment variables take precedence |
+
+## Behavior
+
+- An explicit `server_args.numa_node` and a valid native result are delegated
+  unchanged; the generic path runs only when the native query returns nothing.
+- Ray, data-parallel (`dp_size > 1`) and `SGLANG_SET_CPU_AFFINITY=1` launch sites
+  are not covered: the plugin skips them in `auto` and fails in `strict` rather
+  than overriding another affinity policy.
+- A stale or partial mapping is reported as unavailable instead of guessed.
+- Memory-policy permission is not checked by the plugin; SGLang's binding path
+  already falls back to CPU-only binding when it is unavailable.
+
+## Diagnostics
+
+`kpaffinity-topology` prints the resolved per-device mapping for the current
+host without starting a server:
+
+```bash
+kpaffinity-topology --platform
+```

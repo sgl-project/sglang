@@ -130,6 +130,10 @@ dev_npu = ["sglang[all_npu]", "sglang[test]"]
 
 [project.scripts]
 sglang = "sglang.cli.main:main"
+kpaffinity-topology = "sglang.srt.plugins.kpaffinity.topology.cli:main"
+
+[project.entry-points."sglang.srt.plugins"]
+kpaffinity = "sglang.srt.plugins.kpaffinity.sglang_plugin:register"
 
 [tool.setuptools.package-data]
 "sglang" = [
