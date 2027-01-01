@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 
 if not is_hip():
     pytest.skip(
@@ -17,6 +17,7 @@ if not torch.cuda.is_available():
     pytest.skip("Requires a GPU.", allow_module_level=True)
 
 from sglang.kernels.ops.attention.minimax_m3_qk_norm_rope import (  # noqa: E402
+    _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel,
     qk_gemma_rmsnorm_rope,
     sparse_qk_index_gemma_rmsnorm_rope,
     sparse_qk_index_gemma_rmsnorm_rope_cache,
@@ -187,7 +188,8 @@ def test_qk_gemma_rmsnorm_rope_matches_reference(
 @pytest.mark.parametrize("is_neox_style", [True, False])
 @pytest.mark.parametrize(
     "num_tokens,q_heads,k_heads,idx_q_heads,head_dim,rotary_dim",
-    [(1, 16, 1, 16, 128, 64), (19, 16, 1, 16, 128, 64)],
+    # the last is a tp8 rank
+    [(1, 16, 1, 16, 128, 64), (19, 16, 1, 16, 128, 64), (19, 8, 1, 1, 128, 64)],
 )
 @torch.inference_mode()
 def test_sparse_qk_index_gemma_rmsnorm_rope_matches_reference(
@@ -435,12 +437,13 @@ def test_sparse_cache_fusion_matches_unfused_pool_store(
         assert torch.equal(got_idx, ref_idx)
 
 
+@pytest.mark.parametrize("q_heads", [16, 8], ids=["tp4", "tp8"])
 @torch.inference_mode()
-def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk():
+def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk(q_heads):
     """The fused kernel's bf16 outputs equal the per-head kernel's bit for bit, so its
     sum of squares keeps that add order; any other flips roundings at this size."""
     torch.manual_seed(5)
-    num_tokens, q_heads, head_dim, rotary_dim = 4096, 16, 128, 64
+    num_tokens, head_dim, rotary_dim = 4096, 128, 64
     # Strided views of one fused projection row per token, as the M3.1 layer splits it.
     widths = [q_heads * head_dim] + [head_dim] * 4
     packed = torch.randn(num_tokens, sum(widths), device=DEVICE, dtype=torch.bfloat16)
@@ -466,6 +469,56 @@ def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk():
     ref = sparse_qk_index_gemma_rmsnorm_rope(q, k, idx_q, idx_k, *norm_args)
     for got_tensor, ref_tensor in zip(got, ref):
         assert torch.equal(got_tensor, ref_tensor)
+
+
+@pytest.mark.skipif(
+    not is_gfx95_supported(), reason="The tiled cache kernel runs on gfx95 only."
+)
+@torch.inference_mode()
+def test_sparse_cache_kernel_compiles_once_across_batch_shapes():
+    """New token counts and odd slice offsets reuse one compiled variant."""
+    torch.manual_seed(6)
+    # 64 query heads: same num_warps at 17 and 272 tokens.
+    q_heads, k_heads, idx_q_heads, head_dim, rotary_dim = 64, 4, 4, 128, 64
+    widths = [q_heads * head_dim, k_heads * head_dim, k_heads * head_dim]
+    widths += [idx_q_heads * head_dim, head_dim]
+    weights = [torch.randn(head_dim, device=DEVICE) for _ in range(4)]
+    cos_sin_cache = torch.randn(512, rotary_dim, device=DEVICE)
+    max_tokens = 273
+    positions = torch.randint(0, 512, (max_tokens,), device=DEVICE)
+    out_cache_loc = torch.arange(1, max_tokens + 1, device=DEVICE)
+    caches = [
+        torch.zeros(
+            max_tokens + 1, heads, head_dim, device=DEVICE, dtype=torch.float8_e4m3fn
+        )
+        for heads in (k_heads, k_heads, 1)
+    ]
+
+    def launch(num_tokens, offset):
+        packed = torch.randn(
+            num_tokens, sum(widths), device=DEVICE, dtype=torch.bfloat16
+        )
+        rows = slice(offset, offset + num_tokens)
+        sparse_qk_index_gemma_rmsnorm_rope_cache(
+            *packed.split(widths, dim=-1),
+            *caches,
+            out_cache_loc[rows],
+            *weights,
+            positions[rows],
+            cos_sin_cache,
+            EPS,
+            head_dim,
+            rotary_dim,
+            True,
+        )
+
+    launch(17, 0)
+    kernel = _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel
+    kernel_cache = kernel.device_caches[torch.cuda.current_device()][0]
+    variants = len(kernel_cache)
+    for num_tokens, offset in ((1, 0), (17, 1), (272, 0), (272, 1)):
+        launch(num_tokens, offset)
+    assert len(kernel_cache) == variants
 
 
 if __name__ == "__main__":

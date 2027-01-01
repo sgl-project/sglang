@@ -25,14 +25,20 @@ from __future__ import annotations
 
 import enum
 import weakref
-from typing import TYPE_CHECKING, List, Optional, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence, Union
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.beam_search.fork import StagedOrphans
 from sglang.srt.beam_search.history import BeamNode, materialize_tokens
 from sglang.srt.beam_search.joint_select import FinalSelect, SelectResult
+from sglang.srt.beam_search.types import (
+    PACKED_SCORE_DTYPE,
+    PACKED_TOKEN_DTYPE,
+    PackedBeamOutput,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -93,6 +99,7 @@ class BeamGroup:
         self.num_generated = 0
         self.num_committed = 0
         self.completed: List[CompletedBeam] = []
+        self.final_results: Optional[Union[List[BeamResult], PackedBeamOutput]] = None
         self.state = BeamGroupState.DECODING
         self.device_history = device_history
         self._device_tokens: List[torch.Tensor] = []
@@ -307,6 +314,47 @@ class BeamGroup:
     def beam_score(self, cum_logprob: float, num_tokens: int) -> float:
         """Length-normalized score: cum_logprob / num_tokens ** length_penalty."""
         return cum_logprob / (num_tokens**self.length_penalty)
+
+    def finalize_packed(self) -> Optional[PackedBeamOutput]:
+        """Materialize top num_return device-history sequences as flat bytes."""
+        assert self.state == BeamGroupState.FINISHED and self.device_history
+        assert self._device_final_tokens is not None
+        assert self._device_final_cum_logprobs is not None
+        total = self._device_final_tokens.shape[0]
+        # In serving total == beam_width and 1 <= num_return <= beam_width;
+        # clamp and guard k <= 0 defensively for direct callers / custom
+        # FinalSelect tensors (and to avoid negative Python slice indexing).
+        k = min(self.num_return, self.beam_width, total)
+        if k <= 0:
+            return None
+        denom = float(self.num_committed**self.length_penalty)
+        scores = (
+            np.ascontiguousarray(
+                self._device_final_cum_logprobs.cpu().numpy(), dtype=PACKED_SCORE_DTYPE
+            )
+            / denom
+        )
+        # Check if scores are out of descending order: the O(n) guard handles unsorted
+        # FinalSelect inputs (direct callers or a future sorted=False top-k).
+        if total > 1 and bool(np.any(scores[:-1] < scores[1:])):
+            order = np.argsort(-scores, kind="stable")[:k]
+            toks = self._device_final_tokens.to(dtype=torch.int32).cpu().numpy()[order]
+            scores = scores[order]
+        else:
+            toks = self._device_final_tokens[:k].to(dtype=torch.int32).cpu().numpy()
+            scores = scores[:k]
+        toks = np.ascontiguousarray(toks, dtype=PACKED_TOKEN_DTYPE)
+        scores = np.ascontiguousarray(scores, dtype=PACKED_SCORE_DTYPE)
+        # Raw cum_logprob is unused downstream (only length-normalized score is
+        # exposed as sequence_score), and device-history groups never end on
+        # stop tokens (matched_token is always None, so pack_beam_search_output
+        # attaches one shared FINISH_LENGTH for all beams).
+        return PackedBeamOutput(
+            tokens_bytes=toks.tobytes(),
+            scores_bytes=scores.tobytes(),
+            num_beams=int(k),
+            seq_len=int(toks.shape[1]),
+        )
 
     def finalize(self) -> List[BeamResult]:
         """Materialize the top beam_width sequences, best score first."""

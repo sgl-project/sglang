@@ -48,7 +48,7 @@ python setup_sail.py install
 Launch the server:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-8B \
   --host 0.0.0.0 \
   --port 30000
@@ -74,7 +74,7 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 Or run a benchmark:
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --dataset-name random \
   --num-prompts 4000 \

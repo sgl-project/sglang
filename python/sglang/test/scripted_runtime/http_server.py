@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
+import msgspec
 import requests
 import torch
 import zmq
@@ -14,7 +15,6 @@ import zmq
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import sock_recv, sock_send, wrap_as_pickle
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import get_device
 from sglang.srt.utils.network import get_free_port, get_zmq_socket_on_host
@@ -22,6 +22,7 @@ from sglang.test.scripted_runtime.io_struct import (
     HookReady,
     OutOfBandError,
     RunScript,
+    ScriptedReply,
     ScriptFailed,
     ScriptSucceeded,
     Shutdown,
@@ -106,7 +107,7 @@ class ScriptedHttpServer:
             raise RuntimeError(f"ScriptedHttpServer is dirty: {self._dirty}")
 
         fn_path = f"{script_fn.__module__}:{script_fn.__qualname__}"
-        sock_send(self._socket, wrap_as_pickle(RunScript(fn_path=fn_path, args=args)))
+        self._socket.send(msgspec.msgpack.encode(RunScript(fn_path=fn_path, args=args)))
 
         if not self._socket.poll(int(timeout_s * 1000)):
             if not self._server_process.is_alive():
@@ -115,7 +116,7 @@ class ScriptedHttpServer:
             self._dirty = f"script {fn_path!r} timed out after {timeout_s}s"
             raise TimeoutError(self._dirty)
 
-        reply = sock_recv(self._socket)
+        reply = msgspec.msgpack.decode(self._socket.recv(), type=ScriptedReply)
         match reply:
             case ScriptFailed(traceback=tb):
                 raise AssertionError(f"scripted-runtime script failed:\n{tb}")
@@ -135,7 +136,7 @@ class ScriptedHttpServer:
             try:
                 # A PAIR send blocks while no peer is connected, so a dead
                 # server would hang it; NOBLOCK raises zmq.Again instead.
-                sock_send(self._socket, wrap_as_pickle(Shutdown()), flags=zmq.NOBLOCK)
+                self._socket.send(msgspec.msgpack.encode(Shutdown()), flags=zmq.NOBLOCK)
             except zmq.ZMQError:
                 pass
 
@@ -158,7 +159,7 @@ class ScriptedHttpServer:
                 f"{LISTENER_ACCEPT_TIMEOUT_S}s"
             )
 
-        ready = sock_recv(self._socket)
+        ready = msgspec.msgpack.decode(self._socket.recv(), type=ScriptedReply)
         if not isinstance(ready, HookReady):
             raise RuntimeError(
                 f"ScriptedHttpServer: expected HookReady handshake, got {ready!r}"
