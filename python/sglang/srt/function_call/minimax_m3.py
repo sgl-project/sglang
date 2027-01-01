@@ -315,9 +315,16 @@ class MinimaxM3Detector(BaseFormatDetector):
             return False
 
         self._current_param_buffer += self._buffer[:end]
-        value = self._parse_parameter(
-            self._current_param_buffer, self._current_param_schema
-        )
+        if (
+            self._schema_permits_null(self._current_param_schema)
+            and self._current_param_buffer.strip() in NULL_STRINGS
+        ):
+            # Optional[List[...]] / Optional[Dict[...]] given a literal null.
+            value = None
+        else:
+            value = self._parse_parameter(
+                self._current_param_buffer, self._current_param_schema
+            )
         self._append_stream_call(calls, json.dumps(value, ensure_ascii=False))
         self._buffer = self._buffer[end + len(end_token) :]
         self._clear_current_param()
@@ -335,9 +342,21 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         self._stream_scalar_text(self._buffer[:end], calls)
         if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
-            if not self._current_string_started:
+            held = self._current_param_buffer
+            if (
+                not self._current_string_started
+                and (held in NULL_STRINGS or held == "")
+                and self._schema_permits_null(self._current_param_schema)
+            ):
+                # Matches _convert_leaf_value: a nullable string given null
+                # (or nothing) is JSON null, not the text "null".
+                self._append_stream_call(calls, "null")
+            else:
+                if not self._current_string_started:
+                    self._append_stream_call(
+                        calls, '"' + json.dumps(held, ensure_ascii=False)[1:-1]
+                    )
                 self._append_stream_call(calls, '"')
-            self._append_stream_call(calls, '"')
         else:
             value = self._convert_leaf_value(
                 self._current_param_buffer, self._current_param_schema
@@ -353,6 +372,16 @@ class MinimaxM3Detector(BaseFormatDetector):
             return
 
         if self._schema_has_type(self._current_param_schema, tuple(STRING_TYPES)):
+            if not self._current_string_started and self._schema_permits_null(
+                self._current_param_schema
+            ):
+                # Hold text that could still turn out to be a null literal.
+                self._current_param_buffer += text
+                held = self._current_param_buffer
+                if any(n.startswith(held) for n in NULL_STRINGS):
+                    return
+                text = held
+                self._current_param_buffer = ""
             escaped = json.dumps(text, ensure_ascii=False)[1:-1]
             if self._current_string_started:
                 self._append_stream_call(calls, escaped)
@@ -426,6 +455,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         self, array_schema: Dict[str, Any], array_value: Any
     ) -> Optional[Dict]:
         item_index = len(array_value) if isinstance(array_value, list) else 0
+        array_schema = self._array_branch(array_schema)
 
         prefix_items = array_schema.get("prefixItems")
         if isinstance(prefix_items, list) and item_index < len(prefix_items):
@@ -450,12 +480,44 @@ class MinimaxM3Detector(BaseFormatDetector):
         if not isinstance(schema, dict):
             return []
 
+        types: List[str] = []
         schema_type = schema.get("type")
         if isinstance(schema_type, str):
-            return [schema_type.lower()]
-        if isinstance(schema_type, list):
-            return [t.lower() for t in schema_type if isinstance(t, str)]
-        return []
+            types.append(schema_type.lower())
+        elif isinstance(schema_type, list):
+            types.extend(t.lower() for t in schema_type if isinstance(t, str))
+
+        # Optional[X] arrives as {"anyOf": [{"type": X}, {"type": "null"}]}.
+        # Unions of several non-null types stay ambiguous and are not resolved.
+        for keyword in ("anyOf", "oneOf", "allOf"):
+            branches = schema.get(keyword)
+            if not isinstance(branches, list):
+                continue
+            branch_types: List[str] = []
+            for branch in branches:
+                for t in self._schema_types(branch):
+                    if t not in branch_types:
+                        branch_types.append(t)
+            if len(set(branch_types) - {"null"}) == 1:
+                types.extend(t for t in branch_types if t not in types)
+        return types
+
+    def _array_branch(self, schema: Dict[str, Any]) -> Dict[str, Any]:
+        """The schema that declares the array's items, looking through unions."""
+        if any(k in schema for k in ("items", "prefixItems", "additionalItems")):
+            return schema
+        for keyword in ("anyOf", "oneOf", "allOf"):
+            branches = schema.get(keyword)
+            if isinstance(branches, list):
+                for branch in branches:
+                    if isinstance(branch, dict) and self._schema_has_type(
+                        branch, ("array",)
+                    ):
+                        return self._array_branch(branch)
+        return schema
+
+    def _schema_permits_null(self, schema: Any) -> bool:
+        return "null" in self._schema_types(schema)
 
     def _schema_has_type(self, schema: Any, schema_types: Tuple[str, ...]) -> bool:
         return any(t in self._schema_types(schema) for t in schema_types)
@@ -545,8 +607,8 @@ class MinimaxM3Detector(BaseFormatDetector):
             }
         ]
 
-        for chunk in body.split(MINIMAX_NS_TOKEN):
-            chunk = chunk.strip()
+        for raw_chunk in body.split(MINIMAX_NS_TOKEN):
+            chunk = raw_chunk.strip()
             if not chunk:
                 continue
 
@@ -574,6 +636,12 @@ class MinimaxM3Detector(BaseFormatDetector):
                 child_schema = self._get_child_schema(
                     parent_frame["schema"], tag, parent_frame["value"]
                 )
+                if (
+                    self._is_scalar_schema(child_schema)
+                    and self._schema_has_type(child_schema, tuple(STRING_TYPES))
+                ) or (text and self._is_untyped_schema(child_schema)):
+                    # A string keeps trailing spaces and newlines, as when streamed.
+                    text = raw_chunk[raw_chunk.index(">") + 1 :]
 
                 if text or self._is_scalar_schema(child_schema):
                     value = self._convert_leaf_value(text, child_schema)
