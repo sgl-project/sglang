@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
@@ -1627,7 +1627,8 @@ class HiCacheFile(HiCacheStorage):
         if not tasks:
             return results
 
-        if self._io_executor is not None and len(tasks) > 1:
+        executor = self._io_executor
+        if executor is not None and len(tasks) > 1:
             num_workers = min(self._io_workers, len(tasks))
             chunk_size = (len(tasks) + num_workers - 1) // num_workers
 
@@ -1637,10 +1638,15 @@ class HiCacheFile(HiCacheStorage):
                     for t_name, idx, key, hp, off in chunk
                 ]
 
-            futures = [
-                self._io_executor.submit(_run_chunk, tasks[s : s + chunk_size])
-                for s in range(0, len(tasks), chunk_size)
-            ]
+            futures = []
+            try:
+                for s in range(0, len(tasks), chunk_size):
+                    futures.append(
+                        executor.submit(_run_chunk, tasks[s : s + chunk_size])
+                    )
+            finally:
+                if futures:
+                    wait(futures)
             for fut in futures:
                 for t_name, idx, ok in fut.result():
                     results[t_name][idx] = ok

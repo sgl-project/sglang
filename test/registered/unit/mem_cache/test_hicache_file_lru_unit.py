@@ -19,6 +19,7 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack
@@ -848,6 +849,176 @@ class TestHiCacheFileZeroCopyAndParallelIO(HiCacheFileLRUTestBase):
         self.assertIsNotNone(backend._io_executor)
         backend.close()
         self.assertIsNone(backend._io_executor)
+
+    def _make_two_page_backend(self, subdir: str):
+        page_size, page_bytes = 4, 64
+        cfg = _make_config(extra_config={"io_workers": 2, "max_size": 0})
+        storage_dir = os.path.join(self.tmpdir, subdir)
+        os.makedirs(storage_dir, exist_ok=True)
+        backend = HiCacheFile(cfg, file_path=storage_dir)
+        seed_slots = torch.stack(
+            [
+                torch.full((page_bytes,), 0x11, dtype=torch.uint8),
+                torch.full((page_bytes,), 0x77, dtype=torch.uint8),
+            ]
+        )
+        seed_pool = SimpleNamespace(
+            page_size=page_size,
+            get_data_page=lambda offset, flat=True: seed_slots[
+                offset // page_size
+            ].clone(),
+            get_dummy_flat_data_page=lambda: torch.zeros(page_bytes, dtype=torch.uint8),
+            set_from_flat_data_page=lambda offset, page: seed_slots[
+                offset // page_size
+            ].copy_(page),
+        )
+        backend.register_mem_pool_host(seed_pool)
+        indices = torch.arange(2 * page_size, dtype=torch.int64)
+        self.assertEqual(backend.batch_set_v1(["k0", "k1"], indices), [True, True])
+        return backend, indices, page_size, page_bytes
+
+    def test_batch_io_v2_drains_sibling_chunks_on_chunk_exception(self):
+        backend, indices, page_size, page_bytes = self._make_two_page_backend(
+            "drain_chunk_exc"
+        )
+        self.addCleanup(backend.close)
+
+        slots = torch.zeros((2, page_bytes), dtype=torch.uint8)
+        w1_entered = threading.Event()
+        w1_allow = threading.Event()
+        w1_finished = threading.Event()
+
+        def set_page(offset, page):
+            slot_id = offset // page_size
+            if slot_id == 0:
+                w1_entered.wait(timeout=5)
+                raise ValueError("chunk 0 failure")
+            w1_entered.set()
+            w1_allow.wait(timeout=5)
+            slots[1].copy_(page)
+            w1_finished.set()
+
+        pool = SimpleNamespace(
+            page_size=page_size,
+            get_dummy_flat_data_page=lambda: torch.zeros(page_bytes, dtype=torch.uint8),
+            set_from_flat_data_page=set_page,
+        )
+        backend.register_mem_pool_host(pool)
+
+        exc_holder: list[BaseException] = []
+
+        def run_get():
+            try:
+                backend.batch_get_v1(["k0", "k1"], indices)
+            except BaseException as exc:
+                exc_holder.append(exc)
+
+        caller = threading.Thread(target=run_get)
+        caller.start()
+        self.assertTrue(w1_entered.wait(timeout=5))
+        caller.join(timeout=0.15)
+        # Caller must stay blocked until sibling chunk finishes touching slot 1.
+        self.assertTrue(caller.is_alive())
+        self.assertFalse(w1_finished.is_set())
+
+        w1_allow.set()
+        caller.join(timeout=5)
+        self.assertFalse(caller.is_alive())
+        self.assertTrue(w1_finished.is_set())
+        self.assertEqual(len(exc_holder), 1)
+        self.assertIsInstance(exc_holder[0], ValueError)
+
+        # Normal mixed results still work after exceptional calls.
+        plain_pool = SimpleNamespace(
+            page_size=page_size,
+            get_dummy_flat_data_page=lambda: torch.zeros(page_bytes, dtype=torch.uint8),
+            set_from_flat_data_page=lambda offset, page: slots[
+                offset // page_size
+            ].copy_(page),
+        )
+        backend.register_mem_pool_host(plain_pool)
+        self.assertEqual(
+            backend.batch_get_v1(["k0", "missing"], indices), [True, False]
+        )
+
+    def test_batch_io_v2_drains_submitted_chunks_on_partial_submit_failure(self):
+        backend, indices, page_size, page_bytes = self._make_two_page_backend(
+            "drain_submit_exc"
+        )
+        self.addCleanup(backend.close)
+
+        slots = torch.zeros((2, page_bytes), dtype=torch.uint8)
+        w0_entered = threading.Event()
+        w0_allow = threading.Event()
+        w0_finished = threading.Event()
+
+        def set_page(offset, page):
+            slot_id = offset // page_size
+            if slot_id == 0:
+                w0_entered.set()
+                w0_allow.wait(timeout=5)
+                slots[0].copy_(page)
+                w0_finished.set()
+            else:
+                slots[slot_id].copy_(page)
+
+        pool = SimpleNamespace(
+            page_size=page_size,
+            get_dummy_flat_data_page=lambda: torch.zeros(page_bytes, dtype=torch.uint8),
+            set_from_flat_data_page=set_page,
+        )
+        backend.register_mem_pool_host(pool)
+
+        real_executor = backend._io_executor
+        submit_calls = 0
+
+        def partial_submit(fn, *args, **kwargs):
+            nonlocal submit_calls
+            submit_calls += 1
+            if submit_calls == 1:
+                fut = real_executor.submit(fn, *args, **kwargs)
+                w0_entered.wait(timeout=5)
+                return fut
+            raise RuntimeError("executor shutting down")
+
+        exc_holder: list[BaseException] = []
+
+        def run_get():
+            try:
+                backend.batch_get_v1(["k0", "k1"], indices)
+            except BaseException as exc:
+                exc_holder.append(exc)
+
+        with mock.patch.object(
+            backend,
+            "_io_executor",
+            SimpleNamespace(submit=partial_submit, shutdown=real_executor.shutdown),
+        ):
+            caller = threading.Thread(target=run_get)
+            caller.start()
+            self.assertTrue(w0_entered.wait(timeout=5))
+            caller.join(timeout=0.15)
+            self.assertTrue(caller.is_alive())
+            self.assertFalse(w0_finished.is_set())
+
+            w0_allow.set()
+            caller.join(timeout=5)
+            self.assertFalse(caller.is_alive())
+            self.assertTrue(w0_finished.is_set())
+            self.assertEqual(len(exc_holder), 1)
+            self.assertIsInstance(exc_holder[0], RuntimeError)
+
+        # First-submit rejection also propagates cleanly when no futures exist.
+        with mock.patch.object(
+            backend,
+            "_io_executor",
+            SimpleNamespace(
+                submit=mock.Mock(side_effect=RuntimeError("already closed")),
+                shutdown=real_executor.shutdown,
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "already closed"):
+                backend.batch_get_v1(["k0", "k1"], indices)
 
 
 if __name__ == "__main__":
