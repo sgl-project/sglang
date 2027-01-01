@@ -123,7 +123,7 @@ test = [
   "sgl-eval==0.1.2",
 ]
 all = []
-dev = ["sglang[test]"]
+dev = ["sglang-cpu[test]"]
 
 [project.urls]
 "Homepage" = "https://github.com/sgl-project/sglang"
