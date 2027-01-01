@@ -17,6 +17,11 @@ from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.quantization.compressed_tensors.schemes.w8a8_int8_moe_common import (
     DynamicTokenInt8MoEScheme,
 )
+from sglang.srt.utils import is_gfx115_supported, is_hip
+
+_is_gfx115_hip = is_hip() and is_gfx115_supported()
+if _is_gfx115_hip:
+    from sglang.kernels.ops.moe.w8a8_int8_gfx115x import w8a8_int8_gfx115x_decode
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -65,11 +70,91 @@ class CompressedTensorsW8A8Int8MoE(DynamicTokenInt8MoEScheme):
         self.moe_runner_config = moe_runner_config
         self.runner = MoeRunner(select_int8_moe_runner_backend(), moe_runner_config)
 
+    def _gfx115_decode_args(self, layer, dispatch_output):
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import (
+            StandardTopKOutput,
+            StandardTopKOutputPacked,
+        )
+
+        if not isinstance(dispatch_output, StandardDispatchOutput):
+            return None
+        topk_output = dispatch_output.topk_output
+        if not isinstance(topk_output, (StandardTopKOutput, StandardTopKOutputPacked)):
+            return None
+        hidden = dispatch_output.hidden_states
+        if (
+            hidden is None
+            or hidden.dim() != 2
+            or hidden.dtype not in (torch.bfloat16, torch.float16)
+        ):
+            return None
+        tokens = hidden.shape[0]
+        if tokens == 0 or tokens > 8:
+            return None
+        cfg = self.moe_runner_config
+        if (
+            cfg.activation != "silu"
+            or not cfg.is_gated
+            or cfg.apply_router_weight_on_input
+            or cfg.no_combine
+            or cfg.num_fused_shared_experts not in (None, 0)
+            or cfg.num_experts != cfg.num_local_experts
+        ):
+            return None
+        w13 = layer.w13_weight
+        w2 = layer.w2_weight
+        if (
+            w13.dtype != torch.int8
+            or w2.dtype != torch.int8
+            or w13.dim() != 3
+            or w2.dim() != 3
+        ):
+            return None
+        experts, n13, k = w13.shape
+        experts2, hidden_size, inter = w2.shape
+        topk_ids = topk_output.topk_ids
+        topk_weights = topk_output.topk_weights
+        if (
+            experts2 != experts
+            or n13 != 2 * inter
+            or hidden_size != k
+            or topk_ids.dim() != 2
+            or topk_ids.shape[0] != tokens
+            or topk_ids.shape[1] != cfg.top_k
+        ):
+            return None
+        scale = cfg.routed_scaling_factor
+        if scale is None:
+            scale = 1.0
+        return (
+            hidden,
+            w13,
+            w2,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            topk_ids,
+            topk_weights,
+            float(scale),
+        )
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if _is_gfx115_hip:
+            args = self._gfx115_decode_args(layer, dispatch_output)
+            if args is not None:
+                from sglang.srt.layers.moe.token_dispatcher.standard import (
+                    StandardCombineInput,
+                )
+
+                return StandardCombineInput(
+                    hidden_states=w8a8_int8_gfx115x_decode(*args)
+                )
         if self.runner.runner_backend.is_deep_gemm():
             from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 
