@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unitree UnifoLM-WMA-0 action policy pipeline (``unitreerobotics/UnifoLM-WMA-0-Dual``)."""
+"""Unitree UnifoLM-WMA-0 policy and simulation pipeline (``unitreerobotics/UnifoLM-WMA-0-Dual``)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.unifolm_wma import (
     UnifoLMWMAPipelineConfig,
 )
-from sglang.multimodal_gen.configs.sample.unifolm_wma import UnifoLMWMASamplingParams
+from sglang.multimodal_gen.configs.sample.unifolm_wma import (
+    SIMULATION_MODE,
+    UnifoLMWMASamplingParams,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.utils import get_memory_usage_of_component
@@ -38,6 +41,8 @@ from sglang.multimodal_gen.runtime.vla.unifolm_wma.sampler import sample_noise
 
 logger = init_logger(__name__)
 
+# Written by DeepSpeed fine-tuning, a few folders deep.
+_DEEPSPEED_CHECKPOINT = "mp_rank_00_model_states.pt"
 # The checkpoint has the CLIP weights but no tokenizer; this repository has both,
 # so only the tokenizer's files are named.
 _TOKENIZER_REPO = "laion/CLIP-ViT-H-14-laion2B-s32B-b79K"
@@ -51,11 +56,14 @@ _TOKENIZER_FILES = [
 
 
 def _checkpoint_file(folder: Path) -> Path:
+    # Lightning ends the name of a folder that DeepSpeed wrote in .ckpt too.
     files = [path for path in folder.glob("*.ckpt") if path.is_file()]
+    files += folder.rglob(_DEEPSPEED_CHECKPOINT)
     if len(files) != 1:
         raise ValueError(
-            f"{folder} must hold exactly one .ckpt file directly in it, "
-            f"found {sorted(path.name for path in files)}"
+            f"{folder} must hold exactly one checkpoint: a .ckpt file directly in it "
+            f"or, in a local folder, one {_DEEPSPEED_CHECKPOINT} at any depth. "
+            f"Found {sorted(str(path.relative_to(folder)) for path in files)}"
         )
     return files[0]
 
@@ -120,6 +128,8 @@ class UnifoLMWMAPipeline(ComposedPipelineBase):
             noise=noise,
             num_inference_steps=num_inference_steps,
         )
+        if SIMULATION_MODE in config.action_modes:
+            policy_model.decode_video(sample.video)
         # Waits for the device, so the logged time covers the whole request.
         sample.actions.cpu()
         logger.info("UnifoLM-WMA-0 warmup took %.2fs", time.perf_counter() - start)
@@ -141,7 +151,10 @@ class UnifoLMWMAPipeline(ComposedPipelineBase):
             "unifolm_wma_denoise",
         )
         self.add_stage(
-            UnifoLMWMADecodingStage(processor=self._processor), "unifolm_wma_decode"
+            UnifoLMWMADecodingStage(
+                policy_model=policy_model, processor=self._processor
+            ),
+            "unifolm_wma_decode",
         )
         self.add_stage(VLAActionPostprocessStage(), "unifolm_wma_postprocess")
 

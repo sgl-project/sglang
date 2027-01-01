@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Request validation for UnifoLM-WMA-0 policy requests."""
+"""Request validation for UnifoLM-WMA-0 policy and simulation requests."""
 
 import base64
 import io
@@ -12,6 +12,10 @@ from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 
+# Values of action_mode. A simulation request gives the actions and asks for the video.
+POLICY_MODE = "policy"
+SIMULATION_MODE = "forward_dynamics"
+ACTION_MODES = (POLICY_MODE, SIMULATION_MODE)
 # Diffusion training steps of the checkpoint: the most a sampler can take.
 MAX_INFERENCE_STEPS = 1000
 # Arbitrary, but far above the control rate of a robot.
@@ -21,8 +25,8 @@ MAX_FPS = 1000
 _MAX_ASPECT_RATIO = 8
 # Arbitrary. A 4K camera frame has 8.3 million pixels.
 _MAX_FRAME_PIXELS = 10_000_000
-# Arbitrary, for a state in the robot's units. The networks overflow above 1e9 if the
-# robot's statistics say that a joint never moves.
+# Arbitrary, for a state or an action in the robot's units. The networks overflow above
+# 1e9 if the robot's statistics say that a joint never moves.
 _MAX_VALUE = 1e6
 
 
@@ -108,7 +112,10 @@ def _checked_video(video: Any, *, obs_steps: int) -> dict[str, list[np.ndarray]]
 def _checked_vectors(
     values: Any, *, name: str, expected: tuple[int, int]
 ) -> np.ndarray:
-    """The states of a request, as float32."""
+    """The states or the actions of a request, as float32."""
+    if isinstance(values, dict):
+        # The form in which a response holds its actions.
+        values = values.get("values")
     given = np.asarray(values, dtype=object)
     flat = given.ravel().tolist()
     # NumPy alone would make numbers of text and booleans too.
@@ -126,12 +133,14 @@ def _checked_vectors(
 
 @dataclass
 class UnifoLMWMASamplingParams(ActionSamplingParams):
-    """Sampling parameters for UnifoLM-WMA-0 policy requests."""
+    """Sampling parameters for UnifoLM-WMA-0 policy and simulation requests."""
 
-    action_mode: str = "policy"
-    # None selects the pipeline config's defaults.
+    action_mode: str = POLICY_MODE
+    # None selects the pipeline config's defaults, the steps by action_mode.
     num_inference_steps: int | None = None
     fps: int | None = None
+    # None returns the video in simulation mode only.
+    return_video: bool | None = None
 
     output_format: str = "list"
     return_timing: bool = True
@@ -169,9 +178,13 @@ class UnifoLMWMASamplingParams(ActionSamplingParams):
             super()._validate()
         finally:
             self.num_inference_steps = steps
-        if self.action_mode != "policy":
+        if self.action_mode not in ACTION_MODES:
             raise ValueError(
-                f"action_mode {self.action_mode!r} is not supported: only 'policy' is"
+                f"action_mode must be one of {ACTION_MODES}, got {self.action_mode!r}"
+            )
+        if not isinstance(self.return_video, (bool, type(None))):
+            raise ValueError(
+                f"return_video must be true or false, got {self.return_video!r}"
             )
         if self.output_format not in ("list", "numpy"):
             raise ValueError("output_format must be 'list' or 'numpy'")
@@ -183,20 +196,30 @@ class UnifoLMWMASamplingParams(ActionSamplingParams):
     def _adjust(self, server_args):
         super()._adjust(server_args)
         config = server_args.pipeline_config
+        simulation = self.action_mode == SIMULATION_MODE
         if self.num_inference_steps is None:
-            self.num_inference_steps = config.default_num_inference_steps
+            self.num_inference_steps = (
+                config.default_simulation_steps
+                if simulation
+                else config.default_num_inference_steps
+            )
         if self.fps is None:
             self.fps = config.default_fps
+        if self.return_video is None:
+            self.return_video = simulation
 
     def _validate_with_pipeline_config(self, pipeline_config):
         super()._validate_with_pipeline_config(pipeline_config)
         if not isinstance(self.observation, dict):
             raise ValueError("UnifoLM-WMA-0 needs an observation object")
-        if not isinstance(self.prompt, str) or not self.prompt.strip():
-            raise ValueError("UnifoLM-WMA-0 needs one non-empty instruction")
+        if self.action_mode not in pipeline_config.action_modes:
+            raise ValueError(
+                f"action_mode {self.action_mode!r} is not served: this server's model "
+                "was set up without action tokens (policy_action_tokens is 'omit')"
+            )
         robot = pipeline_config.resolve_robot(self.embodiment_tag)
         arch = pipeline_config.arch
-        self.observation = {
+        observation = {
             "video": _checked_video(
                 self.observation.get("video"), obs_steps=arch.obs_steps
             ),
@@ -206,6 +229,24 @@ class UnifoLMWMASamplingParams(ActionSamplingParams):
                 expected=(arch.obs_steps, robot.state_dim),
             ),
         }
+        action = self.observation.get("action")
+        if self.action_mode == SIMULATION_MODE:
+            observation["action"] = _checked_vectors(
+                action,
+                name="observation.action",
+                expected=(arch.num_frames, robot.action_dim),
+            )
+            # The model simulates without an instruction; closed-loop clients keep
+            # sending theirs.
+            self.prompt = ""
+        elif action is not None:
+            raise ValueError(
+                "observation.action is an input of simulation mode only "
+                f"(action_mode {SIMULATION_MODE!r})"
+            )
+        elif not isinstance(self.prompt, str) or not self.prompt.strip():
+            raise ValueError("UnifoLM-WMA-0 needs one non-empty instruction")
+        self.observation = observation
 
     def _set_output_file_name(self):
         if self.output_file_name is None:

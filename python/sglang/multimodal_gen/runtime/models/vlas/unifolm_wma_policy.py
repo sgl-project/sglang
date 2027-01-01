@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""UnifoLM-WMA-0 policy: the assembled networks, and loading of the published file."""
+"""UnifoLM-WMA-0 policy: the assembled networks, and loading of their checkpoint file."""
 
 from __future__ import annotations
 
@@ -49,6 +49,7 @@ from sglang.multimodal_gen.runtime.models.vlas.unifolm_wma_unet import (
     UnifoLMVideoUNet,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.precision import precision_to_dtype
 from sglang.multimodal_gen.runtime.vla.unifolm_wma.processor import UnifoLMWMAInputs
 from sglang.multimodal_gen.runtime.vla.unifolm_wma.sampler import (
     JointSample,
@@ -68,6 +69,10 @@ _VAE_UP_BLOCKS = ("UpDecoderBlock2D",) * 4
 
 # ===== Checkpoint names =====
 
+# On every tensor name in a file that DeepSpeed training wrote.
+_DEEPSPEED_PREFIX = "_forward_module."
+# A file of bare weights has thousands of top-level keys.
+_MAX_LISTED_KEYS = 40
 _VAE_PREFIX = "first_stage_model."
 # Component of each checkpoint prefix; the first match counts.
 _COMPONENTS = {
@@ -82,6 +87,8 @@ _COMPONENTS = {
     "state_projector.": "state_projector",
     "action_projector.": "action_projector",
 }
+# Components that run at every sampling step, the only ones that may leave fp32.
+_DENOISING_NETWORKS = ("unet", "action_head", "state_head")
 # Parameters of the policy model itself, returned as a component of this name.
 _OWN_COMPONENT = "policy"
 _OWN_PARAMETERS = ("agent_state_pos_emb", "agent_action_pos_emb")
@@ -259,17 +266,46 @@ def split_checkpoint(state_dict: dict[str, Tensor]) -> dict[str, dict[str, Tenso
 
 
 def _read_state_dict(path: Path) -> dict[str, Tensor]:
-    expected = (
-        "expected the layout of the published file, plain tensors under 'state_dict'; "
-        "DeepSpeed checkpoints are not supported yet"
-    )
+    """The file's weights under the published names, from either layout."""
     try:
         checkpoint = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
-    except (pickle.UnpicklingError, RuntimeError) as error:
-        raise ValueError(f"Cannot read {path}: {expected}") from error
-    if not isinstance(checkpoint, dict) or "state_dict" not in checkpoint:
-        raise ValueError(f"{path} has no 'state_dict': {expected}")
-    return checkpoint["state_dict"]
+    except pickle.UnpicklingError as error:
+        raise ValueError(
+            f"{path} was refused: it seems to hold other Python objects next to the "
+            "weights, and reading such a file can run code. In an environment where "
+            "you trust the file, save its weights alone, as {'state_dict': ...} with "
+            f"names without the prefix {_DEEPSPEED_PREFIX!r}, to a .ckpt file in a "
+            "folder of its own, and serve that folder"
+        ) from error
+    except (EOFError, RuntimeError) as error:
+        # repr, because the text of an EOFError is empty.
+        raise ValueError(
+            f"Cannot read {path}: {error!r}. It must be a complete file in the zip "
+            "format of torch.save"
+        ) from error
+    keys = sorted(map(str, checkpoint)) if isinstance(checkpoint, dict) else []
+    published, deepspeed = "state_dict" in keys, "module" in keys
+    if published == deepspeed:
+        listed = ", ".join(keys[:_MAX_LISTED_KEYS])
+        if len(keys) > _MAX_LISTED_KEYS:
+            listed += f" and {len(keys) - _MAX_LISTED_KEYS} more"
+        raise ValueError(
+            f"{path} must hold its weights under 'state_dict', or under 'module' as "
+            f"DeepSpeed does; it has {'both' if published else 'neither'}. "
+            f"Top-level keys: {listed or 'none'}"
+        )
+    if published:
+        return checkpoint["state_dict"]
+    weights = checkpoint["module"]
+    for name in weights:
+        if not name.startswith(_DEEPSPEED_PREFIX):
+            raise ValueError(
+                f"{path}: tensor {name!r} under 'module' has no {_DEEPSPEED_PREFIX!r} "
+                "prefix, which every name in a DeepSpeed file must have"
+            )
+    return {
+        name.removeprefix(_DEEPSPEED_PREFIX): tensor for name, tensor in weights.items()
+    }
 
 
 # ===== Model =====
@@ -338,11 +374,15 @@ class Conditioning(msgspec.Struct, frozen=True):
 
 
 class UnifoLMWMAPolicyModel(nn.Module):
-    """Predicts actions and states by denoising them together with a video."""
+    """Predicts actions and states by denoising them together with a video.
 
-    def __init__(self, arch: UnifoLMWMAArch):
+    In simulation mode the actions are given; the states and the video follow from them.
+    """
+
+    def __init__(self, arch: UnifoLMWMAArch, *, omit_action_tokens: bool = False):
         super().__init__()
         self.num_frames = arch.num_frames
+        self.omit_action_tokens = omit_action_tokens
         self.vae = _build_vae(arch)
         self.text_encoder = _build_text_encoder(arch)
         self.image_encoder = _build_image_encoder(arch)
@@ -360,7 +400,7 @@ class UnifoLMWMAPolicyModel(nn.Module):
             torch.zeros(1, arch.num_frames, arch.context_dim)
         )
         self.action_token_projector = ActionTokenProjector(arch)
-        self.unet = UnifoLMVideoUNet(arch)
+        self.unet = UnifoLMVideoUNet(arch, omit_action_tokens=omit_action_tokens)
         self.action_head = ActionHead(arch)
         self.state_head = ActionHead(arch)
 
@@ -375,23 +415,37 @@ class UnifoLMWMAPolicyModel(nn.Module):
         components = split_checkpoint(_read_state_dict(checkpoint_path))
         # Built without memory, then given the file's memory-mapped tensors.
         with torch.device("meta"):
-            model = cls(config.arch)
-        model._adopt(components)
-        model.to(device=device, dtype=torch.float32)
+            model = cls(
+                config.arch,
+                omit_action_tokens=config.policy_action_tokens == "omit",
+            )
+        model._adopt(
+            components,
+            network_dtype=precision_to_dtype(config.dit_precision, "dit_precision"),
+        )
+        model.to(device)
         logger.info(
-            "Loaded UnifoLM-WMA-0 from %s on %s: %s tensors",
+            "Loaded UnifoLM-WMA-0 from %s on %s, denoising networks in %s, "
+            "policy_action_tokens %r: %s tensors",
             checkpoint_path,
             device,
+            config.dit_precision,
+            config.policy_action_tokens,
             {name: len(tensors) for name, tensors in components.items()},
         )
         return finalize_loaded_model(model)
 
-    def _adopt(self, components: dict[str, dict[str, Tensor]]) -> None:
-        state_dict = {
-            name if component == _OWN_COMPONENT else f"{component}.{name}": tensor
-            for component, tensors in components.items()
-            for name, tensor in tensors.items()
-        }
+    def _adopt(
+        self, components: dict[str, dict[str, Tensor]], *, network_dtype: torch.dtype
+    ) -> None:
+        state_dict = {}
+        for component, tensors in components.items():
+            prefix = "" if component == _OWN_COMPONENT else f"{component}."
+            in_network = component in _DENOISING_NETWORKS
+            # Converted before the move, so the device never holds a tensor in two types.
+            dtype = network_dtype if in_network else torch.float32
+            for name, tensor in tensors.items():
+                state_dict[f"{prefix}{name}"] = tensor.to(dtype)
         self.load_state_dict(state_dict, strict=True, assign=True)
         # Buffers that are in no checkpoint, and that the meta device left empty.
         for encoder in (self.text_encoder.text_model, self.image_encoder.vision_model):
@@ -405,7 +459,13 @@ class UnifoLMWMAPolicyModel(nn.Module):
 
     @property
     def dtype(self) -> torch.dtype:
+        """Of the encoders, the VAE and the sampler; always fp32."""
         return self.agent_state_pos_emb.dtype
+
+    @property
+    def network_dtype(self) -> torch.dtype:
+        """Of the UNet and the two heads."""
+        return self.unet.out[-1].weight.dtype
 
     @torch.no_grad()
     def encode_conditioning(
@@ -417,9 +477,11 @@ class UnifoLMWMAPolicyModel(nn.Module):
         context = self._encode_context(inputs, state=state)
         return Conditioning(
             image_latent=self._encode_image(frames[:, -1], noise=latent_noise),
-            context_kv=self.unet.project_context(context),
-            action_observation=self.action_head.encode_observation(
-                frames=frames, state=state
+            context_kv=self.unet.project_context(context.to(self.network_dtype)),
+            action_observation=(
+                self.action_head.encode_observation(frames=frames, state=state)
+                if inputs.actions is None
+                else None
             ),
             state_observation=self.state_head.encode_observation(
                 frames=frames, state=state
@@ -434,17 +496,34 @@ class UnifoLMWMAPolicyModel(nn.Module):
         latent = latent * self.vae.config.arch_config.scaling_factor
         return latent.unsqueeze(2).expand(-1, -1, self.num_frames, -1, -1)
 
+    def _encode_actions(self, actions: Tensor | None) -> Tensor:
+        """Action tokens of each frame, [1, T, tokens, C]; none at all with ``omit``."""
+        position = self.agent_action_pos_emb
+        if self.omit_action_tokens:
+            if actions is not None:
+                raise ValueError(
+                    "simulation mode needs action tokens, which this model leaves out "
+                    "(policy_action_tokens is 'omit')"
+                )
+            return position.new_zeros(1, self.num_frames, 0, position.shape[-1])
+        if actions is None:
+            # Policy mode has no actions to give: the model was trained with zeros in
+            # place of the embeddings, position embedding included.
+            embeddings = torch.zeros_like(position)
+        else:
+            actions = actions.to(device=self.device, dtype=self.dtype)
+            embeddings = self.action_projector(actions) + position
+        return self.action_token_projector(embeddings)
+
     def _encode_context(self, inputs: UnifoLMWMAInputs, *, state: Tensor) -> Tensor:
+        action_tokens = self._encode_actions(inputs.actions)
         text = self.text_encoder(input_ids=inputs.token_ids.to(self.device))
         image = self.image_encoder(
             pixel_values=inputs.clip_pixels.to(device=self.device, dtype=self.dtype)
         )
-        # Policy mode has no actions to give: the model was trained with zeros in place
-        # of the embeddings, position embedding included.
-        actions = torch.zeros_like(self.agent_action_pos_emb)
         return build_frame_context(
             state=self.state_projector(state) + self.agent_state_pos_emb,
-            action_tokens=self.action_token_projector(actions),
+            action_tokens=action_tokens,
             text=text.last_hidden_state,
             image=self.image_resampler(image.last_hidden_state),
         )
@@ -469,6 +548,19 @@ class UnifoLMWMAPolicyModel(nn.Module):
             dtype=self.dtype,
         )
 
+    @torch.no_grad()
+    def decode_video(self, latent: Tensor) -> Tensor:
+        """The video latent, [1, C, T, h, w] -> contiguous [T, H, W, 3] uint8 on CPU."""
+        latent = latent / self.vae.config.arch_config.scaling_factor
+        # One frame at a time: the decoder's memory grows with the batch.
+        frames = [
+            self.vae.decode(frame)
+            for frame in latent.squeeze(0).transpose(0, 1).split(1)
+        ]
+        pixels = (torch.cat(frames).clamp(-1, 1) + 1) * 127.5
+        # Rounded, because the next request of a closed loop starts from these frames.
+        return pixels.round().to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu()
+
     def _predict(
         self,
         conditioning: Conditioning,
@@ -476,23 +568,31 @@ class UnifoLMWMAPolicyModel(nn.Module):
         actions: Tensor,
         states: Tensor,
         timestep: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor | None, Tensor]:
+        """The sampler's side is fp32, the networks have their own type."""
+        network_dtype = self.network_dtype
         output = self.unet(
-            torch.cat([video, conditioning.image_latent], dim=1),
+            torch.cat([video, conditioning.image_latent], dim=1).to(network_dtype),
             timestep=timestep,
             fps=conditioning.fps,
             context_kv=conditioning.context_kv,
         )
-        action_noise = self.action_head(
-            actions,
-            timestep=timestep,
-            hidden_states=output.hidden_states,
-            observation=conditioning.action_observation,
-        )
+        action_noise = None
+        if conditioning.action_observation is not None:
+            action_noise = self.action_head(
+                actions.to(network_dtype),
+                timestep=timestep,
+                hidden_states=output.hidden_states,
+                observation=conditioning.action_observation,
+            ).to(self.dtype)
         state_noise = self.state_head(
-            states,
+            states.to(network_dtype),
             timestep=timestep,
             hidden_states=output.hidden_states,
             observation=conditioning.state_observation,
         )
-        return output.velocity, action_noise, state_noise
+        return (
+            output.velocity.to(self.dtype),
+            action_noise,
+            state_noise.to(self.dtype),
+        )

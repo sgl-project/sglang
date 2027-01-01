@@ -44,6 +44,8 @@ class UnifoLMWMAInputs(msgspec.Struct):
     state: torch.Tensor
     robot: UnifoLMWMARobot
     fps: int
+    # [1, action_horizon, vector_dim], normalized and zero-padded; None in policy mode.
+    actions: torch.Tensor | None = None
 
 
 def _clean_text(text: str) -> str:
@@ -134,29 +136,46 @@ class UnifoLMWMAProcessor:
         ids = ids + [_TEXT_PAD_ID] * (text_len - len(ids))
         return torch.tensor([ids], dtype=torch.int64)
 
-    def _state(self, state: Any, *, robot: UnifoLMWMARobot) -> torch.Tensor:
+    def _padded(
+        self, values: Any, *, low: tuple[float, ...], high: tuple[float, ...]
+    ) -> torch.Tensor:
+        """[N, D] in robot units -> [1, N, vector_dim] in model units."""
         normalized = _normalize(
-            np.asarray(state, dtype=np.float32),
-            low=robot.state_min,
-            high=robot.state_max,
+            np.asarray(values, dtype=np.float32), low=low, high=high
         )
         padded = torch.zeros(1, len(normalized), self._config.arch.vector_dim)
-        padded[0, :, : robot.state_dim] = torch.from_numpy(normalized)
+        padded[0, :, : len(low)] = torch.from_numpy(normalized)
         return padded
 
-    def prepare(self, observation: dict[str, Any], *, fps: int) -> UnifoLMWMAInputs:
-        """Model inputs of an observation the sampling params already validated."""
+    def prepare(
+        self, observation: dict[str, Any], *, fps: int, simulate: bool = False
+    ) -> UnifoLMWMAInputs:
+        """Model inputs of an observation the sampling params already validated.
+
+        With ``simulate`` the observation's actions are read, and its prompt is not.
+        """
         robot = self._config.resolve_robot(observation.get("embodiment_tag"))
+        prompt = observation.get("prompt") or ""
+        actions = None
+        if simulate:
+            # The model was trained to simulate without an instruction.
+            prompt = ""
+            actions = self._padded(
+                observation["action"], low=robot.action_min, high=robot.action_max
+            )
         frames = preprocess_frames(
             observation["video"]["top"], size=self._config.image_size
         )
         return UnifoLMWMAInputs(
             frames=frames,
             clip_pixels=clip_image_input(frames[-1]),
-            token_ids=self._token_ids(observation.get("prompt") or ""),
-            state=self._state(observation["state"], robot=robot),
+            token_ids=self._token_ids(prompt),
+            state=self._padded(
+                observation["state"], low=robot.state_min, high=robot.state_max
+            ),
             robot=robot,
             fps=fps,
+            actions=actions,
         )
 
     def decode_actions(

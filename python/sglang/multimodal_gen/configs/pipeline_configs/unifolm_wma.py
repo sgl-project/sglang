@@ -11,8 +11,11 @@ from safetensors.torch import load_file
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.sample.unifolm_wma import (
+    ACTION_MODES,
     MAX_FPS,
     MAX_INFERENCE_STEPS,
+    POLICY_MODE,
+    SIMULATION_MODE,
     UnifoLMWMASamplingParams,
     check_count,
 )
@@ -23,6 +26,7 @@ logger = init_logger(__name__)
 
 # Width states and actions are padded to in the model.
 _VECTOR_DIM = 16
+_POLICY_ACTION_TOKENS = ("zero", "omit")
 
 
 class UnifoLMWMAArch(msgspec.Struct, frozen=True):
@@ -138,22 +142,29 @@ def load_robots(stats_dir: Path) -> dict[str, UnifoLMWMARobot]:
 
 @dataclass
 class UnifoLMWMAPipelineConfig(PipelineConfig):
-    """Configuration for Unitree UnifoLM-WMA-0 Dual in policy mode."""
+    """Configuration for Unitree UnifoLM-WMA-0 Dual in policy and simulation mode."""
 
     task_type: ModelTaskType = ModelTaskType.VLA_ACTION
     should_use_guidance: bool = False
     enable_autocast: bool = False
     generator_device: str | None = None
     policy_family: str = "unifolm_wma"
+    # Of the UNet and the two heads, "fp32" or "bf16"; the encoders, the VAE and the
+    # sampler run in fp32 with either.
     dit_precision: str = "fp32"
 
     # <tag>/meta_data/stats.safetensors per robot; None serves NORMALIZED_ROBOT only.
     action_stats_dir: str | None = None
     # Robot of requests that name none.
     default_embodiment_tag: str | None = None
+    # Steps of requests that give none, in policy and in simulation mode.
     default_num_inference_steps: int = 16
+    default_simulation_steps: int = 50
     # Frame rate of the predicted chunk, a model input.
     default_fps: int = 15
+    # Action tokens of policy requests: "zero" for the Dual checkpoint, "omit" (none at
+    # all) for one fine-tuned for policy only, which cannot serve simulation mode.
+    policy_action_tokens: str = "zero"
     action_horizon: int = 16
     action_dim: int = _VECTOR_DIM
     # (height, width)
@@ -168,6 +179,13 @@ class UnifoLMWMAPipelineConfig(PipelineConfig):
         # Upper bound for the shared action postprocess stage.
         return self.action_dim
 
+    @property
+    def action_modes(self) -> tuple[str, ...]:
+        """Values of action_mode this server accepts."""
+        if self.policy_action_tokens == "omit":
+            return (POLICY_MODE,)
+        return ACTION_MODES
+
     def validate_server_args(self, server_args: Any) -> None:
         super().validate_server_args(server_args)
         if "wma-0-base" in server_args.model_path.lower().replace("_", "-"):
@@ -181,15 +199,20 @@ class UnifoLMWMAPipelineConfig(PipelineConfig):
                 f"tp_size={server_args.tp_size}, sp_degree={server_args.sp_degree}); "
                 "serve one replica per GPU with --num-gpus N --dp-size N"
             )
-        if self.dit_precision != "fp32":
+        if self.dit_precision not in ("fp32", "bf16"):
             raise ValueError(
-                f"UnifoLM-WMA-0 runs in fp32 only, got {self.dit_precision!r}"
+                f"UnifoLM-WMA-0 runs in fp32 or bf16, got {self.dit_precision!r}"
             )
-        check_count(
-            self.default_num_inference_steps,
-            name="default_num_inference_steps",
-            maximum=MAX_INFERENCE_STEPS,
-        )
+        if self.policy_action_tokens not in _POLICY_ACTION_TOKENS:
+            raise ValueError(
+                f"policy_action_tokens must be one of {_POLICY_ACTION_TOKENS}, "
+                f"got {self.policy_action_tokens!r}"
+            )
+        for name, steps in (
+            ("default_num_inference_steps", self.default_num_inference_steps),
+            ("default_simulation_steps", self.default_simulation_steps),
+        ):
+            check_count(steps, name=name, maximum=MAX_INFERENCE_STEPS)
         check_count(self.default_fps, name="default_fps", maximum=MAX_FPS)
         # The HTTP process reads the statistics too, to validate requests.
         self._load_statistics()
@@ -249,6 +272,27 @@ class UnifoLMWMAPipelineConfig(PipelineConfig):
         return self.robots[tag]
 
     def action_metadata(self, server_args: Any) -> dict[str, Any]:
+        observation_layout = {
+            "video": "observation.video.top: 2 frames [H, W, 3] uint8, oldest first",
+            "state": "observation.state: [2, state_dim] floats, oldest first",
+            "language": f"input.task, in action_mode {POLICY_MODE!r} only",
+        }
+        defaults = {
+            "action_mode": POLICY_MODE,
+            "fps": self.default_fps,
+            "num_inference_steps": self.default_num_inference_steps,
+            "return_video": False,
+        }
+        if SIMULATION_MODE in self.action_modes:
+            observation_layout["action"] = (
+                f"observation.action: [{self.arch.num_frames}, action_dim] floats, "
+                f"in action_mode {SIMULATION_MODE!r} only"
+            )
+            # What differs from the values above in this mode.
+            defaults[SIMULATION_MODE] = {
+                "num_inference_steps": self.default_simulation_steps,
+                "return_video": True,
+            }
         return {
             "object": "action.metadata",
             "model": server_args.served_model_name,
@@ -257,12 +301,7 @@ class UnifoLMWMAPipelineConfig(PipelineConfig):
             "input": {
                 "image_size": list(self.image_size),
                 "default_embodiment_tag": self.default_embodiment_tag,
-                "observation_layout": {
-                    "video": "observation.video.top: 2 frames [H, W, 3] uint8, "
-                    "oldest first",
-                    "state": "observation.state: [2, state_dim] floats, oldest first",
-                    "language": "input.task",
-                },
+                "observation_layout": observation_layout,
                 "frame_spacing": "1/30 s, as in training: consecutive frames of a "
                 "30 Hz camera",
             },
@@ -276,13 +315,13 @@ class UnifoLMWMAPipelineConfig(PipelineConfig):
                 tag: {"state_dim": robot.state_dim, "action_dim": robot.action_dim}
                 for tag, robot in self.robots.items()
             },
-            "defaults": {
-                "num_inference_steps": self.default_num_inference_steps,
-                "fps": self.default_fps,
-                "action_mode": "policy",
+            "runtime": {
+                "materialize_dtype": self.dit_precision,
+                "policy_action_tokens": self.policy_action_tokens,
             },
+            "defaults": defaults,
             "capabilities": {
-                "action_modes": ["policy"],
+                "action_modes": list(self.action_modes),
                 "realtime_websocket": True,
                 "openpi_websocket": False,
                 "batch_inputs": False,
@@ -291,9 +330,7 @@ class UnifoLMWMAPipelineConfig(PipelineConfig):
         }
 
     def estimate_request_cost(self, batch) -> float:
-        return float(
-            self.action_horizon * self.action_dim * self.default_num_inference_steps
-        )
+        return float(self.action_horizon * self.action_dim * batch.num_inference_steps)
 
 
 def register():

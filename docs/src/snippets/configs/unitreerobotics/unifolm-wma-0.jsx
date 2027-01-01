@@ -11,6 +11,18 @@ export const config = {
   matchDims: [],
   overlayDims: [
     {
+      id: "precision",
+      scope: "serve",
+      title: "Precision",
+      default: "fp32",
+      description: "bf16 uses less memory and changes the actions a little.",
+      learnMore: "#3-2-server-settings",
+      options: [
+        { id: "fp32", label: "FP32", subtitle: "checkpoint precision", recommended: true },
+        { id: "bf16", label: "BF16", flags: ["--dit-precision bf16"] },
+      ],
+    },
+    {
       id: "request_type",
       scope: "request",
       title: "Request",
@@ -19,6 +31,7 @@ export const config = {
       learnMore: "#4-request-examples",
       options: [
         { id: "policy", label: "Policy" },
+        { id: "simulation", label: "Simulation" },
         { id: "metadata", label: "Policy metadata" },
       ],
     },
@@ -79,6 +92,7 @@ export const config = {
   curl: (s) => {
     const url = "http://{{CURL_HOST}}:{{CURL_PORT}}/v1/actions";
     if (s.request_type === "metadata") return `curl -sS --fail-with-body ${url}/metadata`;
+    const simulation = s.request_type === "simulation";
     return `python3 - <<'PY' | curl -sS --fail-with-body ${url}/generations \\
   -H 'Content-Type: application/json' --data-binary @-
 import json
@@ -86,7 +100,9 @@ import json
 frame = [[[0, 0, 0]] * 512] * 320
 observation = {"video": {"top": [frame, frame]}, "state": [[0.0] * 16] * 2}
 parameters = {"embodiment_tag": "normalized"}
-print(json.dumps({"input": {"task": "Pick up the block", "observation": observation}, "parameters": parameters}))
+${simulation ? `observation["action"] = [[0.0] * 16] * 16
+parameters["action_mode"] = "forward_dynamics"
+` : ""}print(json.dumps({"input": {"task": "Pick up the block", "observation": observation}, "parameters": parameters}))
 PY`;
   },
   cells: [],

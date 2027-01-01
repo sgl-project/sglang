@@ -8,7 +8,7 @@ from typing import Any
 from sglang.multimodal_gen.configs.sample.unifolm_wma import UnifoLMWMASamplingParams
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-_INPUTS = ("video", "state")
+_INPUTS = ("video", "state", "action")
 _SETTINGS = (
     "action_mode",
     "embodiment_tag",
@@ -17,6 +17,7 @@ _SETTINGS = (
     "num_outputs_per_prompt",
     "output_format",
     "return_timing",
+    "return_video",
     "seed",
 )
 _FIELDS = ("task", "prompt", *_INPUTS, *_SETTINGS)

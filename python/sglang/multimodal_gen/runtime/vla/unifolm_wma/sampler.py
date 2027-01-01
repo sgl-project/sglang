@@ -31,7 +31,7 @@ class UnifoLMWMANoise(msgspec.Struct, frozen=True):
 
 class JointSample(msgspec.Struct, frozen=True):
     video: Tensor
-    actions: Tensor
+    actions: Tensor | None
     states: Tensor
 
 
@@ -155,7 +155,9 @@ def _vector_scheduler(num_inference_steps: int) -> DDIMScheduler:
 
 def joint_sample(
     *,
-    predict: Callable[[Tensor, Tensor, Tensor, Tensor], tuple[Tensor, Tensor, Tensor]],
+    predict: Callable[
+        [Tensor, Tensor, Tensor, Tensor], tuple[Tensor, Tensor | None, Tensor]
+    ],
     noise: UnifoLMWMANoise,
     num_inference_steps: int,
     device: torch.device,
@@ -164,7 +166,7 @@ def joint_sample(
     """Denoise the three together.
 
     ``predict(video, actions, states, timestep)`` returns the video's velocity and the
-    noise in the actions and in the states.
+    noise in the actions and in the states, or None for the actions to leave them out.
     """
     if len(noise.steps) != num_inference_steps:
         raise ValueError(
@@ -192,6 +194,9 @@ def joint_sample(
             noise=noise.steps[index].to(device=device, dtype=dtype),
         )
         # The video's timestep, with the scheduler's own previous-step rule.
-        actions = action_scheduler.step(action_noise, timestep, actions).prev_sample
+        if action_noise is not None:
+            actions = action_scheduler.step(action_noise, timestep, actions).prev_sample
         states = state_scheduler.step(state_noise, timestep, states).prev_sample
-    return JointSample(video=video, actions=actions, states=states)
+    return JointSample(
+        video=video, actions=None if action_noise is None else actions, states=states
+    )

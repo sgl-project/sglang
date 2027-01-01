@@ -63,9 +63,8 @@ class ContextKV(msgspec.Struct):
     text: tuple[Tensor, Tensor]
     image: tuple[Tensor, Tensor]
     state: tuple[Tensor, Tensor]
-    action: tuple[Tensor, Tensor]
-    # [B * T, 1, 1, action tokens]
-    action_mask: Tensor
+    # With their mask, [B * T, 1, 1, tokens]; None if the context has no action tokens.
+    action: tuple[Tensor, Tensor, Tensor] | None
 
 
 class FourSourceAttention(nn.Module):
@@ -105,13 +104,22 @@ class FourSourceAttention(nn.Module):
     def _split_heads(self, x: Tensor) -> Tensor:
         return x.unflatten(-1, (self.num_heads, -1)).transpose(1, 2)
 
+    def _project_action(self, context: Tensor) -> tuple[Tensor, Tensor, Tensor] | None:
+        action = context[:, self.slices.action]
+        if action.shape[1] == 0:
+            return None
+        batch_size = len(context) // self.num_frames
+        return (
+            self._split_heads(self.to_k_aa(action)),
+            self._split_heads(self.to_v_aa(action)),
+            self.action_mask.repeat(batch_size, 1, 1, 1).to(context.device),
+        )
+
     def project_context(self, context: Tensor) -> ContextKV:
         """All the attention needs from [B * T, tokens, C], reusable over steps."""
         text = context[:, self.slices.text]
         image = context[:, self.slices.image]
         state = context[:, self.slices.state]
-        action = context[:, self.slices.action]
-        batch_size = len(context) // self.num_frames
         return ContextKV(
             text=(
                 self._split_heads(self.to_k(text)),
@@ -125,11 +133,7 @@ class FourSourceAttention(nn.Module):
                 self._split_heads(self.to_k_as(state)),
                 self._split_heads(self.to_v_as(state)),
             ),
-            action=(
-                self._split_heads(self.to_k_aa(action)),
-                self._split_heads(self.to_v_aa(action)),
-            ),
-            action_mask=self.action_mask.repeat(batch_size, 1, 1, 1).to(context.device),
+            action=self._project_action(context),
         )
 
     def forward(self, hidden_states: Tensor, *, context_kv: ContextKV) -> Tensor:
@@ -138,10 +142,12 @@ class FourSourceAttention(nn.Module):
             F.scaled_dot_product_attention(query, *context_kv.text)
             + F.scaled_dot_product_attention(query, *context_kv.image)
             + F.scaled_dot_product_attention(query, *context_kv.state)
-            + F.scaled_dot_product_attention(
-                query, *context_kv.action, attn_mask=context_kv.action_mask
-            )
         )
+        if context_kv.action is not None:
+            key, value, mask = context_kv.action
+            out = out + F.scaled_dot_product_attention(
+                query, key, value, attn_mask=mask
+            )
         return self.to_out[0](out.transpose(1, 2).flatten(2))
 
 
@@ -407,20 +413,22 @@ def _run_layers(
 class UnifoLMVideoUNet(nn.Module):
     """Predicts the video velocity, and hidden states for the action and state heads."""
 
-    def __init__(self, arch: UnifoLMWMAArch):
+    def __init__(self, arch: UnifoLMWMAArch, *, omit_action_tokens: bool = False):
         super().__init__()
         channels = arch.model_channels
         self.num_frames = arch.num_frames
         self.model_channels = channels
+        action_len = arch.num_frames * arch.tokens_per_frame
         slices = token_slices(
-            action_len=arch.num_frames * arch.tokens_per_frame,
+            action_len=0 if omit_action_tokens else action_len,
             text_len=arch.text_len,
             obs_steps=arch.obs_steps,
         )
         self.num_context_tokens = slices.image.start + arch.tokens_per_frame
-        # Not where the context has these sources, but the weights were trained so.
+        # Not where a context with action tokens has these sources, but the weights
+        # were trained so.
         output_slices = token_slices(
-            action_len=arch.num_frames,
+            action_len=0 if omit_action_tokens else arch.num_frames,
             text_len=arch.text_len,
             obs_steps=arch.obs_steps,
         )
@@ -477,14 +485,17 @@ class UnifoLMVideoUNet(nn.Module):
     def _split_frames(self, hidden_states: Tensor) -> Tensor:
         return hidden_states.unflatten(0, (-1, self.num_frames))
 
-    def _embed_time(self, *, timestep: Tensor, fps: Tensor) -> Tensor:
+    def _embed_time(
+        self, *, timestep: Tensor, fps: Tensor, dtype: torch.dtype
+    ) -> Tensor:
         def sinusoid(value: Tensor) -> Tensor:
+            # Computed in fp32, whatever type the weights have.
             return timestep_embedding(
                 value,
                 self.model_channels,
                 flip_sin_to_cos=True,
                 downscale_freq_shift=0.0,
-            )
+            ).to(dtype)
 
         embedding = self.time_embed(sinusoid(timestep)) + self.fps_embedding(
             sinusoid(fps)
@@ -511,7 +522,10 @@ class UnifoLMVideoUNet(nn.Module):
         fps: Tensor,
         context_kv: tuple[ContextKV, ...],
     ) -> UNetOutput:
-        """``sample`` is [B, 8, T, h, w]; ``timestep`` and ``fps`` are [B]."""
+        """``sample`` is [B, 8, T, h, w]; ``timestep`` and ``fps`` are [B].
+
+        ``sample`` and ``context_kv`` must have the type of the weights.
+        """
         if len(context_kv) != self.num_spatial_transformers:
             raise ValueError(
                 f"context_kv must have {self.num_spatial_transformers} entries, one "
@@ -519,7 +533,9 @@ class UnifoLMVideoUNet(nn.Module):
             )
         run_layers = partial(
             _run_layers,
-            time_embedding=self._embed_time(timestep=timestep, fps=fps),
+            time_embedding=self._embed_time(
+                timestep=timestep, fps=fps, dtype=sample.dtype
+            ),
             context_kv=iter(context_kv),
         )
         hidden_states = sample.transpose(1, 2).flatten(0, 1)

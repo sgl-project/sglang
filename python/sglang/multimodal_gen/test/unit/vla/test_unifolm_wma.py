@@ -3,6 +3,7 @@
 
 import base64
 import io
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -34,6 +35,8 @@ from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers import component_manager
+from sglang.multimodal_gen.runtime.models.vlas import unifolm_wma_policy
+from sglang.multimodal_gen.runtime.models.vlas.unifolm_wma_heads import STATE_LAYERS
 from sglang.multimodal_gen.runtime.models.vlas.unifolm_wma_policy import (
     UnifoLMWMAPolicyModel,
     split_checkpoint,
@@ -48,7 +51,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import
 )
 from sglang.multimodal_gen.runtime.vla.unifolm_wma import sampler
 from sglang.multimodal_gen.runtime.vla.unifolm_wma.processor import UnifoLMWMAInputs
-from sglang.multimodal_gen.runtime.vla.unifolm_wma.sampler import VideoSchedule
+from sglang.multimodal_gen.runtime.vla.unifolm_wma.sampler import (
+    VideoSchedule,
+    sample_noise,
+)
 from sglang.srt.runtime_context import get_parallel
 
 SMALL = UnifoLMWMAArch(
@@ -96,7 +102,7 @@ def _small_model() -> UnifoLMWMAPolicyModel:
     return model
 
 
-def _inputs() -> UnifoLMWMAInputs:
+def _inputs(*, actions: Tensor | None = None) -> UnifoLMWMAInputs:
     generator = torch.Generator().manual_seed(1)
     height, width = (8 * size for size in SMALL.latent_size)
     return UnifoLMWMAInputs(
@@ -106,7 +112,13 @@ def _inputs() -> UnifoLMWMAInputs:
         state=torch.rand(1, 2, 16, generator=generator) * 2 - 1,
         robot=NORMALIZED_ROBOT,
         fps=15,
+        actions=actions,
     )
+
+
+def _actions() -> Tensor:
+    generator = torch.Generator().manual_seed(3)
+    return torch.rand(1, 16, 16, generator=generator) * 2 - 1
 
 
 @pytest.mark.parametrize("num_inference_steps", [20, 50])
@@ -263,12 +275,149 @@ def test_checkpoint_with_python_objects_is_refused(tmp_path: Path):
     path = tmp_path / "model.ckpt"
     torch.save({"state_dict": {}, "optimizer": Path}, path)
 
-    with pytest.raises(ValueError, match="plain tensors"):
+    with pytest.raises(ValueError, match="other Python objects"):
         UnifoLMWMAPolicyModel.from_pretrained(
             checkpoint_path=path,
             config=UnifoLMWMAPipelineConfig(),
             device=torch.device("cpu"),
         )
+
+
+_RESIDUAL_BLOCK_LAYER = re.compile(
+    r"((?:input|output)_blocks\.\d+\.0|middle_block\.\d)\.(\w+)"
+)
+_PUBLISHED_LAYERS = {
+    "norm1": "in_layers.0",
+    "conv1": "in_layers.2",
+    "time_emb_proj": "emb_layers.1",
+    "norm2": "out_layers.0",
+    "conv2": "out_layers.3",
+    "conv_shortcut": "skip_connection",
+    "conv": "op",
+}
+
+
+def _published_weights(model: UnifoLMWMAPolicyModel) -> dict[str, Tensor]:
+    """The model's weights under the names of the published file, except the VAE's."""
+    prefixes = {name: prefix for prefix, name in unifolm_wma_policy._COMPONENTS.items()}
+    published = {}
+    for name, tensor in model.state_dict().items():
+        component, _, name = name.partition(".")
+        if component == "unet":
+            name = name.replace("linear_1", "0").replace("linear_2", "2")
+            name = _RESIDUAL_BLOCK_LAYER.sub(
+                lambda match: f"{match[1]}.{_PUBLISHED_LAYERS.get(match[2], match[2])}",
+                name,
+            )
+        elif component in ("text_encoder", "image_encoder"):
+            name = name.partition(".")[2]
+            for old, new in unifolm_wma_policy._CLIP_NAMES.items():
+                name = name.replace(new, old)
+        published[prefixes.get(component, component) + name] = tensor
+    # The file has one keypoint layer per hidden state, most of them repeated.
+    for name in [name for name in published if ".spatial_softmax_blocks." in name]:
+        blocks, layer, suffix = re.fullmatch(r"(.+_blocks)\.(\d)\.(.+)", name).groups()
+        for state, state_layer in enumerate(STATE_LAYERS):
+            if state_layer == int(layer):
+                published[f"{blocks}.{state}.{suffix}"] = published[name]
+    return published
+
+
+def test_deepspeed_checkpoint_loads_the_same_model(tmp_path: Path):
+    model = _small_model()
+    weights = _published_weights(model)
+    path = tmp_path / "mp_rank_00_model_states.pt"
+    torch.save(
+        {"module": {f"_forward_module.{name}": weights[name] for name in weights}}, path
+    )
+
+    # diffusers converts the VAE's names; here they are its own already.
+    with patch.object(unifolm_wma_policy, "_rename_vae", dict):
+        loaded = UnifoLMWMAPolicyModel.from_pretrained(
+            checkpoint_path=path,
+            config=UnifoLMWMAPipelineConfig(arch=SMALL),
+            device=torch.device("cpu"),
+        )
+
+    expected = dict(model.named_parameters()) | dict(model.named_buffers())
+    actual = dict(loaded.named_parameters()) | dict(loaded.named_buffers())
+    assert actual.keys() == expected.keys()
+    for name in expected:
+        assert torch.equal(actual[name], expected[name]), name
+
+
+@torch.no_grad()
+def test_omit_leaves_out_the_action_tokens_only():
+    model = _small_model()
+    policy_only = UnifoLMWMAPolicyModel(SMALL, omit_action_tokens=True).eval()
+    policy_only.load_state_dict(model.state_dict())
+    latent_noise = sample_noise(seed=0, num_inference_steps=1, arch=SMALL).latent
+
+    expected, actual = (
+        each.encode_conditioning(_inputs(), latent_noise=latent_noise).context_kv[0]
+        for each in (model, policy_only)
+    )
+
+    assert expected.action is not None and actual.action is None
+    for source in ("text", "image", "state"):
+        torch.testing.assert_close(getattr(actual, source), getattr(expected, source))
+
+
+@torch.no_grad()
+def test_frame_attends_to_its_own_action_and_earlier_ones():
+    """Policy mode cannot show this: there all action steps have the same tokens."""
+    model = _small_model()
+    attention = model.unet.input_blocks[1][1].transformer_blocks[0].attn2
+    hidden_states = torch.randn(16, 6, 32)
+    latent_noise = sample_noise(seed=0, num_inference_steps=1, arch=SMALL).latent
+
+    def attend(actions: Tensor) -> Tensor:
+        conditioning = model.encode_conditioning(
+            _inputs(actions=actions), latent_noise=latent_noise
+        )
+        return attention(hidden_states, context_kv=conditioning.context_kv[0])
+
+    actions = _actions()
+    before = attend(actions)
+    for step in (0, 9, 15):
+        edited = actions.clone()
+        edited[0, step] *= -1
+        changed = (attend(edited) != before).flatten(1).any(dim=1)
+        assert changed.nonzero().flatten().tolist() == list(range(step, 16))
+
+
+def _network_inputs(model: UnifoLMWMAPolicyModel) -> dict[str, Tensor]:
+    """What enters the denoising networks in policy mode with one step."""
+    names = [
+        "unet",
+        "unet.time_embed",
+        "unet.fps_embedding",
+        "action_head",
+        "action_head.diffusion_step_encoder.1",
+        "state_head",
+        "state_head.diffusion_step_encoder.1",
+    ]
+    entered = {}
+    for name in names:
+        model.get_submodule(name).register_forward_pre_hook(
+            lambda _, args, name=name: entered.update({name: args[0]})
+        )
+    noise = sample_noise(seed=0, num_inference_steps=1, arch=SMALL)
+    conditioning = model.encode_conditioning(_inputs(), latent_noise=noise.latent)
+    model.sample(conditioning, noise=noise, num_inference_steps=1)
+    return entered
+
+
+def test_bf16_networks_get_the_fp32_inputs_rounded_once():
+    """Timestep 999 is 1000 in bf16: what is computed in it before a cast is wrong."""
+    exact = _network_inputs(_small_model())
+    model = _small_model()
+    for network in (model.unet, model.action_head, model.state_head):
+        network.to(torch.bfloat16)
+    rounded = _network_inputs(model)
+
+    for name, tensor in exact.items():
+        assert torch.equal(rounded[name], tensor.to(torch.bfloat16)), name
 
 
 @pytest.fixture(scope="module")
@@ -413,3 +562,29 @@ def test_unusable_input_is_a_client_error(serve, stats_dir, field, value, messag
 
     assert response.status_code == 400
     assert message in response.json()["detail"]
+
+
+def test_closed_loop_feeds_the_last_frames_back(serve, stats_dir):
+    """The frames, states and actions of a response are valid inputs as they are."""
+    client = serve(stats_dir)
+    observation = {"video": {"top": _frames()}, "state": _ARM_STATE}
+    turns = []
+    for _ in range(2):
+        actions = _values(_generate(client, _request(observation)))
+        simulated = _generate(
+            client,
+            _request(
+                {**observation, "action": actions.tolist()},
+                action_mode="forward_dynamics",
+            ),
+        )
+        np.testing.assert_array_equal(_values(simulated), actions)
+        extras = simulated["extras"]
+        observation = {
+            "video": {"top": extras["video"][-2:]},
+            "state": extras["states"][-2:],
+        }
+        turns.append(actions)
+
+    # The same seed, so only the simulated observation can change the actions.
+    assert not np.array_equal(*turns)

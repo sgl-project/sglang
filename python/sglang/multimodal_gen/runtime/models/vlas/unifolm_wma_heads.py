@@ -74,10 +74,12 @@ class _ObservationEncoder(nn.Module):
         images = frames.flatten(0, 1)
         mean = images.new_tensor(_IMAGE_MEAN).reshape(1, 3, 1, 1)
         std = images.new_tensor(_IMAGE_STD).reshape(1, 3, 1, 1)
-        features = self.key_model_map["image"]((images - mean) / std)
-        keypoints = self.spatial_softmax(features)
+        backbone = self.key_model_map["image"]
+        # The inputs are fp32; the weights may be bf16.
+        dtype = backbone[0].weight.dtype
+        keypoints = self.spatial_softmax(backbone(((images - mean) / std).to(dtype)))
         # Per moment: its keypoints then its state; moments oldest first.
-        per_moment = torch.cat([keypoints, state.flatten(0, 1)], dim=-1)
+        per_moment = torch.cat([keypoints, state.flatten(0, 1).to(dtype)], dim=-1)
         return per_moment.reshape(len(frames), -1)
 
 
@@ -244,7 +246,9 @@ class ActionHead(nn.Module):
     ) -> list[Tensor]:
         """One [B * T, width] condition per hidden state."""
         num_frames = hidden_states[0].shape[1]
-        time = self.diffusion_step_encoder(timestep)
+        # Computed in fp32, whatever type the weights have.
+        sinusoid = self.diffusion_step_encoder[0](timestep).to(observation.dtype)
+        time = self.diffusion_step_encoder[1:](sinusoid)
         shared = torch.cat([time, observation], dim=-1)
         shared = shared.repeat_interleave(num_frames, dim=0)
         return [
@@ -263,6 +267,7 @@ class ActionHead(nn.Module):
         hidden_states: tuple[Tensor, ...],
         observation: Tensor,
     ) -> Tensor:
+        """All inputs but ``timestep`` must have the type of the weights."""
         conditions = self._conditions(
             timestep=timestep, hidden_states=hidden_states, observation=observation
         )

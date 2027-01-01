@@ -157,6 +157,7 @@ def build_frame_context(
     """Cross-attention context of each frame, [B * T, tokens, C] with time fastest.
 
     Token order is state, this frame's action tokens, text, this frame's image tokens.
+    ``action_tokens`` is [B, T, tokens, C], possibly with no tokens.
     """
     batch_size, num_frames = action_tokens.shape[:2]
     return torch.cat(

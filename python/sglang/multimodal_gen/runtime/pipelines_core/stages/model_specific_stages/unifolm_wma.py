@@ -3,9 +3,15 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import time
 
+import numpy as np
+from PIL import Image
+
 from sglang.multimodal_gen.configs.pipeline_configs.unifolm_wma import UnifoLMWMAArch
+from sglang.multimodal_gen.configs.sample.unifolm_wma import SIMULATION_MODE
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.models.vlas.unifolm_wma_policy import (
     UnifoLMWMAPolicyModel,
@@ -29,8 +35,19 @@ _CONDITIONING = "unifolm_wma_conditioning"
 _SAMPLE = "unifolm_wma_sample"
 
 
+def _png_images(video: np.ndarray) -> list[dict[str, str]]:
+    """[T, H, W, 3] uint8 -> images in the form observation.video accepts."""
+    images = []
+    for frame in video:
+        buffer = io.BytesIO()
+        # A low level: these are 16 images per response, and speed matters more than size.
+        Image.fromarray(frame).save(buffer, format="PNG", compress_level=1)
+        images.append({"b64_json": base64.b64encode(buffer.getvalue()).decode()})
+    return images
+
+
 class UnifoLMWMAObservationStage(PipelineStage):
-    """Frames, state and instruction of one request -> model inputs, on CPU."""
+    """Observation of one request -> model inputs, on CPU."""
 
     def __init__(self, *, processor: UnifoLMWMAProcessor):
         super().__init__()
@@ -39,7 +56,11 @@ class UnifoLMWMAObservationStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         start = time.perf_counter()
         state = vla_state(batch)
-        state[_INPUTS] = self._processor.prepare(state["observation"], fps=batch.fps)
+        state[_INPUTS] = self._processor.prepare(
+            state["observation"],
+            fps=batch.fps,
+            simulate=batch.action_mode == SIMULATION_MODE,
+        )
         vla_timings(batch)["observation_ms"] = (time.perf_counter() - start) * 1000
         return batch
 
@@ -97,10 +118,13 @@ class UnifoLMWMADenoisingStage(PipelineStage):
 
 
 class UnifoLMWMADecodingStage(PipelineStage):
-    """Normalized actions and states -> the robot's units; the video is dropped."""
+    """Normalized actions and states -> robot units; the video, if asked for -> pixels."""
 
-    def __init__(self, *, processor: UnifoLMWMAProcessor):
+    def __init__(
+        self, *, policy_model: UnifoLMWMAPolicyModel, processor: UnifoLMWMAProcessor
+    ):
         super().__init__()
+        self._policy_model = policy_model
         self._processor = processor
 
     @property
@@ -111,10 +135,15 @@ class UnifoLMWMADecodingStage(PipelineStage):
         state = vla_state(batch)
         robot = state.pop(_INPUTS).robot
         sample = state.pop(_SAMPLE)
+        if batch.action_mode == SIMULATION_MODE:
+            # As the model read them; its action head does not run.
+            actions = state["observation"]["action"][None]
+        else:
+            actions = self._processor.decode_actions(
+                sample.actions.cpu().numpy(), robot=robot
+            )
         # The shared postprocess stage expects a leading batch dimension.
-        state["actions"] = self._processor.decode_actions(
-            sample.actions.cpu().numpy(), robot=robot
-        )
+        state["actions"] = actions
         states = self._processor.decode_states(
             sample.states[0].cpu().numpy(), robot=robot
         )
@@ -122,6 +151,12 @@ class UnifoLMWMADecodingStage(PipelineStage):
         as_numpy = vla_options(batch)["output_format"] == "numpy"
         state["extras"] = {
             "embodiment_tag": robot.tag,
+            "action_mode": batch.action_mode,
             "states": states if as_numpy else states.tolist(),
         }
+        if batch.return_video:
+            start = time.perf_counter()
+            video = self._policy_model.decode_video(sample.video).numpy()
+            state["extras"]["video"] = video if as_numpy else _png_images(video)
+            vla_timings(batch)["video_decode_ms"] = (time.perf_counter() - start) * 1000
         return batch
