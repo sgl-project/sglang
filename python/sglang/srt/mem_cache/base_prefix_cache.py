@@ -615,6 +615,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             return
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False
+        kv.mamba_linker_prefix_len = 0
         if kv.holds_mamba and not scope.had_state_slot:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
@@ -922,6 +923,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     ) -> tuple[int, Optional[int]]:
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
+
+    def pop_prefetch_rejected_tokens(self, handle: CacheRequestHandle) -> int:
+        """Pop HBM-rejected prefetch tokens, 0 when the cache never tracks them."""
+        return 0
 
     def staged_storage_prefix_end(self, handle: CacheRequestHandle) -> int:
         """Absolute end of a completed storage prefetch held outside the tree

@@ -295,10 +295,9 @@ def test_full_model_quality_tiers_masks_and_exact_roundtrip():
             ref = model(x, timestep, y, mask)
 
             toggle_quality_fusions([model], "lossless")
-            assert SANA_VIDEO2_DIT_FUSIONS.is_enabled(model)
+            assert not SANA_VIDEO2_DIT_FUSIONS.is_enabled(model)
             assert not SANA_VIDEO2_SOFTMAX_ATTENTION.is_enabled(model.blocks[3].attn)
-            out_lossless = model(x, timestep, y, mask)
-            torch.testing.assert_close(out_lossless, ref, atol=4e-2, rtol=4e-2)
+            assert torch.equal(model(x, timestep, y, mask), ref)
 
             toggle_quality_fusions([model], "high")
             assert SANA_VIDEO2_DIT_FUSIONS.is_enabled(model)

@@ -1,21 +1,4 @@
-"""SANA-Video 2.0 quality-gated DiT fusions and Hopper SM90 FA3 attention.
-
-Two quality tiers are separated cleanly:
-
-* ``SANA_VIDEO2_DIT_FUSIONS`` (``quality="lossless"``):
-  Fuses memory-bound / layout-overhead ops across ``BlockAttentionResidual``,
-  ``GatedLinearAttention``, ``GatedSoftmaxAttention`` QKV prep & output gating,
-  ``CrossAttention`` RMSNorm & SM90 FA3 varlen attention, ``SwiGLU``, and
-  AdaLN modulation/residual updates while keeping full FP32 attention
-  accumulation (and exact FP32-input softmax attention for anchor blocks).
-* ``SANA_VIDEO2_SOFTMAX_ATTENTION`` (``quality="high"``):
-  Hands BF16 Q/K/V directly to Hopper SM90 FlashAttention-3 (or BF16 SDPA on
-  other CUDA architectures) on the anchor softmax blocks instead of promoting
-  Q/K/V to FP32.
-
-The default ``quality="exact"`` path remains the original reference chain
-bit-for-bit.
-"""
+"""SANA-Video 2.0 DiT fusions and Hopper FA3 attention for high quality requests."""
 
 from __future__ import annotations
 

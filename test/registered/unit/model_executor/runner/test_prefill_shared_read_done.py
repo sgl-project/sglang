@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,11 @@ from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    PrefillCudaGraphRunner,
+)
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -41,6 +46,7 @@ def _model_runner(
     compliant=True,
     declared=None,
     offload_fenced=False,
+    canary_manager=None,
 ):
     if declared is None:
         declared = SharedReadEnds.PRE_REPLAY if compliant else SharedReadEnds.UNKNOWN
@@ -51,6 +57,7 @@ def _model_runner(
         attn_backend=attn_backend,
         shared_read_done_event=None,
         kv_offload_fenced_on_forward_stream=offload_fenced,
+        canary_manager=canary_manager,
     )
     return runner
 
@@ -62,9 +69,11 @@ def _batch(mode=ForwardMode.EXTEND):
     return SimpleNamespace(forward_mode=mode)
 
 
-def _prepare_and_publish(runner, batch):
+def _prepare_and_publish(runner, batch, *, canary_batch=None):
     shared_read_ends = runner.attn_backend.resolve_prefill_shared_read_ends(batch)
-    maybe_publish_prefill_shared_read_done(runner, shared_read_ends, _DEVICE_MODULE)
+    maybe_publish_prefill_shared_read_done(
+        runner, shared_read_ends, _DEVICE_MODULE, canary_batch=canary_batch
+    )
 
 
 @pytest.mark.parametrize(
@@ -95,6 +104,97 @@ def test_fenced_kv_offload_publishes(memory):
         _prepare_and_publish(runner, _batch())
     published = runner.shared_read_done_event
     assert isinstance(published, _Event) and published.recorded
+
+
+@pytest.mark.parametrize("backend", [Backend.FULL, Backend.BREAKABLE])
+def test_kv_canary_resolves_before_the_read_done_event(backend):
+    """Resolve the exact eager batch before releasing the shared tables.
+    Full graphs pad the captured body but run the tail on the live requests."""
+    seen = []
+    canary = SimpleNamespace(
+        resolve=seen.append, reads_shared_tables_after_forward=False
+    )
+    model_runner = _model_runner(canary_manager=canary)
+    model_runner.model = SimpleNamespace(
+        forward=lambda ids, pos, batch: seen.append(batch)
+    )
+
+    class Event:
+        def record(self):
+            seen.append(self)
+
+    live = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        input_ids=[7],
+        positions=[0],
+        batch_size=1,
+        attn_tp_sequence_sharded=False,
+        mm_input_embeds=object(),
+    )
+    full = backend == Backend.FULL
+    count = 4 if full else 1
+    static = SimpleNamespace(
+        input_ids=[7] + [0] * (count - 1),
+        positions=[0] * count,
+        batch_size=count,
+        attn_tp_sequence_sharded=True,
+        mm_input_embeds=None,
+    )
+
+    class Replay:
+        _use_draft_input_embeds = False
+        _rank_barrier_scope = PrefillCudaGraphRunner._rank_barrier_scope
+        _every_rank_reaches_rank_barrier = (
+            PrefillCudaGraphRunner._every_rank_reaches_rank_barrier
+        )
+        _uses_eager_prefill_tail = PrefillCudaGraphRunner._uses_eager_prefill_tail
+        _eager_tail_batch = PrefillCudaGraphRunner._eager_tail_batch
+        _execute_body_capture = PrefillCudaGraphRunner._execute_body_capture
+        _finalize_execute_output = PrefillCudaGraphRunner._finalize_execute_output
+
+    runner = Replay()
+    runner.model_runner = model_runner
+    runner.device_module = SimpleNamespace(Event=Event)
+    runner.prefill_backend_name = backend
+    runner._is_full_backend = full
+    runner.backend = SimpleNamespace(replay_session=nullcontext)
+    runner.model_context = nullcontext
+    runner._validate_capture_hidden_mode = lambda _: None
+    runner._rank_barrier_shapes = frozenset()
+    runner._input_scattered_configured = False
+    runner.enable_cp_bcg_capture = False
+    runner._shape_key = lambda *_: SimpleNamespace(variant_label=None)
+    runner._wait_for_layer_loads = lambda: None
+    runner._prefill_forward_context = lambda *a, **kw: nullcontext()
+    runner.layer_model = SimpleNamespace(forward=None)
+    runner.raw_num_tokens = 1
+    runner.load_batch = lambda fb: (
+        static,
+        model_runner.attn_backend.resolve_prefill_shared_read_ends(fb),
+    )
+    PrefillCudaGraphRunner.execute(runner, live)
+
+    resolved, event, model_batch = seen
+    assert event is model_runner.shared_read_done_event
+    assert resolved is model_batch
+    assert resolved.input_ids is (live.input_ids if full else static.input_ids)
+    assert resolved.batch_size == 1
+    assert resolved.attn_tp_sequence_sharded
+    assert not live.attn_tp_sequence_sharded
+    assert resolved.mm_input_embeds is live.mm_input_embeds
+
+
+def test_kv_canary_keeps_the_coarse_barrier_when_it_cannot_resolve_first():
+    """Without the forward's batch (prefill CP runs the canary on each rank's
+    shard), or with a canary reader left after resolve, the barrier stays
+    coarse."""
+    for canary_batch, reads_later in ((None, False), (_batch(), True)):
+        canary = SimpleNamespace(
+            resolve=lambda _: None, reads_shared_tables_after_forward=reads_later
+        )
+        runner = _model_runner(canary_manager=canary)
+        _prepare_and_publish(runner, _batch(), canary_batch=canary_batch)
+        assert runner.shared_read_done_event is None
 
 
 def test_lmcache_keeps_the_coarse_barrier_when_hicache_is_fenced():

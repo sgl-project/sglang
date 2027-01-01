@@ -15,8 +15,8 @@ from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
-    late_layer_whole_extend,
 )
+from sglang.srt.layers.attention.dsv4.late_layer_tail import late_layer_whole_extend
 from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -262,15 +262,23 @@ class TestLateLayerRowsUnderDpAttention(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _dp_rank(self, rank):
+    def _dp_rank(self, rank, attn_tp_size=1):
         return get_parallel().override(
-            attn_tp_size=1,
+            tp_size=2 * attn_tp_size,
+            moe_tp_size=2 * attn_tp_size,
+            attn_tp_size=attn_tp_size,
             attn_dp_size=2,
             attn_dp_rank=rank,
             tp_group=SimpleNamespace(cpu_group=None),
         )
 
     def test_rows_are_exchanged_before_the_forward(self):
+        self._check_exchange(1)
+
+    def test_attention_tp_peers_report_one_count_per_dp_rank(self):
+        self._check_exchange(2)
+
+    def _check_exchange(self, attn_tp_size):
         # Rank 0 prefills 300 rows; rank 1 is idle.
         n = 300
         fb = ForwardBatch(
@@ -309,10 +317,17 @@ class TestLateLayerRowsUnderDpAttention(CustomTestCase):
 
         def idle_peer(out, local, group):
             # The idle peer has no tail rows and permits replay.
-            out.copy_(torch.cat([local, local.new_tensor([0, 1])]))
+            out.copy_(
+                torch.cat(
+                    [
+                        local.repeat(attn_tp_size),
+                        local.new_tensor([0, 1]).repeat(attn_tp_size),
+                    ]
+                )
+            )
 
         with (
-            self._dp_rank(0),
+            self._dp_rank(0, attn_tp_size),
             # CPU runners have no driver to pin the synced token counts with.
             patch.object(forward_batch_info, "_is_cpu", True),
             patch.object(
