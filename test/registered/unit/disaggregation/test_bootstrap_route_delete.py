@@ -390,6 +390,7 @@ class Deregister(Engine):
             tp_worker=mock.MagicMock(),
             gc_controller=mock.MagicMock(),
             init_disaggregation=mock.MagicMock(),
+            emit_graph_memory_usage=mock.MagicMock(),
         )
         request = PdRoleSwitchReqInput(new_role="decode")
         return scheduler, role_switch.handle_pd_role_switch(scheduler, request)

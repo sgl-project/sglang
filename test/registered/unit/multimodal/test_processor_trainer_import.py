@@ -48,6 +48,7 @@ def test_trainer_uses_shared_pools_without_inference_imports():
             "sglang.srt.server_args",
             "sglang.srt.multimodal.processors.base_processor",
             "sglang.srt.multimodal.processors.qwen_vl",
+            "sglang.srt.multimodal.processors.glm4v",
             "sglang.srt.hardware_backend.npu",
             "sgl_kernel",
             "flashinfer",
@@ -66,7 +67,12 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         from sglang.srt.multimodal.token_space_mm_process.processor import TokenSpaceProcessor
         from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
         from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import QwenTokenSpaceProcessStrategy
+        from sglang.srt.multimodal.token_space_mm_process import registry
         from sglang.srt.multimodal.media_io import ImageData
+
+        registry.register_token_space_models()
+        assert "Glm5NextForConditionalGeneration" in registry.TOKEN_SPACE_STRATEGY_MAPPING
+        assert "Glm5NextForConditionalGeneration" in registry.TOKEN_SPACE_SERVING_SPEC_MAPPING
 
         import torch
         from PIL import Image

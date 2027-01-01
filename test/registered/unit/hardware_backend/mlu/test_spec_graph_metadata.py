@@ -12,10 +12,10 @@ from sglang.srt.hardware_backend.mlu.attention.multi_step_backend import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_mlu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_mlu_ci(est_time=5, suite="extra-test-1-mlu")
 
 
 def make_backend():
@@ -119,7 +119,9 @@ class TestMLUSpecGraphMetadata(CustomTestCase):
         pool = SimpleNamespace(
             req_to_token=backend.req_to_token, row_width=backend.req_to_token.shape[1]
         )
-        runner = SimpleNamespace(page_size=backend.page_size, req_to_token_pool=pool)
+        runner = SimpleNamespace(
+            page_size=backend.page_size, req_to_token_pool=pool, use_mla_backend=False
+        )
         with patch(
             "sglang.srt.hardware_backend.mlu.attention.multi_step_backend.create_mlu_backend",
             side_effect=lambda _: make_backend(),
