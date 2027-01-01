@@ -24,7 +24,7 @@ _HEADS, _KV_HEADS, _DIM, _WIDTH = 24, 2, 256, 2051
 _NUM_SLOTS, _CONTEXT = 16384, 8192
 
 
-def _inputs(rows: int, seed: int):
+def _inputs(rows: int, seed: int, kv_dtype=torch.float8_e4m3fn):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     q = torch.randn(rows, _HEADS, _DIM, generator=gen, device="cuda")
     k = torch.randn(_NUM_SLOTS, _KV_HEADS, _DIM, generator=gen, device="cuda")
@@ -50,8 +50,8 @@ def _inputs(rows: int, seed: int):
     table[0] = table_rows[0] = 0
     return (
         q.to(torch.bfloat16),
-        k.to(torch.float8_e4m3fn),
-        v.to(torch.float8_e4m3fn),
+        k.to(kv_dtype),
+        v.to(kv_dtype),
         (positions, table, table_rows, lengths),
     )
 
@@ -95,13 +95,16 @@ def _backend_decode(q, k, v, selection, enabled):
 @unittest.skipUnless(_ON_GFX950, "gfx950 GPU required")
 class TestQSASparseAttentionGfx950(CustomTestCase):
     def test_decode_rows_match_reference(self):
-        q, k, v, selection = _inputs(rows=8, seed=0)
-        out = _launch(q, k, v, selection)
-        ref = qsa_sparse_attention_reference(q, k, v, _slots(*selection), _DIM**-0.5)
-        self.assertEqual(out.shape, ref.shape)
-        self.assertTrue(torch.all(out[0] == 0), "a row with no selection must be 0")
-        error = (out.float() - ref.float()).abs().max() / ref.float().abs().max()
-        self.assertLess(error.item(), 1e-2)
+        for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
+            with self.subTest(kv_dtype=kv_dtype):
+                q, k, v, selection = _inputs(rows=8, seed=0, kv_dtype=kv_dtype)
+                out = _launch(q, k, v, selection)
+                slots = _slots(*selection)
+                ref = qsa_sparse_attention_reference(q, k, v, slots, _DIM**-0.5)
+                self.assertEqual(out.shape, ref.shape)
+                self.assertTrue(torch.all(out[0] == 0), "an empty row must be 0")
+                error = (out.float() - ref.float()).abs().max()
+                self.assertLess((error / ref.float().abs().max()).item(), 1e-2)
 
     def test_batch_invariant_mode_keeps_a_row_bit_identical_in_any_batch(self):
         # Otherwise a small batch splits each row over more workgroups.

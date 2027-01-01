@@ -25,7 +25,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""QSA sparse decode attention over an FP8 KV cache for GFX950.
+"""QSA sparse decode attention over an FP8 or BF16 KV cache for GFX950.
 
 A one-wave workgroup owns one query row, up to 16 query heads of one KV head's
 GQA group (the MFMA M dimension) and a share of the row's selected positions.
@@ -493,7 +493,7 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     *,
     scale: float,
 ) -> torch.Tensor:
-    """QSA sparse attention over a ``[slots, heads, dim]`` FP8 KV cache on GFX950.
+    """QSA sparse attention over a ``[slots, heads, dim]`` FP8 or BF16 KV cache on GFX950.
 
     Row ``r`` attends to its ``positions[r]`` in ``[0, row_lengths[r])``; position
     ``p`` is in KV slot ``slot_table[table_rows[r], p]``. A row that selects a token
@@ -521,10 +521,12 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     for tensor in (table_rows, row_lengths):
         if tensor.stride(0) != 1 or tensor.shape[0] < rows:
             raise ValueError("QSA needs one contiguous table row and length per query")
+    if k_cache.dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise ValueError("QSA K/V cache must be float8_e4m3fn or bfloat16")
+    if v_cache.dtype != k_cache.dtype:
+        raise ValueError("QSA K and V caches must have one dtype")
     # K/V rows are gathered as 16-byte words.
     for cache in (k_cache, v_cache):
-        if cache.dtype != torch.float8_e4m3fn:
-            raise ValueError("QSA K/V cache must be float8_e4m3fn")
         row_bytes = [
             size * cache.element_size()
             for size in (cache.stride(0), cache.stride(1), cache.shape[-1])
