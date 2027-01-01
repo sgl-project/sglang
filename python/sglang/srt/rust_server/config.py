@@ -143,6 +143,9 @@ def _build_server_args(
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
         "node_listeners": _node_listeners(grpc_port=get_serving().grpc_port),
+        "disaggregation_decode_allocation_policy": (
+            get_disagg().disaggregation_decode_allocation_policy
+        ),
     }
     # `/v1/loads` reads this rank's slot of the scheduler's shared-memory
     # snapshots directly, from the file on this node even under multi-node DP;
@@ -295,7 +298,11 @@ def _build_server_args(
         deployment_info=json.dumps(deployment_info),
         launch_server_info=_launch_server_info(scheduler),
         launch_model_info=json.dumps(
-            msgspec_to_builtins(build_model_info_fields(mc, scheduler.server_args)),
+            msgspec_to_builtins(
+                build_model_info_fields(
+                    mc, scheduler.server_args, mm_processor=scheduler._mm_processor
+                )
+            ),
             default=str,
         ),
         load_snapshot_path=shm_writer.path if shm_writer else None,

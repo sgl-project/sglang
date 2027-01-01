@@ -5,7 +5,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _HIP_BACKENDS = ("tilelang", "triton", "aiter_sparse")
 
@@ -203,11 +203,14 @@ def _apply_inverse_rope(
 
 def resolve_hip_flashmla_backend(backend: Optional[str] = None) -> str:
     """The HIP decode attention kernel name; "auto" (the default) is aiter's
-    gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere."""
+    gluon sparse kernel on gfx950, the Triton kernel on gfx1250 (TileLang cannot
+    build a gemm for it) and the tilelang partial + combine elsewhere."""
     if backend is None:
         backend = envs.SGLANG_HACK_FLASHMLA_BACKEND.get()
     if backend == "auto":
-        return "aiter_sparse" if is_gfx95_supported() else "tilelang"
+        if is_gfx95_supported():
+            return "aiter_sparse"
+        return "triton" if is_gfx1250_supported() else "tilelang"
     if backend == "aiter_sparse" and not is_gfx95_supported():
         raise ValueError(
             "SGLANG_HACK_FLASHMLA_BACKEND=aiter_sparse needs gfx950 (aiter's gluon sparse "
