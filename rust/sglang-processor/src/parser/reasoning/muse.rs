@@ -21,6 +21,7 @@ pub(super) struct Muse {
     prefix: usize,
     seen_reasoning: bool,
     held_reasoning: Option<String>,
+    accumulated_reasoning: Option<String>,
 }
 
 impl Muse {
@@ -31,6 +32,7 @@ impl Muse {
             prefix: 0,
             seen_reasoning: false,
             held_reasoning: (!options.stream_reasoning).then(String::new),
+            accumulated_reasoning: options.force_nonempty_content.then(String::new),
         };
         if let Some(previous) = &options.previous_content {
             parser.consume(previous, false);
@@ -39,6 +41,9 @@ impl Muse {
             parser.seen_reasoning = parser.channel == Channel::Reasoning;
             if let Some(held) = &mut parser.held_reasoning {
                 held.clear();
+            }
+            if let Some(acc) = &mut parser.accumulated_reasoning {
+                acc.clear();
             }
         }
         parser
@@ -124,6 +129,17 @@ impl Muse {
             reasoning.push_str(held);
             held.clear();
         }
+        if let Some(acc) = &mut self.accumulated_reasoning {
+            acc.push_str(&reasoning);
+            if flush {
+                let promoted = std::mem::take(acc);
+                if content.is_empty() && !promoted.is_empty() {
+                    return (String::new(), promoted);
+                }
+            } else if !content.is_empty() {
+                acc.clear();
+            }
+        }
         (reasoning, content)
     }
 }
@@ -176,5 +192,20 @@ fn continuation_separates_reasoning_blocks_without_echoing_the_prompt() {
     assert_eq!(
         split_reasoning::<u32>(Some("muse"), &options, &format!("{first}{next}"), &[]),
         (" more\nR2".into(), "A".into())
+    );
+
+    let nonempty = ReasoningOptions {
+        force_nonempty_content: true,
+        ..options
+    };
+    let mut cutoff = ReasoningStreamSplitter::new(Some("muse"), nonempty.clone());
+    assert_eq!(
+        cutoff.split::<u32>(" more", &[]),
+        (" more".into(), String::new())
+    );
+    assert_eq!(cutoff.finish(), (String::new(), " more".into()));
+    assert_eq!(
+        split_reasoning::<u32>(Some("muse"), &nonempty, " more", &[]),
+        (String::new(), " more".into())
     );
 }
