@@ -62,6 +62,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
+from sglang.multimodal_gen.runtime.vla.normalization import QuantileStats
+from sglang.multimodal_gen.runtime.vla.processor import VLAProcessor
 
 logger = init_logger(__name__)
 
@@ -343,25 +345,18 @@ def _flip_gripper(x: torch.Tensor, dims: tuple[int, ...]) -> torch.Tensor:
     return x
 
 
-def _bounds(stats: dict[str, list[float]], like: torch.Tensor):
-    q01 = torch.as_tensor(stats["q01"], dtype=like.dtype, device=like.device)
-    q99 = torch.as_tensor(stats["q99"], dtype=like.dtype, device=like.device)
-    span = q99 - q01
-    return q01, torch.where(span > 1e-6, span, torch.ones_like(span))
-
-
 def normalize(x: torch.Tensor, stats, clip: float) -> torch.Tensor:
     if stats is None:
         return x
-    q01, span = _bounds(stats, x)
-    return (2.0 * (x - q01) / span - 1.0).clamp_(-clip, clip)
+    bounds = QuantileStats.flux(stats["q01"], stats["q99"], like=x, clip=clip)
+    return VLAProcessor(state=bounds).normalize_state(x)
 
 
 def denormalize(x: torch.Tensor, stats) -> torch.Tensor:
     if stats is None:
         return x
-    q01, span = _bounds(stats, x)
-    return (x + 1.0) * span / 2.0 + q01
+    bounds = QuantileStats.flux(stats["q01"], stats["q99"], like=x)
+    return VLAProcessor(actions=bounds).denormalize_actions(x)
 
 
 def targets_to_actions(
