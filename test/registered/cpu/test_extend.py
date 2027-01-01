@@ -458,6 +458,55 @@ class TestExtendAttention(CustomTestCase):
             is_causal=False,
         )
 
+    def test_extend_attention_invalid_heads(self):
+        dtype = torch.bfloat16
+        seq_len, D, DV = 4, 64, 64
+        req_to_tokens = torch.arange(seq_len, dtype=torch.int64).unsqueeze(0)
+        b_req_idx = torch.zeros(1, dtype=torch.int64)
+        b_seq_len = torch.tensor([seq_len], dtype=torch.int64)
+        b_seq_len_extend = torch.tensor([seq_len], dtype=torch.int64)
+        b_start_loc_extend = torch.zeros(1, dtype=torch.int64)
+        sm_scale = 1.0 / (D**0.5)
+
+        for h_q, h_kv, kv_from_cache in [
+            (4, 0, False),
+            (4, 0, True),
+            (0, 2, False),
+            (4, 3, False),
+        ]:
+            q_extend = torch.randn((seq_len, h_q, D), dtype=dtype)
+            k_extend = torch.randn((seq_len, h_kv, D), dtype=dtype)
+            v_extend = torch.randn((seq_len, h_kv, DV), dtype=dtype)
+            o_extend = torch.empty((seq_len, h_q, DV), dtype=dtype)
+            k_buffer = torch.randn((seq_len, h_kv, D), dtype=dtype)
+            v_buffer = torch.randn((seq_len, h_kv, DV), dtype=dtype)
+            with self.subTest(h_q=h_q, h_kv=h_kv, kv_from_cache=kv_from_cache):
+                with self.assertRaises(RuntimeError):
+                    torch.ops.sgl_kernel.extend_attention_cpu(
+                        q_extend,
+                        None if kv_from_cache else k_extend,
+                        None if kv_from_cache else v_extend,
+                        o_extend,
+                        k_buffer,
+                        v_buffer,
+                        1.0,
+                        1.0,
+                        req_to_tokens,
+                        b_req_idx,
+                        b_seq_len,
+                        b_seq_len_extend,
+                        b_start_loc_extend,
+                        seq_len,
+                        sm_scale,
+                        0.0,
+                        False,
+                        0,
+                        None,
+                        None,
+                        None,
+                        True,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
