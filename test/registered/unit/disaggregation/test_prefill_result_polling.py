@@ -975,6 +975,86 @@ class TestPrefillResultPolling(CustomTestCase):
                         process.terminate()
                         process.join(timeout=5)
 
+    def test_polled_prefetch_retirement_resumes_waiting_batch_before_result(self):
+        """A request queued behind an in-progress HiCache prefetch joins the
+        running forward's wait as soon as a poll retires the prefetch, rather
+        than waiting for that forward's result to finish."""
+
+        class PrefetchBlockedScheduler(_Scheduler):
+            def process_input_requests(self, recv_reqs):
+                super().process_input_requests(recv_reqs)
+                if self.iteration == 1:
+                    batch = self.batches[2]
+                    batch.reqs[0].pending_bootstrap = False
+                    batch.reqs[0].disagg_kv_sender = SimpleNamespace(
+                        poll=lambda: KVPoll.WaitingForInput
+                    )
+                    move(batch.reqs, self.waiting_queue)
+                    self.tree_cache.ongoing_prefetch["prefetched"] = object()
+
+            def _process_hicache_events(self, should_retry_storage_prefetch=True):
+                self.actions.append(
+                    (self.iteration, "hicache", should_retry_storage_prefetch)
+                )
+                if not should_retry_storage_prefetch:
+                    self.tree_cache.ongoing_prefetch.pop("prefetched", None)
+
+            def get_new_batch_prefill(self, running_batch):
+                if self.tree_cache.ongoing_prefetch:
+                    self.admission_attempts.append(self.iteration)
+                    return NextBatchPlan(
+                        batch_to_run=None, running_batch=running_batch
+                    )
+                return super().get_new_batch_prefill(running_batch)
+
+        scheduler = PrefetchBlockedScheduler(
+            [_batch(1), _batch(2)] + [None] * 7,
+            {1: _result(), 2: _result()},
+            {1: 6, 2: 8},
+        )
+        scheduler.tree_cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=ReqToTokenPool(
+                    size=4, row_width=64, device="cpu", enable_memory_saver=False
+                ),
+                token_to_kv_pool_allocator=TokenToKVPoolAllocator(
+                    size=128,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=MHATokenToKVPool(
+                        size=128,
+                        page_size=1,
+                        dtype=torch.bfloat16,
+                        head_num=1,
+                        head_dim=8,
+                        layer_num=1,
+                        device="cpu",
+                        enable_memory_saver=False,
+                    ),
+                    need_sort=False,
+                ),
+                page_size=1,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+        scheduler.enable_hierarchical_cache = True
+        scheduler.enable_hicache_storage = True
+
+        with (
+            _single_rank_gloo_group(),
+            envs.SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING.override(True),
+        ):
+            _run_loop(scheduler)
+
+        self.assertIn((2, "launch", 2), scheduler.actions)
+        self.assertIn((6, "result", 1), scheduler.actions)
+        self.assertLess(
+            scheduler.actions.index((2, "launch", 2)),
+            scheduler.actions.index((6, "result", 1)),
+        )
+        self.assertEqual(scheduler.result_processes, {1: 1, 2: 1})
+
 
 class _ForwardLaunched(Exception):
     pass
