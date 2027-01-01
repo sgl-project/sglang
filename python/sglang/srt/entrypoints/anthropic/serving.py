@@ -124,6 +124,21 @@ def _cached_prompt_tokens(usage) -> int:
     return getattr(prompt_tokens_details, "cached_tokens", 0) or 0
 
 
+def _reasoning_output_tokens(usage) -> int:
+    """Read reasoning tokens from either OpenAI usage location.
+
+    SGLang exposes both the legacy top-level ``reasoning_tokens`` and the
+    OpenAI-standard ``completion_tokens_details.reasoning_tokens``. Prefer
+    the nested value, but keep the fallback for older backends.
+    """
+
+    completion_tokens_details = getattr(usage, "completion_tokens_details", None)
+    reasoning_tokens = getattr(completion_tokens_details, "reasoning_tokens", 0) or 0
+    if not reasoning_tokens:
+        reasoning_tokens = getattr(usage, "reasoning_tokens", 0) or 0
+    return max(int(reasoning_tokens), 0)
+
+
 def _anthropic_input_tokens(usage) -> int:
     prompt = getattr(usage, "prompt_tokens", 0) or 0
     cached = _cached_prompt_tokens(usage)
@@ -154,7 +169,7 @@ def _anthropic_usage_from_openai(
             output_tokens=0 if include_output else None,
         )
 
-    usage_fields: dict[str, int] = {}
+    usage_fields: dict[str, object] = {}
     cached_tokens = _cached_prompt_tokens(usage)
     if include_input:
         usage_fields["input_tokens"] = _anthropic_input_tokens(usage)
@@ -164,6 +179,15 @@ def _anthropic_usage_from_openai(
         usage_fields["output_tokens"] = (
             0 if force_zero_output else (getattr(usage, "completion_tokens", 0) or 0)
         )
+        # message_start forces output_tokens=0; do not claim reasoning usage
+        # there. The authoritative breakdown belongs on the final
+        # non-streaming response / message_delta event.
+        if not force_zero_output:
+            reasoning_tokens = _reasoning_output_tokens(usage)
+            if reasoning_tokens:
+                usage_fields["output_tokens_details"] = {
+                    "thinking_tokens": reasoning_tokens
+                }
     return AnthropicUsage(**usage_fields)
 
 
