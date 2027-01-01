@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import shutil
 import warnings
 from dataclasses import dataclass
@@ -80,6 +82,36 @@ class BenchmarkMetrics:
     concurrency: float
     max_output_tokens_per_s: float = 0.0
     max_concurrent_requests: int = 0
+
+
+def workload_id(requests: List[DatasetRow]) -> Optional[str]:
+    """Identify the ordered text workload without persisting prompts in the report.
+
+    Compute this after timing the run. Never substitute lengths for content:
+    prompts of identical length can have different prefix-cache behavior.
+    """
+    digest = hashlib.sha256()
+    for request in requests:
+        if request.image_data or request.prompt is None:
+            return None
+        try:
+            record = json.dumps(
+                [
+                    request.prompt,
+                    request.output_len,
+                    request.timestamp,
+                    request.routing_key,
+                ],
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            # Some custom datasets carry inputs outside the text JSON contract.
+            return None
+        digest.update(record.encode("utf-8"))
+        digest.update(b"\n")
+    return "v1:" + digest.hexdigest()
 
 
 def retokenize_output_len(
