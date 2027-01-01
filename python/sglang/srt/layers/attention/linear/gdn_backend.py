@@ -1604,6 +1604,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 replayssm_g=replayssm_g,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
+                beta_scale=layer.beta_scale,
             )
             self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
@@ -1632,6 +1633,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            beta_scale=layer.beta_scale,
         )
 
         self.track_mamba_state_decode(
@@ -1694,7 +1696,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _prefill_gates(
         layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+        return fused_gdn_gating(
+            layer.A_log, a, b, layer.dt_bias, beta_scale=layer.beta_scale
+        )
 
     @staticmethod
     def _split_prefill_qkv(
@@ -2154,6 +2158,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     u_states_buffer=u_tuple_cache,
                     k_states_buffer=k_tuple_cache,
                     g_states_buffer=g_tuple_cache,
+                    beta_scale=layer.beta_scale,
                 )
         else:
             core_attn_out, last_recurrent_state, h, h_track_buf = self._forward_prefill(
@@ -2313,7 +2318,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value = value.view(1, num_tokens, layer.num_v_heads, layer.head_v_dim)
             a = a[output_indices]
             b = b[output_indices]
-            g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+            g, beta = fused_gdn_gating(
+                layer.A_log, a, b, layer.dt_bias, beta_scale=layer.beta_scale
+            )
 
         output, _, _ = self.kernel_dispatcher.extend(
             q=query,

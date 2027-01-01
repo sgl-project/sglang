@@ -59,6 +59,7 @@ def _gdn_packed_decode(
     initial_state: torch.Tensor,
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
+    beta_scale: float = 1.0,
 ) -> None:
     fused_recurrent_gated_delta_rule_packed_decode(
         mixed_qkv=mixed_qkv,
@@ -71,6 +72,7 @@ def _gdn_packed_decode(
         out=out,
         ssm_state_indices=ssm_state_indices,
         use_qk_l2norm_in_kernel=True,
+        beta_scale=beta_scale,
     )
 
 
@@ -142,6 +144,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         cache_indices: torch.Tensor,
         num_v_heads: int,
         head_v_dim: int,
+        beta_scale: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
         """Packed decode fast path: fuse QKV extraction + gating + recurrent
@@ -158,6 +161,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
             cache_indices: [B] per-request state slot indices.
             num_v_heads: number of value heads (after TP sharding).
             head_v_dim: dimension per value head.
+            beta_scale: multiplier on sigmoid(b); 2.0 allows negative
+                eigenvalues (FLA's allow_neg_eigval).
 
         Returns:
             output tensor of shape [1, B, HV, V] matching the existing
@@ -219,6 +224,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             initial_state=ssm_states,
             out=out,
             ssm_state_indices=cache_indices,
+            beta_scale=beta_scale,
         )
 
         # Convert [B, 1, HV, V] → [1, B, HV, V] to match existing output
@@ -238,6 +244,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        beta_scale: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
         return fused_sigmoid_gating_delta_rule_update(
@@ -254,6 +261,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             softplus_beta=1.0,
             softplus_threshold=20.0,
+            beta_scale=beta_scale,
             **self._recurrent_kwargs,
         )
 
@@ -389,6 +397,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         u_states_buffer: torch.Tensor = None,
         k_states_buffer: torch.Tensor = None,
         g_states_buffer: torch.Tensor = None,
+        beta_scale: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
         tuple_args = {}
@@ -420,6 +429,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             use_qk_l2norm_in_kernel=True,
             softplus_beta=1.0,
             softplus_threshold=20.0,
+            beta_scale=beta_scale,
             **self._recurrent_kwargs,
             is_kda=False,
             # target_verify specific parameters
