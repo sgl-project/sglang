@@ -93,12 +93,19 @@ def pick_configs(rows: int) -> tuple[dict, dict]:
     return up, down
 
 
-def check_ptpc_fp8_device() -> None:
-    """The serialized weights are OCP e4m3fn and run on gfx950. The shared FP8
-    quantizer picks its format once, from visible device 0 (``fp8_kernel.fp8_dtype``);
-    an FNUZ pick would quantize this worker's activations to e4m3fnuz even on a
-    gfx950 GPU. The architecture is read for this worker's own device, which
-    ModelRunner selects before the model is built."""
+def _gfx_arch(device: int) -> str:
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+
+
+def check_ptpc_fp8_supported() -> None:
+    """Startup contract of the Quark PTPC-FP8 path, validated on gfx950 with AITER.
+
+    The serialized weights are OCP e4m3fn. The shared FP8 quantizer picks its format
+    once, from visible device 0 (``fp8_kernel.fp8_dtype``), and other shared ROCm
+    paths also key off device 0, so both this worker's device (selected by
+    ModelRunner before the model is built) and visible device 0 must be gfx950.
+    Without AITER the generic MoE wrapper also subtracts ``SGLANG_MOE_PADDING`` from
+    K and quantizes activations through another path."""
     if fp8_kernel.fp8_dtype != torch.float8_e4m3fn:
         raise ValueError(
             "Quark PTPC-FP8 Muse needs OCP FP8 e4m3fn, but the shared FP8 quantizer "
@@ -106,25 +113,20 @@ def check_ptpc_fp8_device() -> None:
             "visible device a gfx950 GPU"
         )
     device = torch.cuda.current_device()
-    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
-    if arch != "gfx950":
+    worker = _gfx_arch(device)
+    if worker != "gfx950":
         raise ValueError(
             "Quark PTPC-FP8 Muse is supported on gfx950 only; this worker's device "
-            f"{device} is {arch}"
+            f"{device} is {worker}"
         )
-
-
-def check_moe_fp8_supported() -> None:
-    """The device contract above, and AITER: the expert path is validated with the
-    AITER per-token activation quantizer and unpadded K only (without AITER the
-    generic wrapper also subtracts ``SGLANG_MOE_PADDING`` from K). gfx1250 is
-    refused by the device check: its expert placement (``expert_placement``) swaps
-    expert weights without their per-channel scales."""
-    check_ptpc_fp8_device()
-    if not (fused_moe_triton_kernels._use_aiter and fp8_kernel._use_aiter):
+    first = worker if device == 0 else _gfx_arch(0)
+    if first != "gfx950":
         raise ValueError(
-            "Quark PTPC-FP8 Muse experts run on AITER; set SGLANG_USE_AITER=1"
+            "Quark PTPC-FP8 Muse is supported on gfx950 only; visible device 0, which "
+            f"shared ROCm paths read, is {first}"
         )
+    if not (fused_moe_triton_kernels._use_aiter and fp8_kernel._use_aiter):
+        raise ValueError("Quark PTPC-FP8 Muse runs on AITER; set SGLANG_USE_AITER=1")
 
 
 def moe_fp8_gemm(

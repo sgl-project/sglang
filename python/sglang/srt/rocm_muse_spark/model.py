@@ -1178,9 +1178,9 @@ class MuseSpark1xFp8Experts(nn.Module):
                 "Quark PTPC-FP8 experts run on the Triton MoE backend; "
                 f"MUSE_MOE_BACKEND={_moe_backend()!r} has no FP8 path"
             )
-        from sglang.srt.rocm_muse_spark.muse_moe_fp8 import check_moe_fp8_supported
+        from sglang.srt.rocm_muse_spark.muse_moe_fp8 import check_ptpc_fp8_supported
 
-        check_moe_fp8_supported()
+        check_ptpc_fp8_supported()
         self.num_local_experts = num_local_experts
         self.expert_hidden_size = expert_hidden_size
         self.intermediate_size = intermediate_size
@@ -2433,9 +2433,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         self._nvfp4_pending: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
         self._fp8_coverage = LoadCoverage()
         if self.fp8_checkpoint:
-            from sglang.srt.rocm_muse_spark.muse_moe_fp8 import check_ptpc_fp8_device
+            # Also when every expert layer is excluded: the attention projections are FP8 too.
+            from sglang.srt.rocm_muse_spark.muse_moe_fp8 import check_ptpc_fp8_supported
 
-            check_ptpc_fp8_device()
+            check_ptpc_fp8_supported()
         self.model = MuseSparkModel(config, quant_config, add_prefix("model", prefix))
         if self.fp8_checkpoint:
             self._log_ptpc_fp8_methods()

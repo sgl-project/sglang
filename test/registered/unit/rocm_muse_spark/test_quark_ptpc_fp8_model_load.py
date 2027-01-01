@@ -137,6 +137,13 @@ def visible_devices(stack: ExitStack, arches: dict[int, str], worker: int) -> No
     )
 
 
+def all_experts_excluded() -> dict:
+    config = release_quant_config(NUM_LAYERS)
+    for layer in range(NUM_LAYERS):
+        config["exclude"] += expert_leaves(layer, range(NUM_EXPERTS))
+    return config
+
+
 def fp8_experts():
     return muse.MuseSpark1xFp8Experts(
         num_local_experts=2,
@@ -593,9 +600,9 @@ class TestPtpcFp8Loading(CustomTestCase):
                 intermediate_size=MOE_INTER,
             )
 
-    def test_fp8_experts_need_aiter(self):
-        """The expert path runs only with AITER (its per-token activation quantizer and unpadded K), whatever
-        SGLANG_MOE_PADDING says."""
+    def test_fp8_path_needs_aiter(self):
+        """The PTPC path runs only with AITER (its per-token activation quantizer and unpadded K), whatever
+        SGLANG_MOE_PADDING says; the model checks it also when every expert layer is excluded."""
         from sglang.kernels.ops.moe import fused_moe_triton_kernels as wrapper
         from sglang.kernels.ops.quantization import fp8_kernel
 
@@ -612,19 +619,31 @@ class TestPtpcFp8Loading(CustomTestCase):
                     patch.object(fp8_kernel, "_use_aiter", quant_aiter),
                     patch.object(wrapper, "padding_size", padding),
                 ):
-                    with self.assertRaisesRegex(ValueError, "run on AITER"):
+                    with self.assertRaisesRegex(ValueError, "runs on AITER"):
                         fp8_experts()
+        with (
+            self.subTest("all experts excluded"),
+            patch.object(wrapper, "_use_aiter", False),
+            patch.object(fp8_kernel, "_use_aiter", False),
+        ):
+            with self.assertRaisesRegex(ValueError, "runs on AITER"):
+                _TinyModel(self, 2, 0).build(quark(all_experts_excluded()))
 
-    def test_fp8_path_checks_this_workers_device(self):
-        """The architecture is this worker's GPU, not visible device 0; the shared quantizer's format comes from
-        device 0, so an FNUZ pick there is refused even on a gfx950 worker."""
+    def test_fp8_path_checks_the_worker_and_first_device(self):
+        """Both this worker's GPU and visible device 0 (which shared ROCm paths read) must be gfx950, and the shared
+        quantizer's format, picked from device 0, must be OCP."""
         from sglang.kernels.ops.quantization import fp8_kernel
 
         refused = {
             "gfx1250 worker, gfx950 device 0": (
                 {0: "gfx950", 1: "gfx1250"},
                 torch.float8_e4m3fn,
-                "supported on gfx950 only",
+                "this worker's device 1 is gfx1250",
+            ),
+            "gfx950 worker, OCP gfx1250 device 0": (
+                {0: "gfx1250", 1: "gfx950"},
+                torch.float8_e4m3fn,
+                "visible device 0, which shared ROCm paths read, is gfx1250",
             ),
             "gfx950 worker, FNUZ quantizer from a gfx942 device 0": (
                 {0: "gfx942", 1: "gfx950"},
@@ -638,17 +657,15 @@ class TestPtpcFp8Loading(CustomTestCase):
                 stack.enter_context(patch.object(fp8_kernel, "fp8_dtype", quant_dtype))
                 with self.assertRaisesRegex(ValueError, fragment):
                     fp8_experts()
-        with self.subTest("gfx950 worker, OCP gfx1250 device 0"), ExitStack() as stack:
-            visible_devices(stack, {0: "gfx1250", 1: "gfx950"}, worker=1)
+        with self.subTest("gfx950 on every device"), ExitStack() as stack:
+            arch = "gfx950:sramecc+:xnack-"
+            visible_devices(stack, {0: arch, 1: arch}, worker=1)
             fp8_experts()
         # The attention projections are FP8 too: the model checks the device even when every expert layer is BF16.
-        config = release_quant_config(NUM_LAYERS)
-        for layer in range(NUM_LAYERS):
-            config["exclude"] += expert_leaves(layer, range(NUM_EXPERTS))
         with self.subTest("all experts excluded"), ExitStack() as stack:
             visible_devices(stack, {0: "gfx950", 1: "gfx1250"}, worker=1)
             with self.assertRaisesRegex(ValueError, "supported on gfx950 only"):
-                _TinyModel(self, 2, 0).build(quark(config))
+                _TinyModel(self, 2, 0).build(quark(all_experts_excluded()))
 
 
 if __name__ == "__main__":
