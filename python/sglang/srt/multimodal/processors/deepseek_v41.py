@@ -9,6 +9,10 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import (
+    GenerateReqInput,
+    TokenizedGenerateReqInput,
+)
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.cache import (
@@ -36,7 +40,10 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.token_space_mm_process.expansion import find_token_positions
-from sglang.srt.runtime_context import get_mm
+from sglang.srt.multimodal.transport.cuda_ipc import (
+    DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+)
+from sglang.srt.runtime_context import get_mm, get_serving
 from sglang.srt.rust_extensions import load_rust_extension
 
 logger = logging.getLogger(__name__)
@@ -153,6 +160,20 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         ]
         return payload
 
+    def _defer_cuda_ipc_reconstruction(self, request_obj) -> bool:
+        if not (self.keep_mm_features_on_device and get_mm().mm_enable_dp_encoder):
+            return False
+        # streaming-session forks reject media still held by a transport proxy
+        # (duplicate images or embedding-cache hits skip the encoder); regular
+        # requests without session_params keep deferred reconstruction
+        if (
+            get_serving().enable_streaming_session
+            and isinstance(request_obj, (GenerateReqInput, TokenizedGenerateReqInput))
+            and request_obj.session_params
+        ):
+            return False
+        return True
+
     def _patchify_images(self, images: list) -> list:
         return [self._patchify_image(image) for image in images]
 
@@ -186,79 +207,37 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 f"but {num_images} image inputs were provided"
             )
 
-        if self._uses_artifact_cache(image_data):
+        use_cache = self._uses_artifact_cache(image_data)
+        if use_cache:
             self.validate_mm_data(image_data)
             images = await self.prepare_media_artifacts(
                 image_data,
-                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                content_hashes=(
+                    request_obj.mm_content_hashes
+                    if isinstance(request_obj, GenerateReqInput)
+                    else None
+                ),
             )
         else:
             images = await self._load_and_patchify_images(image_data, input_text)
-        return self._expand_image_tokens(ids=ids, positions=positions, images=images)
 
-    async def _load_and_patchify_images(self, image_data, input_text):
-        if isinstance(input_text, list):
-            self.validate_mm_data(image_data)
-            # The placeholder IDs are already known. Only the media needs decoding.
-            images, _, _ = await self._load_media_lists(
-                image_data=image_data,
-                video_data=None,
-                audio_data=None,
-                audio_sample_rate=None,
-                discard_alpha_channel=True,
-                gpu_image_decode=self._gpu_image_decode_override,
-            )
-        else:
-            base = await self.load_mm_data(
-                input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
-            )
-            images = base.images
-        # Submit the request as one job to avoid rescheduling after every image.
-        return await asyncio.to_thread(self._patchify_images, images) if images else []
-
-    @staticmethod
-    def _build_image_item(image, start: int) -> tuple[MultimodalDataItem, int]:
-        """Give each occurrence its own offsets and metadata, even on a cache hit."""
-        artifact = image if isinstance(image, DeepseekV41ImageArtifact) else None
-        if artifact is not None:
-            patches, plan = artifact.feature, artifact.plan
-            h, w = artifact.n_vit_h, artifact.n_vit_w
-            lh, lw = artifact.n_llm_h, artifact.n_llm_w
-        else:
-            patches, plan, h, w, lh, lw = image
-
-        metadata = {"n_vit_h": h, "n_vit_w": w}
-        if plan is not None:
-            metadata[GPU_PLAN_KEY] = plan.copy()
-        elif artifact is not None and artifact.packed:
-            metadata[PACKED_PATCHES_KEY] = True
-
-        count = num_image_tokens(lh, lw)
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE,
-            feature=patches,
-            offsets=[(start, start + count - 1)],
-            model_specific_data=metadata,
-        )
-        if artifact is not None:
-            if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
-                item.set_identity(next_uncached_identity())
-            else:
-                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-        return item, count
-
-    def _expand_image_tokens(
-        self, ids: list[int], positions: list[int], images
-    ) -> MultimodalProcessorOutput:
+        defer_reconstruction = self._defer_cuda_ipc_reconstruction(request_obj)
         tokens, items = [], []
         cursor = 0
         for pos, image in zip(positions, images, strict=True):
             tokens.extend(ids[cursor:pos])
-            item, count = self._build_image_item(image, start=len(tokens))
+            item, count = self._build_image_item(
+                image, start=len(tokens), defer_reconstruction=defer_reconstruction
+            )
             items.append(item)
             tokens.extend([self.image_token_id] * count)
             cursor = pos + 1
         tokens.extend(ids[cursor:])
+
+        if defer_reconstruction and not use_cache:
+            # Deferred IPC/VMM requires a pad value before transport. Cached
+            # items already have one from set_identity.
+            await self.hash_executor.set_pad_values(items)
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
@@ -335,3 +314,60 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             and bool(image_data)
             and all(isinstance(item, (str, bytes, ImageData)) for item in image_data)
         )
+
+    async def _load_and_patchify_images(self, image_data, input_text):
+        if isinstance(input_text, list):
+            self.validate_mm_data(image_data)
+            # The placeholder IDs are already known. Only the media needs decoding.
+            images, _, _ = await self._load_media_lists(
+                image_data=image_data,
+                video_data=None,
+                audio_data=None,
+                audio_sample_rate=None,
+                discard_alpha_channel=True,
+                gpu_image_decode=self._gpu_image_decode_override,
+            )
+        else:
+            base = await self.load_mm_data(
+                input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
+            )
+            images = base.images
+            if len(images) != len(image_data or []):
+                raise ValueError("Image placeholders and images must match")
+        # Submit the request as one job to avoid rescheduling after every image.
+        return await asyncio.to_thread(self._patchify_images, images) if images else []
+
+    @staticmethod
+    def _build_image_item(
+        image, *, start: int, defer_reconstruction: bool
+    ) -> tuple[MultimodalDataItem, int]:
+        """Give each occurrence its own offsets and metadata, even on a cache hit."""
+        artifact = image if isinstance(image, DeepseekV41ImageArtifact) else None
+        if artifact is not None:
+            patches, plan = artifact.feature, artifact.plan
+            h, w = artifact.n_vit_h, artifact.n_vit_w
+            lh, lw = artifact.n_llm_h, artifact.n_llm_w
+        else:
+            patches, plan, h, w, lh, lw = image
+
+        metadata = {"n_vit_h": h, "n_vit_w": w}
+        if plan is not None:
+            metadata[GPU_PLAN_KEY] = plan.copy()
+        elif artifact is not None and artifact.packed:
+            metadata[PACKED_PATCHES_KEY] = True
+
+        if defer_reconstruction:
+            metadata[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+        count = num_image_tokens(lh, lw)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=patches,
+            offsets=[(start, start + count - 1)],
+            model_specific_data=metadata,
+        )
+        if artifact is not None:
+            if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+                item.set_identity(next_uncached_identity())
+            else:
+                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+        return item, count

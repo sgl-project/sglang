@@ -479,10 +479,10 @@ class _VMOBAAttentionBackendResolver(_CudaAttentionBackendResolver):
 class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
 
-    # Hopper uses SGLang's SM90 CuTe-DSL block-sparse kernel. SM100 uses
-    # FlashInfer's architecture-specific sm_100a kernel; SM120 uses FlashInfer's
-    # CuTe-DSL SM120 blk64 kernel. Other capabilities still fail closed.
-    supported_capabilities = {(9, 0), (10, 0), (12, 0)}
+    # Hopper uses SGLang's SM90 CuTe-DSL block-sparse kernel. SM100 / SM103 use
+    # FlashInfer's SM100 blk64 kernel; SM120 uses FlashInfer's CuTe-DSL SM120
+    # blk64 kernel. Other capabilities still fail closed.
+    supported_capabilities = {(9, 0), (10, 0), (10, 3), (12, 0)}
 
     @classmethod
     def resolve(cls, platform) -> str:
@@ -494,7 +494,7 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
             found = capability.as_version_str() if capability else "unknown"
             raise ValueError(
                 "SubBlock sparse attention needs compute capability 9.0, 10.0, "
-                f"or 12.0; this device reports {found}."
+                f"10.3, or 12.0; this device reports {found}."
             )
         try:
             from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (  # noqa: F401
@@ -510,7 +510,7 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
                 from sglang.kernels.ops.attention.flash_attn.cute.interface import (  # noqa: F401
                     flash_attn_func,
                 )
-            elif capability_tuple == (10, 0):
+            elif capability_tuple in ((10, 0), (10, 3)):
                 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (  # noqa: F401
                     load_bsa_attn_blk64_fwd,
                 )
@@ -531,7 +531,7 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
                 else (
                     "FlashInfer with the SM100 blk64 block-sparse kernel "
                     "(flashinfer.cute_dsl.sparse.bsa_attn_blk64_fwd)"
-                    if capability_tuple == (10, 0)
+                    if capability_tuple in ((10, 0), (10, 3))
                     else "FlashInfer with the SM120 blk64 block-sparse kernel "
                     "(flashinfer.cute_dsl.sparse.bsa_attn_sm120)"
                 )
