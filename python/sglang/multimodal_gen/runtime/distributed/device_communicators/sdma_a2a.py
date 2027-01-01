@@ -2148,6 +2148,344 @@ class SdmaA2AState:
             return self._first_sight(check, out, reference)
         return out
 
+    def resolve_fused_mha_plan(
+        self,
+        *,
+        s_local: int,
+        num_heads: int,
+        head_dim: int,
+        groups: int = -1,
+    ) -> _PipelinePlan | None:
+        """Return the cached ``_PipelinePlan`` for ``fused_mha_attention``."""
+        heads = (num_heads, num_heads, num_heads)
+        shapes = ("fused_mha", s_local, heads, head_dim, groups)
+        if shapes not in self.plans:
+            plan: _PipelinePlan | None = None
+            if (
+                groups < 0
+                and self.world >= 2
+                and s_local > 0
+                and head_dim == 128
+                and num_heads % self.world == 0
+                and self._device_cus() == 256
+            ):
+                hl = num_heads // self.world
+                rows = self.world * s_local
+                gfx950_groups: tuple[int, ...] | None = None
+                if self.world == 8 and hl == 7 and rows >= 8192:
+                    gfx950_groups = (4, 3)
+                elif self.world == 4 and hl == 14 and rows >= 16384:
+                    gfx950_groups = (7, 7)
+                elif self.world == 2 and hl == 28 and rows >= 16384:
+                    gfx950_groups = (7, 7, 7, 7)
+                if gfx950_groups is not None:
+                    plan = _PipelinePlan(
+                        batch=1,
+                        s_local=s_local,
+                        heads=heads,
+                        head_dim=head_dim,
+                        replicated=(0, 0, 0),
+                        replicated_first=True,
+                        world=self.world,
+                        groups=len(gfx950_groups),
+                        group_sizes=gfx950_groups,
+                    )
+            if plan is None:
+                plan = self._plan_from_dims(1, s_local, heads, head_dim, groups)
+            self.plans[shapes] = plan
+        return self.plans[shapes]
+
+    def fused_mha_attention(
+        self,
+        *,
+        s_local: int,
+        num_heads: int,
+        head_dim: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        groups: int,
+        produce_g0,
+        produce_rest,
+        fill_rest_group,
+        attend,
+        project_first,
+        project_last_add,
+        sequential_attn=None,
+        signature=None,
+    ) -> torch.Tensor | None:
+        """Zero-copy QKV_0/QKV_rest + SDMA + OUT_first/OUT_last MHA pipeline.
+
+        Timeline per block (G >= 2 groups):
+          1. ``produce_g0`` computes group 0 QKV and packs Q/K/V directly into
+             SDMA send buffers + local slot in one HIP launch, then posts g0.
+          2. ``produce_rest`` computes groups 1..G-1 QKV on CUs while g0 flies
+             on SDMA (hiding 100% of exposed input SDMA).
+          3. For each group g: wait(g), pack & post g+1 (if g+1 < G) so g+1
+             flies behind attend(g), run attend(g), post output return(g) with
+             no local own_out copy, and merge return(g-1) directly into
+             ``buf_first`` (groups 0..G-2).
+          4. After posting return(G-1), merge return(G-2) into ``buf_first``
+             and run ``project_first(buf_first)`` on CUs while return(G-1)
+             flies on SDMA (hiding 100% of exposed output SDMA).
+          5. Wait(return(G-1)), merge group G-1 into ``buf_last``, and
+             accumulate ``project_last_add(buf_last, out)``.
+        """
+        world, r, peers = self.world, self.rank, self.peers
+        plan = self.resolve_fused_mha_plan(
+            s_local=s_local,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            groups=groups,
+        )
+        if plan is None or plan.groups < 2 or plan.kv_shared:
+            return None
+        groups = plan.groups
+        group_sizes = plan.part_group_sizes(0)
+
+        key = ("sdma_fused_mha", plan, dtype)
+        check = None if sequential_attn is None else (key, signature)
+        if check in self.mismatched:
+            return None
+        if check in self.verified:
+            check = None
+
+        reference_attn = None
+        _aiter_mod = None
+        _has_suspend_ts = False
+        _prev_suspend_ts = False
+        if check is not None:
+            try:
+                from sglang.multimodal_gen.runtime.layers.attention.backends import (
+                    aiter as _aiter_mod,
+                )
+
+                _has_suspend_ts = hasattr(_aiter_mod, "_SUSPEND_TAIL_SPLIT")
+                if _has_suspend_ts:
+                    _prev_suspend_ts = _aiter_mod._SUSPEND_TAIL_SPLIT
+                    _aiter_mod._SUSPEND_TAIL_SPLIT = True
+            except Exception:
+                _aiter_mod = None
+            reference_attn = sequential_attn()
+
+        esz = torch.empty((), dtype=dtype).element_size()
+        total_rows = world * s_local
+        kv_spans = plan.kv_exchange_groups()
+        layout = _AttentionLayout(plan, esz, kv_spans)
+        slot = self._begin_attention(layout, device, needs_send=True)
+        if slot is None:
+            if _aiter_mod is not None and _has_suspend_ts:
+                _aiter_mod._SUSPEND_TAIL_SPLIT = _prev_suspend_ts
+            return None
+
+        q_off, k_off, v_off = layout.q_off, layout.k_off, layout.v_off
+        out_off, out_peer_bytes = layout.out_off, layout.out_peer_bytes
+        alloc_send = self._send_allocator(dtype, esz)
+        sr = r * s_local
+
+        def slot_3d(dst_base: int, gh: int) -> torch.Tensor:
+            return self.view(
+                slot + dst_base, total_rows * gh * head_dim * esz, dtype
+            ).view(total_rows, gh, head_dim)
+
+        def seg_for_peer(
+            buf: torch.Tensor, peer: int, dst_base: int, gh: int
+        ) -> tuple[int, int, int]:
+            pb = s_local * gh * head_dim * esz
+            return (
+                buf.data_ptr() + peer * pb,
+                pb,
+                slot + dst_base + r * pb,
+            )
+
+        def merge_out_into(
+            out_recv: torch.Tensor,
+            own_out: torch.Tensor,
+            dst_flat: torch.Tensor,
+            *,
+            dst_h0: int,
+            dst_hl: int,
+        ) -> None:
+            triton_merge = globals().get("_merge_sdma_out_into")
+            if triton_merge is not None:
+                triton_merge(
+                    out_recv,
+                    own_out,
+                    dst_flat,
+                    world=world,
+                    rank=r,
+                    dst_h0=dst_h0,
+                    dst_hl=dst_hl,
+                    head_dim=head_dim,
+                )
+                return
+            gh = own_out.shape[1]
+            dst_4d = dst_flat.view(s_local, world, dst_hl, head_dim)
+            dst_4d[:, :, dst_h0 : dst_h0 + gh, :].copy_(out_recv.transpose(0, 1))
+            dst_4d[:, r, dst_h0 : dst_h0 + gh, :].copy_(own_out)
+
+        in_keep: list[torch.Tensor] = []
+        arrivals: list[tuple[int, int, int]] = []
+        returns: list[tuple[int, int, int]] = []
+        out_keep: list[torch.Tensor] = []
+        own_outs: list[torch.Tensor] = []
+        out_recvs: list[torch.Tensor] = []
+
+        local_h = plan.local_heads(0)
+        h_last = group_sizes[-1]
+        h_first = local_h - h_last
+        buf_first = torch.empty(
+            (s_local, world * h_first * head_dim), dtype=dtype, device=device
+        )
+        buf_last = torch.empty(
+            (s_local, world * h_last * head_dim), dtype=dtype, device=device
+        )
+        merged_check = (
+            torch.empty(
+                (s_local, world * local_h * head_dim), dtype=dtype, device=device
+            )
+            if check is not None
+            else None
+        )
+
+        try:
+            # 1. Produce & post group 0 immediately
+            gh0 = group_sizes[0]
+            qs0 = alloc_send((world, s_local, gh0, head_dim))
+            ks0 = alloc_send((world, s_local, gh0, head_dim))
+            vs0 = alloc_send((world, s_local, gh0, head_dim))
+            in_keep.extend((qs0, ks0, vs0))
+            own_q0 = slot_3d(q_off[0], gh0)[sr : sr + s_local]
+            own_k0 = slot_3d(k_off[0], gh0)[sr : sr + s_local]
+            own_v0 = slot_3d(v_off[0], gh0)[sr : sr + s_local]
+            produce_g0(qs0, ks0, vs0, own_q0, own_k0, own_v0)
+            sends0 = {
+                p: [
+                    seg_for_peer(qs0, p, q_off[0], gh0),
+                    seg_for_peer(ks0, p, k_off[0], gh0),
+                    seg_for_peer(vs0, p, v_off[0], gh0),
+                ]
+                for p in peers
+            }
+            arrivals.append(self.post_multi(sends0))
+
+            # 2. Overlap QKV_rest GEMM while group 0 flies on SDMA
+            produce_rest()
+
+            # 3. Pipelined group loop
+            rest_h0_acc = 0
+            for g in range(groups):
+                self.wait(arrivals[g])
+                if g + 1 < groups:
+                    ng = g + 1
+                    ngh = group_sizes[ng]
+                    qsn = alloc_send((world, s_local, ngh, head_dim))
+                    ksn = alloc_send((world, s_local, ngh, head_dim))
+                    vsn = alloc_send((world, s_local, ngh, head_dim))
+                    in_keep.extend((qsn, ksn, vsn))
+                    own_qn = slot_3d(q_off[ng], ngh)[sr : sr + s_local]
+                    own_kn = slot_3d(k_off[ng], ngh)[sr : sr + s_local]
+                    own_vn = slot_3d(v_off[ng], ngh)[sr : sr + s_local]
+                    fill_rest_group(
+                        ng, rest_h0_acc, ngh, qsn, ksn, vsn, own_qn, own_kn, own_vn
+                    )
+                    rest_h0_acc += ngh
+                    sends_n = {
+                        p: [
+                            seg_for_peer(qsn, p, q_off[ng], ngh),
+                            seg_for_peer(ksn, p, k_off[ng], ngh),
+                            seg_for_peer(vsn, p, v_off[ng], ngh),
+                        ]
+                        for p in peers
+                    }
+                    arrivals.append(self.post_multi(sends_n))
+
+                gh = group_sizes[g]
+                q_g = slot_3d(q_off[g], gh)
+                k_g = slot_3d(k_off[g], gh)
+                v_g = slot_3d(v_off[g], gh)
+                group_out = attend(q_g, k_g, v_g).contiguous()
+                out_keep.append(group_out)
+
+                row_bytes = gh * head_dim * esz
+                optr = group_out.data_ptr()
+                peer_dst_base = slot + out_off[g] + r * out_peer_bytes[g]
+                out_sends = {
+                    p: [
+                        (
+                            optr + p * s_local * row_bytes,
+                            s_local * row_bytes,
+                            peer_dst_base,
+                        )
+                    ]
+                    for p in peers
+                }
+                returns.append(self.post_multi(out_sends))
+                own_outs.append(group_out[sr : sr + s_local])
+                out_recvs.append(
+                    self.view(slot + out_off[g], world * out_peer_bytes[g], dtype).view(
+                        world, s_local, gh, head_dim
+                    )
+                )
+
+                if g >= 1:
+                    pg = g - 1
+                    ph0 = plan.group_head_offset(0, pg)
+                    self.wait(returns[pg])
+                    merge_out_into(
+                        out_recvs[pg],
+                        own_outs[pg],
+                        buf_first,
+                        dst_h0=ph0,
+                        dst_hl=h_first,
+                    )
+                    if merged_check is not None:
+                        merge_out_into(
+                            out_recvs[pg],
+                            own_outs[pg],
+                            merged_check,
+                            dst_h0=ph0,
+                            dst_hl=local_h,
+                        )
+
+            # 4. Run OUT_first on groups 0..G-2 while returns[G-1] flies on SDMA
+            out = project_first(buf_first)
+
+            # 5. Wait returns[G-1], merge into buf_last, and accumulate OUT_last
+            lg = groups - 1
+            self.wait(returns[lg])
+            merge_out_into(
+                out_recvs[lg],
+                own_outs[lg],
+                buf_last,
+                dst_h0=0,
+                dst_hl=h_last,
+            )
+            if merged_check is not None:
+                merge_out_into(
+                    out_recvs[lg],
+                    own_outs[lg],
+                    merged_check,
+                    dst_h0=plan.group_head_offset(0, lg),
+                    dst_hl=local_h,
+                )
+            out = project_last_add(buf_last, out)
+        except BaseException:
+            self._drain_on_error(
+                arrivals + returns,
+                keep=tuple(in_keep) + tuple(out_keep) + (self._send_scratch,),
+            )
+            raise
+        finally:
+            if _aiter_mod is not None and _has_suspend_ts:
+                _aiter_mod._SUSPEND_TAIL_SPLIT = _prev_suspend_ts
+
+        if check is not None:
+            ref_flat = reference_attn.reshape(s_local, world * local_h * head_dim)
+            self._first_sight(check, merged_check, ref_flat)
+            if check in self.mismatched:
+                return None
+        return out
+
 
 SDMA_A2A = SdmaA2AState()
 

@@ -68,14 +68,40 @@ struct QKNormRopeOutOfPlaceQKVParams : QKNormRopeOutOfPlaceParams {
   uint32_t num_v_heads;
 };
 
-template <bool kPackKV, bool kOutOfPlace = false, bool kCopyV = false>
+/// \brief Single-launch bit-exact QK-norm + RoPE + V copy writing directly into
+/// SDMA peer send buffers (peer != rank) and local receive slots (peer == rank).
+struct QKNormRopePackSdmaQKVParams : QKNormRopeParams {
+  const void* __restrict__ v_ptr;
+  int64_t v_stride_bytes;
+  void* __restrict__ q_send_ptr;
+  void* __restrict__ k_send_ptr;
+  void* __restrict__ v_send_ptr;
+  void* __restrict__ own_q_ptr;
+  void* __restrict__ own_k_ptr;
+  void* __restrict__ own_v_ptr;
+  int64_t send_peer_stride_bytes;
+  int64_t send_tok_stride_bytes;
+  int64_t own_tok_stride_bytes;
+  int64_t out_head_stride_bytes;
+  uint32_t num_v_heads;
+  uint32_t world_size;
+  uint32_t rank;
+  uint32_t group_heads;
+  uint32_t local_heads;
+  uint32_t head_offset;
+};
+
+template <bool kPackKV, bool kOutOfPlace = false, bool kCopyV = false, bool kPackSdma = false>
 using QKNormRopeParamsT = std::conditional_t<
-    kPackKV,
-    QKNormRopePackKVParams,
+    kPackSdma,
+    QKNormRopePackSdmaQKVParams,
     std::conditional_t<
-        kCopyV,
-        QKNormRopeOutOfPlaceQKVParams,
-        std::conditional_t<kOutOfPlace, QKNormRopeOutOfPlaceParams, QKNormRopeParams>>>;
+        kPackKV,
+        QKNormRopePackKVParams,
+        std::conditional_t<
+            kCopyV,
+            QKNormRopeOutOfPlaceQKVParams,
+            std::conditional_t<kOutOfPlace, QKNormRopeOutOfPlaceParams, QKNormRopeParams>>>>;
 
 constexpr uint32_t kThreadsPerBlock = 256;
 constexpr uint32_t kWarpsPerBlock = kThreadsPerBlock / device::kWarpThreads;
@@ -279,8 +305,9 @@ template <
     bool kCacheHasFullWidth,
     typename IdType,
     bool kOutOfPlace = false,
-    bool kCopyV = false>
-__global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV, kOutOfPlace, kCopyV> __grid_constant__ params) {
+    bool kCopyV = false,
+    bool kPackSdma = false>
+__global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV, kOutOfPlace, kCopyV, kPackSdma> __grid_constant__ params) {
   using namespace device;
   static_assert(!(kPackKV && kOutOfPlace), "KV packing and out-of-place output are exclusive");
   static_assert(!kCopyV || kOutOfPlace, "Fused V copy requires out-of-place output");
@@ -324,7 +351,7 @@ __global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV, kOutOfPl
   if constexpr (kPackKV) {
     num_prefix_works = params.batch_size * params.prefix_tokens * num_kv_heads;
     num_works += 2 * num_prefix_works + num_tokens * num_kv_heads;
-  } else if constexpr (kCopyV) {
+  } else if constexpr (kCopyV || kPackSdma) {
     num_works += num_tokens * params.num_v_heads;
   }
 
@@ -339,6 +366,26 @@ __global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV, kOutOfPl
         const auto input = pointer::offset(params.v_ptr, token_id * params.v_stride_bytes, head_id * head_stride_bytes);
         const auto output = pointer::offset(
             params.v_out_ptr, token_id * params.v_out_stride_bytes, head_id * params.out_head_stride_bytes);
+        const auto copy_vec = load_as<Storage>(input, lane_id);
+        store_as<Storage>(output, copy_vec, lane_id);
+        continue;
+      }
+    }
+    if constexpr (kPackSdma) {
+      if (idx >= num_qk_works) {
+        const uint32_t v_idx = idx - num_qk_works;
+        const uint32_t token_id = v_idx / params.num_v_heads;
+        const uint32_t h_flat = v_idx % params.num_v_heads;
+        const uint32_t peer = h_flat / params.group_heads;
+        const uint32_t h_in_g = h_flat % params.group_heads;
+        const uint32_t src_h = peer * params.local_heads + params.head_offset + h_in_g;
+        const auto input = pointer::offset(params.v_ptr, token_id * params.v_stride_bytes, src_h * head_stride_bytes);
+        void* output = (peer == params.rank)
+            ? pointer::offset(params.own_v_ptr, token_id * params.own_tok_stride_bytes, h_in_g * params.out_head_stride_bytes)
+            : pointer::offset(
+                  params.v_send_ptr,
+                  static_cast<int64_t>(peer) * params.send_peer_stride_bytes + token_id * params.send_tok_stride_bytes,
+                  h_in_g * params.out_head_stride_bytes);
         const auto copy_vec = load_as<Storage>(input, lane_id);
         store_as<Storage>(output, copy_vec, lane_id);
         continue;
@@ -385,9 +432,32 @@ __global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV, kOutOfPl
     const uint32_t token_id = idx / num_qk_heads;
     const uint32_t head_id = idx % num_qk_heads;
     const bool load_q = head_id < num_qo_heads;
-    const void* input = load_q ? pointer::offset(q_ptr, token_id * q_stride_bytes, head_id * head_stride_bytes)
-                               : pointer::offset(k_ptr, token_id * k_stride_bytes, head_id * head_stride_bytes);
-    void* output = const_cast<void*>(input);
+    const void* input = nullptr;
+    void* output = nullptr;
+    if constexpr (kPackSdma) {
+      const uint32_t h_flat = load_q ? head_id : (head_id - num_qo_heads);
+      const uint32_t peer = h_flat / params.group_heads;
+      const uint32_t h_in_g = h_flat % params.group_heads;
+      const uint32_t src_h = peer * params.local_heads + params.head_offset + h_in_g;
+      input = load_q
+          ? pointer::offset(q_ptr, token_id * q_stride_bytes, src_h * head_stride_bytes)
+          : pointer::offset(k_ptr, token_id * k_stride_bytes, src_h * head_stride_bytes);
+      if (peer == params.rank) {
+        output = pointer::offset(
+            load_q ? params.own_q_ptr : params.own_k_ptr,
+            token_id * params.own_tok_stride_bytes,
+            h_in_g * params.out_head_stride_bytes);
+      } else {
+        output = pointer::offset(
+            load_q ? params.q_send_ptr : params.k_send_ptr,
+            static_cast<int64_t>(peer) * params.send_peer_stride_bytes + token_id * params.send_tok_stride_bytes,
+            h_in_g * params.out_head_stride_bytes);
+      }
+    } else {
+      input = load_q ? pointer::offset(q_ptr, token_id * q_stride_bytes, head_id * head_stride_bytes)
+                     : pointer::offset(k_ptr, token_id * k_stride_bytes, head_id * head_stride_bytes);
+      output = const_cast<void*>(input);
+    }
     if constexpr (kOutOfPlace) {
       output =
           load_q ? pointer::offset(
@@ -1599,6 +1669,128 @@ struct QKNormRopePackKVKernel {
     const uint32_t num_prefix_works = static_cast<uint32_t>(batch_size * prefix_tokens) * num_kv_heads;
     const uint32_t num_works =
         (num_qo_heads + num_kv_heads) * num_tokens + 2 * num_prefix_works + num_tokens * num_kv_heads;
+    launch_qknorm_rope<kernel<int32_t>, kernel<int64_t>>(
+        params, id_type.is_type<int32_t>(), num_works, device.unwrap(), kUsePDL);
+  }
+};
+
+
+template <
+    int64_t kHeadDim,
+    int64_t kRopeDim,
+    bool kIsNeox,
+    bool kUsePDL,
+    typename DType,
+    typename CacheDType,
+    bool kRoundNormBeforeRope,
+    bool kCacheHasFullWidth>
+struct QKNormRopePackSdmaQKVKernel {
+  static_assert(kHeadDim <= 256, "Only head_dim <= 256 is supported");
+  template <typename IdType>
+  static constexpr auto kernel = fused_qknorm_rope_warp<
+      kHeadDim,
+      kRopeDim,
+      kIsNeox,
+      kUsePDL,
+      DType,
+      CacheDType,
+      kRoundNormBeforeRope,
+      false,
+      kCacheHasFullWidth,
+      IdType,
+      false,
+      false,
+      true>;
+
+  static void
+  run(const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView q_send,
+      const tvm::ffi::TensorView k_send,
+      const tvm::ffi::TensorView v_send,
+      const tvm::ffi::TensorView own_q,
+      const tvm::ffi::TensorView own_k,
+      const tvm::ffi::TensorView own_v,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView k_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      int64_t world_size,
+      int64_t rank,
+      int64_t head_offset,
+      int64_t group_heads,
+      int64_t local_heads,
+      float eps) {
+    using namespace host;
+
+    auto N = SymbolicSize{"num_tokens"};
+    auto Hsrc = SymbolicSize{"src_heads"};
+    auto W = SymbolicSize{"world"};
+    auto GH = SymbolicSize{"group_heads"};
+    auto D = SymbolicSize{"head_dim"};
+    auto Dq = SymbolicSize{"q_stride"};
+    auto Dk = SymbolicSize{"k_stride"};
+    auto Dv = SymbolicSize{"v_stride"};
+    auto Dd = SymbolicSize{"head_stride"};
+    auto Dsp = SymbolicSize{"send_peer_stride"};
+    auto Dst = SymbolicSize{"send_tok_stride"};
+    auto Dot = SymbolicSize{"own_tok_stride"};
+    auto Ddo = SymbolicSize{"out_head_stride"};
+    auto device = SymbolicDevice{};
+    auto id_type = SymbolicDType{};
+    W.set_value(world_size);
+    GH.set_value(group_heads);
+    D.set_value(kHeadDim);
+    device.set_options<kDLGPU>();
+
+    TensorMatcher({N, Hsrc, D}).with_strides({Dq, Dd, 1}).with_dtype<DType>().with_device(device).verify(q);
+    TensorMatcher({N, Hsrc, D}).with_strides({Dk, Dd, 1}).with_dtype<DType>().with_device(device).verify(k);
+    TensorMatcher({N, Hsrc, D}).with_strides({Dv, Dd, 1}).with_dtype<DType>().with_device(device).verify(v);
+    TensorMatcher({W, N, GH, D}).with_strides({Dsp, Dst, Ddo, 1}).with_dtype<DType>().with_device(device).verify(q_send).verify(k_send).verify(v_send);
+    TensorMatcher({N, GH, D}).with_strides({Dot, Ddo, 1}).with_dtype<DType>().with_device(device).verify(own_q).verify(own_k).verify(own_v);
+    TensorMatcher({D}).with_dtype<DType>().with_device(device).verify(q_weight).verify(k_weight);
+    TensorMatcher({-1, kCacheHasFullWidth ? 2 * kRopeDim : kRopeDim}).with_dtype<CacheDType>().with_device(device).verify(cos_sin_cache);
+    TensorMatcher({N}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
+
+    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    const auto total_gh = static_cast<uint32_t>(world_size * group_heads);
+    if (num_tokens == 0 || total_gh == 0) return;
+
+    QKNormRopePackSdmaQKVParams params{};
+    params.q_ptr = q.data_ptr();
+    params.k_ptr = k.data_ptr();
+    params.q_weight_ptr = q_weight.data_ptr();
+    params.k_weight_ptr = k_weight.data_ptr();
+    params.cos_sin_cache_ptr = cos_sin_cache.data_ptr();
+    params.positions = positions.data_ptr();
+    params.q_stride_bytes = static_cast<int64_t>(Dq.unwrap() * sizeof(DType));
+    params.k_stride_bytes = static_cast<int64_t>(Dk.unwrap() * sizeof(DType));
+    params.head_stride_bytes = static_cast<int64_t>(Dd.unwrap() * sizeof(DType));
+    params.num_qo_heads = total_gh;
+    params.num_kv_heads = total_gh;
+    params.num_tokens = num_tokens;
+    params.eps = eps;
+    params.v_ptr = v.data_ptr();
+    params.v_stride_bytes = static_cast<int64_t>(Dv.unwrap() * sizeof(DType));
+    params.q_send_ptr = q_send.data_ptr();
+    params.k_send_ptr = k_send.data_ptr();
+    params.v_send_ptr = v_send.data_ptr();
+    params.own_q_ptr = own_q.data_ptr();
+    params.own_k_ptr = own_k.data_ptr();
+    params.own_v_ptr = own_v.data_ptr();
+    params.send_peer_stride_bytes = static_cast<int64_t>(Dsp.unwrap() * sizeof(DType));
+    params.send_tok_stride_bytes = static_cast<int64_t>(Dst.unwrap() * sizeof(DType));
+    params.own_tok_stride_bytes = static_cast<int64_t>(Dot.unwrap() * sizeof(DType));
+    params.out_head_stride_bytes = static_cast<int64_t>(Ddo.unwrap() * sizeof(DType));
+    params.num_v_heads = total_gh;
+    params.world_size = static_cast<uint32_t>(world_size);
+    params.rank = static_cast<uint32_t>(rank);
+    params.group_heads = static_cast<uint32_t>(group_heads);
+    params.local_heads = static_cast<uint32_t>(local_heads);
+    params.head_offset = static_cast<uint32_t>(head_offset);
+
+    const uint32_t num_works = 3u * total_gh * num_tokens;
     launch_qknorm_rope<kernel<int32_t>, kernel<int64_t>>(
         params, id_type.is_type<int32_t>(), num_works, device.unwrap(), kUsePDL);
   }
