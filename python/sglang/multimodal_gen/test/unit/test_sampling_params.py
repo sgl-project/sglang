@@ -17,6 +17,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
     is_ltx23_native_variant,
     sync_ltx23_runtime_vae_markers,
 )
+from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.diffusers_generic import (
     DiffusersGenericSamplingParams,
 )
@@ -313,6 +314,32 @@ class TestSamplingParamsSubclass(unittest.TestCase):
         params = SamplingParams(output_file_name="my sample.mp4")
         params._set_output_file_name()
         self.assertEqual(params.output_file_name, "my_sample.mp4")
+
+    def test_recognized_output_extensions_are_case_insensitive(self):
+        """Known suffixes must not be doubled by case mismatches; .jpeg is a
+        known image suffix, and matched suffixes are normalized to lowercase."""
+        cases = [
+            ("clip.MP4", DataType.VIDEO, "clip.mp4"),
+            ("pic.PNG", DataType.IMAGE, "pic.png"),
+            ("photo.jpeg", DataType.IMAGE, "photo.jpeg"),
+            ("photo.JPEG", DataType.IMAGE, "photo.jpeg"),
+            ("image.WEBP", DataType.IMAGE, "image.webp"),
+            ("model.GLB", DataType.MESH, "model.glb"),
+            ("result.unknown", DataType.IMAGE, "result.unknown.png"),
+        ]
+        for name, data_type, expected in cases:
+            with self.subTest(name=name):
+                params = SamplingParams(output_file_name=name, data_type=data_type)
+                params._set_output_file_name()
+                self.assertEqual(params.output_file_name, expected)
+
+    def test_action_output_file_name_normalizes_json_extension(self):
+        cases = [("actions.JSON", "actions.json"), ("actions.json", "actions.json")]
+        for name, expected in cases:
+            with self.subTest(name=name):
+                params = ActionSamplingParams(output_file_name=name)
+                params._set_output_file_name()
+                self.assertEqual(params.output_file_name, expected)
 
     def test_teacache_callback_takes_precedence_over_static_coefficients(self):
         def coefficients_callback(_: TeaCacheParams) -> list[float]:
