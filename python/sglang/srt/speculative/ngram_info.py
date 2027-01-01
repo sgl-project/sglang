@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Optional
 
 import torch
 
@@ -20,7 +20,6 @@ class NgramVerifyInput(SpecInput):
         retrieve_next_token: torch.Tensor = None,
         retrieve_next_sibling: torch.Tensor = None,
         draft_token_num: int = None,
-        future_indices: Optional[torch.Tensor] = None,
         new_seq_lens: Optional[torch.Tensor] = None,
         accept_tokens: Optional[torch.Tensor] = None,
         accept_lens: Optional[torch.Tensor] = None,
@@ -36,8 +35,6 @@ class NgramVerifyInput(SpecInput):
         self.num_tokens_per_req = draft_token_num
         self.num_tokens_for_logprob_per_req = draft_token_num
 
-        # Inputs for V2 overlap worker
-        self.future_indices = future_indices
         self.new_seq_lens = new_seq_lens
         self.accept_tokens = accept_tokens
         self.accept_lens = accept_lens
@@ -124,38 +121,3 @@ class NgramVerifyInput(SpecInput):
             )
 
         return kv_indices, cum_kv_seq_len, self.qo_indptr, custom_mask
-
-    def filter_batch(
-        self,
-        new_indices: torch.Tensor,
-        new_indices_cpu: Optional[List[int]] = None,
-    ):
-        if self.future_indices is not None:
-            self.future_indices = self.future_indices[new_indices]
-            return
-
-        if self.new_seq_lens is not None:
-            self.new_seq_lens = self.new_seq_lens[new_indices]
-        self.accept_tokens = self.accept_tokens.reshape(-1, self.draft_token_num)[
-            new_indices, :
-        ]
-        self.accept_tokens = self.accept_tokens.flatten()
-        self.accept_lens = self.accept_lens[new_indices]
-
-    def merge_batch(self, spec_info: NgramVerifyInput):
-        if self.future_indices is not None:
-            assert spec_info.future_indices is not None
-            self.future_indices = torch.cat(
-                (self.future_indices, spec_info.future_indices), dim=0
-            )
-            return
-
-        if self.new_seq_lens is not None:
-            assert spec_info.new_seq_lens is not None
-            self.new_seq_lens = torch.cat(
-                (self.new_seq_lens, spec_info.new_seq_lens), dim=0
-            )
-        self.accept_tokens = torch.cat(
-            (self.accept_tokens, spec_info.accept_tokens), dim=0
-        )
-        self.accept_lens = torch.cat((self.accept_lens, spec_info.accept_lens), dim=0)

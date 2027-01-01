@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path, State};
-use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode, Uri};
+use axum::http::{
+    header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED},
+    HeaderMap, StatusCode, Uri,
+};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -236,14 +239,22 @@ async fn retrieve(
         uri.path_and_query().unwrap().as_str(),
     )
     .await?;
-    let status = upstream.status();
-    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
-    *response.status_mut() = status;
-    if let Some(value) = content_type {
-        response.headers_mut().insert(CONTENT_TYPE, value);
+    let mut response = Response::builder().status(upstream.status());
+    for name in [
+        CONTENT_TYPE,
+        CONTENT_LENGTH,
+        CONTENT_RANGE,
+        ACCEPT_RANGES,
+        ETAG,
+        LAST_MODIFIED,
+    ] {
+        if let Some(value) = upstream.headers().get(&name) {
+            response = response.header(name, value);
+        }
     }
-    Ok(response)
+    Ok(response
+        .body(Body::from_stream(upstream.bytes_stream()))
+        .unwrap())
 }
 
 #[cfg(test)]

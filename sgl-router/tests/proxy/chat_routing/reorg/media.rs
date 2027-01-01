@@ -26,22 +26,33 @@ async fn media_posts_preserve_bytes_and_only_the_owner_serves_followups() {
                 ..Default::default()
             })
             .unwrap();
-        let worker =
-            Router::new()
-                .route(
-                    "/v1/videos",
-                    post(move |body: String| async move { Json(json!({"id":id,"body":body})) }),
-                )
-                .route(
-                    "/v1/videos/{id}/content",
-                    get(move |uri: axum::http::Uri| async move {
-                        format!("{id}:{}", uri.query().unwrap())
-                    }),
-                )
-                .route(
-                    "/v1/audio/speech",
-                    post(|| async { ([("content-type", "audio/wav")], vec![0u8, 255]) }),
-                );
+        let worker = Router::new()
+            .route(
+                "/v1/videos",
+                post(move |body: String| async move { Json(json!({"id":id,"body":body})) }),
+            )
+            .route(
+                "/v1/videos/{id}/content",
+                get(
+                    move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["range"], "bytes=0-16");
+                        assert_eq!(headers["if-range"], r#""v1""#);
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                ("content-range", "bytes 0-16/42"),
+                                ("accept-ranges", "bytes"),
+                                ("etag", r#""v1""#),
+                            ],
+                            format!("{id}:{}", uri.query().unwrap()),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(|| async { ([("content-type", "audio/wav")], vec![0u8, 255]) }),
+            );
         tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
     }
     let router = build_router_with_body_limit(ctx.clone(), 256);
@@ -72,9 +83,15 @@ async fn media_posts_preserve_bytes_and_only_the_owner_serves_followups() {
     assert_eq!(post_video().await, json!({"id":"b","body":body}));
 
     let get = Request::get("/v1/videos/a/content?variant=preview")
+        .header("range", "bytes=0-16")
+        .header("if-range", r#""v1""#)
         .body(Body::empty())
         .unwrap();
     let response = router.clone().oneshot(get).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()["content-range"], "bytes 0-16/42");
+    assert_eq!(response.headers()["accept-ranges"], "bytes");
+    assert_eq!(response.headers()["etag"], r#""v1""#);
     assert_eq!(
         response.into_body().collect().await.unwrap().to_bytes(),
         "a:variant=preview"

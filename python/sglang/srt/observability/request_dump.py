@@ -1,12 +1,15 @@
-"""The request dump file: requests the Python ``TokenizerManager`` served,
-pickled with the launch state. ``--crash-dump-folder`` writes one before a
-crash (the Python ``TokenizerManager`` and the scheduler that embeds the Rust
-server alike), and the ``dump_requests_folder`` logging setting writes one
-every ``dump_requests_threshold`` requests; the dump readers such as
-``scripts/playground/replay_request_dump.py`` load either."""
+"""The request dump file: requests a server served, pickled with the launch
+state. ``--crash-dump-folder`` writes one before a crash, and the
+``dump_requests_folder`` logging setting (``/configure_logging``) writes one
+every ``dump_requests_threshold`` requests, from the Python
+``TokenizerManager`` and the scheduler that embeds the Rust server alike; the
+dump readers such as ``scripts/playground/replay_request_dump.py`` load any of
+them."""
 
 from __future__ import annotations
 
+import dataclasses
+import io
 import logging
 import os
 import pickle
@@ -18,7 +21,18 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from types import SimpleNamespace
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    BinaryIO,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.watermarking.redaction import (
@@ -26,6 +40,10 @@ from sglang.srt.sampling.watermarking.redaction import (
     redact_watermark_secrets,
 )
 from sglang.srt.server_args import redact_secret_cli_args, redact_server_args_secrets
+from sglang.srt.utils.serialization import SafeUnpickler
+
+if TYPE_CHECKING:
+    from sglang.srt.rust_extensions._server import RequestDump
 
 logger = logging.getLogger(__name__)
 
@@ -80,22 +98,41 @@ def build_request_dump(
 def save_request_dump(filename: str, data: dict) -> None:
     os.makedirs(os.path.dirname(filename), exist_ok=True)
     with open(filename, "wb") as f:
-        try:
-            pickle.dump(data, f)
-        except Exception as e:
-            # When the server is launched with --trust-remote-code,
-            # server_args sometimes fails to pickle. Retry without
-            # server_args so the request data still gets persisted.
-            logger.error(
-                f"Failed to pickle dump with server_args: {e!r}; "
-                "retrying without server_args"
-            )
-            f.seek(0)
-            f.truncate()
-            data["server_args"] = None
-            # The snapshot copies the same object field by field.
-            data["resolved_config"] = None
-            pickle.dump(data, f)
+        _pickle_dump(data, f)
+
+
+def _pickle_dump(data: dict, f: BinaryIO, protocol: Optional[int] = None) -> None:
+    try:
+        pickle.dump(data, f, protocol)
+    except Exception as e:
+        # When the server is launched with --trust-remote-code,
+        # server_args sometimes fails to pickle. Retry without
+        # server_args so the request data still gets persisted.
+        logger.error(
+            f"Failed to pickle dump with server_args: {e!r}; "
+            "retrying without server_args"
+        )
+        f.seek(0)
+        f.truncate()
+        data["server_args"] = None
+        # The snapshot copies the same object field by field.
+        data["resolved_config"] = None
+        pickle.dump(data, f, protocol)
+
+
+@contextmanager
+def _written_whole(filename: str):
+    """A path to write instead of ``filename``, which appears there once
+    written: whole or not at all, whatever kills the process meanwhile."""
+    folder, name = os.path.split(filename)
+    temp_path = os.path.join(folder, f".{name}.{secrets.token_hex(8)}.tmp")
+    try:
+        yield temp_path
+        os.replace(temp_path, filename)
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+        raise
 
 
 def write_crash_dump(
@@ -129,17 +166,106 @@ def write_crash_dump(
             redact_secret_cli_args(sys.argv), watermark_config
         ),
     )
-    temp_path = os.path.join(
-        os.path.dirname(filename), f".crash_dump_{secrets.token_hex(8)}.tmp"
-    )
-    try:
+    with _written_whole(filename) as temp_path:
         save_request_dump(temp_path, data)
-        os.replace(temp_path, filename)
-    except BaseException:
-        if os.path.exists(temp_path):
-            os.unlink(temp_path)
-        raise
     return filename
+
+
+def write_rust_request_dump(
+    dump: RequestDump, server_args: Any, resolved_config: Optional[dict]
+) -> str:
+    """Write a request dump the Rust server collected to
+    ``<dump_requests_folder>/<time>_<random>.pkl`` and return the path. The
+    Rust server writes the requests itself, without the GIL; only the launch
+    state is pickled here. The random part keeps apart the dumps of one second
+    and those of several DP ranks, which share the folder."""
+    launch_state = build_request_dump([], server_args, resolved_config)
+    del launch_state["requests"]
+    pickled = io.BytesIO()
+    _pickle_dump(launch_state, pickled, protocol=3)
+    filename = os.path.join(
+        dump.folder,
+        f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{secrets.token_hex(4)}.pkl",
+    )
+    with _written_whole(filename) as temp_path:
+        dump.write(temp_path, pickled.getvalue())
+    return filename
+
+
+class DumpedObject(SimpleNamespace):
+    """The attributes of a dumped object, without its class."""
+
+    def __init__(self, *args):
+        super().__init__()
+
+
+class RequestDumpUnpickler(SafeUnpickler):
+    """``SafeUnpickler`` for request dumps, which hold objects of classes not on
+    its allowlist: a model package's own request class, and the media items and
+    statistics the server put in a request. These load as ``DumpedObject``,
+    which runs nothing and needs no package; what the standard library names is
+    refused as before."""
+
+    def find_class(self, module, name):
+        try:
+            return super().find_class(module, name)
+        except RuntimeError:  # refused
+            if module.split(".")[0] in sys.stdlib_module_names:
+                raise
+            return DumpedObject
+
+
+def load_request_dump(path: str) -> List[Tuple]:
+    """The ``(request, output, created time, finished time)`` tuples of a
+    request dump or crash dump file."""
+    with open(path, "rb") as f:
+        data = RequestDumpUnpickler(f).load()
+    return data["requests"] if isinstance(data, dict) else data
+
+
+def generate_body(request: Any) -> Dict[str, Any]:
+    """The ``/generate`` body that sends a dumped request again: the fields it
+    set, with its media as ``/generate`` takes them. An object in any other
+    field is the server's own, as a client sends JSON."""
+    if dataclasses.is_dataclass(request):
+        names = {field.name for field in dataclasses.fields(request)}
+        request = {name: v for name, v in vars(request).items() if name in names}
+    elif not isinstance(request, dict):
+        request = vars(request)
+    body = {
+        name: value
+        for name, value in request.items()
+        if value is not None and not name.startswith("_")
+    }
+    for name in ("image_data", "video_data", "audio_data"):
+        if name in body:
+            body[name] = _media_as_sent(body[name])
+    # A server that decodes the ids a request came with keeps both, and
+    # /generate takes one.
+    if "input_ids" in body:
+        body.pop("text", None)
+    # A batch item holds its one entry of the batch's list.
+    if isinstance(body.get("modalities"), str):
+        body["modalities"] = [body["modalities"]]
+    return {
+        name: value
+        for name, value in body.items()
+        if not isinstance(value, DumpedObject)
+    }
+
+
+def _media_as_sent(media: Any) -> Any:
+    """``media`` with each item its source, or an object when it has hints (a
+    video's ``fps``, an image's ``detail``)."""
+    if isinstance(media, list):
+        return [_media_as_sent(item) for item in media]
+    if isinstance(media, DumpedObject):
+        # `ImageData.detail` defaults to "auto".
+        media = {k: v for k, v in vars(media).items() if (k, v) != ("detail", "auto")}
+    if not isinstance(media, dict):
+        return media
+    item = {name: value for name, value in media.items() if value is not None}
+    return item["url"] if item.keys() == {"url"} else item
 
 
 def dumping_marker(folder: str, hostname: str, pid: int) -> str:

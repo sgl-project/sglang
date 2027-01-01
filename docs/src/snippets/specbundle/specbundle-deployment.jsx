@@ -247,7 +247,7 @@ export const SpecBundleDeployment = () => {
   const descStyle = { color: isDark ? '#a1a1a1' : '#6b6b6b', marginTop: '4px', fontSize: '11px', lineHeight: '1.45' };
   const commandWrapStyle = { flex: 1, minWidth: 0, background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', border: `1px solid ${borderCol}`, overflow: 'hidden' };
   const commandHeaderStyle = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '6px 8px 6px 14px', borderBottom: `1px solid ${borderCol}`, background: isDark ? '#1e1e20' : '#fafafa' };
-  const commandDisplayStyle = { padding: '12px 14px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0 };
+  const commandDisplayStyle = { padding: '12px 14px', fontFamily: "var(--sg-mono)", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0 };
   const copyBtnStyle = { padding: '3px 10px', borderWidth: '1px', borderStyle: 'solid', borderRadius: '6px', fontSize: '11px', fontWeight: 500, lineHeight: '16px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' };
 
   const displayOptions = getDisplayOptions();

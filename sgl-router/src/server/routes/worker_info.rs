@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Engine endpoints answered by one worker: `/server_info`, `/model_info`
-//! (and their `/get_` aliases) and `/health_generate`, as SGLang engines
+//! and `/health_generate`, as SGLang engines
 //! serve them. The worker is a healthy one that chat can route to (under P/D
 //! a prefill with a decode peer, or for `/server_info` that decode peer),
 //! picked at random. The worker's status and body pass through; only a
@@ -16,7 +16,7 @@ use crate::server::error::ApiError;
 use crate::server::routes::chat::pool_error;
 use crate::workers::worker::Worker;
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, IF_RANGE, RANGE};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use rand::seq::{IteratorRandom, SliceRandom};
@@ -154,6 +154,13 @@ pub(super) async fn fetch(
     if let Some(auth) = headers.get(AUTHORIZATION) {
         request = request.header(AUTHORIZATION, auth);
     }
+    if url.path().ends_with("/content") {
+        for name in [RANGE, IF_RANGE] {
+            if let Some(value) = headers.get(&name) {
+                request = request.header(name, value);
+            }
+        }
+    }
     request.send().await.map_err(|e| {
         if e.is_timeout() {
             ApiError::UpstreamTimeout {
@@ -273,9 +280,7 @@ mod tests {
         let ctx = ctx_with(&[(&plain, WorkerMode::Plain)]);
         for (uri, path) in [
             ("/server_info", "/server_info"),
-            ("/get_server_info", "/server_info"),
             ("/model_info", "/model_info"),
-            ("/get_model_info", "/model_info"),
             ("/health_generate", "/health_generate"),
         ] {
             let (status, body) = get_json(Arc::clone(&ctx), uri).await;
@@ -294,11 +299,7 @@ mod tests {
             (&decode, WorkerMode::Decode),
             (&prefill, WorkerMode::Prefill),
         ]);
-        for (uri, worker) in [
-            ("/server_info", "decode"),
-            ("/get_server_info", "decode"),
-            ("/model_info", "prefill"),
-        ] {
+        for (uri, worker) in [("/server_info", "decode"), ("/model_info", "prefill")] {
             let (_, body) = get_json(Arc::clone(&ctx), uri).await;
             assert_eq!(body["worker"], worker, "{uri}");
         }

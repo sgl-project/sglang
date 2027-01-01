@@ -9,7 +9,6 @@ export const config = {
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
   ],
-  groupHardware: false,
   matchDims: [],
   modelNames: { default: "GensPI/Vidu-S3" },
   placeholders: {

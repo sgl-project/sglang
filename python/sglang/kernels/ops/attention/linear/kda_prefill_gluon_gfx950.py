@@ -71,7 +71,11 @@ import torch
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import compile_ahead, cumsum
+from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import (
+    compile_ahead,
+    cumsum,
+    max_ilp_options,
+)
 
 _CHUNK_SIZE = 64
 _SUBCHUNK_SIZE = 16
@@ -1080,7 +1084,7 @@ def launch_gluon_kda_paged_prefill_gfx950(
         HAS_LOWER_BOUND=lower_bound is not None,
         LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
         num_warps=_PREPARE_WARPS,
-        llvm_fn_attrs="amdgpu-sched-strategy=max-ilp",
+        **max_ilp_options(),
     )
     output = torch.empty_like(v)
     final_state = torch.empty_like(initial_state)
