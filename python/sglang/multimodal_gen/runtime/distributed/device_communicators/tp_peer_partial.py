@@ -25,7 +25,10 @@ import logging
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.diffusion.common.partial_sum import (
+    MultiRankPartialSum,
+    PartialSum,
+)
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a import (
     _Unsupported,
@@ -365,27 +368,311 @@ def staged_partials(
     return mine, theirs
 
 
-def defers_reduce(layer) -> bool:
+_TP4_MAX_BLOCKS = 256
+# 32 int32s (128 bytes) per block for cache-line-isolated two-phase semaphores.
+_TP4_SEMAPHORE_INTS = _TP4_MAX_BLOCKS * 32
+_TP4_ALIGN_ELEMS = 16
+# L2-resident chunk inbox size (fits comfortably inside Hopper/Blackwell L2).
+_TP4_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+def _tp4_agree(group, ok: bool) -> bool:
+    vote = torch.tensor([int(ok)], dtype=torch.int32, device="cpu")
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+    return bool(vote.item())
+
+
+def _open_all_peers(t: torch.Tensor, group, rank: int) -> tuple[torch.Tensor, ...]:
+    """Exchange IPC handles using the same wire format as the TP2 path."""
+    try:
+        handle = export_peer_tensor(t)
+    except (RuntimeError, TypeError) as exc:
+        logger.warning("TP4 IPC export failed on rank %d: %s", rank, exc)
+        handle = None
+    handles = [None] * 4
+    gather_values(handles, handle, group=group)
+    if any(h is None for h in handles):
+        raise _Unsupported("a rank could not export its TP4 buffer")
+
+    try:
+        peers = tuple(
+            t if r == rank else open_peer_tensor(h) for r, h in enumerate(handles)
+        )
+    except RuntimeError as exc:
+        logger.warning("TP4 IPC import failed on rank %d: %s", rank, exc)
+        peers = None
+    if not _tp4_agree(group, peers is not None):
+        raise _Unsupported("could not map all TP4 peer buffers")
+    return peers
+
+
+def _all_peer_signals_delivered(memops, peers, group, rank: int) -> bool:
+    """Check that every rank can signal all peers before using the fused kernel."""
+    import time
+
+    probe = peers[rank][:4]
+    delivered = False
+    try:
+        stream = torch.cuda.Stream()
+        for r, peer in enumerate(peers):
+            if r != rank:
+                memops.write(stream, peer[rank : rank + 1], _PEER_SIGNAL_PROBE_VALUE)
+        deadline = time.monotonic() + _PEER_SIGNAL_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if all(
+                v == _PEER_SIGNAL_PROBE_VALUE
+                for r, v in enumerate(probe.tolist())
+                if r != rank
+            ):
+                delivered = True
+                break
+            time.sleep(0.001)
+        probe.zero_()
+        torch.cuda.synchronize()
+    except RuntimeError as exc:
+        logger.warning("TP4 signal probe failed on rank %d: %s", rank, exc)
+        delivered = False
+    return _tp4_agree(group, delivered)
+
+
+class Tp4PeerPartials:
+    """Single-node all-NVLink TP4 IPC staging for 2-stage chunked fused reduction.
+
+    Allocates ``P`` (this rank's partial, ``N`` elems) and ``R`` (L2-resident
+    chunk inbox, ``min(N, 64 MiB)`` elems) plus GPU-resident per-block
+    semaphores, supporting both eager and multi-resolution CUDA Graph / BCG
+    replay with unified fallback across all 4 ranks.
+    """
+
+    def __init__(self):
+        self.group = None
+        self.cpu_group = None
+        self.rank = None
+        self.semaphores = None
+        # dtype -> [partials_tuple, reduced_tuple, partial_cap, used_in_graph]
+        self.buffers: dict[torch.dtype, list] = {}
+        self.oom_elems = float("inf")
+        self.failed = False
+        self.inited = False
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def init(self, tp_group) -> None:
+        import ctypes
+
+        from sglang.multimodal_gen.runtime.platforms.cuda import (
+            device_id_to_physical_device_id,
+            query_nvlink_connected,
+        )
+        from sglang.multimodal_gen.third_party import pynvml
+
+        group = tp_group.device_group
+        if dist.get_world_size(group=group) != 4:
+            raise _Unsupported("requires a four-rank TP group")
+        self.rank = dist.get_rank(group=group)
+        dev = torch.cuda.current_device()
+        devices = _member_devices(group, dev)
+        self.cpu_group = tp_group.cpu_group
+        # Allocate the semaphore before voting. A rank that runs out of memory
+        # must still be able to join the vote and avoid the IPC exchange.
+        error = None
+        try:
+            phys = [device_id_to_physical_device_id(d) for d in devices]
+            if not all(
+                torch.cuda.can_device_access_peer(dev, p_dev)
+                and query_nvlink_connected(*sorted((phys[self.rank], phys[r])))
+                for r, p_dev in enumerate(devices)
+                if r != self.rank
+            ):
+                raise _Unsupported("requires all-pairs NVLink P2P access")
+            memops = _StreamMemOps()
+            cudart = ctypes.CDLL("libcudart.so")
+            for p_dev in devices:
+                if p_dev != dev:
+                    cudart.cudaDeviceEnablePeerAccess(p_dev, 0)
+            sem_local = ipc_shareable_zeros(_TP4_SEMAPHORE_INTS, dtype=torch.int32)
+            # Finish zeroing the semaphore before any rank can signal it.
+            torch.cuda.synchronize()
+        except (RuntimeError, ValueError, OSError, IndexError, pynvml.NVMLError) as exc:
+            error = exc
+        if not _tp4_agree(self.cpu_group, error is None):
+            raise _Unsupported("TP4 peer setup failed") from error
+        self.semaphores = _open_all_peers(sem_local, self.cpu_group, self.rank)
+        if not _all_peer_signals_delivered(
+            memops, self.semaphores, self.cpu_group, self.rank
+        ):
+            raise _Unsupported("peer signal write did not arrive on all TP4 ranks")
+        self.group = group
+        self.inited = True
+
+    def ready(self, tp_group) -> bool:
+        if not envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS or self.failed:
+            return False
+        if torch.compiler.is_compiling() or not current_platform.is_cuda():
+            return False
+        if self.group is not None and tp_group.device_group is not self.group:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            self.reset()
+        if self.inited:
+            return True
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        try:
+            self.init(tp_group)
+        except _Unsupported as exc:
+            logger.info(
+                "TP4 peer partials unavailable (%s), using all-reduce",
+                exc.__cause__ or exc,
+            )
+            self.reset()
+            self.failed = True
+            return False
+        return True
+
+    def next_buffers(
+        self, numel: int, dtype: torch.dtype
+    ) -> (
+        tuple[
+            tuple[torch.Tensor, ...],
+            tuple[torch.Tensor, ...],
+            tuple[torch.Tensor, ...],
+        ]
+        | None
+    ):
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        chunk_max = (
+            _TP4_CHUNK_BYTES // elem_size // _TP4_ALIGN_ELEMS
+        ) * _TP4_ALIGN_ELEMS
+        entry = self.buffers.get(dtype)
+        if entry is not None and entry[2] >= numel:
+            if torch.cuda.is_current_stream_capturing():
+                entry[3] = True
+            partials, reduced = entry[0], entry[1]
+            inbox_numel = min(
+                ((numel + _TP4_ALIGN_ELEMS - 1) // _TP4_ALIGN_ELEMS) * _TP4_ALIGN_ELEMS,
+                chunk_max,
+            )
+            return (
+                tuple(p[:numel] for p in partials),
+                tuple(r[:inbox_numel] for r in reduced),
+                self.semaphores,
+            )
+        # One IPC allocation per dtype. Captured graphs keep its addresses.
+        if (
+            (entry is not None and entry[3])
+            or torch.cuda.is_current_stream_capturing()
+            or numel >= self.oom_elems
+        ):
+            return None
+        # Finish all peer reads before releasing a mapping, even on a resize.
+        error = None
+        try:
+            torch.cuda.synchronize()
+        except RuntimeError as exc:
+            error = exc
+        if not _tp4_agree(self.cpu_group, error is None):
+            raise RuntimeError("could not synchronize TP4 buffers") from error
+        self.buffers.pop(dtype, None)
+        del entry
+        cap = ((numel + _TP4_ALIGN_ELEMS - 1) // _TP4_ALIGN_ELEMS) * _TP4_ALIGN_ELEMS
+        shard_cap = min(cap, chunk_max)
+        p_local = r_local = None
+        try:
+            p_local = ipc_shareable_zeros(cap, dtype=dtype)
+            r_local = ipc_shareable_zeros(shard_cap, dtype=dtype)
+        except RuntimeError as exc:
+            logger.warning("TP4 allocation failed on rank %d: %s", self.rank, exc)
+            p_local = r_local = None
+        if not _tp4_agree(self.cpu_group, p_local is not None and r_local is not None):
+            del p_local, r_local
+            self.oom_elems = min(self.oom_elems, numel)
+            torch.cuda.empty_cache()
+            return None
+        try:
+            partials = _open_all_peers(p_local, self.cpu_group, self.rank)
+            reduced = _open_all_peers(r_local, self.cpu_group, self.rank)
+        except _Unsupported as exc:
+            logger.warning("TP4 IPC unavailable (%s); falling back to all-reduce", exc)
+            self.failed = True
+            return None
+        self.buffers[dtype] = [partials, reduced, cap, False]
+        return (
+            tuple(p[:numel] for p in partials),
+            tuple(r[:shard_cap] for r in reduced),
+            self.semaphores,
+        )
+
+
+TP4_PEER_PARTIALS = Tp4PeerPartials()
+
+
+def staged_partials_tp4(
+    layer, hidden: torch.Tensor, like: torch.Tensor
+) -> MultiRankPartialSum | None:
+    """Run ``layer`` on ``hidden`` into this rank's IPC-mapped partial buffer on
+    a single-node NVLink TP4 group, returning a ``MultiRankPartialSum`` for a
+    2-stage fused epilogue kernel. Every rank makes the exact same decision."""
+    bias_ok = (
+        layer.bias is None
+        or layer.skip_bias_add
+        or (layer.bias.dtype == hidden.dtype and hidden.is_contiguous())
+    )
+    if (
+        layer.tp_size != 4
+        or not layer.reduce_results
+        or not bias_ok
+        or not layer.supports_partial_into(hidden)
+        or like.numel() == 0
+        or not TP4_PEER_PARTIALS.ready(layer.tp_group)
+    ):
+        return None
+    bufs = TP4_PEER_PARTIALS.next_buffers(like.numel(), like.dtype)
+    if bufs is None:
+        return None
+    partials, reduced, semaphores = bufs
+    dim = like.shape[-1]
+    layer.partial_into(hidden, partials[TP4_PEER_PARTIALS.rank].view(-1, dim))
+    return MultiRankPartialSum(
+        partials=partials,
+        reduced=reduced,
+        semaphores=semaphores,
+        rank=TP4_PEER_PARTIALS.rank,
+        shape=tuple(like.shape),
+    )
+
+
+def defers_reduce(layer, *, allow_tp4: bool = False) -> bool:
     """Whether ``row_parallel_deferred`` may leave ``layer``'s all-reduce to the
     kernel that reads its output: an unquantized RowParallelLinear (not a
-    wrapper such as LoRA) on a two-rank TP group. Static; the per-call checks
-    are ``staged_partials``'."""
+    wrapper such as LoRA) on a two-rank (or opt-in four-rank NVLink) TP group.
+    Static; the per-call checks are ``staged_partials`` / ``staged_partials_tp4``."""
     return (
         type(layer) is RowParallelLinear
         and type(layer.quant_method) is UnquantizedLinearMethod
-        and layer.tp_size == 2
+        and (layer.tp_size == 2 or (allow_tp4 and layer.tp_size == 4))
         and layer.reduce_results
     )
 
 
 def row_parallel_deferred(
-    layer, hidden: torch.Tensor, like: torch.Tensor
-) -> torch.Tensor | PartialSum:
-    """``layer(hidden)``, or, where the two ranks' partial sums can be staged,
-    a ``PartialSum`` of them shaped like ``like`` for an epilogue kernel that
-    adds them as it reads. Every rank decides alike."""
-    if like.is_cuda and like.dtype == torch.bfloat16 and defers_reduce(layer):
-        partials = staged_partials(layer, hidden, like)
-        if partials is not None:
-            return PartialSum(*(p.view(like.shape) for p in partials))
+    layer, hidden: torch.Tensor, like: torch.Tensor, *, allow_tp4: bool = False
+) -> torch.Tensor | PartialSum | MultiRankPartialSum:
+    """``layer(hidden)``, or, where the TP ranks' partial sums can be staged,
+    a ``PartialSum`` (TP2) or ``MultiRankPartialSum`` (TP4 NVLink) shaped like
+    ``like`` for an epilogue kernel that reduces them as it reads."""
+    if (
+        like.is_cuda
+        and like.dtype == torch.bfloat16
+        and defers_reduce(layer, allow_tp4=allow_tp4)
+    ):
+        if layer.tp_size == 2:
+            partials = staged_partials(layer, hidden, like)
+            if partials is not None:
+                return PartialSum(*(p.view(like.shape) for p in partials))
+        elif layer.tp_size == 4:
+            mp = staged_partials_tp4(layer, hidden, like)
+            if mp is not None:
+                return mp
     return layer(hidden)[0]
