@@ -36,6 +36,7 @@ PIPELINES_BY_MODULE = {
     "longlive2_pipeline": ["LongLive2Pipeline"],
     "ltx_2_pipeline": ["LTX2Pipeline", "LTX2TwoStagePipeline", "LTX2TwoStageHQPipeline"],
     "magi2": ["Magi2Pipeline"],
+    "magi2_base": ["Magi2BasePipeline"],
     "ming_image_pipeline": ["MingImagePipeline"],
     "minimax_h3_pipeline": ["MiniMaxH3Pipeline", "FastH3Pipeline", "PikaH3FlexPipeline", "PiH3Pipeline", "MiniMaxH3ImagePipeline"],
     "minimax_h3_vdn_pipeline": ["VDNH3Pipeline"],

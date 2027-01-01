@@ -63,17 +63,17 @@ def _reference_video_decode(net: TinyVideoDecoder, latents: torch.Tensor):
 
 
 @pytest.mark.parametrize("channels", [16, 24, 32, 48, 128])
-@pytest.mark.parametrize("chunk_frames", [1, 2, None])
-def test_chunked_video_decode_matches_frame_recurrence(channels, chunk_frames):
+def test_chunked_video_decode_matches_frame_recurrence(channels):
     torch.manual_seed(0)
     net = TinyVideoDecoder(channels).eval().double()
     z = torch.randn(2, channels, 7, 2, 3, dtype=torch.float64)
     with torch.inference_mode():
         expected = _reference_video_decode(net, z)
-        actual = net.decode(z, chunk_frames=chunk_frames)
         separately = torch.cat([net.decode(s) for s in z.split(1)])
-    torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-9)
-    torch.testing.assert_close(separately, expected, rtol=1e-9, atol=1e-9)
+        torch.testing.assert_close(separately, expected, rtol=1e-9, atol=1e-9)
+        for chunk_frames in (1, 2, None):
+            actual = net.decode(z, chunk_frames=chunk_frames)
+            torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-9)
 
 
 @pytest.mark.parametrize("channels", [16, 24, 48, 128])

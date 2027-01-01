@@ -53,7 +53,12 @@ def _queue(pool, *, defer_publish, forward_stream):
     )
     queue._defer_publish = defer_publish
     queue.token_to_kv_pool = pool
-    queue.transfer_queue = SimpleNamespace(enable_staging=False)
+    queue.transfer_queue = SimpleNamespace(
+        enable_staging=False,
+        dispatch_send_metadata=lambda entry, args, kwargs: (
+            entry.kv_receiver.send_metadata(*args, **kwargs)
+        ),
+    )
     queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(alloc=lambda: 0)
     queue._record_receive = mock.Mock()
     queue._num_published_destinations = 0

@@ -18,7 +18,11 @@ import numpy as np
 
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.test.ci.ci_register import register_npu_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mooncake_utils import (
+    attach_mooncake_transport,
+    engine_writes,
+    peer_layout,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=5, suite="extra-a-test-npu")
@@ -142,12 +146,13 @@ class TestAscendHybridLayerSplitSend(CustomTestCase):
         dst_ptrs = [
             10000 * (group + 1) + 1000 * i for group in range(2) for i in range(5)
         ]
-        attach_mooncake_transport(
+        peers = attach_mooncake_transport(
             conn,
             engine_writes(transfer),
             kv=conn.kv_args.kv_data_ptrs,
             peer_kv=dst_ptrs,
             sessions=("decode",),
+            layout=peer_layout(kv_layer_ids=[3, 7, 11, 15, 19] * 2),
         )
         with (
             patch(
@@ -163,12 +168,10 @@ class TestAscendHybridLayerSplitSend(CustomTestCase):
             ),
         ):
             status = conn.send_kvcache(
-                mooncake_session_id="decode",
+                peer=peers["decode"],
                 prefill_kv_indices=np.array([1, 2], dtype=np.int32),
-                dst_kv_ptrs=dst_ptrs,
                 dst_kv_indices=np.array([4, 5], dtype=np.int32),
                 executor=None,
-                dst_layer_ids=[3, 7, 11, 15, 19] * 2,
             )
         self.assertEqual(status, 0)
         return transfer

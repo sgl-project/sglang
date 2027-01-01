@@ -89,7 +89,7 @@ class TestDPAttentionRoundBinLoadBalance(CustomTestCase):
         )
 
     def test_server_info(self):
-        response = requests.get(f"{self.base_url}/get_server_info")
+        response = requests.get(f"{self.base_url}/server_info")
         self.assertEqual(response.status_code, 200)
         self.assertIn(self.mode, response.text)
 

@@ -224,18 +224,6 @@ class TestV41KVPoolLayouts(CustomTestCase):
             compressed_kv_layout=compressed,
         )
 
-    def assert_kernel_requirements(self, pool, layout):
-        """Pages start on the kernel's alignment, and its
-        (num_pages, page_size, 1, bytes_per_token) view walks one token per row."""
-        for buf in pool.kv_buffer:
-            self.assertEqual(buf.stride(0) % layout.page_align, 0)
-            bpt = layout.bytes_per_token
-            view = buf[:, : pool.page_size * bpt].view(
-                buf.shape[0], pool.page_size, 1, bpt
-            )
-            self.assertEqual(view.stride(1), bpt)
-            self.assertEqual(view.stride(0), pool.bytes_per_page_padded)
-
     def test_root_inventory_keeps_pp_owners_and_excludes_empty_groups(self):
         pool = self.make_pool(
             [128, 4, 0, 4, 128],

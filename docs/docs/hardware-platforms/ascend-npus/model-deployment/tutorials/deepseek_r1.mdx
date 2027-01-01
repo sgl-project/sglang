@@ -155,7 +155,7 @@ export DEEPEP_NORMAL_LONG_SEQ_ROUND=10
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=72
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -232,7 +232,7 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend
 A quick performance benchmark with random input/output lengths:
 
 ```shell
-python -m sglang.benchmark.server_traffic \
+python -m sglang.benchmark.serving \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
