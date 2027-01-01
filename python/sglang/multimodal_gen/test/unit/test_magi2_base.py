@@ -3550,3 +3550,427 @@ def test_magi2_ipc_first_conversion_restores_live_weight_snapshot(
     ok2, msg2 = _ipc_split_lora(updater, 1, lora_a * 2.0, lora_b)
     assert ok2, msg2
     assert weight_snapshot(model) is None
+
+
+def _write_magi2_index(
+    directory, weight_key: str, shard_name: str = "model-0.safetensors"
+):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / shard_name).write_bytes(b"")
+    (directory / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {weight_key: shard_name}}), encoding="utf-8"
+    )
+
+
+def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(
+    tmp_path, monkeypatch
+):
+    """Official HF repos and all three local layouts must resolve to Magi2BasePipeline."""
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.sample.magi2 import Magi2BaseSamplingParams
+    from sglang.multimodal_gen.registry import (
+        get_model_info,
+        get_non_diffusers_pipeline_name,
+    )
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+
+    get_model_info.cache_clear()
+    for repo_id in (
+        "sand-ai/MAGI-2",
+        "RadixArk/MAGI-2-INT4",
+        "mesmertech/MAGI-2-NVFP4",
+    ):
+        assert get_non_diffusers_pipeline_name(repo_id) == "Magi2BasePipeline"
+        info = get_model_info(repo_id)
+        assert info is not None
+        assert info.pipeline_cls.pipeline_name == "Magi2BasePipeline"
+        assert info.pipeline_config_cls is Magi2BasePipelineConfig
+        assert info.sampling_param_cls is Magi2BaseSamplingParams
+
+    assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+    # All three local layouts (assembled, INT4 snapshot even with -gptq dir name, flat NVFP4).
+    assembled = tmp_path / "assembled"
+    _write_magi2_index(assembled / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    int4_root = tmp_path / "magi2-gptq"
+    _write_magi2_index(
+        int4_root / "v1" / "MAGI-2-int4" / "base",
+        "block.layers.2.mlp.moe_mlp.experts.w13_q",
+    )
+    flat_nvfp4 = tmp_path / "flat-nvfp4"
+    _write_magi2_index(flat_nvfp4, "block.layers.2.mlp.moe_mlp.W_gate_up.comfy_quant")
+    non_magi2 = tmp_path / "other-model"
+    _write_magi2_index(non_magi2, "model.layers.0.mlp.gate_proj.weight")
+    preview_like = tmp_path / "preview-like"
+    _write_magi2_index(preview_like / "base", "block.layers.2.mlp.moe_mlp.W_gate")
+
+    for layout in (assembled, int4_root, flat_nvfp4):
+        assert get_non_diffusers_pipeline_name(str(layout)) == "Magi2BasePipeline"
+        info = get_model_info(str(layout))
+        assert info is not None and info.pipeline_config_cls is Magi2BasePipelineConfig
+    assert get_non_diffusers_pipeline_name(str(non_magi2)) is None
+    assert get_non_diffusers_pipeline_name(str(preview_like)) is None
+
+    # CLI ServerArgs construction must work directly on all three official HF repo IDs.
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+        lambda *_a, **_kw: None,
+    )
+    for repo_id in (
+        "sand-ai/MAGI-2",
+        "RadixArk/MAGI-2-INT4",
+        "mesmertech/MAGI-2-NVFP4",
+    ):
+        args = prepare_server_args(["--model-path", repo_id])
+        assert isinstance(args.pipeline_config, Magi2BasePipelineConfig)
+        assert args.model_path == repo_id
+
+    # ROCm Ring > 1 without --attention-backend must default to aiter rather than fa.
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(current_platform, "is_mps", lambda: False)
+    monkeypatch.setattr(current_platform, "is_gfx1151", lambda: False)
+    rocm_ring = prepare_server_args(
+        [
+            "--model-path",
+            "sand-ai/MAGI-2",
+            "--num-gpus",
+            "16",
+            "--nnodes",
+            "2",
+            "--dist-init-addr",
+            "127.0.0.1:20000",
+            "--ulysses-degree",
+            "8",
+            "--ring-degree",
+            "2",
+        ]
+    )
+    assert rocm_ring.attention_backend == "aiter"
+
+
+def test_magi2_base_root_download_and_component_resolution_priority(
+    tmp_path, monkeypatch
+):
+    """Direct HF downloads narrow patterns; overrides beat local subdirs which beat HF companions."""
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+
+    calls: list[tuple[str, list[str] | None, str | None]] = []
+
+    def fake_download(repo_id, revision=None, allow_patterns=None, **_kwargs):
+        calls.append((repo_id, allow_patterns, revision))
+        snap = tmp_path / "hf_cache" / repo_id.replace("/", "--")
+        snap.mkdir(parents=True, exist_ok=True)
+        if repo_id == "RadixArk/MAGI-2-INT4":
+            _write_magi2_index(
+                snap / "v1" / "MAGI-2-int4" / "base",
+                "block.layers.2.mlp.moe_mlp.experts.w13_q",
+            )
+        elif repo_id in ("sand-ai/MAGI-2", "mesmertech/MAGI-2-NVFP4"):
+            if allow_patterns == ["audio_latent_stats.safetensors"]:
+                (snap / "audio_latent_stats.safetensors").write_bytes(b"")
+            else:
+                _write_magi2_index(snap, "block.layers.2.mlp.moe_mlp.W_gate_up")
+        elif repo_id == "custom-org/interrupted-magi2":
+            if allow_patterns == ["model-missing.safetensors"]:
+                (snap / "model-missing.safetensors").write_bytes(b"")
+            else:
+                (snap / "model.safetensors.index.json").write_text(
+                    json.dumps(
+                        {
+                            "weight_map": {
+                                "block.layers.2.mlp.moe_mlp.W_gate_up": "model-missing.safetensors"
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        return str(snap)
+
+    monkeypatch.setattr(hub_utils, "maybe_download_model", fake_download)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        hub_utils,
+        "prepare_diffusers_component_path_for_loading",
+        lambda path: path if os.path.exists(path) else fake_download(path),
+    )
+
+    # Local existing path never hits the network.
+    local_root = tmp_path / "local_assembled"
+    _write_magi2_index(local_root / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    for subdir in ("text_encoder", "vae", "turbo_vae", "ear_vae"):
+        (local_root / subdir).mkdir()
+    assert ckpt.download_magi2_base_root(str(local_root)) == str(local_root)
+    assert calls == []
+
+    # Remote repo root allow_patterns skip samples/examples and require index files.
+    int4_snap = ckpt.download_magi2_base_root("RadixArk/MAGI-2-INT4", revision="rev1")
+    assert calls[-1][0] == "RadixArk/MAGI-2-INT4"
+    assert calls[-1][2] == "rev1"
+    assert "v1/MAGI-2-int4/base/*" in calls[-1][1]
+    assert "v1/MAGI-2-int4/base/model.safetensors.index.json" in calls[-1][1]
+    assert not any("samples" in p for p in calls[-1][1])
+
+    ckpt.download_magi2_base_root("mesmertech/MAGI-2-NVFP4")
+    assert calls[-1][0] == "mesmertech/MAGI-2-NVFP4"
+    assert "SHA256SUMS" in calls[-1][1]
+    assert "model.safetensors.index.json" in calls[-1][1]
+    assert not any("examples" in p for p in calls[-1][1])
+
+    ckpt.download_magi2_base_root("sand-ai/MAGI-2")
+    assert calls[-1][0] == "sand-ai/MAGI-2"
+    assert "model.safetensors.index.json" in calls[-1][1]
+
+    # Interrupted snapshot with a missing indexed shard fetches only the missing shard.
+    calls.clear()
+    interrupted = ckpt.download_magi2_base_root("custom-org/interrupted-magi2")
+    assert [c[:2] for c in calls] == [
+        ("custom-org/interrupted-magi2", None),
+        ("custom-org/interrupted-magi2", ["model-missing.safetensors"]),
+    ]
+    assert (
+        tmp_path
+        / "hf_cache"
+        / "custom-org--interrupted-magi2"
+        / "model-missing.safetensors"
+    ).is_file()
+    assert interrupted.endswith("custom-org--interrupted-magi2")
+
+    # Priority 2: local assembled subdirs win over companion HF downloads (zero network).
+    calls.clear()
+    base_args = prepare_server_args(["--model-path", str(local_root)])
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), base_args, "transformer"
+    ) == str(local_root / "base")
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), base_args, "text_encoder"
+    ) == str(local_root / "text_encoder")
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), base_args, "tokenizer"
+    ) == str(local_root / "text_encoder")
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), base_args, "vae"
+    ) == str(local_root / "vae")
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), base_args, "turbo_vae"
+    ) == str(local_root / "turbo_vae")
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), base_args, "audio_vae"
+    ) == str(local_root / "ear_vae")
+    assert calls == []
+
+    # Priority 3: HF snapshot without companion subdirs downloads narrow official companion repos.
+    int4_args = prepare_server_args(["--model-path", "RadixArk/MAGI-2-INT4"])
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "transformer"
+    ) == str(
+        tmp_path / "hf_cache" / "RadixArk--MAGI-2-INT4" / "v1" / "MAGI-2-int4" / "base"
+    )
+    assert calls == []
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "text_encoder"
+    ).endswith("Qwen--Qwen3.5-27B")
+    assert calls[-1][:2] == ("Qwen/Qwen3.5-27B", None)
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "tokenizer"
+    ).endswith("Qwen--Qwen3.5-27B")
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "turbo_vae"
+    ).endswith("sand-ai--MAGI-2-TurboVAED")
+    assert calls[-1][:2] == ("sand-ai/MAGI-2-TurboVAED", None)
+    assert ckpt.resolve_magi2_base_component_path(int4_snap, int4_args, "vae").endswith(
+        "Wan-AI--Wan2.2-TI2V-5B"
+    )
+    assert calls[-1][:2] == ("Wan-AI/Wan2.2-TI2V-5B", ["Wan2.2_VAE.pth"])
+    assert ckpt.resolve_magi2_base_component_path(
+        int4_snap, int4_args, "audio_vae"
+    ).endswith("earlab--EAR_VAE")
+    assert calls[-1][:2] == ("earlab/EAR_VAE", ["pretrained_weight/ear_vae_44k.pyt"])
+
+    # Priority 1: --component-paths overrides beat local subdirs; tokenizer inherits text_encoder;
+    # direct .pth files migrated into component_weights_paths still resolve cleanly.
+    calls.clear()
+    custom_te = tmp_path / "custom_qwen"
+    custom_te.mkdir()
+    custom_tok = tmp_path / "custom_tok"
+    custom_tok.mkdir()
+    custom_vae_file = tmp_path / "custom_wan.pth"
+    custom_vae_file.write_bytes(b"")
+    override_args = prepare_server_args(
+        [
+            "--model-path",
+            str(local_root),
+            "--component-paths.text_encoder",
+            str(custom_te),
+            "--component-paths.vae",
+            str(custom_vae_file),
+        ]
+    )
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), override_args, "text_encoder"
+    ) == str(custom_te)
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), override_args, "tokenizer"
+    ) == str(custom_te)
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), override_args, "vae"
+    ) == str(custom_vae_file)
+    assert calls == []
+
+    explicit_tok_args = prepare_server_args(
+        [
+            "--model-path",
+            str(local_root),
+            "--component-paths.text_encoder",
+            str(custom_te),
+            "--component-paths.tokenizer",
+            str(custom_tok),
+        ]
+    )
+    assert ckpt.resolve_magi2_base_component_path(
+        str(local_root), explicit_tok_args, "tokenizer"
+    ) == str(custom_tok)
+
+
+def test_magi2_base_audio_stats_vae_files_and_dense_dir_resolution(
+    tmp_path, monkeypatch
+):
+    """audio_latent_stats, direct VAE weight files, and --component-paths.dense must resolve across all layouts."""
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+
+    downloads: list[tuple[str, list[str] | None]] = []
+
+    def fake_download(repo_id, revision=None, allow_patterns=None, **_kwargs):
+        del revision
+        downloads.append((repo_id, allow_patterns))
+        snap = tmp_path / "dl" / repo_id.replace("/", "--")
+        snap.mkdir(parents=True, exist_ok=True)
+        if allow_patterns == ["audio_latent_stats.safetensors"]:
+            (snap / "audio_latent_stats.safetensors").write_bytes(b"stats")
+        return str(snap)
+
+    monkeypatch.setattr(hub_utils, "maybe_download_model", fake_download)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+        lambda *_a, **_kw: None,
+    )
+
+    # Classic assembled dir: <root>/ear_vae + <root>/base/audio_latent_stats.safetensors.
+    assembled = tmp_path / "assembled"
+    _write_magi2_index(assembled / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    classic_stats = assembled / "base" / "audio_latent_stats.safetensors"
+    classic_stats.write_bytes(b"classic")
+    ear_classic = assembled / "ear_vae"
+    (ear_classic / "pretrained_weight").mkdir(parents=True)
+    ear_file = ear_classic / "pretrained_weight" / "ear_vae_44k.pyt"
+    ear_file.write_bytes(b"ear")
+    assert ckpt.resolve_magi2_base_audio_stats_path(ear_classic) == classic_stats
+    assert ckpt.resolve_magi2_base_audio_stats_path(ear_file) == classic_stats
+    assert ckpt.resolve_magi2_base_ear_vae_file(ear_classic) == ear_file
+    assert ckpt.resolve_magi2_base_ear_vae_file(ear_file) == ear_file
+    assert (
+        ckpt.resolve_magi2_base_ear_vae_file(ear_classic / "pretrained_weight")
+        == ear_file
+    )
+    assert downloads == []
+
+    # Separate audio_vae dir + flat transformer root (e.g. sand-ai/MAGI-2 or mesmertech/MAGI-2-NVFP4).
+    separate_ear = tmp_path / "standalone_ear"
+    separate_ear.mkdir()
+    flat_root = tmp_path / "flat_nvfp4"
+    _write_magi2_index(flat_root, "block.layers.2.mlp.moe_mlp.W_gate_up.comfy_quant")
+    flat_stats = flat_root / "audio_latent_stats.safetensors"
+    flat_stats.write_bytes(b"flat")
+    flat_args = prepare_server_args(
+        [
+            "--model-path",
+            str(flat_root),
+            "--component-paths.audio_vae",
+            str(separate_ear),
+        ]
+    )
+    assert (
+        ckpt.resolve_magi2_base_audio_stats_path(separate_ear, server_args=flat_args)
+        == flat_stats
+    )
+    assert downloads == []
+
+    # Cached remote HF repo (e.g. mesmertech/MAGI-2-NVFP4) finds its own stats without hitting sand-ai/MAGI-2.
+    cached_nvfp4_stats = tmp_path / "cached_nvfp4_audio_stats.safetensors"
+    cached_nvfp4_stats.write_bytes(b"nvfp4")
+    monkeypatch.setattr(
+        "huggingface_hub.try_to_load_from_cache",
+        lambda repo_id, filename, revision=None: (
+            str(cached_nvfp4_stats)
+            if repo_id == "mesmertech/MAGI-2-NVFP4"
+            and filename == "audio_latent_stats.safetensors"
+            else None
+        ),
+    )
+    remote_nvfp4_args = prepare_server_args(["--model-path", "mesmertech/MAGI-2-NVFP4"])
+    assert (
+        ckpt.resolve_magi2_base_audio_stats_path(
+            separate_ear, server_args=remote_nvfp4_args
+        )
+        == cached_nvfp4_stats
+    )
+    assert downloads == []
+
+    # Colocated stats inside ear_vae dir wins over HF fallback when transformer omits stats.
+    int4_root = tmp_path / "int4_local"
+    _write_magi2_index(
+        int4_root / "v1" / "MAGI-2-int4" / "base",
+        "block.layers.2.mlp.moe_mlp.experts.w13_q",
+    )
+    int4_args = prepare_server_args(["--model-path", str(int4_root)])
+    colocated_ear = tmp_path / "colocated_ear"
+    colocated_ear.mkdir()
+    colocated_stats = colocated_ear / "audio_latent_stats.safetensors"
+    colocated_stats.write_bytes(b"colocated")
+    assert (
+        ckpt.resolve_magi2_base_audio_stats_path(colocated_ear, server_args=int4_args)
+        == colocated_stats
+    )
+    assert downloads == []
+
+    # INT4 without stats anywhere downloads ONLY audio_latent_stats.safetensors from sand-ai/MAGI-2.
+    empty_ear = tmp_path / "empty_ear"
+    empty_ear.mkdir()
+    fallback_stats = ckpt.resolve_magi2_base_audio_stats_path(
+        empty_ear, server_args=int4_args
+    )
+    assert fallback_stats.is_file()
+    assert fallback_stats.name == "audio_latent_stats.safetensors"
+    assert downloads == [("sand-ai/MAGI-2", ["audio_latent_stats.safetensors"])]
+
+    # dense_dir resolution handles local INT4 root and remote org/repo/subfolder via hub helper.
+    assert ckpt.resolve_magi2_base_dense_dir(str(int4_root)) == str(
+        int4_root / "v1" / "MAGI-2-int4" / "base"
+    )
+    remote_dense_calls: list[str] = []
+
+    def fake_prepare_component(component_path: str) -> str:
+        remote_dense_calls.append(component_path)
+        return str(int4_root / "v1" / "MAGI-2-int4" / "base")
+
+    monkeypatch.setattr(
+        hub_utils,
+        "prepare_diffusers_component_path_for_loading",
+        fake_prepare_component,
+    )
+    resolved_dense = ckpt.resolve_magi2_base_dense_dir(
+        "RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base"
+    )
+    assert resolved_dense == str(int4_root / "v1" / "MAGI-2-int4" / "base")
+    assert remote_dense_calls == ["RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base"]

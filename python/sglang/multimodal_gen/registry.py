@@ -242,6 +242,8 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "sand-ai/magi-2-preview": "Magi2Pipeline",
     "magi-2-preview": "Magi2Pipeline",
     "sand-ai/magi-2": "Magi2BasePipeline",
+    "radixark/magi-2-int4": "Magi2BasePipeline",
+    "mesmertech/magi-2-nvfp4": "Magi2BasePipeline",
     "lerobot/pi05": "Pi05Pipeline",
     "pi05": "Pi05Pipeline",
     "pi0.5": "Pi05Pipeline",
@@ -884,23 +886,11 @@ _discover_and_register_configs()
 
 def _is_magi2_base_model(model_path: str) -> bool:
     """Detect local MAGI-2 Base checkpoints regardless of directory name."""
-    import json
-    import re
-
-    index_path = os.path.join(model_path, "base", "model.safetensors.index.json")
-    if not os.path.isfile(index_path):
-        return False
-    try:
-        with open(index_path, "r", encoding="utf-8") as f:
-            index = json.load(f)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
-        return False
-    gate_up = re.compile(
-        r"block\.layers\.[0-9]+\.mlp\.moe_mlp\.(?:W_gate_up(?:\.comfy_quant)?|experts\.w13_q)"
+    from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+        is_magi2_base_model,
     )
-    return any(gate_up.fullmatch(key) for key in index["weight_map"])
+
+    return is_magi2_base_model(model_path)
 
 
 def get_non_diffusers_pipeline_name(
