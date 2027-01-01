@@ -189,9 +189,9 @@
             "expected_median_denoise_ms": 345.81,
             "estimated_full_test_time_s": 120.0,
             "load_peak_vram_mb": 17806.3,
-            "runtime_peak_vram_mb": 21062.54,
+            "runtime_peak_vram_mb": 32413.0,
             "load_peak_allocated_mb": 17269.02,
-            "runtime_peak_allocated_mb": 18870.33
+            "runtime_peak_allocated_mb": 31408.91
         },
         "wan22_modelopt_nvfp4_t2v": {
             "expected_load_ms": 79653.94,
