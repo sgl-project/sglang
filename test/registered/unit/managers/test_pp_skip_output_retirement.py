@@ -90,6 +90,7 @@ class _Stage(SchedulerPPMixin):
         self.device = "cpu"
         self.device_module = _Device()
         self.enable_unified_cache_external_linker = False
+        self.disagg_prefill_early_send_on = False
 
 
 def _batch():
@@ -773,6 +774,11 @@ class TestLocalResult(CustomTestCase):
         ):
             with self.subTest(name):
                 self.assertFalse(stage._pp_pd_local_result(batch))
+        # Decode accepts an early-sent token into the grammar; no stage needs it.
+        stage.disagg_prefill_early_send_on = True
+        self.assertTrue(
+            stage._pp_pd_local_result(_local_batch(reqs=[_local_req(grammar=object())]))
+        )
         stage._pp_pd_local_result_on = False
         self.assertFalse(stage._pp_pd_local_result(_local_batch()))
 

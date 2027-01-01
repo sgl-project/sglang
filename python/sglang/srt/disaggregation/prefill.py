@@ -253,7 +253,6 @@ def _may_send_last_chunk_early(req: Req) -> bool:
     return (
         not req.return_logprob
         and not req.return_sampling_mask
-        and req.grammar is None
         and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
         # Without host indices the send would read them on this thread.
         and _sender_takes_host_indices(req.disagg_kv_sender)
@@ -1891,8 +1890,17 @@ class SchedulerDisaggregationPrefillMixin:
                     continue
 
                 req.output_ids.append(next_token_id)
+                sends_early = (
+                    self.disagg_prefill_early_send_on
+                    and _may_send_last_chunk_early(req)
+                )
                 # A prefill-only batch sampled no token for its grammar to accept.
-                if req.grammar is not None and not batch.is_prefill_only:
+                # Decode alone accepts a token that left before this result.
+                if (
+                    req.grammar is not None
+                    and not batch.is_prefill_only
+                    and not sends_early
+                ):
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
@@ -1913,9 +1921,7 @@ class SchedulerDisaggregationPrefillMixin:
                 self.batch_result_processor._maybe_collect_customized_info(
                     i, req, logits_output
                 )
-                if self.disagg_prefill_early_send_on and _may_send_last_chunk_early(
-                    req
-                ):
+                if sends_early:
                     self._checkpoint_holding_frees(req)
                 else:
                     self.checkpoint_disagg_prefill(req)

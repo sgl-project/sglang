@@ -611,7 +611,8 @@ class SchedulerPPMixin:
             and not batch.pp_linker_load
             and not batch.return_logprob
             and not any(
-                req.grammar is not None
+                # Without early sends each stage's grammar accepts the token.
+                (req.grammar is not None and not self.disagg_prefill_early_send_on)
                 or req.return_sampling_mask
                 or not req.disagg_pp_local_result
                 # No decode reads the aux: the first stage may stream this token as
