@@ -13,6 +13,11 @@
 
 namespace {
 
+constexpr int64_t kLargeKThreshold = 4096;
+constexpr int64_t kLargeKBlockK = 2048;
+constexpr int64_t kLargeKCacheNB = 8;
+constexpr int64_t kLargeKCacheMB = 16;
+
 inline void unpack_B(
     at::BFloat16* __restrict__ Btmp,
     const at::Float8_e4m3fn* __restrict__ packed_B,
@@ -392,14 +397,134 @@ void fp8_scaled_mm_kernel_impl(
     int64_t out_strideM,
     int64_t block_size_K,
     int64_t buffer_size_per_thread,
-    const func_t& scale_offset_per_block) {
+    const func_t& scale_offset_per_block,
+    float* __restrict__ c_acc_buffer = nullptr) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   const int64_t MB = div_up(M, BLOCK_M);
   const int64_t NB = div_up(N, BLOCK_N);
 
-  const bool use_brgemm = buffer != nullptr;
+  const bool use_brgemm = can_use_brgemm<packed_t>(M);
   const int64_t packed_K = get_row_size<packed_t>(K);
+
+  if constexpr (std::is_same_v<scalar_t, at::BFloat16> && scale_mode == FP8ScaleMode::PerTensor) {
+    if (use_brgemm && K > kLargeKThreshold) {
+      // L2-aware K-blocking for large-K BF16 PerTensor prefill (~1 MB Btmp + 512 KB C_acc per core)
+      constexpr int64_t kBlockK = kLargeKBlockK;
+      constexpr int64_t kCacheMB = kLargeKCacheMB;
+      constexpr int64_t CACHE_NB = kLargeKCacheNB;
+      AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
+        parallel_2d(MB, NB, 1, 4, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+          if (mb1 - mb0 <= 1) {
+            // Single M-block per thread: no M-reuse of unpacked B, stream K in L1-hot chunks
+            if (mb0 < mb1) {
+              constexpr int64_t L1_K = 128;
+              alignas(64) at::BFloat16 Btmp_l1[BLOCK_N * L1_K];
+              alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
+              int64_t mb_start = mb0 * BLOCK_M;
+              int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+              const at::BFloat16* A_base = mat1 + mb_start * mat1_strideM;
+              for (int64_t nb = nb0; nb < nb1; ++nb) {
+                int64_t nb_start = nb * BLOCK_N;
+                int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+                const at::Float8_e4m3fn* B_base = mat2 + nb_start * packed_K;
+                for (int64_t k = 0; k < K; k += L1_K) {
+                  int64_t kb = std::min(L1_K, K - k);
+                  unpack_B(Btmp_l1, B_base + k * nb_size, nb_size, kb, nb_size, BLOCK_N);
+                  at::native::cpublas::brgemm(
+                      mb_size, nb_size, kb, mat1_strideM, BLOCK_N, BLOCK_N, (k != 0), A_base + k, Btmp_l1, Ctmp);
+                }
+                BrgemmPostOp<at::BFloat16, PostOpScale::PerTensor, has_bias>::apply(
+                    out + mb_start * out_strideM + nb_start,
+                    Ctmp,
+                    scales2,
+                    has_bias ? bias + nb_start : nullptr,
+                    mb_size,
+                    nb_size,
+                    out_strideM,
+                    BLOCK_N,
+                    kFP8_BIAS_F);
+              }
+            }
+          } else {
+            // Large K (e.g. K=14336 down_proj): K-block into L2-resident Btmp (1 MB) + C_acc (512 KB)
+            const int tid = get_thread_num();
+            at::BFloat16* Btmp = buffer + tid * (CACHE_NB * BLOCK_N * kBlockK);
+            float* C_acc = c_acc_buffer + tid * (kCacheMB * CACHE_NB * BLOCK_M * BLOCK_N);
+
+            for (int64_t nb_base = nb0; nb_base < nb1; nb_base += CACHE_NB) {
+              int64_t nb_cnt = std::min(CACHE_NB, nb1 - nb_base);
+              for (int64_t mb_base = mb0; mb_base < mb1; mb_base += kCacheMB) {
+                int64_t mb_cnt = std::min(kCacheMB, mb1 - mb_base);
+                for (int64_t k = 0; k < K; k += kBlockK) {
+                  int64_t kb = std::min(kBlockK, K - k);
+                  bool add_c = (k != 0);
+                  for (int64_t j = 0; j < nb_cnt; ++j) {
+                    int64_t nb = nb_base + j;
+                    int64_t nb_start = nb * BLOCK_N;
+                    int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+                    unpack_B(
+                        Btmp + j * BLOCK_N * kb,
+                        mat2 + nb_start * packed_K + k * nb_size,
+                        nb_size,
+                        kb,
+                        nb_size,
+                        BLOCK_N);
+                  }
+                  for (int64_t i = 0; i < mb_cnt; ++i) {
+                    int64_t mb = mb_base + i;
+                    int64_t mb_start = mb * BLOCK_M;
+                    int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+                    const at::BFloat16* A_ptr = mat1 + mb_start * mat1_strideM + k;
+                    for (int64_t j = 0; j < nb_cnt; ++j) {
+                      int64_t nb = nb_base + j;
+                      int64_t nb_start = nb * BLOCK_N;
+                      int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+                      float* C_tile = C_acc + (i * nb_cnt + j) * BLOCK_M * BLOCK_N;
+                      at::native::cpublas::brgemm(
+                          mb_size,
+                          nb_size,
+                          kb,
+                          mat1_strideM,
+                          BLOCK_N,
+                          BLOCK_N,
+                          add_c,
+                          A_ptr,
+                          Btmp + j * BLOCK_N * kb,
+                          C_tile);
+                    }
+                  }
+                }
+                for (int64_t i = 0; i < mb_cnt; ++i) {
+                  int64_t mb = mb_base + i;
+                  int64_t mb_start = mb * BLOCK_M;
+                  int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+                  for (int64_t j = 0; j < nb_cnt; ++j) {
+                    int64_t nb = nb_base + j;
+                    int64_t nb_start = nb * BLOCK_N;
+                    int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+                    float* C_tile = C_acc + (i * nb_cnt + j) * BLOCK_M * BLOCK_N;
+                    BrgemmPostOp<at::BFloat16, PostOpScale::PerTensor, has_bias>::apply(
+                        out + mb_start * out_strideM + nb_start,
+                        C_tile,
+                        scales2,
+                        has_bias ? bias + nb_start : nullptr,
+                        mb_size,
+                        nb_size,
+                        out_strideM,
+                        BLOCK_N,
+                        kFP8_BIAS_F);
+                  }
+                }
+              }
+            }
+          }
+          at::native::cpublas::brgemm_release();
+        });
+      });
+      return;
+    }
+  }
 
   const int m_scale = use_brgemm ? 1 : 0;
   const int n_scale = use_brgemm ? 4 : 0;
@@ -478,7 +603,24 @@ at::Tensor fp8_scaled_mm_dispatch(
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
     cpu::Workspace ws;
-    scalar_t* buffer = use_brgemm ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
+    constexpr int64_t BLOCK_M = block_size_m();
+    scalar_t* buffer = nullptr;
+    float* c_acc_buffer = nullptr;
+    if (use_brgemm) {
+      constexpr bool is_bf16_per_tensor =
+          std::is_same_v<scalar_t, at::BFloat16> && (scale_mode == FP8ScaleMode::PerTensor);
+      if (is_bf16_per_tensor && K > kLargeKThreshold) {
+        if (M > BLOCK_M) {
+          const size_t off_btmp = ws.reserve<scalar_t>(num_threads * kLargeKCacheNB * BLOCK_N * kLargeKBlockK);
+          const size_t off_cacc = ws.reserve<float>(num_threads * kLargeKCacheMB * kLargeKCacheNB * BLOCK_M * BLOCK_N);
+          ws.allocate();
+          buffer = ws.ptr<scalar_t>(off_btmp);
+          c_acc_buffer = ws.ptr<float>(off_cacc);
+        }
+      } else {
+        buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
+      }
+    }
     fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, scale_mode>(
         out.data_ptr<scalar_t>(),
         mat1.data_ptr<scalar_t>(),
@@ -493,7 +635,8 @@ at::Tensor fp8_scaled_mm_dispatch(
         out.stride(0),
         block_size_K,
         size_per_thread,
-        scale_offset_per_block);
+        scale_offset_per_block,
+        c_acc_buffer);
   });
 
   return out;
