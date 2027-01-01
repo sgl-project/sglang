@@ -25,16 +25,15 @@ GemmTactic = tuple[tuple[int, int, int], tuple[int, int], bool]
 
 _K_TILE = 256
 # Rungs of (expected rows per expert up to, row tile, output tile, cluster shape); the
-# last rung takes the rest. Both stages of a forward share the row tile. Chosen from
-# GB300 sweeps under routing recorded from served models (256 experts, 3072 x 1024 and
-# 128 experts, 2048 x 768): a real batch puts many rows on a few experts, so the 32-
-# and 64-row rungs start earlier than uniform routing would place them. 192-row tiles
-# are slower under recorded routing and are omitted.
+# last rung takes the rest. Both stages of a forward share the row tile. GB300 sweeps
+# on FlashInfer 0.7.8 (256 experts, 3072 x {1024,512,256} and 128 experts, 2048 x 768)
+# favor 32-row tiles through 12 expected rows/expert and 64-row tiles through 56 under
+# both skewed and uniform routing; 192-row tiles remain slower and are omitted.
 _TILE_LADDER: tuple[tuple[int | None, int, int, tuple[int, int]], ...] = (
     (1, 8, 128, (1, 1)),
     (4, 16, 128, (1, 1)),
-    (10, 32, 256, (2, 1)),
-    (32, 64, 256, (2, 1)),
+    (12, 32, 256, (2, 1)),
+    (56, 64, 256, (2, 1)),
     (None, 128, 256, (2, 1)),
 )
 

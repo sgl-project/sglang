@@ -58,8 +58,8 @@ def test_w4a16_provider_stage_smoke():
             quant_info
         )
 
-    # One 1-CTA decode size (3 tokens -> 16-row tile) and one 2-CTA prefill size (96 -> 128-row).
-    for tokens in (3, 96):
+    # One 1-CTA decode size (3 tokens -> 16-row tile) and one 2-CTA prefill size (120 -> 128-row).
+    for tokens in (3, 120):
         hidden = _rand(gen, tokens, _H, scale=0.5)
         ids = torch.stack(
             [torch.randperm(_E, generator=gen)[:_TOPK] for _ in range(tokens)]

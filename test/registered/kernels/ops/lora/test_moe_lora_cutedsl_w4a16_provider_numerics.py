@@ -91,7 +91,7 @@ def _topk_ids(gen, tokens, experts=_E, top_k=_TOPK, holes=0):
 # One token count per ladder rung, by the rule the provider applies.
 def _tokens_per_rung():
     cases, seen = [], set()
-    for tokens in (1, 3, 12, 50, 90, 150, 400):
+    for tokens in (1, 3, 24, 50, 120, 150, 400):
         row_tile = tactic_for(expected_rows_per_expert(tokens * _TOPK, _E))[0][1]
         if row_tile not in seen:
             seen.add(row_tile)
