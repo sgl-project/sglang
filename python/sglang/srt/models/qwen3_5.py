@@ -125,8 +125,6 @@ from sglang.srt.layers.utils.common import (
 )
 from sglang.srt.layers.utils.common import (
     select_fused_ar_input_for_linear,
-)
-from sglang.srt.layers.utils.common import (
     set_weight_attrs,
 )
 from sglang.srt.layers.utils.layer_list import make_pp_layers

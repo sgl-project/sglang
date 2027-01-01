@@ -42,7 +42,7 @@ def _rocm_gfx95(**overrides):
 
 def _mxfp4_linear(use_asm=True):
     linear = nn.Module()
-    linear.scheme = object.__new__(QuarkW4A4MXFP4)
+    linear.scheme = QuarkW4A4MXFP4({}, {})
     linear.use_aiter_asm_fp4_gemm = use_asm
     return linear
 
