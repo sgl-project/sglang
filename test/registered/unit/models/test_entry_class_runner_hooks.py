@@ -108,6 +108,19 @@ class TestExaone4QkNormEpsilon(ModelContextTestCase):
         self.assertEqual(attn.k_norm.variance_epsilon, 1e-3)
 
 
+class TestExaone4NestedRopeTheta(ModelContextTestCase):
+    def test_rope_parameters_theta_builds_the_rotary_table(self):
+        """Transformers v5 may carry the base only in `rope_parameters`; the
+        rotary table must use it instead of the 1000000 fallback."""
+        attn = (
+            _exaone4(rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
+            .model.layers[0]
+            .self_attn
+        )
+        self.assertEqual(attn.rope_theta, 10000.0)
+        self.assertEqual(attn.rotary_emb.base, 10000.0)
+
+
 class TestKvScaleFileRefused(ModelContextTestCase):
     def test_models_without_a_kv_scale_loader_refuse_the_scale_file(self):
         """An FP8 KV cache with --quantization-param-path on a model that
