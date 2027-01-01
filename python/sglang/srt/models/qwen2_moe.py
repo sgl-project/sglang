@@ -328,7 +328,7 @@ class Qwen2MoeMLP(nn.Module):
 
 
 def _smallm_router_topk_output(block, hidden_states):
-    """gfx950 one-launch router output with the fused shared expert, or None (unfused path)."""
+    """gfx950 one-launch router output, with the shared expert's slot if it is fused, or None (unfused path)."""
     from sglang.kernels.ops.moe.smallm_router_gfx950 import (
         SMALLM_ROUTER_HIDDEN,
         smallm_router,
@@ -340,11 +340,13 @@ def _smallm_router_topk_output(block, hidden_states):
     if is_batch_invariant_mode_enabled():
         return None
     gw, sw = block.gate.weight, block.shared_expert_gate.weight
+    hidden, shared = gw.shape[1], block.num_fused_shared_experts == 1
     ok = getattr(block, "_smallm_router_ok", None)
     if ok is None:
         cfg, backend = block.topk.topk_config, block.moe_runner_backend
         ok = block._smallm_router_ok = (
-            block.num_fused_shared_experts == 1
+            # a separate shared expert is measured at hidden 2560 only
+            (shared or (block.num_fused_shared_experts == 0 and hidden == 2560))
             and get_parallel().moe_ep_size == 1
             and (backend.is_auto() or backend.is_aiter())
             and cfg.top_k == 10
@@ -352,8 +354,8 @@ def _smallm_router_topk_output(block, hidden_states):
             and type(gw.data) is torch.Tensor
             and gw.dtype == sw.dtype == torch.bfloat16
             and gw.shape[0] == 512
-            and gw.shape[1] in SMALLM_ROUTER_HIDDEN
-            and sw.shape == (1, gw.shape[1])
+            and hidden in SMALLM_ROUTER_HIDDEN
+            and sw.shape == (1, hidden)
             and gw.is_contiguous()
             and sw.is_contiguous()
             and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
@@ -362,14 +364,16 @@ def _smallm_router_topk_output(block, hidden_states):
         )
     if (
         not ok
-        or not smallm_router_supported(hidden_states)
+        or not smallm_router_supported(hidden_states, hidden=hidden)
         or is_in_tc_piecewise_cuda_graph()
     ):
         return None
     # The router neither masks padded rows nor applies expert dispatch ("fake" included).
     if any(v is not None for v in block.topk.routing_inputs()):
         return None
-    out = smallm_router(hidden_states, gw, sw, block._shared_expert_scale())
+    out = smallm_router(
+        hidden_states, gw, sw if shared else None, block._shared_expert_scale()
+    )
     if out is None:
         return None
     routed = out[1][:, :10]
@@ -798,7 +802,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         *,
         defer_finalize: bool = False,
     ):
-        if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
+        if _use_aiter and self.shared_expert_gate is not None and not defer_finalize:
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)

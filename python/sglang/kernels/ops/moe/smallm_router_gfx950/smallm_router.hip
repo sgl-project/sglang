@@ -1,7 +1,7 @@
 // Block b computes rows [b*R, b*R+R) of [W_gate (512 rows); w_shared (row 512)] in fp32, NW waves x CH 8-wide
-// chunks per row (hidden H = NW * 64 * 8 * CH), up to MAX_TOK tokens. The last block (two-level ticket), one wave
-// per token (waves 0..3):
-// bf16-round, top-10 (lowest id wins ties), renormalized softmax, slot 10 = shared.
+// chunks per row (hidden H = NW * 64 * 8 * CH). The last block (two-level ticket), one wave per token (waves 0..3):
+// bf16-round, top-10 (lowest id wins ties), renormalized softmax, slot 10 = shared. With a null w_shared (and no
+// block for row 512) the output is the 10 routed slots only.
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -16,7 +16,7 @@ struct __attribute__((packed)) Args {
 };
 static_assert(sizeof(Args) == 72, "kernarg ABI drift: keep in sync with Args in __init__.py");
 
-static constexpr int DIM = 4096, E = 512, TOPK = 10, SLOTS = TOPK + 1, LROW = 520, NTICKET = 16;
+static constexpr int DIM = 4096, E = 512, TOPK = 10, SLOTS = TOPK + 1, LROW = 520, MAX_TOK = 8, NTICKET = 16;
 
 __device__ __forceinline__ float bf16_round(float f) {
     uint32_t u = __float_as_uint(f);
@@ -82,7 +82,7 @@ __device__ __forceinline__ uint32_t wave_max(uint32_t v) {
     return __builtin_amdgcn_readlane(reduce_to_lane63(v, [](uint32_t a, uint32_t b) { return max(a, b); }), 63);
 }
 
-template <int R, int NW, int CH, int MAX_TOK>
+template <int R, int NW, int CH>
 __device__ __forceinline__ void router_body(const Args& a) {
     constexpr int H = NW * 64 * 8 * CH, NT = NW * 64;
     __shared__ float s_red[NW][MAX_TOK][R];
@@ -143,6 +143,7 @@ __device__ __forceinline__ void router_body(const Args& a) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 
     constexpr int TPW = MAX_TOK / 4;
+    const int slots = a.ws ? SLOTS : TOPK;
     f32x4 lv[TPW][2];
     float ls[TPW];
 #pragma unroll
@@ -193,21 +194,20 @@ __device__ __forceinline__ void router_body(const Args& a) {
         float rsum = wave_sum(act);
         rsum = rsum > 0.f ? rsum : 1.f;
         if (lane < TOPK) {
-            a.ids[m * SLOTS + lane] = (int32_t)(0xffffu - (mine & 0xffffu));
-            a.wts[m * SLOTS + lane] = act / rsum;
-        } else if (lane == TOPK) {
+            a.ids[m * slots + lane] = (int32_t)(0xffffu - (mine & 0xffffu));
+            a.wts[m * slots + lane] = act / rsum;
+        } else if (lane == TOPK && a.ws) {
             a.ids[m * SLOTS + TOPK] = E;
             a.wts[m * SLOTS + TOPK] = a.scale / (1.f + __expf(-ls[t]));
         }
     }
 }
 
-// hidden 4096 (Qwen3.5-397B-A17B): 4 waves x 2 chunks, 1..8 tokens;
-// hidden 2560 (Qwen3.8-Flash-Next): 5 waves x 1 chunk, 1..16 tokens
-extern "C" __global__ void __launch_bounds__(256) smallm_router_r1(Args a) { router_body<1, 4, 2, 8>(a); }
-extern "C" __global__ void __launch_bounds__(256) smallm_router_r2(Args a) { router_body<2, 4, 2, 8>(a); }
-extern "C" __global__ void __launch_bounds__(320) smallm_router_h2560_r1(Args a) { router_body<1, 5, 1, 16>(a); }
-extern "C" __global__ void __launch_bounds__(320) smallm_router_h2560_r2(Args a) { router_body<2, 5, 1, 16>(a); }
+// hidden 4096 (Qwen3.5-397B-A17B): 4 waves x 2 chunks; hidden 2560 (Qwen3.8-Flash-Next): 5 waves x 1 chunk
+extern "C" __global__ void __launch_bounds__(256) smallm_router_r1(Args a) { router_body<1, 4, 2>(a); }
+extern "C" __global__ void __launch_bounds__(256) smallm_router_r2(Args a) { router_body<2, 4, 2>(a); }
+extern "C" __global__ void __launch_bounds__(320) smallm_router_h2560_r1(Args a) { router_body<1, 5, 1>(a); }
+extern "C" __global__ void __launch_bounds__(320) smallm_router_h2560_r2(Args a) { router_body<2, 5, 1>(a); }
 
 // GLM-5.x (noaux_tc, one group): rows [b*R, b*R+R) of W_gate (288 rows). The last block, one wave per token:
 // bf16-round, s = sigmoid, top-8 of s + bias (fp32, lowest id wins ties), w = s / sum(s) * rsf, slot 8 = shared

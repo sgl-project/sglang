@@ -30,7 +30,8 @@ class TestSmallMRouterGfx950(CustomTestCase):
 
         arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
         if arch != "gfx950":
-            self.assertFalse(R.smallm_router_supported(self._ints(4, 2560, bound=2)))
+            x = self._ints(4, 2560, bound=2)
+            self.assertFalse(R.smallm_router_supported(x, hidden=2560))
             self.skipTest(f"hidden 2560 takes the unfused path on {arch}")
         self._check_router(2560)
 
@@ -48,10 +49,9 @@ class TestSmallMRouterGfx950(CustomTestCase):
             self._ints(512, hidden, bound=1) / 64,
             self._ints(1, hidden, bound=1) / 64,
         )
-        max_tok = R._HIDDEN[hidden][3]
-        for tok in sorted({1, 2, 3, 4, 8, max_tok}):
+        for tok in (1, 2, 3, 4, 8):
             x = self._ints(tok, hidden, bound=2)
-            self.assertTrue(R.smallm_router_supported(x))
+            self.assertTrue(R.smallm_router_supported(x, hidden=hidden))
             w, ids = R.smallm_router(x, wg, ws, 0.5)
             logits = (x.double() @ wg.double().T).bfloat16()
             ref_w, ref_ids = moe_fused_gate(logits, None, 10, scoring_func="softmax")
@@ -68,17 +68,21 @@ class TestSmallMRouterGfx950(CustomTestCase):
             )
             self.assertTrue(torch.equal(ids, ref_ids), f"tok={tok}")
             torch.testing.assert_close(w, ref_w, atol=1e-5, rtol=1e-5)
+            # a separate shared expert: the same routed slots, as [M, 10]
+            routed_w, routed_ids = R.smallm_router(x, wg)
+            self.assertTrue(torch.equal(routed_ids, ids[:, :10]), f"tok={tok}")
+            self.assertTrue(torch.equal(routed_w, w[:, :10]), f"tok={tok}")
 
         for bad in (
-            self._ints(max_tok + 1, hidden, bound=2),
+            self._ints(R.MAX_TOK + 1, hidden, bound=2),
             self._ints(41, hidden, bound=2),
             x.half(),
             x[:, :2048],
         ):
-            self.assertFalse(R.smallm_router_supported(bad))
+            self.assertFalse(R.smallm_router_supported(bad, hidden=hidden))
         gfx90a = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx90a"))
         with mock.patch.object(R, "current_arch", return_value=gfx90a):
-            self.assertFalse(R.smallm_router_supported(x))
+            self.assertFalse(R.smallm_router_supported(x, hidden=hidden))
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
@@ -107,7 +111,7 @@ class TestSmallMRouterGfx950(CustomTestCase):
         logits[7, 5:] = nan
         logits[8] = nan
         logits[9] = -inf
-        # 0 and 16 are the finite controls on each side of the 16-row cap
+        # rows 0 and 16 stay finite; all 17 rows are past the router's cap, so the reference is the unfused path
         logits[10:16] = logits[1:7].flip(1)
         # finite bf16 operands: x[m] reads gate columns m and m + 1280 with weight 2, so 2 * 2^127 overflows to
         # +Inf and +Inf - Inf gives NaN
@@ -131,13 +135,11 @@ class TestSmallMRouterGfx950(CustomTestCase):
             out = torch.zeros(ids.shape[0], 512, device="cuda")
             return out.scatter_add_(1, ids.long(), weights.float())
 
-        ws = torch.zeros(1, 2560, device="cuda", dtype=torch.bfloat16)
-        self.assertFalse(R.smallm_router_supported(x))
-        for tok in (1, 2, 16):
+        self.assertFalse(R.smallm_router_supported(x, hidden=2560))
+        for tok in (1, 2, R.MAX_TOK):
             for first in range(0, 17 - tok, tok):
                 part = slice(first, first + tok)
-                w, ids = R.smallm_router(x[part].contiguous(), wg, ws, 0.5)
-                w, ids = w[:, :10], ids[:, :10]
+                w, ids = R.smallm_router(x[part].contiguous(), wg)
                 msg = f"tok={tok} first={first}"
                 self.assertTrue(bool(((ids >= 0) & (ids < 512)).all()), msg)
                 # experts of weight 0 may differ
@@ -162,6 +164,7 @@ class TestSmallMRouterGfx950(CustomTestCase):
         pad = []
         block = SimpleNamespace(
             _smallm_router_ok=True,
+            num_fused_shared_experts=0,
             gate=SimpleNamespace(weight=wg),
             shared_expert_gate=SimpleNamespace(weight=ws),
             layer_id=0,
@@ -175,16 +178,27 @@ class TestSmallMRouterGfx950(CustomTestCase):
         )
         fake = SimpleNamespace(ep_dispatch_algorithm="fake")
         n = torch.tensor(1, dtype=torch.int32, device="cuda")
-        for tok in (1, 16, 17):
+        for tok, num_fused in (
+            (1, 0),
+            (1, 1),
+            (8, 0),
+            (8, 1),
+            (9, 0),
+            (16, 0),
+            (17, 0),
+        ):
             x = self._ints(tok, 2560, bound=2)
+            block.num_fused_shared_experts = num_fused
             for info, bound in ((None, None), (fake, None), (None, n)):
                 pad[:] = [bound]
                 with mock.patch.object(
                     topk_mod.ExpertLocationDispatchInfo, "init_new", return_value=info
                 ):
                     out = _smallm_router_topk_output(block, x)
-                fused = info is None and bound is None and tok <= R._HIDDEN[2560][3]
+                fused = info is None and bound is None and tok <= R.MAX_TOK
                 self.assertEqual(out is not None, fused, f"tok={tok} info={info}")
+                if fused:
+                    self.assertEqual(out.topk_ids.shape, (tok, 10 + num_fused))
 
     def test_glm_router(self):
         from sglang.kernels.ops.moe import smallm_router_gfx950 as R
