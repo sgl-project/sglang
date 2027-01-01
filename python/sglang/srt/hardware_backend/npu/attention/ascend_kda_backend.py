@@ -1,3 +1,4 @@
+import logging
 from copy import copy
 from dataclasses import dataclass
 from itertools import accumulate
@@ -13,12 +14,44 @@ from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_cann_recurrent_kda():
+    """Resolve CANN's AscendC recurrent_kda operator on Ascend 950 (arch35).
+
+    Kept lazy and arch35-gated so importing this module on Atlas A2/A3 never
+    imports the standalone ``cann_ops_transformer`` wheel (which registers
+    overlapping Torch schemas with the A3 sgl-kernel-npu bundle).
+    """
+    if not is_npu_arch35():
+        logger.warning(
+            "SGLANG_NPU_USE_CANN_RECURRENT_KDA requires Ascend 950 (arch35); "
+            "falling back to the Triton KDA decode kernel."
+        )
+        return None
+    try:
+        from sgl_kernel_npu.operators.attention.kda import recurrent_kda
+    except ImportError:
+        try:
+            from cann_ops_transformer.ops import recurrent_kda
+        except ImportError as exc:
+            logger.warning(
+                "SGLANG_NPU_USE_CANN_RECURRENT_KDA is set, but recurrent_kda "
+                "is unavailable (%s); falling back to the Triton KDA decode "
+                "kernel.",
+                exc,
+            )
+            return None
+    return recurrent_kda
 
 
 @dataclass
@@ -282,6 +315,8 @@ class AscendKDAAttnBackend(KDAAttnBackend):
     """
 
     supports_speculative_conv_state_snapshots: bool = False
+    _cann_recurrent_kda = None
+    _logged_cann_recurrent_fallback: bool = False
 
     def __init__(self, model_runner):
         super().__init__(model_runner)
@@ -302,6 +337,19 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel(
             use_flash_kda=envs.SGLANG_NPU_FLASH_KDA.get()
         )
+        if envs.SGLANG_NPU_USE_CANN_RECURRENT_KDA.get():
+            self._cann_recurrent_kda = _resolve_cann_recurrent_kda()
+            if self._cann_recurrent_kda is not None:
+                logger.info("Ascend KDA decode: CANN AscendC recurrent_kda enabled.")
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # Warmup and capture share one metadata object; drop any cached decode
+        # padding mask so graph capture records its own against the static
+        # query_start_loc buffer.
+        super().init_forward_metadata_in_graph(forward_batch)
+        metadata = self.forward_metadata
+        if metadata is not None:
+            metadata.ascend_kda_decode_pad_mask = None
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -382,19 +430,61 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
             k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
             v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
-            core_attn_out = self.kernel_dispatcher.decode(
+            if self._can_use_cann_recurrent_kda(
+                layer=layer,
                 q=q,
                 k=k,
                 v=v,
                 a=a,
                 b=b,
-                A_log=layer.A_log,
-                dt_bias=layer.dt_bias,
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
-                lower_bound=layer.lower_bound,
-            )
+            ):
+                core_attn_out = self._forward_decode_cann_recurrent_kda(
+                    layer=layer,
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                )
+            else:
+                if (
+                    self._cann_recurrent_kda is not None
+                    and not self._logged_cann_recurrent_fallback
+                ):
+                    self._logged_cann_recurrent_fallback = True
+                    logger.warning(
+                        "Ascend KDA decode: falling back to Triton because "
+                        "inputs did not satisfy recurrent_kda constraints "
+                        "(q=%s/%s, v=%s/%s, state=%s/%s stride=%s, "
+                        "lower_bound=%s).",
+                        tuple(q.shape),
+                        q.dtype,
+                        tuple(v.shape),
+                        v.dtype,
+                        tuple(ssm_states.shape),
+                        ssm_states.dtype,
+                        ssm_states.stride(),
+                        layer.lower_bound,
+                    )
+                core_attn_out = self.kernel_dispatcher.decode(
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    lower_bound=layer.lower_bound,
+                )
 
         self.track_mamba_state_decode(
             forward_batch,
@@ -404,6 +494,174 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             layer.layer_id,
         )
         return core_attn_out
+
+    def _can_use_cann_recurrent_kda(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: Optional[torch.Tensor],
+        query_start_loc: Optional[torch.Tensor],
+    ) -> bool:
+        """Check whether inputs satisfy aclnnRecurrentKda's runtime contract."""
+        if self._cann_recurrent_kda is None:
+            return False
+        t = q.shape[1]
+        num_k_heads = q.shape[2]
+        num_v_heads = v.shape[2]
+        if (
+            t <= 0
+            or q.shape != k.shape
+            or q.shape[-1] != 128
+            or v.shape[-1] != 128
+            or num_k_heads <= 0
+            or num_v_heads <= 0
+            or num_k_heads > 256
+            or num_v_heads > 256
+            or num_v_heads % num_k_heads != 0
+        ):
+            return False
+        if (
+            q.dtype != torch.bfloat16
+            or k.dtype != torch.bfloat16
+            or v.dtype != torch.bfloat16
+            or a.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or b.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or ssm_states.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            return False
+        if a.numel() != t * num_v_heads * 128 or b.numel() != t * num_v_heads:
+            return False
+        if (
+            ssm_states.ndim != 4
+            or ssm_states.shape[1:] != (num_v_heads, 128, 128)
+            or ssm_states.stride(-1) != 1
+            or ssm_states.stride(-2) != 128
+        ):
+            return False
+        if (
+            query_start_loc is None
+            or cache_indices is None
+            or query_start_loc.ndim != 1
+            or cache_indices.ndim != 1
+            or query_start_loc.shape[0] != t + 1
+            or cache_indices.shape[0] < t
+            or query_start_loc.dtype not in (torch.int32, torch.int64)
+            or cache_indices.dtype not in (torch.int32, torch.int64)
+        ):
+            return False
+        if (
+            layer.A_log is None
+            or layer.A_log.dtype != torch.float32
+            or layer.A_log.numel() != num_v_heads
+        ):
+            return False
+        if layer.dt_bias is not None and (
+            layer.dt_bias.dtype != torch.float32
+            or layer.dt_bias.numel() != num_v_heads * 128
+        ):
+            return False
+        if layer.lower_bound is not None and not (-5.0 <= layer.lower_bound < 0.0):
+            return False
+        return True
+
+    def _get_decode_pad_token_mask(
+        self, num_tokens: int, query_start_loc: torch.Tensor
+    ) -> torch.Tensor:
+        """Per-forward [1, T, 1, 1] bool mask for padded tail tokens.
+
+        aclnnRecurrentKda leaves output rows past ``cu_seqlens[-1]``
+        uninitialized. Building the mask once on layer 0 and reusing it across
+        all layers avoids repeating arange+ge inside every layer of an
+        NPUGraph.
+        """
+        metadata = self.forward_metadata
+        version = None if query_start_loc.is_inference() else query_start_loc._version
+        cached = getattr(metadata, "ascend_kda_decode_pad_mask", None)
+        if (
+            cached is not None
+            and cached[0] is query_start_loc
+            and cached[1] == version
+            and cached[2] == num_tokens
+        ):
+            return cached[3]
+        token_ids = torch.arange(
+            num_tokens,
+            dtype=query_start_loc.dtype,
+            device=query_start_loc.device,
+        )
+        pad_mask = (token_ids >= query_start_loc[-1]).view(1, num_tokens, 1, 1)
+        if metadata is not None:
+            metadata.ascend_kda_decode_pad_mask = (
+                query_start_loc,
+                version,
+                num_tokens,
+                pad_mask,
+            )
+        return pad_mask
+
+    def _forward_decode_cann_recurrent_kda(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run decode through CANN's AscendC recurrent KDA kernel.
+
+        Under NPUGraph padding, ``_replay_metadata`` places ``-1`` pad slots
+        only on trailing requests whose ``query_start_loc`` span is empty;
+        ``recurrent_kda`` skips empty sequences before reading
+        ``ssm_state_indices``, but leaves their output rows uninitialized.
+        We zero those tail rows afterward to match the Triton decode kernel.
+        """
+        t = q.shape[1]
+        num_v_heads = v.shape[2]
+        head_k_dim = k.shape[-1]
+        gate = a.reshape(1, t, num_v_heads, head_k_dim).contiguous()
+        beta = b.reshape(1, t, num_v_heads).contiguous()
+        a_log = layer.A_log.reshape(-1).contiguous()
+        dt_bias = (
+            layer.dt_bias.reshape(-1).contiguous()
+            if layer.dt_bias is not None
+            else None
+        )
+        out, _ = self._cann_recurrent_kda(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            ssm_states,
+            cu_seqlens=query_start_loc,
+            ssm_state_indices=cache_indices[:t],
+            A_log=a_log,
+            dt_bias=dt_bias,
+            layout="BSND",
+            scale=head_k_dim**-0.5,
+            output_final_state=False,
+            inplace_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=layer.lower_bound is not None,
+            lower_bound=layer.lower_bound,
+            state_v_first=True,
+        )
+        pad_mask = self._get_decode_pad_token_mask(t, query_start_loc)
+        out.masked_fill_(pad_mask, 0)
+        return out
 
     def forward_extend(
         self,

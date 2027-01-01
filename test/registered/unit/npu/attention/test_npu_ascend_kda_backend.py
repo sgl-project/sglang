@@ -1,5 +1,7 @@
 """Unit tests for the Ascend KDA linear attention backend and kernels."""
 
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -8,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 import sglang.srt.hf_transformers  # noqa: F401
+from sglang.srt.environ import envs
 from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -117,13 +120,104 @@ class TestInit(CustomTestCase):
         def _base_init(self, model_runner):
             self.kernel_dispatcher = dispatcher
 
-        with patch.object(KDAAttnBackend, "__init__", _base_init):
+        with (
+            patch.object(KDAAttnBackend, "__init__", _base_init),
+            envs.SGLANG_NPU_USE_CANN_RECURRENT_KDA.override(False),
+        ):
             backend = AscendKDAAttnBackend(model_runner)
 
+        self.assertFalse(envs.SGLANG_NPU_USE_CANN_RECURRENT_KDA.default)
         self.assertEqual(backend.conv_states_shape, torch.Size((2, 5, 3)))
         self.assertIsInstance(
             backend.kernel_dispatcher.extend_kernel, _AscendKDAExtendKernel
         )
+        self.assertIsNone(backend._cann_recurrent_kda)
+
+    def test_cann_recurrent_kda_opt_in_resolves_in_init(self):
+        conv = torch.zeros(2, 3, 5)
+        dispatcher = _Dispatcher()
+        model_runner: Any = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(
+                mamba_pool=SimpleNamespace(
+                    mamba_cache=SimpleNamespace(conv=[conv]),
+                )
+            )
+        )
+        fake_op = MagicMock()
+
+        def _base_init(self, model_runner):
+            self.kernel_dispatcher = dispatcher
+
+        with (
+            patch.object(KDAAttnBackend, "__init__", _base_init),
+            envs.SGLANG_NPU_USE_CANN_RECURRENT_KDA.override(True),
+            patch.object(
+                kda_mod, "_resolve_cann_recurrent_kda", return_value=fake_op
+            ) as resolve_mock,
+        ):
+            backend = AscendKDAAttnBackend(model_runner)
+
+        resolve_mock.assert_called_once()
+        self.assertIs(backend._cann_recurrent_kda, fake_op)
+
+    def test_resolve_cann_recurrent_kda_skips_import_off_arch35(self):
+        real_import = __import__
+
+        def _forbid_cann_import(name, *args, **kwargs):
+            if name.startswith("cann_ops_transformer"):
+                raise AssertionError("must not import cann_ops_transformer off arch35")
+            return real_import(name, *args, **kwargs)
+
+        with (
+            patch.object(kda_mod, "is_npu_arch35", return_value=False),
+            patch("builtins.__import__", side_effect=_forbid_cann_import),
+        ):
+            self.assertIsNone(kda_mod._resolve_cann_recurrent_kda())
+
+    def test_resolve_cann_recurrent_kda_prefers_sgl_kernel_then_cann_ops(self):
+        sgl_op = MagicMock(name="sgl_recurrent_kda")
+        cann_op = MagicMock(name="cann_recurrent_kda")
+        fake_sgl_kda = types.ModuleType("sgl_kernel_npu.operators.attention.kda")
+        fake_sgl_kda.recurrent_kda = sgl_op
+        with (
+            patch.object(kda_mod, "is_npu_arch35", return_value=True),
+            patch.dict(
+                sys.modules,
+                {"sgl_kernel_npu.operators.attention.kda": fake_sgl_kda},
+            ),
+        ):
+            self.assertIs(kda_mod._resolve_cann_recurrent_kda(), sgl_op)
+
+        empty_sgl_kda = types.ModuleType("sgl_kernel_npu.operators.attention.kda")
+        fake_cann_pkg = types.ModuleType("cann_ops_transformer")
+        fake_cann_ops = types.ModuleType("cann_ops_transformer.ops")
+        fake_cann_ops.recurrent_kda = cann_op
+        fake_cann_pkg.ops = fake_cann_ops
+        with (
+            patch.object(kda_mod, "is_npu_arch35", return_value=True),
+            patch.dict(
+                sys.modules,
+                {
+                    "sgl_kernel_npu.operators.attention.kda": empty_sgl_kda,
+                    "cann_ops_transformer": fake_cann_pkg,
+                    "cann_ops_transformer.ops": fake_cann_ops,
+                },
+            ),
+        ):
+            self.assertIs(kda_mod._resolve_cann_recurrent_kda(), cann_op)
+
+        with (
+            patch.object(kda_mod, "is_npu_arch35", return_value=True),
+            patch.dict(
+                sys.modules,
+                {
+                    "sgl_kernel_npu.operators.attention.kda": empty_sgl_kda,
+                    "cann_ops_transformer": None,
+                    "cann_ops_transformer.ops": None,
+                },
+            ),
+        ):
+            self.assertIsNone(kda_mod._resolve_cann_recurrent_kda())
 
 
 class TestGetConvWeightsT(CustomTestCase):
@@ -200,6 +294,243 @@ class TestForwardDecode(CustomTestCase):
         kwargs = dispatcher.decode.call_args.kwargs
         self.assertEqual(kwargs["q"].shape, (1, 2, 2, 4))
         self.assertEqual(kwargs["k"].shape, (1, 2, 2, 4))
+
+    def _cann_setup(
+        self,
+        *,
+        num_tokens: int = 2,
+        num_k_heads: int = 2,
+        num_v_heads: int = 2,
+        head_k_dim: int = 128,
+        head_v_dim: int = 128,
+        qkv_dtype: torch.dtype = torch.bfloat16,
+        state_dtype: torch.dtype = torch.bfloat16,
+        lower_bound: Any = -5.0,
+        dt_bias: Any = "default",
+        a_log: Any = "default",
+        transpose_state: bool = False,
+        query_start_loc: Any = None,
+        cache_indices: Any = None,
+    ):
+        q_dim = num_k_heads * head_k_dim
+        k_dim = num_k_heads * head_k_dim
+        v_dim = num_v_heads * head_v_dim
+        qkv_dim = q_dim + k_dim + v_dim
+        if dt_bias == "default":
+            dt_bias = torch.randn(num_v_heads * head_k_dim, dtype=torch.float32)
+        if a_log == "default":
+            a_log = torch.randn(1, 1, num_v_heads, 1, dtype=torch.float32)
+        layer = _make_layer(
+            conv_weights=torch.randn(qkv_dim, 4, dtype=torch.float32),
+            bias=None,
+            q_dim=q_dim,
+            k_dim=k_dim,
+            v_dim=v_dim,
+            num_q_heads=num_k_heads,
+            head_q_dim=head_k_dim,
+            num_k_heads=num_k_heads,
+            head_k_dim=head_k_dim,
+            num_v_heads=num_v_heads,
+            head_v_dim=head_v_dim,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            lower_bound=lower_bound,
+        )
+        temporal = torch.zeros(
+            4, num_v_heads, head_v_dim, head_k_dim, dtype=state_dtype
+        )
+        if transpose_state:
+            temporal = temporal.transpose(-1, -2)
+        cache = SimpleNamespace(
+            conv=[torch.zeros(4, 4, qkv_dim, dtype=qkv_dtype)],
+            temporal=temporal,
+            intermediate_ssm=None,
+            replayssm_d=None,
+            replayssm_k=None,
+            replayssm_g=None,
+        )
+        dispatcher = _Dispatcher(packed=False)
+        backend = _make_backend(dispatcher, layer_cache=cache)
+        backend.forward_metadata = _make_metadata(
+            query_start_loc=(
+                query_start_loc
+                if query_start_loc is not None
+                else torch.arange(0, num_tokens + 1, dtype=torch.int32)
+            ),
+            mamba_cache_indices=(
+                cache_indices
+                if cache_indices is not None
+                else torch.arange(num_tokens, dtype=torch.int32)
+            ),
+        )
+        qkv = torch.randn(num_tokens, qkv_dim, dtype=qkv_dtype)
+        a = torch.randn(num_tokens, num_v_heads * head_k_dim, dtype=qkv_dtype)
+        b = torch.randn(1, num_tokens, num_v_heads, dtype=qkv_dtype)
+        return backend, dispatcher, layer, cache, qkv, a, b
+
+    def test_cann_recurrent_kda_dispatches_with_expected_args(self):
+        backend, dispatcher, layer, cache, qkv, a, b = self._cann_setup(
+            num_tokens=2, num_k_heads=2, num_v_heads=4, lower_bound=-5.0
+        )
+        expected_out = torch.ones(1, 2, 4, 128, dtype=torch.bfloat16)
+        fake_op = MagicMock(return_value=(expected_out.clone(), None))
+        backend._cann_recurrent_kda = fake_op
+
+        with patch.object(kda_mod, "causal_conv1d", MagicMock(return_value=qkv)):
+            out = backend.forward_decode(
+                layer, SimpleNamespace(batch_size=2), qkv, a, b
+            )
+
+        dispatcher.decode.assert_not_called()
+        fake_op.assert_called_once()
+        args = fake_op.call_args.args
+        kwargs = fake_op.call_args.kwargs
+        self.assertEqual(args[0].shape, (1, 2, 2, 128))
+        self.assertEqual(args[1].shape, (1, 2, 2, 128))
+        self.assertEqual(args[2].shape, (1, 2, 4, 128))
+        self.assertEqual(args[3].shape, (1, 2, 4, 128))
+        self.assertTrue(args[3].is_contiguous())
+        self.assertEqual(args[4].shape, (1, 2, 4))
+        self.assertTrue(args[4].is_contiguous())
+        self.assertIs(args[5], cache.temporal)
+        self.assertEqual(kwargs["layout"], "BSND")
+        self.assertAlmostEqual(kwargs["scale"], 128**-0.5)
+        self.assertFalse(kwargs["output_final_state"])
+        self.assertTrue(kwargs["inplace_final_state"])
+        self.assertTrue(kwargs["use_qk_l2norm_in_kernel"])
+        self.assertTrue(kwargs["use_gate_in_kernel"])
+        self.assertTrue(kwargs["use_beta_sigmoid_in_kernel"])
+        self.assertTrue(kwargs["safe_gate"])
+        self.assertEqual(kwargs["lower_bound"], -5.0)
+        self.assertTrue(kwargs["state_v_first"])
+        self.assertEqual(kwargs["A_log"].shape, (4,))
+        self.assertEqual(kwargs["dt_bias"].shape, (4 * 128,))
+        torch.testing.assert_close(out, expected_out, rtol=0, atol=0)
+
+    def test_cann_recurrent_kda_supports_none_lower_bound_and_dt_bias(self):
+        backend, dispatcher, layer, _, qkv, a, b = self._cann_setup(
+            state_dtype=torch.float32, lower_bound=None, dt_bias=None
+        )
+        fake_op = MagicMock(
+            return_value=(torch.ones(1, 2, 2, 128, dtype=torch.bfloat16), None)
+        )
+        backend._cann_recurrent_kda = fake_op
+
+        with patch.object(kda_mod, "causal_conv1d", MagicMock(return_value=qkv)):
+            backend.forward_decode(layer, SimpleNamespace(batch_size=2), qkv, a, b)
+
+        dispatcher.decode.assert_not_called()
+        kwargs = fake_op.call_args.kwargs
+        self.assertFalse(kwargs["safe_gate"])
+        self.assertIsNone(kwargs["lower_bound"])
+        self.assertIsNone(kwargs["dt_bias"])
+
+    def test_cann_recurrent_kda_zeros_padded_tail_and_resets_mask_in_graph(self):
+        qsl = torch.tensor([0, 1, 2, 2], dtype=torch.int32)
+        slots = torch.tensor([1, 3, -1], dtype=torch.int32)
+        backend, _, layer, _, qkv, a, b = self._cann_setup(
+            num_tokens=3, query_start_loc=qsl, cache_indices=slots
+        )
+
+        def _fake_recurrent(*args, **kwargs):
+            # Simulate aclnnRecurrentKda leaving padding tail rows uninitialized (NaN).
+            raw = torch.full((1, 3, 2, 128), 1.5, dtype=torch.bfloat16)
+            raw[:, 2:].fill_(float("nan"))
+            return raw, None
+
+        backend._cann_recurrent_kda = MagicMock(side_effect=_fake_recurrent)
+        with patch.object(kda_mod, "causal_conv1d", MagicMock(return_value=qkv)):
+            out0 = backend.forward_decode(
+                layer, SimpleNamespace(batch_size=3), qkv, a, b
+            )
+            cached_first = backend.forward_metadata.ascend_kda_decode_pad_mask[3]
+            out1 = backend.forward_decode(
+                layer, SimpleNamespace(batch_size=3), qkv, a, b
+            )
+            cached_second = backend.forward_metadata.ascend_kda_decode_pad_mask[3]
+
+        self.assertIs(cached_first, cached_second)
+        for out in (out0, out1):
+            self.assertTrue(out.isfinite().all().item())
+            torch.testing.assert_close(
+                out[:, :2], torch.full((1, 2, 2, 128), 1.5, dtype=torch.bfloat16)
+            )
+            torch.testing.assert_close(
+                out[:, 2:], torch.zeros((1, 1, 2, 128), dtype=torch.bfloat16)
+            )
+
+        # In-place query_start_loc update invalidates the cached pad mask.
+        qsl.copy_(torch.tensor([0, 1, 1, 1], dtype=torch.int32))
+        with patch.object(kda_mod, "causal_conv1d", MagicMock(return_value=qkv)):
+            out2 = backend.forward_decode(
+                layer, SimpleNamespace(batch_size=3), qkv, a, b
+            )
+        self.assertIsNot(
+            backend.forward_metadata.ascend_kda_decode_pad_mask[3], cached_first
+        )
+        torch.testing.assert_close(
+            out2[:, 1:], torch.zeros((1, 2, 2, 128), dtype=torch.bfloat16)
+        )
+
+        # Replacing query_start_loc with a different tensor object also invalidates
+        # without triggering multi-element tensor boolean comparison.
+        backend.forward_metadata.query_start_loc = torch.tensor(
+            [0, 1, 2, 3], dtype=torch.int32
+        )
+        with patch.object(kda_mod, "causal_conv1d", MagicMock(return_value=qkv)):
+            out3 = backend.forward_decode(
+                layer, SimpleNamespace(batch_size=3), qkv, a, b
+            )
+        torch.testing.assert_close(
+            out3[:, :2], torch.full((1, 2, 2, 128), 1.5, dtype=torch.bfloat16)
+        )
+        self.assertTrue(out3[:, 2:].isnan().all().item())
+
+        with patch.object(KDAAttnBackend, "init_forward_metadata_in_graph"):
+            backend.init_forward_metadata_in_graph(SimpleNamespace())
+        self.assertIsNone(backend.forward_metadata.ascend_kda_decode_pad_mask)
+
+    def test_cann_recurrent_kda_falls_back_on_unsupported_inputs(self):
+        cases = (
+            ("fp16_qkv", dict(qkv_dtype=torch.float16)),
+            ("fp16_state", dict(state_dtype=torch.float16)),
+            ("transposed_state", dict(transpose_state=True)),
+            ("lower_bound_below_min", dict(lower_bound=-5.5)),
+            ("lower_bound_zero", dict(lower_bound=0.0)),
+            ("unsupported_head_v_dim", dict(head_v_dim=256)),
+            ("missing_a_log", dict(a_log=None)),
+            (
+                "non_fp32_dt_bias",
+                dict(dt_bias=torch.randn(2 * 128, dtype=torch.bfloat16)),
+            ),
+            (
+                "multi_token_qsl",
+                dict(
+                    num_tokens=2,
+                    query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+                ),
+            ),
+            (
+                "short_cache_indices",
+                dict(
+                    num_tokens=2,
+                    cache_indices=torch.tensor([0], dtype=torch.int32),
+                ),
+            ),
+        )
+        for name, overrides in cases:
+            with self.subTest(case=name):
+                backend, dispatcher, layer, _, qkv, a, b = self._cann_setup(**overrides)
+                fake_op = MagicMock()
+                backend._cann_recurrent_kda = fake_op
+                with patch.object(
+                    kda_mod, "causal_conv1d", MagicMock(return_value=qkv)
+                ):
+                    backend.forward_decode(
+                        layer, SimpleNamespace(batch_size=qkv.shape[0]), qkv, a, b
+                    )
+                fake_op.assert_not_called()
+                dispatcher.decode.assert_called_once()
 
 
 class TestForwardExtend(CustomTestCase):
