@@ -65,6 +65,30 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 
 The block-diffusion implementation requires FDFO and disables prefix caching and chunked prefill. It does not support quantized loading, LoRA, pipeline/context parallelism, attention data parallelism, penalties, constrained decoding (including strict thinking), streaming sessions, logprob, prompt readout (`token_indices_to_pool` and `multi_item_delimiter_indices`), or hidden-state requests. LinearSpec is not implemented.
 
+## FLUNG
+
+You can serve [black-forest-labs/flung-8b](https://huggingface.co/black-forest-labs/flung-8b), a text flow model, on one NVIDIA CUDA GPU with the `FlungSDE` sampler:
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path black-forest-labs/flung-8b \
+  --dllm-algorithm FlungSDE \
+  --max-running-requests 32
+```
+
+FLUNG writes a reply in 128-token blocks. Each block starts from Gaussian noise in embedding space and is denoised over a linear noise grid, conditioned on its previous clean estimate, until its argmax has not changed for `stable_stop` steps or after `steps` steps. A committed block is then encoded as context; the prompt is encoded on the same 128-token grid, bidirectionally inside a block and causally between blocks. The reply ends after the block that holds `<|im_end|>`.
+
+A request's `temperature` and `top_p` shape the clean estimate; chat requests default to the checkpoint's 0.3 and 0.9, and temperature 0 puts the estimate on the argmax token. Its `seed` sets the noise; a request without one gets fresh noise. `steps` (default 64) and `stable_stop` (default 4, 0 turns early stopping off) are server settings, in a YAML file passed with `--dllm-algorithm-config`:
+
+```yaml
+steps: 64
+stable_stop: 4
+```
+
+Do not send `"chat_template_kwargs": {"enable_thinking": false}`: the chat template then adds an empty think block, which FLUNG prompts never hold.
+
+`FlungSDE` runs BF16 weights on one GPU with the Triton attention backend, and disables prefix caching and chunked prefill. Denoising forwards replay decode CUDA graphs for batches of up to `--max-running-requests` requests; `--disable-decode-cuda-graph` runs them eagerly. Prompt and context passes always run eagerly. It does not support quantized loading, LoRA, tensor, pipeline or context parallelism, speculative decoding, penalties, `top_k`, `min_p`, logit bias, constrained decoding or logprobs. The checkpoint is licensed CC BY-NC 4.0.
+
 ## Example Configuration File
 
 Depending on the algorithm selected, the configuration parameters vary.
@@ -187,6 +211,11 @@ Below the supported models are summarized in a table.
       <td><strong>Nemotron Labs Diffusion</strong></td>
       <td><code>nvidia/Nemotron-Labs-Diffusion-8B</code></td>
       <td>Autoregressive generation or block diffusion with <code>NemotronFastDiffuser</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>FLUNG</strong></td>
+      <td><code>black-forest-labs/flung-8b</code></td>
+      <td>8B text flow model that denoises 128-token blocks in embedding space, served with the <code>FlungSDE</code> sampler.</td>
     </tr>
   </tbody>
 </table>

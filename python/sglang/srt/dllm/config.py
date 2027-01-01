@@ -58,6 +58,7 @@ class DllmConfig:
                 "mask_id": -1,
                 "algorithm": "Gemma4Renoise",
             },
+            "FlungModel": {"block_size": 128, "mask_id": -1, "algorithm": "FlungSDE"},
         }
 
         architectures = getattr(model_config.hf_config, "architectures", None) or []
