@@ -4,6 +4,7 @@ peer that is not pipelined, on plain-MLA models (MLATokenToKVPool)."""
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.runtime_context import get_parallel
@@ -33,6 +34,7 @@ class _StubKVManager:
     rather than a reimplementation of it."""
 
     _mla_kv_entry_span_with_pp = CommonKVManager._mla_kv_entry_span_with_pp
+    _mla_slice_ptrs_for_pp = CommonKVManager._mla_slice_ptrs_for_pp
     get_mla_kv_ptrs_with_pp = CommonKVManager.get_mla_kv_ptrs_with_pp
 
     def __init__(
@@ -211,6 +213,48 @@ class TestPointerAndIndexViewsAgree(CustomTestCase):
                         self.assertEqual(indices, expected)
                         covered += indices
                 self.assertEqual(sorted(covered), list(range(n_dst)))
+
+
+class TestCompressedGroupedSlices(CustomTestCase):
+    """Split main/index-payload/index-scale groups must retain mixed C128 rows."""
+
+    def _slice(self, ratios, start, end, dst_count, *, src_count, state_type=None):
+        manager = _StubKVManager(
+            pp_size=2, prefill_start_layer=start, n_src=dst_count // 3
+        )
+        manager.kv_args.prefill_end_layer = end
+        manager.kv_args.mla_compression_ratios = ratios
+        src = list(range(100, 100 + src_count))
+        dst = list(range(dst_count))
+        _, selected = manager._mla_slice_ptrs_for_pp(src, dst, ratios, state_type)
+        return selected
+
+    def test_split_mixed_layout_selects_all_local_groups(self):
+        self.assertEqual(
+            self._slice([4, 4, 128, 4, 128, 4], 2, 6, 14, src_count=8),
+            [2, 3, 6, 7, 10, 11, 12, 13],
+        )
+
+    def test_existing_c4_only_layouts_keep_their_group_order(self):
+        for dst_count, expected in ((8, [1, 2, 5, 6]), (12, [1, 2, 5, 6, 9, 10])):
+            with self.subTest(dst_count=dst_count):
+                self.assertEqual(
+                    self._slice([4, 4, 4, 4], 1, 3, dst_count, src_count=dst_count),
+                    expected,
+                )
+
+    def test_special_state_layouts_keep_their_existing_slicing(self):
+        ratios = [4, 4, 128, 4, 128, 4]
+        for state_type, expected in (
+            (StateType.DSV4_REQUEST_STATE, [0, 1]),
+            (StateType.SWA_RING, [2, 3, 4, 5]),
+            (StateType.SWA, [4, 5, 8, 9]),
+        ):
+            with self.subTest(state_type=state_type):
+                self.assertEqual(
+                    self._slice(ratios, 2, 6, 10, src_count=4, state_type=state_type),
+                    expected,
+                )
 
 
 if __name__ == "__main__":
