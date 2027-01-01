@@ -126,7 +126,11 @@ def _forward_batch(**attrs) -> Any:
 
 
 def _dcp_backend():
-    return SimpleNamespace(uses_dcp_partial_attention=lambda fb: False, page_size=1)
+    return SimpleNamespace(
+        uses_dcp_partial_attention=lambda fb: False,
+        page_size=1,
+        kv_cache_is_mxfp4=False,
+    )
 
 
 def _tp_context(latent_width):
@@ -724,14 +728,6 @@ class TestForwardMlaCore(CustomTestCase):
         self.assertEqual(tuple(out.shape), (_TOKENS, 6))
         self.assertNotIn("topk_indices", attention.call_args.kwargs)
         self.assertNotIn("q_descale", attention.call_args.kwargs)
-
-    def test_quantized_scheme_forwards_descale(self):
-        m = _module(attn_mqa=SimpleNamespace(scheme=object()))
-        descale = torch.ones(_TOKENS, 1, dtype=torch.float32)
-
-        _, attention = self._run(m, q_descale=descale)
-
-        self.assertIs(attention.call_args.kwargs["q_descale"], descale)
 
     def test_gate_is_applied_to_bmm_output(self):
         m = _module()

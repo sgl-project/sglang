@@ -28,10 +28,10 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     SpatialParallelConv2d,
     SpatialParallelZeroPad2d,
     causal_conv3d_cat_pad,
-    chunk_height_for_parallel_decode,
     disable_spatial_parallel_decode,
     gather_and_trim_height,
-    gather_height_for_global_op,
+    gather_variable_height,
+    spatial_parallel_decode_disabled,
     split_for_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (
@@ -438,35 +438,75 @@ class QwenImageAttentionBlock(nn.Module):
         self.to_qkv = nn.Conv2d(dim, dim * 3, 1)
         self.proj = nn.Conv2d(dim, dim, 1)
 
-    def forward(self, x):
-        if self.spatial_parallel:
-            x = gather_height_for_global_op(x).contiguous()
+    def forward(self, x, rows: tuple[int, int] | None = None):
+        spatial_parallel = (
+            self.spatial_parallel
+            and rows is None
+            and not spatial_parallel_decode_disabled()
+            and get_decode_parallel_world_size() > 1
+        )
+        if spatial_parallel:
+            x, heights = gather_variable_height(x)
+            x = x.contiguous()
+            rank = get_decode_parallel_rank()
+            rows = (sum(heights[:rank]), heights[rank])
+
         identity = x
         batch_size, channels, time, height, width = x.size()
+        if rows is not None:
+            first, out_height = rows
+            if out_height == 0:
+                mem_fmt = (
+                    torch.channels_last_3d
+                    if identity.stride(1) == 1
+                    else torch.contiguous_format
+                )
+                return identity[..., first:first, :].contiguous(memory_format=mem_fmt)
+        else:
+            first, out_height = 0, height
 
         x = x.permute(0, 2, 1, 3, 4).reshape(batch_size * time, channels, height, width)
         x = self.norm(x)
 
-        # compute query, key, value
-        qkv = self.to_qkv(x)
-        qkv = qkv.reshape(batch_size * time, 1, channels * 3, -1)
-        qkv = qkv.permute(0, 1, 3, 2).contiguous()
-        q, k, v = qkv.chunk(3, dim=-1)
-
-        # apply attention
-        x = F.scaled_dot_product_attention(q, k, v)
+        # compute query, key, value (global K/V; only local-height rows for Q)
+        if rows is not None:
+            identity = identity[..., first : first + out_height, :]
+            qkv = self.to_qkv(x)
+            del x
+            q = (
+                qkv[:, :channels, first : first + out_height, :]
+                .reshape(batch_size * time, 1, channels, -1)
+                .permute(0, 1, 3, 2)
+                .contiguous()
+            )
+            kv = (
+                qkv[:, channels:, :, :]
+                .reshape(batch_size * time, 1, channels * 2, -1)
+                .permute(0, 1, 3, 2)
+                .contiguous()
+            )
+            del qkv
+            k, v = kv.chunk(2, dim=-1)
+            x = F.scaled_dot_product_attention(q, k, v)
+            del q, kv, k, v
+        else:
+            qkv = self.to_qkv(x)
+            qkv = qkv.reshape(batch_size * time, 1, channels * 3, -1)
+            qkv = qkv.permute(0, 1, 3, 2).contiguous()
+            q, k, v = qkv.chunk(3, dim=-1)
+            x = F.scaled_dot_product_attention(q, k, v)
 
         x = (
             x.squeeze(1)
             .permute(0, 2, 1)
-            .reshape(batch_size * time, channels, height, width)
+            .reshape(batch_size * time, channels, out_height, width)
         )
 
         # output projection
         x = self.proj(x)
 
         # Reshape back: [(b*t), c, h, w] -> [b, c, t, h, w]
-        x = x.view(batch_size, time, channels, height, width)
+        x = x.view(batch_size, time, channels, out_height, width)
         x = x.permute(0, 2, 1, 3, 4)
 
         gate = getattr(self, "_sgl_gate", None)
@@ -479,8 +519,13 @@ class QwenImageAttentionBlock(nn.Module):
             x = identity + x
         else:
             x = x + identity
-        if self.spatial_parallel:
-            x = chunk_height_for_parallel_decode(x)
+        if spatial_parallel:
+            mem_fmt = (
+                torch.channels_last_3d
+                if identity.stride(1) == 1
+                else torch.contiguous_format
+            )
+            x = x.contiguous(memory_format=mem_fmt)
         return x
 
 
@@ -1283,13 +1328,17 @@ class AutoencoderKLQwenImage(ParallelTiledVAE):
             for i in range(0, height, tile_latent_stride_height):
                 row = []
                 for j in range(0, width, tile_latent_stride_width):
+                    tile = z[..., i: i + tile_latent_min_height, j: j + tile_latent_min_width]
+                    if num_frames == 1:
+                        row.append(self.decoder(self.post_quant_conv(tile)))
+                        continue
+
                     self.clear_cache()
                     time = []
                     for k in range(num_frames):
                         self._conv_idx = [0]
-                        tile = z[:, :, k: k + 1, i: i + tile_latent_min_height, j: j + tile_latent_min_width]
-                        tile = self.post_quant_conv(tile)
-                        decoded = self.decoder(tile, feat_cache=self._feat_map, feat_idx=self._conv_idx)
+                        frame = self.post_quant_conv(tile[:, :, k: k + 1])
+                        decoded = self.decoder(frame, feat_cache=self._feat_map, feat_idx=self._conv_idx)
                         time.append(decoded)
                     row.append(torch.cat(time, dim=2))
                 rows.append(row)

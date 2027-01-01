@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.distributed.device_communicators.vocab_exchange import (
+    distributed_argmax,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
@@ -64,7 +67,7 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 
 if TYPE_CHECKING:
-    from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+    from sglang.srt.speculative.eagle_draft_extend import DraftExtendHost
 
 
 def resolve_draft_extend_seq_len_fill_value(
@@ -94,10 +97,12 @@ class EagleDraftExtendInputBuffers(ForwardInputBuffers):
     num_correct_drafts: torch.Tensor
     num_accept_tokens: torch.Tensor
     select_index: torch.Tensor
-    next_token_logits_buffer: torch.Tensor
+    next_token_logits_buffer: Optional[torch.Tensor]
     global_num_tokens_gpu: Optional[torch.Tensor]
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
     dsa_seed_topk_capture: Optional[torch.Tensor] = None
+    # int64 [max_bs, 1]: the in-graph greedy top-1 of a vocab_shard_draft runner.
+    vocab_shard_topk_index: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -124,10 +129,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     _runtime_optimization: bool = False
     kv_reuse_guard = None
     _pd_reuse_needs_full_replay: bool = False
+    vocab_shard_draft: bool = False
 
     def __init__(
         self,
-        eagle_worker: EagleDraftWorker,
+        eagle_worker: DraftExtendHost,
         *,
         draft_extend_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
@@ -135,6 +141,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # Parse args
         self.eagle_worker = eagle_worker
         self.model_runner = model_runner = eagle_worker.draft_runner
+        self.vocab_shard_draft = eagle_worker.vocab_shard_draft
         # An unchanged top-k-1 batch reads these rows before this runner's next
         # replay, so the generic relay lease need not copy them out.
         self.keep_hidden_in_place = spec_relay_bypass_enabled()
@@ -170,7 +177,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.deepep_adapter = DeepEPCudaGraphRunnerAdapter()
 
         self.capture_forward_mode = self.forward_mode
-        self.capture_hidden_mode = CaptureHiddenMode.LAST
+        self.capture_hidden_mode = (
+            CaptureHiddenMode.NULL
+            if eagle_worker.speculative_algorithm.is_standalone()
+            else CaptureHiddenMode.LAST
+        )
 
         self.capture_bs, _ = get_batch_sizes_to_capture(model_runner)
 
@@ -219,9 +230,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if _hidden_size is not None
                 else None
             )
-            self.seq_len_fill_value = resolve_draft_extend_seq_len_fill_value(
-                self.draft_extend_attn_backend, self.captured_req_width
-            )
             seq_lens = torch.full(
                 (self.max_bs,), self.seq_len_fill_value, dtype=torch.int64
             )
@@ -258,7 +266,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 global_num_tokens_gpu = None
                 global_num_tokens_for_logprob_gpu = None
 
-            hot_token_id = getattr(self.eagle_worker, "hot_token_id", None)
+            hot_token_id = self.eagle_worker.hot_token_id
             if hasattr(
                 self.model_runner.model_config.hf_config, "draft_vocab_size"
             ):  # llama_eagle
@@ -274,10 +282,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             else:
                 vocab_size = self.model_runner.model_config.vocab_size
 
+            # The vocab shard logits never leave the graph.
             next_token_logits_buffer = (
-                self.model_runner.graph_shared_output.get_logits_buffer(
+                None
+                if self.vocab_shard_draft
+                else self.model_runner.graph_shared_output.get_logits_buffer(
                     vocab_size, rows=self.max_bs
                 )
+            )
+            vocab_shard_topk_index = (
+                torch.zeros((self.max_bs, 1), dtype=torch.int64)
+                if self.vocab_shard_draft
+                else None
             )
 
         seq_lens_cpu = torch.full(
@@ -317,6 +333,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             global_num_tokens_gpu=global_num_tokens_gpu,
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             dsa_seed_topk_capture=dsa_seed_topk_capture,
+            vocab_shard_topk_index=vocab_shard_topk_index,
         )
         # The values depend on captured_req_width, while adaptive speculative
         # decoding owns multiple runners whose select_index buffers all have
@@ -336,13 +353,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     else ""
                 ),
             )
-        self.specialized_batches = self.draft_runtime.bind_extend_graphs(self)
-        self.attention_graph_variants = self.draft_runtime.graph_variants(
-            model_runner.model,
-            "draft_extend",
-            batch_sizes=self.specialized_batches,
+        self.attention_graph_variants, self.attention_variant_sizes = (
+            self.draft_runtime.graph_variants(
+                model_runner.model,
+                "draft_extend",
+                batch_sizes=self.draft_runtime.bind_extend_graphs(self),
+                attn_backend=self.attn_backend,
+            )
         )
-        self.attention_variant_sizes = self.specialized_batches
 
         self.in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
         self._runtime_optimization = (
@@ -448,8 +466,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         return is_bs_supported
 
     def captures_top1(self) -> bool:
-        """Whether the captured draft extend also runs what the worker's eager path
-        runs after the forward: the stock top-1 proposal and the DSA seed gather."""
+        """Whether replay may return the graph-owned proposal and DSA seed rows.
+
+        A sharded head still computes its top-1 in the graph when the worker
+        must copy the result out of the runner's buffer after replay.
+        """
         from sglang.srt.speculative.eagle_megakernel import STOCK_EAGLE_DRAFT_RUNTIME
 
         return (
@@ -472,16 +493,31 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         )
 
     def _capture_top1(
-        self, out: LogitsProcessorOutput, *, bs: int, num_tokens: int
-    ) -> DraftExtendLogitsOutput:
-        """The captured forward's output plus the rows the worker's eager path would
-        compute from it after replay."""
-        topk_p, topk_index = draft_top1_proposal(
-            out.next_token_logits, in_cuda_graph=True
-        )
+        self,
+        out: LogitsProcessorOutput,
+        *,
+        bs: int,
+        num_tokens: int,
+        return_rows: bool,
+    ) -> LogitsProcessorOutput:
+        """Compute the proposal once, returning graph-owned rows only when safe."""
+        logits = out.next_token_logits
+        if self.vocab_shard_draft:
+            # The shard logits never leave the graph; keep this rank's request rows.
+            topk_index = distributed_argmax(logits, out.next_token_logits_layout)
+            if not return_rows:
+                # The worker clones these indices after replay, before reuse.
+                self.buffers.vocab_shard_topk_index[:bs].copy_(topk_index)
+                return LogitsProcessorOutput(
+                    next_token_logits=None, hidden_states=out.hidden_states
+                )
+            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+            logits = None
+        else:
+            topk_p, topk_index = draft_top1_proposal(logits, in_cuda_graph=True)
         seed_capture = self.buffers.dsa_seed_topk_capture
         return DraftExtendLogitsOutput(
-            next_token_logits=out.next_token_logits,
+            next_token_logits=logits,
             hidden_states=out.hidden_states,
             topk_p=topk_p,
             topk_index=topk_index,
@@ -494,6 +530,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 )
             ),
         )
+
+    def _record_in_graph_metadata_prep_done(self):
+        if (
+            self._runtime_optimization
+            and self.draft_extend_attn_backend.shared_read_ends(self.forward_mode)
+            is SharedReadEnds.IN_REPLAY
+            and not self._pd_reuse_needs_full_replay
+        ):
+            super()._record_in_graph_metadata_prep_done()
 
     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
         """The model runner's capture tail hooks, after the draft-extend forward of a
@@ -530,7 +575,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         num_correct_drafts = buffers.num_correct_drafts[:bs]
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
-        next_token_logits_buffer = buffers.next_token_logits_buffer[:bs]
+        next_token_logits_buffer = (
+            None
+            if buffers.next_token_logits_buffer is None
+            else buffers.next_token_logits_buffer[:bs]
+        )
 
         # The worker samples only the last accepted row from each request.
         # Keep the full tree width for the draft forward, but run the lm_head
@@ -599,7 +648,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             global_dp_buffer_len=global_dp_buffer_len,
             spec_algorithm=self.model_runner.spec_algorithm,
             spec_info=spec_info,
-            capture_hidden_mode=CaptureHiddenMode.LAST,
+            capture_hidden_mode=self.capture_hidden_mode,
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 
@@ -623,19 +672,14 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
-            if captures_top1:
-                return self._capture_top1(ret, bs=bs, num_tokens=num_tokens)
+            if captures_top1 or self.vocab_shard_draft:
+                return self._capture_top1(
+                    ret, bs=bs, num_tokens=num_tokens, return_rows=captures_top1
+                )
             return ret
 
         def run_once():
-            self.draft_extend_attn_backend.init_forward_metadata_in_graph(forward_batch)
-            if (
-                self._runtime_optimization
-                and self.draft_extend_attn_backend.shared_read_ends(self.forward_mode)
-                is SharedReadEnds.IN_REPLAY
-                and not self._pd_reuse_needs_full_replay
-            ):
-                self._record_in_graph_metadata_prep_done()
+            self._prepare_capture_forward(self.draft_extend_attn_backend, forward_batch)
 
             # Clean intermediate result cache for DP attention
             forward_batch.dp_local_start_pos = forward_batch.dp_local_num_tokens = None
@@ -699,6 +743,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             max_batch_size = (
                 max_num_tokens // self.captured_req_width
                 if self.model_runner.spec_algorithm.is_eagle()
+                or self.model_runner.spec_algorithm.is_standalone()
                 else max_num_tokens
             )
             bs = self._pad_to_bucket(int(max_batch_size), self.capture_bs)
@@ -706,6 +751,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             bs = self._pad_to_bucket(raw_bs, self.capture_bs)
 
         if bs * self.captured_req_width != num_tokens:
+            buffers.input_ids[num_tokens : bs * self.captured_req_width].zero_()
             buffers.seq_lens.fill_(self.seq_len_fill_value)
             buffers.out_cache_loc.zero_()
             buffers.positions.zero_()
@@ -862,7 +908,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             )
 
         ret = DraftExtendLogitsOutput(
-            # None when the megakernel's draft_extend kept the logits
+            # None when the megakernel draft_extend or the vocab shards kept the logits
             next_token_logits=(
                 None
                 if out.next_token_logits is None
@@ -871,7 +917,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.
             hidden_states=(
-                out.hidden_states[:raw_bs]
+                None
+                if out.hidden_states is None
+                else out.hidden_states[:raw_bs]
                 if self.keep_hidden_in_place
                 else out.hidden_states[:raw_bs].clone()
             ),

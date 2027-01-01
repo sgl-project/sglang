@@ -106,7 +106,7 @@ class TestPDDecodeMMFeatures(CustomTestCase):
                 asyncio.run(send())
                 recv = io_struct.sock_recv(self._rx)
                 for it in recv.batch if second else (recv,):
-                    it.unwrap_pickle_fields()
+                    it.decode_ipc_fields()
         return recv, self._a.call_count
 
     def _output(self, pixel=0):

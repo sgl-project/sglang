@@ -131,6 +131,19 @@ impl Runtime {
         self.core.crash_dump_snapshot()
     }
 
+    /// Block until a request dump is due, or until the runtime shuts down and
+    /// none is left to write (`None`).
+    pub(crate) fn wait_request_dump(&self) -> Option<crate::api_server::core::RequestDump> {
+        let waiting = self.core.waiting_request_dumps()?;
+        if let Ok(dump) = waiting.try_recv() {
+            return Some(dump);
+        }
+        flume::Selector::new()
+            .recv(waiting, |dump| dump.ok())
+            .recv(&self.shutdown_rx, |_| None)
+            .wait()
+    }
+
     /// Build the family context from `spec` and spawn `workers`
     /// `mm-worker-{i}` threads into the shutdown join set — late, once Python
     /// has built the mm spec (`Server.start_mm_workers`).
@@ -522,6 +535,28 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         ),
         None => None,
     };
+    let tls_listener = match (cfg.rust_server_args.tls_addr, &cfg.server_args.tls) {
+        (Some(addr), Some(tls)) => {
+            let extractor = cfg
+                .client_identity_extractor
+                .clone()
+                .unwrap_or_else(|| Arc::new(api_server::http::tls::UriSanIdentities));
+            let config = api_server::http::tls::server_config(
+                tls,
+                cfg.server_args.http2.is_some(),
+                extractor,
+            )?;
+            let listener = bind_tcp_listener(addr)
+                .map_err(|e| format!("binding TLS listener on {addr} failed: {e}"))?;
+            Some((listener, config))
+        }
+        (None, None) => None,
+        (addr, _) => {
+            return Err(format!(
+                "the TLS listener address ({addr:?}) and server_args.tls disagree"
+            ));
+        }
+    };
 
     // --- Detokenizer shards (pinned, CPU bound) ---
     {
@@ -644,7 +679,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             metadata: crate::api_server::handlers::CoreMetadata::from(cfg.server_args.as_ref())
                 .with_server_info_state_keys(cfg.server_info_state_keys.clone()),
             metrics,
-            request_log: crate::api_server::core::RequestLog::from_server_args(&cfg.server_args)?,
+            request_log: Some(
+                crate::api_server::core::RequestLogControl::from_server_args(&cfg.server_args)?,
+            ),
             generate_validator: cfg.generate_validator.clone(),
             abort_hook: cfg.abort_hook.clone(),
         },
@@ -690,7 +727,13 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 cfg.server_args.clone(),
                 hicache_manager.clone(),
             );
-            (listener, service)
+            let node_peer_ranks = listener.local_addr().ok().and_then(|addr| {
+                api_server::grpc::health::node_peer_ranks(
+                    &cfg.server_args.deployment_info,
+                    addr.port(),
+                )
+            });
+            (listener, service, node_peer_ranks)
         });
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
@@ -701,6 +744,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
+                        tls_listener,
                         core.clone(),
                         cfg.server_args.clone(),
                         cfg.rust_server_args.metrics_listener,
@@ -713,7 +757,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         hicache_manager,
                         tokenizer.clone(),
                     );
-                    if let Some((listener, service)) = grpc_server {
+                    if let Some((listener, service, node_peer_ranks)) = grpc_server {
                         let kv_event_relay = cfg
                             .server_args
                             .deployment_info
@@ -727,6 +771,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                             api_server::grpc::app::serve(
                                 listener,
                                 service,
+                                node_peer_ranks,
                                 kv_event_relay,
                                 core,
                                 shutdown_rx
@@ -759,7 +804,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 if core_for_close.is_draining() {
                     // The scheduler stops at once rather than at its next idle
                     // wake-up, and the launching process learns the drain ended.
-                    let _ = waker.send(());
+                    waker.wake();
                     if let Some(name) = drain_notify.get() {
                         notify_drained(name);
                     }
@@ -798,6 +843,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::buffers::BufferStore;
     use crate::message::config::{RuntimeConfig, RustServerServerArgs, ServerArgs};
     use crate::message::response::{BatchHeader, frame_decode_batch_cols};
     use sglang_api_types::api::v1 as proto;
@@ -831,6 +877,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         }
     }
 
@@ -1428,6 +1475,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1581,6 +1629,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1765,6 +1814,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -2490,6 +2540,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),
@@ -2678,6 +2729,63 @@ mod tests {
         rt.request_shutdown();
         assert!(std::net::TcpStream::connect(http_addr).is_err());
         assert!(std::net::TcpStream::connect(grpc_addr).is_err());
+    }
+
+    /// The other gRPC tests send token ids; text goes through the tokenizer pool first.
+    #[test]
+    fn grpc_text_is_tokenized_by_the_worker_pool() {
+        let dir = std::env::temp_dir().join(format!("runtime-grpc-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tokenizer.json");
+        let tokenizer = serde_json::json!({
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "hi": 1, "there": 2}},
+        });
+        std::fs::write(&file, tokenizer.to_string()).unwrap();
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        cfg.server_args = Arc::new(ServerArgs {
+            skip_tokenizer_init: false,
+            tokenizer_path: file.to_str().unwrap().into(),
+            tokenizer_worker_num: 4,
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime with four tokenizer workers");
+        std::fs::remove_dir_all(&dir).unwrap();
+        take_startup_freeze_gc(&rt);
+
+        let client_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _stream = client_runtime.block_on(async {
+            let request = proto::GenerateRequest {
+                text: Some(proto::StringOrList {
+                    value: Some(proto::string_or_list::Value::One("there hi".into())),
+                }),
+                input_ids: None,
+                ..grpc_ids_request(&[], "text")
+            };
+            let mut client = connect_grpc(grpc_addr).await;
+            client.generate(request).await.expect("Generate RPC")
+        });
+
+        assert!(
+            rt.to_scheduler_rx.wait(std::time::Duration::from_secs(5)),
+            "gRPC text did not reach the scheduler ring"
+        );
+        let requests = rt.to_scheduler_rx.drain(1);
+        let input = requests[0]
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "input_ids")
+            .expect("input token buffer");
+        let BufferStore::Inline(ids) = &input.store else {
+            panic!("expected inline ids, got {input:?}");
+        };
+        assert_eq!(ids.as_bytes(), bytemuck::cast_slice::<i64, u8>(&[2, 1]));
+        rt.request_shutdown();
     }
 
     /// An HTTP attach reaches the scheduler ring; after a successful reply,
@@ -2901,6 +3009,7 @@ mod tests {
             vec![crate::message::config::RustServerEndpoint {
                 dp_rank: 0,
                 endpoint: format!("http://{http_addr}"),
+                tls_endpoint: None,
                 peer_token: Some("own-token".into()),
             }];
         let cfg = RuntimeConfig {

@@ -19,6 +19,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import t5_postprocess_text
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -173,6 +174,8 @@ class MOVA360PConfig(MOVAPipelineConfig):
     """Configuration for MOVA 360P (text+image -> video+audio) pipelines."""
 
     max_area: int = 352 * 640
+    # Avoid the cost of overlapping Wan VAE tiles on Ascend at 360p.
+    vae_tiling: bool = field(default_factory=lambda: not current_platform.is_npu())
 
 
 @dataclass
