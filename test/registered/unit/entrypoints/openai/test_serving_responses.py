@@ -725,6 +725,65 @@ class InputMessageConstructionTestCase(CustomTestCase):
             eq((res.message.content, seen_ids[-1][-len(tail) :]), ("ok", tail))
 
 
+class OllamaStreamingDeltaTestCase(CustomTestCase):
+    def test_incremental_streaming_output_is_not_sliced_as_cumulative(self):
+        """Ollama streaming must emit incremental chunk text verbatim and only
+        the new suffix of cumulative chunk text."""
+        from sglang.srt.entrypoints.ollama import serving as osrv
+
+        def chunk(text, finish=None):
+            return {"text": text, "meta_info": {"finish_reason": finish}}
+
+        deltas = [
+            chunk("Hello"),
+            chunk(" world"),
+            chunk("!"),
+            chunk("", {"type": "stop"}),
+        ]
+        cumulative = [
+            chunk("Hello"),
+            chunk("Hello world"),
+            chunk("Hello world!"),
+            chunk("Hello world!", {"type": "stop"}),
+        ]
+
+        async def collect(method, chunks):
+            async def _gen(_req, _raw):
+                for item in chunks:
+                    yield item
+
+            serving = osrv.OllamaServing(SimpleNamespace(generate_request=_gen))
+            response = await method(serving, None, None, "m")
+            return [
+                meteorjson.loads(line)
+                for line in await collect_stream_events(response.body_iterator)
+            ]
+
+        handlers = (
+            (
+                osrv.OllamaServing._stream_chat_response,
+                lambda part: part["message"]["content"],
+            ),
+            (
+                osrv.OllamaServing._stream_generate_response,
+                lambda part: part["response"],
+            ),
+        )
+        make_serving()
+        for method, text_of in handlers:
+            with self.subTest(method=method.__name__, chunks="cumulative"):
+                parts = asyncio.run(collect(method, cumulative))
+                self.assertEqual("".join(map(text_of, parts)), "Hello world!")
+
+        enter_override(
+            self, get_context().override_server_args(incremental_streaming_output=True)
+        )
+        for method, text_of in handlers:
+            with self.subTest(method=method.__name__, chunks="incremental"):
+                parts = asyncio.run(collect(method, deltas))
+                self.assertEqual("".join(map(text_of, parts)), "Hello world!")
+
+
 class Hy4DFlyResponsesSamplingTestCase(CustomTestCase):
     def test_hy4_dfly_sampling_defaults_and_explicit_policy(self):
         serving = make_serving()
