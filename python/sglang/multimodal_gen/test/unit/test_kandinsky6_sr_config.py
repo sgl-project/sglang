@@ -23,6 +23,9 @@ from sglang.multimodal_gen.configs.sample.kandinsky6 import (
 from sglang.multimodal_gen.configs.sample.kandinsky6_sr import (
     Kandinsky6SRSamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.kandinsky6_sr_resolution import (
+    resolve_target_hw,
+)
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 
@@ -174,11 +177,18 @@ def test_sampling_params_validate_the_sr_knobs():
         {"sr_tile_min_overlap": 1.0},
         {"sr_target_resize_mode": "crop"},
         {"sr_target_resolution": "big"},
+        {"sr_target_resolution": "0x720"},
+        {"sr_target_resolution": 1280},
     ):
         with pytest.raises(ValueError):
             Kandinsky6SRSamplingParams(video_path="clip.mp4", **bad)
     for good in ("hd", "fullhd", "2k", "1280x720", "none"):
         Kandinsky6SRSamplingParams(video_path="clip.mp4", sr_target_resolution=good)
+
+
+def test_tiny_sr_target_bucket_stays_positive():
+    """A valid positive WxH must not round down to a zero-sized resize target."""
+    assert resolve_target_hw("1x1", (1080, 1920), "fit") == (1, 1)
 
 
 def test_sr_flags_reach_the_sampling_params_through_the_generate_cli():
