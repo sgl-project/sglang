@@ -1688,6 +1688,9 @@ class _Attention(nn.Module):
             and not torch.compiler.is_compiling()
             and request_allows("lossless")
             and torch.cuda.get_device_capability(q.device) in ((12, 0), (12, 1))
+            and torch.backends.cudnn.is_available()
+            and (torch.backends.cudnn.version() or 0)
+            >= (91400 if k.size(1) == 1 else 90000)
         ):
             # Bypasses global enable_cudnn_sdp(False) and preserves BSHD strides.
             out_bh, lse, *_ = torch._scaled_dot_product_cudnn_attention(
