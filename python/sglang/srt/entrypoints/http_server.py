@@ -193,6 +193,7 @@ from sglang.srt.managers.io_struct import (
     SlowDownReqInput,
     UnloadLoRAAdapterReqInput,
     UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromColocatedParamBytesReqInput,
     UpdateWeightsFromDistributedReqInput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
@@ -1484,8 +1485,8 @@ async def remote_instance_transfer_engine_info(rank: int = None, role: str = "ta
 
 @app.get("/rank_info")
 async def rank_info(rank: int = None, role: str = "target"):
-    """Get what the `role` runner (target or a draft) of one rank published: its parallelism config and, when its
-    weights are registered with a transfer engine, their locations and the transport info to reach them."""
+    """Get what the `role` runner (target or a draft) of one rank published: its parallelism config, its weight
+    locations, and, when its weights are registered with a transfer engine, the transport info to reach them."""
     if rank is None or rank < 0:
         return ORJSONResponse(
             {"error": {"message": "Missing or invalid rank parameter"}},
@@ -1628,6 +1629,24 @@ async def plugin_weight_update(
         return ORJSONResponse(content, status_code=200)
     else:
         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
+
+
+@app.post("/update_weights_from_colocated_param_bytes")
+async def update_weights_from_colocated_param_bytes(
+    obj: Annotated[UpdateWeightsFromColocatedParamBytesReqInput, Body()],
+    request: Request,
+):
+    """Pull param bytes from the colocated trainer processes inside an open weight-update session."""
+    (
+        success,
+        message,
+    ) = await _global_state.tokenizer_manager.update_weights_from_colocated_param_bytes(
+        obj, request
+    )
+    return ORJSONResponse(
+        {"success": success, "message": message},
+        status_code=HTTPStatus.OK if success else HTTPStatus.BAD_REQUEST,
+    )
 
 
 @app.post("/update_weights_from_distributed")
