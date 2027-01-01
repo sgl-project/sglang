@@ -897,22 +897,6 @@ class LoRAManager:
                     shared_outer = is_shared
         return bool(shared_outer)
 
-    @staticmethod
-    def _untrained_indexer_targets(config: LoRAConfig, targets: set) -> set:
-        """DSA indexer modules that an all-linear adapter has no weights for.
-
-        The indexer runs its head-gate projection under torch.compile, which
-        can't trace a LoRA-wrapped layer, so wrapping it with no weights to
-        apply only breaks serving.
-        """
-        indexer_targets = targets & DSA_INDEXER_LORA_NAMES
-        if not indexer_targets:
-            return set()
-        names = config.local_weight_names()
-        if names is None or any(".indexer." in name for name in names):
-            return set()
-        return indexer_targets
-
     def init_lora_shapes(
         self,
         max_lora_rank: Optional[int] = None,
@@ -920,7 +904,8 @@ class LoRAManager:
     ):
         """Infer LoRA target modules and max_lora_rank from loaded adapters if not provided."""
 
-        if target_modules and target_modules == {"all"}:
+        using_all = target_modules == {"all"}
+        if using_all:
             self.target_modules = auto_detect_lora_target_modules(self.base_model)
             self.target_modules.update(EMBEDDING_NAMES)
             logger.info(
@@ -949,9 +934,6 @@ class LoRAManager:
                         # LoRA-compatible linear modules.
                         adapter_target_modules = auto_detect_lora_target_modules(
                             self.base_model
-                        )
-                        adapter_target_modules -= self._untrained_indexer_targets(
-                            config, adapter_target_modules
                         )
                         logger.info(
                             "LoRA adapter '%s' uses target_modules='%s'. "
@@ -983,6 +965,10 @@ class LoRAManager:
             )
 
             if target_modules is not None:
+                if using_all:
+                    self.target_modules.update(
+                        adapter_target_modules & DSA_INDEXER_LORA_NAMES
+                    )
                 # When `--lora-target-modules` is provided, validate adapter target modules is a subset of the specified target modules.
                 if not adapter_target_modules.issubset(self.target_modules):
                     unsupported_modules = adapter_target_modules - self.target_modules
@@ -991,7 +977,7 @@ class LoRAManager:
                         f"LoRA adapter '{lora_name}' contains target modules {sorted(unsupported_modules)} "
                         f"that are not included in the specified --lora-target-modules {sorted(self.target_modules)}. "
                         f"Please update --lora-target-modules to include all required modules: "
-                        f"{sorted(self.target_modules | adapter_target_modules)}, or use 'all' to enable all supported modules."
+                        f"{sorted(self.target_modules | adapter_target_modules)}."
                     )
             else:
                 # Otherwise, infer target_modules from adapter configs.
