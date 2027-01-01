@@ -529,10 +529,10 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         parent_value[child_tag] = child_value
 
-    def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> dict:
+    def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> Any:
         if self._schema_has_type(
             parameters_schema, ("array",)
-        ) and self._body_starts_with_item(body):
+        ) and self._body_is_empty_or_starts_with_item(body):
             root: Any = []
         else:
             root = {}
@@ -611,9 +611,9 @@ class MinimaxM3Detector(BaseFormatDetector):
             frame["value"] = {"item": value[0] if len(value) == 1 else value}
             frame["inferred_list"] = False
 
-    def _body_starts_with_item(self, body: str) -> bool:
+    def _body_is_empty_or_starts_with_item(self, body: str) -> bool:
         for chunk in body.split(MINIMAX_NS_TOKEN):
             chunk = chunk.strip()
             if chunk:
                 return chunk.startswith("<item>")
-        return False
+        return True
