@@ -981,7 +981,18 @@ def triton_scaled_mm(
         elif next_power_of_2_M <= 128:
             tile_shape = (64, 128, 128)
         else:
-            tile_shape = (128, 128, 128)
+            # Keep BLOCK_SIZE_K=128 on 16B-aligned large-K column-major weights;
+            # use 64 otherwise to avoid 8-warp row-major or unaligned spills.
+            col_major_aligned = (
+                K > 64
+                and N % 16 == 0
+                and (K * input.element_size()) % 16 == 0
+                and input.stride(1) == 1
+                and weight.stride(0) == 1
+                and (input.stride(0) * input.element_size()) % 16 == 0
+                and (weight.stride(1) * weight.element_size()) % 16 == 0
+            )
+            tile_shape = (128, 128, 128 if col_major_aligned else 64)
             if num_warps is None:
                 # A 128x128 fp32/int32 accumulator needs 128 regs/thread at
                 # triton's default 4 warps and spills (#60314); 8 warps halves it.
