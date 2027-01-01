@@ -41,6 +41,53 @@ def _plan(*, src, dst, page_size, dcp_size, dcp_rank, **kwargs):
 
 
 class TestDcpCollapsedDraftPlan(CustomTestCase):
+    def test_windowed_collapsed_draft_writes_each_owned_row_once(self):
+        # One source page was already sent. The 6 + 6 + 1 token windows
+        # start on ranks 2, 0, 2, and only rank 2 owns the final token.
+        page_size, dcp_size, row_bytes = 2, 4, 8
+        offset, count = 1, 13
+        src_pages = np.array([5, 2, 6, 1, 7, 3, 4])
+        dst_pages = [3, 1]
+        src = np.arange(8 * page_size * row_bytes, dtype=np.uint8).reshape(
+            -1, row_bytes
+        )
+        windows = dcp_pack_windows(offset, count, page_size=page_size, max_tokens=6)
+        self.assertEqual([n for _, _, n in windows], [6, 6, 1])
+
+        # Build the reference in logical token order, independently of both
+        # the target plan and the window boundaries. Unwritten rows stay 0xff.
+        span = page_size * dcp_size
+        logical = np.full((len(dst_pages) * span, row_bytes), 0xFF, dtype=np.uint8)
+        start = offset * page_size
+        payload = src.reshape(-1, page_size, row_bytes)[src_pages]
+        logical[start : start + count] = payload.reshape(-1, row_bytes)[:count]
+        for rank in range(dcp_size):
+            with self.subTest(rank=rank):
+                expected = np.full((4 * page_size, row_bytes), 0xFF, dtype=np.uint8)
+                expected_pages = expected.reshape(-1, page_size, row_bytes)
+                expected_pages[dst_pages] = logical[rank::dcp_size].reshape(
+                    -1, page_size, row_bytes
+                )
+                actual = np.full_like(expected, 0xFF)
+                writes = np.zeros(len(actual), dtype=np.int32)
+                for pages, page_offset, tokens in windows:
+                    plan = _plan(
+                        src=src_pages[pages],
+                        dst=dst_pages,
+                        page_size=page_size,
+                        dcp_size=dcp_size,
+                        dcp_rank=rank,
+                        src_page_offset=page_offset,
+                        decode_prefix_len=span,
+                        num_kv_tokens=tokens,
+                        draft_rows_collapsed=True,
+                    )
+                    dst = plan.draft_dst_token_indices
+                    actual[dst] = src[plan.draft_src_token_indices]
+                    np.add.at(writes, dst, 1)
+                np.testing.assert_array_equal(actual, expected)
+                np.testing.assert_array_equal(writes, expected[:, 0] != 0xFF)
+
     def test_collapsed_draft_takes_the_target_rows(self):
         plan = _plan(
             src=[5, 2, 11, 4],
@@ -55,6 +102,47 @@ class TestDcpCollapsedDraftPlan(CustomTestCase):
         self.assertEqual(plan.target_dst_token_indices.tolist(), [14, 15])
         self.assertEqual(plan.draft_src_token_indices.tolist(), [4, 8])
         self.assertEqual(plan.draft_dst_token_indices.tolist(), [14, 15])
+
+    def test_draft_only_transfer_is_not_empty(self):
+        # Single-token tail window: absolute token 8 + 7 * 2 = 22 belongs to rank 2.
+        # Non-owner ranks still send replicated draft rows and must not be empty().
+        common = dict(
+            src=[4],
+            dst=[3, 1],
+            page_size=2,
+            dcp_size=4,
+            src_page_offset=7,
+            decode_prefix_len=8,
+        )
+        cases = [
+            # (dcp_rank, collapsed, num_tokens, target_rows, draft_rows, is_empty)
+            (0, False, 1, 0, 1, False),
+            (0, True, 1, 0, 0, True),
+            (2, True, 1, 1, 1, False),
+            (0, False, 0, 0, 0, True),
+        ]
+        for (
+            dcp_rank,
+            collapsed,
+            num_tokens,
+            target_rows,
+            draft_rows,
+            is_empty,
+        ) in cases:
+            with self.subTest(
+                dcp_rank=dcp_rank,
+                draft_rows_collapsed=collapsed,
+                num_kv_tokens=num_tokens,
+            ):
+                plan = _plan(
+                    dcp_rank=dcp_rank,
+                    num_kv_tokens=num_tokens,
+                    draft_rows_collapsed=collapsed,
+                    **common,
+                )
+                self.assertEqual(plan.target_src_token_indices.size, target_rows)
+                self.assertEqual(plan.draft_src_token_indices.size, draft_rows)
+                self.assertIs(plan.empty(), is_empty)
 
 
 class TestDcpPackWindows(CustomTestCase):
