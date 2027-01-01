@@ -30,7 +30,7 @@ session = ForwardSession(engine)
 preview = session.check(files)
 if not preview.success:
     raise RuntimeError(preview.message)
-update = session.apply(files)
+update = session.apply(files, capability_epoch=preview.capabilities["capability_epoch"])
 if not update.success:
     raise RuntimeError(update.message)
 try:

@@ -396,6 +396,16 @@ def bind_process(role: ProcessRole, rank: int = 0) -> None:
     state.role, state.rank = role, rank
 
 
+def bind_revision(base_digest: str, capability_epoch: str) -> None:
+    """Bind the loaded source snapshot once, before sealing startup observation."""
+    state = _current()
+    with state.lock:
+        if state.sealed or state.base_digest or state.capability_epoch:
+            raise RuntimeError("Monitor revision already bound")
+        state.base_digest = base_digest
+        state.capability_epoch = capability_epoch
+
+
 def enter_serving() -> None:
     """Transition HTTP or Detokenizer from BOOT to SERVE before warmup requests."""
     state = _STATE

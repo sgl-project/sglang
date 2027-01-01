@@ -6,6 +6,7 @@ import hashlib
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Literal
 
@@ -61,6 +62,12 @@ class ForwardUpdater:
                 if file.is_file() and file.resolve().is_relative_to(root):
                     self.baseline[path] = file.read_text(encoding="utf-8")
 
+        self.base_digest = hashlib.sha256(
+            msgspec.json.Encoder(order="sorted").encode(self.baseline)
+        ).hexdigest()
+        self.capability_epoch = uuid.uuid4().hex
+        monitor.bind_revision(self.base_digest, self.capability_epoch)
+
     def _preflight(self):
         from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -89,6 +96,12 @@ class ForwardUpdater:
             return self._undo()
         if self.active:
             raise ValueError("Undo the active trial before starting another")
+        if edit.capability_epoch and edit.capability_epoch != self.capability_epoch:
+            return LiveUpdateReply(
+                success=False,
+                error_code="stale_capability",
+                message="Engine epoch changed",
+            )
         changes = []
         for path, text in sorted(edit.files.items()):
             validate_rel_path(path)
@@ -105,14 +118,20 @@ class ForwardUpdater:
             expected_processes=[(ProcessRole.RANK, 0, os.getpid(), 0)],
             kernels=(TritonKernelAdapter(),),
             backend_certified=True,
-            capability_epoch=edit.capability_epoch or None,
+            base_digest=self.base_digest,
+            capability_epoch=self.capability_epoch,
         )
         if not preview.live_eligible:
             return LiveUpdateReply(
                 success=False, plan=preview, message=", ".join(preview.refused)
             )
         if edit.operation == "check":
-            return LiveUpdateReply(success=True, plan=preview)
+            return LiveUpdateReply(
+                success=True,
+                plan=preview,
+                tree_digest=self.base_digest,
+                capabilities={"capability_epoch": self.capability_epoch},
+            )
         if not edit.tx_id:
             raise ValueError("Missing transaction ID")
         return self._apply(edit, preview)
