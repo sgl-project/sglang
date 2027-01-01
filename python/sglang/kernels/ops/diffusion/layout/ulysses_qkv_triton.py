@@ -9,7 +9,7 @@ from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 _MAX_INT32 = 2**31 - 1
 
 # Devices with a Triton backend for this kernel. "cuda" also covers ROCm.
-_SUPPORTED_DEVICE_TYPES = ("cuda", "xpu")
+_SUPPORTED_DEVICE_TYPES = ("cuda", "xpu", "npu")
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -66,42 +66,18 @@ def _pack_qkv_destination_major_kernel(
 
 
 @replay_launches
-def pack_qkv_destination_major(
+def _pack_qkv_destination_major_triton(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     world_size: int,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Pack matching ``[rows, global_heads, head_size]`` Q/K/V tensors."""
-    if q.dim() != 3 or q.shape != k.shape or q.shape != v.shape:
-        raise ValueError("q, k, and v must have the same 3D shape")
-    if not all(t.device.type in _SUPPORTED_DEVICE_TYPES for t in (q, k, v)):
-        raise ValueError(
-            f"q, k, and v must be on one of {_SUPPORTED_DEVICE_TYPES}, "
-            f"got {q.device.type}"
-        )
-    if not (q.device == k.device == v.device and q.dtype == k.dtype == v.dtype):
-        raise ValueError("q, k, and v must have the same device and dtype")
-    if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
-        raise ValueError("q, k, and v must be contiguous in head_size")
-    if world_size < 1 or q.shape[1] % world_size != 0:
-        raise ValueError("world_size must be positive and divide global_heads")
-
+    """Pack matching ``[rows, global_heads, head_size]`` Q/K/V tensors on CUDA/XPU."""
     rows, global_heads, head_size = q.shape
     local_heads = global_heads // world_size
     expected_shape = (world_size, rows, local_heads, 3 * head_size)
     if out is not None:
-        if not (
-            out.shape == expected_shape
-            and out.is_contiguous()
-            and out.dtype == q.dtype
-            and out.device == q.device
-        ):
-            raise ValueError(
-                "out must be a contiguous tensor with the expected shape, "
-                "device, and dtype"
-            )
         output = out
     else:
         output = torch.empty(
@@ -144,6 +120,71 @@ def pack_qkv_destination_major(
             num_warps=8,
         )
     return output
+
+
+def pack_qkv_destination_major(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    world_size: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pack matching ``[rows, global_heads, head_size]`` Q/K/V tensors."""
+    if q.dim() != 3 or q.shape != k.shape or q.shape != v.shape:
+        raise ValueError("q, k, and v must have the same 3D shape")
+    if not all(t.device.type in _SUPPORTED_DEVICE_TYPES for t in (q, k, v)):
+        raise ValueError(
+            f"q, k, and v must be on one of {_SUPPORTED_DEVICE_TYPES}, "
+            f"got {q.device.type}"
+        )
+    if not (q.device == k.device == v.device and q.dtype == k.dtype == v.dtype):
+        raise ValueError("q, k, and v must have the same device and dtype")
+    if q.stride(-1) != 1 or k.stride(-1) != 1 or v.stride(-1) != 1:
+        raise ValueError("q, k, and v must be contiguous in head_size")
+    if world_size < 1 or q.shape[1] % world_size != 0:
+        raise ValueError("world_size must be positive and divide global_heads")
+
+    rows, global_heads, head_size = q.shape
+    local_heads = global_heads // world_size
+    expected_shape = (world_size, rows, local_heads, 3 * head_size)
+    if out is not None and not (
+        out.shape == expected_shape
+        and out.is_contiguous()
+        and out.dtype == q.dtype
+        and out.device == q.device
+    ):
+        raise ValueError(
+            "out must be a contiguous tensor with the expected shape, device, and dtype"
+        )
+
+    if q.device.type == "npu":
+        from sglang.kernels.ops.diffusion.layout.ulysses_qkv_npu_triton import (
+            can_use_pack_qkv_destination_major_npu,
+            pack_qkv_destination_major_npu,
+        )
+
+        if out is not None:
+            output = out
+        else:
+            dev_idx = (
+                q.device.index
+                if q.device.index is not None
+                else torch.npu.current_device()
+            )
+            with torch.npu.device(dev_idx):
+                output = torch.empty(expected_shape, dtype=q.dtype, device=q.device)
+        if rows == 0 or global_heads == 0:
+            return output
+        if can_use_pack_qkv_destination_major_npu(q, k, v, world_size, out=output):
+            return pack_qkv_destination_major_npu(q, k, v, world_size, out=output)
+        for index, tensor in enumerate((q, k, v)):
+            head_shards = tensor.reshape(
+                rows, world_size, local_heads, head_size
+            ).permute(1, 0, 2, 3)
+            output[..., index * head_size : (index + 1) * head_size].copy_(head_shards)
+        return output
+
+    return _pack_qkv_destination_major_triton(q, k, v, world_size, out=out)
 
 
 __all__ = ["pack_qkv_destination_major"]

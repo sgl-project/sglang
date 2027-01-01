@@ -57,9 +57,15 @@ def uncached_a2a_staging():
         _UNCACHED_STAGING -= 1
 
 
-# Accelerators whose device module exposes is_current_stream_capturing() and can
-# run the packed-QKV relayout kernel. "cuda" also covers ROCm, where is_cuda is True.
-_A2A_DEVICE_TYPES = ("cuda", "xpu")
+# Accelerators whose device module can run the packed-QKV relayout kernel and
+# cache all-to-all staging buffers. "cuda" also covers ROCm, where is_cuda is True.
+_A2A_DEVICE_TYPES = ("cuda", "xpu", "npu")
+
+
+def _is_stream_capturing(device: torch.device) -> bool:
+    device_module = torch.get_device_module(device)
+    fn = getattr(device_module, "is_current_stream_capturing", None)
+    return bool(fn()) if fn is not None else False
 
 
 def drop_a2a_staging_buffers() -> None:
@@ -96,7 +102,7 @@ def _a2a_staging_buffer(
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
         or device.type not in _A2A_DEVICE_TYPES
-        or torch.get_device_module(device).is_current_stream_capturing()
+        or _is_stream_capturing(device)
     ):
         return torch.empty(shape, dtype=dtype, device=device)
     device_index = device.index
@@ -530,10 +536,7 @@ def group_agrees(
     agreed = store.get(cache_key)
     if agreed is not None:
         return agreed
-    if (
-        device.type in _A2A_DEVICE_TYPES
-        and torch.get_device_module(device).is_current_stream_capturing()
-    ):
+    if device.type in _A2A_DEVICE_TYPES and _is_stream_capturing(device):
         return False
     vote = torch.tensor(
         [int(local_ok and settled), int(settled)], dtype=torch.int32, device=device
@@ -708,8 +711,11 @@ def _packed_qkv_row_view_is_free(x: torch.Tensor) -> bool:
 def _can_use_packed_qkv_a2a_4d(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, world_size: int
 ) -> bool:
+    # Keep 4D NPU Ulysses on 3x contiguous HCCL all_to_all_single (measured faster
+    # than 1x packed strided-QKV on Ascend 950PR/910B4); NPU still uses the fused
+    # packer on 3D packed exchanges and reuses _a2a_staging_buffer on all collectives.
     return (
-        (current_platform.is_cpu() or q.device.type in _A2A_DEVICE_TYPES)
+        (current_platform.is_cpu() or q.device.type in ("cuda", "xpu"))
         and q.ndim == 4
         and q.shape == k.shape == v.shape
         and q.dtype == k.dtype == v.dtype

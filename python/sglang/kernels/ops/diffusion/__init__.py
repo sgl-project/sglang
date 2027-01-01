@@ -321,6 +321,8 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
+    "can_use_pack_qkv_destination_major_npu": "layout.ulysses_qkv_npu_triton",
+    "pack_qkv_destination_major_npu": "layout.ulysses_qkv_npu_triton",
     "Magi2EP8Exchange": "layout.magi2_ep8_triton",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
@@ -752,6 +754,12 @@ _register(
     "pack_qkv_destination_major_cpu",
     KernelBackend.AOT,
     _CPU,
+    op="pack_qkv_destination_major",
+)
+_register(
+    "pack_qkv_destination_major_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
     op="pack_qkv_destination_major",
 )
 _register("copy_head_groups", KernelBackend.TRITON)
