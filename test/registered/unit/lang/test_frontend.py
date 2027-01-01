@@ -20,6 +20,13 @@ import sglang as sgl
 from sglang.lang.backend import openai as openai_backend
 from sglang.lang.backend.anthropic import Anthropic
 from sglang.lang.backend.runtime_endpoint import Runtime, RuntimeEndpoint
+from sglang.lang.choices import (
+    ChoicesDecision,
+    ChoicesSamplingMethod,
+    greedy_token_selection,
+    token_length_normalized,
+    unconditional_likelihood_normalized,
+)
 from sglang.lang.interpreter import StreamExecutor
 from sglang.lang.ir import SglSamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -290,6 +297,246 @@ class TestAnthropicBackendSystemMessage(CustomTestCase):
         self.assertEqual("".join(text for text, _ in pieces), "hi")
         self.assertEqual(self.calls[0]["system"], "be brief")
         self.assertEqual(executor.messages()[0], self.SYSTEM)
+
+
+class _CapturingChoicesMethod(ChoicesSamplingMethod):
+    def __init__(self, requires_unconditional_logprobs=False):
+        self._requires_unconditional_logprobs = requires_unconditional_logprobs
+        self.kwargs = None
+
+    @property
+    def requires_unconditional_logprobs(self):
+        return self._requires_unconditional_logprobs
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        return ChoicesDecision(decision=kwargs["choices"][0], meta_info=kwargs)
+
+
+class _FakeSelectEndpoint(RuntimeEndpoint):
+    def __init__(
+        self,
+        tokenizations,
+        conditional_logprobs,
+        unconditional_logprobs=None,
+        token_texts=None,
+    ):
+        self.tokenizations = tokenizations
+        self.conditional_logprobs = conditional_logprobs
+        self.unconditional_logprobs = unconditional_logprobs or {}
+        self.token_texts = token_texts or {}
+        self.requests = []
+
+    def _response_for_ids(self, token_ids, logprob_start_len, logprobs):
+        if not isinstance(logprob_start_len, int) or logprob_start_len < 0:
+            entries = []
+        else:
+            entries = [
+                [
+                    None if pos == logprob_start_len else logprobs.get(token_id, -1.0),
+                    token_id,
+                    self.token_texts.get(token_id, f"<{token_id}>"),
+                ]
+                for pos, token_id in enumerate(token_ids)
+                if pos >= logprob_start_len
+            ]
+        return {
+            "meta_info": {
+                "input_token_logprobs": entries,
+                "output_token_logprobs": [],
+            }
+        }
+
+    def _generate_http_request(self, s, data):
+        self.requests.append(data)
+        if isinstance(data.get("text"), str):
+            return {
+                "meta_info": {
+                    "prompt_tokens": len(self.tokenizations[data["text"]]),
+                }
+            }
+        if "input_ids" in data:
+            return [
+                self._response_for_ids(
+                    token_ids,
+                    data.get("logprob_start_len"),
+                    self.unconditional_logprobs,
+                )
+                for token_ids in data["input_ids"]
+            ]
+        return [
+            self._response_for_ids(
+                self.tokenizations[text],
+                data.get("logprob_start_len"),
+                self.conditional_logprobs,
+            )
+            for text in data["text"]
+        ]
+
+
+class TestRuntimeEndpointSelect(CustomTestCase):
+    def test_select_scores_only_choice_tokens(self):
+        prompt = "Here is red red"
+        prompt_ids = [10, 11, 12, 12]
+        choices = [" yes", " no idea"]
+        endpoint = _FakeSelectEndpoint(
+            tokenizations={
+                prompt: prompt_ids,
+                prompt + choices[0]: prompt_ids + [20, 21],
+                prompt + choices[1]: prompt_ids + [30, 31],
+            },
+            conditional_logprobs={12: -6.0, 20: -1.0, 21: -0.05, 30: -2.0, 31: -0.05},
+            token_texts={12: " red"},
+        )
+        executor = SimpleNamespace(text_=prompt, images_=[])
+
+        decision = endpoint.select(
+            executor,
+            choices=choices,
+            temperature=0,
+            choices_method=token_length_normalized,
+        )
+
+        self.assertEqual(decision.decision, choices[0])
+        self.assertEqual(
+            decision.meta_info["normalized_prompt_logprobs"],
+            [-0.525, -1.025],
+        )
+        self.assertEqual(
+            [
+                [entry[1] for entry in entries]
+                for entries in decision.meta_info["input_token_logprobs"]
+            ],
+            [[20, 21], [30, 31]],
+        )
+        self.assertEqual(
+            endpoint.requests[1]["text"],
+            [prompt] + [prompt + choice for choice in choices],
+        )
+
+    def test_select_unconditional_logprobs_use_choice_ids(self):
+        prompt = "Q:"
+        prompt_ids = [1, 2]
+        choices = [" yes", " no idea"]
+        endpoint = _FakeSelectEndpoint(
+            tokenizations={
+                prompt: prompt_ids,
+                prompt + choices[0]: prompt_ids + [10, 11],
+                prompt + choices[1]: prompt_ids + [20, 21, 22],
+            },
+            conditional_logprobs={
+                10: -1.0,
+                11: -1.0,
+                20: -2.0,
+                21: -0.05,
+                22: -0.05,
+            },
+            unconditional_logprobs={
+                10: -0.5,
+                11: -1.5,
+                20: -1.0,
+                21: -0.05,
+                22: -0.4,
+            },
+        )
+        executor = SimpleNamespace(text_=prompt, images_=[])
+
+        decision = endpoint.select(
+            executor,
+            choices=choices,
+            temperature=0,
+            choices_method=unconditional_likelihood_normalized,
+        )
+
+        self.assertEqual(decision.decision, choices[0])
+        self.assertAlmostEqual(
+            decision.meta_info["normalized_unconditional_prompt_logprobs"][0],
+            -0.25,
+        )
+        self.assertAlmostEqual(
+            decision.meta_info["normalized_unconditional_prompt_logprobs"][1],
+            -0.55,
+        )
+        self.assertEqual(endpoint.requests[2]["input_ids"], [[10, 11], [20, 21, 22]])
+        self.assertEqual(endpoint.requests[2]["logprob_start_len"], 0)
+
+    def test_select_widens_window_for_token_healing(self):
+        prompt = "prefix"
+        prompt_ids = [1, 2, 3, 4]
+        choices = ["?", "ing"]
+        endpoint = _FakeSelectEndpoint(
+            tokenizations={
+                prompt: prompt_ids,
+                prompt + choices[0]: [1, 2, 3, 41],
+                prompt + choices[1]: [1, 2, 52, 53],
+            },
+            conditional_logprobs={41: -0.4, 52: -0.2, 53: -0.1},
+        )
+        method = _CapturingChoicesMethod()
+        executor = SimpleNamespace(text_=prompt, images_=[])
+
+        endpoint.select(
+            executor,
+            choices=choices,
+            temperature=0,
+            choices_method=method,
+        )
+
+        self.assertEqual(
+            [request["logprob_start_len"] for request in endpoint.requests[1:]],
+            [2, 0],
+        )
+        self.assertEqual(
+            [
+                [entry[1] for entry in entries]
+                for entries in method.kwargs["input_token_logprobs"]
+            ],
+            [[41], [52, 53]],
+        )
+        self.assertEqual(
+            [
+                entry[0]
+                for entries in method.kwargs["input_token_logprobs"]
+                for entry in entries
+            ],
+            [-0.4, -0.2, -0.1],
+        )
+
+    def test_select_handles_empty_choice_and_zero_logprob(self):
+        prompt = "Q"
+        prompt_ids = [1]
+        choices = ["", " x", " y"]
+        endpoint = _FakeSelectEndpoint(
+            tokenizations={
+                prompt: prompt_ids,
+                prompt + choices[0]: prompt_ids,
+                prompt + choices[1]: prompt_ids + [10],
+                prompt + choices[2]: prompt_ids + [20],
+            },
+            conditional_logprobs={10: 0.0, 20: -1.0},
+        )
+        executor = SimpleNamespace(text_=prompt, images_=[])
+
+        decision = endpoint.select(
+            executor,
+            choices=choices,
+            temperature=0,
+            choices_method=token_length_normalized,
+        )
+
+        self.assertEqual(decision.decision, choices[1])
+        self.assertEqual(
+            decision.meta_info["normalized_prompt_logprobs"],
+            [float("-inf"), 0.0, -1.0],
+        )
+        self.assertEqual(decision.meta_info["input_token_logprobs"][0], [])
+        greedy_decision = greedy_token_selection(
+            choices=choices,
+            normalized_prompt_logprobs=decision.meta_info["normalized_prompt_logprobs"],
+            input_token_logprobs=decision.meta_info["input_token_logprobs"],
+            output_token_logprobs=decision.meta_info["output_token_logprobs"],
+        )
+        self.assertEqual(greedy_decision.decision, choices[1])
 
 
 if __name__ == "__main__":
