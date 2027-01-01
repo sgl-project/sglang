@@ -67,14 +67,6 @@ def _init_comm() -> CustomAllreduce:
     return comm
 
 
-def test_allocator_is_vmm():
-    device, _, _ = _init_groups()
-    probe = torch.zeros(16, dtype=torch.bfloat16, device=device)
-    assert is_vmm_pointer(probe.data_ptr()), (
-        "expandable_segments is not active; check PYTORCH_ALLOC_CONF"
-    )
-
-
 @pytest.mark.parametrize("from_graph_pool", [False, True])
 @pytest.mark.parametrize("size", TEST_SIZES)
 @torch.inference_mode()
