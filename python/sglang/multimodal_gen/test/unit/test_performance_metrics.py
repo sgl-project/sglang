@@ -1634,6 +1634,7 @@ class _StubLayerwiseHintManager:
         self.layers_attr_str = layers_attr_str
         self._tensors = layer_tensors
         self.num_layers = len(layer_tensors)
+        self.prefetch_size = 1
         self.resident_layers = resident_layers
         self.residency_policy = "leading"
         self.pin_budget = HostPinBudget(available_bytes=0, reserve_bytes=0)

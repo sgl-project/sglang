@@ -460,6 +460,28 @@ def _consensus_candidates(
                 target_pinned_host_bytes=max(
                     candidate.target_pinned_host_bytes for candidate in rank_candidates
                 ),
+                overlappable_streamed_bytes=min(
+                    candidate.overlappable_streamed_bytes
+                    for candidate in rank_candidates
+                ),
+                overlappable_streamed_transfers=min(
+                    candidate.overlappable_streamed_transfers
+                    for candidate in rank_candidates
+                ),
+                total_managed_layer_calls=min(
+                    candidate.total_managed_layer_calls for candidate in rank_candidates
+                ),
+                unclamped_h2d_bytes_per_request=(
+                    min(
+                        candidate.unclamped_h2d_bytes_per_request
+                        for candidate in rank_candidates
+                    )
+                    if all(
+                        candidate.unclamped_h2d_bytes_per_request is not None
+                        for candidate in rank_candidates
+                    )
+                    else None
+                ),
             )
         )
     return merged

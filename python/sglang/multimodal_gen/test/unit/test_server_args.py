@@ -5716,10 +5716,14 @@ class TestAutoResidencyOverlay(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("vae"), RESIDENT)
         self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
 
+        args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("vae"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
+
         args.clear_auto_residency_mode("vae")
         self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
         with self.assertRaises(ValueError):
-            args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+            args.set_auto_residency_mode("vae", "invalid-mode")
 
     def test_loader_requirement_outranks_overlay_and_keeps_first_owner(self):
         args = self._args()

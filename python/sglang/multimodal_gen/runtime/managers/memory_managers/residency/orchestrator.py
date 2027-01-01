@@ -16,6 +16,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner im
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
+    SNAPSHOT_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.report import (
     format_applied_changes,
@@ -42,6 +43,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     RankResidencyReport,
     WarmupMemoryRecord,
     describe_error,
+    residency_device_growth_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     resolve_default_workload,
@@ -212,6 +214,7 @@ class AutoResidencyController:
             self._get_modules()
             if any(
                 change.previous_layerwise_resident_layers is not None
+                or change.residency_mode == SNAPSHOT_OFFLOAD
                 for change in changes
             )
             else {}
@@ -424,9 +427,28 @@ class AutoResidencyController:
                     already_failed=False,
                 )
 
+        plan = self.last_applied_plan
+        if plan is None:
+            return self.rollback_everywhere(
+                cause="post-adjustment validation lost the selected plan",
+                already_failed=False,
+            )
+
         shortfall_bytes = current_placement_reserve_shortfall_bytes(reports)
-        if shortfall_bytes > 0:
-            shortfall_gib = shortfall_bytes / GIB_BYTES
+        # Non-OOM zero-device-growth transitions (e.g. component-offload ->
+        # snapshot-offload or HostPin repinning) may run on tight cards where
+        # the baseline already dipped into the explicit reserve; only reject
+        # them if validation worsens that baseline shortfall.
+        allowed_shortfall_bytes = (
+            plan.current_placement_reserve_shortfall_bytes
+            if not (recovering_from_oom or plan.recovering_from_oom)
+            and not any(
+                residency_device_growth_bytes(change) > 0 for change in plan.changes
+            )
+            else 0
+        )
+        if shortfall_bytes > allowed_shortfall_bytes:
+            shortfall_gib = (shortfall_bytes - allowed_shortfall_bytes) / GIB_BYTES
             if self.is_output_rank:
                 logger.warning(
                     "Auto residency calibration exceeded the VRAM budget by "
@@ -435,13 +457,6 @@ class AutoResidencyController:
                 )
             return self.rollback_everywhere(
                 cause=f"VRAM budget exceeded by {shortfall_gib:.1f} GiB",
-                already_failed=False,
-            )
-
-        plan = self.last_applied_plan
-        if plan is None:
-            return self.rollback_everywhere(
-                cause="post-adjustment validation lost the selected plan",
                 already_failed=False,
             )
 
