@@ -35,7 +35,9 @@ def run_trial(
     if not separator or not name or path not in preview.plan.semantic_files:
         raise ValueError("Expected a <file>::<qualname> target in the checked edit")
 
-    update = session.apply(candidate)
+    update = session.apply(
+        candidate, capability_epoch=preview.capabilities["capability_epoch"]
+    )
     if not update.success:
         raise RuntimeError(update.message)
     try:
