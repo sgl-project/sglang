@@ -9,9 +9,6 @@ import torch.nn.functional as F
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.utils.torch_utils import randn_tensor
 
-from sglang.kernels.ops.activation.activation import (
-    silu_and_mul_with_activation_rounding,
-)
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
@@ -153,7 +150,6 @@ def _can_use_qwen25vl_caption_cuda_graph(
         return False
     try:
         import sgl_fa3  # noqa: F401
-        import sgl_kernel  # noqa: F401
     except (ImportError, OSError, RuntimeError):
         return False
     if (
@@ -181,13 +177,6 @@ def _can_use_qwen25vl_caption_cuda_graph(
                 or lin.weight.dtype is not torch.bfloat16
             ):
                 return False
-        if len({proj.bias is None for proj in (sa.q_proj, sa.k_proj, sa.v_proj)}) > 1:
-            return False
-        if any(
-            proj.bias is not None
-            for proj in (sa.o_proj, mlp.down_proj, mlp.gate_proj, mlp.up_proj)
-        ):
-            return False
     return True
 
 
@@ -197,7 +186,7 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
     Step-0 multimodal prefill runs through ``text_encoder(...)`` unchanged (preserving
     vision encoding, 3D M-RoPE, and ``rope_deltas`` bit-for-bit), copies prefill KV
     into static FA3 buffers, and runs all subsequent 1-token decode steps via a single
-    captured CUDA Graph with shared weight storage after initialization.
+    captured CUDA Graph using the resident encoder weights.
     """
 
     def __init__(
@@ -216,48 +205,16 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         self.num_heads = int(cfg.num_attention_heads)
         self.num_kv_heads = int(cfg.num_key_value_heads)
         self.head_dim = int(self.lm.layers[0].self_attn.head_dim)
-        self.q_dim = self.num_heads * self.head_dim
-        self.kv_dim = self.num_kv_heads * self.head_dim
         self.vocab_size = int(text_encoder.lm_head.weight.shape[0])
-        self.eps = float(cfg.rms_norm_eps)
 
-        # Capture uses packed tensors. Publish their views only after capture
-        # succeeds so a failed initialization leaves the encoder untouched.
-        views = []
-
-        def pack(*params: nn.Parameter) -> torch.Tensor:
-            packed = torch.cat([p.detach() for p in params])
-            views.extend(zip(params, packed.split([p.shape[0] for p in params])))
-            return packed
-
-        self.qkv_weights: list[torch.Tensor] = []
-        self.qkv_biases: list[torch.Tensor | None] = []
-        self.gu_weights: list[torch.Tensor] = []
-        for layer in self.lm.layers:
-            sa, mlp = layer.self_attn, layer.mlp
-            q, k, v = sa.q_proj, sa.k_proj, sa.v_proj
-            self.qkv_weights.append(pack(q.weight, k.weight, v.weight))
-            self.qkv_biases.append(
-                pack(q.bias, k.bias, v.bias) if q.bias is not None else None
-            )
-            self.gu_weights.append(pack(mlp.gate_proj.weight, mlp.up_proj.weight))
-
+        # FA3 can load masked V lanes in a partial tile. A zero attention
+        # weight does not suppress NaNs from uninitialized storage.
+        shape = (1, max_cache_len, self.num_kv_heads, self.head_dim)
         self.k_caches = [
-            torch.empty(
-                (1, max_cache_len, self.num_kv_heads, self.head_dim),
-                dtype=torch.bfloat16,
-                device=self.device,
-            )
-            for _ in range(self.num_layers)
+            torch.zeros(shape, dtype=torch.bfloat16, device=self.device)
+            for _ in self.lm.layers
         ]
-        self.v_caches = [
-            torch.empty(
-                (1, max_cache_len, self.num_kv_heads, self.head_dim),
-                dtype=torch.bfloat16,
-                device=self.device,
-            )
-            for _ in range(self.num_layers)
-        ]
+        self.v_caches = [torch.zeros_like(k) for k in self.k_caches]
 
         rot_emb = self.lm.layers[0].self_attn.rotary_emb
         rope_len = min(max_cache_len + 1024, int(rot_emb.cos_sin_cache.shape[0]))
@@ -285,12 +242,9 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         self.graph: torch.cuda.CUDAGraph | None = None
         self.static_logits: torch.Tensor | None = None
         self._capture_graph()
-        for param, view in views:
-            param.data = view
 
     def _decode_step_eager(self) -> torch.Tensor:
         import sgl_fa3
-        import sgl_kernel
 
         layers = self.lm.layers
         hd = self.head_dim
@@ -300,16 +254,18 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         cos = self.cos_tbl.index_select(0, self.static_rope_pos).view(1, 1, 1, half)
         sin = self.sin_tbl.index_select(0, self.static_rope_pos).view(1, 1, 1, half)
 
-        res = h
-        h_n = sgl_kernel.rmsnorm(h, layers[0].input_layernorm.weight, self.eps)
         for i, layer in enumerate(layers):
-            sa = layer.self_attn
-            qkv = F.linear(h_n, self.qkv_weights[i], self.qkv_biases[i])
-            q = qkv[:, : self.q_dim].view(1, 1, self.num_heads, hd)
-            k = qkv[:, self.q_dim : self.q_dim + self.kv_dim].view(
+            sa, mlp = layer.self_attn, layer.mlp
+            x = layer.input_layernorm(h)
+            q = F.linear(x, sa.q_proj.weight, sa.q_proj.bias).view(
+                1, 1, self.num_heads, hd
+            )
+            k = F.linear(x, sa.k_proj.weight, sa.k_proj.bias).view(
                 1, 1, self.num_kv_heads, hd
             )
-            v = qkv[:, self.q_dim + self.kv_dim :].view(1, 1, self.num_kv_heads, hd)
+            v = F.linear(x, sa.v_proj.weight, sa.v_proj.bias).view(
+                1, 1, self.num_kv_heads, hd
+            )
 
             q1, q2 = q[..., :half], q[..., half:]
             k1, k2 = k[..., :half], k[..., half:]
@@ -327,25 +283,15 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
                 causal=True,
             ).view(1, -1)
 
-            o_out = F.linear(attn_out, sa.o_proj.weight)
-            sgl_kernel.fused_add_rmsnorm(
-                o_out, res, layer.post_attention_layernorm.weight, self.eps
+            h = h + F.linear(attn_out, sa.o_proj.weight, sa.o_proj.bias)
+            x = layer.post_attention_layernorm(h)
+            gate = F.linear(x, mlp.gate_proj.weight, mlp.gate_proj.bias)
+            up = F.linear(x, mlp.up_proj.weight, mlp.up_proj.bias)
+            h = h + F.linear(
+                F.silu(gate) * up, mlp.down_proj.weight, mlp.down_proj.bias
             )
-            m_out = F.linear(
-                silu_and_mul_with_activation_rounding(
-                    F.linear(o_out, self.gu_weights[i])
-                ),
-                layer.mlp.down_proj.weight,
-            )
-            next_w = (
-                layers[i + 1].input_layernorm.weight
-                if i + 1 < self.num_layers
-                else self.lm.norm.weight
-            )
-            sgl_kernel.fused_add_rmsnorm(m_out, res, next_w, self.eps)
-            h_n = m_out
 
-        return self.text_encoder.lm_head(h_n)
+        return self.text_encoder.lm_head(self.lm.norm(h))
 
     def _decode_and_select_eager(self) -> torch.Tensor:
         logits = self._decode_step_eager()

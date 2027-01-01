@@ -241,12 +241,11 @@ class _TinyMultimodalVL(nn.Module):
 
 @pytest.mark.skipif(
     not _IS_SM90,
-    reason="Hopper SM90 CUDA GPU with sgl_fa3 and sgl_kernel required",
+    reason="Hopper SM90 CUDA GPU with sgl_fa3 required",
 )
 @torch.no_grad()
 def test_sm90_multimodal_caption_cuda_graph_decoder_parity_and_eos():
     pytest.importorskip("sgl_fa3")
-    pytest.importorskip("sgl_kernel")
     torch.manual_seed(123)
     device = torch.device("cuda")
     model = _TinyMultimodalVL(rope_delta=-12).to(device).eval()
@@ -261,6 +260,7 @@ def test_sm90_multimodal_caption_cuda_graph_decoder_parity_and_eos():
     dec = mod._Qwen25VLMultimodalCaptionCUDAGraphDecoder(
         model, device, max_cache_len=128
     )
+    assert all(torch.count_nonzero(v[:, 1:]) == 0 for v in dec.v_caches)
     out = model._eager_forward_tokens(input_ids)
     assert torch.equal(before, out.logits)
 
