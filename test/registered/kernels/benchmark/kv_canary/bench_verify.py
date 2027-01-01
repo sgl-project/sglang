@@ -233,7 +233,7 @@ def benchmark(
             kernel_run_counter=kernel_run_counter,
             enable_chain_position_assert=enable_chain_position_assert,
             real_kv_sources=real_kv_sources,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             hash_mode=hash_mode_enum,
         )
 

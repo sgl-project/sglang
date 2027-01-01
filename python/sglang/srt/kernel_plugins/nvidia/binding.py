@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-nvidia-megakernel.
+"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-megakernel.
 
 It checks a plugin's spec against the resolved configuration at startup, builds it
 once the model is prepared, and installs the whole-step dispatch on the model. It is
@@ -55,14 +55,24 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
+from sglang.srt.kernel_plugins.megakernel import (
+    get_oot_megakernel_selection,
+    load_selected_oot_megakernel,
+    model_forward_enabled,
+)
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
-from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
+from sglang.srt.kernel_plugins.nvidia.settings import (
+    ENTRY_POINT,
+    FLAG,
+    FLAG_SETS_ENV,
+)
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
 from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
 from sglang.srt.runtime_context import (
@@ -1205,6 +1215,15 @@ def megakernel_disable_reasons(
         )
     if spec is None:
         return None, [why]
+    return spec, megakernel_config_disable_reasons(
+        spec=spec, cfg=cfg, hf_config=hf_config
+    )
+
+
+def megakernel_config_disable_reasons(
+    *, spec: MegakernelSpec, cfg: Any, hf_config: Any, model_config: Any = None
+) -> list[str]:
+    """Validate a resolved provider configuration without querying the device."""
     req = spec.requires
     reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
@@ -1238,7 +1257,9 @@ def megakernel_disable_reasons(
         )
     if spec.config_disable_reasons is not None:
         reasons += spec.config_disable_reasons(cfg, hf_config)
-    return spec, reasons
+    if model_config is not None:
+        reasons += _dtype_reasons(spec, model_config)
+    return reasons
 
 
 def _dtype_reasons(spec: Optional[MegakernelSpec], model_config: Any) -> list[str]:
@@ -1269,7 +1290,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     listing every reason. The model processes, started after it, inherit what it sets
     for the spec (FLAG_SETS_ENV)."""
     cfg = resolving_view(server_args)
-    if not cfg.enable_nvidia_megakernel:
+    if not (cfg.enable_megakernel and current_platform.is_cuda()):
         return
     archs = model_config_of(server_args).hf_config.architectures
     if msa_serves(archs) and not cfg.enable_amd_monokernel:
@@ -1312,6 +1333,12 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
 def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     """Register the served spec's hooks on SGLang's code and apply them; runs in each
     model process before its workers and model are built, and only with the flag."""
+    if model_forward_enabled():
+        spec = load_selected_oot_megakernel(server_args)
+        if spec.register_hooks is not None:
+            path = get_oot_megakernel_selection(server_args).path
+            _apply_hooks(spec, HookSource(plugin_name=path, dist_name=None))
+        return
     if not megakernel_enabled():
         return
     archs = model_config_of(server_args).hf_config.architectures
@@ -1320,8 +1347,12 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
     spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
     if spec is None or spec.register_hooks is None:
         return
+    _apply_hooks(spec, _plugin_source())
+
+
+def _apply_hooks(spec: MegakernelSpec, source: HookSource) -> None:
     before = HookRegistry.hook_counts()
-    with HookRegistry.registering_as(_plugin_source()):
+    with HookRegistry.registering_as(source):
         spec.register_hooks()
     targets = sorted(
         target
@@ -1347,7 +1378,7 @@ def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
         ]
     )
     logger.info(
-        "NVIDIA megakernel: %s hooks %d targets before the model is built",
+        "Megakernel: %s hooks %d targets before the model is built",
         spec.name,
         len(targets),
     )
@@ -1374,11 +1405,11 @@ class _InstalledMegakernel(msgspec.Struct, frozen=True):
 
 
 def megakernel_enabled() -> bool:
-    """Whether this server runs with --enable-nvidia-megakernel."""
+    """Whether this server uses the in-tree megakernel path."""
     # the model loader also runs without a server's config (tools, unit tests)
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return get_exec().kernel.enable_nvidia_megakernel
+    return get_exec().kernel.enable_megakernel and current_platform.is_cuda()
 
 
 def _kimi_build_widths(
@@ -1429,9 +1460,22 @@ def install_megakernel(
     hf_config: PretrainedConfig,
     capture_tail_hooks: list[Callable[..., None]],
     is_draft: bool,
-    launch_provider: tuple[str, str, int] | None = None,
+    server_args: Any = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
+    if model_forward_enabled():
+        from sglang.srt.kernel_plugins.model_forward import install_model_forward
+
+        install_model_forward(
+            model=model,
+            hf_config=hf_config,
+            capture_tail_hooks=capture_tail_hooks,
+            is_draft=is_draft,
+            server_args=server_args,
+        )
+        return
+
+    launch_provider = getattr(server_args, "_nvidia_megakernel_provider", None)
     if not megakernel_enabled() or msa_serves(hf_config.architectures):
         return
     spec = _find_spec_on_every_rank(
@@ -1461,10 +1505,35 @@ def install_megakernel(
     if not tensor_verify:
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
+    _install_spec(
+        model=model,
+        spec=spec,
+        hf_config=hf_config,
+        capture_tail_hooks=capture_tail_hooks,
+        is_draft=is_draft,
+        tokens=tokens,
+        tensor_verify=tensor_verify,
+    )
 
+
+def _install_spec(
+    *,
+    model: torch.nn.Module,
+    spec: MegakernelSpec,
+    hf_config: PretrainedConfig,
+    capture_tail_hooks: list[Callable[..., None]],
+    is_draft: bool,
+    tokens: int,
+    tensor_verify: bool,
+) -> None:
     binding = _binding_class(hf_config.architectures, kind=spec.binding)(
         model=model, role="draft" if is_draft else "target"
     )
+    tensor_entry = None
+    if tensor_verify:
+        tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
+        if not _tensor_verify_serves_aux_stream(tensor_entry, spec_name=spec.name):
+            return
     context = BuildContext(
         widths=_kimi_build_widths(
             spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
@@ -1474,9 +1543,7 @@ def install_megakernel(
         binding=None if tokens > 1 and spec.tensor_verify_binding_kind else binding,
     )
     start, free_before = time.perf_counter(), torch.cuda.mem_get_info()[0]
-    tensor_entry = None
     if tensor_verify:
-        tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
         weights = tensor_entry.weights_view(
             int(get_model().context_length), query_width=tokens
         )
@@ -1489,26 +1556,7 @@ def install_megakernel(
     model.__dict__["_megakernel"] = _InstalledMegakernel(
         built=built, binding=binding, prepare=spec.prepare, tensor_entry=tensor_entry
     )
-    # Different widths would leave ranks waiting in different collectives, and
-    # different entries would run different code around them.
-    megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
-    entries = _offered_entries(built)
-    megakernel_agree(entries, what=f"entries {spec.name} offers")
-    variants = _offered_graph_variants(built)
-    megakernel_agree(
-        sorted((runner, tuple(v.capture_labels)) for runner, v in variants.items()),
-        what=f"graph variants {spec.name} offers",
-    )
-    _refuse(
-        [
-            f"graph_variants names {runner!r}, not a runner of "
-            f"{list(GRAPH_VARIANT_RUNNERS)}"
-            for runner in sorted(variants)
-            if runner not in GRAPH_VARIANT_RUNNERS
-        ]
-    )
-    if spec.max_rows > 0 and not built.widths:
-        _refuse([f"{spec.name} built no width of {list(context.widths)}"])
+    check_build(spec, built, context.widths)
     # Captured kernels keep state derived from the weights that updates cannot refresh.
     model._derived_weight_cache_error = (
         f"Online weight updates are not supported with {FLAG} ({spec.name})"
@@ -1517,6 +1565,7 @@ def install_megakernel(
     used_mib = (free_before - torch.cuda.mem_get_info()[0]) / 2**20
     if not built.widths:
         # A spec may cover no step while offering only draft-side entries.
+        entries = _offered_entries(built)
         if built.draft_sampler is not None:
             offers = "draft sampler"
         elif entries:
@@ -1547,6 +1596,36 @@ def install_megakernel(
         _install_prefill_body(model, spec=spec, dispatch=dispatch)
     if _decode_graphs_enabled():
         capture_tail_hooks.append(_CaptureCheck(spec=spec, dispatch=dispatch))
+
+
+def check_build(
+    spec: MegakernelSpec,
+    built: BuiltMegakernel,
+    widths: tuple[int, ...],
+    *,
+    entries_only: bool = False,
+) -> None:
+    """Refuse a build that differs across TP ranks, or that covers none of
+    ``widths`` unless it is ``entries_only``."""
+    # Different widths would leave ranks waiting in different collectives, and
+    # different entries would run different code around them.
+    megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
+    megakernel_agree(_offered_entries(built), what=f"entries {spec.name} offers")
+    variants = _offered_graph_variants(built)
+    megakernel_agree(
+        sorted((runner, tuple(v.capture_labels)) for runner, v in variants.items()),
+        what=f"graph variants {spec.name} offers",
+    )
+    _refuse(
+        [
+            f"graph_variants names {runner!r}, not a runner of "
+            f"{list(GRAPH_VARIANT_RUNNERS)}"
+            for runner in sorted(variants)
+            if runner not in GRAPH_VARIANT_RUNNERS
+        ]
+    )
+    if spec.max_rows > 0 and not built.widths and not entries_only:
+        _refuse([f"{spec.name} built no width of {list(widths)}"])
 
 
 def _installed(model: Optional[torch.nn.Module]) -> Optional[_InstalledMegakernel]:
@@ -1632,7 +1711,7 @@ def megakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
     values = _gather_tp(value, group=group)
     if any(v != value for v in values):
         raise RuntimeError(
-            f"{FLAG}: the ranks' {what} differ: "
+            f"{active_flag()}: the ranks' {what} differ: "
             + "; ".join(f"rank {rank}: {v}" for rank, v in enumerate(values))
         )
 
@@ -1709,6 +1788,7 @@ BINDING_KINDS: Mapping[str, type] = MappingProxyType(
 
 # Tensor-entry kind (a spec's tensor_verify_binding_kind or a build's
 # tensor_binding_kind) -> "module:class" of its host adapter, imported lazily.
+# A tensor-verify adapter exposes aux_hidden_stream and aux_stream_supported.
 TENSOR_ENTRY_KINDS: Mapping[int, str] = MappingProxyType(
     {
         31: "sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding"
@@ -1723,6 +1803,19 @@ def _decode_entry_kind(built: BuiltMegakernel) -> int:
     return (
         built.tensor_binding_kind if isinstance(built, SupportsDecodeTensorEntry) else 0
     )
+
+
+def _tensor_verify_serves_aux_stream(tensor_entry: Any, *, spec_name: str) -> bool:
+    stream = tensor_entry.aux_hidden_stream
+    megakernel_agree(stream, what=f"DSPARK aux hidden stream for {spec_name}")
+    if not tensor_entry.aux_stream_supported:
+        logger.info(
+            "NVIDIA megakernel: %s does not support the %r aux stream; "
+            "keeping standard forward and CUDA graphs",
+            spec_name,
+            stream,
+        )
+    return tensor_entry.aux_stream_supported
 
 
 def _tensor_entry(kind: int, binding: MegakernelBinding) -> Any:
@@ -1968,15 +2061,22 @@ def _install_prefill_body(
     layer_model = _resolve_transformer_layer_model(model)
     layer_model.forward = dispatch.wrapped_body(layer_model.forward)
     set_external_prefill_body(model, dispatch.built)
-    logger.info("NVIDIA megakernel: %s plans the prefill body", spec.name)
+    logger.info("Megakernel: %s plans the prefill body", spec.name)
 
 
 class _CaptureCheck:
     """Once every decode graph is captured, log the ones that run the megakernel and
-    refuse a runner none of whose graphs do."""
+    refuse a runner none of whose graphs do, unless the build is ``entries_only``."""
 
-    def __init__(self, *, spec: MegakernelSpec, dispatch: _Dispatch):
+    def __init__(
+        self,
+        *,
+        spec: MegakernelSpec,
+        dispatch: _Dispatch,
+        entries_only: bool = False,
+    ):
         self.spec, self.dispatch = spec, dispatch
+        self.entries_only = entries_only
         self.is_done = False
 
     def __call__(
@@ -1994,14 +2094,15 @@ class _CaptureCheck:
             self.dispatch.binding.check_capture_aux(runner)
         self.dispatch.binding.assert_live()
         routed = sorted(bs for bs, step in captured.items() if step is not None)
-        if not routed:
+        if not routed and not self.entries_only:
             raise ValueError(
-                f"{FLAG}: none of the {len(captured)} captured decode graphs "
+                f"{active_flag()}: none of the {len(captured)} captured decode graphs "
                 f"(batch sizes {sorted(captured)}) runs {self.spec.name}"
             )
         logger.info(
-            "NVIDIA megakernel: %s runs the decode graphs of batch sizes %s (%d of "
-            "%d); every other step runs the standard forward",
+            "%s: %s runs the decode graphs of batch sizes %s (%d of %d); steps it does "
+            "not cover run the standard forward",
+            active_flag(),
             self.spec.name,
             routed,
             len(routed),
@@ -2040,10 +2141,15 @@ def _gather_reasons(reasons: list[str]) -> list[str]:
     ]
 
 
+def active_flag() -> str:
+    """The flag that selected this server's provider."""
+    return "--model-forward-backend" if model_forward_enabled() else FLAG
+
+
 def _refuse(reasons: list[str]) -> None:
     if reasons:
         raise ValueError(
-            f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
+            f"{active_flag()} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
 
 

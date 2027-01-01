@@ -7,7 +7,7 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+from sglang.kernels.ops.communication.dspark_sharded_accept import (
     accept_sampling_sharded,
 )
 from sglang.test.test_utils import CustomTestCase

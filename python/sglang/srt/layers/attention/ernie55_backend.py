@@ -180,6 +180,7 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
         attn_sink: Optional[torch.Tensor] = None,
         allow_small_heads: bool = False,
         q_parts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         """Attention reads ``top-k plus the last window``; a bf16 cache here is
         a bf16 pool or prefill's dequantized copy, and takes the parent's kernel."""
@@ -187,6 +188,7 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
             append_window_to_topk,
         )
 
+        self._fused_mla_q_stash = None
         if q_all is None:
             assert q_parts is not None
             q_all = concat_mla_absorb_q_general(*q_parts)

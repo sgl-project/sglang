@@ -20,6 +20,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.loop_plan import build_iquest_loop_plan
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -33,6 +34,7 @@ from sglang.srt.layers.radix_attention import RadixAttention, init_tp_attention_
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_layers
+from sglang.srt.layers.utils.looped_layers import BoundLoop
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -43,6 +45,10 @@ from sglang.srt.models.llama import LlamaMLP as LoopCoderMLP
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
+
+
+def _loop_window(config):
+    return getattr(config, "loop_window_size", 64)
 
 
 class LoopGateProjection(nn.Module):
@@ -139,9 +145,8 @@ class LoopCoderAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
 
-        # Get loop_num from config, default to 2 if not specified
-        self.loop_num = getattr(config, "loop_num", 2)
-        self.loop_window_size = getattr(config, "loop_window_size", 64)
+        plan = build_iquest_loop_plan(config)
+        window = _loop_window(config)
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -173,28 +178,19 @@ class LoopCoderAttention(nn.Module):
             rope_scaling=rope_scaling,
         )
 
-        # Create attention instances for each loop
-        # Loop 0: global attention without sliding window for full context
-        # Loop 1+: local attention with sliding window for recent tokens
-        # Each loop needs a unique layer_id to avoid KV cache conflicts
         self.attn = nn.ModuleList()
-        total_layers = getattr(config, "num_hidden_layers", 24)
-        for loop_idx in range(self.loop_num):
-            sliding_window = -1 if loop_idx == 0 else self.loop_window_size
-            # Use unique layer_id for each loop: loop_idx * total_layers + layer_id
-            # This ensures each loop has its own KV cache space
-            unique_layer_id = loop_idx * total_layers + layer_id
-
+        for pass_idx in range(plan.num_passes):
+            sliding_window = -1 if pass_idx == 0 else window
             self.attn.append(
                 RadixAttention(
                     self.num_heads,
                     self.head_dim,
                     self.scaling,
                     num_kv_heads=self.num_kv_heads,
-                    layer_id=unique_layer_id,  # Unique layer_id for each loop
+                    layer_id=plan.state_slot(layer_id, pass_idx),
                     sliding_window_size=sliding_window,
                     quant_config=quant_config,
-                    prefix=add_prefix(f"attn.{loop_idx}", prefix),
+                    prefix=add_prefix(f"attn.{pass_idx}", prefix),
                 )
             )
 
@@ -203,14 +199,14 @@ class LoopCoderAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        loop_idx: int,
+        pass_idx: int,
         gate_proj: Optional[LoopGateProjection] = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
 
-        if loop_idx == 0:
+        if pass_idx == 0:
             # First loop: standard global attention, save KV to cache
             attn_output = self.attn[0](q, k, v, forward_batch)
         else:
@@ -224,10 +220,10 @@ class LoopCoderAttention(nn.Module):
 
             # Local attention: use current loop's KV with sliding window
             # This focuses on recent tokens within the window
-            local_attn_output = self.attn[loop_idx](q, k, v, forward_batch)
+            local_attn_output = self.attn[pass_idx](q, k, v, forward_batch)
 
             # Compute gating weights using query-dependent projection
-            assert gate_proj is not None, "gate_proj must be provided for loop_idx > 0"
+            assert gate_proj is not None, "gate_proj must be provided for pass_idx > 0"
             num_tokens = q.shape[0]
             q_reshaped = q.view(num_tokens, self.num_heads, self.head_dim).transpose(
                 0, 1
@@ -281,7 +277,7 @@ class LoopCoderDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        loop_idx: int,
+        pass_idx: int,
         gate_proj: Optional[LoopGateProjection] = None,
     ) -> torch.Tensor:
         # Self Attention
@@ -291,7 +287,7 @@ class LoopCoderDecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
-            loop_idx=loop_idx,
+            pass_idx=pass_idx,
             gate_proj=gate_proj,
         )
         hidden_states = hidden_states + residual
@@ -324,9 +320,6 @@ class IQuestLoopCoderModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
 
-        self.loop_num = getattr(self.config, "loop_num", 2)
-        self.window_size = getattr(self.config, "loop_window_size", 64)
-
         # Gate projections for Loop 2+ (one per layer)
         head_dim = config.hidden_size // config.num_attention_heads
         gate_projections = make_layers(
@@ -345,7 +338,7 @@ class IQuestLoopCoderModel(nn.Module):
             self.start_layer, self.end_layer = 0, config.num_hidden_layers
             self.gate_projections = gate_projections
 
-        layers = make_layers(
+        self.layers = make_layers(
             config.num_hidden_layers,
             lambda idx, prefix: LoopCoderDecoderLayer(
                 config=config,
@@ -354,13 +347,8 @@ class IQuestLoopCoderModel(nn.Module):
                 prefix=prefix,
             ),
             prefix=add_prefix("layers", prefix),
+            loop=BoundLoop(build_iquest_loop_plan(config)),
         )
-        if isinstance(layers, tuple):
-            self.start_layer, self.end_layer, self.layers = layers
-        else:
-            self.start_layer, self.end_layer = 0, config.num_hidden_layers
-            self.layers = layers
-
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -375,16 +363,15 @@ class IQuestLoopCoderModel(nn.Module):
         else:
             hidden_states = self.embed_tokens(input_ids)
 
-        # Multi-loop forward pass
-        for loop_idx in range(self.loop_num):
-            for layer_idx in range(self.start_layer, self.end_layer):
-                layer = self.layers[layer_idx]
-                # Get gate_proj for this layer (only for loop_idx > 0)
-                gate_proj = self.gate_projections[layer_idx] if loop_idx > 0 else None
-                hidden_states = layer(
-                    positions, hidden_states, forward_batch, loop_idx, gate_proj
-                )
+        def run_layer(layer, step, hidden_states):
+            gate_proj = self.gate_projections[step.layer_id] if step.pass_idx else None
+            return layer(
+                positions, hidden_states, forward_batch, step.pass_idx, gate_proj
+            )
 
+        hidden_states = self.layers.run_loop(
+            hidden_states, forward_batch=forward_batch, run_layer=run_layer
+        )
         hidden_states = self.norm(hidden_states)
         return hidden_states
 
@@ -418,6 +405,15 @@ class IQuestLoopCoderForCausalLM(nn.Module):
 
         self.logits_processor = LogitsProcessor(config)
 
+    @staticmethod
+    def sliding_layer_window_size(config):
+        if build_iquest_loop_plan(config).num_passes > 1:
+            return _loop_window(config)
+        return None
+
+    def get_attention_sliding_window_size(self):
+        return self.sliding_layer_window_size(self.config)
+
     @torch.no_grad()
     def forward(
         self,
@@ -444,17 +440,15 @@ class IQuestLoopCoderForCausalLM(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
 
-            # Handle gate_projections weights
-            if name.startswith("gate_projections."):
-                if name.endswith(".weight"):
-                    sglang_name = name.replace(".weight", ".gate_proj.weight")
-                elif name.endswith(".bias"):
-                    sglang_name = name.replace(".bias", ".gate_proj.bias")
-                else:
-                    continue
-
-                if sglang_name in params_dict:
-                    param = params_dict[sglang_name]
+            # Match the loop gates before the MLP's gate_proj substring.
+            gate_name = name.removeprefix("model.")
+            if gate_name.startswith("gate_projections."):
+                key = f"model.{gate_name}"
+                if key not in params_dict:
+                    stem, _, field = key.rpartition(".")
+                    key = f"{stem}.gate_proj.{field}"
+                if key in params_dict:
+                    param = params_dict[key]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
                     )

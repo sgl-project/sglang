@@ -11,16 +11,20 @@ import torch.nn as nn
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     tensor_storage_bytes,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseOffloadableModuleMixin,
-    compute_streamed_layers,
-    estimate_layer_weight_bytes,
-    is_layerwise_offloaded_module,
-    iter_materialized_weights,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_POLICIES,
     is_dit_component_name,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    compute_streamed_layers,
+    estimate_layer_weight_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    LayerwiseOffloadableModuleMixin,
+    is_layerwise_offloaded_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+    iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
