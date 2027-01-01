@@ -1,7 +1,10 @@
 """Config-time override declarations for bailing_moe_v3."""
 
 import logging
+from importlib.util import find_spec
 from typing import Any
+
+from torch import bfloat16, float16
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
@@ -11,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
     require_static_dspark_ragged_verify,
     resolving_view,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -30,30 +34,44 @@ register_dspark_dp_a2a_backends(
 def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     model_config = model_config_of(server_args)
+    overrides = {}
     if sparse := getattr(model_config, "ling_sparse_config", None):
-        return _ling_csa_overrides(cfg, model_config.dtype, sparse)
+        overrides = _ling_csa_overrides(cfg, model_config.dtype, sparse)
     if (
         cfg.moe_runner_backend != "auto"
         or cfg.device != "cuda"
         or cfg.moe_a2a_backend not in (None, "none")
         or get_platform().is_hip
+        or envs.SGLANG_DSV4_FP4_DEQUANT.get()
     ):
-        return {}
+        return overrides
     if not (
         get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
     ):
-        return {}
+        return overrides
 
     if model_config.quantization != "fp8" or not model_config.is_fp4_experts:
-        return {}
+        return overrides
 
-    model_arch = hf_config.architectures[0]
+    # Humming pads whole MXFP4 groups after the logical TP split.
+    backend = "flashinfer_mxfp4"
+    if (
+        get_platform().is_sm90
+        and cfg.flashinfer_mxfp4_moe_precision == "default"
+        and cfg.ep_size == cfg.moe_dp_size == 1
+        and model_config.dtype in (bfloat16, float16)
+        and model_config.hf_text_config.hidden_size % 128 == 0
+        and model_config.hf_text_config.moe_intermediate_size % (32 * cfg.tp_size) == 0
+        and find_spec("humming") is not None
+    ):
+        backend = "humming"
     logger.info(
-        "Bailing V3 mixed FP8/MXFP4 checkpoint: "
-        "moe_runner_backend=flashinfer_mxfp4 for %s.",
-        model_arch,
+        "Mixed FP8/MXFP4 checkpoint: moe_runner_backend=%s for %s.",
+        backend,
+        hf_config.architectures[0],
     )
-    return {"moe_runner_backend": "flashinfer_mxfp4"}
+    overrides["moe_runner_backend"] = backend
+    return overrides
 
 
 @_register_for("BailingMoeV3VLForConditionalGeneration")
@@ -78,8 +96,6 @@ def _bailing_moe_v3_vl_nextn_overrides(server_args: Any, hf_config: Any) -> dict
 
 
 def _ling_csa_overrides(cfg, dtype, sparse):
-    from torch import bfloat16
-
     if cfg.device != "cuda" or not (get_platform().is_sm90 or get_platform().is_sm100):
         raise ValueError("CSA requires FlashMLA on CUDA SM90 or SM10x")
     if set(attention_backends_of(cfg)) - {None, "dsa"}:

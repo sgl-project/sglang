@@ -27,6 +27,9 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerConfig,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    validate_magi2_non_expert_lora_layers,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -75,7 +78,7 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     _fsdp_shard_conditions = [is_block]
     _compile_conditions = [is_block]
-    param_names_mapping: dict = {}
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     layer_names = ["blocks"]
     _fsdp_mixed_dtype_params = True
     # flex_attention drives the grid mask; this only picks the dense fallback.
@@ -104,6 +107,10 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.post_adapter = Magi2PostAdapter(arch)
 
         self.__post_init__()
+
+    def validate_lora_layers(self, layer_names: list[str]) -> None:
+        validate_magi2_non_expert_lora_layers(layer_names)
+        super().validate_lora_layers(layer_names)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """The rope projection is memoized per coords tensor."""
