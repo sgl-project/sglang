@@ -33,9 +33,14 @@ URI SANs without their query); an embedding package installs its own with
 certificate that chains to `--ssl-ca-certs` and skips the extractor, with a
 warning at startup: use it only with a private CA that signs nothing but your
 serving fleet, since with a company-wide CA it admits any holder of a
-certificate. `--enable-ssl-refresh` re-reads the certificate and key on the
-next handshake after either file changes, keeping the last good pair when the
-new one does not load. ALPN offers `h2` only with `--enable-http2`. Requests
+certificate. With `--enable-ssl-refresh`, a background task reads the
+certificate and key every 10 s and swaps in the new pair when their content
+changed (whatever their mtimes), the key matches the leaf certificate and the
+leaf is valid now; otherwise the loaded pair keeps serving, and the failure is
+logged once per content. Handshakes never read the files. With metrics on,
+`sglang:frontend_tls_certificate_expiry_timestamp_seconds` exports the loaded
+leaf's notAfter and `sglang:frontend_tls_certificate_reloads_total` counts the
+reloads by `outcome`. ALPN offers `h2` only with `--enable-http2`. Requests
 carry an `AcceptedOn` extension naming the listener. `tls_client_config` is the
 same certificate's client side, for an embedding package's calls to a peer
 engine's TLS listener: it presents the certificate (reloaded as the listener
@@ -76,3 +81,13 @@ cargo test -p sglang-api-types --test json_parity
 These tests are written but have not been executed. Only code generation and
 static checks have run; compilation, CPU execution, live engine restart and GPU
 validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.
+
+## Chat completions and tokenize rendering (`sglang-processor`)
+
+`RenderedChat` aliases `sglang_processor::PreparedChat`, and both `/v1/chat/completions` (lowered and non-lowered/fallback paths) and `/v1/tokenize` chat requests render through `sglang-processor`'s strict chat preparation pipeline (`ChatPrepareOptions { allow_unverified_schema_regex: true }` for standalone serving without a Python fallback engine):
+
+- **Raw chat history and message-level tools:** Text chats with SGLang-valid shapes outside `dynamo-protocols`' typed message schema — extended roles (`latest_reminder`, plus `root` for SGLang/MiniMax-M3 validation parity), non-system message-level `tools`, optional non-user `content`/`tool_call_id`/`name`, assistant `thinking`/`reasoning` or `tool_reference` content parts, and flexible `tool_calls` shapes — validate and render through `ValidatedChat` even when OpenAI chat lowering is unavailable, while generation options and effective tool declarations are parsed separately via borrowed map deserialization. Templates that fall back to typed compatibility rendering (`prepare_chat_compat`) remain bounded by `dynamo-protocols`' typed message schema.
+- **Chat tokenization (`/v1/tokenize`):** Chat (`messages`) requests validate `model` as a string (default `"default"`), normalize tokenize reasoning effort and chat options (`normalize_tokenize_effort`, `normalize_tokenize_chat_options`), and render through `ValidatedTokenizeChat` (default chat semantics, forwarding `model_config.is_multimodal` to legacy BOS encoding) or `prepare_chat_format` (explicit `add_generation_prompt` + `add_special_tokens`, default `false`). When the strict formatter declines, `render_or_compat` falls back to typed compatibility rendering (`ValidatedTokenizeChat::prepare_compat` or `prepare_chat_format_compat`) without cloning whole request bodies or repeating validation. Supplied `input_ids` skip template rendering after running schema/tool/format validation (`validate_chat_input` / `validate_chat_format`), model-level validation (`validate_pretokenized_chat`), and `model_config.is_multimodal` media checks; non-`input_ids` requests reject unsupported media content parts after validation on both text-only and multimodal deployments.
+- **Pre-tokenized `input_ids` and `ignore_eos`:** When `input_ids` is supplied on `/v1/chat/completions`, the server still validates the original message metadata, effective tools, model-level pretokenized rules (`validate_pretokenized_chat`), and prompt broadcast budget (`check_prompt_copies` sized by actual element byte width) before admitting the IDs directly without injecting legacy template stop strings. On raw chat prompts, `ignore_eos` is validated as a Pydantic boolean (rejecting `null`) before request logging, propagated to `sampling_params.ignore_eos`, and skips legacy template stop strings when `true`.
+- **Formatter selection:** `load_chat_support` forwards `tool_call_parser` and `reasoning_parser` into `sglang_processor::select_chat_formatter`. `--hf-chat-template-name` remains `None` and rejected at Rust server launch via `RUST_SERVER_UNSUPPORTED_ARGS` (`python/sglang/srt/arg_groups/validation_hook.py`).
+- **Unified reasoning initial state:** `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` all resolve initial reasoning state (`force_reasoning` / `require_reasoning`) and special-token retention (`skip_special_tokens`) through the shared `resolve_chat_reasoning_state` helper backed by `ChatModel::request_thinking` and `sglang_processor::prompt_starts_in_reasoning`, borrowing the already-built chat body without cloning `chat_template_kwargs` on `/v1/messages` and `/v1/responses`.

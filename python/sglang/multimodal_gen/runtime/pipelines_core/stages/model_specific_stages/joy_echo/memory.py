@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 import numpy as np
 import torch
 import torchaudio
+from msgspec import Struct
 from PIL import Image
 from torch import Tensor
 from torchvision.transforms import functional as TVF
@@ -321,8 +322,7 @@ def build_memory_self_attention_block_mask(
     return attention_mask
 
 
-@dataclass(frozen=True)
-class BlockDiagonalVarlenSpec:
+class BlockDiagonalVarlenSpec(Struct, frozen=True):
     """Exact varlen representation of a block-diagonal 3D boolean attention mask."""
 
     cu_seqlens_q: torch.Tensor
@@ -659,7 +659,7 @@ def video_uint8_to_pil_frames(video_uint8: torch.Tensor) -> list[Image.Image]:
         )
     if video_uint8.shape[-1] != 3:
         raise ValueError(
-            f"Expected RGB video with trailing channel dim 3, got shape={tuple(video_uint8.shape)}"
+            f"Expected [F, H, W, 3] video, got shape={tuple(video_uint8.shape)}"
         )
     video_uint8 = video_uint8.detach().cpu().contiguous()
     return [Image.fromarray(frame.numpy()) for frame in video_uint8]
@@ -675,13 +675,9 @@ class _LazyVideoFrameSequence:
     """
 
     def __init__(self, video_4d: torch.Tensor) -> None:
-        if video_4d.ndim != 4:
+        if video_4d.ndim != 4 or video_4d.shape[-1] != 3:
             raise ValueError(
-                f"Expected [F, H, W, C] video, got shape={tuple(video_4d.shape)}"
-            )
-        if video_4d.shape[-1] != 3:
-            raise ValueError(
-                f"Expected RGB video with trailing channel dim 3, got shape={tuple(video_4d.shape)}"
+                f"Expected [F, H, W, 3] video, got shape={tuple(video_4d.shape)}"
             )
         self._video = video_4d
 
@@ -690,11 +686,9 @@ class _LazyVideoFrameSequence:
 
     @staticmethod
     def _to_uint8(chunk: torch.Tensor) -> torch.Tensor:
-        if chunk.dtype == torch.uint8:
-            return chunk.detach().cpu().contiguous()
         if chunk.is_floating_point():
-            return (chunk.clamp(0, 1) * 255).to(torch.uint8).detach().cpu().contiguous()
-        return chunk.to(torch.uint8).detach().cpu().contiguous()
+            chunk = chunk.clamp(0, 1) * 255
+        return chunk.detach().to(torch.uint8).cpu().contiguous()
 
     def __getitem__(self, index: int | slice) -> Image.Image | list[Image.Image]:
         if isinstance(index, slice):
@@ -1080,7 +1074,7 @@ class JoyEchoMemoryBankFetchStage(PipelineStage):
                     dtype=vae_dtype,
                     pipeline_config=config,
                 )
-                entry.encoded_video_cache[cache_key] = encoded.detach().cpu()
+                entry.encoded_video_cache = {cache_key: encoded.detach().cpu()}
                 per_slot_latents.append(encoded)
             else:
                 per_slot_latents.append(cached.to(device=device, dtype=vae_dtype))

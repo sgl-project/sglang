@@ -33,6 +33,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import (
     req_state,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_KEEP
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
@@ -124,6 +125,12 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         Features stay on the item: a retract or a recompute fallback still has
         them, and a miss here costs only time.
         """
+        if is_npu():
+            # Ascend faults in the cross-stream event handshake this prefetch is
+            # built on ("suspect remote error", 507057) and takes the scheduler
+            # down with it. The fallback below already encodes at prefill, and on
+            # a single chip encoding ahead would only compete for the same cores.
+            return
         items = [
             it
             for it in items

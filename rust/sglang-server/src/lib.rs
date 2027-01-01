@@ -46,7 +46,7 @@ pub use message::buffers::ExternalBuffer;
 pub use message::config::{
     AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
     MmResample, MmSpec, MmVideoSpec, ModelConfig, PlaintextListenerRoutes, RequestLogConfig,
-    RustServerServerArgs, ServerArgs, TlsClientAuth, TlsConfig,
+    RuntimeLoggingConfig, RustServerServerArgs, ServerArgs, TlsClientAuth, TlsConfig,
 };
 pub use message::finish_reason::AbortReason;
 pub use message::multimodal::{MediaHints, MmItem};
@@ -156,6 +156,46 @@ impl ShmBuffer {
     /// Idempotent, and a no-op after `release`.
     fn discard(&mut self) {
         self.segment.take();
+    }
+}
+
+/// The requests of one request dump, which [`Server::wait_request_dump`] hands
+/// over for Python to name the file and add the launch state.
+#[pyclass(frozen)]
+pub struct RequestDump {
+    /// Taken by `write`.
+    dump: std::sync::Mutex<Option<api_server::core::RequestDump>>,
+    /// The `dump_requests_folder` it was collected for.
+    #[pyo3(get)]
+    folder: String,
+    #[pyo3(get)]
+    num_requests: usize,
+}
+
+impl RequestDump {
+    fn new(dump: api_server::core::RequestDump) -> Self {
+        Self {
+            folder: dump.folder().to_owned(),
+            num_requests: dump.len(),
+            dump: std::sync::Mutex::new(Some(dump)),
+        }
+    }
+}
+
+#[pymethods]
+impl RequestDump {
+    /// Write the dump to `path`, without the GIL: `launch_state`, a protocol 3
+    /// pickle of a dict, with the dict's `requests` added. Once only.
+    fn write(
+        &self,
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        launch_state: PyBackedBytes,
+    ) -> PyResult<()> {
+        let dump = self.dump.lock().unwrap().take();
+        let dump =
+            dump.ok_or_else(|| value_error("request dump", "already written".to_string()))?;
+        Ok(py.detach(|| dump.write(&path, &launch_state))?)
     }
 }
 
@@ -410,6 +450,12 @@ impl Server {
         self.push_frame(py, crate::message::response::frame_health_ack())
     }
 
+    /// Notify active gRPC streams that prefill first scheduled `rids`.
+    /// Blocks for backpressure; `False` only on shutdown.
+    pub fn push_prefill_started(&self, py: Python<'_>, rids: Vec<String>) -> bool {
+        self.push_frame(py, crate::message::response::frame_prefill_started(&rids))
+    }
+
     /// Spawn the MM worker pool for the pipeline in `spec` (built from the
     /// resolved processor config; see `RustMmProcessor.resolve_spec` and
     /// `RustServer._build_mm_spec`). Image-only requests are processed entirely
@@ -446,6 +492,14 @@ impl Server {
     pub fn crash_dump_snapshot<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         let snapshot = py.detach(|| self.rt.crash_dump_snapshot())?;
         Some(PyBytes::new(py, &snapshot))
+    }
+
+    /// Block, without the GIL, until `dump_requests_threshold` requests
+    /// finished for a `dump_requests_folder` (`/configure_logging`), and
+    /// return them to be written; `None` once the server has shut down.
+    pub fn wait_request_dump(&self, py: Python<'_>) -> Option<RequestDump> {
+        py.detach(|| self.rt.wait_request_dump())
+            .map(RequestDump::new)
     }
 
     /// Write out the request-log lines still buffered (a crash dump does,
@@ -670,6 +724,8 @@ pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TlsClientAuth>()?;
     m.add_class::<PlaintextListenerRoutes>()?;
     m.add_class::<RequestLogConfig>()?;
+    m.add_class::<RuntimeLoggingConfig>()?;
+    m.add_class::<RequestDump>()?;
     m.add_class::<ServerArgs>()?;
     m.add_class::<MmFamily>()?;
     m.add_class::<MmResample>()?;

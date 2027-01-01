@@ -48,7 +48,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 </Accordion>
 
-Pick your hardware to generate the launch command. The recipe uses FlashAttention-3 with `--page-size 1`, which is required by the current prefill-aware sliding-window attention path. It also disables radix cache by default, which is the better fit for batch OCR workloads where each request usually contains a different image.
+Pick your hardware to generate the launch command. On H100 the recipe uses FlashAttention-3 with `--page-size 1`, which is required by the current prefill-aware sliding-window attention path. On Ascend A3 select **A3 Series** in the panel; the recipe uses the `ascend` attention backend with `--page-size 128` and outputs a Python command. Both recipes disable radix cache by default, which is the better fit for batch OCR workloads where each request usually contains a different image.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/baidu/unlimited-ocr.jsx";
@@ -73,7 +73,7 @@ The SGLang integration loads the standalone Unlimited-OCR architecture with SAM 
 
 ## 2. Configuration Tips
 
-- **Attention backend**: use `--attention-backend fa3 --page-size 1`. The prefill-aware SWA page table is built with token-level locations, so page size 1 is required.
+- **Attention backend**: on H100 use `--attention-backend fa3 --page-size 1`. The prefill-aware SWA page table is built with token-level locations, so page size 1 is required. On Ascend A3 the recipe uses `--attention-backend ascend --device npu --page-size 128`; select **A3 Series** in the Deployment panel. See [4. Ascend A3 (NPU)](#ascend-a3) for the A3 recipe.
 - **Radix cache**: keep `--disable-radix-cache` for batch OCR over different documents. If your workload repeatedly asks about the same image and prompt, remove this flag to allow prefix reuse through `PureSWARadixCache`.
 - **Long OCR generations**: keep the default prefill-aware SWA path enabled. It retains prompt and image KV while still applying a sliding window to generated text.
 - **Custom logit processor**: keep `--enable-custom-logit-processor` in the launch command.
@@ -157,3 +157,17 @@ Use lower modes to reduce prefill cost for simple images, and use `gundam` for h
     </tr>
   </tbody>
 </table>
+
+<a id="ascend-a3" />
+
+## 4. Ascend A3 (NPU)
+
+Unlimited-OCR runs on Atlas 800I A3 with the `ascend` attention backend. Select **A3 Series** in the Deployment panel above to generate the validated TP1 recipe on one A3 die. The panel outputs the Python command only; Docker is not supported on this path.
+
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) to start an A3 container with the NPU devices and driver mounts. The SGLang build must contain [PR #49522](https://github.com/sgl-project/sglang/pull/49522); build from source if the image predates it. Mount the checkpoint directory and point `--model-path` at that mounted path.
+
+- **Page size**: `--page-size 128` is the validated value.
+- **Scheduling**: keep overlap scheduling enabled, with graph capture and chunked prefill at their defaults.
+- **Radix cache**: keep `--disable-radix-cache` for batch OCR over different documents.
+- **Ring KV layout (experimental)**: append `--uocr-ring-swa` to the A3 command to keep the prompt and sliding window in one contiguous per-request KV region. It requires `--disable-radix-cache` and a page size greater than 1, both of which the A3 recipe already sets.
+- **Scope**: TP1 on one A3 die is the validated configuration; tensor, data, and expert parallelism were not validated on this path.
