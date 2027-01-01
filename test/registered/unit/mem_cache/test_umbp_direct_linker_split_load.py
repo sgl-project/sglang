@@ -145,7 +145,9 @@ def factory(monkeypatch):
         lambda: SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
     )
     monkeypatch.setattr(
-        linker_key_identity, "get_model", lambda: SimpleNamespace(model_path="split-test")
+        linker_key_identity,
+        "get_model",
+        lambda: SimpleNamespace(model_path="split-test"),
     )
     monkeypatch.setattr(
         module, "get_disagg", lambda: SimpleNamespace(disaggregation_mode="null")
@@ -155,7 +157,16 @@ def factory(monkeypatch):
     monkeypatch.setenv("UMBP_LAYER_GROUP", "2")
 
     def make(
-        world=3, sparse=False, enabled=True, replicated=True, invalid_geometry=False
+        world=3,
+        sparse=False,
+        enabled=True,
+        replicated=True,
+        invalid_geometry=False,
+        pool_specs=(
+            (PoolName.KV, PoolName.KV, 2, 2),
+            (PoolName.INDEXER, PoolName.KV, 1, 1),
+            (PoolName.SWA, PoolName.SWA, 1, 1),
+        ),
     ):
         collectives = _Collectives(world)
         monkeypatch.setattr(torch.distributed, "all_reduce", collectives.all_reduce)
@@ -175,11 +186,7 @@ def factory(monkeypatch):
         linkers = []
         for rank in range(world):
             entries = []
-            for name, source, span, components in (
-                (PoolName.KV, PoolName.KV, 2, 2),
-                (PoolName.INDEXER, PoolName.KV, 1, 1),
-                (PoolName.SWA, PoolName.SWA, 1, 1),
-            ):
+            for name, source, span, components in pool_specs:
                 mapping = (
                     {2: 0, 0: 1}
                     if sparse and name == PoolName.INDEXER
@@ -507,8 +514,22 @@ def test_non_replicated_pool_is_rejected(factory):
         factory(replicated=False)
 
 
+@pytest.fixture
+def unsplit_linker(factory):
+    """Defer split initialization until the test sets the topology."""
+    linkers, _ = factory(
+        world=1,
+        enabled=False,
+        pool_specs=(
+            (PoolName.DEEPSEEK_V4_C4, PoolName.KV, 1, 1),
+            (PoolName.DEEPSEEK_V4_C4_STATE, PoolName.SWA, 1, 1),
+        ),
+    )
+    return linkers[0]
+
+
 @pytest.mark.parametrize("hip", [None, "7.2"])
-def test_any_replicated_pool_group_is_admitted(monkeypatch, hip):
+def test_any_replicated_pool_group_is_admitted(unsplit_linker, monkeypatch, hip):
     """rank_replicated is the whole replication gate, on every platform.
 
     A DSv4-shaped group is admitted; only its KV-source pools are split.
@@ -517,19 +538,11 @@ def test_any_replicated_pool_group_is_admitted(monkeypatch, hip):
     monkeypatch.setattr(
         module,
         "get_parallel",
-        lambda: SimpleNamespace(
-            attn_cp_size=1, attn_dp_size=1, pp_size=1, tp_size=1
-        ),
+        lambda: SimpleNamespace(attn_cp_size=1, attn_dp_size=1, pp_size=1, tp_size=1),
     )
     monkeypatch.setattr(
         module, "get_disagg", lambda: SimpleNamespace(disaggregation_mode="null")
     )
-    linker = module.UMBPDirectLinker.__new__(module.UMBPDirectLinker)
-    linker.pool_group = SimpleNamespace(rank_replicated=True)
-    linker.pools = {
-        PoolName.DEEPSEEK_V4_C4: SimpleNamespace(indices_from_pool=PoolName.KV),
-        PoolName.DEEPSEEK_V4_C4_STATE: SimpleNamespace(indices_from_pool=PoolName.SWA),
-    }
     with (
         patch.object(torch.distributed, "get_rank", return_value=0),
         patch.object(torch.distributed, "get_world_size", return_value=1),
@@ -539,8 +552,8 @@ def test_any_replicated_pool_group_is_admitted(monkeypatch, hip):
         ),
     ):
         # world_size 1 returns before staging is built.
-        linker._init_split(None, 0)
-    assert linker._split_pools == [PoolName.DEEPSEEK_V4_C4]
+        unsplit_linker._init_split(None, 0)
+    assert unsplit_linker._split_pools == [PoolName.DEEPSEEK_V4_C4]
 
 
 def test_invalid_split_geometry_is_rejected_at_initialization(factory):
@@ -558,7 +571,7 @@ def test_invalid_split_geometry_is_rejected_at_initialization(factory):
     ],
 )
 def test_unsupported_topology_is_rejected_before_group_creation(
-    monkeypatch, field, value
+    unsplit_linker, monkeypatch, field, value
 ):
     config = SimpleNamespace(
         attn_cp_size=1, attn_dp_size=1, pp_size=1, disaggregation_mode="null"
@@ -566,10 +579,8 @@ def test_unsupported_topology_is_rejected_before_group_creation(
     setattr(config, field, value)
     monkeypatch.setattr(module, "get_parallel", lambda: config)
     monkeypatch.setattr(module, "get_disagg", lambda: config)
-    linker = module.UMBPDirectLinker.__new__(module.UMBPDirectLinker)
-    linker.pool_group = SimpleNamespace(rank_replicated=True)
     with pytest.raises(ValueError, match="requires rank-replicated"):
-        linker._init_split(None, 0)
+        unsplit_linker._init_split(None, 0)
 
 
 def test_restore_rate_gate_is_inert_unless_asked_for(factory, monkeypatch):
