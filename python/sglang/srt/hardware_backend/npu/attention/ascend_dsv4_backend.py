@@ -270,13 +270,13 @@ def _dsv41_a3_compressor_fake(
 def _walsh_hadamard_matrix(n: int, dtype: torch.dtype, device) -> torch.Tensor:
     # n**-0.5 norm is baked in via the sqrt(2) division per doubling; _apply_hadamard is a plain matmul
     cache = _walsh_hadamard_matrix._cache
-    key = (n, str(device))
+    key = (n, dtype, str(device))
     cached = cache.get(key)
     if cached is not None:
         return cached
     if not ((n & (n - 1) == 0) and (n > 0)):
         raise ValueError(f"n must be a positive power of 2, got {n}")
-    had = torch.ones(1, 1, dtype=torch.bfloat16, device=device)
+    had = torch.ones(1, 1, dtype=dtype, device=device)
     while had.shape[0] != n:
         had = torch.cat((torch.cat([had, had], 1), torch.cat([had, -had], 1)), 0)
         had /= math.sqrt(2)
