@@ -44,9 +44,7 @@ SGL_DEVICE uint16_t cvt_fp32x2_to_e4m3x2(float lo, float hi) {
 #endif
 }
 
-// Register-cached single-CTA per row: holds up to kMaxIters * kVecSize BF16 values in registers
-// (ZERO SMEM, ONE global read of gate_up, ONE global write of FP8!).
-// For K=28672, kBlockThreads=512, kVecSize=8 -> 7 iters -> 56 bf16 = 28 uint32 regs/thread!
+// Cache up to kMaxIters * kVecSize BF16 values per thread to avoid a second read.
 template <uint32_t kBlockThreads, uint32_t kVecSize, uint32_t kMaxIters, bool kUsePDL>
 __global__ __launch_bounds__(kBlockThreads) void single_cta_reg_kernel(
     const bf16_t* __restrict__ input,
@@ -189,9 +187,7 @@ __global__ __launch_bounds__(kBlockThreads) void single_cta_fallback_kernel(
 }
 
 #if SGL_ARCH_HOPPER_OR_GREATER
-// Cooperative Cluster (2 or 4 CTAs per row), 100% register-cached (ZERO SMEM, ONE global read!).
-// For K=28672, kClusterSize=2, kBlockThreads=512, kVecSize=8 -> 4 iters -> only 16 uint32 regs/thread!
-// For K=28672, kClusterSize=4, kBlockThreads=512, kVecSize=8 -> 2 iters -> only 8 uint32 regs/thread!
+// Two or four CTAs share a row maximum while retaining the activations in registers.
 template <uint32_t kClusterSize, uint32_t kBlockThreads, uint32_t kVecSize, uint32_t kMaxIters, bool kUsePDL>
 __global__ __launch_bounds__(kBlockThreads) __cluster_dims__(kClusterSize, 1, 1) void cluster_cta_reg_kernel(
     const bf16_t* __restrict__ input,

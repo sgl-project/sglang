@@ -195,7 +195,7 @@ def test_npu_future_map_reads_published_lengths_and_confidence(spec_algo):
     indices_cpu = torch.tensor([1, 2], dtype=torch.int64)
     indices = indices_cpu.to("npu")
     batch = SimpleNamespace(
-        spec_info=SimpleNamespace(future_indices=indices),
+        forward_mode=ForwardMode.DECODE,
         req_pool_indices=indices,
         req_pool_indices_cpu=indices_cpu,
     )
