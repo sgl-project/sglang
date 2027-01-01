@@ -168,6 +168,20 @@ def _load_cli_config(extra_argv) -> dict | None:
     return config if isinstance(config, dict) else None
 
 
+def _last_cli_value(extra_argv, flags: tuple[str, ...]) -> str | None:
+    # Backend detection must match argparse when a wrapper appends overrides.
+    value = None
+    for i, arg in enumerate(extra_argv):
+        flag, sep, inline = arg.partition("=")
+        if flag not in flags:
+            continue
+        if sep:
+            value = inline
+        elif i + 1 < len(extra_argv):
+            value = extra_argv[i + 1]
+    return value
+
+
 def try_get_model_path(extra_argv) -> str | None:
     """Return the model path from CLI arguments or a --config file.
 
@@ -175,16 +189,7 @@ def try_get_model_path(extra_argv) -> str | None:
     value in a JSON/YAML `--config` file.
     """
 
-    model_path = None
-    for i, arg in enumerate(extra_argv):
-        if arg in ("--model-path", "--model"):
-            if i + 1 < len(extra_argv):
-                model_path = extra_argv[i + 1]
-                break
-        elif arg.startswith("--model-path=") or arg.startswith("--model="):
-            model_path = arg.split("=", 1)[1]
-            break
-
+    model_path = _last_cli_value(extra_argv, ("--model-path", "--model"))
     if model_path is not None:
         return model_path
 
@@ -223,13 +228,9 @@ def get_pipeline_class_name(extra_argv):
     pipeline is selected only in a JSON/YAML ``--config``, inspect that as a
     fallback; malformed configs are left for the full parser to diagnose.
     """
-    pipeline_flags = ("--pipeline", "--pipeline-class-name")
-    for i, arg in enumerate(extra_argv):
-        if arg in pipeline_flags:
-            if i + 1 < len(extra_argv):
-                return extra_argv[i + 1]
-        elif any(arg.startswith(f"{flag}=") for flag in pipeline_flags):
-            return arg.split("=", 1)[1]
+    pipeline = _last_cli_value(extra_argv, ("--pipeline", "--pipeline-class-name"))
+    if pipeline is not None:
+        return pipeline
 
     config = _load_cli_config(extra_argv)
     if config is not None:
