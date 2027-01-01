@@ -111,19 +111,7 @@ class MingAttention(nn.Module):
         self.rope_theta = config.rope_theta
         self.connector = connector
 
-    def forward(self, x, positions):
-        qkv, _ = self.qkv_proj(x)
-        q, k, v = qkv.split(
-            [
-                self.num_heads * self.head_dim,
-                self.num_kv_heads * self.head_dim,
-                self.num_kv_heads * self.head_dim,
-            ],
-            -1,
-        )
-        q = self.q_norm(q.unflatten(-1, (self.num_heads, self.head_dim)))
-        k = self.k_norm(k.unflatten(-1, (self.num_kv_heads, self.head_dim)))
-        v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+    def _rope_cos_sin(self, positions, x):
         inv = 1.0 / self.rope_theta ** (
             torch.arange(0, self.rotary_dim, 2, device=x.device, dtype=torch.float32)
             / self.rotary_dim
@@ -139,10 +127,31 @@ class MingAttention(nn.Module):
             angles = torch.stack(
                 [angles[axis, ..., i] for i, axis in enumerate(axes)], -1
             )
-        cos, sin = (
+        return (
             angles.cos().to(x.dtype).unsqueeze(-2),
             angles.sin().to(x.dtype).unsqueeze(-2),
         )
+
+    def forward(self, x, positions, cos_sin=None):
+        qkv, _ = self.qkv_proj(x)
+        q, k, v = qkv.split(
+            [
+                self.num_heads * self.head_dim,
+                self.num_kv_heads * self.head_dim,
+                self.num_kv_heads * self.head_dim,
+            ],
+            -1,
+        )
+        q = self.q_norm(q.unflatten(-1, (self.num_heads, self.head_dim)))
+        k = self.k_norm(k.unflatten(-1, (self.num_kv_heads, self.head_dim)))
+        v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+        if (
+            cos_sin is None
+            or cos_sin[0].dtype != x.dtype
+            or cos_sin[0].device != x.device
+        ):
+            cos_sin = self._rope_cos_sin(positions=positions, x=x)
+        cos, sin = cos_sin
 
         def rotate(value):
             rot, tail = value[..., : self.rotary_dim], value[..., self.rotary_dim :]
@@ -269,8 +278,8 @@ class MingEncoderBlock(nn.Module):
             force_native=True,
         )
 
-    def forward(self, x, positions, image_mask=None):
-        x = x + self.attention(self.input_layernorm(x), positions)
+    def forward(self, x, positions, image_mask=None, cos_sin=None):
+        x = x + self.attention(self.input_layernorm(x), positions, cos_sin=cos_sin)
         normalized = self.post_attention_layernorm(x)
         return x + (
             self.mlp(normalized, image_mask) if self.is_moe else self.mlp(normalized)
@@ -362,11 +371,17 @@ class MingImageEncoder(TextEncoder):
                 )
             image_embeddings = torch.cat((image_embeddings, queries), 0)
         x = x.masked_scatter(image_mask.unsqueeze(-1), image_embeddings.to(x.dtype))
+        # Every block of a stack shares these positions and the same rotary config.
+        llm_cos_sin = (
+            self.layers[0].attention._rope_cos_sin(positions=position_ids, x=x)
+            if self.layers
+            else None
+        )
         selected = []
         for i, layer in enumerate(self.layers):
             if i in self.selected_layers:
                 selected.append(x)
-            x = layer(x, position_ids, image_mask)
+            x = layer(x, position_ids, image_mask, cos_sin=llm_cos_sin)
         x = self.norm(x)
         if len(self.layers) in self.selected_layers:
             selected.append(x)
@@ -376,8 +391,13 @@ class MingImageEncoder(TextEncoder):
         )
         queries = self.proj_in(x[:, -query_count - 1 : -1])
         positions = torch.arange(query_count, device=x.device).unsqueeze(0)
+        connector_cos_sin = (
+            self.connector[0].attention._rope_cos_sin(positions=positions, x=queries)
+            if self.connector
+            else None
+        )
         for layer in self.connector:
-            queries = layer(queries, positions)
+            queries = layer(queries, positions, cos_sin=connector_cos_sin)
         queries = self.proj_out(self.connector_norm(queries))
         if self.config.projection_config["connector_norm"]:
             queries = F.normalize(queries, dim=-1)
