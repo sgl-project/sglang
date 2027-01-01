@@ -1,0 +1,65 @@
+---
+title: Hardware Tuning
+description: Parallelism strategy, HBM budgeting and interconnect tuning for SGLang on multi-card and multi-node Ascend NPU clusters.
+---
+
+# Hardware Tuning
+
+Once a single card runs the model correctly, the next gains come from how you
+lay the model across cards and how well the interconnect is used.
+
+## Parallelism at a glance
+
+| Dimension | Flag | When it helps | Cost |
+| --- | --- | --- | --- |
+| Tensor parallel (TP) | `--tp-size` | Always the first way to fit a model | High all-reduce traffic; keep within a node |
+| Data parallel (DP) | `--dp-size` | Replicate the model for more throughput | More HBM used |
+| Pipeline parallel (PP) | `--pp-size` | Models too big for one node | Pipeline bubbles; latency |
+| Expert parallel (EP) | `--ep-size` | MoE models with many experts | All-to-all traffic |
+
+## Rules of thumb
+
+- **Fit within a node first.** Cross-node TP is possible but every token pays
+  the inter-node link. Prefer `TP = cards-per-node` and scale out with DP.
+- **MoE: prefer EP over TP** for the expert FFN, keep attention on TP. This
+  matches how the large-model best-practice pages are tuned.
+- **DP attention** (`--enable-dp-attention`) helps long-context decode by
+  splitting the KV cache per DP rank; it needs the matching attention backend.
+- **Keep one process per node** unless you have a reason to split; it
+  simplifies `ASCEND_RT_VISIBLE_DEVICES` and HCCL setup.
+
+## HBM budget
+
+Rough split of card HBM:
+
+```
+HBM_total = weights + KV_cache + activations + workspace
+```
+
+- `weights` shrink with quantization.
+- `KV_cache` grows with `--max-total-tokens`, context length and concurrency.
+- `--mem-fraction-static` caps weights + KV; leave 10–15 % for activations and
+  fragmentation.
+
+If you OOM at high concurrency (not at launch), you are KV-bound: lower
+`--max-running-requests`, lower `--max-total-tokens`, or enable KV quant.
+
+## Interconnect and processes
+
+- HCCL is the collective library (the NPU analogue of NCCL). Set the HCCL
+  socket / interface environment variables when a node has multiple NICs so the
+  collectives use the high-bandwidth link, not the management NIC.
+- Pin CPU cores and set NUMA affinity per card for decode-heavy workloads.
+- Keep `ASCEND_RT_VISIBLE_DEVICES` consistent across ranks.
+
+## Diagnosing a parallelism choice
+
+- Throughput rises sub-linearly with TP → interconnect-bound; check HCCL.
+- Throughput drops when adding a node → cross-node traffic dominates; switch to
+  DP within node, PP across nodes.
+- One card at 100 % HBM while others idle → unbalanced sharding; check `--tp`
+  divisibility of attention heads / expert counts.
+
+## Update cadence
+
+Reviewed when the recommended shapes in the model pages change.

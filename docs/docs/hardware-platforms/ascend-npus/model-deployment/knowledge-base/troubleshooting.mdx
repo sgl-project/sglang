@@ -1,0 +1,62 @@
+---
+title: Troubleshooting
+description: Common failure modes when serving SGLang on Ascend NPUs and how to isolate them.
+---
+
+# Troubleshooting
+
+Grouped by symptom. Start from the symptom you see, not from a guess.
+
+## The server OOMs at startup
+
+- Model + KV cache do not fit: raise `--tp-size`, lower `--mem-fraction-static`,
+  or quantize ([Quantization guide](./quantization-guide)).
+- Graph capture itself OOMs: lower `--cuda-graph-max-bs`, or disable graph mode
+  while you get correctness first.
+- Check `npu-smi info` — a card may be occupied by a leftover process.
+
+## The server starts but answers are wrong
+
+- Confirm you are on the intended quantization; BF16 vs quantized must be
+  compared on the same prompts.
+- Check `--attention-backend` matches the model's attention type (MLA vs
+  standard vs linear attention). A wrong backend can run but produce drift.
+- Reproduce with a single request and a fixed seed before blaming the kernel.
+
+## Throughput is far below expectation
+
+- KV-bound: too many requests for the KV cache → lower
+  `--max-running-requests`, or enable KV quant.
+- Interconnect-bound: TP spanning nodes → move to DP/PP
+  ([Hardware tuning](./hardware-tuning)).
+- Not using graph mode / compile: try `--enable-torch-compile` after
+  correctness.
+- Small per-request batch but high concurrency: raise `--max-running-requests`
+  so the scheduler can batch more.
+
+## HCCL / collective errors
+
+- Multi-node job fails to form a communicator: verify the HCCL interface env
+  points at the data NIC, cards are visible on every rank, and the hostnames
+  resolve.
+- Timeouts under load: reduce TP scope to a node, or check link health with
+  `npu-smi`.
+
+## A quantization scheme errors or falls back
+
+- The scheme may be listed but have no NPU kernel for that model/attention
+  type; the log will say "fallback" or raise. Drop to a supported scheme (e.g.
+  W8A16) and re-validate accuracy.
+- Never assume a silent fallback kept your accuracy — always diff outputs after
+  changing `--quantization`.
+
+## First-response latency is high but throughput is fine
+
+- Normal on first request (graph capture / JIT). Warm up with a few requests
+  before measuring; see [Performance benchmarks](./performance-benchmarks) for
+  the warm-up policy.
+
+## Update cadence
+
+Append a new section only for a symptom that is not covered; keep one root
+cause per bullet.

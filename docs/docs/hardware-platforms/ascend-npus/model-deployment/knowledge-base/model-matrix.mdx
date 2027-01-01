@@ -1,0 +1,82 @@
+---
+title: Model Support Matrix
+description: Every model that has a dedicated Ascend-NPU deployment page in this documentation, with the link to its launch recipe.
+---
+
+# Model Support Matrix
+
+This page is the single lookup table for *is there a validated recipe for model
+X on Ascend NPUs, and where is it*. Each row links to the per-model page that
+holds the copy-paste launch command and the tuning notes for that model.
+
+The rows mirror the pages that actually exist under
+`model-deployment/best-practices/` and `model-deployment/tutorials/`. If you add
+a model page, add its row here in the same PR (see [Maintenance](./maintenance)).
+
+## Best-practice pages (per model)
+
+These pages are the recommended starting point for each model — they contain a
+concrete launch command for a named hardware shape.
+
+| Model page | Family / type | Notes |
+| --- | --- | --- |
+| [deepseek_r1](../best-practices/deepseek_r1) | DeepSeek MoE | |
+| [deepseek_v3_2](../best-practices/deepseek_v3_2) | DeepSeek MoE | MLA attention |
+| [deepseek_v4_flash](../best-practices/deepseek_v4_flash) | DeepSeek MoE (flash) | |
+| [deepseek_v4_pro](../best-practices/deepseek_v4_pro) | DeepSeek MoE (pro) | |
+| [glm_5_1](../best-practices/glm_5_1) | GLM | |
+| [glm_5_2](../best-practices/glm_5_2) | GLM | |
+| [glm_5_3](../best-practices/glm_5_3) | GLM | |
+| [kimi_k2_6](../best-practices/kimi_k2_6) | Kimi MoE | |
+| [kimi_k3](../best-practices/kimi_k3) | Kimi MoE | |
+| [mimo_v2_5_pro](../best-practices/mimo_v2_5_pro) | MiMo MoE | |
+| [mimo_v2_flash](../best-practices/mimo_v2_flash) | MiMo MoE (flash) | |
+| [minimax_m2_5](../best-practices/minimax_m2_5) | MiniMax MoE | |
+| [qwen3_8b](../best-practices/qwen3_8b) | Qwen3 dense | single-node |
+| [qwen3_32b](../best-practices/qwen3_32b) | Qwen3 dense | TP |
+| [qwen3_30b_a3b](../best-practices/qwen3_30b_a3b) | Qwen3 MoE | |
+| [qwen3_235b_a22b](../best-practices/qwen3_235b_a22b) | Qwen3 MoE | reference page |
+| [qwen3_next_80b_a3b_instruct](../best-practices/qwen3_next_80b_a3b_instruct) | Qwen3-Next MoE | |
+| [qwen3_5_122b](../best-practices/qwen3_5_122b) | Qwen3.5 MoE | |
+| [qwen3_5_35b_a3b](../best-practices/qwen3_5_35b_a3b) | Qwen3.5 MoE | |
+| [qwen3_5_397b](../best-practices/qwen3_5_397b) | Qwen3.5 large MoE | multi-node |
+| [qwen3_6_27b](../best-practices/qwen3_6_27b) | Qwen3.6 | |
+| [qwen3_6_35b_a3b](../best-practices/qwen3_6_35b_a3b) | Qwen3.6 MoE | |
+
+## Pages that exist only as tutorials
+
+These models have a longer walkthrough under `tutorials/` rather than (or in
+addition to) a best-practice page:
+
+| Model page | Family / type | Notes |
+| --- | --- | --- |
+| [deepseek_v4.1_flash](../tutorials/deepseek_v4.1_flash) | DeepSeek MoE (flash) | |
+| [glm_5_3_flash](../tutorials/glm_5_3_flash) | GLM (flash) | |
+| [hy3](../tutorials/hy3) | Hunyuan | |
+| [qwen3_8_max](../tutorials/qwen3_8_max) | Qwen3.8 | |
+
+## Models validated through the generic path
+
+These run with the same launch server but have no dedicated page yet; if you
+validate one, please add a page and a row above:
+
+- Qwen2.5-VL / Qwen3-VL (vision-language)
+- InternVL 3.x
+- BGE / E5 embedding models
+- Whisper-family speech models
+
+For any dense model without a page, the generic flags in the
+[Deployment guide](./deployment-guide) apply; only `--tp-size` and
+`--quantization` change with the shape.
+
+## How to read a shape in the per-model pages
+
+A page may state a shape such as `A2 · 8×910B` (one Atlas 800T A2 node) or
+`A3 · 16×910C`. That is the **smallest** shape the model was validated on for
+inference; larger shapes work but waste HBM, and smaller shapes usually require
+quantization. The authoritative number is always the page itself.
+
+## Update cadence
+
+Re-checked against the `best-practices/` and `tutorials/` directories on every
+documentation release.
