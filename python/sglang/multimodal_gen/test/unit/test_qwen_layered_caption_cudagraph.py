@@ -250,6 +250,9 @@ def test_sm90_multimodal_caption_cuda_graph_decoder_parity_and_eos():
     device = torch.device("cuda")
     model = _TinyMultimodalVL(rope_delta=-12).to(device).eval()
 
+    model._encoder_tp_group = SimpleNamespace(world_size=8)
+    assert not mod._can_use_qwen25vl_caption_cuda_graph(model, device)
+    model._encoder_tp_group = SimpleNamespace(world_size=1)
     assert mod._can_use_qwen25vl_caption_cuda_graph(model, device)
     assert not mod._can_use_qwen25vl_caption_cuda_graph(
         nn.Linear(1, 1).to(device), device

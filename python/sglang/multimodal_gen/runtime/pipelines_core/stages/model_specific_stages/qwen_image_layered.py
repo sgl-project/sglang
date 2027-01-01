@@ -141,6 +141,10 @@ def _can_use_qwen25vl_caption_cuda_graph(
     head = getattr(text_encoder, "lm_head", None)
     if lm is None or head is None:
         return False
+    # Replicated attention can still have a sharded MLP that needs all-reduce.
+    tp_group = text_encoder._encoder_tp_group
+    if tp_group is None or tp_group.world_size != 1:
+        return False
     if lm.config.hidden_act != "silu" or lm.config.use_sliding_window:
         return False
     gcfg = getattr(text_encoder, "generation_config", None)
@@ -160,7 +164,7 @@ def _can_use_qwen25vl_caption_cuda_graph(
         return False
     for layer in lm.layers:
         sa, mlp = layer.self_attn, layer.mlp
-        if getattr(sa, "use_tensor_parallel", False) or sa.sliding_window is not None:
+        if sa.sliding_window is not None:
             return False
         for lin in (
             sa.q_proj,
@@ -281,6 +285,8 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
                 cache_seqlens=self.static_seqlens,
                 softmax_scale=sa.scaling,
                 causal=True,
+                # Match eager FA3 reduction order for greedy caption decoding.
+                num_splits=1,
             ).view(1, -1)
 
             h = h + F.linear(attn_out, sa.o_proj.weight, sa.o_proj.bias)
