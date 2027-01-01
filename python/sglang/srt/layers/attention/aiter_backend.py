@@ -3208,10 +3208,12 @@ class AiterAttnBackend(AttentionBackend):
         triton_mla_tables = triton_mla_seqused_k = None
         if forward_batch.forward_mode.is_decode_or_idle():
             if spec_info is None or forward_batch.forward_mode.is_idle():
-                kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
-                kv_indptr = kv_indptr[: bs + 1]
-
-                if not self.decode_uses_page_table:
+                if self.gfx1250_mla_asm_decode:
+                    # The asm decode reads the page table built below only.
+                    kv_indptr = kv_indices = None
+                elif not self.decode_uses_page_table:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
                     kv_indices = self._get_kv_indices_scratch(
                         forward_batch.seq_lens_sum, forward_batch.seq_lens.device
                     )
@@ -3239,6 +3241,8 @@ class AiterAttnBackend(AttentionBackend):
                             bs,
                         )
                 else:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
                     max_q_len = 1
                     kv_indices = torch.zeros(
                         bs, batch_max_kv_len, dtype=torch.int32, device=self.device
@@ -4198,7 +4202,10 @@ class AiterAttnBackend(AttentionBackend):
             max_q_len = None
 
             if spec_info is None or (self.decode_uses_page_table and not self.use_mla):
-                if not self.decode_uses_page_table:
+                if self.gfx1250_mla_asm_decode:
+                    # The asm decode reads the page table built below only.
+                    kv_indptr = kv_indices = None
+                elif not self.decode_uses_page_table:
                     kv_indptr = self.kv_indptr
                     kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
                     kv_indptr = kv_indptr[: bs + 1]
@@ -6086,11 +6093,13 @@ class AiterAttnBackend(AttentionBackend):
             )
         from sglang.kernels.ops.kvcache.mla_seg_buffer import (
             build_mla_page_table,
+            mask_empty_mla_rows,
             quant_pad_mla_q,
         )
 
         self._asm_mla_build_page_table = build_mla_page_table
         self._asm_mla_quant_pad_q = quant_pad_mla_q
+        self._asm_mla_mask_empty_rows = mask_empty_mla_rows
         max_reqs, max_tokens = self.req_to_token.shape
         max_pages = -(-max_tokens // self.page_size)
         dev = self.device
@@ -6233,9 +6242,7 @@ class AiterAttnBackend(AttentionBackend):
         del o_out
         lse = lse.view(bs, num_heads)
         # An empty shard attended one dummy row: drop it from the DCP merge.
-        empty = self.asm_mla_dcp_empty[:bs]
-        o.masked_fill_(empty[:, None, None], 0.0)
-        lse.masked_fill_(empty[:, None], float("-inf"))
+        self._asm_mla_mask_empty_rows(o, lse, self.asm_mla_dcp_empty[:bs])
         return o, lse
 
     def _forward_decode_tlx(

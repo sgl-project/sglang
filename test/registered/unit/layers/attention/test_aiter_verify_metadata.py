@@ -37,11 +37,17 @@ def _rank0_shard_lens(kv_lens):
     return ((kv_lens + _DCP_SIZE - 1) // _DCP_SIZE).tolist()
 
 
-def _dcp_verify_backend(asm_cprr):
-    """An MLA backend at DCP8 rank 0, with the cuda graph buffers it allocates."""
+def _mla_backend():
+    """An MLA backend on CPU without the model runner its constructor takes."""
     backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
     backend.device = torch.device("cpu")
     backend.use_mla = True
+    return backend
+
+
+def _dcp_verify_backend(asm_cprr):
+    """An MLA backend at DCP8 rank 0, with the cuda graph buffers it allocates."""
+    backend = _mla_backend()
     backend.use_mla_dcp_asm = False
     backend._use_unified_verify = False
     backend.use_sliding_window_kv_pool = False
@@ -228,6 +234,64 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
         self.assertEqual(
             self._replay_shard_lens(asm_cprr=False), _rank0_shard_lens(_DCP_SEQ_LENS)
         )
+
+
+class TestAsmMlaDecodeSkipsTokenKvIndices(CustomTestCase):
+    """The gfx1250 asm MLA decode reads its own page table, so eager and graph replay
+    must both skip the token-level index build and leave its fields unset."""
+
+    def _metadata(self, *, eager, asm):
+        backend = _mla_backend()
+        backend.use_sliding_window_kv_pool = False
+        backend.decode_uses_page_table = False
+        backend.dcp_world_size = 1
+        backend.gfx1250_mla_asm_decode = asm
+        backend._use_mla_decode_persist_metadata = lambda: False
+        backend._uses_aiter_triton_mla_decode = lambda *_args: False
+        backend._partitions_for_max_seq_len = lambda _max_len: None
+        backend._get_kv_indices_scratch = lambda n, device: torch.zeros(
+            n, dtype=torch.int32, device=device
+        )
+        page_table_builds = []
+        backend._build_asm_mla_page_table = lambda *args: page_table_builds.append(args)
+        backend.kv_indptr = torch.zeros(_BATCH_SIZE + 1, dtype=torch.int32)
+        backend.qo_indptr_ = torch.zeros(_BATCH_SIZE + 1, dtype=torch.int32)
+        backend.kv_last_page_len = torch.ones(_BATCH_SIZE, dtype=torch.int32)
+        backend.cuda_graph_kv_last_page_len = backend.kv_last_page_len
+        backend.cuda_graph_kv_indices = torch.zeros(16, dtype=torch.int32)
+        backend.req_to_token = torch.zeros((_BATCH_SIZE, 8), dtype=torch.int32)
+        seq_lens = torch.tensor([3, 5], dtype=torch.int32)
+        batch = dict(
+            req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            seq_lens_sum=8,
+            forward_mode=ForwardMode.DECODE,
+            spec_info=None,
+        )
+        with patch.object(
+            aiter_backend, "create_flashinfer_kv_indices_triton", _NoopKernel()
+        ):
+            if eager:
+                backend.init_forward_metadata(
+                    SimpleNamespace(batch_size=_BATCH_SIZE, out_cache_loc=None, **batch)
+                )
+            else:
+                backend._apply_cuda_graph_metadata(
+                    bs=_BATCH_SIZE, verify_tokens_per_req=None, **batch
+                )
+        self.assertEqual(len(page_table_builds), int(asm))
+        return backend.forward_metadata
+
+    def test_eager_and_graph_agree(self):
+        for eager in (True, False):
+            with self.subTest(eager=eager):
+                skipped = self._metadata(eager=eager, asm=True)
+                self.assertIsNone(skipped.kv_indptr)
+                self.assertIsNone(skipped.kv_indices)
+                built = self._metadata(eager=eager, asm=False)
+                self.assertEqual(built.kv_indptr.tolist(), [0, 3, 8])
+                self.assertIsNotNone(built.kv_indices)
 
 
 class TestDeterministicMlaDecodeCheck(CustomTestCase):

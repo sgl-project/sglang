@@ -25,6 +25,8 @@ def memcpy_triton_kernel(
     ZERO_REST: tl.constexpr = False,
     dst_rows=0,
     src_rows=0,
+    add_ptr=None,
+    HAS_ADD: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     offset = tl.load(offset_ptr).to(tl.int64) * chunk_size
@@ -45,6 +47,12 @@ def memcpy_triton_kernel(
         # Under CP the count can exceed the rows this rank holds in src.
         copied = copied & (src_offs < src_numel)
         data = tl.load(src_ptr + src_offs, mask=copied & dst_mask, other=0)
+        if HAS_ADD:
+            # Rounded once to the dtype of dst, as torch's add.
+            addend = tl.load(add_ptr + src_offs, mask=copied & dst_mask, other=0)
+            data = (data.to(tl.float32) + addend.to(tl.float32)).to(
+                dst_ptr.dtype.element_ty
+            )
         tl.store(dst_ptr + offs, data, mask=dst_mask)
     elif offset_src:
         mask = offs < sz
@@ -60,11 +68,20 @@ def prod(x):
     return functools.reduce(lambda a, b: a * b, x, 1)
 
 
-def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
+def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False, addend=None):
     """Copy ``sz`` rows from ``src[offset:]`` to ``dst`` (``offset_src``) or from
-    ``src`` to ``dst[offset:]``. ``zero_rest`` also zeroes every other row of ``dst``."""
+    ``src`` to ``dst[offset:]``. ``zero_rest`` also zeroes every other row of ``dst``.
+    With ``addend`` (floating point, at most 32 bits, laid out as ``src``) the rows
+    copied are ``src + addend``; ``src`` is left as it is."""
     assert dim == 0, "dim != 0 unsupported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same shape"
+    if addend is not None:
+        assert addend.shape == src.shape and addend.dtype == src.dtype
+        assert addend.stride() == src.stride()
+        assert src.dtype.is_floating_point and src.dtype.itemsize <= 4
+        if not (zero_rest and _USE_FUSED_ZERO_REST):
+            src = src + addend
+            addend = None
     if zero_rest and not _USE_FUSED_ZERO_REST:
         dst.fill_(0)
         zero_rest = False
@@ -86,5 +103,7 @@ def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
         ZERO_REST=zero_rest,
         dst_rows=dst.shape[0],
         src_rows=src.shape[0],
+        add_ptr=addend,
+        HAS_ADD=addend is not None,
         num_warps=8 if _USE_FUSED_ZERO_REST else 4,
     )

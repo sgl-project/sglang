@@ -36,6 +36,7 @@ from sglang.srt.layers.dp_attention import (
     attn_cp_reduce_scatter_tensor,
     attn_tp_all_gather_into_tensor,
     attn_tp_reduce_scatter_tensor,
+    dp_fused_row_moves,
     dp_gather_partial,
     dp_gather_replicate,
     dp_reduce_scatter_tensor,
@@ -268,12 +269,23 @@ def dp_gather_sum(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[List[int]] = None,
+    addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """``addend``: rows this rank adds to ``hidden_states`` before the gather."""
     global_hidden_states = get_global_dp_buffer(get_parallel().tp_group)
-    dp_gather_partial(
-        global_hidden_states, hidden_states, forward_batch, cp_shard_counts
+    if addend is None and not dp_fused_row_moves(hidden_states):
+        dp_gather_partial(
+            global_hidden_states, hidden_states, forward_batch, cp_shard_counts
+        )
+        return global_hidden_states
+    return dp_gather_partial(
+        global_hidden_states,
+        hidden_states,
+        forward_batch,
+        cp_shard_counts,
+        addend=addend,
+        take_reduced=True,
     )
-    return global_hidden_states
 
 
 def move_rows(

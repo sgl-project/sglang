@@ -139,6 +139,86 @@ def cp_replicated(forward_mode, rows, seed):
     return group
 
 
+class TestFusedDpRowMoves(CustomTestCase):
+    def test_on_by_default_on_gfx1250_only(self):
+        rows = torch.zeros(1, HIDDEN, dtype=torch.bfloat16)
+        for gfx1250 in (True, False):
+            with (
+                self.subTest(gfx1250=gfx1250),
+                patch.object(dp_attention, "_is_gfx1250", gfx1250),
+            ):
+                self.assertEqual(dp_attention.dp_fused_row_moves(rows), gfx1250)
+                with dp_attention.envs.SGLANG_DP_FUSED_ROW_MOVES.override(False):
+                    self.assertFalse(dp_attention.dp_fused_row_moves(rows))
+
+    def test_gather_adds_residual_and_scatter_returns_it(self):
+        # Keep the real dispatch; the CPU copy stands in for the device kernel.
+        parallel = SimpleNamespace(
+            attn_tp_rank=0, attn_cp_rank=0, attn_cp_size=1, tp_group=None
+        )
+        batch = SimpleNamespace(
+            dp_padding_mode=DpPaddingMode.SUM_LEN,
+            dp_local_start_pos=torch.tensor(1),
+            dp_local_num_tokens=torch.tensor(2),
+        )
+
+        bf16, fp32 = torch.bfloat16, torch.float32
+        for hidden_dtype, residual_dtype, buffer_dtype, symm_mem, fused in (
+            (bf16, bf16, bf16, False, True),
+            (bf16, bf16, bf16, True, True),
+            (bf16, fp32, bf16, False, False),
+            (fp32, fp32, bf16, False, False),
+            (torch.double, torch.double, torch.double, False, False),
+        ):
+            buf = torch.full((4, HIDDEN), PAD_VALUE, dtype=buffer_dtype)
+            hidden = torch.full((3, HIDDEN), 2, dtype=hidden_dtype)
+            residual = torch.full_like(hidden, 3, dtype=residual_dtype)
+            with (
+                self.subTest(
+                    hidden=hidden_dtype,
+                    residual=residual_dtype,
+                    buf=buffer_dtype,
+                    symm_mem=symm_mem,
+                ),
+                patch.object(dp_attention, "_is_gfx1250", True),
+                patch.object(
+                    dp_attention, "is_symmetric_memory_enabled", return_value=symm_mem
+                ),
+                patch.object(dp_attention, "get_parallel", return_value=parallel),
+                patch_communicator("get_parallel", lambda: parallel),
+                patch_communicator("get_global_dp_buffer", lambda group: buf),
+                patch.object(dp_attention, "_note_dp_gather_in_prefill_graph"),
+                patch.object(
+                    dp_attention, "world_dp_gather_enabled", return_value=False
+                ),
+                patch.object(dp_attention, "dp_gather_is_variable", return_value=False),
+                patch.object(
+                    dp_attention, "memcpy_func", side_effect=dp_attention.memcpy_cpu
+                ) as copies,
+                patch.object(
+                    dp_attention, "tensor_model_parallel_all_reduce", lambda x: x + 1
+                ),
+            ):
+                gathered, back = comm_ops._dp_gather_sum_read(
+                    hidden, residual, batch, layernorm, gathers_residual=False
+                )
+                expected = torch.ones_like(buf)
+                expected[1:3] = 6
+                torch.testing.assert_close(gathered, expected)
+                expected_back = torch.full_like(residual, 6)
+                expected_back[2:] = 0
+                torch.testing.assert_close(back, expected_back)
+                gather_copy, scatter_copy = copies.call_args_list
+                self.assertEqual(gather_copy.kwargs["addend"] is not None, fused)
+                self.assertIsNone(scatter_copy.kwargs["addend"])
+                if symm_mem:
+                    # Copied back: the buffer may be in the symmetric pool.
+                    torch.testing.assert_close(buf, expected)
+                elif fused:
+                    # The reduction result was consumed without a copy back.
+                    torch.testing.assert_close(buf, expected - 1)
+
+
 class TestDpCpGather(CustomTestCase):
     def run_ranks(
         self,

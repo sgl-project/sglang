@@ -292,3 +292,51 @@ def quant_pad_mla_q(
             FP8_MAX=fp8_max,
         )
     return out[..., :d], scale
+
+
+@triton.jit
+def _mask_empty_rows_kernel(
+    o_ptr,
+    lse_ptr,
+    empty_ptr,
+    O_ROW: tl.constexpr,
+    LSE_ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(empty_ptr + row) != 0:
+        for start in range(0, O_ROW, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            tl.store(
+                o_ptr + row * O_ROW + offs,
+                tl.zeros([BLOCK], dtype=o_ptr.dtype.element_ty),
+                mask=offs < O_ROW,
+            )
+        for start in range(0, LSE_ROW, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            tl.store(
+                lse_ptr + row * LSE_ROW + offs,
+                tl.full([BLOCK], float("-inf"), dtype=lse_ptr.dtype.element_ty),
+                mask=offs < LSE_ROW,
+            )
+
+
+def mask_empty_mla_rows(
+    o: torch.Tensor, lse: torch.Tensor, empty: torch.Tensor
+) -> None:
+    """``o[empty] = 0`` and ``lse[empty] = -inf`` in one launch that writes the
+    empty rows only. ``o`` is ``(T, H, D)``, ``lse`` ``(T, H)``, ``empty`` a
+    bool ``(T,)``."""
+    t = empty.shape[0]
+    if t == 0:
+        return
+    assert o.is_contiguous() and lse.is_contiguous() and empty.is_contiguous()
+    assert o.shape[0] == t and lse.shape[0] == t and empty.dtype == torch.bool
+    _mask_empty_rows_kernel[(t,)](
+        o,
+        lse,
+        empty.view(torch.uint8),
+        O_ROW=o[0].numel(),
+        LSE_ROW=lse[0].numel(),
+        BLOCK=1024,
+    )

@@ -18,6 +18,7 @@ from sglang.srt.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    is_symmetric_memory_enabled,
     use_symmetric_memory,
 )
 from sglang.srt.elastic_ep.topology import (
@@ -702,9 +703,11 @@ from sglang.srt.distributed.utils import all_gather_single
 
 
 # TODO: write c++ kernel for cpu
-def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False):
+def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False, addend=None):
     assert dim == 0, "Only dim=0 supported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
+    if addend is not None:
+        src = src + addend
 
     total_rows_dst, total_rows_src = dst.shape[0], src.shape[0]
     dst_start, src_start = 0, 0
@@ -734,8 +737,21 @@ def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False):
 memcpy_func = memcpy_cpu if _is_cpu else memcpy_triton
 
 
-def memcpy(dst, src, dim, offset, sz, offset_src, zero_rest=False):
-    memcpy_func(dst, src, dim, offset, sz, offset_src, zero_rest=zero_rest)
+def memcpy(dst, src, dim, offset, sz, offset_src, zero_rest=False, addend=None):
+    memcpy_func(
+        dst, src, dim, offset, sz, offset_src, zero_rest=zero_rest, addend=addend
+    )
+
+
+def dp_fused_row_moves(tokens: torch.Tensor) -> bool:
+    """Whether a DP gather by all-reduce of ``tokens`` adds the residual in the
+    kernel that places the rank's rows, and may hand on the all-reduce's output
+    without copying it back: on gfx1250, unless SGLANG_DP_FUSED_ROW_MOVES is off."""
+    return (
+        _is_gfx1250
+        and tokens.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and envs.SGLANG_DP_FUSED_ROW_MOVES.get()
+    )
 
 
 def _cp_shard_rows(
@@ -754,7 +770,12 @@ def _dp_gather_via_all_reduce(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
-):
+    addend: Optional[torch.Tensor] = None,
+    take_reduced: bool = False,
+) -> torch.Tensor:
+    """``addend``: rows to add to ``local_tokens`` before they are gathered.
+    ``take_reduced``: the caller reads the gathered rows from the tensor
+    returned, which need not be ``global_tokens``."""
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
 
     assert local_tokens.is_contiguous()
@@ -765,6 +786,24 @@ def _dp_gather_via_all_reduce(
     writes = (is_partial or get_parallel().attn_tp_rank == 0) and (
         cp_shard_counts is not None or get_parallel().attn_cp_rank == 0
     )
+    fused = (
+        writes
+        and cp_shard_counts is None
+        and local_tokens.shape[0] > 0
+        and dp_fused_row_moves(local_tokens)
+        and local_tokens.dtype == global_tokens.dtype
+        and (
+            addend is None
+            or (
+                addend.shape == local_tokens.shape
+                and addend.dtype == local_tokens.dtype
+                and addend.is_contiguous()
+            )
+        )
+    )
+    if addend is not None and not fused:
+        local_tokens += addend
+        addend = None
 
     if local_tokens.shape[0] > 0 and writes:
         assert local_tokens.untyped_storage() is not global_tokens.untyped_storage(), (
@@ -780,6 +819,7 @@ def _dp_gather_via_all_reduce(
                 local_num_tokens,
                 False,
                 zero_rest=True,
+                addend=addend,
             )
         else:
             global_tokens.fill_(0)
@@ -803,7 +843,19 @@ def _dp_gather_via_all_reduce(
             global_tokens, group_name=get_parallel().tp_group.unique_name
         )
     else:
-        global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
+        reduced = tensor_model_parallel_all_reduce(global_tokens)
+        if (
+            take_reduced
+            and fused
+            and reduced is not global_tokens
+            and not is_symmetric_memory_enabled()
+        ):
+            # An out-of-place all-reduce: hand its output on as it is. Not with
+            # symmetric memory, whose pool may hold global_tokens but never holds
+            # this output.
+            return reduced
+        global_tokens[:] = reduced
+    return global_tokens
 
 
 def _dp_gather_via_all_gather(
@@ -1174,7 +1226,9 @@ def _dp_gather(
     cp_shard_counts: Optional[Sequence[int]] = None,
     *,
     attn_tp_replicated: bool = False,
-):
+    addend: Optional[torch.Tensor] = None,
+    take_reduced: bool = False,
+) -> torch.Tensor:
     """Gather each DP group's rows into its slot of the global buffer.
 
     Under attention CP, without ``cp_shard_counts`` the CP ranks of a DP group
@@ -1182,15 +1236,23 @@ def _dp_gather(
     each CP rank holds a different shard of the group's tokens and places its
     own (see dp_gather_partial). A caller whose CP ranks hold different rows
     passes the counts, or restores the full rows on every CP rank first.
+
+    ``addend`` and ``take_reduced``: see _dp_gather_via_all_reduce. Returns the
+    tensor that holds the gathered rows.
     """
     _note_dp_gather_in_prefill_graph()
     if get_parallel().attn_cp_size > 1:
         # Under CP the rows are placed before a sum: an all-gather takes a block
         # from every rank of the TP group, CP ranks included.
-        _dp_gather_via_all_reduce(
-            global_tokens, local_tokens, forward_batch, is_partial, cp_shard_counts
+        return _dp_gather_via_all_reduce(
+            global_tokens,
+            local_tokens,
+            forward_batch,
+            is_partial,
+            cp_shard_counts,
+            addend=addend,
+            take_reduced=take_reduced,
         )
-        return
     if dp_gather_is_variable(forward_batch):
         # The gatherv per-rank sizes MUST sum to the pre-allocated global buffer
         # (the MoE runs on the whole buffer, so any unfilled tail = garbage).
@@ -1206,22 +1268,31 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
+            if addend is not None:
+                local_tokens += addend
             _dp_gather_via_all_gatherv(global_tokens, local_tokens, _gatherv_sizes)
-            return
+            return global_tokens
     if (
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
     ):
+        if addend is not None:
+            local_tokens += addend
         _dp_gather_via_all_gather(
             global_tokens,
             local_tokens,
             is_partial,
             attn_tp_replicated=attn_tp_replicated,
         )
-    else:
-        _dp_gather_via_all_reduce(
-            global_tokens, local_tokens, forward_batch, is_partial
-        )
+        return global_tokens
+    return _dp_gather_via_all_reduce(
+        global_tokens,
+        local_tokens,
+        forward_batch,
+        is_partial,
+        addend=addend,
+        take_reduced=take_reduced,
+    )
 
 
 @triton.jit
@@ -1284,17 +1355,25 @@ def dp_gather_partial(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
-):
+    addend: Optional[torch.Tensor] = None,
+    take_reduced: bool = False,
+) -> torch.Tensor:
     """``cp_shard_counts``: when the CP ranks of a DP group hold different shards
     of its tokens, the rows of each shard that hold tokens; None when every CP
     rank holds all of them. A shard padded past its tokens has the padding
-    skipped here and zeroed by ``dp_scatter``."""
-    _dp_gather(
+    skipped here and zeroed by ``dp_scatter``.
+
+    ``addend``: rows to add to ``local_tokens`` before they are gathered.
+    Returns the gathered rows: ``global_tokens``, or with ``take_reduced``
+    possibly the output of the all-reduce that gathered them."""
+    return _dp_gather(
         global_tokens,
         local_tokens,
         forward_batch,
         is_partial=True,
         cp_shard_counts=cp_shard_counts,
+        addend=addend,
+        take_reduced=take_reduced,
     )
 
 
