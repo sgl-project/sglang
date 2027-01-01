@@ -197,6 +197,59 @@ class _OpenAIBackendTestCase(CustomTestCase):
             )
 
 
+class TestOpenAIStreamRetry(_OpenAIBackendTestCase):
+    def _handle(self, request):
+        if self.bodies:
+            return super()._handle(request)
+        body = json.loads(request.content)
+        self.bodies.append(body)
+        is_chat = request.url.path.endswith("/chat/completions")
+        piece = (
+            {"delta": {"content": self.prefix}} if is_chat else {"text": self.prefix}
+        )
+        chunk = {
+            "id": "first",
+            "created": 0,
+            "model": body["model"],
+            "object": "chat.completion.chunk" if is_chat else "text_completion",
+            "choices": [{"index": 0, **piece}],
+        }
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse([chunk, {"error": {"message": "Generation aborted"}}]),
+        )
+
+    @patch.object(openai_backend.time, "sleep")
+    def test_retry_only_before_text(self, sleep):
+        """Restarting after the caller received '4' would turn a new '7' into '47'."""
+        for is_chat in (True, False):
+            for prefix in ("4", ""):
+                with self.subTest(is_chat=is_chat, prefix=prefix):
+                    self.bodies.clear()
+                    sleep.reset_mock()
+                    self.prefix = prefix
+                    backend = self._backend("test", is_chat_model=is_chat)
+                    stream = openai_backend.openai_completion_stream(
+                        backend.client,
+                        backend.token_usage,
+                        is_chat=is_chat,
+                        model="test",
+                        prompt=[{"role": "user", "content": "q"}] if is_chat else "q",
+                    )
+                    self.assertEqual(next(stream)[0], prefix)
+                    if prefix:
+                        with self.assertRaisesRegex(
+                            openai_backend.openai.APIError, "Generation aborted"
+                        ):
+                            next(stream)
+                        self.assertEqual(len(self.bodies), 1)
+                        sleep.assert_not_called()
+                    else:
+                        self.assertEqual(list(stream), [("7", {})])
+                        self.assertEqual(len(self.bodies), 2)
+
+
 class TestOpenAIBackendAccounting(_OpenAIBackendTestCase):
     def test_select_adds_to_the_completion_token_total(self):
         """select must add its completion tokens to the running usage, not replace

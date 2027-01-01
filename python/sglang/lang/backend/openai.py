@@ -430,6 +430,7 @@ def openai_completion_stream(
         warnings.warn("EBNF is not officially supported by OpenAI endpoints. Ignoring.")
         del kwargs["ebnf"]
 
+    emitted_text = False
     for attempt in range(retries):
         try:
             if is_chat:
@@ -448,6 +449,7 @@ def openai_completion_stream(
                         content = ret.choices[0].delta.content
                     except IndexError:
                         content = None
+                    emitted_text = emitted_text or bool(content)
                     yield content or "", {}
             else:
                 generator = client.completions.create(
@@ -460,12 +462,16 @@ def openai_completion_stream(
                     if len(ret.choices) == 0:
                         continue
                     content = ret.choices[0].text
+                    emitted_text = emitted_text or bool(content)
                     yield content or "", {}
 
             token_usage.prompt_tokens += ret.usage.prompt_tokens
             token_usage.completion_tokens += ret.usage.completion_tokens
             break
         except (openai.APIError, openai.APIConnectionError, openai.RateLimitError) as e:
+            # A new request would append a second completion to the caller's prefix.
+            if emitted_text:
+                raise
             logger.error(f"OpenAI Error: {e}. Waiting 5 seconds...")
             time.sleep(5)
             if attempt == retries - 1:
