@@ -17,11 +17,10 @@ import torch
 from torch.multiprocessing import reductions
 
 from sglang.srt.utils.common import torch_release
-from sglang.srt.utils.device import is_mlu, is_musa, is_npu
+from sglang.srt.utils.device import is_mlu, is_npu
 
 _is_mlu = is_mlu()
 _is_npu = is_npu()
-_is_musa = is_musa()
 
 if _is_npu:
     from torch_npu.multiprocessing import reductions as npu_reductions
@@ -84,6 +83,8 @@ def register_sgl_tp_rank(rank: int):
 
 def _reduce_tensor_modified(*args, **kwargs):
     output_fn, output_args = reductions._reduce_tensor_original(*args, **kwargs)
+    if output_fn is not reductions.rebuild_cuda_tensor:
+        return output_fn, output_args
     output_args = _modify_tuple(
         output_args, _REDUCE_TENSOR_ARG_DEVICE_INDEX, _device_to_uuid
     )

@@ -7,8 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, set_mm_item_pad_values
+from sglang.srt.multimodal.cache.identity import should_skip_mm_content_hash
 
 
 def _is_cpu_feature(value: object) -> bool:
@@ -48,12 +48,14 @@ class MultimodalHashExecutor:
 
     async def set_pad_values(self, items: list[MultimodalDataItem]) -> None:
         cpu_items = []
+        skip_hash = should_skip_mm_content_hash()
+        inline_items = []
         for item in items:
             if not isinstance(item, MultimodalDataItem):
                 continue
             if (
                 item.identity is None
-                and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
+                and not skip_hash
                 and _is_cpu_feature(
                     (
                         item.feature,
@@ -64,7 +66,9 @@ class MultimodalHashExecutor:
             ):
                 cpu_items.append(item)
             else:
-                item.set_pad_value()
+                inline_items.append(item)
+        if inline_items:
+            set_mm_item_pad_values(inline_items)
 
         if not cpu_items:
             return

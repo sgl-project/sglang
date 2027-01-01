@@ -12,10 +12,11 @@ logger = logging.getLogger(__name__)
 
 
 class CudaVmmDriver:
-    def __init__(self):
+    def __init__(self, *, read_only=False):
         from sglang.srt.utils import cuda_vmm_utils
 
         self.cuda = cuda_vmm_utils
+        self.read_only = read_only
 
     def prepare_allocation(self, device, size, slots):
         pass
@@ -66,7 +67,13 @@ class CudaVmmDriver:
         )
 
     def reserve(self, size, prop, device_id, granularity, *, importing=False):
-        return self.cuda.VmmReservation(size, prop, device_id, alignment=granularity)
+        return self.cuda.VmmReservation(
+            size,
+            prop,
+            device_id,
+            alignment=granularity,
+            read_only=importing and self.read_only,
+        )
 
 
 class HipVmmDriver:

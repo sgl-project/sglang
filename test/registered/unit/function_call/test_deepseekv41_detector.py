@@ -9,8 +9,6 @@ from xgrammar.structural_tag import JSONSchemaFormat
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.protocol import (
-    Function,
-    Tool,
     ToolChoice,
     ToolChoiceFuncName,
 )
@@ -18,6 +16,7 @@ from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.deepseek_recipe_renderer import load_deepseek_recipe
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -28,32 +27,26 @@ EOS = "<｜end▁of▁sentence｜>"
 
 def _tools():
     return [
-        Tool(
-            type="function",
-            function=Function(
-                name="get_weather",
-                description="Get weather information",
-                parameters={
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            ),
+        function_tool(
+            name="get_weather",
+            description="Get weather information",
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
         ),
-        Tool(
-            type="function",
-            function=Function(
-                name="lookup",
-                description="Look up a value",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "limit": {"type": "integer"},
-                        "flags": {"type": "array"},
-                    },
+        function_tool(
+            name="lookup",
+            description="Look up a value",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "flags": {"type": "array"},
                 },
-            ),
+            },
         ),
     ]
 
@@ -243,14 +236,11 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
             "required": ["label", "child"],
             "additionalProperties": False,
         }
-        tree_tool = Tool(
-            type="function",
-            function=Function(
-                name="create_tree",
-                description="Create a recursive tree node",
-                parameters=schema,
-                strict=True,
-            ),
+        tree_tool = function_tool(
+            name="create_tree",
+            description="Create a recursive tree node",
+            parameters=schema,
+            strict=True,
         )
         begin = f'\n\n<{DSML} calls>\n<{DSML} invoke name="create_tree">\n'
         end = f"</{DSML} invoke>\n</{DSML} calls>"
@@ -358,14 +348,11 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
             "required": ["count", "wrap"],
             "additionalProperties": False,
         }
-        tool = Tool(
-            type="function",
-            function=Function(
-                name="wrap_tree",
-                description="Wrap a recursive node",
-                parameters=schema,
-                strict=True,
-            ),
+        tool = function_tool(
+            name="wrap_tree",
+            description="Wrap a recursive node",
+            parameters=schema,
+            strict=True,
         )
         constraint = FunctionCallParser([tool], "deepseekv41").get_structure_constraint(
             ToolChoice(function=ToolChoiceFuncName(name="wrap_tree"))
@@ -409,6 +396,45 @@ class TestDeepSeekV41ParameterGrammar(CustomTestCase):
             json.loads(parsed.calls[0].parameters),
             {"count": 1, "wrap": {"node": {"count": 2, "wrap": None}}},
         )
+
+
+class TestDeepSeekV41StringArgumentRoundTrip(CustomTestCase):
+    """V4.1 string arguments retain whitespace through a DSML round trip."""
+
+    def setUp(self):
+        self.tools = _tools()
+        self.query = "  def f():\n\treturn 1\n"
+        self.output = _render_assistant(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": json.dumps({"query": self.query, "limit": 2}),
+                        },
+                    }
+                ],
+            },
+            thinking=False,
+        ).removesuffix(EOS)
+
+    def test_non_streaming_keeps_whitespace(self):
+        calls = DeepSeekV41Detector().detect_and_parse(self.output, self.tools).calls
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            json.loads(calls[0].parameters), {"query": self.query, "limit": 2}
+        )
+
+    def test_streaming_keeps_whitespace(self):
+        detector = DeepSeekV41Detector()
+        arguments = ""
+        for char in self.output:
+            for call in detector.parse_streaming_increment(char, self.tools).calls:
+                arguments += call.parameters or ""
+        self.assertEqual(json.loads(arguments), {"query": self.query, "limit": 2})
 
 
 if __name__ == "__main__":

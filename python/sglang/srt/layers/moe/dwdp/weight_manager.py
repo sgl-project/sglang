@@ -130,10 +130,16 @@ class DWDPWeightManager:
             self.prefetch_layer(self._moe_layer_indices[1])
 
     def release(self) -> None:
-        if self._weight_buffer is not None:
-            self._weight_buffer.release()
-            self._weight_buffer = None
-        if self._transport is not None:
-            self._transport.release()
-            self._transport = None
+        if self._weight_buffer is None:
+            return
+
+        # Both the prefetch stream and compute streams can still use the mappings.
+        torch.cuda.synchronize(self._weight_buffer.device_id)
+        weight_buffer, self._weight_buffer = self._weight_buffer, None
+        transport, self._transport = self._transport, None
         self._peer_views.clear()
+        try:
+            weight_buffer.release()
+        finally:
+            if transport is not None:
+                transport.release()

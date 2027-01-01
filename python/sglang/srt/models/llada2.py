@@ -36,10 +36,6 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.attention.fused_set_kv_buffer import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -81,6 +77,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import is_non_idle_and_non_empty
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import LazyValue, is_cuda, is_npu
 
@@ -941,6 +938,7 @@ class LLaDA2MoeAttention(nn.Module):
             layer_id=layer_id,
             attn_type=AttentionType.ENCODER_ONLY,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
         self.alt_stream = alt_stream
@@ -977,7 +975,7 @@ class LLaDA2MoeAttention(nn.Module):
                 ),
                 rope_dim=self.rotary_dim,
             )
-            can_fuse_set_kv = False
+            rope_positions = None
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             if self.use_qk_norm:
@@ -989,31 +987,8 @@ class LLaDA2MoeAttention(nn.Module):
                     head_dim=self.head_dim,
                     alt_stream=self.alt_stream,
                 )
-            can_fuse_set_kv = (
-                self.head_dim == self.rotary_emb.rotary_dim
-                and enable_fused_set_kv_buffer(forward_batch)
-            )
-            q, k = self.rotary_emb(
-                positions,
-                q,
-                k,
-                fused_set_kv_buffer_arg=(
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if can_fuse_set_kv
-                    else None
-                ),
-            )
-        context_layer = self.attn(
-            q,
-            k,
-            v,
-            forward_batch,
-            save_kv_cache=not can_fuse_set_kv,
-        )
+            rope_positions = positions
+        context_layer = self.attn(q, k, v, forward_batch, positions=rope_positions)
         attn_output, _ = self.dense(context_layer)
         return attn_output
 
@@ -1290,8 +1265,8 @@ class LLaDA2MoeModelLM(nn.Module):
         del self.lm_head.weight
         self.model.word_embeddings.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @torch.no_grad()
     def forward(
