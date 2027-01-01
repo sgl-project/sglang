@@ -2153,7 +2153,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             remap_weight_name_to_dpsk_hf_format=lambda name, **kw: name,
             pp_group=NS(is_first_rank=True, is_last_rank=True),
             post_load_weights=Mock(),
-            _prewarm_mhc_kernels=Mock(),
+            _wait_for_ranks=Mock(),
         )
         weights = []
         for projection, shape in (
