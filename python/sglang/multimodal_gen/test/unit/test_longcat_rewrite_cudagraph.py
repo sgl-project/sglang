@@ -24,7 +24,7 @@ def _is_sm90_fa3_available() -> bool:
     try:
         import sgl_fa3  # noqa: F401
         import sgl_kernel  # noqa: F401
-    except Exception:
+    except (ImportError, OSError):
         return False
     return True
 

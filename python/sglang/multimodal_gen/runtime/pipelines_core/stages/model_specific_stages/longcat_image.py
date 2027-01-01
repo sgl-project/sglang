@@ -699,7 +699,7 @@ class LongCatPromptRewriteStage(PipelineStage):
                 "LongCatPromptRewriteStage: enabled SM90 FA3 + prefix-cache CUDA Graph decode (max_cache_len=%d).",
                 max_cache_len,
             )
-        except Exception as exc:
+        except (ImportError, OSError, RuntimeError) as exc:
             logger.warning(
                 "LongCatPromptRewriteStage: CUDA Graph decode unavailable (%s); falling back to eager.",
                 exc,
