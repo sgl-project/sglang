@@ -99,6 +99,26 @@ class TestMooncakeTrailingWindowLease(CustomTestCase):
         self.assertEqual(len(binding.calls[-1][1]), 4 * 4)
         self.assertEqual(result.restorable_prefix_pages, [1, 2])
 
+    def test_short_exist_reply_is_rejected(self):
+        """A short or empty batch_is_exist reply must raise rather than fail open on window lease or probe=False."""
+        trailing_only = [
+            t for t in _transfers() if t.hit_policy == PoolHitPolicy.TRAILING_PAGES
+        ]
+        for use_probe_key, bad_reply in (
+            (True, lambda _keys: []),
+            (True, lambda keys: [1] * (len(keys) - 1)),
+            (False, lambda _keys: []),
+        ):
+            with self.subTest(use_probe_key=use_probe_key):
+                binding = _ProbeBinding()
+                binding.batch_is_exist = bad_reply
+                store = _make_store(binding, kv_pages=4)
+                store.use_probe_key = use_probe_key
+                with self.assertRaisesRegex(
+                    ValueError, "wrong number of exist results"
+                ):
+                    store.batch_exists_v2(list(PAGES), trailing_only)
+
 
 if __name__ == "__main__":
     unittest.main()
