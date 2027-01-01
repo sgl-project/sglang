@@ -18,7 +18,9 @@ from __future__ import annotations
 import ctypes
 import itertools
 import logging
+import math
 import os
+import re
 import resource
 import shutil
 import signal
@@ -33,6 +35,7 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "available_cpu_count",
     "kill_process_tree",
     "set_ulimit",
     "delete_directory",
@@ -104,6 +107,8 @@ def kill_process_tree(
     include_parent: bool = True,
     skip_pid: int = None,
     wait_timeout: Optional[float] = 60,
+    *,
+    self_exit_code: int = 1,
 ):
     """Kill the process and all its child processes.
 
@@ -112,8 +117,11 @@ def kill_process_tree(
     returning without waiting leaves the GPU context, the pinned host memory
     and the ports held for seconds; pass `None` only where blocking is
     unacceptable, such as a `__del__`. The `parent_pid == os.getpid()` branch
-    calls `sys.exit(0)` and cannot wait for itself -- use
-    `include_parent=False` if child reap must finish first.
+    sends SIGKILL to itself and, if that does not terminate the process (e.g.
+    Linux container PID 1 ignores self-sent SIGKILL), calls
+    `os._exit(self_exit_code)` directly so failures do not report exit 0 and
+    background-thread callers still terminate the process; it cannot wait for
+    itself -- use `include_parent=False` if child reap must finish first.
     """
     logger.info(
         f"kill_process_tree called: parent_pid={parent_pid}, "
@@ -144,7 +152,10 @@ def kill_process_tree(
         try:
             if parent_pid == os.getpid():
                 itself.kill()
-                sys.exit(0)
+                # Linux container PID 1 ignores self-sent SIGKILL; exit the whole
+                # process directly without flushing stdio (flushing from a SIGQUIT
+                # handler or into a backpressured log pipe can deadlock).
+                os._exit(self_exit_code)
 
             itself.kill()
 
@@ -189,6 +200,125 @@ def delete_directory(dirpath):
         shutil.rmtree(dirpath)
     except OSError as e:
         logger.warning("Failed to delete directory %s: %s", dirpath, e.strerror)
+
+
+def available_cpu_count() -> int:
+    """CPUs this process can keep busy: its affinity, capped by its cgroup's CPU quota.
+
+    A container limited to a few CPUs still sees every host CPU in its affinity,
+    which is what thread pools size themselves by.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count() or 1
+    quota = _cgroup_cpu_quota()
+    return count if quota is None else max(1, min(count, math.ceil(quota)))
+
+
+_PROC_CGROUP = "/proc/self/cgroup"
+_PROC_MOUNTINFO = "/proc/self/mountinfo"
+
+
+def _cgroup_cpu_quota(
+    *,
+    proc_cgroup: str = _PROC_CGROUP,
+    mountinfo: str = _PROC_MOUNTINFO,
+) -> Optional[float]:
+    """The CPU quota, in CPUs, set on this process's own cgroup.
+
+    None if unlimited or unknown. A cgroup mount can expose a subtree of the
+    hierarchy, so the process's path is taken relative to the mounted root that
+    contains it. Quotas on parent cgroups are deliberately not read.
+    """
+    try:
+        with open(proc_cgroup) as f:
+            entries = [
+                (controllers, path)
+                for _, controllers, path in (
+                    line.split(":", 2) for line in f.read().splitlines()
+                )
+            ]
+        with open(mountinfo) as f:
+            mounts = [_parse_mountinfo_line(line) for line in f.read().splitlines()]
+    except (OSError, ValueError, IndexError):
+        return None
+    quotas = []
+    for controllers, path in entries:
+        if controllers == "":
+            fstype, controller, read = "cgroup2", None, _read_cgroup2_quota
+        elif "cpu" in controllers.split(","):
+            fstype, controller, read = "cgroup", "cpu", _read_cgroup1_quota
+        else:
+            continue
+        directories = _cgroup_directories(
+            mounts, path=path, fstype=fstype, controller=controller
+        )
+        # Several mounts showing the path may cover one another, so none is trusted.
+        if len(directories) != 1:
+            continue
+        mount_point, parts = directories[0]
+        quota = read(os.path.join(mount_point, *parts))
+        if quota is not None:
+            quotas.append(quota)
+    return min(quotas, default=None)
+
+
+def _parse_mountinfo_line(line: str) -> tuple[str, str, str, set[str]]:
+    """(root, mount point, fstype, super options) of one /proc/self/mountinfo line."""
+    fields, _, tail = line.partition(" - ")
+    fields, tail = fields.split(), tail.split()
+    return (
+        _unescape_mount_path(fields[3]),
+        _unescape_mount_path(fields[4]),
+        tail[0],
+        set(tail[2].split(",")),
+    )
+
+
+def _unescape_mount_path(value: str) -> str:
+    # mountinfo writes space, tab, newline and backslash as octal escapes.
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+
+
+def _cgroup_directories(
+    mounts: list[tuple[str, str, str, set[str]]],
+    *,
+    path: str,
+    fstype: str,
+    controller: Optional[str],
+) -> list[tuple[str, list[str]]]:
+    """Each mount point showing `path`, with `path`'s parts below that mount's root."""
+    directories = []
+    for root, mount_point, mount_fstype, options in mounts:
+        if mount_fstype != fstype or (controller and controller not in options):
+            continue
+        relative = os.path.relpath(path, root)
+        if relative == ".." or relative.startswith("../"):
+            continue
+        parts = [part for part in relative.split("/") if part not in ("", ".")]
+        directories.append((mount_point, parts))
+    return directories
+
+
+def _read_cgroup2_quota(directory: str) -> Optional[float]:
+    try:
+        with open(os.path.join(directory, "cpu.max")) as f:
+            quota, period = f.read().split()
+    except (OSError, ValueError):
+        return None
+    return None if quota == "max" else int(quota) / int(period)
+
+
+def _read_cgroup1_quota(directory: str) -> Optional[float]:
+    try:
+        with open(os.path.join(directory, "cpu.cfs_quota_us")) as f:
+            quota = int(f.read())
+        with open(os.path.join(directory, "cpu.cfs_period_us")) as f:
+            period = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return None if quota <= 0 else quota / period
 
 
 def set_gpu_proc_affinity(gpu_id: int):

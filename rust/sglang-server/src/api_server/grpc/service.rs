@@ -31,7 +31,7 @@ use crate::message::io_struct::{
     TensorWeightUpdate, WeightsSendGroup, WeightsUpdateGroup,
 };
 use crate::message::request::{GenerationPolicy, into_requests};
-use crate::message::wire::{ClientMaxNewTokens, fill_preferred_sampling};
+use crate::message::wire::{ClientMaxNewTokens, clear_remaining_context, fill_preferred_sampling};
 use crate::utils::environ;
 
 pub(super) type ResponseStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -228,6 +228,7 @@ impl SglangService for GrpcService {
         // Protobuf has no null: a field the client left unset takes the
         // schema default, as an absent JSON key does.
         request.apply_absent_defaults();
+        clear_remaining_context(request.sampling_params.as_mut(), &client_max_new_tokens);
         let stream = request.stream.unwrap_or(false);
         let (mut payloads, is_batch) = into_requests(request, &self.config.generation_policy)
             .map_err(|error| {
@@ -1468,6 +1469,7 @@ mod tests {
             prompt_tokens: 3,
             cached_tokens: 2,
             reasoning_tokens: 0,
+            spec_verify_ct: 0,
             text: text.into(),
             completion_tokens: 1,
             stop_token_trimmed: false,
@@ -1941,6 +1943,8 @@ mod tests {
         assert!(second.admission.try_accept());
         assert_eq!(first.request.text.as_deref(), Some("a"));
         assert_eq!(second.request.text.as_deref(), Some("b"));
+        first.sink.try_send(ResponseItem::PrefillStarted).unwrap();
+        second.sink.try_send(ResponseItem::PrefillStarted).unwrap();
         first
             .sink
             .try_send(ResponseItem::Error(crate::utils::error::Error::Validation(
@@ -2013,6 +2017,52 @@ mod tests {
                     intake.request.max_new_tokens_defaulted,
                 ),
                 expected
+            );
+        }
+    }
+
+    /// `use_remaining_context` is protobuf's explicit null: no limit survives the
+    /// preferred and schema fills, but one the client sent still wins.
+    #[tokio::test]
+    async fn use_remaining_context_leaves_an_unset_limit_unbounded() {
+        let preferred = PreferredSamplingParams(serde_json::json!({"max_new_tokens": 32}));
+        let harness = Harness::build(
+            1,
+            false,
+            Duration::from_secs(1),
+            true,
+            Some(preferred),
+            test_server_args(),
+        );
+        for (max_new_tokens, expected, defaulted) in
+            [(None, None, true), (Some(100), Some(100), false)]
+        {
+            let mut request = ids_request(&[1], None);
+            request.sampling_params = Some(api::SamplingParamsOrList {
+                value: Some(api::sampling_params_or_list::Value::One(
+                    api::SamplingParams {
+                        max_new_tokens,
+                        // Above the preferred 32: verifying a filled limit would reject it.
+                        min_new_tokens: Some(64),
+                        use_remaining_context: Some(true),
+                        ..Default::default()
+                    },
+                )),
+            });
+            let _stream = harness
+                .service
+                .generate(Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+
+            let intake = harness.next_generation().await;
+            assert_eq!(
+                (
+                    intake.request.sampling_params.max_new_tokens,
+                    intake.request.max_new_tokens_defaulted,
+                ),
+                (expected, defaulted)
             );
         }
     }
@@ -2258,6 +2308,10 @@ mod tests {
                 allow_auto_truncate: true,
                 skip_tokenizer_init: true,
                 num_reserved_tokens: 4,
+                deployment_info: crate::message::config::DeploymentInfo {
+                    disaggregation_decode_allocation_policy: Some("prefill_start".into()),
+                    ..Default::default()
+                },
                 ..test_server_args()
             },
         );
@@ -2288,6 +2342,13 @@ mod tests {
         assert!(info.allow_auto_truncate);
         assert!(info.skip_tokenizer_init);
         assert_eq!(info.num_reserved_tokens, 4);
+        assert_eq!(info.proto_version, sglang_api_types::VERSION);
+        assert_eq!(
+            info.deployment_info
+                .as_ref()
+                .and_then(|d| d.disaggregation_decode_allocation_policy.as_deref()),
+            Some("prefill_start")
+        );
     }
 
     /// gRPC `GetServerInfo` advertises the same nonempty owning-runtime id on
@@ -2621,5 +2682,41 @@ mod tests {
         assert_eq!(harness.abort_rx.try_recv().unwrap().rid(), &intake.rid);
         drop(stream);
         assert!(harness.abort_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn prefill_started_emits_item_before_frames_on_grpc_stream() {
+        for stream_flag in [true, false] {
+            let harness = Harness::new(2, false, Duration::from_secs(1));
+            let mut req = text_request("prompt", "prefill-req");
+            req.stream = Some(stream_flag);
+            let mut stream = harness
+                .service
+                .generate(Request::new(req))
+                .await
+                .unwrap()
+                .into_inner();
+
+            let intake = harness.next_generation().await;
+            assert!(intake.admission.try_accept());
+            intake.sink.try_send(ResponseItem::PrefillStarted).unwrap();
+
+            let first = stream.next().await.unwrap().unwrap();
+            assert_eq!(
+                first.item,
+                Some(api::generate_stream_item::Item::PrefillStarted(
+                    api::PrefillStarted {}
+                )),
+                "stream={stream_flag}"
+            );
+
+            intake
+                .sink
+                .try_send(ResponseItem::Done(chunk(&intake.rid, "ok", 7, true)))
+                .unwrap();
+            assert_eq!(frame(stream.next().await.unwrap().unwrap()).text, "ok");
+            assert!(stream.next().await.is_none());
+            assert!(harness.abort_rx.try_recv().is_err());
+        }
     }
 }
