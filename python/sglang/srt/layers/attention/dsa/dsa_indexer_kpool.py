@@ -46,7 +46,8 @@ from sglang.srt.utils import (
 if is_cuda():
     try:
         import deep_gemm
-    except ImportError as e:
+    # DeepGEMM raises AssertionError when it finds no CUDA toolkit.
+    except (ImportError, AssertionError) as e:
         deep_gemm = e
 
 if is_npu():
