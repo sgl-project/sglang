@@ -32,10 +32,10 @@ def _published(model):
     }
 
 
-def _weight_updater(model, published_weight_info):
+def _weight_updater(model, published_weight_locations):
     model_runner = SimpleNamespace(
         remote_instance_weight_transporter=SimpleNamespace(
-            weight_info=published_weight_info
+            weight_locations=published_weight_locations
         )
     )
     return WeightUpdater(
@@ -104,7 +104,7 @@ class TestDerivedState(CustomTestCase):
         fused allreduce kernels would read the old `gemma_weight`."""
         model = torch.nn.Module()
         model.norm = GemmaRMSNorm(4)
-        weight_updater = _weight_updater(model, published_weight_info=None)
+        weight_updater = _weight_updater(model, published_weight_locations=None)
         new_weight = torch.tensor([0.5, -0.25, 0.0, 2.0])
 
         with _postprocess(lambda model, device: None):

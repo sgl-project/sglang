@@ -43,9 +43,11 @@ def _start_bootstrap_server():
     raise TimeoutError(f"the bootstrap server on {url} did not start")
 
 
-def _publish(role, session_id, port, nixl_agent=None):
+def _publish(role, session_id, port, *, nixl_agent=None, with_transfer_engine=True):
     model_config = SimpleNamespace(
-        remote_instance_weight_loader_backend=None, engine_info_bootstrap_port=port
+        remote_instance_weight_loader_backend=None,
+        remote_instance_weight_loader_start_seed_via_nixl=nixl_agent is not None,
+        engine_info_bootstrap_port=port,
     )
     with (
         patch.object(
@@ -55,16 +57,21 @@ def _publish(role, session_id, port, nixl_agent=None):
         ),
         patch.object(transporter_mod, "get_model", lambda: model_config),
         patch.object(
-            transporter_mod, "remote_instance_transfer_engine_enabled", lambda: True
+            transporter_mod,
+            "remote_instance_transfer_engine_enabled",
+            lambda: with_transfer_engine,
+        ),
+        patch.object(
+            transporter_mod, "register_weight_memory", lambda model, engine: None
         ),
         patch.object(
             transporter_mod,
-            "register_memory_region",
-            lambda model, engine: {f"{role}.weight": (1, 4, 2)},
+            "describe_weight_locations",
+            lambda model: {f"{role}.weight": (1, 4, 2)},
         ),
     ):
         transporter = RemoteInstanceWeightTransporter(
-            server_args=SimpleNamespace(registers_parallelism_config=lambda: True),
+            server_args=SimpleNamespace(publishes_rank_info=lambda: True),
             get_model=lambda: torch.nn.Module(),
             gpu_id=3,
         )
@@ -76,7 +83,7 @@ def _publish(role, session_id, port, nixl_agent=None):
         transporter.parallelism_config = SimpleNamespace(
             to_dict=lambda: {"published_by": role}
         )
-        transporter.maybe_register_and_publish_weight_info(role=role)
+        transporter.publish_rank_info(role=role)
 
 
 class TestTransports(CustomTestCase):
@@ -163,6 +170,74 @@ class TestPublicationRoles(CustomTestCase):
         self.assertEqual(
             get("get_parallelism_config", role="draft"), {"published_by": "draft"}
         )
+        self.assertEqual(
+            get("get_rank_info"),
+            {
+                "parallelism_config": {"published_by": "target"},
+                "weight_locations": {"target.weight": [1, 4, 2]},
+                "transfer_engine_info": {
+                    "transport": "mooncake",
+                    "session_id": "target-session",
+                },
+            },
+        )
+
+    def test_a_rank_without_a_transfer_engine_publishes_no_transfer_engine_info(self):
+        """Only a rank whose weights a transfer engine registered has transport info to name; its layout still publishes."""
+        server, url = _start_bootstrap_server()
+        self.addCleanup(server.close)
+        _publish("target", None, server.port, with_transfer_engine=False)
+
+        def get(path):
+            return requests.get(f"{url}/{path}", params={"rank": 0})
+
+        self.assertEqual(get("get_transfer_engine_info").status_code, 404)
+        self.assertEqual(
+            get("get_parallelism_config").json(), {"published_by": "target"}
+        )
+        self.assertEqual(
+            get("get_rank_info").json(),
+            {
+                "parallelism_config": {"published_by": "target"},
+                "weight_locations": None,
+                "transfer_engine_info": None,
+            },
+        )
+
+    def test_a_malformed_rank_info_put_does_not_corrupt_an_existing_record(self):
+        """Rejected PUTs must not overwrite a valid record or break subsequent GET views."""
+        server, url = _start_bootstrap_server()
+        self.addCleanup(server.close)
+        _publish("target", "target-session", server.port)
+
+        for bad_rank_info in (
+            {"parallelism_config": {}, "weight_locations": None},
+            {
+                "parallelism_config": {},
+                "weight_locations": None,
+                "transfer_engine_info": {},
+            },
+            "not-a-dict",
+        ):
+            resp = requests.put(
+                f"{url}/register_rank_info",
+                json={"role": "target", "tp_rank": 0, "rank_info": bad_rank_info},
+                timeout=5,
+            )
+            self.assertEqual(resp.status_code, 400)
+
+        self.assertEqual(
+            requests.get(
+                f"{url}/get_transfer_engine_info", params={"rank": 0}
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            requests.get(f"{url}/get_rank_info", params={"rank": 0}).json()[
+                "transfer_engine_info"
+            ]["session_id"],
+            "target-session",
+        )
 
     def test_a_nixl_runner_publishes_its_agent_after_registering_its_weights(self):
         """A peer writes through the agent metadata: taken before registration, it lacks the weights' remote keys."""
@@ -175,18 +250,19 @@ class TestPublicationRoles(CustomTestCase):
                 events.append("metadata")
                 return b"keys"
 
-        def register_memory_region_nixl(model, nixl_agent, gpu_id):
+        def register_weight_memory_nixl(model, nixl_agent, gpu_id):
             events.append(("registered", gpu_id))
-            return {"target.weight": (1, 4, 2)}, "registration"
+            return "registration"
 
         with patch.object(
-            transporter_mod, "register_memory_region_nixl", register_memory_region_nixl
+            transporter_mod, "register_weight_memory_nixl", register_weight_memory_nixl
         ):
             _publish("target", None, server.port, nixl_agent=_FakeNixlAgent())
 
         info = requests.get(
             f"{url}/get_transfer_engine_info", params={"rank": 0}
         ).json()["remote_instance_transfer_engine_info"]
+        rank_info = requests.get(f"{url}/get_rank_info", params={"rank": 0}).json()
         self.assertEqual(events, [("registered", 3), "metadata"])
         self.assertEqual(
             info,
@@ -197,6 +273,18 @@ class TestPublicationRoles(CustomTestCase):
                 "weights_info_dict": {"target.weight": [1, 4, 2]},
             },
         )
+        self.assertEqual(
+            rank_info,
+            {
+                "parallelism_config": {"published_by": "target"},
+                "weight_locations": {"target.weight": [1, 4, 2]},
+                "transfer_engine_info": {
+                    "transport": "nixl",
+                    "agent_metadata": "a2V5cw==",
+                    "gpu_id": 3,
+                },
+            },
+        )
 
     def test_drafts_publish_once_their_pools_bind_the_targets_embed_and_head(self):
         """EAGLE binds the target's embed and head into its draft while allocating the draft's pools; a table
@@ -204,7 +292,7 @@ class TestPublicationRoles(CustomTestCase):
         events = []
 
         class _Transporter:
-            def maybe_register_and_publish_weight_info(self, role):
+            def publish_rank_info(self, role):
                 events.append(("published", role))
 
         runner = SimpleNamespace(remote_instance_weight_transporter=_Transporter())
