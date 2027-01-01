@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import threading
+import weakref
 from functools import cache
 
 import torch
@@ -20,9 +21,6 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     peek_global_component_residency_manager,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
-    ComposedPipelineBase,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -40,12 +38,23 @@ class _ThreadState(threading.local):
         self.weights_epoch: int | None = None
         self.gates: dict[tuple, BitExactFusionGate] = {}
         self.workspaces: dict[tuple, torch.Tensor] = {}
+        self.layer_lora_ref: weakref.ReferenceType | None = None
+        self.layer_lora_epoch: int | None = None
+        self.layer_lora_counts: tuple[int, int, int] | None = None
+        self.layer_lora_active: bool = False
 
-    def clear(self) -> None:
+    def clear_gates(self) -> None:
         if self.gates or self.workspaces:
             self.gates.clear()
             self.workspaces.clear()
         self.weights_epoch = None
+
+    def clear(self) -> None:
+        self.clear_gates()
+        self.layer_lora_ref = None
+        self.layer_lora_epoch = None
+        self.layer_lora_counts = None
+        self.layer_lora_active = False
 
 
 _STATE = _ThreadState()
@@ -87,42 +96,83 @@ def _current_pipeline():
     return None if manager is None else manager.pipeline
 
 
-def _has_live_lora(pipeline) -> bool:
+def _any_layer_has_lora_state(layer_dicts) -> bool:
+    return any(
+        layer.merged
+        or not layer.disable_lora
+        or layer.lora_A is not None
+        or bool(layer.lora_weights_list)
+        for layers in layer_dicts
+        for layer in layers.values()
+    )
+
+
+def _has_installed_lora(pipeline, *, use_cache: bool = False) -> bool:
     if get_request_lora_graph_key() is not None:
         return True
-    if pipeline is None:
+    if not isinstance(pipeline, LoRAPipeline):
         return False
-    if isinstance(pipeline, LoRAPipeline):
-        return (
-            pipeline.lora_initialized
-            or bool(pipeline.cur_adapter_name)
-            or bool(pipeline.cur_adapter_config)
-            or any(pipeline.is_lora_merged.values())
-            or pipeline._request_lora is not None
-        )
-    if isinstance(pipeline, ComposedPipelineBase):
-        return pipeline.is_lora_set()
-    return False
+    if (
+        bool(pipeline.cur_adapter_name)
+        or bool(pipeline.cur_adapter_config)
+        or any(pipeline.is_lora_merged.values())
+        or pipeline._request_lora is not None
+    ):
+        return True
+    if not pipeline.lora_initialized:
+        return False
+
+    # Distinguish failed /v1/set_lora wrapper creation from installed dynamic or
+    # weight-update adapters by checking the wrapped layers.
+    layer_dicts = (
+        pipeline.lora_layers,
+        pipeline.lora_layers_transformer_2,
+        pipeline.lora_layers_critic,
+    )
+    if not use_cache:
+        return _any_layer_has_lora_state(layer_dicts)
+
+    epoch = conditioning_weights_epoch()
+    counts = (len(layer_dicts[0]), len(layer_dicts[1]), len(layer_dicts[2]))
+    if (
+        _STATE.layer_lora_ref is not None
+        and _STATE.layer_lora_ref() is pipeline
+        and _STATE.layer_lora_epoch == epoch
+        and _STATE.layer_lora_counts == counts
+    ):
+        return _STATE.layer_lora_active
+    has_state = _any_layer_has_lora_state(layer_dicts)
+    _STATE.layer_lora_ref = weakref.ref(pipeline)
+    _STATE.layer_lora_epoch = epoch
+    _STATE.layer_lora_counts = counts
+    _STATE.layer_lora_active = has_state
+    return has_state
 
 
-def _supported_service(args, *, pipeline=None) -> bool:
+def _supported_service(args, *, pipeline=None, use_layer_cache: bool = False) -> bool:
     # Match the resolved pipeline rather than --model-id, which is optional.
-    return (
+    if not (
         type(args.pipeline_config) is Wan2_2_T2V_A14B_Config
         and args.num_gpus == 1
         and args.lora_path is None
         and not args.lora_paths
         and not args.allow_request_lora_paths
-        and not _has_live_lora(pipeline)
         and not args.enable_torch_compile
         and not args.enable_breakable_cuda_graph
-    )
+    ):
+        return False
+    if _has_installed_lora(pipeline, use_cache=use_layer_cache):
+        logger.warning_once(
+            "Wan SM120 fixed-tile linear disabled because a LoRA adapter is installed"
+        )
+        return False
+    return True
 
 
 def _gate_for_key(key: tuple) -> BitExactFusionGate:
     epoch = conditioning_weights_epoch()
     if _STATE.weights_epoch != epoch:
-        _STATE.clear()
+        _STATE.clear_gates()
         _STATE.weights_epoch = epoch
     gate = _STATE.gates.get(key)
     if gate is None:
@@ -150,7 +200,7 @@ def _run_fixed_tile(
         return None
 
     needs_verify = not gate.verified
-    # Retain the ordinary result if the extra parity buffer does not fit.
+    # Retain the ordinary result if first-use parity allocation or check OOMs.
     reference = F.linear(x, weight, bias) if needs_verify else None
     try:
         workspace = (
@@ -159,46 +209,46 @@ def _run_fixed_tile(
             else _STATE.workspaces[key]
         )
         out = x.new_empty((*x.shape[:-1], weight.shape[0]))
+        status = module.fixed_tile_linear(
+            out.view(rows, -1), x.view(rows, -1), weight, bias, workspace
+        )
+        if status:
+            logger.warning(
+                "Wan SM120 fixed-tile linear unavailable for %s, status %s, rows=%s",
+                weight_shape,
+                status,
+                rows,
+            )
+            gate.disable()
+            _STATE.workspaces.pop(key, None)
+            return reference
+        if needs_verify:
+            result = gate.accept_or_fallback(
+                out,
+                reference,
+                equal=_bit_exact_bf16,
+                logger=logger,
+            )
+            if gate.verified:
+                logger.info(
+                    "Wan SM120 fixed-tile linear verified Torch parity for %s, rows=%s",
+                    weight_shape,
+                    rows,
+                )
+                _STATE.workspaces[key] = workspace
+            return result
+        return out
     except torch.OutOfMemoryError:
         if not needs_verify:
             raise
         logger.warning(
-            "Wan SM120 fixed-tile linear parity buffer unavailable for %s, rows=%s",
+            "Wan SM120 fixed-tile linear parity check unavailable for %s, rows=%s",
             weight_shape,
-            rows,
-        )
-        gate.disable()
-        return reference
-
-    status = module.fixed_tile_linear(
-        out.view(rows, -1), x.view(rows, -1), weight, bias, workspace
-    )
-    if status:
-        logger.warning(
-            "Wan SM120 fixed-tile linear unavailable for %s, status %s, rows=%s",
-            weight_shape,
-            status,
             rows,
         )
         gate.disable()
         _STATE.workspaces.pop(key, None)
         return reference
-    if needs_verify:
-        result = gate.accept_or_fallback(
-            out,
-            reference,
-            equal=_bit_exact_bf16,
-            logger=logger,
-        )
-        if gate.verified:
-            logger.info(
-                "Wan SM120 fixed-tile linear verified Torch parity for %s, rows=%s",
-                weight_shape,
-                rows,
-            )
-            _STATE.workspaces[key] = workspace
-        return result
-    return out
 
 
 def prepare_wan_sm120_linear(args, device: torch.device) -> None:
@@ -213,10 +263,8 @@ def try_wan_sm120_linear(
     if x.ndim not in (2, 3) or (x.ndim == 3 and x.shape[0] != 1):
         return None
     rows = x.shape[-2]
-    weight_shape = tuple(weight.shape)
     if (
         rows not in _SUPPORTED_ROWS
-        or weight_shape not in _WEIGHT_SHAPES
         or bias is None
         or not x.is_cuda
         or x.dtype is not torch.bfloat16
@@ -227,8 +275,10 @@ def try_wan_sm120_linear(
         or torch.compiler.is_compiling()
     ):
         return None
+    weight_shape = tuple(weight.shape)
     if (
-        not _is_rtx_5090(x.device)
+        weight_shape not in _WEIGHT_SHAPES
+        or not _is_rtx_5090(x.device)
         or not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         or torch.backends.cuda.cublaslt_workspace_size() != _WORKSPACE_BYTES
     ):
@@ -237,8 +287,12 @@ def try_wan_sm120_linear(
     context = get_forward_context_or_none()
     if context is None or context.forward_batch is None or context.quality != "exact":
         return None
-    if not _supported_service(get_global_server_args(), pipeline=_current_pipeline()):
-        _STATE.clear()
+    if not _supported_service(
+        get_global_server_args(),
+        pipeline=_current_pipeline(),
+        use_layer_cache=True,
+    ):
+        _STATE.clear_gates()
         return None
 
     with torch.cuda.device(x.device):

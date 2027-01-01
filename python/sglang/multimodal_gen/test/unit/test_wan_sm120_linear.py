@@ -1,9 +1,11 @@
 """Gating, strict JIT compilation, live LoRA, and per-shape parity invariants for Wan SM120 fixed-tile linear."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
 from torch.nn import functional as F
 
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
@@ -18,6 +20,7 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
     invalidate_conditioning_caches,
 )
 from sglang.multimodal_gen.runtime.layers import wan_sm120_linear
+from sglang.multimodal_gen.runtime.layers.lora.linear import LinearWithLoRA
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 
 
@@ -27,6 +30,9 @@ class _StubLoRAPipeline(LoRAPipeline):
         self.cur_adapter_name = {}
         self.cur_adapter_config = {}
         self.is_lora_merged = {}
+        self.lora_layers = {}
+        self.lora_layers_transformer_2 = {}
+        self.lora_layers_critic = {}
         self._request_lora = None
 
     def create_pipeline_stages(self, server_args) -> None:
@@ -37,10 +43,12 @@ class _StubLoRAPipeline(LoRAPipeline):
 def _reset_wan_sm120_state():
     wan_sm120_linear._STATE.clear()
     wan_sm120_linear._jit_module.cache_clear()
+    wan_sm120_linear.logger.warning_once.cache_clear()
     set_request_lora_graph_key(None)
     yield
     wan_sm120_linear._STATE.clear()
     wan_sm120_linear._jit_module.cache_clear()
+    wan_sm120_linear.logger.warning_once.cache_clear()
     set_request_lora_graph_key(None)
 
 
@@ -85,8 +93,8 @@ def test_other_wan_pipelines_are_rejected():
         )
 
 
-def test_live_lora_adapter_disables_service(monkeypatch):
-    """Adapters installed after startup via /v1/set_lora or per-request LoRA must disable the fast path."""
+def test_live_lora_adapter_disables_service_and_logs_once(monkeypatch, caplog):
+    """Empty wrappers from a rejected /v1/set_lora keep the fast path; installed adapters disable it and log once."""
     args = _args(Wan2_2_T2V_A14B_Config())
     pipeline = _StubLoRAPipeline()
     monkeypatch.setattr(
@@ -94,26 +102,80 @@ def test_live_lora_adapter_disables_service(monkeypatch):
         "peek_global_component_residency_manager",
         lambda: SimpleNamespace(pipeline=pipeline),
     )
-    assert wan_sm120_linear._supported_service(
-        args, pipeline=wan_sm120_linear._current_pipeline()
-    )
 
-    pipeline.lora_initialized = True
-    pipeline.cur_adapter_name["transformer"] = "style"
-    pipeline.is_lora_merged["transformer"] = True
-    assert not wan_sm120_linear._supported_service(
-        args, pipeline=wan_sm120_linear._current_pipeline()
-    )
+    with caplog.at_level(logging.WARNING, logger=wan_sm120_linear.logger.name):
+        # Simulate a rejected /v1/set_lora (e.g. unknown nickname): layers are
+        # wrapped and lora_initialized is True, but no adapter is installed.
+        wrapper = LinearWithLoRA(nn.Linear(2, 2, dtype=torch.bfloat16))
+        pipeline.lora_initialized = True
+        pipeline.lora_layers["blocks.0.attn1.to_q"] = wrapper
+        assert wan_sm120_linear._supported_service(
+            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+        )
+        assert wan_sm120_linear._supported_service(
+            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+        )
+        assert not caplog.records
 
-    # Unmerging keeps the installed adapter record and stays on the Torch path.
-    pipeline.is_lora_merged["transformer"] = False
-    assert not wan_sm120_linear._supported_service(
-        args, pipeline=wan_sm120_linear._current_pipeline()
-    )
+        # Fixed-tile execution still succeeds when only empty wrappers exist.
+        monkeypatch.setattr(wan_sm120_linear, "_WORKSPACE_BYTES", 16)
+        x = torch.ones((2, 2), dtype=torch.bfloat16)
+        w = torch.eye(2, dtype=torch.bfloat16)
+        b = torch.zeros(2, dtype=torch.bfloat16)
 
+        class _ExactModule:
+            def fixed_tile_linear(self, out, x_2d, weight, bias, workspace):
+                out.copy_(F.linear(x_2d, weight, bias))
+                return 0
+
+        out = wan_sm120_linear._run_fixed_tile(
+            x, w, b, rows=2, weight_shape=(2, 2), module=_ExactModule(), stream_id=1
+        )
+        assert out is not None and torch.equal(out, F.linear(x, w, b))
+        assert wan_sm120_linear._STATE.gates[(x.device, 1, 2, (2, 2))].verified
+
+        # A dynamic weight-update adapter leaves cur_adapter_name/config empty
+        # and is_lora_merged False, but populates wrapped layer state after an
+        # epoch bump.
+        invalidate_conditioning_caches()
+        wrapper.set_lora_weights(
+            torch.ones((1, 2), dtype=torch.bfloat16),
+            torch.ones((2, 1), dtype=torch.bfloat16),
+            merge_weights=False,
+        )
+        pipeline.is_lora_merged["transformer"] = False
+        assert not wan_sm120_linear._supported_service(
+            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+        )
+        assert not wan_sm120_linear._supported_service(
+            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+        )
+        disabled_msgs = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "LoRA adapter is installed" in rec.getMessage()
+        ]
+        assert len(disabled_msgs) == 1
+
+    # Server /v1/set_lora merged adapter and subsequent unmerge stay disabled.
+    merged_pipeline = _StubLoRAPipeline()
+    merged_pipeline.lora_initialized = True
+    merged_pipeline.cur_adapter_name["transformer"] = "style"
+    merged_pipeline.is_lora_merged["transformer"] = True
+    assert not wan_sm120_linear._supported_service(args, pipeline=merged_pipeline)
+    merged_pipeline.is_lora_merged["transformer"] = False
+    assert not wan_sm120_linear._supported_service(args, pipeline=merged_pipeline)
+
+    # Request-scoped LoRA disables while mounted and re-enables once cleared.
     clean = _StubLoRAPipeline()
+    clean.lora_initialized = True
+    clean.lora_layers["blocks.0.attn1.to_q"] = LinearWithLoRA(
+        nn.Linear(2, 2, dtype=torch.bfloat16)
+    )
     set_request_lora_graph_key(("req_style",))
     assert not wan_sm120_linear._supported_service(args, pipeline=clean)
+    set_request_lora_graph_key(None)
+    assert wan_sm120_linear._supported_service(args, pipeline=clean)
 
 
 def test_jit_module_reraises_under_strict_compile_mode(monkeypatch):
@@ -247,3 +309,43 @@ def test_fixed_tile_status_and_oom_disable_only_affected_key(monkeypatch):
     )
     assert out_oom is not None and torch.equal(out_oom, ref)
     assert wan_sm120_linear._STATE.gates[(x.device, 2, 2, (2, 2))].disabled
+
+
+def test_first_use_comparison_oom_returns_reference_and_disables_key(monkeypatch):
+    """An OOM during first-use equality comparison falls back to reference without caching workspace."""
+    monkeypatch.setattr(wan_sm120_linear, "_WORKSPACE_BYTES", 16)
+
+    x = torch.ones((2, 2), dtype=torch.bfloat16)
+    w = torch.eye(2, dtype=torch.bfloat16)
+    b = torch.tensor([0.5, -1.5], dtype=torch.bfloat16)
+    ref = F.linear(x, w, b)
+    launched = 0
+
+    class _ExactModule:
+        def fixed_tile_linear(self, out, x_2d, weight, bias, workspace):
+            nonlocal launched
+            launched += 1
+            out.copy_(F.linear(x_2d, weight, bias))
+            return 0
+
+    def _oom_equal(a, b):
+        raise torch.OutOfMemoryError("equality temp buffer OOM")
+
+    monkeypatch.setattr(torch, "equal", _oom_equal)
+    out = wan_sm120_linear._run_fixed_tile(
+        x, w, b, rows=2, weight_shape=(2, 2), module=_ExactModule(), stream_id=3
+    )
+    assert launched == 1
+    assert out is not None
+    assert out.view(torch.int16).tolist() == ref.view(torch.int16).tolist()
+    key = (x.device, 3, 2, (2, 2))
+    assert wan_sm120_linear._STATE.gates[key].disabled
+    assert not wan_sm120_linear._STATE.gates[key].verified
+    assert key not in wan_sm120_linear._STATE.workspaces
+    assert (
+        wan_sm120_linear._run_fixed_tile(
+            x, w, b, rows=2, weight_shape=(2, 2), module=_ExactModule(), stream_id=3
+        )
+        is None
+    )
+    assert launched == 1
