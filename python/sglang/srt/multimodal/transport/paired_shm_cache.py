@@ -308,7 +308,17 @@ class _ShmRemover:
         job.on_before_unlink = job.on_done = None
         try:
             if on_before is not None:
-                on_before()
+                try:
+                    on_before()
+                except Exception as exc:
+                    # Feature demotion (e.g. cloning to host heap) can fail under
+                    # host-memory pressure. Keep unlinking this SHM segment and
+                    # never let the callback kill the cleanup worker.
+                    logger.warning(
+                        "Failed to demote feature before SHM unlink %s: %s",
+                        job.shm_path,
+                        exc,
+                    )
             on_before = None
             if job.shm_path is not None:
                 try:
@@ -326,8 +336,12 @@ class _ShmRemover:
 
     def _worker_loop(self, q: queue.SimpleQueue) -> None:
         while (item := q.get()) is not None:
-            item.set() if isinstance(item, threading.Event) else self._run_job(item)
-            item = None  # drop job before blocking in q.get()
+            try:
+                item.set() if isinstance(item, threading.Event) else self._run_job(item)
+            except Exception:
+                logger.exception("Unexpected error in SHM removal worker")
+            finally:
+                item = None  # drop job before blocking in q.get()
 
     def _ensure_thread(self) -> Optional[queue.SimpleQueue]:
         with self._lock:
