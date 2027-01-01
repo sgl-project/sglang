@@ -197,6 +197,20 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         self._no_min_chars()
         self.tokenizer = _tokenizer()
 
+    def test_plan_without_serializing_vocab(self):
+        with unittest.mock.patch.object(
+            self.tokenizer.backend_tokenizer, "to_str"
+        ) as serialize:
+            plan = ppe._plan_for(self.tokenizer)
+            serialize.assert_not_called()
+        self.assertIsNotNone(plan)
+        self.assertIsNotNone(plan[-1])
+        self._assert_matches_encode(self.tokenizer, "hello world " * 1000)
+
+    def test_bpe_dropout_disables_intra_gap_cuts(self):
+        self.tokenizer.backend_tokenizer.model.dropout = 0.1
+        self.assertIsNone(ppe._plan_for(self.tokenizer)[-1])
+
     def test_edge_cases_encode_the_same_at_every_cut_point(self):
         texts = list(_EDGE_TEXTS)
         for text in _EDGE_TEXTS:
