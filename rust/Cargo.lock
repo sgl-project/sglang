@@ -4699,6 +4699,7 @@ dependencies = [
  "futures",
  "h2",
  "http",
+ "http-body",
  "hyper-util",
  "itertools 0.14.0",
  "mime",

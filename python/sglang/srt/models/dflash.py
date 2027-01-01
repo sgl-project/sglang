@@ -321,10 +321,18 @@ class DFlashAttention(nn.Module):
                 {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
             )
         elif draft_cfg.attention_sink_bias:
-            # Per-head sink bias; each TP rank owns its slice of the
-            # all-heads checkpoint tensor.
+            from sglang.srt.speculative.draft_worker_common import (
+                resolve_draft_worker_attention_backend,
+            )
+
+            # XQA reads the TP-local sinks as floats; FlashAttention expects BF16.
+            fp32_sinks = (
+                _is_npu or resolve_draft_worker_attention_backend() == "trtllm_mha"
+            )
             self.attention_sink_bias = nn.Parameter(
-                torch.empty(self.num_heads, dtype=torch.float32 if _is_npu else None),
+                torch.empty(
+                    self.num_heads, dtype=torch.float32 if fp32_sinks else None
+                ),
                 requires_grad=False,
             )
             set_weight_attrs(

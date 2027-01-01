@@ -13,7 +13,7 @@ from sglang_live_update.transactions import (
     RankStepReply,
 )
 
-from sglang.srt.live_update.lifecycle import Level, ProcessRole, Stage
+from sglang.srt.live_update.lifecycle import API_VERSION, Level, ProcessRole, Stage
 from sglang.srt.live_update.manager import LiveUpdateStatus
 
 
@@ -23,6 +23,9 @@ class TestMessageSerialization(unittest.TestCase):
         record = StageRecord(
             pid=123,
             role=ProcessRole.RANK,
+            base_digest="d0",
+            capability_epoch="epoch-1",
+            api_version=API_VERSION,
             coverage_complete=True,
             monitoring_gap=True,
             functions={

@@ -51,7 +51,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     """Rank work and diagnostics for one complete batch.
 
     The Model Forward planner emits Python targets in functions and Triton
-    targets in kernel_families. Refusals leave role_files and rerun empty.
+    names in kernel_targets. Refusals leave role_files and rerun empty.
     Check live_eligible before acting on any level or individual function.
     """
 
@@ -59,6 +59,7 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     rerun: tuple[Stage, ...] = ()
     functions: tuple[FunctionPlan, ...] = ()
     kernel_paths: tuple[str, ...] = ()
+    kernel_targets: tuple[str, ...] = ()
     kernel_families: tuple[tuple[str, str], ...] = ()
     target_roles: tuple[ProcessRole, ...] = ()
     role_files: dict[ProcessRole, tuple[str, ...]] = {}
@@ -101,7 +102,7 @@ def plan(
     """Preview an atomic TP1 edit using a sealed rank-zero snapshot.
 
     Supply the full expected identity to detect worker replacement. Without a
-    source tree the caller owns source consistency. A supplied tree must be
+    source tree the caller supplies the running digest and epoch. A supplied tree must be
     staged and is verified before and after classification.
 
     Only live_eligible plans authorize work. Every edited body needs direct
@@ -111,7 +112,21 @@ def plan(
     if len(records) != 1 or not records[0].is_rank or records[0].rank != 0:
         return _refuse("LU_PROVENANCE_GAP", "Expected exactly one rank-zero record")
     record = records[0]
-    if record.pid <= 0 or record.generation < 0 or not has_complete_coverage(record):
+    if (
+        not base_digest
+        or not capability_epoch
+        or not record.matches_revision(
+            base_digest=base_digest, capability_epoch=capability_epoch
+        )
+    ):
+        return _refuse("LU_STALE_CAPABILITY", "Missing or stale rank revision")
+    if (
+        record.pid <= 0
+        or record.generation < 0
+        or not has_complete_coverage(
+            record, base_digest=base_digest, capability_epoch=capability_epoch
+        )
+    ):
         return _refuse("LU_PROVENANCE_GAP", "Incomplete rank coverage")
     identity = (record.role, record.rank, record.pid, record.generation)
     if expected_processes and tuple(expected_processes) not in (
@@ -138,23 +153,12 @@ def plan(
             return _refuse("LU_FILE_ADDED_DELETED", "Expected an existing file", path)
         files[path] = change
 
-    pinned = base_digest is not None or capability_epoch is not None
     try:
         if source_tree is not None:
             source_tree.verify_staged()
-            source_tree.verify_changes(files, pinned=pinned)
-        if pinned:
-            digest = source_tree.active_digest() if source_tree is not None else ""
-            if base_digest is not None and (not digest or base_digest != digest):
+            source_tree.verify_changes(files, pinned=True)
+            if source_tree.active_digest() != base_digest:
                 return _refuse("LU_STALE_CAPABILITY", "Cannot verify base digest")
-            if capability_epoch is not None and capability_epoch != _epoch(
-                digest,
-                backend_certified,
-                allow_live_runtime,
-                expected_processes,
-                records,
-            ):
-                return _refuse("LU_STALE_CAPABILITY", "Capability epoch changed")
     except (RuntimeError, ValueError, OSError) as exc:
         return _refuse("LU_STALE_CAPABILITY", str(exc))
 
@@ -165,15 +169,6 @@ def plan(
         except (RuntimeError, ValueError, OSError) as exc:
             return _refuse("LU_STALE_CAPABILITY", str(exc))
     return result
-
-
-def _epoch(digest, backend, runtime, expected, records) -> str:
-    import hashlib
-
-    value = [digest, backend, runtime, expected, records]
-    return hashlib.sha256(
-        msgspec.json.Encoder(order="sorted").encode(value)
-    ).hexdigest()
 
 
 def _refuse(
@@ -266,6 +261,7 @@ def _classify(
     functions = []
     paths = set()
     families = set()
+    kernel_targets = set()
     pinned = {key.partition(".<locals>.")[0] for key in record.pinned}
     bindings = {
         key.partition(".<locals>.")[0]
@@ -296,6 +292,7 @@ def _classify(
                     "LU_KERNEL_UNCERTIFIED", f"No owner for {family}", path, name
                 )
             families.add((path, family))
+            kernel_targets.add(f"{path}::{name}")
 
         for name in diff.symbols:
             key = f"{path}::{name}"
@@ -355,6 +352,7 @@ def _classify(
         functions=tuple(functions),
         kernel_paths=tuple(sorted({path for path, _ in families})),
         kernel_families=tuple(sorted(families)),
+        kernel_targets=tuple(sorted(kernel_targets)),
         target_roles=(ProcessRole.RANK,),
         role_files={ProcessRole.RANK: files},
         semantic_files=files,

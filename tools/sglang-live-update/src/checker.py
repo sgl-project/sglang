@@ -15,7 +15,6 @@ class Checker(Protocol):
     def check(
         self,
         files: Mapping[str, str | None],
-        *,
         deadline_s: float = 30.0,
         capability_epoch: str = "",
     ) -> LiveUpdateReply:
