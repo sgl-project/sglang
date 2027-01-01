@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -163,3 +164,7 @@ def test_nvfp4_swa_prefix(paged):
             assert torch.equal(sf.view(torch.uint8)[rows].flatten(0, 1), blocks)
             assert plain.dtype == torch.bfloat16
             assert torch.equal(plain[swa[: len(data)]], data)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
