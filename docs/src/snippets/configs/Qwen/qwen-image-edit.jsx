@@ -1,7 +1,7 @@
 export const config = (() => {
   const modelOf = () => "Qwen/Qwen-Image-Edit-2511";
   const plan = (s) => ({
-    flags: ["--model-path " + modelOf(s), ...(s.hw === "xeon" ? [] : ["--ulysses-degree=1", "--ring-degree=1"])],
+    flags: ["--model-path " + modelOf(s)],
     gpus: 1,
     topology: { tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
     env: s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [],

@@ -27,6 +27,13 @@ from torch.distributed.fsdp import (
 from torch.nn.modules.module import _IncompatibleKeys
 
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_dp_world_size,
+    get_fsdp_device_mesh,
+    get_pp_group,
+    get_tp_world_size,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     owned_by_other_stage,
     prune_pipeline_stage,
@@ -250,11 +257,62 @@ def _maybe_dequantize_fp8(
     return full_tensor
 
 
+def _cast_device_tensor_as_read(
+    meta_sd: dict[str, torch.Tensor],
+) -> Callable[[str, torch.Tensor], torch.Tensor]:
+    """Cast a checkpoint tensor that was read onto a device to its parameter's dtype.
+
+    The checkpoint is collected in full before it is assigned. One stored wider
+    than the model runs (fp32 on disk, bf16 parameters) would stay on the device
+    in the file dtype until every cast copy exists: file size plus model size at
+    the peak. Cast here, each source tensor is released as the next one is read.
+    Host tensors keep their file mapping and are cast when they are moved.
+    """
+
+    def cast(target_param_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        target = meta_sd.get(target_param_name)
+        if (
+            target is None
+            or tensor.device.type == "cpu"
+            or tensor.dtype == target.dtype
+            or tensor.dtype in rank_local_checkpoint.QUANTIZED_DTYPES
+            or target.dtype in rank_local_checkpoint.QUANTIZED_DTYPES
+            or not (tensor.dtype.is_floating_point and target.dtype.is_floating_point)
+        ):
+            return tensor
+        return tensor.to(target.dtype)
+
+    return cast
+
+
 def _move_to_device_preserving_meta(model: nn.Module, device: torch.device) -> None:
     # Buffers absent from the checkpoint (e.g. cosmos3's RoPE inv_freq) are
     # still on the meta device here and .to() cannot copy out of meta; leave
     # them for the model's post_load_weights() to rebuild on the real device.
     model._apply(lambda t: t if t.is_meta else t.to(device))
+
+
+def build_fsdp_device_mesh(
+    hsdp_replicate_dim: int,
+    hsdp_shard_dim: int,
+) -> DeviceMesh:
+    """Build an FSDP/HSDP mesh scoped to same-(dp, pp, tp) ranks when TP/DP/PP > 1."""
+    if model_parallel_is_initialized() and (
+        get_tp_world_size() > 1
+        or get_dp_world_size() > 1
+        or get_pp_group().world_size > 1
+    ):
+        return get_fsdp_device_mesh(
+            hsdp_replicate_dim=hsdp_replicate_dim,
+            hsdp_shard_dim=hsdp_shard_dim,
+            device_type=current_platform.device_type,
+        )
+    return init_device_mesh(
+        current_platform.device_type,
+        # (Replicate(), Shard(dim=0))
+        mesh_shape=(hsdp_replicate_dim, hsdp_shard_dim),
+        mesh_dim_names=("replicate", "shard"),
+    )
 
 
 def register_fsdp_entrypoints(model: torch.nn.Module) -> None:
@@ -398,12 +456,7 @@ def maybe_load_fsdp_model(
             for n, p in model.named_parameters()
             if getattr(p, "weight_loader", None)
         }
-        device_mesh = init_device_mesh(
-            current_platform.device_type,
-            # (Replicate(), Shard(dim=0))
-            mesh_shape=(hsdp_replicate_dim, hsdp_shard_dim),
-            mesh_dim_names=("replicate", "shard"),
-        )
+        device_mesh = build_fsdp_device_mesh(hsdp_replicate_dim, hsdp_shard_dim)
         shard_model(
             model,
             cpu_offload=False,
@@ -773,6 +826,7 @@ def load_model_from_full_model_state_dict(
             param_names_mapping,
             valid_target_names=set(meta_sd.keys()),
             fused_tensor_factory=(None if host_spill is None else host_spill.tensor),
+            cast=_cast_device_tensor_as_read(meta_sd),
         )  # type: ignore
         if host_spill is not None:
             for name, tensor in custom_param_sd.items():
@@ -782,9 +836,20 @@ def load_model_from_full_model_state_dict(
         custom_param_sd, reverse_param_names_mapping = preconverted_state_dict
 
     if stream is None:
-        # All ranks must process the same keys in the same order.
+        # All ranks must process the same keys in the same order. A source leaves the
+        # dict as it is read, so a parameter filled by a copy does not hold both.
+        # FP8 scales stay, since dequantization looks them up by name.
         entries = (
-            (name, custom_param_sd[name], None) for name in sorted(custom_param_sd)
+            (
+                name,
+                (
+                    custom_param_sd[name]
+                    if name.endswith(".weight_scale")
+                    else custom_param_sd.pop(name)
+                ),
+                None,
+            )
+            for name in sorted(custom_param_sd)
         )
 
     sharded_sd = {}
