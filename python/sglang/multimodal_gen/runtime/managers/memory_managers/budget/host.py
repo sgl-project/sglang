@@ -244,6 +244,21 @@ def host_copies_would_not_fit(weight_bytes: int) -> bool:
     return weight_bytes >= host_memory_available_bytes() - HOST_COPY_RESERVE_BYTES
 
 
+XPU_PINNED_ROUND_THRESHOLD_MB = 64
+
+
+def use_exact_size_pinned_blocks() -> None:
+    if not current_platform.is_xpu():
+        return
+    settings = torch._C._accelerator_getAllocatorSettings()
+    if "pinned_max_round_threshold_mb:" in settings:
+        return
+    threshold = f"pinned_max_round_threshold_mb:{XPU_PINNED_ROUND_THRESHOLD_MB}"
+    torch._C._accelerator_setAllocatorSettings(
+        f"{settings},{threshold}" if settings else threshold
+    )
+
+
 def host_pin_reserve_bytes(available_bytes: int) -> int:
     return max(
         int(available_bytes * HOST_RESERVE_FRACTION),

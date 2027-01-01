@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3_
     Qwen3MoeMLP,
     Qwen3MoeSparseMoeBlock,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 @pytest.mark.parametrize("moe", [False, True])
@@ -45,7 +46,7 @@ def test_sensenova_backbone_prefix_cache_and_generation(moe, dtype):
         decoder_sparse_step=1,
     )
     config._attn_implementation = "eager"
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(current_platform.device_type)
     model = (
         (Qwen3MoeForCausalLM if moe else Qwen3ForCausalLM)(config)
         .to(device=device, dtype=dtype)

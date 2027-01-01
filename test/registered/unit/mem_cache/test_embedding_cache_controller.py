@@ -221,7 +221,7 @@ class TestStoreToPool(unittest.TestCase):
         ctrl = _make_controller(num_pages=8, dim=4, page_size=2)
         tensor = torch.empty((2, 4), dtype=torch.float32)
 
-        with self.assertRaisesRegex(ValueError, "CUDA or NPU"):
+        with self.assertRaisesRegex(ValueError, "accelerator tensors"):
             ctrl.store_to_pool_async(["h"], [tensor], Modality.IMAGE)
 
     def test_wait_store_isolates_failed_copy_and_waits_for_the_rest(self):

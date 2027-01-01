@@ -116,6 +116,9 @@ Breakable prefill graphs run the paged MoE layers as eager breaks.
     multiple of 8 or E: `auto` rounds K down to one, and an explicit K that is not one fails at
     startup, naming the K to pass. It is refused for models that apply the router weight to the
     MoE input.
+  - Online FP8 on Intel Xe2 (Battlemage) uses the native MoE runner. Set `--quantization fp8`
+    with a BF16 checkpoint and leave `--moe-runner-backend` at `auto`. SGLang quantizes routed
+    experts during load and keeps their FP8 weights and per-expert scales in pinned host memory.
   - Decode graphs are off by default on XPU; `--cuda-graph-backend-decode full` captures paged
     decode as described [below](#captured-decode), and `--cuda-graph-backend-prefill breakable`
     keeps the paged layers as eager breaks of prefill graphs. There is no pre-copy: in an XPU

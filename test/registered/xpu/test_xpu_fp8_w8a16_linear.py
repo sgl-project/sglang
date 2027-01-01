@@ -1,6 +1,6 @@
 """Weight-only FP8 (W8A16) execution of FP8 dense layers on XPU: ``Fp8LinearMethod`` runs
 ``sgl_kernel.fp8_linear`` for online quantization and pre-quantized 128x128 block-FP8
-checkpoints."""
+checkpoints; layers it does not take keep the W8A8 path."""
 
 import unittest
 from unittest import mock
@@ -236,6 +236,25 @@ class TestXPUFp8W8A16Linear(CustomTestCase):
         torch.testing.assert_close(
             method.apply(layer, x), reference.apply(reference_layer, x)
         )
+
+
+@unittest.skipUnless(is_xpu(), "requires XPU")
+class TestXPUFp8W8A8UnalignedShape(CustomTestCase):
+    def test_dims_not_divisible_by_16(self):
+        """XPU torch._scaled_mm rejects GEMM dims not divisible by 16; an FP8
+        linear with such a weight (a 4304-wide MLP split over TP=2) must still run
+        on the W8A8 path and match the bf16 linear."""
+        torch.manual_seed(0)
+        for n, k in ((2152, 1152), (1152, 2152)):
+            weight = torch.randn(n, k, dtype=torch.bfloat16, device=DEV) * 0.02
+            layer = _make_layer(weight.clone())
+            method = _w8a8_method()
+            method.process_weights_after_loading(layer)
+            x = torch.randn(5, k, dtype=torch.bfloat16, device=DEV)
+            out = method.apply(layer, x)
+            self.assertEqual(tuple(out.shape), (5, n))
+            # Same tolerance as the online per-channel FP8 case above.
+            self.assertLess(_rel_err(out, F.linear(x, weight)), 0.05)
 
 
 if __name__ == "__main__":

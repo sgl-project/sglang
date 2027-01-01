@@ -1422,12 +1422,19 @@ class VisionIntelXPUAttention(nn.Module):
             max_seqlen = resolve_precomputed_max_seqlen(
                 cu_seqlens, kwargs.get("max_seqlen")
             )
+        seqused = None
+        padded = _padded_batch_layout(cu_seqlens, bsz, seq_len, q.device)
+        if padded is not None:
+            cu_seqlens, seqused = padded
+            max_seqlen = seq_len
 
         fa_kwargs = dict(
             cu_seqlens_q=cu_seqlens,
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
+            seqused_q=seqused,
+            seqused_k=seqused,
             softmax_scale=softmax_scale,
             window_size=window_size,
         )
