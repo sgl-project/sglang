@@ -1,4 +1,5 @@
 import asyncio
+import bisect
 import logging
 import math
 import threading
@@ -63,18 +64,23 @@ class PageRun:
 
 
 class RangePageAllocator:
-    """Range-aware page allocator that prefers contiguous physical page runs."""
+    """Range-aware page allocator that prefers contiguous physical page runs.
+
+    ``free_ranges`` stays sorted and fully merged. Its cached page count makes
+    ``free_pages`` constant-time, including during eviction.
+    """
 
     def __init__(self, num_pages: int):
         self.free_ranges: List[Tuple[int, int]] = (
             [(0, num_pages)] if num_pages > 0 else []
         )
+        self._free_pages = max(num_pages, 0)
 
     def allocate(self, num_tokens: int, page_size: int) -> Optional[List[PageRun]]:
         required_pages = math.ceil(num_tokens / page_size)
         if required_pages <= 0:
             return []
-        if self.free_pages < required_pages:
+        if self._free_pages < required_pages:
             return None
 
         for idx, (start, length) in enumerate(self.free_ranges):
@@ -87,47 +93,97 @@ class RangePageAllocator:
                         start + required_pages,
                         length - required_pages,
                     )
+                self._free_pages -= required_pages
                 return [run]
 
+        # No single range fits: take pages from the lowest ranges in physical
+        # order. The total check above guarantees enough pages.
         runs: List[PageRun] = []
         remaining = required_pages
-        while remaining > 0 and self.free_ranges:
-            start, length = self.free_ranges.pop(0)
+        consumed = 0
+        for start, length in self.free_ranges:
             take = min(length, remaining)
             runs.append(PageRun(start, take))
             remaining -= take
             if take < length:
-                self.free_ranges.insert(0, (start + take, length - take))
-
-        if remaining != 0:
-            self.free(runs)
-            return None
+                self.free_ranges[consumed] = (start + take, length - take)
+                break
+            consumed += 1
+            if remaining == 0:
+                break
+        del self.free_ranges[:consumed]
+        self._free_pages -= required_pages
         return runs
 
     def free(self, runs: List[PageRun]):
         if not runs:
             return
+        if len(runs) == 1:
+            run = runs[0]
+            if run.length > 0:
+                self._insert(run.start, run.length)
+            return
+
+        # Merge a batch in one slice so each returned run doesn't shift
+        # the same suffix of the free list.
+        returned = []
+        added = 0
+        end = 0
         for run in runs:
             if run.length > 0:
-                self.free_ranges.append((run.start, run.length))
-        self.free_ranges.sort()
+                returned.append((run.start, run.length))
+                added += run.length
+                run_end = run.start + run.length
+                if run_end > end:
+                    end = run_end
+        if not returned:
+            return
+
+        # The preceding range may overlap the first run. A range starting
+        # at the exclusive end is adjacent and must also be merged.
+        start = min(returned)[0]
+        lo = max(0, bisect.bisect_left(self.free_ranges, (start,)) - 1)
+        hi = bisect.bisect_left(self.free_ranges, (end + 1,))
+        returned.extend(self.free_ranges[lo:hi])
+        returned.sort()
 
         merged: List[Tuple[int, int]] = []
-        for start, length in self.free_ranges:
-            if not merged:
-                merged.append((start, length))
-                continue
-            prev_start, prev_length = merged[-1]
-            prev_end = prev_start + prev_length
-            if prev_end >= start:
-                merged[-1] = (prev_start, max(prev_end, start + length) - prev_start)
+        prev_end = 0
+        for span in returned:
+            start, length = span
+            if merged and start <= prev_end:
+                added -= min(length, prev_end - start)
+                prev_start = merged[-1][0]
+                prev_end = max(prev_end, start + length)
+                merged[-1] = (prev_start, prev_end - prev_start)
             else:
-                merged.append((start, length))
-        self.free_ranges = merged
+                merged.append(span)
+                prev_end = start + length
+        self.free_ranges[lo:hi] = merged
+        self._free_pages += added
+
+    def _insert(self, start: int, length: int):
+        ranges = self.free_ranges
+        end = start + length
+        lo = bisect.bisect_left(ranges, (start,))
+        # Merge with the left neighbor when it touches or overlaps.
+        if lo > 0 and ranges[lo - 1][0] + ranges[lo - 1][1] >= start:
+            lo -= 1
+            start = ranges[lo][0]
+        hi = lo
+        removed = 0
+        # Absorb every following range that starts at or before the new end.
+        while hi < len(ranges) and ranges[hi][0] <= end:
+            r_start, r_length = ranges[hi]
+            end = max(end, r_start + r_length)
+            removed += r_length
+            hi += 1
+        ranges[lo:hi] = [(start, end - start)]
+        self._free_pages += end - start - removed
 
     @property
     def free_pages(self) -> int:
-        return sum(length for _, length in self.free_ranges)
+        return self._free_pages
 
 
 class EvictableLRU:

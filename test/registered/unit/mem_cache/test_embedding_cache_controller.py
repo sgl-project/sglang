@@ -118,12 +118,68 @@ class TestRangePageAllocator(unittest.TestCase):
         self.assertEqual(b, [PageRun(start=1, length=1)])
         self.assertEqual(d, [PageRun(start=3, length=1)])
 
+    def test_scatter_preserves_the_unused_tail_and_free_count(self):
+        allocator = RangePageAllocator(num_pages=6)
+        first = allocator.allocate(num_tokens=2, page_size=1)
+        middle = allocator.allocate(num_tokens=1, page_size=1)
+        last = allocator.allocate(num_tokens=3, page_size=1)
+        allocator.free(first)
+        allocator.free(last)
+
+        runs = allocator.allocate(num_tokens=4, page_size=1)
+
+        self.assertEqual(runs, [PageRun(0, 2), PageRun(3, 2)])
+        self.assertEqual(allocator.free_ranges, [(5, 1)])
+        self.assertEqual(allocator.free_pages, 1)
+
+        allocator.free(runs)
+        allocator.free(runs)
+        self.assertEqual(allocator.free_ranges, [(0, 2), (3, 3)])
+        self.assertEqual(allocator.free_pages, 5)
+        allocator.free(middle)
+        self.assertEqual(allocator.free_ranges, [(0, 6)])
+        self.assertEqual(allocator.free_pages, 6)
+
+    def test_batch_free_merges_both_neighbors_and_preserves_outer_ranges(self):
+        allocator = RangePageAllocator(num_pages=16)
+        allocator.allocate(num_tokens=14, page_size=1)
+        allocator.free([PageRun(0, 1), PageRun(3, 2), PageRun(8, 2)])
+
+        allocator.free([PageRun(6, 2), PageRun(4, 3), PageRun(13, 0)])
+
+        self.assertEqual(allocator.free_ranges, [(0, 1), (3, 7), (14, 2)])
+        self.assertEqual(allocator.free_pages, 10)
+
     def test_allocate_fails_when_total_free_pages_are_insufficient(self):
         allocator = RangePageAllocator(num_pages=2)
         allocator.allocate(num_tokens=4, page_size=2)
 
         self.assertIsNone(allocator.allocate(num_tokens=2, page_size=2))
         self.assertEqual(allocator.free_pages, 0)
+
+    def test_free_pages_and_ranges_stay_consistent_under_churn(self):
+        allocator = RangePageAllocator(num_pages=64)
+        live = [
+            allocator.allocate(num_tokens=n, page_size=1)
+            for n in (3, 1, 4, 1, 5, 9, 2, 6)
+        ]
+        for runs in live[::2]:
+            allocator.free(runs)
+        live = live[1::2]
+        live.append(allocator.allocate(num_tokens=20, page_size=1))
+        allocator.free(live[0])
+        allocator.free(live[0])  # repeated free must not inflate the count
+
+        ranges = allocator.free_ranges
+        self.assertEqual(allocator.free_pages, sum(length for _, length in ranges))
+        self.assertEqual(ranges, sorted(ranges))
+        for (start, length), (next_start, _) in zip(ranges, ranges[1:]):
+            self.assertLess(start + length, next_start)
+
+        for runs in live:
+            allocator.free(runs)
+        self.assertEqual(allocator.free_ranges, [(0, 64)])
+        self.assertEqual(allocator.free_pages, 64)
 
 
 class TestEntryStateAndPins(unittest.TestCase):
