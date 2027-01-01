@@ -7,14 +7,15 @@ import logging
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from msgspec import Struct
 
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     torch_default_sdpa_backends,
 )
@@ -58,24 +59,15 @@ def pi05_request_quality(quality: str | None):
 
 
 def get_pi05_request_quality() -> str:
-    """Resolve active quality tier for Pi0.5 execution.
-
-    Priority:
-    1. Explicit ``pi05_request_quality`` context set by VLA pipeline stages.
-    2. Outer ``ForwardContext.forward_batch.sampling_params.quality`` if present.
-    3. Default ``"lossless"`` for direct programmatic policy calls unless the
-       ambient ``ForwardContext`` explicitly requested ``"exact"`` via batch.
-    """
-    q = _pi05_quality_ctx.get()
-    if q is not None:
-        return q
-    ctx = get_forward_context_or_none()
-    if ctx is not None and ctx.forward_batch is not None:
-        sp = getattr(ctx.forward_batch, "sampling_params", None)
-        batch_q = getattr(sp, "quality", None)
-        if batch_q is not None:
-            return batch_q
-    return "lossless"
+    """An explicit VLA tier takes precedence over the surrounding diffusion request."""
+    quality = _pi05_quality_ctx.get()
+    if quality is not None:
+        return quality
+    context = get_forward_context_or_none()
+    if context is None:
+        return "lossless"
+    params = getattr(context.forward_batch, "sampling_params", None)
+    return params.quality if params is not None else context.quality
 
 
 def is_sm100_or_sm103_device(device: torch.device | str | None) -> bool:
@@ -94,7 +86,7 @@ def pi05_sm100_fast_path_allowed(
     quality: str | None = None,
 ) -> bool:
     q = get_pi05_request_quality() if quality is None else quality
-    return q in ("lossless", "high") and is_sm100_or_sm103_device(device)
+    return quality_allows(q, "lossless") and is_sm100_or_sm103_device(device)
 
 
 # ---------------------------------------------------------------------------
@@ -1211,12 +1203,11 @@ def run_sm100_prefix_lm(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _AdaRMSScheduleCache:
+class _AdaRMSScheduleCache(Struct, frozen=True):
     num_steps: int
     device: torch.device
     dtype: torch.dtype
-    weight_token: tuple[int, ...]
+    weight_token: tuple[tuple[int, int | None], ...]
     scale1: torch.Tensor  # [num_steps, 2*L + 1, hidden] float32
     shift: torch.Tensor  # [num_steps, 2*L + 1, hidden] float32
     gates: torch.Tensor  # [num_steps, 2*L, hidden] bfloat16
@@ -1225,37 +1216,30 @@ class _AdaRMSScheduleCache:
     )  # [action_dim, hidden] float32 coalesced transpose
 
 
-def _action_expert_weight_token(core_model: Any) -> tuple[int, ...]:
+def _action_expert_weight_token(core_model: Any) -> tuple[tuple[int, int | None], ...]:
     expert = core_model.paligemma_with_expert.gemma_expert.model
-    return (
-        core_model.time_mlp_in.weight.data_ptr(),
-        core_model.time_mlp_out.weight.data_ptr(),
-        core_model.action_in_proj.weight.data_ptr(),
-        core_model.action_out_proj.weight.data_ptr(),
-        expert.layers[0].input_layernorm.dense.weight.data_ptr(),
-        expert.norm.dense.weight.data_ptr(),
+    projections = (
+        core_model.time_mlp_in,
+        core_model.time_mlp_out,
+        core_model.action_in_proj,
+        core_model.action_out_proj,
+        expert,
+    )
+    return tuple(
+        (param.data_ptr(), None if param.is_inference() else param._version)
+        for module in projections
+        for param in module.parameters()
     )
 
 
-def get_or_build_adarms_schedule_cache(
+def _build_adarms_schedule(
     core_model: Any,
     num_steps: int,
     device: torch.device,
+    token: tuple[tuple[int, int | None], ...],
 ) -> _AdaRMSScheduleCache:
     expert = core_model.paligemma_with_expert.gemma_expert.model
     dtype = expert.layers[0].input_layernorm.dense.weight.dtype
-    token = _action_expert_weight_token(core_model)
-    cache_map: dict[tuple[int, str, torch.dtype], _AdaRMSScheduleCache] = getattr(
-        core_model, "_sm100_adarms_cache", None
-    )
-    if cache_map is None:
-        cache_map = {}
-        core_model._sm100_adarms_cache = cache_map
-    key = (num_steps, str(device), dtype)
-    cached = cache_map.get(key)
-    if cached is not None and cached.weight_token == token:
-        return cached
-
     layers = expert.layers[: expert.config.num_hidden_layers]
     num_layers = len(layers)
     hidden = expert.config.hidden_size
@@ -1332,7 +1316,7 @@ def get_or_build_adarms_schedule_cache(
     ):
         action_in_wt = w_in.detach().t().contiguous()
 
-    entry = _AdaRMSScheduleCache(
+    return _AdaRMSScheduleCache(
         num_steps=num_steps,
         device=device,
         dtype=dtype,
@@ -1342,8 +1326,6 @@ def get_or_build_adarms_schedule_cache(
         gates=gates,
         action_in_wt=action_in_wt,
     )
-    cache_map[key] = entry
-    return entry
 
 
 def can_use_sm100_action_expert(
@@ -1679,8 +1661,7 @@ def run_sm100_single_denoise_step(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _MultiStepGraphSignature:
+class _MultiStepGraphSignature(Struct, frozen=True):
     batch_size: int
     prefix_len: int
     action_len: int
@@ -1688,29 +1669,18 @@ class _MultiStepGraphSignature:
     num_steps: int
     full_attention: bool
     num_layers: int
-    kv_dtype: str
-    weight_token: tuple[int, ...]
+    device: torch.device
+    action_dtype: torch.dtype
+    weight_token: tuple[tuple[int, int | None], ...]
 
 
-class _CapturedMultiStepGraph:
-    __slots__ = (
-        "graph",
-        "static_packed_kv",
-        "static_prefix_pad_masks",
-        "static_x_t",
-    )
-
-    def __init__(
-        self,
-        graph: torch.cuda.CUDAGraph,
-        static_packed_kv: torch.Tensor,
-        static_prefix_pad_masks: torch.Tensor,
-        static_x_t: torch.Tensor,
-    ):
-        self.graph = graph
-        self.static_packed_kv = static_packed_kv
-        self.static_prefix_pad_masks = static_prefix_pad_masks
-        self.static_x_t = static_x_t
+class _CapturedMultiStepGraph(Struct):
+    graph: torch.cuda.CUDAGraph
+    static_packed_kv: torch.Tensor
+    static_prefix_pad_masks: torch.Tensor
+    static_x_t: torch.Tensor
+    # CUDA graphs replay the captured addresses even after the next schedule is built.
+    schedule: _AdaRMSScheduleCache
 
 
 class Pi05MultiStepActionGraphRunner:
@@ -1727,6 +1697,7 @@ class Pi05MultiStepActionGraphRunner:
             "pi05_multistep_action", max_entries, evict_on_miss=True
         )
         self._disabled_signatures: set[_MultiStepGraphSignature] = set()
+        self._schedule: _AdaRMSScheduleCache | None = None
         self._capture_stream: torch.cuda.Stream | None = None
         self._graph_pool: Any = None
 
@@ -1735,6 +1706,8 @@ class Pi05MultiStepActionGraphRunner:
 
     def clear(self) -> None:
         self._cache.clear()
+        self._disabled_signatures.clear()
+        self._schedule = None
 
     @staticmethod
     def _copy_prefix_kv_into(
@@ -1765,14 +1738,45 @@ class Pi05MultiStepActionGraphRunner:
         use_cuda_graph: bool,
     ) -> torch.Tensor:
         device = x_t.device
-        adarms_cache = get_or_build_adarms_schedule_cache(core_model, num_steps, device)
         expert = core_model.paligemma_with_expert.gemma_expert.model
         num_layers = expert.config.num_hidden_layers
         head_dim = expert.layers[0].self_attn.head_dim
         bsz, action_len, action_dim = x_t.shape
         prefix_len = prefix_context.prefix_len
 
-        if not use_cuda_graph or not self.enabled or device.type != "cuda":
+        token = _action_expert_weight_token(core_model)
+        signature = _MultiStepGraphSignature(
+            batch_size=bsz,
+            prefix_len=prefix_len,
+            action_len=action_len,
+            action_dim=action_dim,
+            num_steps=num_steps,
+            full_attention=full_attention,
+            num_layers=num_layers,
+            device=device,
+            action_dtype=x_t.dtype,
+            weight_token=token,
+        )
+        use_graph = (
+            use_cuda_graph
+            and self.enabled
+            and device.type == "cuda"
+            and signature not in self._disabled_signatures
+        )
+        captured = self._cache.get(signature) if use_graph else None
+        adarms_cache = captured.schedule if captured is not None else self._schedule
+        if (
+            adarms_cache is None
+            or adarms_cache.num_steps != num_steps
+            or adarms_cache.device != device
+            or adarms_cache.dtype != expert.layers[0].input_layernorm.dense.weight.dtype
+            or adarms_cache.weight_token != token
+        ):
+            self._schedule = adarms_cache = _build_adarms_schedule(
+                core_model, num_steps, device, token
+            )
+
+        def eager() -> torch.Tensor:
             src_packed = prefix_context.layout.get("_packed_kv")
             if (
                 isinstance(src_packed, torch.Tensor)
@@ -1798,35 +1802,9 @@ class Pi05MultiStepActionGraphRunner:
                 adarms_cache=adarms_cache,
             )
 
-        signature = _MultiStepGraphSignature(
-            batch_size=bsz,
-            prefix_len=prefix_len,
-            action_len=action_len,
-            action_dim=action_dim,
-            num_steps=num_steps,
-            full_attention=full_attention,
-            num_layers=num_layers,
-            kv_dtype="bfloat16",
-            weight_token=adarms_cache.weight_token,
-        )
-        if signature in self._disabled_signatures:
-            packed_kv = torch.empty(
-                (num_layers, 2, bsz, 1, prefix_len, head_dim),
-                dtype=torch.bfloat16,
-                device=device,
-            )
-            self._copy_prefix_kv_into(packed_kv, prefix_context)
-            return run_sm100_multistep_denoise(
-                core_model,
-                packed_kv,
-                prefix_context.prefix_pad_masks,
-                x_t,
-                num_steps=num_steps,
-                prefix_full_attention=full_attention,
-                adarms_cache=adarms_cache,
-            )
+        if not use_graph:
+            return eager()
 
-        captured = self._cache.get(signature)
         if captured is None:
             try:
                 self._cache.prepare_admission(signature)
@@ -1886,6 +1864,7 @@ class Pi05MultiStepActionGraphRunner:
                     static_packed_kv=static_packed_kv,
                     static_prefix_pad_masks=static_prefix_pad_masks,
                     static_x_t=static_x_t,
+                    schedule=adarms_cache,
                 )
                 self._cache.put(signature, captured)
                 logger.info(
@@ -1899,30 +1878,19 @@ class Pi05MultiStepActionGraphRunner:
                     full_attention,
                     self._cache.max_entries,
                 )
-            except Exception:
+            except RuntimeError:
+                if len(self._disabled_signatures) >= self._cache.max_entries:
+                    self._disabled_signatures.pop()
                 self._disabled_signatures.add(signature)
                 self._cache.discard(signature)
                 self._cache.mark_failure()
                 logger.warning(
-                    "Pi0.5 SM100 monolithic action CUDA graph disabled for %s",
-                    signature,
+                    "Pi0.5 SM100 action graph disabled for %d steps, prefix length %d",
+                    num_steps,
+                    prefix_len,
                     exc_info=True,
                 )
-                packed_kv = torch.empty(
-                    (num_layers, 2, bsz, 1, prefix_len, head_dim),
-                    dtype=torch.bfloat16,
-                    device=device,
-                )
-                self._copy_prefix_kv_into(packed_kv, prefix_context)
-                return run_sm100_multistep_denoise(
-                    core_model,
-                    packed_kv,
-                    prefix_context.prefix_pad_masks,
-                    x_t,
-                    num_steps=num_steps,
-                    prefix_full_attention=full_attention,
-                    adarms_cache=adarms_cache,
-                )
+                return eager()
 
         self._copy_prefix_kv_into(captured.static_packed_kv, prefix_context)
         if not full_attention:

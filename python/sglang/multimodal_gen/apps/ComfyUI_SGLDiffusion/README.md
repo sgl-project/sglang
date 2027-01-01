@@ -262,7 +262,7 @@ flowchart LR
 Per sampler step:
 
 1. The adapter turns ComfyUI `apply_model` tensors into an SGLang `Req`.
-2. Local ZMQ pickle replaces CUDA tensors with IPC handles so latents stay on GPU.
+2. Local ZMQ messages carry CUDA IPC handles in MessagePack so latents stay on GPU.
 3. Rank 0 materializes the handles. Multi-rank `comfyui_mode` then detaches CUDA tensors and broadcasts them over NCCL; the general SP / CFG / TP path is still the original whole-list `broadcast_pyobj`.
 4. The worker pipeline is the native model class with modules trimmed to `transformer` + pass-through scheduler. A single-file checkpoint goes through `comfyui_checkpoints`. After the first step, conditioning stays in a worker session; later steps send latents and the timestep.
 

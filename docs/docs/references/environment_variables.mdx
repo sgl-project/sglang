@@ -181,6 +181,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION` | Clip max new tokens estimation for memory planning | `4096` |
 | `SGLANG_DECODE_PROJECTION_HEADROOM` | Scale the projected decode peak that admits an `ignore_eos` request; values below 1 count as 1 | `1.0` |
 | `SGLANG_DETOKENIZER_MAX_STATES` | Maximum states for detokenizer | `65536` |
+| `SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS` | Token budget of the cache of encoded chat prompt segments that each tokenizer process keeps for models with a Python chat template; one entry holds at most an eighth of it. A full cache takes about 260 MB per tokenizer process with large entries and up to about 1 GB with entries of a couple of tokens; lower it on a host that is short of memory | `8388608` |
 | `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK` | Enable checks for memory imbalance across Tensor Parallel ranks | `true` |
 | `SGLANG_CUSTOM_MEM_POOL` | Allocate the KV cache from a custom memory pool for PD disaggregation, with either the Mooncake or the NIXL transfer backend. Supports `NVLINK` (cuMemCreate fabric memory for MNNVL), `BAREX` and `INTRA_NODE_NVLINK` (Mooncake only). If set to `true`, it defaults to `NVLINK`. `SGLANG_MOONCAKE_CUSTOM_MEM_POOL` is a deprecated alias. | `None` |
 
@@ -202,6 +203,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_EMBEDDINGS_SPARSE_HEAD` | Name of the sparse-embeddings head to expose for embedding models. | Not set |
 | `SGLANG_DSV4_FP4_EXPERTS` | Whether DeepSeek V4 experts use FP4. Set to `false` when using an FP4-to-FP8 converted DeepSeek V4 checkpoint. | `true` |
 | `SGLANG_OPT_DSV4_INDEXER_TP_SHARD` | Shard DeepSeek V4.1 prefill indexer rows across attention TP ranks. On SM120 with pure attention TP, this also shards ratio-1 candidate rows during static verification with the SGLang top-k backend, `SGLANG_TOPK_V2_MODE=2`, and `SGLANG_OPT_USE_MULTI_STREAM_OVERLAP=0`. Each rank must have at least one row. | `false` |
+| `SGLANG_OPT_DSV41_SM103_WO_A_EINSUM` | Enable the fused MXFP8 `wo_a` projection for eligible small batches in DeepSeek-V4.1 MegaAttention on NVIDIA SM103a. SGLang uses DeepGEMM when startup compilation fails or the inputs are unsupported. Deterministic and batch-invariant modes disable the optimization. | `false` |
 | `SGLANG_DSV4_REASONING_EFFORT` | Default `reasoning_effort` for DeepSeek-V4 when a request does not set it: a deepseek-recipe tier name. Unset means deepseek-recipe's default. | `""` |
 | `SGLANG_DSV41_REASONING_EFFORT` | Default `reasoning_effort` for DeepSeek-V4.1 when a request does not set it: a deepseek-recipe tier name or an integer budget in [1, 100]. Unset means deepseek-recipe's default. | `""` |
 | `SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE` | For DeepSeek V4, quantize the SWA FP8 KV cache from BF16-rounded values instead of FP32 registers. This matches trainer-side QAT and the DSA prefill-CP path, at the cost of an extra BF16 KV materialization and separate cache-store kernels. | `false` |
@@ -213,6 +215,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | --- | --- | --- |
 | `SGLANG_INT4_WEIGHT` | Enable INT4 weight quantization | `false` |
 | `SGLANG_FORCE_FP8_MARLIN` | Force using FP8 MARLIN kernels even if other FP8 kernels are available | `false` |
+| `SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE` | On AMD ROCm, convert the dense MXFP8 linear weights of an MXFP8 checkpoint to block FP8 at load so they run on the block-scale FP8 kernels. The fused MoE experts stay MXFP8. Quantization configs that decide this themselves (Quark MXFP8, MiniMax-M3 NVFP4) ignore it. MiniMax-M3 turns it on by default on ROCm | `false` |
 | `SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN` | Quantize q_b_proj from BF16 to FP8 when launching DeepSeek NVFP4 checkpoint | `false` |
 | `SGLANG_MOE_NVFP4_DISPATCH` | Use nvfp4 for moe dispatch (on flashinfer_cutlass or flashinfer_cutedsl moe runner backend) | `"false"` |
 | `SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION` | Enable FlashInfer TRT-LLM or CuTe DSL v2 (no A2A or FlashInfer A2A) per-token FP32 activation scaling for serialized `modelopt_fp4` checkpoints; checkpoint activation scales are treated as `1` | `false` |
@@ -365,6 +368,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_SCHEDULER_SKIP_ALL_GATHER` | Skip the scheduler all-gather step. | `false` |
 | `SGLANG_ENABLE_WAR_BARRIER` | Force-enable the write-after-read barrier for the overlap and pipeline-parallel schedulers even when CUDA is not detected (e.g. AMD/ROCm). On CUDA, and with `--enable-unified-memory` on any device, the barrier is always enabled. | `false` |
 | `SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM` | In pipeline parallel, skip output send/recv when a batch is entirely non-final chunked-prefill requests. | `false` |
+| `SGLANG_PP_COMM_OVERLAP` | In pipeline parallel, run PP tensor sends and receives on a dedicated stream so an asynchronous send does not hold back the next forward. Takes effect on CUDA, ROCm and Intel XPU; other devices ignore it with a warning. | `false` |
 | `SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION` | Kill the whole process group when the scheduler raises an exception. | `false` |
 | `SGLANG_REQUEST_STATE_WAIT_TIMEOUT` | Tokenizer-manager request-state wait timeout (seconds). | `4` |
 
@@ -472,6 +476,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_USE_AITER_AG` | Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4 and partition-pair TP4/TP6/TP8. Set to `false` to send all-gathers to RCCL. | `true` |
 | `SGLANG_AITER_CAPTURE_COPY_IN` | Under CUDA-graph capture, stage the AITER custom all-gather and reduce-scatter inputs through the pre-registered IPC buffer instead of registering the graph-pool tensors. The registered path can let peers read stale data on replay (NaN in DeepSeek-V4.1 DP attention + TP MoE decode on MI355X); the DeepSeek-V4.1 MI355X DP-attention recipe sets it to `true`. | `false` |
 | `SGLANG_USE_AITER_UNIFIED_ATTN` | Use the AITER unified attention kernel. | `false` |
+| `SGLANG_ENABLE_AITER_FP8_PREFILL_Q` | Opt in to static unit-scale FP8 Q on eligible generic AITER unified prefill/extend with FP8 KV. Validate model accuracy before enabling. | `false` |
 | `SGLANG_USE_AITER_FP8_PER_TOKEN` | Use AITER FP8 per-token quantization. | `false` |
 | `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION` | Use an explicitly passed `--mem-fraction-static` as-is on AITER with context length above 8192, instead of scaling it by 0.85 to reserve non-static attention workspace. Skipping the reserve can OOM long-context serving; set it only when the scaled fraction is too small to hold the model weights. | `false` |
 | `SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND` | Which fused KDA decode kernel Kimi-K3 uses on ROCm: `gfx950` runs SGLang's HIP kernel (gfx950 only, FP32 recurrent state), `aiter` runs the FlyDSL fused boundary (FP32 state; also BF16 once AITER ships ROCm/aiter#6026, unless `SGLANG_USE_HIP_K3_FLYDSL_SOURCE=sglang`). Any other value keeps the unfused KDA decode. Both backends fall back to the unfused path for inputs they do not cover. | `gfx950` |
@@ -487,6 +492,20 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_HACK_FLASHMLA_BACKEND` | DeepSeek-V4 HIP decode attention kernel: `auto` takes aiter's gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere; `aiter_sparse`, `tilelang`, `triton`, `torch`, `comparison` or `unified_kv_triton` force one. | `auto` |
 | `SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS` | Maximum token count for a single Kimi-K3 KDA input projection GEMM on ROCm. Larger batches and incompatible or quantized weights use the split projection. Set to `0` to keep weights split for every batch size. | `256` |
 | `SGLANG_ROCM_GDN_ONLINE_MXFP4` | On gfx95x with `SGLANG_USE_AITER=1`, quantize the BF16 GDN `in_proj_qkvz` and `out_proj` of a quantized Qwen3.5 / Qwen3.8 checkpoint (for example Quark MXFP4) to MXFP4 after load. A BF16 checkpoint keeps its BF16 projections. Projections with N or K not a multiple of 256 stay BF16. Batches of up to 64 rows run the AITER preshuffled MXFP4 GEMM if AITER has a tuned config for the shape. All other batches run the ASM `gemm_a4w4`. Set to `0` to keep the BF16 projections. | `true` |
+
+### Static FP8 Q for unified prefill
+
+`SGLANG_ENABLE_AITER_FP8_PREFILL_Q` is a HIP-only opt-in (default `false`) for target-model `EXTEND` and `MIXED` batches using generic AITER unified attention with an FP8 KV cache. Draft backends, speculative verification, MLA, vectorized 5D caches, CK prefill and Muse models retain their existing Q policy.
+
+Enable the unified route and the option before starting the server:
+
+```bash
+SGLANG_USE_AITER_UNIFIED_ATTN=1 SGLANG_ENABLE_AITER_FP8_PREFILL_Q=1 python3 -m sglang.launch_server --model-path openai/gpt-oss-120b --tp-size 2 --attention-backend aiter --kv-cache-dtype fp8_e4m3 --page-size 64
+```
+
+Restart with `SGLANG_ENABLE_AITER_FP8_PREFILL_Q=0` to roll back. The option is read at backend construction; an ineligible configuration logs one startup explanation.
+
+Q uses a fixed unit scale, matching decode, and ignores checkpoint Q scales. Calibrated K/V scales remain separate. FP8 saturation and underflow change Q precision: validate your model's short- and long-context accuracy before enabling. Include a representative long prefill in warmup and measure first and warm requests separately.
 
 ## NPU (Ascend)
 
@@ -528,8 +547,9 @@ MPS and does not read them.
 | `SGLANG_FORCE_MM_KV_NAMESPACE` | Name every media identity of a request in its KV namespace, so requests share KV only with identical media lists. | `false` |
 | `SGLANG_MM_AVOID_RETOKENIZE` | For pre-tokenized (list[int]) multimodal prompts, preserve the user's original tokens to avoid retokenization drift. | `true` |
 | `SGLANG_VIT_ENABLE_CUDA_GRAPH` | Capture the vision encoder (ViT) in a CUDA graph. | `false` |
+| `SGLANG_MM_VIT_MAX_PATCHES_PER_CALL` | Maximum vision patches encoded per vision-encoder call per encoder rank (under `--mm-enable-dp-encoder`, enforced per rank using the DP encoder's load-balanced assignment). Bounds peak ViT activation memory and allocator fragmentation for per-image batches (unset defaults to `40960` patches per rank; `<= 0` disables per-image chunking without altering frame-group video packing) and caps frame-group video calls when set. | `None` (images: `40960` per rank) |
 | `SGLANG_USE_IPC_POOL_HANDLE_CACHE` | When CUDA IPC multimodal feature transport is selected, reuse mappings to its existing bounded pool. This does not enable CUDA IPC transport or reserve another pool. | `true` |
-| `SGLANG_MM_FEATURE_CACHE_MB` | Size (MB) of the multimodal feature cache. | `1024` |
+| `SGLANG_MM_FEATURE_CACHE_MB` | Size (MB) of the bounded GPU pool reserved on the base GPU for `cuda_ipc` / `cuda_vmm` multimodal feature transport. | `1024` |
 | `SGLANG_MM_ITEM_MEM_POOL_RECYCLE_INTERVAL_SEC` | Interval (seconds) for recycling the multimodal-item memory pool. | `0.05` |
 
 ## Encoder / EPD (Multimodal Disaggregation)
