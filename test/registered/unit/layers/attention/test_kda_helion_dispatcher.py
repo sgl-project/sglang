@@ -123,5 +123,43 @@ class TestKDACuteDslVerifySelection(unittest.TestCase):
                 )
 
 
+class TestKDAPrefillConvOnCpu(unittest.TestCase):
+    def test_cpu_prefill_conv_keeps_interleaved_qkv(self):
+        triton = LinearAttnKernelBackend.TRITON
+        with patch(
+            "sglang.srt.layers.attention.linear.kda_backend.is_cpu", return_value=True
+        ):
+            dispatcher = KDAKernelDispatcher(
+                decode_backend=triton, prefill_backend=triton, verify_backend=triton
+            )
+
+        def conv_cpu(x, *args, output_split_size=0, **kwargs):
+            # The contract of sgl_kernel.mamba.causal_conv1d_fn_cpu.
+            assert output_split_size == 0
+            return x
+
+        layer = SimpleNamespace(q_dim=4, k_dim=4, v_dim=4, conv_weights=None, bias=None)
+        mixed_qkv = torch.arange(24.0).reshape(2, 12)
+        with patch(
+            "sglang.srt.layers.attention.linear.kda_backend.causal_conv1d_fn", conv_cpu
+        ):
+            qkv = KDAAttnBackend._convolve_prefill(
+                SimpleNamespace(
+                    kernel_dispatcher=dispatcher,
+                    forward_metadata=SimpleNamespace(query_start_loc=None),
+                ),
+                layer,
+                SimpleNamespace(
+                    extend_prefix_lens=torch.zeros(1, dtype=torch.int64),
+                    extend_seq_lens_cpu=[2],
+                ),
+                mixed_qkv,
+                None,
+                None,
+            )
+        for got, want in zip(qkv, mixed_qkv.split(4, dim=-1)):
+            self.assertTrue(torch.equal(got, want))
+
+
 if __name__ == "__main__":
     unittest.main()
