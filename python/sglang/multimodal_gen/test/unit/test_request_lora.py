@@ -147,7 +147,7 @@ def test_registry_evicts_least_recently_used_request_adapters():
     assert registry.evictions(loaded, ["d"]) == ["b", "c"]
     assert registry.evictions(loaded, ["a", "c"]) == ["b"]
     registry.pin(["b", "c"])
-    with pytest.raises(ValueError, match="max-loaded-loras"):
+    with pytest.raises(ValueError, match="max-device-loras"):
         registry.evictions(loaded, ["a", "d"])
 
 

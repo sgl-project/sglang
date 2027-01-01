@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import NamedTuple
@@ -12,14 +13,22 @@ from typing import NamedTuple
 import joblib
 import numpy as np
 import sklearn
+from sglang_simulator.time_predictor.ml_dp import DPStepRegressor
 from sglang_simulator.time_predictor.ml_features import (
     ML_FEATURE_NAMES,
+    ML_FEATURE_NAMES_V2,
     STEP_FEATURE_NAMES,
-    extract_ml_features,
+    extract_ml_features_for_schema,
     extract_step_features,
 )
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
+
+# Numeric SGLang ForwardMode values in collection files. The offline trainer
+# can run without SGLang installed.
+DECODE_MODES = (2, 5, 6)  # DECODE, TARGET_VERIFY, DRAFT_EXTEND_V2
+
+GRAPH_PHASES = ("prefill", "decode")
 
 MONOTONIC_FEATURES = {
     "batch_size",
@@ -33,7 +42,58 @@ MONOTONIC_FEATURES = {
     "log1p_sum_past",
     "log1p_sum_attn_flops",
     "batch_size_x_sum_extend",
+    "sum_decode_past",
+    "sum_prefill_extend",
+    "sum_prefill_past",
 }
+
+_PP_RANK_FILENAME_RE = re.compile(r"-PP(\d+)(?:[-.]|$)")
+# SGLang ForwardMode IntEnum values: EXTEND=1, DECODE=2, MIXED=3.
+_FORWARD_MODE_EXTEND = 1
+
+
+def _pp_rank_from_filename(path: Path) -> int | None:
+    match = _PP_RANK_FILENAME_RE.search(path.name)
+    return int(match.group(1)) if match else None
+
+
+def _extract_row_features(
+    item: dict,
+    extend: list[int],
+    past: list[int],
+    mode: int | None,
+    feature_schema: str,
+) -> list[float]:
+    if feature_schema == "v1":
+        schema = ML_FEATURE_NAMES
+    elif feature_schema == "v2":
+        schema = ML_FEATURE_NAMES_V2
+    else:
+        raise ValueError(f"Unsupported feature schema: {feature_schema!r}")
+    raw_prefill_count = item.get("prefill_count")
+    if raw_prefill_count is not None:
+        if type(raw_prefill_count) is not int or not (
+            0 <= raw_prefill_count <= len(extend)
+        ):
+            raise ValueError(f"invalid prefill_count: {raw_prefill_count!r}")
+        prefill_count: int | None = raw_prefill_count
+        prefill: bool | None = raw_prefill_count > 0
+    elif mode == _FORWARD_MODE_EXTEND:
+        prefill = True
+        prefill_count = len(extend)
+    elif mode in DECODE_MODES:
+        prefill = False
+        prefill_count = 0
+    else:
+        prefill = None
+        prefill_count = None
+    return extract_ml_features_for_schema(
+        extend,
+        past,
+        schema,
+        prefill=prefill,
+        prefill_count=prefill_count,
+    )
 
 
 class RankStep(NamedTuple):
@@ -44,7 +104,17 @@ class RankStep(NamedTuple):
     latency: float
 
 
-def load_rows(roots, forward_modes, max_latency):
+def load_rows(
+    roots,
+    forward_modes,
+    max_latency,
+    *,
+    feature_schema: str = "v1",
+    pp_rank: int | None = None,
+    graph_sizes: dict[str, tuple[int, ...]] | None = None,
+):
+    if graph_sizes is None:
+        graph_sizes = {}
     files = set()
     for value in roots:
         root = Path(value).expanduser().resolve()
@@ -59,22 +129,46 @@ def load_rows(roots, forward_modes, max_latency):
             files.update(root.rglob("TP*-ADP*.schedule_batch.jsonl"))
     if not files:
         raise ValueError(f"no schedule files found under {roots}")
+    if pp_rank is not None:
+        filtered = {
+            path
+            for path in files
+            if (file_pp := _pp_rank_from_filename(path)) is None or file_pp == pp_rank
+        }
+        if not filtered:
+            raise ValueError(
+                f"no schedule files matching --pp-rank {pp_rank} under {roots}"
+            )
+        files = filtered
+
     rows, skipped = [], Counter()
     steps = defaultdict(dict)
+    seen_pp_ranks: set[int] = set()
     for path in sorted(files):
+        file_pp_rank = _pp_rank_from_filename(path)
+        if file_pp_rank is not None:
+            seen_pp_ranks.add(file_pp_rank)
         with path.open() as source:
             for number, line in enumerate(source, 1):
                 try:
                     item = json.loads(line)
                     if not isinstance(item, dict):
                         raise ValueError("expected a JSON object")
+                    row_pp_rank = item.get("pp_rank", file_pp_rank)
+                    if row_pp_rank is not None:
+                        if type(row_pp_rank) is not int or row_pp_rank < 0:
+                            raise ValueError(f"invalid pp_rank: {row_pp_rank!r}")
+                        seen_pp_ranks.add(row_pp_rank)
+                    if pp_rank is not None and row_pp_rank != pp_rank:
+                        skipped["pp_rank"] += 1
+                        continue
                     has_step_id = "step_id" in item
                     mode = (
                         item["forward_mode"]
                         if has_step_id
                         else item.get("forward_mode")
                     )
-                    if not has_step_id and mode not in forward_modes:
+                    if not has_step_id and mode not in (forward_modes or (1,)):
                         skipped["mode"] += 1
                         continue
                     requests = item["request_infos"]
@@ -109,12 +203,23 @@ def load_rows(roots, forward_modes, max_latency):
                     if not math.isfinite(latency) or not 0 < latency <= max_latency:
                         skipped["latency"] += 1
                         continue
-                    features = extract_ml_features(extend, past)
+                    features = _extract_row_features(
+                        item, extend, past, mode, feature_schema
+                    )
                 except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     raise ValueError(f"{path}:{number}: {exc}") from exc
                 rows.append((path.parent, features, latency))
+    if pp_rank is None and len(seen_pp_ranks) > 1:
+        raise ValueError(
+            f"Multiple pipeline stages detected ({sorted(seen_pp_ranks)}) under {roots}; "
+            "pass --pp-rank <rank> (or a single stage JSONL file) to train one model per PP stage"
+        )
     if steps and rows:
         raise ValueError("Collect grouped and legacy training data in separate cases")
+    if steps and feature_schema != "v1":
+        raise ValueError(
+            f"--feature-schema {feature_schema} is not supported for grouped attention-DP data"
+        )
     for (case, _), ranks in steps.items():
         attn_dp_sizes = {r.attn_dp_size for r in ranks.values()}
         if len(attn_dp_sizes) != 1:
@@ -125,7 +230,7 @@ def load_rows(roots, forward_modes, max_latency):
             continue
         ordered = [ranks[i] for i in range(attn_dp_size)]
         modes = [r.mode for r in ordered if r.extend]
-        if not modes or any(mode not in forward_modes for mode in modes):
+        if not modes or any(mode not in (forward_modes or (1, 2)) for mode in modes):
             skipped["mode"] += 1
             continue
         latencies = [r.latency for r in ordered]
@@ -133,15 +238,29 @@ def load_rows(roots, forward_modes, max_latency):
             skipped["latency"] += 1
             continue
         lengths = [(r.extend, r.past) for r in ordered]
-        rows.append((case, extract_step_features(lengths), max(latencies)))
+        is_decode = all(mode in DECODE_MODES for mode in modes)
+        phase = "decode" if is_decode else "prefill"
+        rows.append(
+            (
+                case,
+                extract_step_features(
+                    lengths,
+                    is_decode=is_decode,
+                    cuda_graph_bs=graph_sizes.get(phase, ()),
+                ),
+                max(latencies),
+            )
+        )
     return rows, dict(skipped)
 
 
-def split_rows(rows, seed):
+def split_rows(rows, seed, *, phase_index=None):
     """Deterministic 50/50 split within each case (collection directory)."""
     by_case = defaultdict(list)
     for row in rows:
-        by_case[row[0]].append(row)
+        # Keep at least one training example for each independent regressor.
+        key = row[0] if phase_index is None else (row[0], row[1][phase_index])
+        by_case[key].append(row)
     random = np.random.RandomState(seed)
     train, test = [], []
     for case in by_case.values():
@@ -156,11 +275,22 @@ def as_arrays(rows):
     return np.asarray([r[1] for r in rows]), np.asarray([r[2] for r in rows])
 
 
-def train_model(rows, loss, seed, *, log_target=False):
-    uses_step_features = len(rows[0][1]) == len(STEP_FEATURE_NAMES)
-    names = STEP_FEATURE_NAMES if uses_step_features else ML_FEATURE_NAMES
+def _resolve_feature_names(rows, feature_schema: str = "v1") -> tuple[str, ...]:
+    if feature_schema == "v2":
+        return ML_FEATURE_NAMES_V2
+    if len(rows[0][1]) == len(STEP_FEATURE_NAMES):
+        return STEP_FEATURE_NAMES
+    return ML_FEATURE_NAMES
+
+
+def train_model(rows, loss, seed, *, log_target=False, feature_names=None):
+    names = (
+        tuple(feature_names)
+        if feature_names is not None
+        else _resolve_feature_names(rows)
+    )
     model = HistGradientBoostingRegressor(
-        min_samples_leaf=3 if uses_step_features else 20,
+        min_samples_leaf=20,
         loss="quantile" if loss == "p50" else "squared_error",
         quantile=0.5 if loss == "p50" else None,
         max_iter=400,
@@ -180,14 +310,25 @@ def train_model(rows, loss, seed, *, log_target=False):
     return model.fit(*as_arrays(rows))
 
 
-def train_bundle(rows, loss, seed, fit):
+def train_bundle(rows, loss, seed, fit, *, feature_names=None, graph_sizes=None):
     names = (
-        STEP_FEATURE_NAMES
-        if len(rows[0][1]) == len(STEP_FEATURE_NAMES)
-        else ML_FEATURE_NAMES
+        tuple(feature_names)
+        if feature_names is not None
+        else _resolve_feature_names(rows)
     )
     bundle = {"features": list(names), "sklearn_version": sklearn.__version__}
-    if fit == "phase-log":
+    if names == STEP_FEATURE_NAMES:
+        x, y = as_arrays(rows)
+        decode = x[:, names.index("is_decode")].astype(bool)
+        for phase in GRAPH_PHASES:
+            mask = decode if phase == "decode" else ~decode
+            if mask.any():
+                key = "decode_model" if "model" in bundle else "model"
+                bundle[key] = DPStepRegressor(
+                    decode=phase == "decode",
+                    cuda_graph_bs=(graph_sizes or {}).get(phase, ()),
+                ).fit(x[mask], y[mask], seed)
+    elif fit == "phase-log":
         decode_index = names.index("is_decode")
         prefill, decode = [], []
         for row in rows:
@@ -196,10 +337,16 @@ def train_bundle(rows, loss, seed, fit):
             raise ValueError(
                 "--fit phase-log requires both prefill and pure decode steps in training"
             )
-        bundle["model"] = train_model(prefill, loss, seed, log_target=True)
-        bundle["decode_model"] = train_model(decode, loss, seed, log_target=True)
+        bundle["model"] = train_model(
+            prefill, loss, seed, log_target=True, feature_names=names
+        )
+        bundle["decode_model"] = train_model(
+            decode, loss, seed, log_target=True, feature_names=names
+        )
     else:
-        bundle["model"] = train_model(rows, loss, seed, log_target=fit == "pooled-log")
+        bundle["model"] = train_model(
+            rows, loss, seed, log_target=fit == "pooled-log", feature_names=names
+        )
     return bundle
 
 
@@ -235,8 +382,7 @@ def parse_args(argv=None):
         "--forward-modes",
         type=int,
         nargs="+",
-        default=[1],
-        help="SGLang ForwardMode values; default: EXTEND (1).",
+        help="Forward modes. Defaults to EXTEND and DECODE for DP, EXTEND for batches.",
     )
     parser.add_argument(
         "--max-latency",
@@ -245,16 +391,47 @@ def parse_args(argv=None):
         help="Largest retained latency, in seconds.",
     )
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--loss", choices=("l2", "p50", "both"), default="both")
+    parser.add_argument(
+        "--loss", choices=("l2", "p50", "both"), help="HGB loss (default: both)."
+    )
     parser.add_argument(
         "--fit",
         choices=("pooled", "pooled-log", "phase-log"),
-        default="pooled",
-        help="Fit raw latency, log latency, or separate log-latency models for prefill and pure decode.",
+        help="Rank-local batch fit (default: pooled). DP steps use phase-specific models.",
+    )
+    for phase in GRAPH_PHASES:
+        unit = "tokens" if phase == "prefill" else "requests"
+        parser.add_argument(
+            f"--cuda-graph-bs-{phase}",
+            type=int,
+            nargs="+",
+            help=f"Per-rank {phase} CUDA Graph buckets in {unit} for attention DP. "
+            "Omit to disable padding for this phase.",
+        )
+    parser.add_argument(
+        "--feature-schema",
+        choices=("v1", "v2"),
+        default="v1",
+        help=(
+            "Batch feature schema: 'v1' (18 pooled features, default) or 'v2' "
+            "(24 features with prefill/decode mixed-batch decomposition)."
+        ),
+    )
+    parser.add_argument(
+        "--pp-rank",
+        type=int,
+        default=None,
+        help="Pipeline stage rank to train when a collection directory contains multiple PP stages.",
     )
     args = parser.parse_args(argv)
+    for phase in GRAPH_PHASES:
+        sizes = getattr(args, f"cuda_graph_bs_{phase}")
+        if sizes and min(sizes) <= 0:
+            parser.error(f"--cuda-graph-bs-{phase} requires positive batch sizes")
     if not math.isfinite(args.max_latency) or args.max_latency <= 0:
         parser.error("--max-latency must be finite and positive")
+    if args.pp_rank is not None and args.pp_rank < 0:
+        parser.error("--pp-rank must be non-negative")
     return args
 
 
@@ -263,14 +440,39 @@ def main(argv=None):
     output = Path(args.out_dir).expanduser()
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise FileExistsError(f"training output directory must be empty: {output}")
-    rows, skipped = load_rows(args.data_root, args.forward_modes, args.max_latency)
+    graph_sizes = {
+        phase: tuple(sorted(set(sizes)))
+        for phase in GRAPH_PHASES
+        if (sizes := getattr(args, f"cuda_graph_bs_{phase}"))
+    }
+    rows, skipped = load_rows(
+        args.data_root,
+        args.forward_modes,
+        args.max_latency,
+        feature_schema=args.feature_schema,
+        pp_rank=args.pp_rank,
+        graph_sizes=graph_sizes,
+    )
     if not rows:
         raise ValueError(
             f"no usable training rows under {args.data_root}; skipped={skipped}"
         )
+    feature_names = _resolve_feature_names(rows, args.feature_schema)
+    grouped = feature_names == STEP_FEATURE_NAMES
+    if grouped and (args.fit or args.loss):
+        raise ValueError("--fit and --loss apply only to rank-local batches")
+    if not grouped and graph_sizes:
+        raise ValueError("CUDA Graph sizes require grouped attention-DP steps")
+    fit = "dp" if grouped else args.fit or "pooled"
+    split = "independent"
     if args.test_data_root:
         test, test_skipped = load_rows(
-            args.test_data_root, args.forward_modes, args.max_latency
+            args.test_data_root,
+            args.forward_modes,
+            args.max_latency,
+            feature_schema=args.feature_schema,
+            pp_rank=args.pp_rank,
+            graph_sizes=graph_sizes,
         )
         if not test:
             raise ValueError(
@@ -282,7 +484,9 @@ def main(argv=None):
             )
         train = rows
     else:
-        train, test = split_rows(rows, args.seed)
+        phase_index = feature_names.index("is_decode") if grouped else None
+        train, test = split_rows(rows, args.seed, phase_index=phase_index)
+        split = "within_case_phase_50_50" if grouped else "within_case_50_50"
         test_skipped = {}
     if not train or not test:
         raise ValueError(
@@ -293,8 +497,9 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=True)
     summary = {
         "seed": args.seed,
-        "fit": args.fit,
-        "split": "independent" if args.test_data_root else "within_case_50_50",
+        "fit": fit,
+        "feature_schema": "dp" if grouped else args.feature_schema,
+        "split": split,
         "train_rows": len(train),
         "test_rows": len(test),
         "final_fit_rows": len(rows),
@@ -302,17 +507,24 @@ def main(argv=None):
         "test_skipped": test_skipped,
         "metrics": {},
     }
+    if args.pp_rank is not None:
+        summary["pp_rank"] = args.pp_rank
+    for phase, sizes in graph_sizes.items():
+        summary[f"cuda_graph_bs_{phase}"] = list(sizes)
+    options = dict(feature_names=feature_names, graph_sizes=graph_sizes)
     features, latency = as_arrays(test)
-    for loss in ("l2", "p50") if args.loss == "both" else (args.loss,):
-        bundle = train_bundle(train, loss, args.seed, args.fit)
+    losses = ("l2", "p50") if args.loss in (None, "both") else (args.loss,)
+    for loss in ("dp",) if grouped else losses:
+        bundle = train_bundle(train, loss, args.seed, fit, **options)
         errors = np.abs(predict_bundle(bundle, features) - latency)
         summary["metrics"][loss] = {
             "MAE_ms": float(errors.mean() * 1000),
             "MAPE_pct": float((errors / latency).mean() * 100),
         }  # codespell:ignore mape
         if not args.test_data_root:
-            bundle = train_bundle(rows, loss, args.seed, args.fit)
-        with (output / f"latency_model_hgbmono_{loss}.pkl").open("xb") as destination:
+            bundle = train_bundle(rows, loss, args.seed, fit, **options)
+        suffix = "dp" if grouped else f"hgbmono_{loss}"
+        with (output / f"latency_model_{suffix}.pkl").open("xb") as destination:
             joblib.dump(bundle, destination)
     with (output / "summary.json").open("x") as destination:
         json.dump(summary, destination, indent=2)

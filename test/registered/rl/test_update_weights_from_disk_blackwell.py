@@ -141,7 +141,7 @@ class UpdateWeightsFromDiskBase:
             )
 
     def _get_model_info(self):
-        return self._get_json("/get_model_info")["model_path"]
+        return self._get_json("/model_info")["model_path"]
 
     def _run_update_weights(
         self,
@@ -299,7 +299,7 @@ class TestServerUpdateWeightsFromDiskNVFP4W4A16CuteDSL(
                 "--attn-dp-size",
                 "4",
                 "--ep-size",
-                "4",
+                "2",
                 "--fp4-gemm-backend",
                 "flashinfer_cutedsl",
                 "--moe-runner-backend",

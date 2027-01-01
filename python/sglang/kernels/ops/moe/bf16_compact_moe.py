@@ -134,6 +134,7 @@ def compact_bf16_experts(
         x,
         x,
         x,
+        None,  # LOAD: BF16 layers do not record compact A4 expert load.
         m,
         local_start,
         e_local,

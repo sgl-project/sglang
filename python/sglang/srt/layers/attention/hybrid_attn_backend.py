@@ -10,6 +10,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -27,6 +28,11 @@ if TYPE_CHECKING:
 class HybridAttnBackend(AttentionBackend):
     """Support different backends for prefill and decode."""
 
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        return self._select_backend(batch.forward_mode).physical_rows(
+            batch, sub_pool=sub_pool
+        )
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -37,6 +43,7 @@ class HybridAttnBackend(AttentionBackend):
         self.prefill_backend = prefill_backend
         self.decode_backend = decode_backend
         self.data_type = model_runner.kv_cache_dtype
+        self._token_to_kv_pool = None
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.runner_ids = model_runner.runner_ids
@@ -54,8 +61,28 @@ class HybridAttnBackend(AttentionBackend):
             prefill_backend, "extend_dummy_seqs_capped_by_req_pool", False
         )
 
+    @property
+    def token_to_kv_pool(self):
+        return self._token_to_kv_pool
+
+    @token_to_kv_pool.setter
+    def token_to_kv_pool(self, pool) -> None:
+        # A frozen-KV MTP draft swaps its backend's pool for the target's around
+        # each forward (target_kv_pool_view). The children do the KV reads and
+        # derive their layer router from their own pool, so the swap must reach
+        # them too, not only this wrapper.
+        self._token_to_kv_pool = pool
+        for child in (self.prefill_backend, self.decode_backend):
+            if getattr(child, "token_to_kv_pool", None) is not pool:
+                child.token_to_kv_pool = pool
+
     def window_capacity_children(self) -> list:
         return [self.prefill_backend, self.decode_backend]
+
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self._select_backend(forward_mode).requires_eager_metadata_for(
+            forward_mode
+        )
 
     def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
         return self._select_backend(forward_mode).resolve(forward_mode)

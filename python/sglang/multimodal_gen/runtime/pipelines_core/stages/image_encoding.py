@@ -27,7 +27,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
     peek_global_component_residency_manager,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
@@ -664,7 +664,7 @@ class LTX2ImageEncodingStage(PipelineStage):
             try:
                 if server_args.pipeline_config.vae_tiling:
                     self.vae.enable_tiling()
-            except Exception:
+            except AttributeError:
                 pass
             should_cast_vae = not vae_autocast_enabled
             if not vae_autocast_enabled:

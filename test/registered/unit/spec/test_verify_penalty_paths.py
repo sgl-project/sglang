@@ -1,7 +1,10 @@
+"""VerifyStep.adjust tree penalty counts and multi-stage decode-order parity."""
+
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -16,13 +19,13 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     SamplingFacts,
 )
-from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
     build_penalty_rows,
     dense_logit_bias_rows,
+    make_sampling_req,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -32,29 +35,23 @@ VOCAB_SIZE = 16
 
 
 def _step(num_reqs):
-    reqs = [
-        SimpleNamespace(
-            penalty_index=None,
-            output_ids=[],
-            sampling_params=SamplingParams(frequency_penalty=1.0),
-        )
-        for _ in range(num_reqs)
-    ]
+    reqs = [make_sampling_req(frequency_penalty=1.0) for _ in range(num_reqs)]
     pool = PenaltyStatePool(VOCAB_SIZE, "cpu")
     pool.alloc(reqs)
     pool.reset_history(reqs)
     return build_penalty_rows(reqs, pool)
 
 
-def _sampling_info(bs):
+def _sampling_info(bs, *, facts=None, **overrides):
     return SamplingBatchInfo(
         temperatures=torch.ones(bs, 1),
         top_ps=torch.ones(bs),
         top_ks=torch.ones(bs, dtype=torch.int32),
         min_ps=torch.zeros(bs),
-        facts=SamplingFacts(all_greedy=True, any_greedy=True),
+        facts=facts or SamplingFacts(all_greedy=True, any_greedy=True),
         vocab_size=VOCAB_SIZE,
         device="cpu",
+        **overrides,
     )
 
 
@@ -89,13 +86,12 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             next_child=torch.tensor([[1, 3, -1, -1]]),
             next_sibling=torch.tensor([[-1, 2, -1, -1]]),
         )
-        step = _step(1)
         batch = SimpleNamespace(
             device="cpu",
-            sampling_info=SimpleNamespace(
-                penalties=step,
-                logit_bias=None,
-                facts=SamplingFacts(penalties=True),
+            sampling_info=_sampling_info(
+                1,
+                penalties=_step(1),
+                facts=SamplingFacts(all_greedy=True, any_greedy=True, penalties=True),
             ),
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
@@ -119,11 +115,13 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         grammar_mask = SimpleNamespace(
             apply=lambda t: t.masked_fill_(banned, float("-inf"))
         )
-        info = _sampling_info(bs)
-        info.penalties = _step(bs)
         generator = torch.Generator().manual_seed(0)
         logit_bias = torch.randn(bs, VOCAB_SIZE, generator=generator)
-        info.logit_bias = dense_logit_bias_rows(logit_bias)
+        info = _sampling_info(
+            bs,
+            penalties=_step(bs),
+            logit_bias=dense_logit_bias_rows(logit_bias),
+        )
         logits = (torch.randn(bs * width, VOCAB_SIZE, generator=generator) * 4).to(
             torch.bfloat16
         )
@@ -144,16 +142,24 @@ class TestVerifyPenaltyPaths(CustomTestCase):
                 return logits
 
         seen = []
-        info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
+        info = msgspec.structs.replace(
+            info,
+            facts=SamplingFacts(
+                all_greedy=True,
+                any_greedy=True,
+                grammar=True,
+                custom_logit_processor=True,
+            ),
+            custom_params=[{"req": 0}, {"req": 1}],
+            custom_logit_processors=[
+                ProcessorRows(
+                    processor=_Record(), rows_host=[1], rows=torch.tensor([1])
+                )
+            ],
         )
-        info.custom_params = [{"req": 0}, {"req": 1}]
-        info.custom_logit_processors = [
-            ProcessorRows(processor=_Record(), rows_host=[1], rows=torch.tensor([1]))
-        ]
         batch = SimpleNamespace(
             device="cpu",
-            reqs=[object() for _ in range(bs)],
+            reqs=[make_sampling_req() for _ in range(bs)],
             sampling_info=info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
