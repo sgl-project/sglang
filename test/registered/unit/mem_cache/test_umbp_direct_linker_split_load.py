@@ -1,6 +1,7 @@
 """Byte-level split-load tests, with CPU tensors and concurrent fake ranks."""
 
 import ctypes
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -656,3 +657,7 @@ def test_restore_rate_is_not_judged_before_the_window_closes(factory, monkeypatc
     linker._split_rate_start = time.monotonic() - 301.0
     linker._split_loads_seen = 301
     assert linker._restore_rate() == pytest.approx(1.0, abs=0.01)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
