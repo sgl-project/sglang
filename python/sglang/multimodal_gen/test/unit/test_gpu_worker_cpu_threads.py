@@ -17,7 +17,7 @@ from sglang.multimodal_gen.runtime.managers.gpu_worker import (
     _bind_worker_to_gpu_numa_node,
     _worker_cpu_intra_op_threads,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
     RequestGarbageCollector,
     request_gc,
 )
@@ -261,6 +261,7 @@ class TestWorkerStartup(CustomTestCase):
                     dp_size=1,
                     async_output_save=False,
                     action_session_gpu_budget_mib=None,
+                    action_session_idle_timeout_s=None,
                     pipeline_config=SimpleNamespace(task_type=ModelTaskType.T2V),
                 ),
             )

@@ -7,6 +7,7 @@ import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
@@ -36,7 +37,9 @@ class TestMambaStaleCowSource(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
         # B is COW-matched against M (init_next_round_input), then the
         # admission loop `continue`s: B keeps its slot and its COW source.
         req = self._make_req(req_to_token_pool)
-        first = match_kv_cache(req, cache, token_ids, cow_mamba=True)
+        first = match_kv_cache(
+            req, cache, token_ids, match_mode=PrefixMatchMode.PREFILL
+        )
         node_m = first.best_match_node
         stale_src = int(req.kv.mamba_cow_src_index)
         self.assertEqual(
@@ -50,7 +53,9 @@ class TestMambaStaleCowSource(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
         src_freed = stale_src in req_to_token_pool.mamba_allocator.free_slots
 
         # Next admission pass matches B again.
-        second = match_kv_cache(req, cache, token_ids, cow_mamba=True)
+        second = match_kv_cache(
+            req, cache, token_ids, match_mode=PrefixMatchMode.PREFILL
+        )
         src = req.kv.mamba_cow_src_index
         if src is not None:
             live = node_device_value(cache, second.best_match_node, ComponentType.MAMBA)
@@ -75,14 +80,16 @@ class TestMambaStaleCowSource(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
         token_ids = array("q", seq_a)
 
         req = self._make_req(req_to_token_pool)
-        match_kv_cache(req, cache, token_ids, cow_mamba=True)
+        match_kv_cache(req, cache, token_ids, match_mode=PrefixMatchMode.PREFILL)
         self.assertIsNotNone(req.kv.mamba_cow_src_index)
         self.assertTrue(req.kv.holds_mamba)
         self.assertFalse(req.kv.mamba_needs_clear)
 
         cache.evict(EvictParams(num_tokens=0, mamba_num=10))
 
-        second = match_kv_cache(req, cache, token_ids, cow_mamba=True)
+        second = match_kv_cache(
+            req, cache, token_ids, match_mode=PrefixMatchMode.PREFILL
+        )
         self.assertIsNone(req.kv.mamba_cow_src_index)
         self.assertEqual(second.mamba_host_hit_length, 0)
         self.assertTrue(req.kv.holds_mamba)

@@ -9,7 +9,11 @@ from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mooncake_utils import (
+    attach_mooncake_transport,
+    engine_writes,
+    peer_layout,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -42,6 +46,28 @@ class TestPdDcpGather(CustomTestCase):
         packed1 = pack[split:].view(torch.float16).view(4, 1, 5)
         torch.testing.assert_close(packed0, kv0[row_indices], rtol=0, atol=0)
         torch.testing.assert_close(packed1, kv1[row_indices], rtol=0, atol=0)
+
+    def test_aligned_and_unaligned_rows(self):
+        # An odd row count puts the layer after the 10-byte rows off alignment.
+        rows = torch.arange(33, device="cuda") * 17 % 64
+        widths = [576, 64, 64, 64, 10, 64]
+        strides = [576, 256, 65, 64, 16, 64]
+        sources = []
+        for stride, shift in zip(strides, [0, 0, 0, 1, 0, 0]):
+            data = torch.arange(64 * stride + shift, device="cuda")
+            sources.append((data % 251).byte()[shift:].view(64, stride))
+        expected = torch.cat([s[rows, :w].flatten() for s, w in zip(sources, widths)])
+        for offset in (0, 1):
+            buf = torch.full(
+                (expected.numel() + 9,), 222, dtype=torch.uint8, device="cuda"
+            )
+            pack = buf.narrow(0, offset, expected.numel())
+            copy_mla_rows_into_pack(
+                [s.data_ptr() for s in sources], rows, pack, widths, strides
+            )
+            self.assertTrue(torch.equal(pack, expected))
+            self.assertTrue((buf[:offset] == 222).all())
+            self.assertTrue((buf[offset + expected.numel() :] == 222).all())
 
     def test_packed_tp2_pp2_to_dcp4_preserves_kv(self):
         """Packing must preserve both target rows and draft head shards across PP stages."""
@@ -139,36 +165,37 @@ class TestPdDcpGather(CustomTestCase):
                     enable_custom_mem_pool=custom_pool,
                     enable_deferred_decode_kv_release=False,
                 )
-                attach_mooncake_transport(
+                peers = attach_mooncake_transport(
                     manager,
                     engine_writes(transfer),
                     kv=[x.data_ptr() for x in sources],
                     staging=[pack.get_ptr()],
                     peer_kv=[x.data_ptr() for x in destinations],
+                    layout=peer_layout(
+                        dcp_size=4,
+                        dcp_rank=rank,
+                        kv_layer_ids=layers,
+                        kv_item_lens=[
+                            page * w * (4 if e >= 4 else 1)
+                            for e, w in enumerate(widths)
+                        ],
+                        tp_rank=rank,
+                        attn_tp_size=4,
+                    ),
+                    dcp_token_item_lens=[x.shape[1] for x in sources],
                 )
                 for start in range(0, tokens, chunk):
                     count = min(chunk, tokens - start)
                     result = MooncakeKVManager.send_kvcache_dcp(
                         manager,
-                        "session",
+                        peers["session"],
                         src_pages[start // page : (start + count + page - 1) // page],
-                        [x.data_ptr() for x in destinations],
                         dst_pages,
-                        dcp_token_item_lens=[x.shape[1] for x in sources],
-                        dst_dcp_size=4,
-                        dst_dcp_rank=rank,
                         src_page_offset=start // page,
                         decode_prefix_len=256,
                         num_kv_tokens=count,
                         executor=executor,
-                        dst_layer_ids=layers,
                         pack_buffer=pack,
-                        dst_kv_item_lens=[
-                            page * w * (4 if e >= 4 else 1)
-                            for e, w in enumerate(widths)
-                        ],
-                        dst_tp_rank=rank,
-                        dst_attn_tp_size=4,
                     )
                     self.assertEqual(result, 0)
                 for entry in entries:

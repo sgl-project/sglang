@@ -5,32 +5,23 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import _register_op, register_kernel
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
-    CUDA_ONLY,
-    CUDA_OR_HIP,
     CapabilityRequirement,
     KernelBackend,
-    KernelSpec,
     PlatformInfo,
 )
 
 if TYPE_CHECKING:
     import torch
 
-register_kernel(
-    KernelSpec(
-        op="sampling.softmax",
-        backend=KernelBackend.CAKE,
-        target="sglang.kernels.cake_kernels.sampling:softmax",
-        capabilities=frozenset(
-            {
-                CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0)),
-                CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3)),
-            }
-        ),
-    )
+register_op(
+    "sampling.softmax",
+    KernelBackend.CAKE,
+    spec.CUDA_SM100_OR_SM103,
+    target="sglang.kernels.cake_kernels.sampling:softmax",
 )
 
 
@@ -43,35 +34,50 @@ def cake_softmax(logits: torch.Tensor) -> torch.Tensor:
 _JIT_SOFTMAX_CAPABILITY = CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 10))
 
 for _op in ("sampling.softmax", "sampling.softmax_sample"):
-    _register_op(
+    register_op(
         _op,
         KernelBackend.JIT,
         module="softmax_jit",
         capabilities=frozenset({_JIT_SOFTMAX_CAPABILITY}),
     )
 del _op
-_register_op(
-    "sampling.argmax", KernelBackend.JIT, module="argmax_jit", capabilities=CUDA_ONLY
+register_op("sampling.argmax", KernelBackend.JIT, spec.CUDA_ONLY, module="argmax_jit")
+register_op(
+    "sampling.verify_penalties",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.sampling.verify_penalties:apply_verify_penalties",
 )
-register_kernel(
-    KernelSpec(
-        op="sampling.verify_penalties",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.sampling.verify_penalties:apply_verify_penalties",
-        capabilities=CUDA_ONLY,
-    )
-)
-_register_op(
+register_op(
     "sampling.accumulate_penalty_counts",
     KernelBackend.JIT,
+    spec.CUDA_ONLY,
     module="penalty_counts",
-    capabilities=CUDA_ONLY,
 )
 
 
 @functools.cache
 def _use_jit_softmax() -> bool:
     return _JIT_SOFTMAX_CAPABILITY.is_satisfied_by(PlatformInfo.detect())
+
+
+@functools.cache
+def _is_npu() -> bool:
+    return PlatformInfo.detect().device_type == "npu"
+
+
+@functools.cache
+def _get_softmax_jit():
+    from sglang.kernels.ops.sampling import softmax_jit
+
+    return softmax_jit
+
+
+@functools.cache
+def _get_argmax_jit():
+    from sglang.kernels.ops.sampling import argmax_jit
+
+    return argmax_jit
 
 
 def softmax(
@@ -86,15 +92,14 @@ def softmax(
     ``temperatures`` holds one value per request, each covering ``rows_per_request``
     consecutive rows.
     """
-    import torch
-
     if logits.is_cuda and _use_jit_softmax():
-        from sglang.kernels.ops.sampling import softmax_jit
-
+        softmax_jit = _get_softmax_jit()
         if softmax_jit.can_softmax(logits, out):
             return softmax_jit.softmax(
                 logits, temperatures, rows_per_request=rows_per_request, out=out
             )
+    import torch
+
     if temperatures is not None and rows_per_request > 1:
         temperatures = temperatures.repeat_interleave(rows_per_request, dim=0)
     if temperatures is not None and logits.is_cuda and torch.version.hip is not None:
@@ -119,9 +124,7 @@ def can_softmax_sample(vocab_size: int) -> bool:
     """Whether `softmax_sample` serves this vocabulary on the current device."""
     if not _use_jit_softmax():
         return False
-    from sglang.kernels.ops.sampling import softmax_jit
-
-    return softmax_jit.can_softmax_sample(vocab_size)
+    return _get_softmax_jit().can_softmax_sample(vocab_size)
 
 
 def softmax_sample(
@@ -133,9 +136,9 @@ def softmax_sample(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused draft proposal: ``(probs, topk_p, topk_index)``; see
     `softmax_jit.softmax_sample`. Callers check `can_softmax_sample` once beforehand."""
-    from sglang.kernels.ops.sampling import softmax_jit
-
-    return softmax_jit.softmax_sample(logits, temperatures, top_ks=top_ks, out=out)
+    return _get_softmax_jit().softmax_sample(
+        logits, temperatures, top_ks=top_ks, out=out
+    )
 
 
 def argmax(logits: torch.Tensor) -> torch.Tensor:
@@ -146,26 +149,27 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
     """
     import torch
 
-    if logits.is_cuda and PlatformInfo.detect().device_type == "npu":
-        if (
-            logits.dim() == 2
-            and logits.dtype == torch.float32
-            and logits.stride(1) == 1
-            and (
-                logits.shape[0] <= 64
-                or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
-            )
-            and logits.shape[1] >= 4096
-        ):
-            from sgl_kernel_npu.operators.sample import row_argmax
+    if logits.is_cuda:
+        if _is_npu():
+            if (
+                logits.dim() == 2
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and (
+                    logits.shape[0] <= 64
+                    or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
+                )
+                and logits.shape[1] >= 4096
+            ):
+                from sgl_kernel_npu.operators.sample import row_argmax
 
-            return row_argmax(logits)
-        return torch.argmax(logits, dim=-1)
+                return row_argmax(logits)
+            return torch.argmax(logits, dim=-1)
 
-    from sglang.kernels.ops.sampling import argmax_jit
+        argmax_jit = _get_argmax_jit()
+        if argmax_jit.can_argmax(logits):
+            return argmax_jit.argmax(logits, index_dtype=torch.int64)
 
-    if logits.is_cuda and argmax_jit.can_argmax(logits):
-        return argmax_jit.argmax(logits, index_dtype=torch.int64)
     return torch.argmax(logits, dim=-1)
 
 
@@ -184,68 +188,55 @@ def nemotron_diffusion_step(
 __all__ = ["argmax", "cake_softmax", "nemotron_diffusion_step", "softmax"]
 
 
+register_op("sampling.clover_penalty", KernelBackend.TRITON, spec.CUDA_ONLY)
+
+
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
-_register_op("sampling.murmur_hash32", KernelBackend.TRITON, module="murmur_hash")
+register_op("sampling.murmur_hash32", KernelBackend.TRITON, module="murmur_hash")
 
 
-_register_op(
+register_op(
     "sampling.nemotron_diffusion_step",
     KernelBackend.TRITON,
+    spec.CUDA_ONLY,
     module="nemotron_diffusion_step_triton",
-    capabilities=CUDA_ONLY,
 )
-_register_op(
-    "sampling.denoiser_statistics", KernelBackend.TRITON, capabilities=CUDA_ONLY
+register_op("sampling.denoiser_statistics", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("sampling.softcap_row_argmax", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+register_op(
+    "sampling.radix_topk", KernelBackend.FLASHINFER, spec.CUDA_ONLY, module="topk"
 )
-_register_op(
-    "sampling.softcap_row_argmax", KernelBackend.TRITON, capabilities=CUDA_OR_HIP
-)
-_register_op(
-    "sampling.radix_topk",
-    KernelBackend.FLASHINFER,
-    module="topk",
-    capabilities=CUDA_ONLY,
-)
-_register_op(
+register_op(
     "sampling.snapshot_selection",
     KernelBackend.TRITON,
+    spec.CUDA_ONLY,
     module="beam_selection",
-    capabilities=CUDA_ONLY,
 )
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_tournament",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_tournament_triton",
-        capabilities=CUDA_ONLY,
+for _op in (
+    "synthid_tournament",
+    "synthid_sample",
+    "synthid_project_state",
+    "synthid_commit_state",
+):
+    register_op(
+        f"sampling.{_op}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.sampling.synthid_triton:{_op}_triton",
     )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_sample",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_sample_triton",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_project_state",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_project_state_triton",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_commit_state",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_commit_state_triton",
-        capabilities=CUDA_ONLY,
-    )
-)
 for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
-    _register_op(
-        _op, KernelBackend.TRITON, module="logit_bias", capabilities=CUDA_OR_HIP
-    )
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
 del _op
+
+register_op(
+    "sampling.top_k_renorm_prob_torch",
+    KernelBackend.TORCH,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_k_renorm_prob",
+)
+register_op(
+    "sampling.top_p_renorm_prob",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    target="sglang.srt.hardware_backend.mlu.sampling.renorm:top_p_renorm_prob",
+)

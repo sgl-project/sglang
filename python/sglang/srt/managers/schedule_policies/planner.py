@@ -3,9 +3,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
-
-import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
@@ -28,20 +27,18 @@ from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
 from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
 from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillFirstRanker,
+    ShortestPrefillTiers,
+    validate_chunk_share_and_tiers,
 )
 from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanker
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
-from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
-    InsertParams,
-    MatchPrefixParams,
-    zero_match_result,
-)
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
@@ -68,6 +65,27 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
 
+# A chunked request forced to skip this many passes in a row runs in the next.
+FORCED_SKIP_MAX_IN_A_ROW = 4
+
+
+class ForcedChunkSkip:
+    def __init__(self, prob: float):
+        self._prob = prob
+        # Seeded, so the TP and PP ranks of one attention-DP group skip alike.
+        self._rng = random.Random(0)
+        self._in_a_row = 0
+
+    def skips(self) -> bool:
+        if (
+            self._in_a_row < FORCED_SKIP_MAX_IN_A_ROW
+            and self._rng.random() < self._prob
+        ):
+            self._in_a_row += 1
+            return True
+        self._in_a_row = 0
+        return False
+
 
 class SchedulePlanner:
     """Plans each scheduling pass: ranks the waiting queue under the configured
@@ -87,6 +105,8 @@ class SchedulePlanner:
         enable_uniboost_gamma_ada: bool = False,
         uniboost_rank_invariant: bool = False,
         uniboost_step_clock: Optional[Callable[[], int]] = None,
+        prefill_chunk_share_min_tokens: int = 0,
+        shortest_prefill_tiers: Optional[ShortestPrefillTiers] = None,
     ):
         self.on_bounded_lpm_state_change: Optional[Callable[[bool], None]] = None
         try:
@@ -138,18 +158,21 @@ class SchedulePlanner:
             elif p == SchedulePolicy.LOF:
                 return LofRanker(priority_sign)
             elif p == SchedulePolicy.RANDOM:
-                return RandomRanker()
+                return RandomRanker(priority_sign)
             elif p == SchedulePolicy.ROUTING_KEY:
-                return RoutingKeyRanker()
+                return RoutingKeyRanker(priority_sign)
             elif p == SchedulePolicy.LPM:
                 return LpmRanker(priority_sign)
             elif p == SchedulePolicy.DFS_WEIGHT:
-                return DfsWeightRanker(tree_cache)
+                return DfsWeightRanker(tree_cache, priority_sign)
             elif p == SchedulePolicy.HRRN:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
                 return ShortestPrefillFirstRanker(
-                    tree_cache, shortest_prefill_aging_factor, priority_sign
+                    tree_cache,
+                    shortest_prefill_aging_factor,
+                    priority_sign,
+                    shortest_prefill_tiers,
                 )
             elif p == SchedulePolicy.UNIBOOST:
                 return UniBoostRanker(
@@ -157,9 +180,16 @@ class SchedulePlanner:
                     uniboost_gamma,
                     self.uniboost_gamma_ada,
                     uniboost_rank_invariant,
+                    priority_sign,
                 )
             raise ValueError(f"No ranker for schedule_policy: {p}")
 
+        validate_chunk_share_and_tiers(
+            policy=policy_enum.value,
+            share_min_tokens=prefill_chunk_share_min_tokens,
+            has_tiers=shortest_prefill_tiers is not None,
+            aging_factor=shortest_prefill_aging_factor,
+        )
         self.ranker = make_ranker(policy_enum)
         # A ranker that matches every waiting request falls back to FCFS without
         # a prefix cache. UniBoost matches only a head window and still works
@@ -167,9 +197,9 @@ class SchedulePlanner:
         if isinstance(self.ranker.match_plan, QueueMatch) and tree_cache.disable:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
-        self._lpm_with_priority = (
-            policy_enum == SchedulePolicy.LPM and enable_priority_scheduling
-        )
+        self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
+        self._is_lpm = policy_enum == SchedulePolicy.LPM
+        self._lpm_with_priority = self._is_lpm and enable_priority_scheduling
         # A fixed bounded batch could hold a new higher-priority request behind
         # committed lower-priority members, so lpm with priority sorts per pass instead.
         if self._lpm_with_priority and bounded_lpm_enabled:
@@ -185,14 +215,17 @@ class SchedulePlanner:
                 self._rank_bounded_batch,
                 WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
-            if policy_enum == SchedulePolicy.LPM and bounded_lpm_enabled
+            if self._is_lpm and bounded_lpm_enabled
             else None
         )
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
-
-        self._in_batch_prefix_tree = RadixCache.create_simulated()
+        # Passes each waiting request has spent in the unprioritized long-queue LPM head.
+        self._long_lpm_head_passes: dict[int, int] = {}
+        self._forced_skip = ForcedChunkSkip(
+            envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
+        )
 
     def calc_priority(
         self,
@@ -200,9 +233,17 @@ class SchedulePlanner:
         running_reqs: Optional[List[Req]] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
+        consensus_now: Optional[float] = None,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them. Under the
+        shortest-prefill-first age caps, `consensus_now` is the attention group's
+        agreed monotonic clock (see `needs_consensus_clock`)."""
         waiting_queue = list(waiting)
+        self.ranker.set_consensus_clock(consensus_now)
+        if consensus_now is not None and self.needs_consensus_clock:
+            for r in waiting_queue:
+                if r.prefill_queue_clock is None:
+                    r.prefill_queue_clock = consensus_now
         if (
             self._bounded is not None
             and self._bounded.refresh(waiting_queue)
@@ -211,14 +252,18 @@ class SchedulePlanner:
             self.on_bounded_lpm_state_change(self._bounded.active)
 
         if self.bounded_lpm_active:
+            self._long_lpm_head_passes.clear()
             self._bounded.reset_skipped()
             # Non-members keep the FCFS refresh cadence and cap.
             tail = self._bounded.outside_members(waiting_queue)
             self._prepare_unranked_tail(tail, bootstrap_queue)
             return self._bounded.order(tail)
 
-        if self._lpm_with_priority:
+        if self._lpm_with_priority or (
+            self._is_lpm and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+        ):
             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+        self._long_lpm_head_passes.clear()
 
         ranker = self._active_ranker(waiting_queue)
         if (
@@ -266,13 +311,12 @@ class SchedulePlanner:
         return waiting_queue
 
     def _sort_lpm_with_priority(
-        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
-    ) -> List[Req]:
-        """Priority first, then longest cached prefix within a priority.
+        self, waiting_queue: list[Req], bootstrap_queue: Iterable[Req]
+    ) -> list[Req]:
+        """Longest cached prefix first, within a priority if priorities are on.
 
         Only the first WAITING_QUEUE_PREFIX_MATCH_MAX requests in (priority, arrival)
-        order are prefix-matched; the tail keeps that order, so priority still holds
-        where plain lpm falls back to unsorted FCFS.
+        order are prefix-matched; the tail keeps that order.
         """
         self._priority_fcfs.sort(waiting_queue, set())
         # NOTE: a decode server's prefix_len and last_node come from prealloc or
@@ -286,7 +330,23 @@ class SchedulePlanner:
         temporary_deprioritized = self._compute_prefix_matches(
             head, self.ranker.match_plan.leader_key
         )
+        head_order = {id(r): idx for idx, r in enumerate(head)}
         self.ranker.sort(head, temporary_deprioritized)
+        if not self._lpm_with_priority and tail:
+            # Cap how many passes a request in the head window can be passed over.
+            next_passes = {
+                id(r): self._long_lpm_head_passes.get(id(r), 0) + 1 for r in head
+            }
+            self._long_lpm_head_passes = next_passes
+            starved = [
+                r for r in head if next_passes[id(r)] > WAITING_QUEUE_PREFIX_MATCH_MAX
+            ]
+            if starved:
+                starved.sort(key=lambda r: head_order[id(r)])
+                starved_ids = {id(r) for r in starved}
+                head = starved + [r for r in head if id(r) not in starved_ids]
+        else:
+            self._long_lpm_head_passes.clear()
         return head + tail
 
     def _matches_unranked_waiting(self) -> bool:
@@ -306,7 +366,9 @@ class SchedulePlanner:
         the most recent."""
         if self._matches_unranked_waiting():
             for r in tail:
-                r.init_next_round_input(self.tree_cache)
+                r.init_next_round_input(
+                    self.tree_cache, match_mode=PrefixMatchMode.PROBE
+                )
         self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property
@@ -343,7 +405,6 @@ class SchedulePlanner:
         bootstrap_max = envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.get()
         if (
             not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
-            or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
             or get_disagg().disaggregation_mode == "decode"
             or get_memory().radix_eviction_policy.lower()
             not in ("lru", "joint_lru", "state_cost")
@@ -392,7 +453,6 @@ class SchedulePlanner:
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
-        self._in_batch_prefix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
@@ -400,11 +460,10 @@ class SchedulePlanner:
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
-                    # the temporary tree compares single tokens, so require an
-                    # entire cache page before counting a media match
+                    # Require an entire cache page before counting a media match.
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
                 candidates.append((r, prefix_ids[:threshold], threshold))
 
@@ -412,25 +471,17 @@ class SchedulePlanner:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
+        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
+        seen_in_batch_prefixes: Set[tuple] = set()
         for r, key_ids, threshold in candidates:
-            key = RadixKey.from_req(r, key_ids)
-            match_result = self._in_batch_prefix_tree.match_prefix(
-                MatchPrefixParams(key=key)
-            )
-            if envs.SGLANG_RADIX_FORCE_MISS.get():
-                match_result = zero_match_result(
-                    self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
-                )
-            if match_result.device_prefix_len >= threshold:
+            if threshold <= 0:
                 temporary_deprioritized.add(r.rid)
-            else:
-                # Insert with a dummy value; only the keys are matched.
-                self._in_batch_prefix_tree.insert(
-                    InsertParams(
-                        key=key,
-                        value=torch.empty(len(key_ids), dtype=torch.bool),
-                    )
-                )
+            elif not force_miss and len(key_ids) >= threshold:
+                in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
+                if in_batch_key in seen_in_batch_prefixes:
+                    temporary_deprioritized.add(r.rid)
+                else:
+                    seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
@@ -485,6 +536,10 @@ class SchedulePlanner:
             + waiting_queue[plan.window :]
             + [r for r in window if r.rid in temporary_deprioritized]
         )
+        if self._priority_fcfs.priority_sign is not None:
+            # Shared-prefix followers wait at the end of their own priority.
+            priority_sign = self._priority_fcfs.priority_sign
+            waiting_queue.sort(key=lambda r: r.priority * priority_sign)
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is
@@ -499,39 +554,91 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
-    def chunked_req_limit(
+    def _priority_tier(self, req: Req) -> int:
+        sign = self._priority_fcfs.priority_sign
+        return req.priority * sign if sign is not None else 0
+
+    @property
+    def needs_consensus_clock(self) -> bool:
+        return self.ranker.uses_consensus_clock
+
+    def plan_chunked_req(
         self,
         chunked_req: Req,
-        waiting_queue: List[Req],
+        waiting_queue: Iterable[Req],
         budget: int,
         page_size: int,
         *,
-        processed_tokens: int,
-    ) -> Optional[int]:
-        """Cap the active prefill chunk to reserve tokens for waiting requests
-        that rank ahead of it under shortest-prefill-first or UniBoost."""
-        if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
-            return None
+        processed_tokens: int = 0,
+        now: Optional[float] = None,
+    ) -> tuple[int, Optional[Callable[[Req, int], bool]]]:
+        """Return ``(tokens, share_allows)`` for the resumed chunked request:
+        ``(0, None)`` skips it, ``(budget, None)`` runs it without sharing, and
+        ``(floor, allows)`` holds ``floor`` tokens while waiters approved by
+        ``allows(req, rem_chunk_tokens)`` join before expanding."""
+        if self._forced_skip.skips():
+            return 0, None
+        if not self.ranker.ranks_by_prefill_work and not self._chunk_share_min_tokens:
+            return budget, None
+        candidates = list(waiting_queue)
+        if not candidates:
+            return budget, None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_rank = self.ranker.prefill_rank(
-            chunked_req, remaining, processed_tokens
+        rule = self.ranker.chunk_share_rule(
+            self.tree_cache,
+            chunked_req,
+            remaining,
+            budget,
+            self._chunk_share_min_tokens,
+            page_size,
+            processed_tokens=processed_tokens,
+            now=now,
         )
-        reserved = 0
-        for req in waiting_queue:
+        if rule is not None:
+            keep, eligible = rule
+        elif self._chunk_share_min_tokens:
+            keep = ceil_div(self._chunk_share_min_tokens, page_size) * page_size
+            eligible = None
+        else:
+            return budget, None
+        if budget - keep < page_size:
+            return budget, None
+        if eligible is None:
+            if (
+                not self.tree_cache.disable
+                and not self.waiting_queue_prefix_matched(candidates)
+                and not (
+                    self._is_lpm
+                    and not self._lpm_with_priority
+                    and not self.bounded_lpm_active
+                    and len(candidates) > WAITING_QUEUE_PREFIX_MATCH_MAX
+                    and self._long_lpm_head_passes
+                )
+                and get_disagg().disaggregation_mode != "decode"
+            ):
+                # Fit is judged by uncached length. Head last, as in
+                # _touch_waiting_prefixes, so LRU evicts in reverse queue order.
+                for r in reversed(candidates[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
+                    self._match_for_ranking(r)
+            chunked_tier = self._priority_tier(chunked_req)
+
+            def eligible(req: Req) -> bool:
+                return (
+                    self._priority_tier(req) <= chunked_tier
+                    and prefill_work(self.tree_cache, req) < remaining
+                )
+
+        def allows(req: Req, rem_chunk_tokens: int) -> bool:
+            if not eligible(req):
+                return False
             work = prefill_work(self.tree_cache, req)
-            charge = ceil_div(work, page_size) * page_size
             # Admission also charges the chunk a hit's encoder replay rows. It
             # re-matches the prefix, but a longer page-aligned match adds at most
             # as many replay rows as it drops extend tokens, so this still fits.
             cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += PrefillAdder._replay_len(req, cached)
-            if (
-                self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
-            ):
-                break
-            reserved += charge
-        if not reserved:
-            return None
-        # Page alignment keeps continuation boundaries allocator-compatible.
-        return (budget - reserved) // page_size * page_size
+            charge = ceil_div(work, page_size) * page_size + prefill_replay_len(
+                req, cached
+            )
+            return charge <= rem_chunk_tokens
+
+        return keep, allows

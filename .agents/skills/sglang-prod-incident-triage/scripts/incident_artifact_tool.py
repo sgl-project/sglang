@@ -8,7 +8,6 @@ import glob
 import json
 import math
 import os
-import pickle
 import re
 import time
 from collections import defaultdict
@@ -532,8 +531,11 @@ def iter_dump_files(
 
 
 def load_dump_payload(path: Path) -> dict[str, Any]:
+    # Keep the bundle commands usable without a local SGLang installation.
+    from sglang.srt.observability.request_dump import RequestDumpUnpickler
+
     with path.open("rb") as fh:
-        payload = pickle.load(fh)
+        payload = RequestDumpUnpickler(fh).load()
     if isinstance(payload, dict):
         return payload
     return {"requests": payload}

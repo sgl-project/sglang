@@ -1,4 +1,5 @@
 import dataclasses
+import math
 from dataclasses import field
 from typing import Any
 
@@ -43,6 +44,17 @@ class LTX2SamplingParams(SamplingParams):
         "inconsistent tone, cinematic oversaturation, stylized filters, or AI artifacts."
     )
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return frozenset({"use_diffusion_decoder"})
+
+    def _validate(self) -> None:
+        super()._validate()
+        if not isinstance(self.generate_audio, bool):
+            raise ValueError("generate_audio must be a boolean")
+        if not self.generate_audio:
+            raise ValueError("LTX-2 always generates synchronized audio")
+
     def prepare_synthetic_warmup_request_for_queue(
         self, req: Any, server_args: Any
     ) -> None:
@@ -75,6 +87,25 @@ class LTX23SamplingParams(LTX2SamplingParams):
     audio_stg_blocks: list[int] = field(default_factory=lambda: [28])
     skip_v2a_cross_attn_for_video_gt: bool = False
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | frozenset(
+            {
+                "audio_cfg_scale",
+                "audio_modality_scale",
+                "audio_rescale_scale",
+                "audio_skip_step",
+                "audio_stg_blocks",
+                "audio_stg_scale",
+                "video_cfg_scale",
+                "video_modality_scale",
+                "video_rescale_scale",
+                "video_skip_step",
+                "video_stg_blocks",
+                "video_stg_scale",
+            }
+        )
+
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
         # RL rollout uses the official CFG path (guidance_scale=1, no guider).
@@ -97,6 +128,28 @@ class LTX23SamplingParams(LTX2SamplingParams):
         if self.skip_v2a_cross_attn_for_video_gt:
             extra["ltx2_skip_v2a_cross_attn_for_video_gt"] = True
         return extra
+
+    def _validate(self) -> None:
+        super()._validate()
+        for field_name, value in (
+            ("video_skip_step", self.video_skip_step),
+            ("audio_skip_step", self.audio_skip_step),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(
+                    f"{field_name} must be a non-negative int, got {value!r}"
+                )
+        for field_name, blocks in (
+            ("video_stg_blocks", self.video_stg_blocks),
+            ("audio_stg_blocks", self.audio_stg_blocks),
+        ):
+            if not isinstance(blocks, (list, tuple)) or any(
+                isinstance(idx, bool) or not isinstance(idx, int) or idx < 0
+                for idx in blocks
+            ):
+                raise ValueError(
+                    f"{field_name} must be a list of non-negative ints, got {blocks!r}"
+                )
 
 
 @dataclasses.dataclass
@@ -122,6 +175,28 @@ class LTX23HQSamplingParams(LTX23SamplingParams):
     audio_modality_scale: float = 3.0
     audio_skip_step: int = 0
     audio_stg_blocks: list[int] = field(default_factory=list)
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | frozenset(
+            {
+                "distilled_lora_strength_stage_1",
+                "distilled_lora_strength_stage_2",
+            }
+        )
+
+    def _validate(self) -> None:
+        super()._validate()
+        for field_name, value in (
+            ("distilled_lora_strength_stage_1", self.distilled_lora_strength_stage_1),
+            ("distilled_lora_strength_stage_2", self.distilled_lora_strength_stage_2),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"{field_name} must be a finite number, got {value!r}")
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()

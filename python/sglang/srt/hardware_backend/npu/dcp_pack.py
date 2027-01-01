@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.disaggregation.common.dcp_pack import (
+from sglang.srt.disaggregation.common.dcp.pack import (
     allocate_registered_pack_buffers,
     dcp_pack_buffer_bytes,
 )
@@ -51,6 +51,7 @@ class NPUDCPPackBuffer(StagingBuffer):
 
     def __init__(self, size_bytes: int, gpu_id: int):
         self.size_bytes = size_bytes
+        self.nixl_poisoned = False
         self.device = torch.device("npu", gpu_id)
         self.gpu_id = gpu_id
         self.device_module = torch.get_device_module(self.device)

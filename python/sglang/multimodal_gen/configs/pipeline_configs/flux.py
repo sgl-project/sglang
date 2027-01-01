@@ -1,4 +1,6 @@
+import json
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
@@ -28,6 +30,16 @@ from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.utils.vision import preprocess_image
+
+# Lowercase NVFP4 repo name -> the repo that holds its config and
+# non-transformer components; BFL's NVFP4 repos ship transformer weights only.
+FLUX2_NVFP4_BASE_MODELS = {
+    "flux.2-dev-nvfp4": "black-forest-labs/FLUX.2-dev",
+    "flux.2-klein-4b-nvfp4": "black-forest-labs/FLUX.2-klein-4B",
+    "flux.2-klein-9b-nvfp4": "black-forest-labs/FLUX.2-klein-9B",
+    "flux.2-klein-base-4b-nvfp4": "black-forest-labs/FLUX.2-klein-base-4B",
+    "flux.2-klein-base-9b-nvfp4": "black-forest-labs/FLUX.2-klein-base-9B",
+}
 
 
 def t5_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
@@ -922,6 +934,94 @@ class Flux2KleinBasePipelineConfig(Flux2KleinPipelineConfig):
         }
 
 
+_FLUX1_SCHNELL_HF_IDS = frozenset(
+    {"black-forest-labs/flux.1-schnell", "unsloth/flux.1-schnell"}
+)
+_FLUX1_SCHNELL_CACHE_DIRS = frozenset(
+    f"models--{hf_id.replace('/', '--')}" for hf_id in _FLUX1_SCHNELL_HF_IDS
+)
+
+
+def _transformer_guidance_embeds(transformer_dir: str) -> bool | None:
+    """guidance_embeds from a transformer's config.json; None when the config cannot be
+    read or does not set the key."""
+    try:
+        with open(os.path.join(transformer_dir, "config.json")) as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return config.get("guidance_embeds") if isinstance(config, dict) else None
+
+
+def _transformer_config_disables_guidance(model_path: str) -> bool:
+    """Whether the checkpoint's own transformer config sets guidance_embeds to false,
+    as FLUX.1-schnell's does; a missing, unreadable or malformed config does not."""
+    return (
+        _transformer_guidance_embeds(os.path.join(model_path, "transformer")) is False
+    )
+
+
+def _hub_component_repo_id(component_path: str) -> str | None:
+    """The repo id a component path names on the Hub, or None for a local path (an absolute
+    or existing one).
+
+    Reading that config here would mean downloading it, so a Hub override decides by name."""
+    if os.path.isabs(component_path) or os.path.exists(component_path):
+        return None
+    return "/".join(component_path.replace("\\", "/").split("/")[:2])
+
+
+def _path_names_schnell(path: str) -> bool:
+    """Whether a checkpoint path names one of the two schnell repos: the repo id as a
+    suffix, or its HuggingFace cache snapshot triple."""
+    lowered = os.path.normpath(path.replace("\\", "/")).lower()
+    if any(
+        lowered == hf_id or lowered.endswith("/" + hf_id)
+        for hf_id in _FLUX1_SCHNELL_HF_IDS
+    ):
+        return True
+    parts = lowered.split("/")
+    return (
+        len(parts) >= 3
+        and parts[-2] == "snapshots"
+        and parts[-3] in _FLUX1_SCHNELL_CACHE_DIRS
+    )
+
+
+def effective_transformer_is_flux1_schnell(
+    model_path: str, transformer_path: str | None = None
+) -> bool:
+    """Whether the transformer this launch loads is FLUX.1-schnell's: a base checkpoint
+    whose Hub id or local directory name is one of the two repo ids (or the cache triple)
+    and whose transformer config sets guidance_embeds to false; a readable local
+    ``--component-paths.transformer`` replacement by the same rule on the directory that
+    holds it; a Hub override by the repo id it names (the two schnell ids, or not schnell).
+    A local override whose config cannot be read leaves the decision to the base
+    checkpoint, as without one; the caller establishes that the pipeline class is FLUX.1's.
+
+    A base checkpoint's name is normalized and its config is read from the path as given, so
+    a symlink followed by ``..`` reads the checkpoint the loader reads; an override's name
+    comes from the directory that holds it, not from a link's target."""
+    if transformer_path is not None:
+        override = os.path.expanduser(transformer_path)
+        override_embeds = _transformer_guidance_embeds(override)
+        if override_embeds is not None:
+            # A readable replacement is judged like a base checkpoint: its own config has to
+            # disable guidance and the directory that holds it has to name a schnell repo.
+            return override_embeds is False and _path_names_schnell(
+                os.path.dirname(override.rstrip("/\\"))
+            )
+        repo_id = _hub_component_repo_id(override)
+        if repo_id is not None:
+            return repo_id.lower() in _FLUX1_SCHNELL_HF_IDS
+    path = os.path.expanduser(model_path)
+    if not os.path.exists(path):
+        return os.path.normpath(model_path.replace("\\", "/")).lower() in (
+            _FLUX1_SCHNELL_HF_IDS
+        )
+    return _path_names_schnell(path) and _transformer_config_disables_guidance(path)
+
+
 def register():
     from sglang.multimodal_gen.configs.sample.flux import (
         Flux2KleinBaseSamplingParams,
@@ -945,6 +1045,8 @@ def register():
         hf_model_paths=[
             "black-forest-labs/FLUX.2-klein-4B",
             "black-forest-labs/FLUX.2-klein-9B",
+            "black-forest-labs/FLUX.2-klein-4b-nvfp4",
+            "black-forest-labs/FLUX.2-klein-9b-nvfp4",
         ],
         model_detectors=[
             lambda hf_id: (
@@ -959,6 +1061,8 @@ def register():
         hf_model_paths=[
             "black-forest-labs/FLUX.2-klein-base-4B",
             "black-forest-labs/FLUX.2-klein-base-9B",
+            "black-forest-labs/FLUX.2-klein-base-4b-nvfp4",
+            "black-forest-labs/FLUX.2-klein-base-9b-nvfp4",
         ],
         model_detectors=[
             lambda hf_id: (
