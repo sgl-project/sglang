@@ -2561,6 +2561,7 @@ class ModelConfig:
                     f"Unknown quantization method: {self.quantization}. Must "
                     f"be one of {supported_quantization}."
                 )
+            # mistral5_mx has a Triton MoE fallback on ROCm (mistral5_mx.py).
             if (
                 is_hip()
                 and self.quantization not in rocm_supported_quantization
