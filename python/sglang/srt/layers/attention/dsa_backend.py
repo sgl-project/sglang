@@ -1922,6 +1922,9 @@ class DeepseekSparseAttnBackend(
             return None
         return seqlens_expanded.new_empty(seqlens_expanded.shape[0])
 
+    def _topk_v2_lengths(self, seqlens_expanded: torch.Tensor) -> torch.Tensor:
+        return seqlens_expanded
+
     def _build_topk_v2_plan(
         self, seqlens_expanded: torch.Tensor
     ) -> Optional[torch.Tensor]:
@@ -1939,7 +1942,7 @@ class DeepseekSparseAttnBackend(
             return None
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
-        return plan_topk_v2(seqlens_expanded)
+        return plan_topk_v2(self._topk_v2_lengths(seqlens_expanded))
 
     def _refresh_topk_v2_plan(self, metadata: DSAMetadata) -> None:
         # Refresh the plan in-place under CUDA graph replay so the captured
@@ -1948,20 +1951,24 @@ class DeepseekSparseAttnBackend(
         # means it was not built (fold disabled / non-decode shape), and such a
         # metadata object is never dispatched to the v2 helper, so there is
         # nothing to refresh.
-        if metadata.topk_v2_chunk_plans is not None:
-            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
-
-            off = 0
-            for plan in metadata.topk_v2_chunk_plans:
-                n = plan.shape[0] - 1
-                plan_topk_v2(metadata.dsa_seqlens_expanded[off : off + n], out=plan)
-                off += n
-            return
-        if metadata.topk_v2_plan is None:
+        if metadata.topk_v2_chunk_plans is None and metadata.topk_v2_plan is None:
             return
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
-        plan_topk_v2(metadata.dsa_seqlens_expanded, out=metadata.topk_v2_plan)
+        fn = getattr(self, "_topk_v2_lengths", None)
+        lens = (
+            fn(metadata.dsa_seqlens_expanded)
+            if fn is not None
+            else metadata.dsa_seqlens_expanded
+        )
+        if metadata.topk_v2_chunk_plans is not None:
+            off = 0
+            for plan in metadata.topk_v2_chunk_plans:
+                n = plan.shape[0] - 1
+                plan_topk_v2(lens[off : off + n], out=plan)
+                off += n
+            return
+        plan_topk_v2(lens, out=metadata.topk_v2_plan)
 
     def _refresh_decode_paged_mqa_metadata(
         self,

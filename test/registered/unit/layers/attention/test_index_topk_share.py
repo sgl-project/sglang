@@ -201,5 +201,35 @@ def test_cp_interleave_ragged_seed_translates_before_gather_and_empty_shard(flat
         eb.prepare_mtp_seed_indices(i32([[0, -1, -1]]), ForwardMode.EXTEND)
 
 
+def test_own_chain_draft_disables_mtp_seed_reuse_across_page_boundary():
+    from sglang.srt.configs.glm5_next import Glm5NextConfig
+    from sglang.srt.disaggregation.utils import get_dsa_seed_metadata_dim
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.speculative import eagle_draft_extend
+    from sglang.srt.speculative.standalone_worker_v2 import StandaloneWorkerV2
+
+    cfg = Glm5NextConfig(index_topk=65, index_share_for_mtp_iteration=True, index_kpool=1)  # fmt: skip
+    cfg.architectures = ["Glm5NextForConditionalGenerationNextN"]
+    dr, sw = SimpleNamespace(model_config=SimpleNamespace(hf_config=cfg)), SimpleNamespace(topk=1)  # fmt: skip
+    sw.draft_runner = dr
+    with patch.object(eagle_draft_extend, "_is_mlu", False):
+        st = eagle_draft_extend.init_dsa_index_share_state(dr, topk=1)
+    StandaloneWorkerV2._init_dsa_index_share_state(sw)
+    assert (st.enabled, st.seed_from_draft_extend, st.seed_topk_width, get_dsa_seed_metadata_dim(cfg), sw.index_share_for_mtp_iteration) == (False, False, None, 0, False)  # fmt: skip
+    fb = _batch(reuse=False, carried=torch.cat((torch.arange(64, dtype=torch.int32), torch.tensor([-1], dtype=torch.int32))).view(1, 65))  # fmt: skip
+    with IndexTopKShareState.mtp_iteration(fb, enabled=st.enabled, keep_carry_seed=st.seed_from_draft_extend):  # fmt: skip
+        assert IndexTopKShareState.from_mtp_carry(fb).topk_indices is None
+    seq65, pt1 = torch.tensor([65], dtype=torch.int32), torch.arange(128, dtype=torch.int32).view(1, 128)  # fmt: skip
+    amd = SimpleNamespace(real_page_table=pt1, page_table_1=pt1, dsa_seqlens_expanded=seq65, cu_seqlens_q=None, topk_indices_offset=None)  # fmt: skip
+    im = DSAIndexerMetadata(amd, TopkTransformMethod.PAGED, DSATopKBackend("torch"), force_unfused_topk=True)  # fmt: skip
+    lg = torch.arange(128, dtype=torch.float32).view(1, 128)
+    lg[0, 65:] = float("-inf")
+    with envs.SGLANG_DSA_FUSE_TOPK.override(False):
+        eager, graph = im.topk_transform(lg, 65), im.topk_transform(lg, 65, ke_offset=seq65, row_slice=slice(0, 1))  # fmt: skip
+    assert torch.equal(eager, graph) and set(eager[0].tolist()) == set(range(65))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

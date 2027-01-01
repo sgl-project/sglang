@@ -114,16 +114,14 @@ def init_dsa_index_share_state(
     hf_config = draft_runner.model_config.hf_config
     # Reuse the first draft step's DSA indexer topk across the rest;
     # topk == 1 only (select_top_k_tokens reorders rows, desyncing indices).
+    # Dense drafts can inherit DSA fields from the target; own-chain drafts
+    # write KV across draft steps that a carried seed cannot include.
     enabled = bool(
-        getattr(hf_config, "index_share_for_mtp_iteration", False) and topk == 1
+        getattr(hf_config, "index_share_for_mtp_iteration", False)
+        and topk == 1
+        and not getattr(hf_config, "dsa_draft_attends_to_own_chain", False)
+        and (not _is_mlu or is_deepseek_dsa(hf_config))
     )
-    # Dense drafts can inherit DSA fields from the target.
-    # The slots from draft extend exclude KV written by later draft steps.
-    if _is_mlu and (
-        not is_deepseek_dsa(hf_config)
-        or getattr(hf_config, "dsa_draft_attends_to_own_chain", False)
-    ):
-        enabled = False
     # GLM-5.2 MTP IndexShare: seed reused indexer top-k from draft-extend
     # (last verified token), not draft-decode step 0.
     index_topk = getattr(hf_config, "index_topk", None)

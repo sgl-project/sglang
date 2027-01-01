@@ -2091,7 +2091,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                             logits=scores,
                             topk=self.index_topk,
                             query_row_start=start,
-                            ke_offset=seqlens_32[start:end],
+                            ke_offset=metadata.get_seqlens_expanded()[start:end],
                         )
                     )
                     del scores, logits
@@ -2227,6 +2227,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         raw_chunk_plans = getattr(attn_meta, "topk_v2_chunk_plans", None)
         chunk_plans = raw_chunk_plans if plan_ok else None
+        topk_seqlens = metadata.get_seqlens_expanded()
 
         def _select_paged_topk_chunk(
             logits_chunk: torch.Tensor,
@@ -2257,7 +2258,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk)
             if is_chunked:
                 cplan = chunk_plans[chunk_idx] if chunk_plans is not None else None
-                return metadata.topk_transform(logits_chunk, self.index_topk, ke_offset=lengths_chunk, row_slice=slice(r0, r1), topk_v2_plan=cplan)  # fmt: skip
+                return metadata.topk_transform(logits_chunk, self.index_topk, ke_offset=topk_seqlens[r0:r1], row_slice=slice(r0, r1), topk_v2_plan=cplan)  # fmt: skip
             return metadata.topk_transform(logits_chunk, self.index_topk)
 
         reuse_v2_chunks = aiter_verify_whole and getattr(attn_meta, "topk_v2_plan", None) is None and bool(raw_chunk_plans) and sum(p.shape[0] - 1 for p in raw_chunk_plans) == q_offset  # fmt: skip

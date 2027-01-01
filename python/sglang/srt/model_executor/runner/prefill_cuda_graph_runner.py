@@ -2732,13 +2732,22 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if input_ids is None and len(args) > 0:
                 input_ids = args[0]
             embed = getattr(self.model_runner.model, "get_input_embeddings", None)
+            inner = getattr(self, "layer_model", None) or getattr(
+                self.model_runner.model, "model", None
+            )
 
             def _embed_clamped(ids: torch.Tensor) -> torch.Tensor:
-                assert input_ids is not None and embed is not None, (
+                embed_tokens = (
+                    embed()
+                    if embed is not None
+                    else getattr(
+                        inner, "embed_tokens", getattr(inner, "word_embeddings", None)
+                    )
+                )
+                assert input_ids is not None and embed_tokens is not None, (
                     "prefill CUDA graph replay needs input_embeds for the static "
                     "slot, and the model exposes no get_input_embeddings()"
                 )
-                embed_tokens = embed()
                 vocab = getattr(embed_tokens, "num_embeddings", None)
                 if vocab is not None:
                     ids = ids.masked_fill((ids < 0) | (ids >= vocab), 0)

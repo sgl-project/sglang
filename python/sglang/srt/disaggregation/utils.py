@@ -254,7 +254,9 @@ def poll_and_all_reduce_transfer_release_pp(
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:
     """Return the model-defined PD seed width, independent of local spec mode."""
-    if not getattr(hf_config, "index_share_for_mtp_iteration", False):
+    if not getattr(hf_config, "index_share_for_mtp_iteration", False) or getattr(
+        hf_config, "dsa_draft_attends_to_own_chain", False
+    ):
         return 0
     # QSA models reuse the same flag for their draft-side index sharing but
     # carry no DSA seed metadata over PD.

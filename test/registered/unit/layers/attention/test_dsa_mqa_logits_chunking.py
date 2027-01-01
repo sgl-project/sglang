@@ -220,6 +220,61 @@ def test_indexer_rope_dcp_effective_width_and_fallback_plans():
     assert rpl["paged_mqa_is_flashinfer"] and rpl["paged_mqa_chunk_units"] == 2 and dg_pl["paged_mqa_chunk_units"] == 2  # fmt: skip
 
 
+def test_ernie_chunked_decode_window_exclusion_and_plan_refresh():
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+    from sglang.srt.layers.attention.ernie55_backend import Ernie5_5MlaAttnBackend
+    from sglang.test.test_utils import published_topology
+
+    class _ErnieStub(Ernie5_5MlaAttnBackend):
+        def __init__(self, window: int):
+            self.window, self._read_rows, self.physical_page_size = window, None, 64
+            self._uses_paged_mqa_indexer, self._effective_index_k_dcp, self.attn_dcp_size = True, 1, 1  # fmt: skip
+            self._paged_mqa_logits_backend = NS(is_aiter=lambda: False)
+            self.dsa_topk_backend = NS(should_use_topk_v2=lambda: True)
+            self._uses_flashinfer_paged_mqa_logits = lambda _m: False
+
+    win, tk, seq = 4, 4, torch.tensor([12, 12, 10, 12], dtype=torch.int32)
+    pt64, pt1 = torch.zeros(4, 1, dtype=torch.int32), torch.arange(64, dtype=torch.int32).expand(4, 64)  # fmt: skip
+    raw_amd = DSAMetadata(64, seq, 1, 64, seq, seq, pt1, pt64, seq, seq, seq, [1] * 4, seq)  # fmt: skip
+    logits_full = torch.arange(64, dtype=torch.float32).expand(4, 64).clone()
+    for i, sl in enumerate(seq.tolist()):
+        logits_full[i, sl - win : sl] = torch.arange(100.0, 100.0 + win)
+    eb = _ErnieStub(win)
+    with published_topology(device="cpu"), envs.SGLANG_DSA_FUSE_TOPK.override(False):
+        ri = Indexer(128, 4, 128, 0, tk, 64, 64, 10000.0, 0, None)
+        base_im = DSAIndexerMetadata(raw_amd, TopkTransformMethod.PAGED, DSATopKBackend("torch"), force_unfused_topk=True)  # fmt: skip
+        with mock.patch.object(DeepseekSparseAttnBackend, "get_indexer_metadata", return_value=base_im):  # fmt: skip
+            im = eb.get_indexer_metadata(0, None)
+        pool = NS(index_page_size=64, get_index_k_with_scale_buffer=lambda **_k: torch.zeros(1, 64 * 132, dtype=torch.uint8))  # fmt: skip
+        outs = []
+        for cu_ret in (None, 2):
+            pos = [0]
+            dg = lambda *_a, q_offset, p=pos: (logits_full[p[0] : p[0] + q_offset].clone(), p.__setitem__(0, p[0] + q_offset))[0]  # fmt: skip
+            with mock.patch.multiple(dsa_indexer, _is_cuda=False, _is_hip=False, _is_xpu=False, _is_mlu=False, _use_aiter_gfx95=False, get_token_to_kv_pool=lambda: pool, mqa_logits_paged_chunk_units=lambda **_k: cu_ret, deepgemm_paged_mqa_logits_split=dg):  # fmt: skip
+                outs.append(ri._get_topk_paged(NS(forward_mode=ForwardMode.DECODE), 0, torch.zeros(4, 4, 128), torch.ones(4, 4, 1), im))  # fmt: skip
+        assert torch.equal(outs[0], outs[1])
+        for i, sl in enumerate(seq.tolist()):
+            ws = torch.arange(sl - win, sl, dtype=torch.int32)
+            assert all(((torch.cat((outs[1][i], ws)) == w).sum().item() == 1) for w in ws.tolist())  # fmt: skip
+    eb128, m = _ErnieStub(128), "sglang.srt.layers.attention.dsa_backend."
+    cap_seq, rep_seq = torch.tensor([64, 100, 128, 160], dtype=torch.int32), torch.tensor([96, 65536, 200, 65536], dtype=torch.int32)  # fmt: skip
+    plan_fn = lambda l, _t=-1, *, out=None: (v := torch.cat(((l > 4096).sum().view(1).to(torch.int32), l)), v if out is None else out.copy_(v))[1]  # fmt: skip
+    with mock.patch(m + "is_cuda", lambda: True), mock.patch(m + "resolve_num_sms", lambda: 2), mock.patch(m + "resolve_paged_mqa_logits_metadata_fn", lambda: lambda c, _b, _s: c), mock.patch(m + "mqa_logits_static_budget_bytes", lambda **_k: 1 << 30), mock.patch("sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2", plan_fn):  # fmt: skip
+        pl = _build_paged_mqa_schedules_and_plans(eb128, ForwardMode.DECODE, TopkTransformMethod.PAGED, cap_seq, cap_seq, [1] * 4, pt64, cap_seq.view(-1, 1), build_schedule=True, in_graph=True)  # fmt: skip
+        assert pl["topk_v2_plan"] is None and [p[0].item() for p in pl["topk_v2_chunk_plans"]] == [0, 0]  # fmt: skip
+        md = DSAMetadata(64, cap_seq, 1, 65536, cap_seq, cap_seq, None, pt64, cap_seq, cap_seq, cap_seq, [1] * 4, rep_seq, **pl)  # fmt: skip
+        ptrs = [p.data_ptr() for p in md.topk_v2_chunk_plans]
+        eb128._refresh_topk_v2_plan(md)
+        assert [p.data_ptr() for p in md.topk_v2_chunk_plans] == ptrs
+        for p, (a, b) in zip(md.topk_v2_chunk_plans, ((0, 2), (2, 4))):
+            assert (
+                torch.equal(p, eb128._build_topk_v2_plan(rep_seq[a:b]))
+                and p[0].item() == 1
+            )
+
+
 if __name__ == "__main__":
     import sys
 

@@ -112,18 +112,8 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
         yield
         self._read_rows = None
 
-    def _build_topk_v2_plan(self, seqlens_expanded: torch.Tensor):
-        return super()._build_topk_v2_plan(_topk_lengths(seqlens_expanded, self.window))
-
-    def _refresh_topk_v2_plan(self, metadata) -> None:
-        # Graph replay re-plans in place; it must see the same shortened lengths.
-        if metadata.topk_v2_plan is None:
-            return
-        from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
-
-        metadata.topk_v2_plan.copy_(
-            plan_topk_v2(_topk_lengths(metadata.dsa_seqlens_expanded, self.window))
-        )
+    def _topk_v2_lengths(self, seqlens_expanded: torch.Tensor) -> torch.Tensor:
+        return _topk_lengths(seqlens_expanded, self.window)
 
     def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
         metadata = super().get_indexer_metadata(layer_id, forward_batch)
