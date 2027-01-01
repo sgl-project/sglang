@@ -68,6 +68,28 @@ def _unpack_bitset_to_counts_kernel(
     )
 
 
+@triton.jit
+def _pack_penalty_counts_kernel(counts, packed, vocab_size, words, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    word = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    bit = tl.arange(0, 32)
+    col = word[:, None] * 32 + bit[None, :]
+    values = tl.load(counts + row * vocab_size + col, col < vocab_size, other=0)
+    bits = (values > 0).to(tl.int32) << bit[None, :]
+    tl.store(packed + row * words + word, tl.sum(bits, axis=1), word < words)
+
+
+def pack_penalty_counts(counts: torch.Tensor) -> torch.Tensor:
+    rows, vocab_size = counts.shape
+    words = triton.cdiv(vocab_size, 32)
+    packed = counts.new_empty((rows, words))
+    if rows and words:
+        _pack_penalty_counts_kernel[(rows, triton.cdiv(words, 32))](
+            counts, packed, vocab_size, words, BLOCK=32
+        )
+    return packed
+
+
 def replay_penalty_counts_flat(
     counts: torch.Tensor,
     replay_indices: torch.Tensor,
@@ -100,15 +122,11 @@ def _accumulate_bitset_kernel(
     rows_ptr,
     indices_ptr,
     token_ids_ptr,
-    accept_mask_ptr,
     vocab_size,
     bitset_stride,
     token_row_stride,
     token_col_stride,
-    accept_row_stride,
-    accept_col_stride,
     width: tl.constexpr,
-    HAS_ACCEPT: tl.constexpr,
 ):
     i = tl.program_id(0).to(tl.int64)
     row = tl.load(rows_ptr + i).to(tl.int64)
@@ -119,12 +137,6 @@ def _accumulate_bitset_kernel(
             tl.int64
         )
         valid = (tok >= 0) & (tok < vocab_size)
-        if HAS_ACCEPT:
-            valid = valid & (
-                tl.load(
-                    accept_mask_ptr + row * accept_row_stride + k * accept_col_stride
-                ).to(tl.int1)
-            )
         if valid:
             word_idx = tok >> 5
             bit = tl.full((), 1, dtype=tl.int32) << (tok & 31).to(tl.int32)
@@ -140,7 +152,6 @@ def accumulate_penalty_bitset(
     rows: torch.Tensor,
     indices: torch.Tensor,
     token_ids: torch.Tensor,
-    accept_mask: torch.Tensor | None,
     vocab_size: int,
 ) -> None:
     """Zero-sync atomic OR accumulate into packed int32 bitset and output lengths."""
@@ -153,15 +164,11 @@ def accumulate_penalty_bitset(
         rows,
         indices,
         token_ids,
-        accept_mask if accept_mask is not None else token_ids,
         vocab_size,
         bitset.stride(0),
         token_ids.stride(0),
         token_ids.stride(1),
-        accept_mask.stride(0) if accept_mask is not None else 0,
-        accept_mask.stride(1) if accept_mask is not None else 0,
         width=token_ids.shape[1],
-        HAS_ACCEPT=accept_mask is not None,
         num_warps=1,
     )
 

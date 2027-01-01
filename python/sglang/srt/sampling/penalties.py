@@ -17,6 +17,7 @@ its penalty index.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import msgspec
@@ -35,6 +36,7 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.sampling.verify_rows import VerifyRows
 
+logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 # The verify kernel stages rows with cp.async, which needs sm_80.
 _has_verify_kernel = _is_cuda and get_device_sm() >= 80
@@ -132,8 +134,10 @@ class PenaltyStatePool:
         self.pending_params: Dict[int, _RequestParams] = {}
         self.pending_init: Dict[int, List[int]] = {}
         self.bitset_words = (vocab_size + 31) // 32
-        self.bitset_mode = _is_cuda and torch.device(device).type == "cuda"
-        self._needs_unpack = False
+        self.supports_bitset = _is_cuda and torch.device(device).type == "cuda"
+        self.bitset_mode = self.supports_bitset
+        self.dense_rows = 0
+        self._logged_dense_fallback = False
         self._bitset = torch.empty(
             (0, self.bitset_words), dtype=torch.int32, device=device
         )
@@ -152,7 +156,7 @@ class PenaltyStatePool:
 
     def ensure_int32_counts(self) -> None:
         """Existing rows only need presence. New frequency rows start with dense counts."""
-        if not self.bitset_mode and not self._needs_unpack:
+        if not self.bitset_mode:
             return
         self.bitset_mode = False
         if self._bitset.shape[0] > 0:
@@ -165,7 +169,15 @@ class PenaltyStatePool:
         self._bitset = torch.empty(
             (0, self.bitset_words), dtype=torch.int32, device=self.device
         )
-        self._needs_unpack = False
+
+    def restore_bitset(self) -> None:
+        from sglang.kernels.ops.sampling.penalty_replay import pack_penalty_counts
+
+        self._bitset = pack_penalty_counts(self.tables.counts)
+        self.tables = self.tables._replace(
+            counts=self.tables.counts.new_empty((0, self.vocab_size))
+        )
+        self.bitset_mode = True
 
     def alloc(self, reqs: Sequence) -> None:
         for req in reqs:
@@ -174,9 +186,8 @@ class PenaltyStatePool:
             kinds = _penalty_kinds(req.sampling_params)
             if not kinds:
                 continue
-            if self.bitset_mode and (kinds & (_FREQUENCY | _MIN_NEW_TOKENS)):
-                self.bitset_mode = False
-                self._needs_unpack = self._bitset.shape[0] > 0
+            if kinds & (_FREQUENCY | _MIN_NEW_TOKENS):
+                self.dense_rows += 1
             if self.free_indices:
                 index = self.free_indices.pop()
             else:
@@ -215,6 +226,8 @@ class PenaltyStatePool:
         if index is None:
             return
         req.penalty_index = None
+        if self.kinds[index] & (_FREQUENCY | _MIN_NEW_TOKENS):
+            self.dense_rows -= 1
         self.pending_params.pop(index, None)
         self.pending_init.pop(index, None)
         self.free_indices.append(index)
@@ -222,15 +235,19 @@ class PenaltyStatePool:
             self.num_indices = 0
             self.free_indices.clear()
             self.kinds = np.empty(0, dtype=np.int32)
-            self.bitset_mode = _is_cuda and torch.device(self.device).type == "cuda"
-            self._needs_unpack = False
+            self.bitset_mode = self.supports_bitset
             self._bitset = torch.empty(
                 (0, self.bitset_words), dtype=torch.int32, device=self.device
             )
             self.tables = self._empty_tables()
 
     def _flush(self) -> None:
-        if self._needs_unpack:
+        if self.bitset_mode and self.dense_rows:
+            if not self._logged_dense_fallback:
+                logger.info(
+                    "Using dense penalty counts while frequency or minimum-length penalties are active."
+                )
+                self._logged_dense_fallback = True
             self.ensure_int32_counts()
         capacity, stop_width = self.tables.stop_token_ids.shape
         if capacity < self.num_indices:
@@ -377,23 +394,18 @@ class PenaltyStatePool:
         if tables is None:
             return
         if self.bitset_mode:
-            if _is_cuda and token_ids.is_cuda:
+            if accept_mask is not None:
+                self.ensure_int32_counts()
+                tables = self.tables
+            else:
                 from sglang.kernels.ops.sampling.penalty_replay import (
                     accumulate_penalty_bitset,
                 )
 
                 accumulate_penalty_bitset(
-                    self._bitset,
-                    tables.lens,
-                    rows,
-                    indices,
-                    token_ids,
-                    accept_mask,
-                    self.vocab_size,
+                    self._bitset, tables.lens, rows, indices, token_ids, self.vocab_size
                 )
                 return
-            self.ensure_int32_counts()
-            tables = self.tables
         if _is_cuda and token_ids.is_cuda:
             from sglang.kernels.ops.sampling.penalty_counts import (
                 accumulate_penalty_counts,
@@ -511,9 +523,8 @@ class PenaltyRows(msgspec.Struct, eq=False):
 
     def apply(self, logits: torch.Tensor) -> None:
         if (
-            _is_cuda
-            and logits.is_cuda
-            and self.pool.bitset_mode
+            self.pool.supports_bitset
+            and self.pool.dense_rows == 0
             and not (self.kinds & (_FREQUENCY | _MIN_NEW_TOKENS))
             and logits.ndim == 2
             and logits.stride(1) == 1
@@ -521,21 +532,22 @@ class PenaltyRows(msgspec.Struct, eq=False):
             tables = self.pool.live_tables()
             if tables is None:
                 return
-            if self.pool.bitset_mode:
-                from sglang.kernels.ops.sampling.penalty_replay import (
-                    apply_bitset_penalties,
-                )
+            if not self.pool.bitset_mode:
+                self.pool.restore_bitset()
+            from sglang.kernels.ops.sampling.penalty_replay import (
+                apply_bitset_penalties,
+            )
 
-                params = self._params(tables)
-                apply_bitset_penalties(
-                    logits,
-                    self.rows,
-                    self.penalty_indices,
-                    self.pool._bitset,
-                    params.presence,
-                    params.repetition,
-                )
-                return
+            params = self._params(tables)
+            apply_bitset_penalties(
+                logits,
+                self.rows,
+                self.penalty_indices,
+                self.pool._bitset,
+                params.presence,
+                params.repetition,
+            )
+            return
         additive, scaling = self.logit_penalties()
         if additive is not None:
             logits.add_(additive)

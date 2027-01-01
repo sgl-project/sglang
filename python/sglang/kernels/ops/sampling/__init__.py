@@ -229,6 +229,7 @@ for _op in (
     "sampling.set_penalty_bitset_bits",
     "sampling.accumulate_penalty_bitset",
     "sampling.apply_bitset_penalties",
+    "sampling.pack_penalty_counts",
     "sampling.unpack_penalty_bitset",
 ):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="penalty_replay")
