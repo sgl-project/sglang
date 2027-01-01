@@ -10,18 +10,20 @@ estimate again, and max_delay_passes only lets one pass in 30 through.
 
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
-    _NegotiateOutput,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -47,26 +49,20 @@ class _FakeDpGroup:
 
 
 def _make_delayer(rank, cap_rejected_estimate):
-    delayer = PrefillDelayer.__new__(PrefillDelayer)
-    delayer.__dict__.update(
-        _max_delay_passes=MAX_DELAY_PASSES,
-        _token_usage_low_watermark=None,
-        _debug_log_enabled=False,
-        _queue_min_ratio=None,
-        _max_delay_ms=5000.0,
-        _queue_trigger_enabled=False,
-        _prefill_max_requests=None,
-        _cap_rejected_estimate=cap_rejected_estimate,
-        coalesce=False,
-        num_dp_ranks=NUM_RANKS,
-        attn_dp_enabled=True,
-        _gather_group=rank,
-        _gather_device="cpu",
-        _global_info_buffer=torch.empty((NUM_RANKS, 1, 6), dtype=torch.int64),
-        _metrics_collector=None,
-        _curr_state=None,
-        skip_first_delayer=False,
-    )
+    group = SimpleNamespace(cpu_group=rank, device_group=rank, device="cpu")
+    with (
+        published_topology(tp_size=NUM_RANKS, attn_dp_size=NUM_RANKS),
+        get_parallel().override(tp_group=group),
+        envs.SGLANG_PREFILL_DELAYER_CAP_REJECTED_ESTIMATE.override(
+            cap_rejected_estimate
+        ),
+    ):
+        delayer = PrefillDelayer(
+            max_delay_passes=MAX_DELAY_PASSES,
+            token_usage_low_watermark=None,
+            debug_log_enabled=False,
+        )
+    delayer.skip_first_delayer = False
     return delayer
 
 
@@ -85,10 +81,12 @@ def _simulate(cap_rejected_estimate, num_passes=90):
     queue = [535, 535]
     outcomes = [[None] * num_passes for _ in range(NUM_RANKS)]
     errors = []
+    # Topology and environment overrides are process-wide, so construct serially.
+    delayers = [_make_delayer(rank, cap_rejected_estimate) for rank in range(NUM_RANKS)]
 
     def rank_main(rank):
         try:
-            delayer = _make_delayer(rank, cap_rejected_estimate)
+            delayer = delayers[rank]
             tracker = RecentPrefillBatchSizeTracker(window_size=16)
             for _ in range(16):
                 tracker.observe_attempt(1)
@@ -160,21 +158,13 @@ class TestPrefillDelayerDpLockup(CustomTestCase):
 
 
 class TestRejectedEstimateCap(CustomTestCase):
-    def _executor(self, cap_rejected_estimate):
-        delayer = MagicMock()
-        delayer.attn_dp_enabled = True
-        delayer.coalesce = False
-        delayer.num_dp_ranks = NUM_RANKS
-        delayer._metrics_collector = None
-        delayer._debug_log_enabled = False
-        delayer._cap_rejected_estimate = cap_rejected_estimate
-        delayer._negotiate_should_allow_prefill.return_value = _NegotiateOutput(
-            next_state=None,
-            input_estimation="all",
-            output_allow=False,
-            output_reason="delay",
-            num_prefillable=NUM_RANKS,
-            num_token_watermark_force_allow=0,
+    def _executor(self, cap_rejected_estimate, *, peer_prefillable=False):
+        delayer = _make_delayer(0, cap_rejected_estimate)
+        # A mixed vote delays the batch; two prefillable ranks allow it.
+        delayer._gather_info = MagicMock(
+            return_value=torch.tensor(
+                [[1, 0, 0, 0, 0, 0], [int(peer_prefillable), 0, 0, 0, 0, 0]]
+            )
         )
         return PrefillDelayerSinglePassExecutor(delayer, token_usage=0.9)
 
@@ -218,7 +208,7 @@ class TestRejectedEstimateCap(CustomTestCase):
         self.assertEqual(self._rejected(True, **args), 0)
 
     def test_admitted_batch_is_recorded_as_is(self):
-        executor = self._executor(True)
+        executor = self._executor(True, peer_prefillable=True)
         executor.negotiate_should_allow_prefill(
             local_prefillable=True,
             running_batch=128,
