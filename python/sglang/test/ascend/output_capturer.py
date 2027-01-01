@@ -72,10 +72,11 @@ class OutputCapturer:
 
                 for fd in exceptional:
                     if fd in read_fds:
-                        self.stop()
+                        self.stop_thread = True
+                        break
 
             except OSError:
-                self.stop()
+                self.stop_thread = True
                 break
 
     def get_all(self):
