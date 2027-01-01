@@ -70,9 +70,19 @@ if _use_rocm_triton_norm:
 if _is_cuda or _is_xpu:
     from sgl_kernel import fused_add_rmsnorm, rmsnorm
 
+can_use_fused_inplace_qknorm_rope_npu = None
+fused_inplace_qknorm_rope_npu = None
 if _is_npu:
     from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators.norm import fused_rmsnorm_without_weight
+
+    try:
+        from sglang.kernels.ops.diffusion import (
+            can_use_fused_inplace_qknorm_rope_npu,
+            fused_inplace_qknorm_rope_npu,
+        )
+    except ImportError:  # pragma: no cover
+        pass
 
 if _is_musa:
     from sgl_kernel import fused_add_rmsnorm
@@ -1261,12 +1271,12 @@ def apply_qk_norm_rope(
     round_norm_before_rope: bool = False,
     cache_has_full_width: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Apply QK RMSNorm followed by RoPE, fusing supported CUDA/XPU shapes.
+    """Apply QK RMSNorm followed by RoPE, fusing supported CUDA/ROCm/XPU/NPU shapes.
 
     Strided packed-QKV views require an explicit opt-in because selecting the fused
     kernel changes the numerical path for models that historically used the fallback.
     ``cache_has_full_width`` describes ``[full cos, full sin]`` cache rows and
-    requires the fused CUDA path; the ordinary cache stores half-width cos/sin.
+    requires a fused CUDA/NPU path; the ordinary cache stores half-width cos/sin.
     """
 
     if q.dim() != 4 or k.dim() != 4:
@@ -1353,6 +1363,53 @@ def apply_qk_norm_rope(
             eps=q_eps,
             head_dim=head_dim,
             rope_dim=rope_dim,
+            round_norm_before_rope=round_norm_before_rope,
+            cache_has_full_width=cache_has_full_width,
+        )
+        return q, k
+
+    q_weight = getattr(q_norm, "weight", None)
+    k_weight = getattr(k_norm, "weight", None)
+    if (
+        fused_enabled
+        and _is_npu
+        and can_use_fused_inplace_qknorm_rope_npu is not None
+        and fused_inplace_qknorm_rope_npu is not None
+        and allow_inplace
+        and (q_eps == k_eps)
+        and q_has_supported_layout
+        and k_has_supported_layout
+        and not getattr(q_norm, "cast_x_before_out_mul", False)
+        and not getattr(k_norm, "cast_x_before_out_mul", False)
+        and getattr(q_norm, "variance_size_override", None) is None
+        and getattr(k_norm, "variance_size_override", None) is None
+        and can_use_fused_inplace_qknorm_rope_npu(
+            q=q,
+            k=k,
+            q_weight=q_weight,
+            k_weight=k_weight,
+            cos_sin_cache=cos_sin_cache,
+            positions=positions,
+            is_neox=is_neox,
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            allow_strided_qk=allow_strided_qk,
+            round_norm_before_rope=round_norm_before_rope,
+            cache_has_full_width=cache_has_full_width,
+        )
+    ):
+        fused_inplace_qknorm_rope_npu(
+            q=q,
+            k=k,
+            q_weight=q_weight,
+            k_weight=k_weight,
+            cos_sin_cache=cos_sin_cache,
+            positions=positions,
+            is_neox=is_neox,
+            eps=q_eps,
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            allow_strided_qk=allow_strided_qk,
             round_norm_before_rope=round_norm_before_rope,
             cache_has_full_width=cache_has_full_width,
         )
