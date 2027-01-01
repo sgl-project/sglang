@@ -42,7 +42,7 @@ def validate_prims_ts_capabilities(*, is_mxfp4: bool) -> None:
         int(fused_moe.RoutingMethodType.Renormalize)
         int(fused_moe.WeightLayout.MajorK)
         if not is_mxfp4:
-            fused_moe.Fp8QuantizationType.MxFp8
+            _ = fused_moe.Fp8QuantizationType.MxFp8
     except (ImportError, AttributeError, TypeError, ValueError) as exc:
         raise ValueError(
             "--moe-runner-backend flashinfer_prims_ts requires a FlashInfer build "

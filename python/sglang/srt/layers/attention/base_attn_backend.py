@@ -173,6 +173,24 @@ class AttentionBackend(ABC):
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
 
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        """Borrow the named pool’s rows through the last reader, or return None.
+
+        IDs must index the persistent pool, even if a kernel uses scratch. Never
+        return scheduler storage or infer the layout from the model name.
+        """
+        return None
+
+    def canary_physical_rows_refusal(
+        self,
+        forward_mode: ForwardMode,
+        *,
+        sub_pool: str = IdSpaceKind.FULL,
+    ) -> Optional[str]:
+        """Return why ``physical_rows`` cannot cover every reachable execution
+        of ``forward_mode`` for ``sub_pool`` on this backend, or None."""
+        return None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 
@@ -188,6 +206,22 @@ class AttentionBackend(ABC):
 
     def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
         return self.requires_eager_metadata
+
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        """(success, fail_reason): whether the target verify replay prep may be captured
+        into the metadata glue graph (it reads only runner slots and backend buffers).
+        Decided from the startup configuration."""
+        return False, "the attention backend declares no host-free target verify prep"
+
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        """Whether a captured metadata-prep graph for bucket ``bs`` may also serve
+        padded replays (``0 < raw_bs < bs``) without freezing ``num_padding``."""
+        return False
+
+    def use_verify_metadata_prepared_ahead(self) -> None:
+        """Called once, before capture, by a target verify runner whose metadata is
+        prepared beside the draft graph (verify_metadata_runner.py). A backend whose
+        verify metadata is all built out of the graph has nothing to change."""
 
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host

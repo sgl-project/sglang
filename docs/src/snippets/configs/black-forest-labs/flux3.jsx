@@ -280,7 +280,8 @@ return {
       const errors = resource.validateTopology(s, topology);
       const gpus = Number(s.gpus_per_node) || 1;
       const parallel = [];
-      if (gpus > 1) parallel.push(`--num-gpus ${gpus}`, `--tp-size ${topology.tp_size}`);
+      if (gpus > 1) parallel.push(`--num-gpus ${gpus}`);
+      if (topology.tp_size > 1) parallel.push(`--tp-size ${topology.tp_size}`);
       if (topology.ulysses_degree > 1) parallel.push(`--ulysses-degree ${topology.ulysses_degree}`);
       if (s.quant !== "bf16") parallel.push(`--model-variant ${s.quant}`);
       if (Number(s.batch_size) > 1) {
@@ -292,13 +293,14 @@ return {
       const selected = { ...s, ...topology, attention };
       const best = graphRuns.find(({ execution, ...shape }) => matches(shape, selected));
       selected.execution = s.execution === "auto" ? best?.execution || "eager" : s.execution;
-      if (!(s.hw === "arc_b" && s.attention === "auto")) {
+      const defaultAttn = s.hw === "rtx5090" ? "sdpa" : ["h100", "h200"].includes(s.hw) ? "fa" : null;
+      if (!(s.hw === "arc_b" && s.attention === "auto") && !(s.attention === "auto" && attention === defaultAttn)) {
         parallel.push(`--attention-backend ${attention === "sdpa" ? "torch_sdpa" : "fa"}`);
       }
       if (selected.execution === "bcg") {
         const warmup = { quality: s.quality };
         if (s.mode === "i2i") Object.assign(warmup, { flux3_mode: "i2i", image_path: ["{{WARMUP_IMAGE}}"] });
-        parallel.push("--enable-breakable-cuda-graph", "--warmup-mode server",
+        parallel.push("--enable-breakable-cuda-graph",
           "--warmup-resolutions 1024x1024", `--warmup-sampling-params '${JSON.stringify(warmup)}'`);
       }
       const verified = measuredProfiles.some((recipe) => matches(recipe, selected));
