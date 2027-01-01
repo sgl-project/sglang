@@ -364,7 +364,6 @@ class TestTraceReqContextEnabled(CustomTestCase):
             process._replay_batch(
                 message,
                 contexts,
-                mod.threads_info,
                 mod.TraceCustomIdGenerator,
                 TraceReqContext,
                 TraceSliceContext,
