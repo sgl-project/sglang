@@ -50,6 +50,7 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.kv_cache_dtype import (
     FA4_SM90_FP8_KV_HEAD_DIMS,
     current_device_index,
@@ -334,6 +335,22 @@ class FlashAttentionBackend(AttentionBackend):
         self.kv_cache_dtype_str = model_runner.kv_cache_dtype_str
         self.kv_cache_is_mxfp8 = self.kv_cache_dtype_str == "mxfp8"
         self.page_size = model_runner.page_size
+        if self.is_encoder_decoder and self.page_size > 1:
+            if model_runner.runner_ids.is_translating:
+                raise ValueError(
+                    "Encoder-decoder FlashAttention requires --page-size 1 "
+                    "when using unified memory."
+                )
+            for sub_pool in self.kv_layers.sub_pools():
+                view = self.kv_layers.view(sub_pool.name)
+                if isinstance(view, MHAKVView) and view.kv_cache_layout == "hnd":
+                    raise ValueError(
+                        "Encoder-decoder FlashAttention requires --page-size 1 "
+                        "with an HND KV cache."
+                    )
+            # Text can start mid-page after the encoder. Use token slots for
+            # both FA tables and KV views, leaving allocator pages unchanged.
+            self.page_size = 1
         self.mxfp8_via_bf16 = self.kv_cache_is_mxfp8 and mxfp8_kv_via_bf16(
             platform=get_platform()
         )
@@ -1517,6 +1534,15 @@ class FlashAttentionBackend(AttentionBackend):
                 )
         return metadata.page_table
 
+    def _decoder_token_table(self, req_pool_indices, encoder_lens, text_max):
+        # The static text bound can span the whole row. Clamp padded columns;
+        # cache_seqlens limits each request to its actual decoder tokens.
+        offsets = torch.arange(text_max, device=req_pool_indices.device)
+        cols = encoder_lens[:, None] + offsets
+        return self.req_to_token[
+            req_pool_indices[:, None], cols.clamp_max_(self.max_kv_len - 1)
+        ]
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
         if self._use_mla_dcp():
@@ -1859,19 +1885,11 @@ class FlashAttentionBackend(AttentionBackend):
                 forward_batch.req_pool_indices, : metadata.encoder_max_seq_len_k
             ]
 
-            # Self-attn (text) page_table: text starts at per-request offset
-            # encoder_lens[i], NOT at a single max. Use a fancy-index gather.
-            text_max = metadata.max_seq_len_k
-            arange_text = torch.arange(
-                text_max, device=forward_batch.req_pool_indices.device
+            metadata.page_table = self._decoder_token_table(
+                forward_batch.req_pool_indices,
+                forward_batch.encoder_lens,
+                metadata.max_seq_len_k,
             )
-            text_col = forward_batch.encoder_lens.long().unsqueeze(
-                1
-            ) + arange_text.unsqueeze(0)  # (bs, max_seq_len_k)
-            text_row = forward_batch.req_pool_indices.unsqueeze(1).expand(-1, text_max)
-            metadata.page_table = self.req_to_token_pool.req_to_token[
-                text_row, text_col
-            ]
 
         # Safe to rebind: every eager branch above produced a fresh tensor.
         _unified_read = (
@@ -4247,13 +4265,9 @@ class FlashAttentionBackend(AttentionBackend):
                 self.req_to_token[req_pool_indices, : metadata.encoder_max_seq_len_k]
             )
 
-            # Self-attn (text) page_table: per-request offset = encoder_lens[i].
             text_max = metadata.max_seq_len_k
-            arange_text = torch.arange(text_max, device=req_pool_indices.device)
-            text_col = encoder_lens[:bs].long().unsqueeze(1) + arange_text.unsqueeze(0)
-            text_row = req_pool_indices.unsqueeze(1).expand(-1, text_max)
             metadata.page_table[:bs, :text_max].copy_(
-                self.req_to_token[text_row, text_col]
+                self._decoder_token_table(req_pool_indices, encoder_lens[:bs], text_max)
             )
 
         self.forward_metadata = metadata
