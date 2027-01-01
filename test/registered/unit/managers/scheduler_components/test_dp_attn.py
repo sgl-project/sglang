@@ -881,6 +881,7 @@ class TestDsv41GraphMaxSeqLenColumn(CustomTestCase):
                 prefill_cuda_graph_runner=None,
                 spec_algorithm=SpeculativeAlgorithm.NONE,
                 model_config=object(),
+                live_scale=None,
                 decode_cuda_graph_runner=Mock(
                     spec=DecodeCudaGraphRunner, attention_graph_variants=variants
                 ),

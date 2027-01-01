@@ -49,7 +49,11 @@ class TestVerifyCandidateGraph(CustomTestCase):
             model_runner=model_runner,
             tp_sync=SimpleNamespace(enabled=lambda site: False),
         )
-        batch = SimpleNamespace(seq_lens_cpu=torch.tensor([58, 10]), seq_lens_sum=68)
+        batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor([58, 10]),
+            seq_lens_sum=68,
+            dp_graph_max_seq_len=None,
+        )
         layout = RaggedVerifyLayout.from_verify_lens(
             verify_lens_cpu=[6, 3], device="cpu", grid=[6, 12]
         )
