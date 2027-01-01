@@ -182,6 +182,9 @@ class PoolsideV1Detector(BaseFormatDetector):
         if param_type in PoolsideV1Detector._STRING_TYPES:
             return raw
 
+        # Laguna puts separators outside the value tags. Keep the previous
+        # newline handling only for non-string and untyped arguments.
+        raw = raw.removeprefix("\n").removesuffix("\n")
         decoders = (json.loads,) if not param_type else (json.loads, safe_literal_eval)
         for decoder in decoders:
             try:
@@ -239,11 +242,7 @@ class PoolsideV1Detector(BaseFormatDetector):
             args: dict = {}
             for raw_key, raw_val in self.arg_pair_regex.findall(body):
                 key = raw_key.strip()
-                # Strip at most one wrapping `\n` on each side (template adds
-                # them around the value); preserve newlines that are part of
-                # the value itself.
-                val = raw_val.removeprefix("\n").removesuffix("\n")
-                args[key] = self._convert_param_value(val, schema, key)
+                args[key] = self._convert_param_value(raw_val, schema, key)
 
             calls.append(
                 ToolCallItem(
@@ -381,11 +380,7 @@ class PoolsideV1Detector(BaseFormatDetector):
                     end = slice_.find(self.arg_value_end)
                     if end == -1:
                         break  # incomplete <arg_value> — no partial emission
-                    raw = (
-                        slice_[len(self.arg_value_start) : end]
-                        .removeprefix("\n")
-                        .removesuffix("\n")
-                    )
+                    raw = slice_[len(self.arg_value_start) : end]
                     # READING_VALUE is reachable only via READING_KEY
                     # consuming an <arg_key>...</arg_key>, so
                     # current_pending_key is set by construction.
