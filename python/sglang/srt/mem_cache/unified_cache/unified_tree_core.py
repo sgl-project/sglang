@@ -1285,6 +1285,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node = node.parent
         if not prefix_chunks:
             return self._empty_device_indices
+        if len(prefix_chunks) == 1 and prefix_chunks[0].is_contiguous():
+            return prefix_chunks[0]
         prefix_chunks.reverse()
         return torch.cat(prefix_chunks)
 
