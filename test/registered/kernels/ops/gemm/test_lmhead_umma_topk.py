@@ -15,7 +15,8 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not current_arch().is_sm(10),
+    not torch.cuda.is_available()
+    or not (current_arch().is_sm(10, 0) or current_arch().is_sm(10, 3)),
     reason="CUDA SM100+ required",
 )
 

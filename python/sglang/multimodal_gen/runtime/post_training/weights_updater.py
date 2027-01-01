@@ -370,6 +370,17 @@ def _partition_lora_pairs(
     return plain_pairs, fused_sections, skipped, unknown_layers
 
 
+def _own_ipc_lora_tensor(raw: Any, tensor: torch.Tensor) -> torch.Tensor:
+    """Copy borrowed IPC LoRA factors into worker-owned storage before replying."""
+    if isinstance(raw, SharedCudaWeight):
+        if raw.group.rank_in_group != 0:
+            return tensor
+        if raw._tensor is not None and tensor.data_ptr() != raw._tensor.data_ptr():
+            return tensor
+    with torch.inference_mode(False), torch.no_grad():
+        return tensor.detach().clone()
+
+
 def _apply_lora_pairs(
     plain_pairs: list[tuple[Any, Any, Any]],
     fused_sections: dict[Any, dict[int, tuple[Any, Any]]],
@@ -381,8 +392,8 @@ def _apply_lora_pairs(
 ) -> int:
     updated = 0
     for raw_a, raw_b, layer in plain_pairs:
-        lora_a = _materialize_weight(raw_a, session)
-        lora_b = _materialize_weight(raw_b, session)
+        lora_a = _own_ipc_lora_tensor(raw_a, _materialize_weight(raw_a, session))
+        lora_b = _own_ipc_lora_tensor(raw_b, _materialize_weight(raw_b, session))
         inferred_rank = int(lora_a.shape[-2])
         layer.lora_rank = inferred_rank
         layer.lora_alpha = lora_alpha if lora_alpha is not None else inferred_rank
@@ -1628,20 +1639,13 @@ class WeightsUpdater:
 
         lora_pipeline: LoRAPipeline = self.pipeline
         if not lora_pipeline.lora_initialized:
-            convert_target = (
-                "all"
-                if "transformer_2" in get_updatable_modules(lora_pipeline)
-                else "transformer"
-            )
             # Match disk LoRA loading: wrap all supported Linear layers regardless
             # of lora_target_modules. Training-side HF keys are resolved at write time.
+            # Layerwise keeps manager views; do not disable offload or load_all.
             saved_lora_target_modules = lora_pipeline.lora_target_modules
             lora_pipeline.lora_target_modules = None
             try:
-                with lora_pipeline._temporarily_disable_offload(
-                    target=convert_target, use_module_names_only=True
-                ):
-                    lora_pipeline.convert_to_lora_layers()
+                lora_pipeline.convert_to_lora_layers()
             finally:
                 lora_pipeline.lora_target_modules = saved_lora_target_modules
 
@@ -1759,7 +1763,7 @@ class WeightsUpdater:
             merge_weights = lora_pipeline._should_merge_lora_for_layers(
                 target_module, layer_dict, merge_mode
             )
-            with lora_pipeline._temporarily_disable_offload(target=target_module):
+            with lora_pipeline._weight_update_context([(target_module, layer_dict)]):
                 updated = _apply_lora_pairs(
                     plain_pairs,
                     fused_sections,
@@ -1768,6 +1772,11 @@ class WeightsUpdater:
                     merge_weights=merge_weights,
                     session=session,
                 )
+            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+                finish_offload_writeback,
+            )
+
+            finish_offload_writeback()
         except Exception as e:
             if session is not None:
                 session.abort_if_pending()
@@ -1788,8 +1797,11 @@ class WeightsUpdater:
             ):
                 state.pop(target_module, None)
 
+        del plan, bucket_plan, plain_pairs, fused_sections
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.ipc_collect()
+            torch.cuda.empty_cache()
 
         message = (
             f"Updated {updated} LoRA layers in {target_module} from IPC tensors "

@@ -21,6 +21,13 @@ _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
 register_op(
+    "gemm.lmhead_umma_topk",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_OR_SM103,
+    module="lmhead",
+)
+
+register_op(
     "gemm.low_latency_mxfp8_linear",
     KernelBackend.PLUGIN,
     spec.CUDA_SM10X,
@@ -693,7 +700,7 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="codebook_projection",
 )
-register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM89_PLUS)
 register_op("gemm.blackwell_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM10X)
 register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)

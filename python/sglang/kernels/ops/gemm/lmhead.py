@@ -201,7 +201,8 @@ def can_use_lmhead_umma_topk(x: torch.Tensor, w: torch.Tensor, k: int) -> bool:
         return False
     if hidden % _UMMA_BLOCK_K != 0 or w_rows < _UMMA_TOPK_BLOCK_N or w_rows % 16 != 0:
         return False
-    if not current_arch().is_sm(10):
+    arch = current_arch()
+    if not (arch.is_sm(10, 0) or arch.is_sm(10, 3)):
         return False
     if x.data_ptr() % 16 != 0 or w.data_ptr() % 16 != 0 or not w.is_contiguous():
         return False

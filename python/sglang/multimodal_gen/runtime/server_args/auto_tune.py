@@ -129,8 +129,7 @@ def _uses_svdquant(nunchaku_config) -> bool:
     return True
 
 
-def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
-    """Return why args cannot use warmup-calibrated residency."""
+def _common_auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
     if envs.SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY:
         return "disabled via SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY"
     if server_args.performance_mode != "auto":
@@ -168,8 +167,27 @@ def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
         return "dynamic batching enabled"
     if not current_platform.is_cuda():
         return "requires CUDA"
+    return None
+
+
+def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+    """Return why args cannot use warmup-calibrated residency."""
+    reason = _common_auto_residency_args_skip_reason(server_args)
+    if reason is not None:
+        return reason
     # nothing applies calibrated placements yet, so warmup skips the probe and step floor
     return "residency planner not available"
+
+
+def runtime_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
+    """Return why args cannot adjust residency between serving requests."""
+    reason = _common_auto_residency_args_skip_reason(server_args)
+    if reason is not None:
+        return reason
+    replica_gpus = max(1, server_args.num_gpus // max(1, server_args.dp_size or 1))
+    if replica_gpus > 1:
+        return "requires a single-GPU replica"
+    return None
 
 
 def fixed_loading_residency_components(
@@ -1849,6 +1867,13 @@ class ServerArgsAutoTuner:
         if not self._supports_high_confidence_fsdp():
             return False
         if args.direct_gpu_weight_loading:
+            return False
+        effective_tp = args.tp_size or 1
+        effective_dp = args.dp_size or 1
+        effective_pp = max(1, args.pp_size or 1)
+        if (effective_tp > 1 or effective_dp > 1) and (
+            args.num_gpus // (effective_dp * effective_tp * effective_pp) <= 1
+        ):
             return False
         if envs.SGLANG_CACHE_DIT_ENABLED:
             logger.info("Skipping automatic FSDP defaults because cache-dit is enabled")

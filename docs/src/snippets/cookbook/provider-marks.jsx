@@ -49,6 +49,7 @@ export const providerMarks = {
   "Recursive": { light: "/cards/providers/recursive-light.svg", dark: "/cards/providers/recursive-dark.svg", ratio: 0.868 },
   "RedNote": { light: "/cards/providers/rednote.svg", ratio: 1.0 },
   "Reflection": { light: "/cards/providers/reflection-light.svg", dark: "/cards/providers/reflection-dark.svg", ratio: 2.099 },
+  "River AI": { light: "/cards/providers/river-light.svg", dark: "/cards/providers/river-dark.svg", ratio: 1.484 },
   "Robbyant": { light: "/cards/providers/robbyant-light.svg", dark: "/cards/providers/robbyant-dark.svg", ratio: 1.046 },
   "Runway": { light: "/cards/providers/runway-light.svg", dark: "/cards/providers/runway-dark.svg", ratio: 1.0 },
   "Sand.ai": { light: "/cards/providers/magi-light.svg", dark: "/cards/providers/magi-dark.svg", ratio: 0.886 },
