@@ -87,6 +87,33 @@ def test_matches_float64_reference(inter, rows):
     _assert_close(got, _reference(experts, *batch, inter))
 
 
+# (gate, up) alternate between (2, 1.375) and (1.25, 2.5), and the down rows subtract the
+# two activations. Both are 2.421875 when only the product is rounded, as in AITER's GEMM;
+# a kernel that also rounds SiLU gets 2.4375 for the second, and 0.015625 a pair of columns.
+@pytest.mark.parametrize("inter", [160, 320])
+def test_silu_rounds_alike_on_both_sides_of_the_small_batch_limit(inter):
+    shapes = {"w13": (2 * inter, HIDDEN // 2), "s13": (2 * inter, HIDDEN // 32)}
+    shapes |= {"w2": (HIDDEN, inter // 2), "s2": (HIDDEN, inter // 32)}
+    fill = {"w13": 0, "s13": 127, "w2": 0x2A, "s2": 127}  # w2: -1, +1
+    experts = {
+        k: torch.full((EXPERTS, *shape), fill[k], dtype=torch.uint8, device="cuda")
+        for k, shape in shapes.items()
+    }
+    # The first byte holds the weights of x[0] = 1 (low nibble) and x[1] = 0.25.
+    experts["w13"][:, 0:inter:2, 0] = 0x04  # gate 2
+    experts["w13"][:, 1:inter:2, 0] = 0x22  # gate 1 + 1 / 4
+    experts["w13"][:, inter::2, 0] = 0x32  # up 1 + 1.5 / 4
+    experts["w13"][:, inter + 1 :: 2, 0] = 0x44  # up 2 + 2 / 4
+    layer = w4a16_grouped.prepare(**experts)
+    for rows in (layer.small_rows, layer.small_rows + 1):
+        x = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
+        x[:, 0], x[:, 1] = 1.0, 0.25
+        ids = torch.arange(TOP_K, dtype=torch.int32, device="cuda").repeat(rows, 1)
+        weights = torch.full((rows, TOP_K), 1 / TOP_K, device="cuda")
+        got = w4a16_grouped.w4a16_grouped_experts(layer, x, ids, weights)
+        assert torch.count_nonzero(got) == 0, rows
+
+
 # topk.py fills a graph's padding rows on ROCm with expert 0 at weight 0. The sort keeps
 # one of those pairs, and nothing writes the others.
 @pytest.mark.parametrize("rows", [2, 40, 600])
@@ -134,15 +161,12 @@ def test_other_shapes_are_not_covered():
     assert w4a16_grouped.prepare(**narrow) is None
 
 
-def test_scheme_serves_qwen38_from_the_one_copy():
+def _scheme(experts, dtype):
     from sglang.srt.layers.moe import MoeRunnerConfig
-    from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
-    from sglang.srt.layers.moe.topk import StandardTopKOutput
     from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
         QuarkW4A4MXFp4MoE,
     )
 
-    experts = _experts(160, num_experts=513)
     scheme = QuarkW4A4MXFp4MoE(
         weight_config={"qscheme": "per_group"},
         input_config={"qscheme": "per_group", "is_dynamic": True},
@@ -156,25 +180,76 @@ def test_scheme_serves_qwen38_from_the_one_copy():
     ):
         param = torch.nn.Parameter(experts[key].clone(), requires_grad=False)
         layer.register_parameter(name, param)
-    scheme.create_moe_runner(
-        layer,
-        MoeRunnerConfig(activation="silu", top_k=TOP_K, num_fused_shared_experts=1),
+    config = MoeRunnerConfig(
+        activation="silu",
+        top_k=TOP_K,
+        num_fused_shared_experts=1,
+        params_dtype=dtype,
     )
+    scheme.create_moe_runner(layer, config)
     scheme.process_weights_after_loading(layer)
+    return scheme, layer
+
+
+def _apply(scheme, layer, x, ids, weights):
+    from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+    topk = StandardTopKOutput(topk_weights=weights, topk_ids=ids, router_logits=None)
+    dispatch = StandardDispatchOutput(
+        hidden_states=x, hidden_states_scale=None, topk_output=topk
+    )
+    return scheme.apply_weights(layer, dispatch).hidden_states
+
+
+def test_scheme_serves_qwen38_from_the_one_copy():
+    experts = _experts(160, num_experts=513)
+    scheme, layer = _scheme(experts, torch.bfloat16)
     assert scheme._w4a16_grouped is not None
     assert not hasattr(scheme, "w13_triton_weight") and not list(layer.parameters())
     for rows in (0, 4, 100):
         x, ids, weights = _batch(rows, num_experts=513)
-        topk = StandardTopKOutput(
-            topk_weights=weights, topk_ids=ids, router_logits=None
-        )
-        dispatch = StandardDispatchOutput(
-            hidden_states=x, hidden_states_scale=None, topk_output=topk
-        )
-        got = scheme.apply_weights(layer, dispatch).hidden_states
+        got = _apply(scheme, layer, x, ids, weights)
         assert got.shape == (rows, HIDDEN)
         if rows:
             _assert_close(got, _reference(experts, x, ids, weights, 160))
+
+
+# gate = x[0] - x[1] is 2^-10 in FP16 and 0 in BF16; up = x[2] = 1; W2 scales by 1024.
+# So every output is 1024 * silu(2^-10) = 0.5 in FP16, and 0 once x is rounded to BF16.
+@pytest.mark.parametrize("inter", [160, 320])
+def test_fp16_model_keeps_triton_kernels_and_its_precision(inter, monkeypatch):
+    num_experts = 513
+    experts = {
+        "w13": torch.zeros((num_experts, 2 * inter, HIDDEN // 2), dtype=torch.uint8),
+        "s13": torch.full((num_experts, 2 * inter, HIDDEN // 32), 127),
+        "w2": torch.zeros((num_experts, HIDDEN, inter // 2), dtype=torch.uint8),
+        "s2": torch.full((num_experts, HIDDEN, inter // 32), 137),
+    }
+    experts["w13"][:, :inter, 0] = 0xA2  # +x[0] - x[1]
+    experts["w13"][:, inter:, 1] = 0x02  # +x[2]
+    experts["w2"][:, :, 0] = 0x02  # one intermediate column
+    experts = {k: v.to("cuda", torch.uint8) for k, v in experts.items()}
+    scheme, layer = _scheme(experts, torch.float16)
+    assert scheme._w4a16_grouped is None
+
+    import sglang.kernels.ops.moe.w4a16_small_batch as small_batch
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a BF16 kernel served an FP16 batch")
+
+    monkeypatch.setattr(w4a16_grouped, "w4a16_grouped_experts", unexpected)
+    monkeypatch.setattr(small_batch, "w4a16_small_batch", unexpected)
+    # Both sides of the BF16 path's switches: 4 / 5 rows at 320 columns, 12 / 13 at 160.
+    for rows in (1, 4, 5, 12, 13):
+        x = torch.zeros((rows, HIDDEN), dtype=torch.float16, device="cuda")
+        x[:, 0], x[:, 1], x[:, 2] = 1 + 2**-10, 1.0, 1.0
+        ids = torch.arange(TOP_K, dtype=torch.int32, device="cuda").repeat(rows, 1)
+        weights = torch.zeros((rows, TOP_K), device="cuda")
+        weights[:, 0] = 1.0
+        got = _apply(scheme, layer, x, ids, weights)
+        assert got.dtype == torch.float16
+        assert torch.equal(got, torch.full_like(got, 0.5)), rows
 
 
 if __name__ == "__main__":

@@ -1645,9 +1645,12 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         cfg = self.moe_runner_config
         # The switch points and the memory for the padding depend on the expert count,
-        # and the kernels take no index of another rank's expert.
+        # and the kernels take no index of another rank's expert. They compute in BF16;
+        # an FP16 model has to keep triton_kernels' layout, since only one copy of the
+        # weights stays after loading.
         if (
-            self.num_experts - (cfg.num_fused_shared_experts or 0) != 512
+            cfg.params_dtype != torch.bfloat16
+            or self.num_experts - (cfg.num_fused_shared_experts or 0) != 512
             or cfg.num_local_experts != cfg.num_experts
         ):
             return None

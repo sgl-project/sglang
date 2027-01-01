@@ -114,10 +114,12 @@ def test_matches_float64_reference(hidden, inter, rows, top_k):
 
 
 # With the same blocks, the same weights in AITER's layout give the same sums in the
-# same order.
+# same order. Only the row-major path also rounds SiLU, as the kernels of its larger
+# batches do, so the outputs differ by that rounding: 0.3 % to 0.7 % of the largest output
+# on MI300X, against more than 100 % once the weights are off by one byte.
 @pytest.mark.parametrize("inter,padded", [(160, 256), (320, 384), (256, 256)])
 @pytest.mark.parametrize("rows", [1, 2, 8])
-def test_preshuffled_weights_are_bit_identical(inter, padded, rows):
+def test_preshuffled_weights_differ_by_the_silu_rounding_alone(inter, padded, rows):
     import sglang.kernels.ops.moe.w4a16_small_batch as kernels
 
     hidden, num_experts, top_k = 2560, 16, 11
@@ -127,7 +129,8 @@ def test_preshuffled_weights_are_bit_identical(inter, padded, rows):
     got = _run(experts, x, ids, weights, inter, padded)
     _assert_close(got, _reference(experts, x, ids, weights, inter))
     with mock.patch.object(kernels, "_launch_config", kernels._shuffled_launch_config):
-        assert torch.equal(got, _run(experts, x, ids, weights, inter))
+        row_major = _run(experts, x, ids, weights, inter).float()
+    assert (got.float() - row_major).abs().max() <= 2**-6 * row_major.abs().max()
 
 
 def test_other_rank_and_repeated_experts():
