@@ -314,10 +314,15 @@ class TestDSAIndexerTopkCapture(CustomTestCase):
     def test_mha_forward_asks_for_indices_while_capturing(self):
         # Without indices an MHA prefill captures nothing, and its tokens return
         # the rows an earlier batch left in the capture buffer.
-        run_indexer = MagicMock(return_value=_ATTENTION_INDICES)
+        capturer = _FakeCapturer(num_rows=1, num_layers=1, topk=3)
         batch = SimpleNamespace(spec_info=None)
 
-        with patch(f"{_MHA}.get_global_indexer_capturer", return_value=object()):
+        def run_indexer(*, return_indices, **kwargs):
+            if return_indices:
+                capturer.capture(layer_id=0, topk_indices=_POSITIONS)
+                return _ATTENTION_INDICES
+
+        with patch(f"{_MHA}.get_global_indexer_capturer", return_value=capturer):
             forward_dsa_indexer_for_mha(
                 run_indexer,
                 hidden_states=torch.zeros(1, 4),
@@ -326,7 +331,7 @@ class TestDSAIndexerTopkCapture(CustomTestCase):
                 forward_batch=batch,
             )
 
-        self.assertTrue(run_indexer.call_args.kwargs["return_indices"])
+        self.assertTrue(torch.equal(capturer.device_cache.buffer[:, 0], _POSITIONS))
 
 
 class TestDSATopkPositions(CustomTestCase):

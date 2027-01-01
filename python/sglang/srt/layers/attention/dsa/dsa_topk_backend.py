@@ -178,7 +178,9 @@ class DSATopKBackend(Enum):
                 if want_positions
                 else page_table
             )
-            result = topk_transform_paged_triton(logits, lengths, table, page_size, topk)
+            result = topk_transform_paged_triton(
+                logits, lengths, table, page_size, topk
+            )
             if want_positions:
                 slots = _positions_to_page_indices(result, page_table, page_size, None)
                 return slots, result
