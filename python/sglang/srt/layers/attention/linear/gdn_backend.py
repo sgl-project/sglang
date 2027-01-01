@@ -1915,6 +1915,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            state_metadata=forward_metadata,
             state_checkpoint_cu_starts=forward_metadata.state_checkpoint_cu_starts,
             num_state_checkpoints=forward_metadata.num_state_checkpoints,
             state_checkpoint_every_n_tokens=forward_metadata.state_checkpoint_every_n_tokens,

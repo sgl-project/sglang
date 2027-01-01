@@ -84,7 +84,7 @@ def _make_kernel_with_fake_mtp(sm_major: int, calls: list) -> FlashInferGDNKerne
         workspace.fill_(1)
         return torch.zeros_like(kwargs["v"])
 
-    loader = (True, object(), fp32_mtp, object(), bf16_mtp)
+    loader = (True, lambda **kwargs: None, fp32_mtp, object(), bf16_mtp)
     with (
         mock.patch(
             "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer."

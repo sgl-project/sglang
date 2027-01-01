@@ -622,8 +622,15 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             )
         )
         if can_use_inplace:
-            # Slot 0 is the padding sink; map <= 0 to -1 so FlashInfer skips it.
-            slot_idx = torch.where(cache_indices > 0, cache_indices, -1)
+            metadata = kwargs.get("state_metadata")
+            cached = metadata.prefill_state_indices if metadata is not None else None
+            if cached is None or cached[0] is not cache_indices:
+                # FlashInfer skips negative slots. The pool reserves slot zero for padding.
+                slot_idx = torch.where(cache_indices > 0, cache_indices, -1)
+                if metadata is not None:
+                    metadata.prefill_state_indices = (cache_indices, slot_idx)
+            else:
+                slot_idx = cached[1]
             result = self._prefill_fn(
                 q=q_fi,
                 k=k_fi,
