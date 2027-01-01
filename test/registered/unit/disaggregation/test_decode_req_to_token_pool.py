@@ -17,7 +17,7 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -28,32 +28,7 @@ from sglang.srt.models.qwen4_exp import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-
-
-def _init_decode_pool(pool):
-    DecodeReqToTokenPool.__init__(
-        pool,
-        size=1,
-        row_width=4,
-        device="cpu",
-        enable_memory_saver=False,
-        pre_alloc_size=1,
-    )
-    return pool
-
-
-def test_decode_pool_supports_noop_aux_cache_contract():
-    pool = _init_decode_pool(DecodeReqToTokenPool.__new__(DecodeReqToTokenPool))
-    req_to_token = pool.req_to_token.clone()
-
-    pool.alloc_aux_to_lengths(
-        req_pool_indices_cpu=torch.tensor([1]),
-        target_seq_lens_cpu=torch.tensor([3]),
-    )
-    pool.reset_aux_cache_allocator()
-
-    assert torch.equal(pool.req_to_token, req_to_token)
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize(

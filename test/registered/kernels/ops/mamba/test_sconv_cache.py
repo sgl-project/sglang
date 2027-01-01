@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from sglang.srt.models.inkling_common.kernels.sconv import (
+from sglang.kernels.ops.mamba.inkling_sconv_triton import (
     HIS_PREFIX,
     HIS_ZEROS,
     PAD_SLOT_ID,

@@ -43,7 +43,7 @@ Two groups sit outside that stack:
   component model is documented in
   [`unified_cache/components/README.md`](unified_cache/components/README.md).
 - **Construction** cuts across every layer rather than sitting in it:
-  `kv_cache_configurator.py`, `kv_cache_builder.py`, `cache_init_params.py`,
+  `kv_cache_configurator.py`, `tree_cache_builder.py`, `cache_init_params.py`,
   `allocation_sizing.py`, `kv_cache_dtype.py`, `kv_vmm_backing.py`, and
   `hybrid_cache/hybrid_pool_assembler.py` decide the shapes and build the objects above.
 

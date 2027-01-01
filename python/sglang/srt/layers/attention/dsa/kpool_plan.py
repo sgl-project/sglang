@@ -17,7 +17,7 @@ from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     update_kpool_write_plan_cuda_graph,
 )
 from sglang.srt.model_executor.forward_context import get_req_to_token_pool
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -108,6 +108,9 @@ class KPoolWritePlan:
     pool_schedule_metadata: Optional[torch.Tensor] = None
     effective_n_per_batch: Optional[torch.Tensor] = None
     pool_topk_v2_plan: Optional[torch.Tensor] = None
+    # [B] last draft row's pool length + (num_draft_tokens - 1): the AITER next_n
+    # context length that covers every draft row of the request.
+    pool_context_lens_per_req: Optional[torch.Tensor] = None
 
 
 def _is_kpool_layout_enabled(kpool: int, physical_page_size: int) -> bool:
@@ -164,8 +167,8 @@ def _append_compress_rows(
     plan: _KPoolCpuPlan,
     kpool: int,
     batch_size: int,
+    extend_prefix_lens_cpu: List[int],
     extend_seq_lens_cpu: List[int],
-    seq_lens_cpu: List[int],
     req_pool_indices_cpu: List[int],
 ) -> None:
     q_offset = 0
@@ -173,9 +176,9 @@ def _append_compress_rows(
         q_len = extend_seq_lens_cpu[i]
         assert q_len > 0, f"extend_seq_lens_cpu[{i}] = {q_len}; expected > 0"
 
-        seq_len = seq_lens_cpu[i]
+        prefix_len = extend_prefix_lens_cpu[i]
         req = req_pool_indices_cpu[i]
-        d = _decompose_compress(seq_len - q_len, q_len, kpool)
+        d = _decompose_compress(prefix_len, q_len, kpool)
 
         if d.n_pool > 0:
             plan.pool_batch_idx.extend([i] * d.n_pool)
@@ -199,7 +202,7 @@ def _append_compress_rows(
         if d.tail_n_write > 0:
             consumed = q_len - d.tail_n_write
             plan.tail_req.append(req)
-            plan.tail_dst_logical_start.append(seq_len - q_len + consumed)
+            plan.tail_dst_logical_start.append(prefix_len + consumed)
             plan.tail_chunk_src.append(q_offset + consumed)
             plan.tail_n_write.append(d.tail_n_write)
 
@@ -242,7 +245,7 @@ def _kpool_cpu_plan(
     extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
     if isinstance(extend_seq_lens_cpu, torch.Tensor):
         extend_seq_lens_cpu = extend_seq_lens_cpu.tolist()
-    seq_lens_cpu = forward_batch.seq_lens_cpu.tolist()
+    extend_prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu
     req_pool_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
     if req_pool_indices_cpu is None:
         req_pool_indices_cpu = forward_batch.req_pool_indices
@@ -252,15 +255,15 @@ def _kpool_cpu_plan(
         plan,
         kpool,
         forward_batch.batch_size,
+        extend_prefix_lens_cpu,
         extend_seq_lens_cpu,
-        seq_lens_cpu,
         req_pool_indices_cpu,
     )
 
     if build_ragged_metadata:
         if local_extend_seq_lens_cpu is None:
             local_extend_seq_lens_cpu = extend_seq_lens_cpu
-            local_seq_lens_cpu = seq_lens_cpu
+            local_seq_lens_cpu = forward_batch.seq_lens_cpu.tolist()
 
         _append_local_rows(
             plan,
@@ -574,7 +577,8 @@ def init_kpool_extend_metadata(
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_extend_like
         or forward_batch.extend_seq_lens_cpu is None
-        or forward_batch.seq_lens_cpu is None
+        or forward_batch.extend_prefix_lens_cpu is None
+        or (build_ragged_metadata and forward_batch.seq_lens_cpu is None)
     ):
         return metadata
 
@@ -657,7 +661,7 @@ def init_pooled_paged_mqa_metadata(
 ) -> DSAMetadata:
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
-        or not is_cuda()
+        or not (is_cuda() or (is_hip() and forward_mode.is_target_verify()))
         or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
     ):
         return metadata
@@ -703,7 +707,7 @@ def update_pooled_paged_mqa_metadata(
 ) -> None:
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
-        or not is_cuda()
+        or not (is_cuda() or (is_hip() and forward_mode.is_target_verify()))
         or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
     ):
         return
@@ -767,6 +771,10 @@ def _alloc_kpool_write_plan_buffers(
             pool_seqlens_per_q=torch.zeros(n_rows, dtype=torch.int32, device=device),
             seqlens_per_q=torch.zeros(n_rows, dtype=torch.int32, device=device),
         )
+        if is_gfx95_supported():
+            verify_extras["pool_context_lens_per_req"] = torch.zeros(
+                max_bs, dtype=torch.int32, device=device
+            )
     if is_v2:
         verify_extras["effective_n_per_batch"] = torch.zeros(
             max_bs, dtype=torch.int32, device=device
@@ -860,6 +868,16 @@ def update_kpool_write_plan(
         num_draft_tokens=num_draft_tokens,
         index_page_size=index_page_size,
     )
+
+    if is_verify and plan.pool_context_lens_per_req is not None:
+        bs = write_start.shape[0]
+        torch.add(
+            plan.pool_seqlens_per_q[: bs * num_draft_tokens].view(bs, num_draft_tokens)[
+                :, -1
+            ],
+            num_draft_tokens - 1,
+            out=plan.pool_context_lens_per_req[:bs],
+        )
 
     if (
         is_v2

@@ -166,7 +166,7 @@ def test_qwen4_ple_pinned_gather_empty_input():
     torch.version.cuda is None, reason="exact-size pinning is CUDA-only"
 )
 def test_qwen4_ple_pinned_table_bypasses_rounding_host_allocator():
-    from sglang.srt.models.qwen4_exp_ple_table import allocate_ple_host_table
+    from sglang.srt.layers.ple_host_table import allocate_ple_host_table
 
     def torch_pinned_bytes():
         return torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
@@ -269,7 +269,7 @@ def test_qwen4_ple_offload_avoids_device_table(single_rank_runtime_context):
 
 
 def _file_backend_supported() -> bool:
-    from sglang.srt.models.qwen4_exp_ple_table import device_reads_pageable_memory
+    from sglang.srt.layers.ple_host_table import device_reads_pageable_memory
 
     return (
         torch.cuda.is_available()
@@ -462,6 +462,291 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
             filed.gather(big), full.index_select(0, big), rtol=0, atol=0
         )
         assert staged == []
+
+
+def _build_nvfp4_embedding_layer(
+    vocab_size: int, hidden_size: int, group_size: int = 16
+):
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptFp4Config,
+        ModelOptNvFp4EmbeddingMethod,
+    )
+
+    method = ModelOptNvFp4EmbeddingMethod(
+        ModelOptFp4Config(is_checkpoint_nvfp4_serialized=True, group_size=group_size)
+    )
+    layer = nn.Module()
+    method.create_weights(
+        layer,
+        input_size_per_partition=hidden_size,
+        output_partition_sizes=[vocab_size],
+        input_size=hidden_size,
+        output_size=vocab_size,
+        params_dtype=torch.bfloat16,
+    )
+    generator = torch.Generator().manual_seed(0)
+    layer.weight.data.copy_(
+        torch.randint(
+            0,
+            256,
+            (vocab_size, hidden_size // 2),
+            dtype=torch.uint8,
+            generator=generator,
+        )
+    )
+    # Valid finite e4m3 bytes covering positive, negative, subnormal, and zero scales.
+    valid_e4m3 = torch.tensor(
+        [b for b in range(256) if (b & 0x7F) != 0x7F], dtype=torch.uint8
+    )
+    scale_idx = torch.randint(
+        0,
+        valid_e4m3.numel(),
+        (vocab_size, hidden_size // group_size),
+        generator=generator,
+    )
+    layer.weight_scale.data.copy_(valid_e4m3[scale_idx].view(torch.float8_e4m3fn))
+    layer.weight_scale_2.data.fill_(0.125)
+    return method, layer
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
+)
+def test_nvfp4_embedding_cuda_triton_matches_reference():
+    from sglang.kernels.ops.embeddings.nvfp4_embedding import nvfp4_embedding_lookup
+    from sglang.test.quant_ref_utils import reference_dequant_nvfp4_embedding
+
+    for hidden_size in (64, 128, 160, 2048):
+        vocab_size = 32
+        method, layer = _build_nvfp4_embedding_layer(vocab_size, hidden_size)
+        layer = layer.cuda()
+        ids = torch.tensor([[0, 7, 7, 31], [15, 2, 0, 19]], device="cuda")
+        got = method.embedding(layer, ids)
+        expected = reference_dequant_nvfp4_embedding(
+            layer.weight.cpu()[ids.cpu().reshape(-1)],
+            layer.weight_scale.cpu()[ids.cpu().reshape(-1)].float(),
+            float(layer.weight_scale_2.cpu()),
+        ).to(torch.bfloat16)
+        assert tuple(got.shape) == (2, 4, hidden_size)
+        assert got.dtype == torch.bfloat16
+        torch.testing.assert_close(
+            got.cpu().reshape(-1, hidden_size).float(),
+            expected.float(),
+            rtol=0,
+            atol=0,
+        )
+
+    # Non-contiguous out must fail loudly via out.view(...) instead of writing to a copy.
+    _, layer = _build_nvfp4_embedding_layer(16, 64)
+    layer = layer.cuda()
+    ids = torch.tensor([[0, 1], [2, 3]], device="cuda")
+    for bad_out in (
+        torch.empty((4, 2, 64), dtype=torch.bfloat16, device="cuda")[::2, :, :],
+        torch.empty((2, 2, 128), dtype=torch.bfloat16, device="cuda")[:, :, ::2],
+    ):
+        with pytest.raises((RuntimeError, ValueError)):
+            nvfp4_embedding_lookup(
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_scale_2,
+                ids,
+                out=bad_out,
+            )
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
+)
+def test_nvfp4_embedding_fp8_loads_from_bytes_parity(monkeypatch):
+    """Force fp8_loads_from_bytes=True/False on both device and pinned-ptr paths."""
+    from sglang.kernels.ops.embeddings import nvfp4_embedding as nvfp4_mod
+    from sglang.test.quant_ref_utils import reference_dequant_nvfp4_embedding
+
+    has_native_fp8 = torch.cuda.get_device_capability() >= (8, 9)
+    modes = (True, False) if has_native_fp8 else (True,)
+    vocab_size, hidden_size = 32, 160
+    _, layer = _build_nvfp4_embedding_layer(vocab_size, hidden_size)
+    layer_cuda = layer.cuda()
+    ids = torch.tensor([[0, 7, 15, 31], [3, 19, 1, 24]], device="cuda")
+
+    expected = reference_dequant_nvfp4_embedding(
+        layer.weight.cpu()[ids.cpu().reshape(-1)],
+        layer.weight_scale.cpu()[ids.cpu().reshape(-1)].float(),
+        float(layer.weight_scale_2.cpu()),
+    ).to(torch.bfloat16)
+
+    # 1. RAW_PTRS=False (device tensor lookup)
+    lookup_outputs = {}
+    for from_bytes in modes:
+        monkeypatch.setattr(nvfp4_mod, "fp8_loads_from_bytes", lambda _v=from_bytes: _v)
+        got = nvfp4_mod.nvfp4_embedding_lookup(
+            layer_cuda.weight,
+            layer_cuda.weight_scale,
+            layer_cuda.weight_scale_2,
+            ids,
+        )
+        torch.testing.assert_close(
+            got.cpu().reshape(-1, hidden_size).float(), expected.float(), rtol=0, atol=0
+        )
+        lookup_outputs[from_bytes] = got.view(torch.int16)
+    if has_native_fp8:
+        assert torch.equal(lookup_outputs[True], lookup_outputs[False])
+
+    # 2. RAW_PTRS=True (pinned host/UVA gather with shard bounds & out-of-range zeroing)
+    pinned_w = layer.weight.cpu().pin_memory()
+    pinned_s = layer.weight_scale.cpu().pin_memory()
+    vocab_start, vocab_end = 4, 20
+    pinned_ids = torch.tensor([-1, 4, 10, 19, 20, 31], dtype=torch.int64, device="cuda")
+    want_pinned = torch.zeros((pinned_ids.numel(), hidden_size), dtype=torch.bfloat16)
+    for i, tid in enumerate(pinned_ids.cpu().tolist()):
+        if vocab_start <= tid < vocab_end:
+            local = tid - vocab_start
+            want_pinned[i] = reference_dequant_nvfp4_embedding(
+                pinned_w[local : local + 1],
+                pinned_s[local : local + 1].float(),
+                float(layer.weight_scale_2.cpu()),
+            ).to(torch.bfloat16)[0]
+
+    pinned_outputs = {}
+    for from_bytes in modes:
+        monkeypatch.setattr(nvfp4_mod, "fp8_loads_from_bytes", lambda _v=from_bytes: _v)
+        out = torch.empty(
+            (pinned_ids.numel(), hidden_size), dtype=torch.bfloat16, device="cuda"
+        )
+        nvfp4_mod.nvfp4_embedding_gather_pinned(
+            pinned_w.data_ptr(),
+            pinned_s.data_ptr(),
+            layer_cuda.weight_scale_2,
+            pinned_ids,
+            out,
+            embedding_dim=hidden_size,
+            tp_vocab_start=vocab_start,
+            tp_vocab_end=vocab_end,
+            group_size=16,
+        )
+        torch.testing.assert_close(
+            out.cpu().float(), want_pinned.float(), rtol=0, atol=0
+        )
+        pinned_outputs[from_bytes] = out.view(torch.int16)
+    if has_native_fp8:
+        assert torch.equal(pinned_outputs[True], pinned_outputs[False])
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
+)
+def test_nvfp4_embedding_cuda_graph_capture_and_replay():
+    vocab_size, hidden_size = 64, 128
+    method, layer = _build_nvfp4_embedding_layer(vocab_size, hidden_size)
+    layer = layer.cuda()
+    static_ids = torch.tensor([1, 5, 19, 63], dtype=torch.int64, device="cuda")
+    ref0 = method.embedding(layer, static_ids)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = method.embedding(layer, static_ids)
+
+    graph.replay()
+    torch.testing.assert_close(static_out, ref0, rtol=0, atol=0)
+
+    new_ids = torch.tensor([0, 12, 33, 47], dtype=torch.int64, device="cuda")
+    static_ids.copy_(new_ids)
+    graph.replay()
+    ref1 = method.embedding(layer, new_ids)
+    torch.testing.assert_close(static_out, ref1, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None, reason="NVFP4 Triton kernel is CUDA-only"
+)
+def test_qwen4_ple_pinned_and_file_offload_nvfp4(single_rank_runtime_context):
+    from sglang.srt.models.qwen4_exp import Qwen4ExpNGramEmbedding
+    from sglang.test.quant_ref_utils import reference_dequant_nvfp4_embedding
+
+    def run_offload(backend: str, table_dir: str | None = None):
+        cfg = Qwen4ExpTextConfig(
+            vocab_size=256,
+            eos_token_id=0,
+            hidden_size=64,
+            num_hidden_layers=2,
+            ple_embed_dim=256,
+            ngram_size=2,
+            heads_per_ngram=2,
+            ngram_vocab_size_base=64,
+            make_ngram_vocab_size_divisible_by=64,
+            ple_embedding_dtype="nvfp4",
+            ple_offload_embedding=True,
+            ple_offload_backend=backend,
+            ple_offload_dir=table_dir,
+            split_ngram_parts=4,
+        )
+        ple_mod = Qwen4ExpNGramEmbedding(
+            cfg,
+            embedding_dim=cfg.ple_embed_dim,
+            ple_layer_index=0,
+            quant_config=None,
+            prefix="model.layers.1.ple.ple_embedding",
+        )
+        emb = ple_mod.ngram_embedding
+        try:
+            assert isinstance(emb, Qwen4ExpPinnedHostEmbedding)
+            assert emb.is_nvfp4
+            assert emb.weight.is_pinned() == (backend == "pinned")
+            assert emb.weight_scale.is_pinned() == (backend == "pinned")
+
+            num_rows = emb.org_vocab_size
+            head_dim = ple_mod.head_dim_per_ngram
+            gen = torch.Generator().manual_seed(42)
+            full_w = torch.randint(
+                0, 256, (num_rows, head_dim // 2), dtype=torch.uint8, generator=gen
+            )
+            full_s = torch.randint(
+                1, 8, (num_rows, head_dim // 16), dtype=torch.int32, generator=gen
+            ).to(torch.float8_e4m3fn)
+            emb.weight.data.copy_(full_w)
+            emb.weight_scale.data.copy_(full_s)
+            emb.weight_scale_2.data = torch.tensor(
+                [0.25], dtype=torch.float32, device="cuda"
+            )
+
+            ids = torch.tensor(
+                [[0, 11], [num_rows - 1, 77]], dtype=torch.long, device="cuda"
+            )
+            got = emb(ids)
+            expected = reference_dequant_nvfp4_embedding(
+                full_w[ids.cpu().reshape(-1)],
+                full_s[ids.cpu().reshape(-1)].float(),
+                0.25,
+            ).to(torch.bfloat16)
+            torch.testing.assert_close(
+                got.cpu().reshape(-1, head_dim).float(),
+                expected.float(),
+                rtol=0,
+                atol=0,
+            )
+
+            if backend == "file":
+                # Prefill-sized gather exercises the shared _stage_table_rows host path.
+                big = torch.randint(
+                    0, num_rows, (4096,), dtype=torch.long, device="cuda"
+                )
+                got_big = emb(big)
+                expected_big = reference_dequant_nvfp4_embedding(
+                    full_w[big.cpu()[:8]],
+                    full_s[big.cpu()[:8]].float(),
+                    0.25,
+                ).to(torch.bfloat16)
+                torch.testing.assert_close(
+                    got_big[:8].cpu().float(), expected_big.float(), rtol=0, atol=0
+                )
+        finally:
+            emb.close()
+
+    run_offload("pinned")
+    if _file_backend_supported():
+        with tempfile.TemporaryDirectory() as table_dir:
+            run_offload("file", table_dir=table_dir)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,6 @@ export const config = (() => {
     modelName: "JoyAI-Echo",
     supportedHardware: ["h200", "h100"],
     hardware: [],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [],
     commandBuilder: {

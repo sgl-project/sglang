@@ -5,8 +5,6 @@ python test/registered/kernels/ops/communication/test_moe_front_ag.py   # relaun
 
 from __future__ import annotations
 
-import atexit
-import logging
 import os
 from typing import Optional
 
@@ -14,58 +12,43 @@ import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
-from sglang.kernels.ops.communication import all_reduce_residual as all_reduce
-from sglang.kernels.ops.communication import moe_front_ag
+from sglang.kernels.ops.communication import kimi_k3_comm, moe_front_ag, nvlink_comm
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 # Where test_collectives.py runs: the K3 fused collectives are SM100-only.
-register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=57, stage="base-c", runner_config="4-gpu-b200")
 register_cuda_ci(est_time=120, stage="nightly", runner_config="8-gpu-b200")
 
 N = 896 + 3584  # K3 [router | latent] rows
 H = 7168
+
+
+def _rows(t):
+    """nvlink_comm's [tokens, hidden] view: K3 rows where they divide, else 16-byte rows."""
+    if t is None:
+        return None
+    return t.view(-1, 3584) if t.numel() % 3584 == 0 else t.view(-1, 8)
+
+
+def _push_res(comm, x, residual):
+    """In place: ``x = allreduce(x) [+ residual]``, 1-shot push (K3's small-message path)."""
+    nvlink_comm.all_reduce_push(comm.obj, _rows(x), _rows(x), _rows(residual))
+
+
 MB = 1024 * 1024
 TOKENS = [18, 96, 256]
 
 
 @cache_once
-def _init_world():
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return coord.cpu_group
-
-
-@cache_once
-def _init_nccl_group():
-    _init_world()
-    local_rank = int(os.environ["LOCAL_RANK"])
-    group = dist.new_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
-    assert isinstance(group, dist.ProcessGroup)
-    return group
-
-
-@cache_once
 def _build_comm() -> Optional[CustomAllReduceV2]:
-    cpu_group = _init_world()
+    cpu_group = init_world_group_once().cpu_group
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     # 4 MB slots: the largest block here is TP2 at 256 tokens (2.3 MB)
     comm = CustomAllReduceV2(
@@ -73,7 +56,7 @@ def _build_comm() -> Optional[CustomAllReduceV2]:
     )
     if comm.disabled or not comm.has_multicast:
         return None
-    all_reduce.register_comm(lambda: comm.obj, world_size=comm.world_size)
+    kimi_k3_comm.register_comm(lambda: comm.obj, world_size=comm.world_size)
     register_comm_cleanup(comm)
     return comm
 
@@ -101,7 +84,7 @@ def _block(num_tokens: int, n_local: int, seed: int) -> torch.Tensor:
 def _nccl_ref(block: torch.Tensor) -> torch.Tensor:
     world = dist.get_world_size()
     parts = [torch.empty_like(block) for _ in range(world)]
-    dist.all_gather(parts, block, group=_init_nccl_group())
+    dist.all_gather(parts, block, group=init_nccl_group_once())
     return torch.cat(parts, dim=1)
 
 
@@ -144,8 +127,8 @@ def test_moe_front_all_gather_stress_with_push_all_reduce():
         x = torch.randint(0, 16, (8 * H,), generator=g).to(torch.bfloat16)
         x = x.to(_device())
         ref_x = x.clone()
-        dist.all_reduce(ref_x, group=_init_nccl_group())
-        all_reduce.all_reduce_push_res(world, x, None)
+        dist.all_reduce(ref_x, group=init_nccl_group_once())
+        _push_res(comm, x, None)
         _assert_gathered(out, _nccl_ref(block))
         torch.testing.assert_close(x, ref_x, atol=0, rtol=0)
 
@@ -154,7 +137,7 @@ def test_moe_front_all_gather_stress_with_push_all_reduce():
 def test_moe_front_all_gather_graph_capture():
     comm = _init_comm()
     world = comm.world_size
-    cpu_group = _init_world()
+    cpu_group = init_world_group_once().cpu_group
     n_local = N // world
     num_tokens = 24
     block = torch.zeros(num_tokens, n_local, dtype=torch.float32, device=_device())

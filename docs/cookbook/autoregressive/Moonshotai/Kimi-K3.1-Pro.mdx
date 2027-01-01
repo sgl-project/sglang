@@ -2,7 +2,11 @@
 title: Kimi-K3.1-Pro
 description: "Deploy Moonshot AI's Kimi K3.1 Pro with SGLang: 2.8T parameters (104B active) and a 1M context, on NVIDIA Vera Rubin, Blackwell and Hopper, AMD Instinct, PPU, Ascend NPUs and Google TPU."
 tag: NEW
+modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -75,11 +79,11 @@ import { KimiK31MambaRatioCalculator } from "/src/snippets/_kimi_k31_mamba_ratio
 Each command carries a badge:
 
 - **Verified**: that exact hardware and command were tested.
-- **Final Verification In Progress**: the recipe runs and is queued for measurement on the final weights.
+- **Verifying**: the recipe runs and is queued for measurement on the final weights.
 - **Not Verified** (Playground only): the Playground command does not match a Verified cell.
 
 <Note>
-  The B300 `Decode` Balanced cell is **Verified** with DFLASH (1P1D round below, AIME26 ×8 = 1.000), and the B300 `Decode` High-Throughput cell without speculation. The other cells are still in verification. No cell has a cookbook-format speed sweep yet, so the benchmark card shows *pending*.
+  The B300 `Decode` Balanced cell is **Verified** with DFLASH (1P1D round below, AIME26 ×8 = 1.000), and the B300 `Decode` High-Throughput cell without speculation. The Ascend A3 cell is **Verified** as well. The other cells are still in verification. No cell has a cookbook-format speed sweep yet, so the benchmark card shows *pending*.
 
   The MI350X / MI355X cells are **Verified** with DFLASH; [AMD MI350X / MI355X](#amd-tips) says which to pick for your agent count.
 </Note>
@@ -185,10 +189,11 @@ Kimi K3.1 Pro always thinks; set the depth with the top-level `reasoning_effort`
 ### Tuning notes
 
 - **Memory.** The KDA state pool (FP32, ~52 MB per request per rank at TP8) sets the concurrency ceiling; the MLA + indexer KV (~18.9 KB per token) fills the rest. TP and PCP replicate the MLA KV; DCP is the only axis that shards it.
-- **DFLASH.** Decode needs `--enable-linear-replayssm-spec` (the cells carry it) and an explicit `--max-running-requests`. On NVIDIA, the DFLASH commands set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` to turn on the draft KV ring, which adds ~15% target KV; without it the ring is off.
+- **DFLASH.** Decode needs `--enable-linear-replayssm-spec` (the cells carry it) and an explicit `--max-running-requests`. On NVIDIA, the draft KV ring is on by default and adds ~15% target KV; the DFLASH commands set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1` so a launch that cannot serve the ring fails instead of falling back. Set it to `0` to turn the ring off.
 - **MegaMoE.** Non-prefill roles must set `--max-running-requests`; do not add `--enable-symm-mem` (it deadlocks).
 - **PP prefill.** Keep `SGLANG_PP_LAYER_PARTITION=24,24,24,21` and `CUDA_MODULE_LOADING=EAGER` (both in the High-Throughput prefill cell).
 - **HiCache.** Use `--hicache-io-backend direct --hicache-mem-layout page_first_direct` with `--mamba-max-states-per-path 1` (the HiCache overlay adds them).
+- **Tokenizer.** For long or multi-turn agentic prompts, add `--tokenizer-backend fastokens`. The Kimi tokenizer encodes every prompt in Python on the API server, so this CPU time grows with the prompt and adds to time to first token. [fastokens](https://github.com/crusoecloud/fastokens) encodes it in Rust and returns the same token ids. `lmsysorg/sglang:dev-kimi-k31-pro` includes it. The MI350X / MI355X image does not, so run `pip install "fastokens>=0.3.5"` in it first. From source, install it with `pip install -e "python[fastokens]"`. Without the package, the launch fails with an `ImportError`. With Dynamo in front of SGLang workers (`dynamo.frontend --dyn-chat-processor sglang`, as in [Agentic Long-Context Deployment](#agentic-long-context-deployment)), the frontend encodes the prompt, so set `DYN_TOKENIZER=fastokens` (or pass `--tokenizer fastokens`) on `dynamo.frontend`. Dynamo's tokenizer prefix cache (`DYN_TOKENIZER_CACHE`) only serves Dynamo's own chat processor, so it does not help on this path.
 
 <a id="amd-tips" />
 
@@ -290,7 +295,7 @@ Pending update...
 ### 3.3 PD Disaggregation
 
 - **Transfer**: Mooncake (DCP rejects other backends on either role). Prefill listens on `30000`, decode on `30100`.
-- **When using DFLASH, run it on both roles**: with the draft KV ring on, the prefill writes the ring that decode reads, so set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING` the same on both.
+- **When using DFLASH, run it on both roles**: with the draft KV ring on, the prefill writes the ring that decode reads, so both roles must resolve it the same way: set `SGLANG_ENABLE_DFLASH_DRAFT_KV_RING` the same on both.
 - **Restart the prefill role whenever the decode role restarts**: prefill keeps the old decode's Mooncake mapping.
 - **Not on the A3 Series**: its recipe is Unified only, so there are no NPU prefill / decode roles here.
 
