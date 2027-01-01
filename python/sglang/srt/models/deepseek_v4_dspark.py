@@ -31,9 +31,9 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
+from sglang.srt.layers.attention.hip_flash_mla import hip_attention_needs_head_pad
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
-    lm_head_vp_spans_replicas,
 )
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -61,7 +61,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
-from sglang.srt.models.deepseek_common.utils import _is_cuda
+from sglang.srt.models.deepseek_common.utils import _is_cuda, _is_hip
 from sglang.srt.models.deepseek_v4 import (
     DEEPSEEK_V4_STACKED_PARAMS_MAPPING,
     DeepseekV4CudaDecoderLayer,
@@ -245,7 +245,9 @@ class DSparkAttention(MqaAttentionBase):
             and hidden_states.shape[0] <= self._multi_stream_bs_limit
         )
 
-        local_q_heads = getattr(attn_backend, "supports_unpadded_dsv41_q", False)
+        local_q_heads = getattr(attn_backend, "supports_unpadded_dsv41_q", False) or (
+            _is_hip and not hip_attention_needs_head_pad()
+        )
         q_padded: Optional[torch.Tensor] = None
         q_out: Optional[torch.Tensor] = None
         if (
@@ -471,12 +473,21 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         # draft step adds the bias, keeps the logits and selects in one pass.
         if per_partition == self.vocab_size:
             return
-        vocab_gather = make_vocab_gather(
-            shard_group,
-            local_width=per_partition,
-            prefer_nvlink=self._is_dsv41
-            and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
-        )
+        prefer_nvlink = self._is_dsv41 and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get()
+        if prefer_nvlink and shard_group is lm_head_vp_group():
+            from sglang.srt.distributed.device_communicators.vocab_exchange import (
+                vocab_gather_for,
+            )
+
+            vocab_gather = vocab_gather_for(
+                shard_group, local_width=per_partition, dtype=torch.float32
+            )
+        else:
+            vocab_gather = make_vocab_gather(
+                shard_group,
+                local_width=per_partition,
+                prefer_nvlink=prefer_nvlink,
+            )
         if shard_group.rank == 0:
             cls_name = type(vocab_gather).__name__
             logger.info("DSpark markov_w2 vocab gather: %s", cls_name)
@@ -807,6 +818,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
 
         if self.uses_own_vocab_modules:
+            vp_group = lm_head_vp_group()
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -817,7 +829,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 config.vocab_size,
                 config.hidden_size,
                 prefix=add_prefix("lm_head", prefix),
-                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+                use_attn_tp_group=vp_group is None and get_parallel().enable_dp_lm_head,
+                tp_group=vp_group,
             )
         else:
             self.embed_tokens: Optional[nn.Module] = None
@@ -835,11 +848,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         if not self.uses_own_vocab_modules:
-            if lm_head_vp_spans_replicas():
-                raise ValueError(
-                    "DSpark does not support an --lm-head-vp-size group wider than "
-                    "one attention replica."
-                )
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -1051,6 +1059,19 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
         last = self.stages[-1]
         x = last.norm(x_post_hc)
+        return self._project_base_logits(x)
+
+    def compute_vp_base_logits(self, x, group, *, slot_rows: int):
+        from sglang.srt.distributed.device_communicators.vocab_exchange import (
+            hidden_all_gather,
+        )
+
+        features = self.collapse_hc_head(x)
+        hidden = self.stages[-1].norm(features)
+        hidden = hidden_all_gather(group, hidden, slot_rows=slot_rows)
+        return self._project_base_logits(hidden), features
+
+    def _project_base_logits(self, x):
         weight = self.lm_head.weight
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())

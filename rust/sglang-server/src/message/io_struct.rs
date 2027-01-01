@@ -97,6 +97,11 @@ control_messages! {
         abort_message: (),
     }
 
+    /// Rust-only: one listener asks another for its rank's deep health. The
+    /// peer listener answers it (`CoreHandle::forward_control_req`); it never
+    /// reaches the Python scheduler, which has no such message.
+    HealthCheckReq {}
+
     /// `/server_info`'s control request: a bare `BaseReq` with no extra fields.
     GetInternalStateReq {}
 
@@ -244,7 +249,8 @@ control_messages! {
     GetHiCacheL3LayoutReq {}
 
     /// `/configure_logging`: Python's `ConfigureLoggingReq`. The scheduler
-    /// reads `log_level`; the rest is the Python frontend's own.
+    /// reads `log_level`; the rest is the frontend's own, which every DP
+    /// listener the message is relayed to applies too.
     ConfigureLoggingReq {
         log_requests: Option<bool>,
         log_requests_level: Option<i64>,
@@ -622,6 +628,19 @@ pub struct LoggingConfig {
     pub dump_requests_exclude_meta_keys: Option<Vec<String>>,
 }
 
+impl LoggingConfig {
+    /// Whether it names a setting besides `log_level`.
+    pub fn changes_request_log(&self) -> bool {
+        self.log_requests.is_some()
+            || self.log_requests_level.is_some()
+            || self.log_requests_format.is_some()
+            || self.dump_requests_folder.is_some()
+            || self.dump_requests_threshold.is_some()
+            || self.crash_dump_folder.is_some()
+            || self.dump_requests_exclude_meta_keys.is_some()
+    }
+}
+
 impl ConfigureLoggingReq {
     pub fn new(rid: String, config: LoggingConfig) -> Self {
         Self {
@@ -635,6 +654,35 @@ impl ConfigureLoggingReq {
             crash_dump_folder: config.crash_dump_folder,
             dump_requests_exclude_meta_keys: config.dump_requests_exclude_meta_keys,
         }
+    }
+
+    /// The settings another listener's relayed message carries.
+    pub fn decode(header: &[u8]) -> Result<LoggingConfig, Error> {
+        type Wire = (
+            String,         // the tag
+            String,         // rid
+            Option<String>, // http_worker_ipc
+            Option<bool>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<Vec<String>>,
+        );
+        let wire: Wire = rmp_serde::from_slice(header)
+            .map_err(|e| Error::Codec(format!("configure logging request: {e}")))?;
+        Ok(LoggingConfig {
+            log_requests: wire.3,
+            log_requests_level: wire.4,
+            log_requests_format: wire.5,
+            log_level: wire.6,
+            dump_requests_folder: wire.7,
+            dump_requests_threshold: wire.8,
+            crash_dump_folder: wire.9,
+            dump_requests_exclude_meta_keys: wire.10,
+        })
     }
 }
 
@@ -1018,6 +1066,17 @@ impl ProfileReq {
             req_type: PROFILE_REQ_STOP,
             ..Self::start(rid, ProfileOptions::default())
         }
+    }
+}
+
+impl HealthCheckReq {
+    pub fn new(rid: String) -> Self {
+        Self { rid }
+    }
+
+    /// Whether a forwarded message's tag names this message.
+    pub fn is_tag(tag: &str) -> bool {
+        tag == <Self as Tagged>::TAG
     }
 }
 

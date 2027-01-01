@@ -7,6 +7,9 @@ from typing import Any
 from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2PipelineConfig
 from sglang.multimodal_gen.configs.sample.magi2 import Magi2SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    resolve_magi2_lora_target_modules,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
     Magi2AudioVAELoader,
     Magi2PreviewDiTLoader,
@@ -16,12 +19,14 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
     Magi2TurboVAELoader,
     Magi2VideoVAELoader,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
     Magi2DecodingStage,
     Magi2DenoisingStage,
@@ -34,7 +39,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     Magi2TimestepPreparationStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 
 # The checkpoint has no model_index.json and is not a diffusers tree: each
 # component sits in its own directory, named apart from its module.
@@ -49,7 +53,7 @@ _COMPONENT_DIRS: dict[str, str] = {
 }
 
 
-class Magi2Pipeline(ComposedPipelineBase):
+class Magi2Pipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "Magi2Pipeline"
     is_video_pipeline = True
     pipeline_config_cls = Magi2PipelineConfig
@@ -95,6 +99,11 @@ class Magi2Pipeline(ComposedPipelineBase):
             ),
             "audio_vae": ["diffusers", "Magi2AudioVAE"],
         }
+
+    def _resolve_adapter_target_modules(self, nickname, target, candidate_modules):
+        return resolve_magi2_lora_target_modules(
+            self.lora_adapters[nickname], nickname, target, candidate_modules
+        )
 
     def _resolve_component_path(self, server_args, module_name, load_module_name):
         return super()._resolve_component_path(

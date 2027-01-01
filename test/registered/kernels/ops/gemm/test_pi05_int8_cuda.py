@@ -17,7 +17,7 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import PiGemmaDecoderLayer
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+from sglang.multimodal_gen.runtime.vla.pi05.int8 import (
     INT8_COMPONENTS,
     Pi05Fp8OnlineLinear,
     Pi05Int8Linear,

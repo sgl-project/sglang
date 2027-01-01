@@ -197,9 +197,7 @@ class TestInputCandidateSelector(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         processor = processor_cls(SimpleNamespace(vocab_size=vocab_size))
-        hook = processor.input_logprob_processor
-        hook.enable_logprobs_chunk = True
-        return processor, hook
+        return processor, processor.input_logprob_processor
 
     def _check_selected(self, hook, passes, selector, k, logits, first):
         """The (output, sequence) passes of one request hold, in order, what

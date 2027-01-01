@@ -1,0 +1,214 @@
+{
+  "parser": "muse",
+  "inputs": [
+    {"chunks": [" to=self <|message|>甲<|eom|>", "<|start|>assistant to=user<|message|>乙<|eot|>"]},
+    {
+      "chunks": [
+        " to=commentary<|message|>wait<|eom|>", "<|start|>assistant to=self ",
+        "<|message|>🟦<|eom|>", "<|start|>assistant to=user<|message|>yes<|eot|>"
+      ]
+    },
+    {
+      "chunks": [" to=se", "lf<|mes", "sage|>R<|e", "om|><|start|>assist", "ant to=user<|message|>blue"]
+    },
+    {"chunks": [" to=self<|message|>Reason", "ing about"]},
+    {"chunks": [" to=user<|message|>Use <|start|>assistant to=self<|message|> as text<|eot|>"]},
+    {
+      "chunks": [" to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"]
+    }
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["甲", ""], ["", "乙"], ["", ""]],
+      "unary": ["甲", "乙"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", "wait"], ["", ""], ["🟦", ""], ["", "yes"], ["", ""]],
+      "unary": ["🟦", "waityes"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["", ""], ["R", ""], ["", ""], ["", "blue"], ["", ""]],
+      "unary": ["R", "blue"]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["", ""], ["R", ""], ["", "blue"], ["", ""]],
+      "unary": ["R", "blue"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["", ""], ["R", ""], ["", ""], ["", "blue"], ["", ""]],
+      "unary": ["R", "blue"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["", ""], ["R", ""], ["", "blue"], ["", ""]],
+      "unary": ["R", "blue"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": true,
+      "steps": [["Reason", ""], ["ing about", ""], ["", ""]],
+      "unary": ["Reasoning about", ""]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["Reasoning about", ""]],
+      "unary": ["Reasoning about", ""]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": true,
+      "steps": [["Reason", ""], ["ing about", ""], ["", ""]],
+      "unary": ["Reasoning about", ""]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["Reasoning about", ""]],
+      "unary": ["Reasoning about", ""]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": true,
+      "steps": [["", "Use <|start|>assistant to=self<|message|> as text"], ["", ""]],
+      "unary": ["", "Use <|start|>assistant to=self<|message|> as text"]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": false,
+      "steps": [["", "Use <|start|>assistant to=self<|message|> as text"], ["", ""]],
+      "unary": ["", "Use <|start|>assistant to=self<|message|> as text"]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Use <|start|>assistant to=self<|message|> as text"], ["", ""]],
+      "unary": ["", "Use <|start|>assistant to=self<|message|> as text"]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Use <|start|>assistant to=self<|message|> as text"], ["", ""]],
+      "unary": ["", "Use <|start|>assistant to=self<|message|> as text"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "steps": [
+        [
+          "",
+          " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"
+        ],
+        ["", ""]
+      ],
+      "unary": ["", " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "steps": [
+        [
+          "",
+          " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"
+        ],
+        ["", ""]
+      ],
+      "unary": ["", " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "steps": [
+        [
+          "",
+          " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"
+        ],
+        ["", ""]
+      ],
+      "unary": ["", " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "steps": [
+        [
+          "",
+          " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"
+        ],
+        ["", ""]
+      ],
+      "unary": ["", " to=functions.get_weather<|message|><atem:function_calls></atem:function_calls><|eom|>"]
+    }
+  ]
+}

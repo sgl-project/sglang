@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+import time
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+from sglang.srt.utils.device import get_available_gpu_memory
 
 GRAPH_MEMORY_USAGE_KEYS = (
     "prefill",
@@ -29,20 +34,6 @@ def merge_graph_memory_usage(
     return merged
 
 
-def replace_graph_memory_usage(
-    current: Mapping[str, float] | None,
-    replacement: Mapping[str, float],
-    *,
-    phases: tuple[str, ...],
-) -> dict[str, float]:
-    """Replace one capture family while preserving measurements for the rest."""
-    updated = merge_graph_memory_usage(current)
-    for phase in phases:
-        updated[phase] = 0.0
-    updated.update(replacement)
-    return updated
-
-
 def merge_graph_time_usage(
     *usages: Mapping[str, float] | None,
 ) -> dict[str, float]:
@@ -53,14 +44,64 @@ def empty_graph_time_usage() -> dict[str, float]:
     return empty_graph_memory_usage()
 
 
-def replace_graph_time_usage(
-    current: Mapping[str, float] | None,
-    replacement: Mapping[str, float],
-    *,
-    phases: tuple[str, ...],
-) -> dict[str, float]:
-    return replace_graph_memory_usage(
-        current,
-        replacement,
-        phases=phases,
+@dataclass(frozen=True, slots=True)
+class GraphCaptureUsage:
+    phase: str
+    memory_gb: float = 0.0
+    time_s: float = 0.0
+
+
+@dataclass(slots=True)
+class GraphCaptureMeasurement:
+    before_mem_gb: float
+    usage: GraphCaptureUsage
+    after_mem_gb: float = 0.0
+
+
+@contextmanager
+def measure_graph_capture(
+    phase: str,
+    device: str,
+    gpu_id: int,
+) -> Iterator[GraphCaptureMeasurement]:
+    tic = time.perf_counter()
+    before_mem_gb = get_available_gpu_memory(device, gpu_id)
+    measurement = GraphCaptureMeasurement(
+        before_mem_gb=before_mem_gb,
+        usage=GraphCaptureUsage(phase=phase),
     )
+    yield measurement
+    after_mem_gb = get_available_gpu_memory(device, gpu_id)
+    measurement.after_mem_gb = after_mem_gb
+    measurement.usage = GraphCaptureUsage(
+        phase=phase,
+        memory_gb=before_mem_gb - after_mem_gb,
+        time_s=time.perf_counter() - tic,
+    )
+
+
+def _iter_unique_graph_usages(
+    runners: Iterable[object],
+) -> Iterator[GraphCaptureUsage]:
+    seen: set[int] = set()
+    for runner in runners:
+        if runner is None or id(runner) in seen:
+            continue
+        seen.add(id(runner))
+        usage = getattr(runner, "capture_usage", None)
+        if isinstance(usage, GraphCaptureUsage):
+            yield usage
+
+
+def summarize_graph_memory_usage(runners: Iterable[object]) -> dict[str, float]:
+    usage = empty_graph_memory_usage()
+    for entry in _iter_unique_graph_usages(runners):
+        usage[entry.phase] = usage.get(entry.phase, 0.0) + entry.memory_gb
+    return usage
+
+
+def summarize_graph_time_usage(runners: Iterable[object]) -> dict[str, float]:
+    usage = empty_graph_time_usage()
+    for entry in _iter_unique_graph_usages(runners):
+        usage[entry.phase] = usage.get(entry.phase, 0.0) + entry.time_s
+    return usage

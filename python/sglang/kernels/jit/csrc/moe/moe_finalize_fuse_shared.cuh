@@ -141,7 +141,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void finalize_kernel(const __grid_co
 #pragma unroll
     for (uint32_t k = 0; k < K; ++k) {
       const int32_t row = __shfl_sync(0xffffffffu, cur.row, k);
-      const auto src = p.gemm2_out + static_cast<uint32_t>(max(row, 0)) * p.gemm2_stride + col;
+      const auto src = p.gemm2_out + static_cast<size_t>(max(row, 0)) * p.gemm2_stride + col;
       ptx::ld_global_or_zero<kPairs>(&in[k], src, row != -1);
     }
     asm volatile("" ::: "memory");  // next-token loads go after the gathers (as measured)
@@ -270,7 +270,9 @@ struct MoeFinalizeKernel {
     };
     const auto dev = device.unwrap();
     const uint32_t grid_x = div_ceil(params.num_chunks, kBlockSize);
-    if (uint64_t{grid_x} * num_tokens <= resident_ctas<false>(dev.device_id)) {
+    const bool use_non_persistent = uint64_t{grid_x} * num_tokens <= resident_ctas<false>(dev.device_id) ||
+                                    (num_tokens >= 4096 && num_tokens <= kMaxGridY);
+    if (use_non_persistent) {
       LaunchKernel(dim3{grid_x, num_tokens}, kBlockSize, dev)  //
           .config({.use_pdl = kUsePDL})(kernel<false>, params);
     } else {
