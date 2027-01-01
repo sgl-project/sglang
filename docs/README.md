@@ -143,6 +143,8 @@ From the repository root, run `node docs/scripts/gen_cookbook_model_index.mjs` t
 both the recipe's tag row and `docs/src/snippets/cookbook/model-index.jsx` from the same
 frontmatter. The script defines the vocabulary and exits 1 when it rewrites files.
 Commit the generated changes and use `--check` to verify them without writing.
+`docs/scripts/cookbook_recency.json` dates each page for the Recently Updated provider order.
+Run the script with `--refresh-recency` in a full clone to update it. A page without a date sorts first.
 
 > Diffusion / omni / specbundle pages follow their own category structure — don't force the
 > autoregressive config-driven template on them.

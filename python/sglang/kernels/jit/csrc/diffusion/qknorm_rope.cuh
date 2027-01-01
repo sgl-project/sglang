@@ -808,7 +808,12 @@ fused_qknorm_rope_half_warp(const QKNormRopeParamsT<false, kOutOfPlace, kCopyV> 
 
   PDLWaitPrimary<kUsePDL>();
 
-  bool token_major = num_qk_heads % 2 == 0;
+#if __CUDA_ARCH__ == 1000
+  constexpr bool kChunkHeads = true;
+#else
+  constexpr bool kChunkHeads = false;
+#endif
+  bool token_major = num_qk_heads % 2 == 0 && (kChunkHeads || num_tokens >= num_workers);
   if constexpr (kCopyV) {
     token_major = token_major && (params.num_v_heads % 2 == 0);
   }
@@ -819,10 +824,10 @@ fused_qknorm_rope_half_warp(const QKNormRopeParamsT<false, kOutOfPlace, kCopyV> 
     const uint32_t row_half = lane_id / kRowLanes;
     const uint32_t num_head_pairs = num_qk_heads / 2;
     const uint32_t max_chunks = num_head_pairs >= 4u ? num_head_pairs / 4u : 1u;
-    const uint32_t target_chunks = div_ceil(num_workers * 8u, num_tokens);
+    const uint32_t target_chunks = kChunkHeads ? div_ceil(num_workers * 8u, num_tokens) : 1u;
     const uint32_t want_chunks = target_chunks < max_chunks ? (target_chunks > 1u ? target_chunks : 1u) : max_chunks;
     const uint32_t pairs_per_chunk = div_ceil(num_head_pairs, want_chunks);
-    const uint32_t chunks_per_token = div_ceil(num_head_pairs, pairs_per_chunk);
+    const uint32_t chunks_per_token = kChunkHeads ? div_ceil(num_head_pairs, pairs_per_chunk) : 1u;
     const uint32_t total_chunks = num_tokens * chunks_per_token;
     const auto q_weight_vec = load_as<Storage>(q_weight_ptr, row_lane);
     const auto k_weight_vec = load_as<Storage>(k_weight_ptr, row_lane);

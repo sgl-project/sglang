@@ -2,7 +2,6 @@
 """Single-model Clover draft / causal verify on the synchronous V2 schema."""
 
 import logging
-import time
 
 import torch
 
@@ -13,6 +12,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import measure_graph_capture
 from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.clover_draft import (
@@ -33,7 +33,6 @@ from sglang.srt.speculative.clover_utils import (
     clover_correct_drafts,
 )
 from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-from sglang.srt.utils import get_available_gpu_memory
 from sglang.srt.utils.async_probe import sanitize_nan_logits
 
 logger = logging.getLogger(__name__)
@@ -55,7 +54,6 @@ class CloverWorker(BaseSpecWorker):
     def __init__(self, server_args, gpu_id, nccl_port, target_worker):
         super().__init__()
         self._target_worker = target_worker
-        self._draft_worker = None
         self.model_runner = target_worker.model_runner
         self.device = target_worker.device
         self.gpu_id = gpu_id
@@ -92,26 +90,18 @@ class CloverWorker(BaseSpecWorker):
         self.draft_backend = CloverPreviewBackend(self.model_runner, self.block_size)
 
     def init_cuda_graphs(self):
+        self.draft_graph = None
         if self.model_runner.decode_cuda_graph_runner is not None:
             from sglang.srt.model_executor.cuda_graph_config import Backend
 
             if get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED:
-                started = time.perf_counter()
-                before_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id, empty_cache=False
-                )
-                self.draft_graph = CloverDraftCudaGraphRunner(
-                    self.model_runner, attn_backend=self.draft_backend
-                )
-                after_mem = get_available_gpu_memory(
-                    self.device, self.gpu_id, empty_cache=False
-                )
-                self._additional_graph_memory_usage["draft_decode"] = (
-                    before_mem - after_mem
-                )
-                self._additional_graph_time_usage["draft_decode"] = (
-                    time.perf_counter() - started
-                )
+                with measure_graph_capture(
+                    "draft_decode", self.device, self.gpu_id
+                ) as capture:
+                    self.draft_graph = CloverDraftCudaGraphRunner(
+                        self.model_runner, attn_backend=self.draft_backend
+                    )
+                self.draft_graph.capture_usage = capture.usage
                 logger.info(
                     "CLOVER draft CUDA graphs ready: %s", self.draft_graph.capture_bs
                 )
@@ -362,6 +352,7 @@ class CloverWorker(BaseSpecWorker):
                 [0] * bs,
                 [None] * bs,
                 prefix + num_correct_drafts,
+                forward_batch=verify_fb,
             ).to(torch.int64)
             self._sync(bonus_tokens)
             accept_lens = num_correct_drafts + 1

@@ -333,6 +333,7 @@ def pad_minimax_h3_prompt_kwargs(
                 out[key] = buf
 
     out.pop("local_embedding_layout", None)
+    out.pop("local_logits_layout", None)
     # Contiguous AdaLN run boundaries depend on prompt length and are only used
     # outside captured graphs.
     out.pop("block_combined_runs", None)
