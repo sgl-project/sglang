@@ -278,9 +278,9 @@ def auto_size_hicache(
         )
         * fraction
     )
-    available_for_scalable = (
-        (budget - mamba_budget) * (1 - _ALLOCATION_SLACK_FRACTION) - fixed_bytes
-    )
+    available_for_scalable = (budget - mamba_budget) * (
+        1 - _ALLOCATION_SLACK_FRACTION
+    ) - fixed_bytes
     # A PP stage with only a fixed Mamba pool must not limit the others.
     ratio = (
         min(requested, available_for_scalable / scalable_bytes)
