@@ -195,7 +195,7 @@ SGLANG_ROCM_MHA_V4=1 \
 sglang serve --model-path sand-ai/MAGI-2 \
   --num-gpus 16 --ulysses-degree 8 --ring-degree 2 \
   --nnodes 2 --node-rank "$NODE_RANK" --dist-init-addr "$HEAD_IP:20000" \
-  --encoder-parallel fold --warmup-mode off \
+  --encoder-parallel fold --attention-backend aiter --warmup-mode off \
   --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
   --host 0.0.0.0
 ```

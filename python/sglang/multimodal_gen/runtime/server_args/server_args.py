@@ -1387,11 +1387,7 @@ class ServerArgs(DisaggServerArgsMixin):
                     f"{self.attention_backend!r}"
                 )
             if self.attention_backend is None:
-                self.attention_backend = (
-                    AttentionBackendEnum.AITER.name.lower()
-                    if current_platform.is_rocm() and not current_platform.is_gfx1151()
-                    else RING_CAPABLE_ATTENTION_BACKENDS[0]
-                )
+                self.attention_backend = RING_CAPABLE_ATTENTION_BACKENDS[0]
                 logger.info(
                     "Ring Attention requires a ring-capable backend; "
                     "attention_backend has been automatically set to %s",

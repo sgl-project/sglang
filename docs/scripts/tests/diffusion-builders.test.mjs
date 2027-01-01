@@ -998,7 +998,7 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
   assert.ok(!b300Nvfp4.env.includes("SGLANG_MAGI2_SM103_EP_OVERLAP=1"));
   assert.ok(!b300Nvfp4.flags.some((f) => f.startsWith("--attention-backend")));
 
-  // ROCm omits default --attention-backend aiter; Ascend keeps non-default ascend_sparse_attn.
+  // Non-Ring ROCm omits default --attention-backend aiter; Ascend keeps non-default ascend_sparse_attn.
   const mi355xDense = resolve(magi, { hw: "mi355x", gpus_per_node: 8, checkpoint: "official", profile: "dense" });
   assert.equal(mi355xDense.builder.errors.length, 0);
   assert.ok(mi355xDense.flags.includes("--model-path sand-ai/MAGI-2"));
@@ -1074,6 +1074,7 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.deepEqual(mi355xU4R2.builder.errors, []);
   assert.equal(mi355xU4R2.nnodes, 1);
   assert.ok(mi355xU4R2.flags.includes("--ring-degree 2"));
+  assert.ok(mi355xU4R2.flags.includes("--attention-backend aiter"));
   assert.ok(mi355xU4R2.flags.includes("--dit-layerwise-resident-layers 30"));
   assert.equal(mi355xU4R2.builder.verification.serve, "offline");
   assert.equal(mi355xU4R2.builder.verification.request, "offline");
@@ -1094,6 +1095,7 @@ test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime con
   assert.ok(mi355x16.flags.includes("--ulysses-degree 8"));
   assert.ok(mi355x16.flags.includes("--ring-degree 2"));
   assert.ok(mi355x16.flags.includes("--encoder-parallel fold"));
+  assert.ok(mi355x16.flags.includes("--attention-backend aiter"));
   assert.ok(mi355x16.env.includes("SGLANG_ROCM_MHA_V4=1"));
   assert.equal(mi355x16.builder.verification.serve, "verified");
   assert.equal(mi355x16.builder.verification.request, "verified");

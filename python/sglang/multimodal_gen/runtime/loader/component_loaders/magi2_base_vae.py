@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
     resolve_magi2_base_audio_stats_path,
     resolve_magi2_base_ear_vae_file,
+    resolve_magi2_base_override_path,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
     _Magi2WeightsLoader,
@@ -402,7 +403,24 @@ class _BaseVAELoader(_Magi2WeightsLoader):
         device = self.target_device(
             server_args.should_start_component_on_cpu(component_name)
         )
-        path = Path(component_model_path)
+        weight_override = self.resolve_component_weight_override(
+            server_args, component_name
+        )
+        if weight_override is not None:
+            resolved_override = (
+                component_model_path
+                if Path(component_model_path).is_file()
+                else resolve_magi2_base_override_path(
+                    weight_override, module_name=component_name
+                )
+            )
+            path = Path(resolved_override)
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"MAGI-2 {component_name} weight override not found: {path}"
+                )
+        else:
+            path = Path(component_model_path)
         bcast_info = self._resolve_world_broadcast(device)
         if bcast_info is not None:
             model = self._load_via_world_broadcast(
@@ -436,6 +454,9 @@ class Magi2BaseWanLoader(_BaseVAELoader):
     rank_zero_only = False
     supports_world_broadcast = True
     dtype = torch.float32
+
+    def resolve_component_weight_override(self, server_args, component_name):
+        return server_args.component_weights_paths.get(component_name)
 
     @staticmethod
     def _extract_broadcast_meta(model: nn.Module) -> tuple[int, int]:
@@ -511,6 +532,9 @@ class Magi2EarLoader(_BaseVAELoader):
     supports_world_broadcast = True
     dtype = torch.float32
 
+    def resolve_component_weight_override(self, server_args, component_name):
+        return server_args.component_weights_paths.get(component_name)
+
     @staticmethod
     def _extract_broadcast_meta(model: nn.Module) -> tuple[int, int]:
         del model
@@ -533,15 +557,13 @@ class Magi2EarLoader(_BaseVAELoader):
         return self.load_vae(path, server_args=server_args)
 
     @staticmethod
-    def load_vae(path, *, server_args=None, model_path=None):
+    def load_vae(path, *, server_args=None):
         weights = torch.load(
             resolve_magi2_base_ear_vae_file(path),
             map_location="cpu",
             weights_only=True,
         )
-        stats_path = resolve_magi2_base_audio_stats_path(
-            path, server_args=server_args, model_path=model_path
-        )
+        stats_path = resolve_magi2_base_audio_stats_path(path, server_args=server_args)
         stats = load_file(stats_path)
         with torch.device("meta"):
             model = Magi2EarVAE()

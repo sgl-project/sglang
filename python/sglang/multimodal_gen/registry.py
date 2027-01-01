@@ -66,6 +66,9 @@ from sglang.multimodal_gen.configs.task_type import (
     infer_task_type_from_diffusers_class_name,
 )
 from sglang.multimodal_gen.runtime import pipelines
+from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
+    is_magi2_base_model,
+)
 from sglang.multimodal_gen.runtime.loader.weights.hub import (
     load_dict,
     maybe_download_model_index,
@@ -884,20 +887,11 @@ def get_model_info(
 _discover_and_register_configs()
 
 
-def _is_magi2_base_model(model_path: str) -> bool:
-    """Detect local MAGI-2 Base checkpoints regardless of directory name."""
-    from sglang.multimodal_gen.runtime.loader.checkpoints.magi2_base import (
-        is_magi2_base_model,
-    )
-
-    return is_magi2_base_model(model_path)
-
-
 def get_non_diffusers_pipeline_name(
     model_path: str, *, require_quantized_support: bool = False
 ) -> Optional[str]:
     """Get the pipeline name for a known non-diffusers model."""
-    if _is_magi2_base_model(model_path):
+    if is_magi2_base_model(model_path):
         return "Magi2BasePipeline"
     # A model alias alone does not establish support for quantized weights.
     if require_quantized_support:

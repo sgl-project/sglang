@@ -3620,10 +3620,6 @@ def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(tmp_path):
             current_platform, "get_device_name", return_value="NVIDIA H100 80GB HBM3"
         ),
         patch.object(current_platform, "device_shares_host_memory", return_value=False),
-        patch(
-            "sglang.multimodal_gen.runtime.server_args.auto_tune._device_capacity_gb",
-            return_value=80.0,
-        ),
     ):
         for repo_id in (
             "sand-ai/MAGI-2",
@@ -3633,37 +3629,6 @@ def test_magi2_base_registry_detection_for_hf_repos_and_local_layouts(tmp_path):
             args = prepare_server_args(["--model-path", repo_id])
             assert isinstance(args.pipeline_config, Magi2BasePipelineConfig)
             assert args.model_path == repo_id
-
-    # ROCm Ring > 1 without --attention-backend must default to aiter rather than fa.
-    with (
-        mock_cuda_platform(memory_gb=288),
-        patch.object(current_platform, "is_rocm", return_value=True),
-        patch.object(current_platform, "is_cuda", return_value=False),
-        patch.object(current_platform, "is_npu", return_value=False),
-        patch.object(current_platform, "is_gfx1151", return_value=False),
-        patch.object(current_platform, "device_shares_host_memory", return_value=False),
-        patch(
-            "sglang.multimodal_gen.runtime.server_args.auto_tune._device_capacity_gb",
-            return_value=288.0,
-        ),
-    ):
-        rocm_ring = prepare_server_args(
-            [
-                "--model-path",
-                "sand-ai/MAGI-2",
-                "--num-gpus",
-                "16",
-                "--nnodes",
-                "2",
-                "--dist-init-addr",
-                "127.0.0.1:20000",
-                "--ulysses-degree",
-                "8",
-                "--ring-degree",
-                "2",
-            ]
-        )
-    assert rocm_ring.attention_backend == "aiter"
 
 
 def test_magi2_base_root_download_and_component_resolution_priority(
@@ -3686,10 +3651,13 @@ def test_magi2_base_root_download_and_component_resolution_priority(
                 "block.layers.2.mlp.moe_mlp.experts.w13_q",
             )
         elif repo_id in ("sand-ai/MAGI-2", "mesmertech/MAGI-2-NVFP4"):
-            if allow_patterns == ["audio_latent_stats.safetensors"]:
-                (snap / "audio_latent_stats.safetensors").write_bytes(b"")
-            else:
-                _write_magi2_index(snap, "block.layers.2.mlp.moe_mlp.W_gate_up")
+            _write_magi2_index(snap, "block.layers.2.mlp.moe_mlp.W_gate_up")
+        elif repo_id == "Qwen/Qwen3.5-27B":
+            _write_magi2_index(snap, "language_model.layers.0.mlp.gate_proj.weight")
+            (snap / "config.json").write_text("{}", encoding="utf-8")
+        elif repo_id == "sand-ai/MAGI-2-TurboVAED":
+            (snap / "config.json").write_text("{}", encoding="utf-8")
+            (snap / "model.safetensors").write_bytes(b"")
         elif repo_id == "custom-org/interrupted-magi2":
             if allow_patterns == ["model-missing.safetensors"]:
                 (snap / "model-missing.safetensors").write_bytes(b"")
@@ -3710,11 +3678,6 @@ def test_magi2_base_root_download_and_component_resolution_priority(
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
         lambda *_a, **_kw: None,
-    )
-    monkeypatch.setattr(
-        hub_utils,
-        "prepare_diffusers_component_path_for_loading",
-        lambda path: path if os.path.exists(path) else fake_download(path),
     )
 
     # Local existing path never hits the network.
@@ -3761,24 +3724,17 @@ def test_magi2_base_root_download_and_component_resolution_priority(
     # Priority 2: local assembled subdirs win over companion HF downloads (zero network).
     calls.clear()
     base_args = prepare_server_args(["--model-path", str(local_root)])
-    assert ckpt.resolve_magi2_base_component_path(
-        str(local_root), base_args, "transformer"
-    ) == str(local_root / "base")
-    assert ckpt.resolve_magi2_base_component_path(
-        str(local_root), base_args, "text_encoder"
-    ) == str(local_root / "text_encoder")
-    assert ckpt.resolve_magi2_base_component_path(
-        str(local_root), base_args, "tokenizer"
-    ) == str(local_root / "text_encoder")
-    assert ckpt.resolve_magi2_base_component_path(
-        str(local_root), base_args, "vae"
-    ) == str(local_root / "vae")
-    assert ckpt.resolve_magi2_base_component_path(
-        str(local_root), base_args, "turbo_vae"
-    ) == str(local_root / "turbo_vae")
-    assert ckpt.resolve_magi2_base_component_path(
-        str(local_root), base_args, "audio_vae"
-    ) == str(local_root / "ear_vae")
+    for module_name, expected in (
+        ("transformer", local_root / "base"),
+        ("text_encoder", local_root / "text_encoder"),
+        ("tokenizer", local_root / "text_encoder"),
+        ("vae", local_root / "vae"),
+        ("turbo_vae", local_root / "turbo_vae"),
+        ("audio_vae", local_root / "ear_vae"),
+    ):
+        assert ckpt.resolve_magi2_base_component_path(
+            str(local_root), base_args, module_name
+        ) == str(expected)
     assert calls == []
 
     # Priority 3: HF snapshot without companion subdirs downloads narrow official companion repos.
@@ -3792,14 +3748,19 @@ def test_magi2_base_root_download_and_component_resolution_priority(
     assert ckpt.resolve_magi2_base_component_path(
         int4_snap, int4_args, "text_encoder"
     ).endswith("Qwen--Qwen3.5-27B")
-    assert calls[-1][:2] == ("Qwen/Qwen3.5-27B", None)
+    assert calls[-1][0] == "Qwen/Qwen3.5-27B"
+    assert "model.safetensors.index.json" in calls[-1][1]
+    assert "config.json" in calls[-1][1]
     assert ckpt.resolve_magi2_base_component_path(
         int4_snap, int4_args, "tokenizer"
     ).endswith("Qwen--Qwen3.5-27B")
     assert ckpt.resolve_magi2_base_component_path(
         int4_snap, int4_args, "turbo_vae"
     ).endswith("sand-ai--MAGI-2-TurboVAED")
-    assert calls[-1][:2] == ("sand-ai/MAGI-2-TurboVAED", None)
+    assert calls[-1][:2] == (
+        "sand-ai/MAGI-2-TurboVAED",
+        ["config.json", "model.safetensors"],
+    )
     assert ckpt.resolve_magi2_base_component_path(int4_snap, int4_args, "vae").endswith(
         "Wan-AI--Wan2.2-TI2V-5B"
     )
@@ -3809,23 +3770,18 @@ def test_magi2_base_root_download_and_component_resolution_priority(
     ).endswith("earlab--EAR_VAE")
     assert calls[-1][:2] == ("earlab/EAR_VAE", ["pretrained_weight/ear_vae_44k.pyt"])
 
-    # Priority 1: --component-paths overrides beat local subdirs; tokenizer inherits text_encoder;
-    # direct .pth files migrated into component_weights_paths still resolve cleanly.
+    # Priority 1: --component-paths overrides beat local subdirs; tokenizer inherits text_encoder.
     calls.clear()
     custom_te = tmp_path / "custom_qwen"
     custom_te.mkdir()
     custom_tok = tmp_path / "custom_tok"
     custom_tok.mkdir()
-    custom_vae_file = tmp_path / "custom_wan.pth"
-    custom_vae_file.write_bytes(b"")
     override_args = prepare_server_args(
         [
             "--model-path",
             str(local_root),
             "--component-paths.text_encoder",
             str(custom_te),
-            "--component-paths.vae",
-            str(custom_vae_file),
         ]
     )
     assert ckpt.resolve_magi2_base_component_path(
@@ -3834,9 +3790,6 @@ def test_magi2_base_root_download_and_component_resolution_priority(
     assert ckpt.resolve_magi2_base_component_path(
         str(local_root), override_args, "tokenizer"
     ) == str(custom_te)
-    assert ckpt.resolve_magi2_base_component_path(
-        str(local_root), override_args, "vae"
-    ) == str(custom_vae_file)
     assert calls == []
 
     explicit_tok_args = prepare_server_args(
@@ -3854,10 +3807,309 @@ def test_magi2_base_root_download_and_component_resolution_priority(
     ) == str(custom_tok)
 
 
+def test_magi2_base_modelslim_root_skip_and_wan_loader_overrides(tmp_path, monkeypatch):
+    """Transformer overrides skip root downloads and preserve ModelSlim roots; Wan .pth & decoder-only local paths load cleanly."""
+    from torch import nn
+
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.component_loaders import (
+        magi2_base_vae as vae_mod,
+    )
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.pipelines.magi2_base import Magi2BasePipeline
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    hub_calls: list[str] = []
+    monkeypatch.setattr(
+        hub_utils,
+        "maybe_download_model",
+        lambda repo_id, **_kw: hub_calls.append(repo_id) or str(tmp_path),
+    )
+    monkeypatch.setattr(
+        vae_mod.Magi2BaseWanLoader,
+        "target_device",
+        staticmethod(lambda _cpu: torch.device("cpu")),
+    )
+
+    # 1. Explicit --component-paths.transformer skips unused root repo download and keeps
+    # root-level ModelSlim quant_description.json intact for load_magi2_base_dit.
+    modelslim_root = tmp_path / "modelslim_export"
+    _write_magi2_index(modelslim_root / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    (modelslim_root / "quant_description.json").write_text("{}", encoding="utf-8")
+    with mock_cuda_platform(memory_gb=80):
+        tx_override_args = prepare_server_args(
+            [
+                "--model-path",
+                "RadixArk/MAGI-2-INT4",
+                "--component-paths.transformer",
+                str(modelslim_root),
+            ]
+        )
+        pipe = Magi2BasePipeline(
+            "RadixArk/MAGI-2-INT4",
+            tx_override_args,
+            loaded_modules={
+                k: nn.Identity() for k in Magi2BasePipeline.component_loaders
+            },
+        )
+        modelslim_direct_args = prepare_server_args(
+            ["--model-path", str(modelslim_root)]
+        )
+    assert pipe.model_path == "RadixArk/MAGI-2-INT4"
+    assert hub_calls == []
+    assert ckpt.resolve_magi2_base_component_path(
+        pipe.model_path, tx_override_args, "transformer"
+    ) == str(modelslim_root)
+    assert ckpt.resolve_magi2_base_component_path(
+        str(modelslim_root), modelslim_direct_args, "transformer"
+    ) == str(modelslim_root)
+    assert ckpt.resolve_magi2_base_transformer_dir(modelslim_root) == (
+        modelslim_root / "base"
+    )
+
+    # 2. Decoder-only assembled local checkpoint (no vae/) stays offline and returns _MissingWanEncoder.
+    decoder_only = tmp_path / "decoder_only_local"
+    _write_magi2_index(decoder_only / "base", "block.layers.2.mlp.moe_mlp.W_gate_up")
+    for subdir in ("text_encoder", "turbo_vae", "ear_vae"):
+        (decoder_only / subdir).mkdir()
+    with mock_cuda_platform(memory_gb=80):
+        decoder_only_args = prepare_server_args(["--model-path", str(decoder_only)])
+        resolved_missing_vae = ckpt.resolve_magi2_base_component_path(
+            str(decoder_only), decoder_only_args, "vae"
+        )
+        missing_vae, _ = vae_mod.Magi2BaseWanLoader().load(
+            resolved_missing_vae, decoder_only_args, "vae", "diffusers"
+        )
+    assert resolved_missing_vae == str(decoder_only / "vae")
+    assert hub_calls == []
+    assert isinstance(missing_vae, vae_mod._MissingWanEncoder)
+
+    # 3. Direct --component-paths.vae *.pth loads end-to-end through Magi2BaseWanLoader.load().
+    class _TinyWanEncoder(nn.Module):
+        def __init__(self, _config):
+            super().__init__()
+            self.quant_conv = nn.Linear(2, 2, bias=False)
+
+    custom_vae_file = tmp_path / "custom_wan.pth"
+    expected_weight = torch.full((2, 2), 3.0, dtype=torch.float32)
+    torch.save(
+        {"conv1.weight": expected_weight, "decoder.ignored": torch.zeros(1)},
+        custom_vae_file,
+    )
+    with (
+        mock_cuda_platform(memory_gb=80),
+        patch.object(vae_mod, "Magi2WanEncoder", _TinyWanEncoder),
+        patch.object(
+            vae_mod.Magi2BaseWanLoader, "_post_load_optimize", lambda *_: None
+        ),
+    ):
+        pth_args = prepare_server_args(
+            [
+                "--model-path",
+                str(decoder_only),
+                "--component-paths.vae",
+                str(custom_vae_file),
+            ]
+        )
+        resolved_vae_file = ckpt.resolve_magi2_base_component_path(
+            str(decoder_only), pth_args, "vae"
+        )
+        loaded_vae, _ = vae_mod.Magi2BaseWanLoader().load(
+            resolved_vae_file, pth_args, "vae", "diffusers"
+        )
+    assert resolved_vae_file == str(custom_vae_file)
+    assert hub_calls == []
+    assert isinstance(loaded_vae, _TinyWanEncoder)
+    assert torch.equal(loaded_vae.quant_conv.weight.cpu(), expected_weight)
+
+    # 4. Nonexistent explicit .pth override raises FileNotFoundError instead of _MissingWanEncoder.
+    missing_pth = tmp_path / "does_not_exist.pth"
+    with mock_cuda_platform(memory_gb=80):
+        bad_override_args = prepare_server_args(
+            [
+                "--model-path",
+                str(decoder_only),
+                "--component-paths.vae",
+                str(missing_pth),
+            ]
+        )
+        resolved_bad_vae = ckpt.resolve_magi2_base_component_path(
+            str(decoder_only), bad_override_args, "vae"
+        )
+        with pytest.raises(FileNotFoundError, match="does_not_exist.pth"):
+            vae_mod.Magi2BaseWanLoader().load(
+                resolved_bad_vae, bad_override_args, "vae", "diffusers"
+            )
+    assert hub_calls == []
+
+
+def test_magi2_base_hub_cache_completeness_and_remote_subfolder_repair(
+    tmp_path, monkeypatch
+):
+    """Real Hub cache checks must reject metadata-only companions and repair partial dense subfolders."""
+    from pathlib import Path
+
+    from huggingface_hub.utils import filter_repo_objects
+
+    from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
+    from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
+    from sglang.multimodal_gen.runtime.server_args import prepare_server_args
+
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.server_args.auto_tune.checkpoint_component_sizes",
+        lambda *_a, **_kw: None,
+    )
+
+    remote_repos: dict[str, dict[str, bytes]] = {
+        "Qwen/Qwen3.5-27B": {
+            "config.json": b"{}",
+            "tokenizer.json": b"{}",
+            "tokenizer_config.json": b"{}",
+            "preprocessor_config.json": b"{}",
+            "model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "language_model.layers.0.mlp.gate_proj.weight": "model-00001.safetensors",
+                        "language_model.layers.1.mlp.gate_proj.weight": "model-00002.safetensors",
+                    }
+                }
+            ).encode("utf-8"),
+            "model-00001.safetensors": b"q1",
+            "model-00002.safetensors": b"q2",
+        },
+        "sand-ai/MAGI-2-TurboVAED": {
+            "config.json": b"{}",
+            "model.safetensors": b"turbo",
+        },
+        "RadixArk/MAGI-2-INT4": {
+            "samples/demo.mp4": b"demo",
+            "v1/MAGI-2-int4/base/model.safetensors.index.json": json.dumps(
+                {
+                    "weight_map": {
+                        "block.layers.2.mlp.moe_mlp.experts.w13_q": "model-00001.safetensors",
+                        "block.layers.3.mlp.moe_mlp.experts.w13_q": "model-00002.safetensors",
+                    }
+                }
+            ).encode("utf-8"),
+            "v1/MAGI-2-int4/base/model-00001.safetensors": b"d1",
+            "v1/MAGI-2-int4/base/model-00002.safetensors": b"d2",
+        },
+    }
+    # Simulate an interrupted first online download omitting shard 2 for Qwen and INT4 dense.
+    drop_on_first_online = {
+        "Qwen/Qwen3.5-27B": {"model-00002.safetensors"},
+        "RadixArk/MAGI-2-INT4": {"v1/MAGI-2-int4/base/model-00002.safetensors"},
+    }
+    online_seen: set[str] = set()
+    snapshot_calls: list[tuple[str, bool, list[str] | None, str | None]] = []
+
+    def snap_root(repo_id: str) -> Path:
+        return tmp_path / "hub" / repo_id.replace("/", "--") / "snapshots" / "rev0"
+
+    # Pre-seed partial caches:
+    # 1. Qwen has only processor/config metadata (no weight index or shards).
+    qwen_snap = snap_root("Qwen/Qwen3.5-27B")
+    qwen_snap.mkdir(parents=True)
+    for meta_file in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "preprocessor_config.json",
+    ):
+        (qwen_snap / meta_file).write_bytes(b"{}")
+
+    # 2. TurboVAED has only config.json (interrupted before model.safetensors).
+    turbo_snap = snap_root("sand-ai/MAGI-2-TurboVAED")
+    turbo_snap.mkdir(parents=True)
+    (turbo_snap / "config.json").write_bytes(b"{}")
+
+    # 3. RadixArk/MAGI-2-INT4 cache has only samples/demo.mp4 (missing dense subfolder).
+    int4_snap = snap_root("RadixArk/MAGI-2-INT4")
+    (int4_snap / "samples").mkdir(parents=True)
+    (int4_snap / "samples" / "demo.mp4").write_bytes(b"demo")
+
+    def fake_snapshot_download(
+        repo_id,
+        *,
+        allow_patterns=None,
+        local_files_only=False,
+        revision=None,
+        **_kwargs,
+    ):
+        snapshot_calls.append((repo_id, local_files_only, allow_patterns, revision))
+        dest = snap_root(repo_id)
+        if local_files_only:
+            return str(dest)
+        repo_files = remote_repos[repo_id]
+        matched = list(
+            filter_repo_objects(repo_files.keys(), allow_patterns=allow_patterns)
+        )
+        skipped = (
+            drop_on_first_online.get(repo_id, set())
+            if repo_id not in online_seen
+            else set()
+        )
+        online_seen.add(repo_id)
+        for rel in matched:
+            if rel in skipped:
+                continue
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(repo_files[rel])
+        return str(dest)
+
+    monkeypatch.setattr(hub_utils, "snapshot_download", fake_snapshot_download)
+
+    args = prepare_server_args(["--model-path", "RadixArk/MAGI-2-INT4"])
+
+    # Metadata-only Qwen cache is rejected, weights downloaded, and missing shard 2 repaired.
+    qwen_dir = Path(
+        ckpt.resolve_magi2_base_component_path(str(int4_snap), args, "text_encoder")
+    )
+    assert (qwen_dir / "model.safetensors.index.json").is_file()
+    assert (qwen_dir / "model-00001.safetensors").is_file()
+    assert (qwen_dir / "model-00002.safetensors").is_file()
+    assert any(
+        repo == "Qwen/Qwen3.5-27B"
+        and not local_only
+        and pats == ["model-00002.safetensors"]
+        and rev == "rev0"
+        for repo, local_only, pats, rev in snapshot_calls
+    )
+
+    # Config-only TurboVAED cache is rejected and model.safetensors downloaded.
+    turbo_dir = Path(
+        ckpt.resolve_magi2_base_component_path(str(int4_snap), args, "turbo_vae")
+    )
+    assert (turbo_dir / "config.json").is_file()
+    assert (turbo_dir / "model.safetensors").is_file()
+    assert any(
+        repo == "sand-ai/MAGI-2-TurboVAED" and not local_only
+        for repo, local_only, _, _ in snapshot_calls
+    )
+
+    # Remote dense subfolder rejects partial RadixArk cache, fetches subfolder, and repairs shard 2.
+    dense_dir = Path(
+        ckpt.resolve_magi2_base_dense_dir("RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base")
+    )
+    assert dense_dir == int4_snap / "v1" / "MAGI-2-int4" / "base"
+    assert (dense_dir / "model.safetensors.index.json").is_file()
+    assert (dense_dir / "model-00001.safetensors").is_file()
+    assert (dense_dir / "model-00002.safetensors").is_file()
+    assert any(
+        repo == "RadixArk/MAGI-2-INT4"
+        and not local_only
+        and pats == ["v1/MAGI-2-int4/base/model-00002.safetensors"]
+        and rev == "rev0"
+        for repo, local_only, pats, rev in snapshot_calls
+    )
+
+
 def test_magi2_base_audio_stats_vae_files_and_dense_dir_resolution(
     tmp_path, monkeypatch
 ):
-    """audio_latent_stats, direct VAE weight files, and --component-paths.dense must resolve across all layouts."""
+    """audio_latent_stats, direct VAE weight files, and local dense_dir must resolve across all layouts."""
     from sglang.multimodal_gen.runtime.loader.checkpoints import magi2_base as ckpt
     from sglang.multimodal_gen.runtime.loader.weights import hub as hub_utils
     from sglang.multimodal_gen.runtime.server_args import prepare_server_args
@@ -3967,23 +4219,7 @@ def test_magi2_base_audio_stats_vae_files_and_dense_dir_resolution(
     assert fallback_stats.name == "audio_latent_stats.safetensors"
     assert downloads == [("sand-ai/MAGI-2", ["audio_latent_stats.safetensors"])]
 
-    # dense_dir resolution handles local INT4 root and remote org/repo/subfolder via hub helper.
+    # Local dense_dir resolution handles nested INT4 root directly without hitting the Hub.
     assert ckpt.resolve_magi2_base_dense_dir(str(int4_root)) == str(
         int4_root / "v1" / "MAGI-2-int4" / "base"
     )
-    remote_dense_calls: list[str] = []
-
-    def fake_prepare_component(component_path: str) -> str:
-        remote_dense_calls.append(component_path)
-        return str(int4_root / "v1" / "MAGI-2-int4" / "base")
-
-    monkeypatch.setattr(
-        hub_utils,
-        "prepare_diffusers_component_path_for_loading",
-        fake_prepare_component,
-    )
-    resolved_dense = ckpt.resolve_magi2_base_dense_dir(
-        "RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base"
-    )
-    assert resolved_dense == str(int4_root / "v1" / "MAGI-2-int4" / "base")
-    assert remote_dense_calls == ["RadixArk/MAGI-2-INT4/v1/MAGI-2-int4/base"]

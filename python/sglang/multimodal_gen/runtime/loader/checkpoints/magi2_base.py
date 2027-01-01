@@ -36,14 +36,17 @@ MAGI2_BASE_AUDIO_VAE_FILE = "pretrained_weight/ear_vae_44k.pyt"
 MAGI2_BASE_AUDIO_STATS_FILE = "audio_latent_stats.safetensors"
 
 _INDEX_FILENAME = "model.safetensors.index.json"
+_SINGLE_SAFETENSORS_FILENAME = "model.safetensors"
+_MODELSLIM_QUANT_DESC = "quant_description.json"
 _INT4_BASE_SUBPATH = Path("v1") / "MAGI-2-int4" / "base"
 
 _MAGI2_BASE_GATE_UP_RE = re.compile(
     r"block\.layers\.[0-9]+\.mlp\.moe_mlp\.(?:W_gate_up(?:\.comfy_quant)?|experts\.w13_q)"
 )
 
-# Explicit non-glob index entries keep hub cache-hit checks from accepting
-# partial snapshots (e.g. a sand-ai/MAGI-2 cache with only audio_latent_stats).
+# Explicit non-glob entries keep hub cache-hit checks from accepting partial or
+# metadata-only snapshots (e.g. a sand-ai/MAGI-2 cache with only audio_latent_stats,
+# a Qwen cache with only processor files, or an interrupted TurboVAED snapshot).
 _ROOT_ALLOW_PATTERNS: dict[str, tuple[str, ...]] = {
     MAGI2_BASE_OFFICIAL_REPO.lower(): (
         _INDEX_FILENAME,
@@ -69,6 +72,23 @@ _ROOT_ALLOW_PATTERNS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_QWEN_ALLOW_PATTERNS: tuple[str, ...] = (
+    "config.json",
+    _INDEX_FILENAME,
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "preprocessor_config.json",
+    "*.safetensors",
+    "*.json",
+    "*.txt",
+    "*.jinja",
+)
+
+_TURBO_VAE_ALLOW_PATTERNS: tuple[str, ...] = (
+    "config.json",
+    _SINGLE_SAFETENSORS_FILENAME,
+)
+
 _COMPANION_LOCAL_FOLDERS: dict[str, str] = {
     "tokenizer": "text_encoder",
     "text_encoder": "text_encoder",
@@ -77,13 +97,17 @@ _COMPANION_LOCAL_FOLDERS: dict[str, str] = {
     "audio_vae": "ear_vae",
 }
 
-_COMPANION_SOURCES: dict[str, tuple[str, tuple[str, ...] | None]] = {
-    "tokenizer": (MAGI2_BASE_TEXT_ENCODER_REPO, None),
-    "text_encoder": (MAGI2_BASE_TEXT_ENCODER_REPO, None),
-    "turbo_vae": (MAGI2_BASE_TURBO_VAE_REPO, None),
+_COMPANION_SOURCES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "tokenizer": (MAGI2_BASE_TEXT_ENCODER_REPO, _QWEN_ALLOW_PATTERNS),
+    "text_encoder": (MAGI2_BASE_TEXT_ENCODER_REPO, _QWEN_ALLOW_PATTERNS),
+    "turbo_vae": (MAGI2_BASE_TURBO_VAE_REPO, _TURBO_VAE_ALLOW_PATTERNS),
     "vae": (MAGI2_BASE_VIDEO_VAE_REPO, (MAGI2_BASE_VIDEO_VAE_FILE,)),
     "audio_vae": (MAGI2_BASE_AUDIO_VAE_REPO, (MAGI2_BASE_AUDIO_VAE_FILE,)),
 }
+
+_INDEXED_OVERRIDE_MODULES = frozenset(
+    {"transformer", "text_encoder", "tokenizer", "dense"}
+)
 
 _REMOTE_WEIGHT_FILE_SUFFIXES = (
     ".safetensors",
@@ -93,6 +117,16 @@ _REMOTE_WEIGHT_FILE_SUFFIXES = (
     ".bin",
     ".ckpt",
 )
+
+
+def _is_local_path_reference(path: str) -> bool:
+    return os.path.isabs(path) or path.startswith((".", "~"))
+
+
+def _component_override(server_args: ServerArgs, module_name: str) -> str | None:
+    return server_args.component_paths.get(
+        module_name
+    ) or server_args.component_weights_paths.get(module_name)
 
 
 def _is_magi2_base_index(index_path: Path) -> bool:
@@ -131,6 +165,10 @@ def is_magi2_base_model(model_path: str) -> bool:
     )
 
 
+def _snapshot_revision(root_path: Path, fallback_revision: str | None) -> str | None:
+    return root_path.name if root_path.parent.name == "snapshots" else fallback_revision
+
+
 def _missing_indexed_shards(root: Path, index_dir: Path) -> list[str]:
     index_path = index_dir / _INDEX_FILENAME
     if not index_path.is_file():
@@ -155,12 +193,53 @@ def _missing_indexed_shards(root: Path, index_dir: Path) -> list[str]:
     return missing
 
 
+def _repair_indexed_snapshot(
+    repo_id: str,
+    root_path: Path,
+    *,
+    revision: str | None = None,
+    subdir: str | None = None,
+) -> Path:
+    search_root = root_path / subdir if subdir is not None else root_path
+    index_dir = resolve_magi2_base_transformer_dir(search_root)
+    if index_dir is None:
+        if (search_root / _SINGLE_SAFETENSORS_FILENAME).is_file():
+            return root_path
+        prefix = f"{subdir}/" if subdir is not None else ""
+        # Metadata-only cache hit (no weight index or single safetensors file):
+        # require the literal index entry so local_files_only misses and fetches weights.
+        root_path = Path(
+            hub_utils.maybe_download_model(
+                repo_id,
+                revision=revision,
+                allow_patterns=[
+                    f"{prefix}{_INDEX_FILENAME}",
+                    f"{prefix}*",
+                    f"{prefix}**",
+                ],
+            )
+        )
+        search_root = root_path / subdir if subdir is not None else root_path
+        index_dir = resolve_magi2_base_transformer_dir(search_root)
+        if index_dir is None:
+            return root_path
+    missing = _missing_indexed_shards(root_path, index_dir)
+    if missing:
+        hub_utils.maybe_download_model(
+            repo_id,
+            revision=_snapshot_revision(root_path, revision),
+            allow_patterns=missing,
+        )
+    return root_path
+
+
 def _download_repo_serialized(
     repo_id: str,
     *,
     allow_patterns: list[str] | None = None,
     revision: str | None = None,
     verify_indexed_dir: bool = False,
+    subdir: str | None = None,
 ) -> str:
     # Distinct lock key avoids nesting the FileLock used inside maybe_download_model
     # while preventing peer ranks from observing an in-progress HF cache snapshot.
@@ -171,29 +250,15 @@ def _download_repo_serialized(
             allow_patterns=allow_patterns,
         )
         if verify_indexed_dir:
-            root_path = Path(local_root)
-            index_dir = resolve_magi2_base_transformer_dir(root_path)
-            if index_dir is not None:
-                missing = _missing_indexed_shards(root_path, index_dir)
-                if missing:
-                    effective_revision = (
-                        root_path.name
-                        if root_path.parent.name == "snapshots"
-                        else revision
-                    )
-                    hub_utils.maybe_download_model(
-                        repo_id,
-                        revision=effective_revision,
-                        allow_patterns=missing,
-                    )
+            local_root = str(
+                _repair_indexed_snapshot(
+                    repo_id,
+                    Path(local_root),
+                    revision=revision,
+                    subdir=subdir,
+                )
+            )
         return local_root
-
-
-def _prepare_component_serialized(component_path: str) -> str:
-    if os.path.exists(component_path):
-        return hub_utils.prepare_diffusers_component_path_for_loading(component_path)
-    with get_lock(f"magi2-base:{component_path}").acquire(poll_interval=2):
-        return hub_utils.prepare_diffusers_component_path_for_loading(component_path)
 
 
 def download_magi2_base_root(
@@ -211,35 +276,101 @@ def download_magi2_base_root(
     )
 
 
-def _resolve_override_path(override: str, *, module_name: str) -> str:
-    if os.path.exists(override):
-        resolved = hub_utils.prepare_diffusers_component_path_for_loading(override)
-    elif module_name == "transformer" and override.lower() in _ROOT_ALLOW_PATTERNS:
-        resolved = download_magi2_base_root(override)
-    elif (
-        module_name in ("vae", "audio_vae")
-        and override.lower() == _COMPANION_SOURCES[module_name][0].lower()
-    ):
-        repo_id, patterns = _COMPANION_SOURCES[module_name]
-        resolved = _download_repo_serialized(
+def _resolve_indexed_checkpoint_path(
+    source: str,
+    *,
+    revision: str | None = None,
+) -> str:
+    if os.path.exists(source) or _is_local_path_reference(source):
+        return os.path.expanduser(source)
+    if source.lower() in _ROOT_ALLOW_PATTERNS:
+        return download_magi2_base_root(source, revision=revision)
+    repo_id, subfolder = hub_utils._split_hf_subfolder(source)
+    if subfolder is not None:
+        local_repo = _download_repo_serialized(
             repo_id,
-            allow_patterns=list(patterns) if patterns is not None else None,
+            allow_patterns=[
+                f"{subfolder}/{_INDEX_FILENAME}",
+                f"{subfolder}/*",
+                f"{subfolder}/**",
+            ],
+            revision=revision,
+            verify_indexed_dir=True,
+            subdir=subfolder,
         )
-    else:
-        repo_id, subfolder = hub_utils._split_hf_subfolder(override)
-        if subfolder is not None and subfolder.lower().endswith(
-            _REMOTE_WEIGHT_FILE_SUFFIXES
-        ):
-            local_repo = _download_repo_serialized(repo_id, allow_patterns=[subfolder])
-            resolved = os.path.join(local_repo, subfolder)
-        else:
-            resolved = _prepare_component_serialized(override)
+        return os.path.join(local_repo, subfolder)
+    return _download_repo_serialized(
+        repo_id,
+        revision=revision,
+        verify_indexed_dir=True,
+    )
 
-    if module_name == "transformer":
-        transformer_dir = resolve_magi2_base_transformer_dir(resolved)
-        if transformer_dir is not None:
-            return str(transformer_dir)
-    return resolved
+
+def resolve_magi2_base_override_path(override: str, *, module_name: str) -> str:
+    expanded = os.path.expanduser(override)
+    if os.path.exists(expanded):
+        return (
+            hub_utils.prepare_diffusers_component_path_for_loading(expanded)
+            if os.path.isdir(expanded)
+            else expanded
+        )
+    if _is_local_path_reference(override):
+        return expanded
+
+    companion = _COMPANION_SOURCES.get(module_name)
+    if companion is not None and override.lower() == companion[0].lower():
+        repo_id, patterns = companion
+        return _download_repo_serialized(
+            repo_id,
+            allow_patterns=list(patterns),
+            verify_indexed_dir=module_name in _INDEXED_OVERRIDE_MODULES,
+        )
+
+    repo_id, subfolder = hub_utils._split_hf_subfolder(override)
+    if subfolder is not None and subfolder.lower().endswith(
+        _REMOTE_WEIGHT_FILE_SUFFIXES
+    ):
+        local_repo = _download_repo_serialized(repo_id, allow_patterns=[subfolder])
+        return os.path.join(local_repo, subfolder)
+
+    if module_name == "turbo_vae":
+        prefix = f"{subfolder}/" if subfolder is not None else ""
+        local_repo = _download_repo_serialized(
+            repo_id,
+            allow_patterns=[f"{prefix}{f}" for f in _TURBO_VAE_ALLOW_PATTERNS],
+        )
+        return os.path.join(local_repo, subfolder) if subfolder else local_repo
+
+    if module_name in _INDEXED_OVERRIDE_MODULES:
+        resolved = _resolve_indexed_checkpoint_path(override)
+        return (
+            hub_utils.prepare_diffusers_component_path_for_loading(resolved)
+            if os.path.isdir(resolved)
+            else resolved
+        )
+
+    with get_lock(f"magi2-base:{override}").acquire(poll_interval=2):
+        return hub_utils.prepare_diffusers_component_path_for_loading(override)
+
+
+def _has_local_companion(
+    model_path: str, server_args: ServerArgs, module_name: str
+) -> bool:
+    override = _component_override(server_args, module_name)
+    if override is not None:
+        return os.path.exists(os.path.expanduser(override))
+    folder = _COMPANION_LOCAL_FOLDERS[module_name]
+    return os.path.exists(os.path.join(model_path, folder))
+
+
+def _is_decoder_only_local_checkpoint(model_path: str, server_args: ServerArgs) -> bool:
+    # Assembled offline installations may omit vae/ to serve text/audio-only
+    # requests via _MissingWanEncoder; preserve that zero-network path when all
+    # other companions live locally under/beside a local --model-path.
+    return os.path.isdir(server_args.model_path) and all(
+        _has_local_companion(model_path, server_args, name)
+        for name in ("text_encoder", "turbo_vae", "audio_vae")
+    )
 
 
 def resolve_magi2_base_component_path(
@@ -247,17 +378,17 @@ def resolve_magi2_base_component_path(
     server_args: ServerArgs,
     module_name: str,
 ) -> str:
-    override = server_args.component_paths.get(
-        module_name
-    ) or server_args.component_weights_paths.get(module_name)
+    override = _component_override(server_args, module_name)
     if override is None and module_name == "tokenizer":
-        override = server_args.component_paths.get(
-            "text_encoder"
-        ) or server_args.component_weights_paths.get("text_encoder")
+        override = _component_override(server_args, "text_encoder")
     if override is not None:
-        return _resolve_override_path(override, module_name=module_name)
+        # Leave transformer override roots intact so load_magi2_base_dit can
+        # inspect root-level ModelSlim metadata before resolving base/.
+        return resolve_magi2_base_override_path(override, module_name=module_name)
 
     if module_name == "transformer":
+        if (Path(model_path) / _MODELSLIM_QUANT_DESC).is_file():
+            return model_path
         transformer_dir = resolve_magi2_base_transformer_dir(model_path)
         return (
             str(transformer_dir)
@@ -270,6 +401,10 @@ def resolve_magi2_base_component_path(
         local_dir = os.path.join(model_path, local_folder)
         if os.path.exists(local_dir):
             return local_dir
+        if module_name == "vae" and _is_decoder_only_local_checkpoint(
+            model_path, server_args
+        ):
+            return local_dir
 
     companion = _COMPANION_SOURCES.get(module_name)
     if companion is None:
@@ -277,18 +412,13 @@ def resolve_magi2_base_component_path(
     repo_id, patterns = companion
     return _download_repo_serialized(
         repo_id,
-        allow_patterns=list(patterns) if patterns is not None else None,
-        verify_indexed_dir=module_name in ("tokenizer", "text_encoder"),
+        allow_patterns=list(patterns),
+        verify_indexed_dir=module_name in _INDEXED_OVERRIDE_MODULES,
     )
 
 
 def resolve_magi2_base_dense_dir(dense_path: str) -> str:
-    if os.path.exists(dense_path):
-        resolved = dense_path
-    elif dense_path.lower() in _ROOT_ALLOW_PATTERNS:
-        resolved = download_magi2_base_root(dense_path)
-    else:
-        resolved = _prepare_component_serialized(dense_path)
+    resolved = _resolve_indexed_checkpoint_path(dense_path)
     transformer_dir = resolve_magi2_base_transformer_dir(resolved)
     return str(transformer_dir) if transformer_dir is not None else resolved
 
@@ -368,7 +498,6 @@ def _find_cached_audio_stats(
 def resolve_magi2_base_audio_stats_path(
     ear_vae_path: Path,
     server_args: ServerArgs | None = None,
-    model_path: str | None = None,
 ) -> Path:
     ear_dir = ear_vae_path.parent if ear_vae_path.is_file() else ear_vae_path
 
@@ -385,12 +514,7 @@ def resolve_magi2_base_audio_stats_path(
         transformer_override = server_args.component_paths.get("transformer")
         if transformer_override:
             transformer_candidates.append((transformer_override, None))
-    if model_path:
-        transformer_candidates.append(
-            (model_path, server_args.revision if server_args is not None else None)
-        )
-    if server_args is not None and server_args.model_path:
-        if server_args.model_path != model_path:
+        if server_args.model_path:
             transformer_candidates.append(
                 (server_args.model_path, server_args.revision)
             )
@@ -399,7 +523,7 @@ def resolve_magi2_base_audio_stats_path(
         local_stats = _find_local_audio_stats(candidate)
         if local_stats is not None:
             return local_stats
-        if not os.path.exists(candidate):
+        if not os.path.exists(candidate) and not _is_local_path_reference(candidate):
             cached_stats = _find_cached_audio_stats(candidate, revision=revision)
             if cached_stats is not None:
                 return cached_stats

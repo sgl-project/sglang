@@ -668,7 +668,9 @@ export const config = (() => {
             ? ["--attention-backend ascend_sparse_attn"]
             : sol
               ? ["--attention-backend sol_attn"]
-              : []),
+              : amd && ring > 1
+                ? ["--attention-backend aiter"]
+                : []),
           "--warmup-mode off",
         ];
 

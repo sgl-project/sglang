@@ -66,9 +66,13 @@ class Magi2BasePipeline(LoRAPipeline, ComposedPipelineBase):
     _required_config_modules = list(component_loaders)
 
     def _load_config(self):
-        self.model_path = download_magi2_base_root(
-            self.model_path, revision=self.server_args.revision
-        )
+        if not (
+            self.server_args.component_paths.get("transformer")
+            or self.server_args.component_weights_paths.get("transformer")
+        ):
+            self.model_path = download_magi2_base_root(
+                self.model_path, revision=self.server_args.revision
+            )
         return {
             "_class_name": self.pipeline_name,
             "_diffusers_version": "0.38.0",
