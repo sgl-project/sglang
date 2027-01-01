@@ -87,7 +87,12 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         head_v_dim: int,
         pool_state_dtype: torch.dtype,
     ) -> int:
-        if not self.supports_prefill or head_k_dim != 128 or head_v_dim != 128:
+        if (
+            not self.supports_prefill
+            or head_k_dim != 128
+            or head_v_dim != 128
+            or pool_state_dtype not in (torch.bfloat16, torch.float32)
+        ):
             return 0
         self._ensure_extend_loaded(head_k_dim)
         from sglang.kernels.ops.attention.linear.gdn_blackwell import (

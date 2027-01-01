@@ -78,6 +78,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_schedule,
     get_serving,
+    is_pure_pd_decode,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
@@ -942,6 +943,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def prewarm_cutedsl_extend(self, model: torch.nn.Module) -> None:
         """Compile or load from CuTe AOT cache all CuTeDSL GDN prefill kernels."""
+        if is_pure_pd_decode():
+            return
         kernel = self.kernel_dispatcher.extend_kernel
         if type(kernel).__name__ != "CuteDSLGDNKernel":
             return
