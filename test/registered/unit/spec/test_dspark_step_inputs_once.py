@@ -223,9 +223,18 @@ class TestPregatheredRelayRows(unittest.TestCase):
                 spec_algo=SpeculativeAlgorithm.NONE,
                 req_to_token_pool=pool,
             )
-        fm.publish_ready = SimpleNamespace(synchronize=lambda: None, wait=lambda: None)
+        fm.publish_ready = SimpleNamespace(
+            record=lambda: None, synchronize=lambda: None, wait=lambda: None
+        )
         fm.needs_cpu_seq_lens = False
         return fm, relay, device
+
+    def _publish(self, fm, idx, seq):
+        """A speculative forward's publish, which arms the event a resolve consumes."""
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        with patch.object(fm, "spec_algo", SpeculativeAlgorithm.DSPARK):
+            fm.publish(idx, seq)
 
     def _step(self, fm, relay, idx, seq, bonus, static=False):
         """A step that wrote its rows of the relay buffers and published them."""
@@ -233,7 +242,7 @@ class TestPregatheredRelayRows(unittest.TestCase):
 
         relay.published_seq_lens = seq
         relay.published_static = static
-        fm.publish(idx, seq)
+        self._publish(fm, idx, seq)
         relay.published_bonus = bonus
         fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=bonus))
 
@@ -285,7 +294,7 @@ class TestPregatheredRelayRows(unittest.TestCase):
             bonus = torch.tensor([77], device=device)
             self._step(fm, relay, idx, seq, bonus, static=case == "static")
             if case == "scatter":  # another publish of the same rows, scattered
-                fm.publish(idx, torch.tensor([42], device=device))
+                self._publish(fm, idx, torch.tensor([42], device=device))
             if case == "eager":  # a bonus stashed by the host after the step
                 eager = torch.tensor([78], device=device)
                 fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager))
