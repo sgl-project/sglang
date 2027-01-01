@@ -718,9 +718,15 @@ class FINISH_MATCHED_TOKEN(BaseFinishReason):
 
 
 class FINISH_MATCHED_STR(BaseFinishReason):
-    def __init__(self, matched: str, trim_suffix_len: Optional[int] = None):
+    def __init__(
+        self,
+        matched: str,
+        matched_text: Optional[str] = None,
+        trim_suffix_len: Optional[int] = None,
+    ):
         super().__init__()
         self.matched = matched
+        self.matched_text = matched_text
         self.trim_suffix_len = trim_suffix_len
 
     def to_json(self):
@@ -728,6 +734,9 @@ class FINISH_MATCHED_STR(BaseFinishReason):
             "type": "stop",  # to match OpenAI API's return value
             "matched": self.matched,
         }
+        # Differs from the stop string when that names a token hidden from the client.
+        if self.matched_text is not None and self.matched_text != self.matched:
+            data["_trim_str"] = self.matched_text
         if self.trim_suffix_len is not None:
             data["_trim_suffix_len"] = self.trim_suffix_len
         return data
