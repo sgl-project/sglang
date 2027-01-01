@@ -4578,3 +4578,79 @@ def test_cuda_moe_workspace_reuse_and_clear():
         assert len(_MOE_WORKSPACES) == 0
     finally:
         clear_moe_workspace()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+@pytest.mark.parametrize("seq_len", [1, 64, 384, 777])
+@torch.inference_mode()
+def test_magi2_asym_triton_merge_and_partial_rope_bitexact(seq_len):
+    """Verify 0-ULP Triton merge_two_lse_with_sink, apply_partial_rope, and Split-KV selector."""
+    from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
+        _SPLIT_KV_CUDA_CAPS,
+        _auto_split_kv_num_splits,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        apply_partial_rope,
+        magi2_merge_two_lse_with_sink,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(43 + seq_len)
+    heads, head_dim = 16, 128
+    o_a = torch.randn(
+        (1, seq_len, heads, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen,
+    )
+    o_b = torch.randn(
+        (1, seq_len, heads, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=gen,
+    )
+    lse_a = torch.randn(
+        (1, heads, seq_len), device="cuda", dtype=torch.float32, generator=gen
+    )
+    lse_b = torch.randn(
+        (1, heads, seq_len), device="cuda", dtype=torch.float32, generator=gen
+    )
+    lse_a[0, 0, 0] = float("-inf")
+    lse_b[0, 0, 0] = float("-inf")
+    sink = torch.randn((heads,), device="cuda", dtype=torch.float32, generator=gen)
+
+    exact_batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+    lossless_batch = SimpleNamespace(
+        sampling_params=SimpleNamespace(quality="lossless")
+    )
+    with set_forward_context(0, None, forward_batch=exact_batch, quality="exact"):
+        ref_merge = magi2_merge_two_lse_with_sink(o_a, lse_a, o_b, lse_b, sink)
+    with set_forward_context(0, None, forward_batch=lossless_batch, quality="lossless"):
+        got_merge = magi2_merge_two_lse_with_sink(o_a, lse_a, o_b, lse_b, sink)
+    assert torch.equal(got_merge, ref_merge)
+
+    x_rope = torch.randn(
+        (seq_len, heads, head_dim), device="cuda", dtype=torch.float32, generator=gen
+    )
+    angles = torch.randn(
+        (seq_len, 48), device="cuda", dtype=torch.float32, generator=gen
+    )
+    cos, sin = angles.cos(), angles.sin()
+    with set_forward_context(0, None, forward_batch=exact_batch, quality="exact"):
+        ref_rope = apply_partial_rope(x_rope, cos, sin, out_dtype=torch.bfloat16)
+    with set_forward_context(0, None, forward_batch=lossless_batch, quality="lossless"):
+        got_rope = apply_partial_rope(x_rope, cos, sin, out_dtype=torch.bfloat16)
+    assert torch.equal(got_rope, ref_rope)
+
+    # Split-KV selector: short query against long KV splits on exact SM90/SM10x/SM110, never on short KV.
+    q_short = torch.empty((1, 256, 16, 128), device="cuda", dtype=torch.bfloat16)
+    k_long = torch.empty((1, 65536, 2, 128), device="cuda", dtype=torch.bfloat16)
+    k_short = torch.empty((1, 1024, 2, 128), device="cuda", dtype=torch.bfloat16)
+    assert _auto_split_kv_num_splits(q_short, k_short) == 1
+    cap = tuple(int(v) for v in torch.cuda.get_device_capability())
+    if cap in _SPLIT_KV_CUDA_CAPS:
+        assert _auto_split_kv_num_splits(q_short, k_long) > 1
+    else:
+        assert _auto_split_kv_num_splits(q_short, k_long) == 1
