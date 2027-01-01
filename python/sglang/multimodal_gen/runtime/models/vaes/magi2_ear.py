@@ -45,8 +45,8 @@ def _gpu_ear_fast_enabled() -> bool:
 _rocm_ear_fast_enabled = _gpu_ear_fast_enabled
 
 
-def _is_exact_ear_request(gate: VaeFastPathGate | None) -> bool:
-    if gate is not None and not gate.enabled:
+def _is_exact_ear_request(gate: VaeFastPathGate) -> bool:
+    if not gate.enabled:
         return True
     ctx = get_forward_context_or_none()
     if ctx is not None and ctx.forward_batch is not None:
@@ -96,6 +96,63 @@ def fused_snake1d(
             x_c, alpha_exp, inv_beta, out, c, length, BLOCK_L=block_l, num_warps=4
         )
     return out
+
+
+def fold_oobleck_weight_norm(module: nn.Module) -> int:
+    """Fold ``weight_norm`` into plain Conv1d/ConvTranspose1d weights. Idempotent."""
+    folded = 0
+    for m in module.modules():
+        if "weight_g" not in m._parameters:
+            continue
+        if m.weight_g.is_meta or m.weight_v.is_meta:
+            continue
+        remove_weight_norm(m)
+        folded += 1
+    return folded
+
+
+def install_fused_snake1d(module: nn.Module, gate: VaeFastPathGate) -> int:
+    """Install fused Triton ``Snake1d`` kernels with precomputed exp(alpha)/inv_beta."""
+    if not _gpu_ear_fast_enabled():
+        return 0
+
+    def _fused_snake_forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.is_cuda
+            and x.ndim == 3
+            and x.dtype == torch.float32
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and _gpu_ear_fast_enabled()
+            and not _is_exact_ear_request(gate)
+            and self._rocm_a_exp.device == x.device
+        ):
+            return fused_snake1d(x, self._rocm_a_exp, self._rocm_inv_b)
+        return self._orig_snake_forward(x)
+
+    patched = 0
+    for m in module.modules():
+        if not isinstance(m, Snake1d) or hasattr(m, "_orig_snake_forward"):
+            continue
+        if m.alpha.is_meta or m.beta.is_meta:
+            continue
+        with torch.no_grad():
+            a_exp = (
+                (torch.exp(m.alpha) if m.logscale else m.alpha).reshape(-1).contiguous()
+            )
+            inv_b = (
+                (torch.exp(m.beta) if m.logscale else m.beta)
+                .add(1e-9)
+                .reciprocal()
+                .reshape(-1)
+                .contiguous()
+            )
+        m.register_buffer("_rocm_a_exp", a_exp, persistent=False)
+        m.register_buffer("_rocm_inv_b", inv_b, persistent=False)
+        m._orig_snake_forward = m.forward
+        m.forward = types.MethodType(_fused_snake_forward, m)
+        patched += 1
+    return patched
 
 
 def _rotate(x, cos, sin):
@@ -177,64 +234,12 @@ class Magi2EarVAE(nn.Module):
         Eliminates 74 per-forward weight_norm recomputations and frees the duplicate
         weight storage (~564 MiB). Idempotent.
         """
-        folded = 0
-        for m in self.modules():
-            if not hasattr(m, "weight_g"):
-                continue
-            if m.weight_g.is_meta or m.weight_v.is_meta:
-                continue
-            remove_weight_norm(m)
-            folded += 1
-        return folded
+        return fold_oobleck_weight_norm(self)
 
     def enable_gpu_fast_path(self) -> int:
         """Install fused Triton Snake1d kernels with precomputed exp(alpha)/inv_beta
         across both ``encoder`` and ``decoder``."""
-        if not _gpu_ear_fast_enabled():
-            return 0
-        patched = 0
-        for m in self.modules():
-            if not isinstance(m, Snake1d) or hasattr(m, "_orig_snake_forward"):
-                continue
-            if m.alpha.is_meta or m.beta.is_meta:
-                continue
-            with torch.no_grad():
-                a_exp = (
-                    (torch.exp(m.alpha) if m.logscale else m.alpha)
-                    .reshape(-1)
-                    .contiguous()
-                )
-                inv_b = (
-                    (torch.exp(m.beta) if m.logscale else m.beta)
-                    .add(1e-9)
-                    .reciprocal()
-                    .reshape(-1)
-                    .contiguous()
-                )
-            m.register_buffer("_rocm_a_exp", a_exp, persistent=False)
-            m.register_buffer("_rocm_inv_b", inv_b, persistent=False)
-            m._orig_snake_forward = m.forward
-            gate = self._gpu_fast_gate
-
-            def _fused_snake_forward(
-                self_s, x: torch.Tensor, _gate: VaeFastPathGate = gate
-            ) -> torch.Tensor:
-                if (
-                    x.is_cuda
-                    and x.ndim == 3
-                    and x.dtype == torch.float32
-                    and not torch.is_grad_enabled()
-                    and not torch.compiler.is_compiling()
-                    and _gpu_ear_fast_enabled()
-                    and not _is_exact_ear_request(_gate)
-                    and self_s._rocm_a_exp.device == x.device
-                ):
-                    return fused_snake1d(x, self_s._rocm_a_exp, self_s._rocm_inv_b)
-                return self_s._orig_snake_forward(x)
-
-            m.forward = types.MethodType(_fused_snake_forward, m)
-            patched += 1
-        return patched
+        return install_fused_snake1d(self, self._gpu_fast_gate)
 
     enable_rocm_fast_path = enable_gpu_fast_path
 

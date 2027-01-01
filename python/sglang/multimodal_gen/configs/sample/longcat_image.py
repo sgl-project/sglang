@@ -42,7 +42,7 @@ class LongCatImageEditSamplingParams(SamplingParams):
 
     @classmethod
     def image_request_extra_fields(cls) -> frozenset[str]:
-        return frozenset({"enable_cfg_renorm", "enable_prompt_rewrite"})
+        return frozenset({"enable_cfg_renorm"})
 
     def prepare_synthetic_warmup_request_for_queue(self, req, server_args) -> None:
         if server_args.warmup_resolutions is None:

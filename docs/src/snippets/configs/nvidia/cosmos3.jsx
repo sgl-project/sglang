@@ -32,12 +32,11 @@ export const config = (() => {
         flags.push("--num-gpus 2", "--tp-size 2");
         return { flags, gpus, topology: t, env, warnings, errors, summary: "2 GPUs / TP 2" };
       }
-      flags.push("--num-gpus 1");
       return { flags, gpus, topology: t, env, warnings, errors, summary: "1 GPU / runtime auto parallelism" };
     }
     gpus = isSuper ? 4 : 1;
     t.ulysses_degree = gpus;
-    flags.push("--num-gpus " + gpus);
+    if (gpus > 1) flags.push("--num-gpus " + gpus);
     return { flags, gpus, topology: t, env, warnings, errors, summary: gpus + " GPUs / runtime auto parallelism" };
   };
   const defaults = {

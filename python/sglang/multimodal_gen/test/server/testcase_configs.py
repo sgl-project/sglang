@@ -967,6 +967,18 @@ TI2V_sampling_params = DiffusionSamplingParams(
     direct_url_test=True,
 )
 
+# Wan I2V keeps the input image's aspect ratio inside the pixel budget: the square CI image
+# at the 640x384 budget of the T2V smoke comes back as 496x496.
+CONVROT_INT8_I2V_CI_sampling_params = DiffusionSamplingParams(
+    prompt=TI2V_sampling_params.prompt,
+    image_path=TI2V_sampling_params.image_path,
+    direct_url_test=True,
+    output_size="496x496",
+    num_frames=17,
+    # "exact" is the level the H100 baselines were measured at.
+    extras={"num_inference_steps": 12, "seed": 0, "quality": "exact"},
+)
+
 SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
     prompt=TI2V_sampling_params.prompt,
     image_path=TI2V_sampling_params.image_path,
@@ -1149,6 +1161,7 @@ MODELOPT_QWEN_IMAGE_EDIT_FP8_TRANSFORMER = (
     "lmsys/qwen-image-edit-modelopt-fp8-sglang-transformer"
 )
 MODELOPT_FLUX2_NVFP4_WEIGHTS = "black-forest-labs/FLUX.2-dev-NVFP4"
+MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL = "black-forest-labs/FLUX.2-klein-4b-nvfp4"
 MODELOPT_QWEN_IMAGE_2512_NVFP4_MODEL = "lmsys/qwen-image-2512-modelopt-nvfp4-sglang"
 MODELOPT_WAN22_NVFP4_MODEL = "nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4"
 MODELOPT_NVFP4_B200_ENV_VARS = {}
@@ -1246,6 +1259,7 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
+    min_input_first_frame_psnr: float | None = None,
     disabled: str | None = None,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
@@ -1260,6 +1274,7 @@ def _make_modelopt_ci_case(
         run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
+        min_input_first_frame_psnr=min_input_first_frame_psnr,
         disabled=disabled,
     )
 

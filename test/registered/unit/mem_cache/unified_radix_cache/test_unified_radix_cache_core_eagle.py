@@ -233,12 +233,8 @@ class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCas
         cache.sanity_check()
 
 
-class TestEagleSwaRetainWindowsOnly(CustomTestCase):
-    def test_eagle_retained_windows_consume_up_to_actual_protected_len(self):
-        """On a bigram (EAGLE) tree, an interior insert at ``position`` lands
-        one key short and page-aligns below ``position``; consuming covers up
-        to the reached ``cache_protected_len`` keeps adopted tree pages bound
-        and frees only the unadopted tail."""
+class TestEagleSwaRetainedWindows(CustomTestCase):
+    def test_eagle_retained_windows_use_bigram_positions(self):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
         from sglang.srt.mem_cache.kv.decl import (
@@ -325,8 +321,7 @@ class TestEagleSwaRetainWindowsOnly(CustomTestCase):
                         envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(
                             True
                         ),
-                        envs.SGLANG_SWA_RETAIN_WINDOWS_ONLY.override(True),
-                        envs.SGLANG_SWA_RESUME_POINT_INTERVAL.override(32),
+                        envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(32),
                     ):
                         r_pub = make_alloc_req("pub") if concurrent_publisher else None
                         r = make_alloc_req("eagle")
@@ -343,6 +338,12 @@ class TestEagleSwaRetainWindowsOnly(CustomTestCase):
                             release_kv_cache(r_pub, cache, checkpoint=True)
                         r.finished_reason = FINISH_LENGTH(length=1)
                         release_kv_cache(r, cache, checkpoint=True)
+                    for position in (32, 64):
+                        fork = array("q", prompt[: position + 1] + [90000])
+                        result = cache.match_prefix(
+                            MatchPrefixParams(key=RadixKey(fork, is_bigram=True))
+                        )
+                        self.assertEqual(result.device_prefix_len, position)
                     cache.evict(EvictParams(num_tokens=1000))
                     self.assertEqual(storage.accounting_violations(), [])
                     cache.sanity_check()

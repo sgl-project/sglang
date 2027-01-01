@@ -29,7 +29,6 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     place_fused_draft,
 )
 from sglang.srt.mem_cache.unified_draft_pool import bind_fused_draft
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -43,7 +42,10 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
     TinyModelConfig,
 )
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import setup_allocator_context
+from sglang.test.unified_allocator_fixtures import (
+    build_window_forward_batch,
+    setup_allocator_context,
+)
 
 # The kit enters a process-wide single-rank parallel override when imported;
 # keep it to this module's tests so later tests in the process see none.
@@ -260,34 +262,9 @@ class _Model:
         ]
 
     def batch(self, mode, rows, prefix_lens, input_lens):
-        seq_lens = [p + n for p, n in zip(prefix_lens, input_lens)]
-        positions = [p + i for p, n in zip(prefix_lens, input_lens) for i in range(n)]
-        out = torch.cat(
-            [self.ids[r][p : p + n] for r, p, n in zip(rows, prefix_lens, input_lens)]
+        return build_window_forward_batch(
+            self.runner, self.ids, mode, rows, prefix_lens, input_lens
         )
-        batch = ForwardBatch(
-            forward_mode=mode,
-            batch_size=len(rows),
-            input_ids=torch.zeros(len(positions), dtype=torch.int64, device="cuda"),
-            req_pool_indices=torch.tensor(rows, dtype=torch.int32, device="cuda"),
-            seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
-            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
-            out_cache_loc=out,
-            seq_lens_sum=sum(seq_lens),
-            positions=torch.tensor(positions, dtype=torch.int64, device="cuda"),
-        )
-        self.runner.runner_ids.bind_own_plan(batch)
-        if mode.is_extend():
-            batch.extend_prefix_lens = torch.tensor(
-                prefix_lens, dtype=torch.int32, device="cuda"
-            )
-            batch.extend_prefix_lens_cpu = list(prefix_lens)
-            batch.extend_seq_lens = torch.tensor(
-                input_lens, dtype=torch.int32, device="cuda"
-            )
-            batch.extend_seq_lens_cpu = list(input_lens)
-            batch.extend_num_tokens = sum(input_lens)
-        return batch
 
     def inputs(self, rows, prefix_lens, input_lens, generator):
         """Per layer: q, and the k and v the batch writes."""
