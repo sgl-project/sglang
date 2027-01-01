@@ -320,7 +320,7 @@ class TestEmbeddingBatchResultCopy(CustomTestCase):
                 scheduler = SimpleNamespace(
                     device=device,
                     is_generation=generation,
-                    draft_worker=None,
+                    spec_worker=None,
                     tp_worker=SimpleNamespace(
                         model_runner=SimpleNamespace(
                             attn_backend=SimpleNamespace(needs_cpu_seq_lens=True)
