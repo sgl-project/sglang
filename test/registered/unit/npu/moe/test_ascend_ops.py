@@ -566,6 +566,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             NPUW8A8Int8MoEMethod,
         )
 
+        def arch22_weights(k, n, dtype):
+            stacked = torch.zeros(local_experts, k, n, dtype=dtype)
+            return self.mega_mod._Arch22ExpertWeights(stacked, list(stacked.unbind()))
+
         if arch35:
             kernel = MagicMock(spec=NPUMXFP8MoEMethod)
             layer = SimpleNamespace(
@@ -579,30 +583,18 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         elif quantized:
             layer = SimpleNamespace(
                 w2_kernel=MagicMock(spec=NPUW8A8Int8MoEMethod),
-                _mega_moe_w13_weights=[
-                    torch.zeros(hidden, 2 * inter, dtype=torch.int8)
-                    for _ in range(local_experts)
-                ],
+                _mega_moe_w13_weights=arch22_weights(hidden, 2 * inter, torch.int8),
                 w13_weight_scale=torch.ones(
                     local_experts, 2 * inter, dtype=torch.uint64
                 ),
-                _mega_moe_w2_weights=[
-                    torch.zeros(inter, hidden, dtype=torch.int8)
-                    for _ in range(local_experts)
-                ],
+                _mega_moe_w2_weights=arch22_weights(inter, hidden, torch.int8),
                 w2_weight_scale=torch.ones(local_experts, hidden, dtype=torch.uint64),
             )
         else:
             layer = SimpleNamespace(
                 w2_kernel=MagicMock(spec=NPUUnquantMoEMethod),
-                _mega_moe_w13_weights=[
-                    torch.zeros(hidden, 2 * inter, dtype=torch.bfloat16)
-                    for _ in range(local_experts)
-                ],
-                _mega_moe_w2_weights=[
-                    torch.zeros(inter, hidden, dtype=torch.bfloat16)
-                    for _ in range(local_experts)
-                ],
+                _mega_moe_w13_weights=arch22_weights(hidden, 2 * inter, torch.bfloat16),
+                _mega_moe_w2_weights=arch22_weights(inter, hidden, torch.bfloat16),
             )
         config = SimpleNamespace(
             layer=layer,
