@@ -611,6 +611,8 @@ class SchedulerBatchResultProcessor:
                         hidden_state_offset=hidden_state_offset,
                         capture_hidden_mode=prefill_hidden_capture_mode,
                         extend_input_len=extend_input_len_per_req[i],
+                        is_decode=bool(batch.decoding_reqs)
+                        and req in batch.decoding_reqs,
                         store=(should_commit_output and discard_finish_reason is None),
                     )
 
@@ -1001,8 +1003,21 @@ class SchedulerBatchResultProcessor:
         hidden_state_offset: int,
         capture_hidden_mode: CaptureHiddenMode,
         extend_input_len: int,
+        is_decode: bool = False,
         store: bool = True,
     ) -> int:
+        # A decode row carried by an extend batch consumes one hidden state
+        # in either capture mode. A one-token prompt still needs a matrix.
+        if is_decode:
+            if store and req.return_hidden_states:
+                self._append_decode_hidden_states(
+                    req=req,
+                    hidden_states=logits_output.hidden_states,
+                    start=hidden_state_offset,
+                    accept_len=1,
+                )
+            return hidden_state_offset + 1
+
         if capture_hidden_mode.is_full():
             start = hidden_state_offset
             hidden_state_offset += extend_input_len
