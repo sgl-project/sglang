@@ -98,6 +98,25 @@ class TestHiCacheL3Cleaner(CustomTestCase):
         self.assertFalse(any(os.path.exists(path) for path in old_paths))
         self.assertTrue(all(os.path.exists(path) for path in new_paths))
 
+    def test_tick_keeps_an_old_page_that_was_read_recently(self):
+        """BUG REGRESSION. Shared prefixes are written first and read most, so
+        ordering by write time deleted them before pages nobody read again."""
+        read_paths = [
+            self._write_key(f"page-read_model_{rank}_2", mtime=100.0)
+            for rank in range(2)
+        ]
+        unread_paths = [
+            self._write_key(f"page-unread_model_{rank}_2", mtime=200.0)
+            for rank in range(2)
+        ]
+        # Each rank reads its own shard; rank 0's touch must keep both.
+        for rank, path in enumerate(read_paths):
+            HiCacheL3Cleaner(self.base_dirs, tp_rank=rank).touch([path])
+
+        self._run_single_group_cleanup()
+        self.assertTrue(all(os.path.exists(path) for path in read_paths))
+        self.assertFalse(any(os.path.exists(path) for path in unread_paths))
+
     def test_tick_deletes_hybrid_components_atomically(self):
         """Evict every pool component and TP rank for one logical page."""
         physical_suffixes = [
