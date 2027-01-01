@@ -15,24 +15,27 @@ use uuid::Uuid;
 /// dumps and any prefix-gated logic recognize probes from either server.
 pub const HEALTH_CHECK_RID_PREFIX: &str = "HEALTH_CHECK";
 
-/// Separates a client-supplied rid from the uniquifier appended to it (see
-/// [`Rid::from_client`]). Deliberately a character this server never mints:
-/// [`Rid::new`] is uuid hex and [`Rid::new_health_check`] adds only
-/// `HEALTH_CHECK_`, so its presence at the fixed offset below is what lets
-/// [`Rid::client_facing`] recognize a suffix without `Rid` carrying a flag —
-/// which matters because `Rid` rides on every `ChunkEvent`.
+/// Separates a client-supplied rid from the uniquifier appended by
+/// [`Rid::from_client`]. The shape alone does not identify a private suffix — a
+/// raw client rid kept as sent (sessions, encoder handoffs) may end the same
+/// way — so [`Rid::client_facing`] strips only the one `from_client` sets.
 const UNIQ_SEP: u8 = b'#';
 /// Hex digits of uniquifier: 8 of a per-process random base, 8 of a counter.
 const UNIQ_DIGITS: usize = 16;
 /// Total bytes appended. Fixed-width by construction — both halves are `u32`
 /// formatted `{:08x}` — which is what makes stripping a slice, not a search.
 const UNIQ_SUFFIX_LEN: usize = 1 + UNIQ_DIGITS;
+/// Marks a [`Rid`] whose id carries the suffix [`Rid::from_client`] appended.
+/// Stored in `hash`'s top bit so `Rid` keeps its size (it rides on every
+/// `ChunkEvent`); [`Rid::shard`] masks it out, so a rid decoded from the
+/// scheduler hashes to the same shard as the request's.
+const UNIQ_FLAG: u64 = 1 << 63;
 
 #[derive(Clone, Debug)]
 pub struct Rid {
     id: String,
-    /// Partition key, derived from `id`. Never part of identity — see the `Eq` /
-    /// `Hash` impls below.
+    /// Partition key, derived from `id`, with [`UNIQ_FLAG`] marking the private
+    /// suffix. Never part of identity — see the `Eq` / `Hash` impls below.
     hash: u64,
 }
 
@@ -93,34 +96,33 @@ impl Rid {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let base = *BASE.get_or_init(|| Uuid::new_v4().as_u128() as u32);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Rid::from(format!(
+        let mut rid = Rid::from(format!(
             "{id}{sep}{base:08x}{n:08x}",
             sep = UNIQ_SEP as char
-        ))
+        ));
+        rid.hash |= UNIQ_FLAG;
+        rid
     }
 
     /// The rid as the client wrote it — what `meta_info.id` must echo, and what
-    /// the client-facing length limit applies to. Returns the whole id for a rid
-    /// this server minted, which carries no suffix to strip.
+    /// the client-facing length limit applies to. Strips the suffix only from a
+    /// rid [`Rid::from_client`] uniquified: a rid kept as sent (a session or
+    /// encoder-handoff rid) or one this server minted is returned whole, even
+    /// when its tail has the same `#` + 16 hex digits shape.
     pub fn client_facing(&self) -> &str {
-        let b = self.id.as_bytes();
-        let Some(cut) = b.len().checked_sub(UNIQ_SUFFIX_LEN) else {
+        if self.hash & UNIQ_FLAG == 0 {
             return &self.id;
-        };
-        // `UNIQ_SEP` is ASCII, so a match here is also a char boundary — slicing
-        // at `cut` cannot split a multi-byte character in a client's rid.
-        if b[cut] == UNIQ_SEP && b[cut + 1..].iter().all(u8::is_ascii_hexdigit) {
-            &self.id[..cut]
-        } else {
-            &self.id
         }
+        // `from_client` appends exactly `UNIQ_SUFFIX_LEN` bytes. `UNIQ_SEP` is
+        // ASCII, so the cut is a char boundary.
+        &self.id[..self.id.len() - UNIQ_SUFFIX_LEN]
     }
 
     /// Shard index for `n` detokenizer shards.
     #[inline]
     pub fn shard(&self, n: usize) -> usize {
         debug_assert!(n > 0);
-        (self.hash as usize) % n
+        ((self.hash & !UNIQ_FLAG) as usize) % n
     }
 }
 
@@ -130,7 +132,7 @@ impl From<String> for Rid {
         // build a `Rid` from the same string and must agree on the shard without a
         // shared map.
         static SEED: OnceLock<RandomState> = OnceLock::new();
-        let hash = SEED.get_or_init(RandomState::new).hash_one(&id);
+        let hash = SEED.get_or_init(RandomState::new).hash_one(&id) & !UNIQ_FLAG;
         Rid { id, hash }
     }
 }
@@ -220,6 +222,34 @@ mod tests {
     fn client_facing_leaves_minted_rids_alone() {
         for rid in [Rid::new(), Rid::new_health_check(), Rid::default()] {
             assert_eq!(rid.client_facing(), rid.as_str());
+        }
+    }
+
+    /// A rid routed back from the scheduler is decoded with `Rid::from`; it must
+    /// select the same shard as the uniquified request rid.
+    #[test]
+    fn from_client_and_decoded_rids_hash_to_the_same_shard() {
+        let rid = Rid::from_client("client");
+        let decoded = Rid::from(rid.as_str());
+        assert_eq!(rid.client_facing(), "client");
+        for shards in 1..=16 {
+            assert_eq!(rid.shard(shards), decoded.shard(shards));
+        }
+    }
+
+    /// A rid kept as sent (a session's or an encoder handoff's) is the client's
+    /// whole rid even when its tail has the uniquifier's shape; only the suffix
+    /// `from_client` appends is stripped.
+    #[test]
+    fn client_facing_leaves_raw_suffix_shaped_rids_alone() {
+        for given in [
+            "abc#0123456789abcdef",
+            "#0123456789abcdef",
+            "x#ffffffffffffffff",
+        ] {
+            let rid = Rid::from(given);
+            assert_eq!(rid.client_facing(), given);
+            assert_eq!(Rid::from_client(given).client_facing(), given);
         }
     }
 
