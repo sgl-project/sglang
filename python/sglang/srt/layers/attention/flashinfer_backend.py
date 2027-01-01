@@ -23,6 +23,11 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Union
 import torch
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.attention.flashinfer_prefill_plan import (
+    SUPPORTED_FLASHINFER_VERSIONS,
+    supports_batch_prefill_plan,
+    write_batch_prefill_plan,
+)
 from sglang.kernels.ops.attention.kv_indices import spec_kv_index_token_blocks
 from sglang.kernels.ops.attention.utils import (
     assert_buffer_fits,
@@ -46,6 +51,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     KVCacheAttentionAccessKind,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import (
     IdSpace,
     IdSpaceKind,
@@ -53,7 +59,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import (
     window_read,
 )
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.memory_pool import KVCache, KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -72,11 +78,16 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import (
+    get_device_core_count,
+    is_flashinfer_available,
+    next_power_of_2,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+    from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
@@ -87,6 +98,7 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
 
 
 if is_flashinfer_available():
+    import flashinfer
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
         BatchPrefillWithPagedKVCacheWrapper,
@@ -354,8 +366,51 @@ def fast_prefill_plan(
     self._plan_info = self._cached_module.plan(*args)
 
 
+def device_prefill_plan(
+    self,
+    qo_indptr: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim_qk: int,
+    page_size: int,
+    *,
+    max_rows_per_request: int,
+    window_left: int = -1,
+    **capture_kwargs,
+) -> None:
+    """``BatchPrefillWithPagedKVCacheWrapper.plan`` for the replay of a verify graph,
+    without reading a length on the host: one launch writes the tables plan() would
+    upload. The layout, the data types and the kernel are the captured ones, and
+    ``paged_kv_indices`` is packed straight into the wrapper's buffer."""
+    assert page_size == 1 and self.is_cuda_graph_enabled and self._backend == "fa2"
+    assert paged_kv_indices is self._paged_kv_indices_buf
+    assert len(paged_kv_last_page_len) == self._batch_size
+    assert capture_kwargs.get("custom_mask") is None
+    self._window_left = window_left
+    write_batch_prefill_plan(
+        plan_info=self._plan_info,
+        int_workspace=self._int_workspace_buffer,
+        qo_indptr=qo_indptr.to(torch.int32),
+        kv_indptr=paged_kv_indptr.to(torch.int32),
+        qo_indptr_out=self._qo_indptr_buf,
+        kv_indptr_out=self._paged_kv_indptr_buf,
+        max_rows_per_request=max_rows_per_request,
+        group_size=num_qo_heads // num_kv_heads,
+        num_kv_heads=num_kv_heads,
+        num_sm=get_device_core_count(self.device.index),
+        max_kv_len=len(self._paged_kv_indices_buf),
+        window_left=window_left,
+    )
+
+
 class FlashInferAttnBackend(AttentionBackend):
     """Flashinfer attention kernels."""
+
+    # Set in __init__: DFLASH verify graphs replay from device lengths.
+    plans_verify_on_device = False
 
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
@@ -459,6 +514,22 @@ class FlashInferAttnBackend(AttentionBackend):
         else:
             self.num_wrappers = 1
             self.dispatch_reason = None
+
+        # A DFLASH verify graph replays from device lengths (device_prefill_plan), so
+        # the scheduler need not wait for the running step to learn them.
+        self.plans_verify_on_device = (
+            type(self) is FlashInferAttnBackend
+            and prefill_backend == "flashinfer"
+            and self.prefill_backend == "fa2"
+            and self.page_size == 1
+            and self.dispatch_reason in (None, WrapperDispatch.SLIDING_WINDOW)
+            and model_runner.spec_algorithm.is_dflash()
+            and not self.is_dllm_model
+            and flashinfer.__version__ in SUPPORTED_FLASHINFER_VERSIONS
+        )
+        self.needs_cpu_seq_lens = not self.plans_verify_on_device
+        if self.plans_verify_on_device:
+            logger.info("FlashInfer plans DFLASH verify graphs on the device.")
 
         # Qwen2/Qwen3 models require higher flashinfer workspace size
         if (
@@ -1035,6 +1106,47 @@ class FlashInferAttnBackend(AttentionBackend):
                 w.begin_forward = partial(fast_prefill_plan, w)
 
         if (
+            in_capture
+            and forward_mode.is_target_verify()
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and getattr(spec_info, "custom_mask", None) is None
+            and self.plans_verify_on_device
+        ):
+            wrappers = self.prefill_cuda_graph_metadata[bs]
+            if spec_info.ragged_verify_layout is None and all(
+                w._backend == "fa2"
+                and supports_batch_prefill_plan(
+                    w._plan_info,
+                    rows=spec_info.draft_token_num,
+                    group_size=w._num_qo_heads // w._num_kv_heads,
+                    num_kv_heads=w._num_kv_heads,
+                    num_sm=get_device_core_count(w.device.index),
+                )
+                for w in wrappers
+            ):
+                for w in wrappers:
+                    w.begin_forward = partial(device_prefill_plan, w)
+                # Compiles the planner before serving.
+                self.indices_updater_prefill.update(
+                    req_pool_indices[:bs],
+                    seq_lens[:bs],
+                    seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
+                    seq_lens_sum,
+                    prefix_lens=None,
+                    prefill_wrappers=wrappers,
+                    use_ragged=False,
+                    encoder_lens=None,
+                    spec_info=spec_info,
+                    plan=forward_batch.iteration_ids,
+                )
+            else:
+                # plan() reads the device lengths itself: slower, never wrong. Not
+                # fast_prefill_plan, the host has only the reserved lengths.
+                logger.warning(
+                    "Verify graphs of batch size %d keep FlashInfer's plan().", bs
+                )
+        elif (
             in_capture
             and forward_mode.is_target_verify()
             and spec_info is not None
@@ -1865,6 +1977,17 @@ class FlashInferAttnBackend(AttentionBackend):
         raise ValueError(f"Unknown dispatch reason: {self.dispatch_reason}")
 
 
+def _swa_fused_token_mapping(
+    swa_kv_pool: Optional[KVCache],
+    *,
+    runner_ids: RunnerIds,
+) -> Optional[torch.Tensor]:
+    """Static SWA pool's full->swa table for fusing into pack_read_stream."""
+    if runner_ids.is_translating or not isinstance(swa_kv_pool, BaseSWAKVPool):
+        return None
+    return swa_kv_pool.full_to_swa_index_mapping
+
+
 class FlashInferIndicesUpdaterDecode:
     def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
         # Parse Constants
@@ -2069,6 +2192,10 @@ class FlashInferIndicesUpdaterDecode:
         runner_ids = self.attn_backend.runner_ids
         use_swa_source = use_sliding_window_kv_pool and runner_ids.reads_are_translated
         read_kind = IdSpaceKind.SLIDING_WINDOW if use_swa_source else IdSpaceKind.FULL
+        need_swa_translate = (
+            use_sliding_window_kv_pool and not use_swa_source and not window_rail
+        )
+        translated = False
         if window_rail:
             # A multi-step draft step's window layers read the step's
             # window-clipped rail, already in the window storage's ids.
@@ -2088,7 +2215,12 @@ class FlashInferIndicesUpdaterDecode:
                     paged_kernel_lens_sum, dtype=torch.int32, device="cuda"
                 )
 
-            runner_ids.pack_read_stream(
+            token_mapping = (
+                _swa_fused_token_mapping(self._swa_kv_pool, runner_ids=runner_ids)
+                if need_swa_translate
+                else None
+            )
+            translated = runner_ids.pack_read_stream(
                 plan,
                 req_pool_indices=req_pool_indices,
                 seq_lens=paged_kernel_lens,
@@ -2096,14 +2228,19 @@ class FlashInferIndicesUpdaterDecode:
                 out=kv_indices,
                 kv_start_idx=kv_start_idx,
                 kind=read_kind,
+                token_mapping=token_mapping,
             )
         else:
             kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
             bs = kv_indptr.shape[0] - 1
 
-        if use_sliding_window_kv_pool and not use_swa_source and not window_rail:
+        if need_swa_translate and not translated:
             assert self._swa_kv_pool is not None
-            kv_last_index = kv_indptr[-1]
+            kv_last_index = (
+                paged_kernel_lens_sum
+                if spec_info is None or getattr(spec_info, "kv_indptr", None) is None
+                else kv_indptr[-1]
+            )
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
         global global_override_indptr_cpu
@@ -2352,9 +2489,18 @@ class FlashInferIndicesUpdaterPrefill:
                 paged_kernel_lens = window.lens
                 kv_start_idx = window.start
                 if use_ragged:
-                    paged_kernel_lens_sum = paged_kernel_lens.sum().item()
+                    if extend_prefix_lens_cpu is not None:
+                        paged_kernel_lens_sum = sum(
+                            min(p, sliding_window_size) for p in extend_prefix_lens_cpu
+                        )
+                    else:
+                        paged_kernel_lens_sum = paged_kernel_lens.sum().item()
                     swa_paged_custom_mask = self._build_swa_prefix_custom_mask(
-                        prefix_lens, seq_lens, kv_start_idx
+                        prefix_lens,
+                        seq_lens,
+                        kv_start_idx,
+                        seq_lens_cpu=seq_lens_cpu,
+                        extend_prefix_lens_cpu=extend_prefix_lens_cpu,
                     )
                 else:
                     if prefix_is_full_seq and seq_lens_cpu is not None:
@@ -2362,6 +2508,18 @@ class FlashInferIndicesUpdaterPrefill:
                         # summing the host mirror avoids draining the stream.
                         paged_kernel_lens_sum = int(
                             torch.clamp(seq_lens_cpu, max=sliding_window_size).sum()
+                        )
+                    elif (
+                        not prefix_is_full_seq
+                        and seq_lens_cpu is not None
+                        and extend_prefix_lens_cpu is not None
+                        and len(seq_lens_cpu) == len(extend_prefix_lens_cpu)
+                    ):
+                        paged_kernel_lens_sum = sum(
+                            min(s, sliding_window_size + s - p)
+                            for s, p in zip(
+                                seq_lens_cpu.tolist(), extend_prefix_lens_cpu
+                            )
                         )
                     else:
                         paged_kernel_lens_sum = paged_kernel_lens.sum().item()
@@ -2408,6 +2566,9 @@ class FlashInferIndicesUpdaterPrefill:
         prefix_lens: torch.Tensor,
         seq_lens: torch.Tensor,
         kv_start_idx: torch.Tensor,
+        *,
+        seq_lens_cpu: Optional[torch.Tensor] = None,
+        extend_prefix_lens_cpu: Optional[List[int]] = None,
     ) -> Optional[torch.Tensor]:
         """Custom SWA mask for the paged wrapper in the ragged merge_state EXTEND path.
 
@@ -2418,15 +2579,31 @@ class FlashInferIndicesUpdaterPrefill:
         if window is None or window < 0:
             return None
 
-        prefix_lens_cpu = prefix_lens.detach().cpu().tolist()
-        extend_lens_cpu = (seq_lens - prefix_lens).detach().cpu().tolist()
-        kv_start_cpu = kv_start_idx.detach().cpu().tolist()
-        if all(p == 0 for p in prefix_lens_cpu):
+        if (
+            extend_prefix_lens_cpu is not None
+            and seq_lens_cpu is not None
+            and len(seq_lens_cpu) == len(extend_prefix_lens_cpu)
+        ):
+            prefix_lens_cpu = extend_prefix_lens_cpu
+            extend_lens_cpu = [
+                s - p for s, p in zip(seq_lens_cpu.tolist(), prefix_lens_cpu)
+            ]
+            kv_start_cpu = [max(0, p - window) for p in prefix_lens_cpu]
+        else:
+            prefix_lens_cpu = prefix_lens.detach().cpu().tolist()
+            extend_lens_cpu = (seq_lens - prefix_lens).detach().cpu().tolist()
+            kv_start_cpu = kv_start_idx.detach().cpu().tolist()
+
+        # Minimum k_abs - (q_abs - window) sits at k = kv_start, q = prefix_len + extend_len - 1.
+        need_mask = any(
+            (p - s) > 0 and e > 0 and s < p + e - 1 - window
+            for p, e, s in zip(prefix_lens_cpu, extend_lens_cpu, kv_start_cpu)
+        )
+        if not need_mask:
             return None
 
         device = prefix_lens.device
         mask_parts: List[torch.Tensor] = []
-        need_mask = False
         for prefix_len, extend_len, kv_start in zip(
             prefix_lens_cpu, extend_lens_cpu, kv_start_cpu
         ):
@@ -2435,13 +2612,8 @@ class FlashInferIndicesUpdaterPrefill:
                 continue
             q_abs = torch.arange(extend_len, device=device).view(-1, 1) + prefix_len
             k_abs = torch.arange(paged_len, device=device).view(1, -1) + kv_start
-            block = (k_abs >= (q_abs - window)).to(torch.uint8)
-            if not bool(block.all()):
-                need_mask = True
-            mask_parts.append(block.view(-1))
+            mask_parts.append((k_abs >= (q_abs - window)).to(torch.uint8).view(-1))
 
-        if not need_mask or not mask_parts:
-            return None
         return torch.cat(mask_parts)
 
     def update_cross_attention(
@@ -2531,6 +2703,13 @@ class FlashInferIndicesUpdaterPrefill:
         runner_ids = self.attn_backend.runner_ids
         use_swa_source = use_sliding_window_kv_pool and runner_ids.reads_are_translated
         read_kind = IdSpaceKind.SLIDING_WINDOW if use_swa_source else IdSpaceKind.FULL
+        need_swa_translate = use_sliding_window_kv_pool and not use_swa_source
+        token_mapping = (
+            _swa_fused_token_mapping(self._swa_kv_pool, runner_ids=runner_ids)
+            if need_swa_translate
+            else None
+        )
+        translated = False
         if spec_info is None:
             assert prefix_lens is not None
             assert len(seq_lens) == len(req_pool_indices)
@@ -2556,7 +2735,7 @@ class FlashInferIndicesUpdaterPrefill:
                     dtype=torch.int32,
                     device=req_pool_indices.device,
                 )
-                runner_ids.pack_read_stream(
+                translated = runner_ids.pack_read_stream(
                     plan,
                     req_pool_indices=req_pool_indices,
                     seq_lens=paged_kernel_lens,
@@ -2564,6 +2743,7 @@ class FlashInferIndicesUpdaterPrefill:
                     out=kv_indices,
                     kv_start_idx=kv_start_idx,
                     kind=read_kind,
+                    token_mapping=token_mapping,
                 )
             qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
             qo_indptr = qo_indptr[: bs + 1]
@@ -2573,6 +2753,10 @@ class FlashInferIndicesUpdaterPrefill:
             assert isinstance(spec_info, SpecInput)
             # Every mode reads from its window read's first token on; a mask
             # it returns carries the window.
+            on_device = (
+                getattr(wrapper_paged.begin_forward, "func", None)
+                is device_prefill_plan
+            )
             kv_indices, kv_indptr, qo_indptr, custom_mask = (
                 spec_info.generate_attn_arg_prefill(
                     req_pool_indices=req_pool_indices,
@@ -2582,8 +2766,15 @@ class FlashInferIndicesUpdaterPrefill:
                     plan=plan,
                     kind=read_kind,
                     window=window,
+                    token_mapping=token_mapping,
+                    **(
+                        dict(kv_indices_buf=wrapper_paged._paged_kv_indices_buf)
+                        if on_device
+                        else {}
+                    ),
                 )
             )
+            translated = token_mapping is not None
 
         # extend part
         if use_ragged:
@@ -2599,9 +2790,13 @@ class FlashInferIndicesUpdaterPrefill:
                 window_left=window.window if window is not None else -1,
             )
 
-        if use_sliding_window_kv_pool and not use_swa_source:
+        if need_swa_translate and not translated:
             assert self._swa_kv_pool is not None
-            kv_last_index = kv_indptr[-1]
+            kv_last_index = (
+                paged_kernel_lens_sum
+                if spec_info is None and custom_kv_indices is None
+                else kv_indptr[-1]
+            )
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
         # cached part
@@ -2643,6 +2838,8 @@ class FlashInferIndicesUpdaterPrefill:
         # host-known qo/kv layout from the caller. Assert rather than silently
         # fall back to plan()'s blocking D2H on the replay hot-path.
         paged_plan_kwargs = {}
+        if spec_info is not None and on_device:
+            paged_plan_kwargs["max_rows_per_request"] = spec_info.draft_token_num
         num_tokens_per_req = (
             spec_info.num_tokens_per_req if spec_info is not None else None
         )
