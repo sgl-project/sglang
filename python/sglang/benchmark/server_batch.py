@@ -424,6 +424,11 @@ def _warmup_cache(
     print("Cache warmup completed")
 
 
+# How long /flush_cache waits for the engine to go idle; under the request's
+# DEFAULT_TIMEOUT, so the engine answers first.
+FLUSH_IDLE_TIMEOUT_S = 300
+
+
 def _flush_cache_with_retry(
     url: str, endpoint: str, max_retries: int = 3, admin_api_key: Optional[str] = None
 ):
@@ -706,7 +711,13 @@ def run_one_case(
     ignore_eos = not bench_args.disable_ignore_eos
     # Where the batch's prompts go; item i goes to gen_bases[i % len(gen_bases)].
     gen_bases = listener_urls or [url]
-    _flush_cache_with_retry(url, "/flush_cache", admin_api_key=admin_api_key)
+    # HiCache write-backs of the last case outlive its responses, and the
+    # scheduler refuses a flush until they finish: let it wait for idle.
+    _flush_cache_with_retry(
+        url,
+        f"/flush_cache?timeout={FLUSH_IDLE_TIMEOUT_S}",
+        admin_api_key=admin_api_key,
+    )
     # /flush_cache resets the radix tree and the host tier; a storage tier
     # persists across it and would serve the same prompts on the next case.
     if bench_args.flush_hicache_storage:
