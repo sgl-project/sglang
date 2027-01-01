@@ -186,6 +186,7 @@ struct QuantKernelParams {
   detail::ScaleStoreArgs scale;
   uint32_t num_tokens;   // tokens_pad for the masked kernel
   uint32_t hidden_size;  // = num_groups * kGroupSize
+  float swiglu_limit;    // > 0: clamp gate to (-inf, L] and up to [-L, L]
 };
 
 struct MaskedQuantKernelParams {
@@ -299,16 +300,24 @@ struct QuantTrait {
     if constexpr (kFuseSiluAndMul) {
       in_vec_t up;
       up.load(token_in + group_offset + params.hidden_size, lane_id);
+      const float limit = params.swiglu_limit;
 #pragma unroll
       for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-        const auto gate = cast<float2>(in[i]);
+        auto gate = cast<float2>(in[i]);
+        auto up_v = up[i];
+        if (limit > 0.0f) {
+          gate.x = fminf(gate.x, limit);
+          gate.y = fminf(gate.y, limit);
+          const auto uf = cast<float2>(up_v);
+          up_v = cast<T2>(float2{fmaxf(fminf(uf.x, limit), -limit), fmaxf(fminf(uf.y, limit), -limit)});
+        }
         if constexpr (kDenseSiluAndMul) {
           // Match dense activation.cuh: round the product, not SiLU, to T.
-          const auto up_f32 = cast<float2>(up[i]);
+          const auto up_f32 = cast<float2>(up_v);
           in[i] = cast<T2>(float2{activation::silu(gate.x) * up_f32.x, activation::silu(gate.y) * up_f32.y});
         } else {
           const auto act = cast<T2>(float2{detail::silu(gate.x), detail::silu(gate.y)});
-          in[i] = __hmul2(act, up[i]);
+          in[i] = __hmul2(act, up_v);
         }
       }
     }
@@ -628,6 +637,7 @@ QuantHostContext<Trait> build_quant_context( //
               .scale = scale_args,
               .num_tokens = num_tokens,
               .hidden_size = hidden_size,
+              .swiglu_limit = 0.0f,
           },
       .num_experts = num_experts,
       .device = device.unwrap(),
@@ -672,8 +682,10 @@ struct PerTokenGroupQuantFlatKernel {
       kFuseSiluAndMul,
       kDenseSiluAndMul>;
 
-  static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
-    const auto ctx = build_quant_context<Trait, /*kMasked=*/false>(input, output_q, output_s);
+  static void
+  run(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s, double swiglu_limit) {
+    auto ctx = build_quant_context<Trait, /*kMasked=*/false>(input, output_q, output_s);
+    ctx.params.swiglu_limit = static_cast<float>(swiglu_limit);
     launch_flat_kernel<Trait, kUsePDL, /*kSortedRows=*/false>(ctx, ctx.params);
   }
 };

@@ -38,7 +38,6 @@ def _mla_cast_fp8_kernel(
     # +-448, as torch's CUDA cast does (__NV_SATFINITE); bf16 -> fp32 is exact.
     pid = tl.program_id(0).to(tl.int64)
     nope = tl.arange(0, NOPE_DIM)
-    rope = tl.arange(0, ROPE_DIM)
     if (not CAST_K) or (pid < q_progs):
         token = pid // Q_GROUPS
         group = (pid % Q_GROUPS).to(tl.int32)
@@ -51,22 +50,25 @@ def _mla_cast_fp8_kernel(
             + nope[None, :],
             mask=live,
         )
-        b = tl.load(
-            q_rope
-            + token * q_rope_token_stride
-            + heads[:, None] * q_rope_head_stride
-            + rope[None, :],
-            mask=live,
-        )
         rows = q_out + (token * NUM_HEADS + heads[:, None]) * (NOPE_DIM + ROPE_DIM)
         tl.store(
             rows + nope[None, :], a.to(tl.float32).to(q_out.dtype.element_ty), mask=live
         )
-        tl.store(
-            rows + NOPE_DIM + rope[None, :],
-            b.to(tl.float32).to(q_out.dtype.element_ty),
-            mask=live,
-        )
+        # tl.arange rejects an empty range, so NoPE (ROPE_DIM=0) skips statically.
+        if ROPE_DIM > 0:
+            rope = tl.arange(0, ROPE_DIM)
+            b = tl.load(
+                q_rope
+                + token * q_rope_token_stride
+                + heads[:, None] * q_rope_head_stride
+                + rope[None, :],
+                mask=live,
+            )
+            tl.store(
+                rows + NOPE_DIM + rope[None, :],
+                b.to(tl.float32).to(q_out.dtype.element_ty),
+                mask=live,
+            )
     else:
         k_tok = (pid - q_progs) * BLOCK_K + tl.arange(0, BLOCK_K)
         k_live = k_tok[:, None] < k_tokens
@@ -74,20 +76,22 @@ def _mla_cast_fp8_kernel(
             k_nope + k_tok[:, None] * k_nope_token_stride + nope[None, :],
             mask=k_live,
         )
-        k_b = tl.load(
-            k_rope + k_tok[:, None] * k_rope_token_stride + rope[None, :],
-            mask=k_live,
-        )
         tl.store(
             k_nope_out + k_tok[:, None] * NOPE_DIM + nope[None, :],
             k_a.to(tl.float32).to(k_nope_out.dtype.element_ty),
             mask=k_live,
         )
-        tl.store(
-            k_rope_out + k_tok[:, None] * ROPE_DIM + rope[None, :],
-            k_b.to(tl.float32).to(k_rope_out.dtype.element_ty),
-            mask=k_live,
-        )
+        if ROPE_DIM > 0:
+            rope = tl.arange(0, ROPE_DIM)
+            k_b = tl.load(
+                k_rope + k_tok[:, None] * k_rope_token_stride + rope[None, :],
+                mask=k_live,
+            )
+            tl.store(
+                k_rope_out + k_tok[:, None] * ROPE_DIM + rope[None, :],
+                k_b.to(tl.float32).to(k_rope_out.dtype.element_ty),
+                mask=k_live,
+            )
 
 
 @triton.jit
@@ -171,7 +175,6 @@ def mla_cast_fp8_supported(
         and k_nope.shape[-1] == nope_dim
         and k_rope.shape[-1] == rope_dim
         and nope_dim > 0
-        and rope_dim > 0
         and nope_dim & (nope_dim - 1) == 0
         and rope_dim & (rope_dim - 1) == 0
         and all(t.stride(-1) == 1 for t in (q_nope, q_rope, k_nope, k_rope))
@@ -193,6 +196,7 @@ def mla_cast_fp8(
     ``q_nope``/``q_rope`` are ``[q_tokens, heads, dim]`` and ``k_nope``/``k_rope``
     ``[k_tokens, dim]`` (independent token counts for prefill CP), with any token
     and head strides and a unit last stride (see :func:`mla_cast_fp8_supported`).
+    The rope width may be 0 (NoPE models).
     When ``k_nope`` and ``k_rope`` are already float8_e4m3fn they pass through
     without copying.
     """
