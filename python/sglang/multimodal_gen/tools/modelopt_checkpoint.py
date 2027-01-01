@@ -72,8 +72,23 @@ def load_config(model_dir: str) -> dict:
         return json.load(f)
 
 
-def prepare_output_dir(source_dir: str, output_dir: str, *, overwrite: bool) -> Path:
+def prepare_output_dir(
+    source_dir: str,
+    output_dir: str,
+    *,
+    overwrite: bool,
+    additional_input_paths: Iterable[str | Path | None] = (),
+) -> Path:
     output_path = Path(output_dir).expanduser().resolve()
+    source_path = Path(source_dir).resolve()
+    if output_path.is_relative_to(source_path) or any(
+        Path(path).expanduser().resolve().is_relative_to(output_path)
+        for path in (source_dir, *additional_input_paths)
+        if path is not None
+    ):
+        raise ValueError(
+            f"Output directory overlaps an input checkpoint: {output_path}"
+        )
     if output_path.exists():
         if not overwrite:
             raise FileExistsError(
