@@ -8,7 +8,10 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.beam_search.batch_tail import append_beam_tail
+from sglang.srt.beam_search.beam_group import BeamGroup
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
+from sglang.srt.lora.backend.chunked_backend import ChunkedSgmvLoRABackend
 from sglang.srt.lora.backend.triton_backend import (
     TritonLoRABackend,
     gather_dp_attention_lora_batch_info,
@@ -17,7 +20,10 @@ from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import LoRABatchInfo
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    build_forward_lora_ids,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -215,6 +221,56 @@ def test_dp_cuda_graph_global_routing_does_not_require_logprob_metadata(
     assert global_batch_info is graph_batch_info
     assert _routes(global_batch_info) == [1, 2, 0, 0]
     assert lm_head_batch_infos is None
+
+
+def test_beam_tail_decode_pads_lora_ids_for_member_rows():
+    """Beam member rows appended after batch.reqs decode unadapted and must
+    receive None entries in ForwardBatch.lora_ids so per-row LoRA segmentation
+    matches ForwardBatch.batch_size."""
+    group = BeamGroup(
+        beam_width=4, max_new_tokens=3, device="cpu", device_history=True
+    )
+    group.member_rows_cpu = torch.tensor([2, 3, 4], dtype=torch.int64)
+    group.member_rows = group.member_rows_cpu
+    reqs = [
+        SimpleNamespace(lora_id="adapter", beam_group=None),
+        SimpleNamespace(lora_id=None, beam_group=group),
+    ]
+    batch = SimpleNamespace(
+        reqs=reqs,
+        forward_mode=ForwardMode.DECODE,
+        device=torch.device("cpu"),
+        beam_tail=None,
+        req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+        req_pool_indices_cpu=torch.tensor([0, 1], dtype=torch.int64),
+        seq_lens=torch.tensor([6, 5], dtype=torch.int64),
+        seq_lens_cpu=torch.tensor([6, 5], dtype=torch.int64),
+        orig_seq_lens=torch.tensor([6, 5], dtype=torch.int64),
+        seq_lens_sum=None,
+    )
+    append_beam_tail(batch)
+
+    lora_ids = build_forward_lora_ids(batch)
+    assert lora_ids == ["adapter", None, None, None, None]
+
+    tokens = torch.zeros(len(batch.seq_lens), dtype=torch.int64)
+    forward_batch = ForwardBatch(
+        forward_mode=ForwardMode.DECODE,
+        batch_size=len(batch.seq_lens),
+        input_ids=tokens,
+        req_pool_indices=batch.req_pool_indices,
+        seq_lens=batch.seq_lens,
+        out_cache_loc=tokens,
+        seq_lens_sum=int(batch.seq_lens.sum()),
+        lora_ids=lora_ids,
+    )
+    weight_indices = [1 if uid is not None else 0 for uid in forward_batch.lora_ids]
+    permutation, weights_reordered = ChunkedSgmvLoRABackend._get_permutation(
+        seq_weight_indices=weight_indices,
+        forward_batch=forward_batch,
+    )
+    assert permutation.tolist() == [1, 2, 3, 4, 0]
+    assert weights_reordered.tolist() == [0, 0, 0, 0, 1]
 
 
 if __name__ == "__main__":
