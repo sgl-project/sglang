@@ -45,11 +45,13 @@ def could_start_header(text: str) -> bool:
         return True
     if not (stripped.startswith("to=") or "to=".startswith(stripped[:3])):
         return False
-    if MESSAGE in stripped:
-        return True
     recipient, angle, marker = stripped[3:].partition("<")
     if any(c.isspace() for c in recipient):
         return False
+    if MESSAGE in stripped:
+        # <|message|> must open right after the recipient; a later occurrence
+        # (after another "<") is quoted text, not a header.
+        return ("<" + marker).startswith(MESSAGE)
     return not angle or MESSAGE.startswith("<" + marker)
 
 

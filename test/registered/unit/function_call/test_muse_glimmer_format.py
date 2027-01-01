@@ -92,6 +92,32 @@ class TestCouldStartHeader(CustomTestCase):
         self.assertFalse(could_start_header("to=foo<|eom"))
         self.assertFalse(could_start_header("to=foo<x"))
 
+    def test_prose_quoting_message_marker_is_rejected(self):
+        # Whitespace before a later <|message|> means prose, even though the
+        # marker is present (regression for #57232).
+        self.assertFalse(
+            could_start_header(
+                "to=user is a recipient. <|message|> precedes "
+                "<atem:function_calls> syntax."
+            )
+        )
+        self.assertFalse(could_start_header("to=foo bar<|message|>"))
+        self.assertFalse(could_start_header("to=user\n<|message|>"))
+
+    def test_message_marker_must_follow_recipient_directly(self):
+        # Another "<" before <|message|> means the marker does not open a body.
+        self.assertFalse(could_start_header("to=foo<x <|message|> y"))
+        self.assertFalse(could_start_header("to=foo < <|message|>"))
+
+    def test_complete_headers_are_accepted(self):
+        self.assertTrue(could_start_header("to=user<|message|>hello"))
+        self.assertTrue(could_start_header("to=echo<|message|><atem:function_calls>"))
+        self.assertTrue(could_start_header(" to=self<|message|>reasoning"))
+        self.assertTrue(could_start_header("to=user<|message|>"))
+        # An empty recipient still reaches <|message|> directly.
+        self.assertTrue(could_start_header("to=<|message|>hello"))
+        self.assertTrue(could_start_header("to=<|mess"))
+
 
 if __name__ == "__main__":
     import unittest

@@ -229,6 +229,77 @@ class TestMuseGlimmerDetector(CustomTestCase):
             self.assertEqual(streamed, text)
             self.assertEqual(detector._buffer, "", "text stranded in the buffer")
 
+    def parse_streaming_with_finish(self, text, chunk_size):
+        detector = MuseGlimmerDetector()
+        normal, calls = [], []
+        for i in range(0, len(text), chunk_size):
+            result = detector.parse_streaming_increment(
+                text[i : i + chunk_size], self.tools
+            )
+            normal.append(result.normal_text)
+            calls.extend(
+                (c.name, json.loads(c.parameters)) for c in result.calls if c.name
+            )
+        end = detector.finish(self.tools)
+        normal.append(end.normal_text)
+        calls.extend((c.name, json.loads(c.parameters)) for c in end.calls if c.name)
+        return "".join(normal), calls
+
+    def test_unframed_prose_starting_with_to_equals_keeps_leading_text(self):
+        """Unframed prose that starts with to= and later quotes <|message|> is
+        not a channel header. Non-streaming used to read it as one and silently
+        drop everything up to and including the marker, while streaming kept it
+        (regression for #57232)."""
+        for text in (
+            "to=user is a recipient. <|message|> precedes "
+            "<atem:function_calls> syntax.",
+            "to=foo<x <|message|> y",
+            "to=foo bar<|message|>quoted",
+        ):
+            normal, calls = self.parse(text)
+            self.assertEqual(calls, [], text)
+            self.assertEqual(normal, text)
+            for chunk_size in (1, 2, 3, 5, 7, 13, 29, 100):
+                self.assertEqual(
+                    self.parse_streaming_with_finish(text, chunk_size),
+                    (text, []),
+                    f"streaming diverged at chunk_size={chunk_size} for {text!r}",
+                )
+
+    def test_control_framed_tool_call_and_answer_still_parse(self):
+        """Valid to=<recipient><|message|> headers keep parsing as before."""
+        text = f"to={DOUBLED}<|message|>{atem(DOUBLED, city='Paris')}"
+        normal, calls = self.parse(text)
+        self.assertEqual(calls, [("get_weather", {"city": "Paris"})])
+        self.assertEqual(normal, "")
+        self.assert_streaming_matches(text)
+
+        text = "to=user<|message|>It is sunny.<|eot|>"
+        normal, calls = self.parse(text)
+        self.assertEqual(calls, [])
+        self.assertEqual(normal, "It is sunny.")
+        self.assert_streaming_matches(text)
+
+        text = (
+            f"<|start|>assistant to={DOUBLED}<|message|>"
+            f"{atem(DOUBLED, city='Tokyo')}<|eom|>"
+            f"<|start|>assistant to=user<|message|>Done."
+        )
+        normal, calls = self.parse(text)
+        self.assertEqual(calls, [("get_weather", {"city": "Tokyo"})])
+        self.assertIn("Done.", normal)
+        self.assert_streaming_matches(text)
+
+    def test_reasoning_parser_keeps_unframed_prose_quoting_message(self):
+        """The Muse reasoning parser shares could_start_header and had the
+        same non-streaming/streaming mismatch."""
+        text = (
+            "to=user is a recipient. <|message|> precedes <atem:function_calls> syntax."
+        )
+        reasoning, normal = ReasoningParser("muse").parse_non_stream(text)
+        self.assertEqual(reasoning, "")
+        self.assertEqual(normal, text)
+
     def test_unframed_atem_is_content_not_a_call(self):
         """Deliberately stricter than the vendor; see ``_is_tool_channel``."""
         text = atem(DOUBLED, city="Paris")
