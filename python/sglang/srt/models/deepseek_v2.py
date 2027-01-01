@@ -303,6 +303,16 @@ _enable_pcg_dsv2_dual_stream = (
     _is_cuda and envs.SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM.get()
 )
 
+_mori_shared_stream: Optional[torch.cuda.Stream] = None
+
+
+def _get_mori_shared_stream() -> torch.cuda.Stream:
+    # One side stream for every MoE layer: each layer joins it before the next starts.
+    global _mori_shared_stream
+    if _mori_shared_stream is None:
+        _mori_shared_stream = torch.cuda.Stream()
+    return _mori_shared_stream
+
 
 def _silu_and_mul_fp8_quant(
     gate_up: torch.Tensor, *, swiglu_limit: Optional[float] = None
@@ -1169,6 +1179,14 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_mlu()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        if (
+            _is_hip
+            and self.alt_stream is None
+            and get_moe_a2a_backend().is_mori_epv2()
+            and not self._fuse_shared_experts_inside_sbo
+        ):
+            # Overlap the shared expert with the MORI transfer (forward_deepep).
+            self.alt_stream = _get_mori_shared_stream()
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
