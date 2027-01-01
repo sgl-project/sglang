@@ -59,6 +59,7 @@ def _dispatch_mla_subtype(attn, forward_batch):
             attn.rocm_fused_decode_mla
             and forward_batch.forward_mode.is_decode()
             and attn.current_attention_backend == "aiter"
+            and getattr(attn, "rotary_emb", None) is not None
         ):
             return AttnForwardMethod.MLA_FUSED_ROPE_ROCM
         else:

@@ -16,6 +16,7 @@ from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.distributed import (
     divide,
 )
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
@@ -73,7 +74,7 @@ from sglang.srt.runtime_context import (
     get_stream,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import is_xpu
+from sglang.srt.utils import is_hip, is_xpu
 from sglang.srt.utils.common import BumpAllocator
 
 
@@ -776,7 +777,11 @@ class KimiLinearModel(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
-        self.alt_stream = None if is_xpu() else get_stream("alt")
+        self.alt_stream = (
+            None
+            if is_xpu() or (is_hip() and not envs.SGLANG_ROCM_USE_MULTI_STREAM.get())
+            else get_stream("alt")
+        )
 
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,

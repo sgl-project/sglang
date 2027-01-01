@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.fla.op import exp, exp2, log
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
     check_shared_mem,
+    is_amd,
     is_intel,
     is_nvidia,
 )
@@ -1141,7 +1142,9 @@ def chunk_kda_fwd(
     )
     _H_pr = q.shape[-2]
     _B = q.shape[0]
-    _small_grid = _is_small_kda_grid(_B * _NT_pr * _H_pr)
+    # Fusing diagonal and recompute changes bf16 rounding on ROCm and
+    # increases Kimi-Linear's GSM8K variance.
+    _small_grid = not is_amd and _is_small_kda_grid(_B * _NT_pr * _H_pr)
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
