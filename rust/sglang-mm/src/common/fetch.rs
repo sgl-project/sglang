@@ -110,6 +110,21 @@ impl ByteBudget {
         self.claim(n as u64).map_err(|()| over_budget(what))
     }
 
+    /// Charge before loading a payload and refund if the loader declines it.
+    pub fn charge_if_loaded<T>(
+        &self,
+        n: usize,
+        what: &str,
+        load: impl FnOnce() -> Option<T>,
+    ) -> Result<Option<T>, String> {
+        self.charge_existing(n, what)?;
+        let loaded = load();
+        if loaded.is_none() {
+            self.release(n as u64);
+        }
+        Ok(loaded)
+    }
+
     /// Give back bytes claimed for a chunk but not filled by the read.
     fn release(&self, n: u64) {
         self.0.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
@@ -123,11 +138,13 @@ pub fn fetch_bytes(src: &str) -> Result<Vec<u8>, String> {
     fetch_bytes_budgeted(src, &ByteBudget::new(MAX_FETCH_BYTES))
 }
 
-fn fetch_local_with_policy(
-    src: &str,
-    budget: &ByteBudget,
-    policy: &MediaPolicy,
-) -> Result<Vec<u8>, String> {
+pub fn is_local_media_source(src: &str, policy: &MediaPolicy) -> bool {
+    src.starts_with("file://")
+        || src.starts_with('/') && policy.allow_local && std::path::Path::new(src).exists()
+}
+
+/// Open local media according to the configured policy without blocking on a FIFO.
+pub fn open_local_with_policy(src: &str, policy: &MediaPolicy) -> Result<std::fs::File, String> {
     if !policy.allow_local {
         return Err("Local media files are not allowed".into());
     }
@@ -146,9 +163,13 @@ fn fetch_local_with_policy(
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let file = options
+    options
         .open(path)
-        .map_err(|e| format!("media fetch: open local file: {}", e.kind()))?;
+        .map_err(|e| format!("media fetch: open local file: {}", e.kind()))
+}
+
+/// Check an opened inode's type and configured local media size limit.
+pub fn local_media_len(file: &std::fs::File, policy: &MediaPolicy) -> Result<u64, String> {
     let metadata = file
         .metadata()
         .map_err(|e| format!("media fetch: stat local file: {e}"))?;
@@ -159,6 +180,16 @@ fn fetch_local_with_policy(
     if policy.max_file_bytes != 0 && expected > policy.max_file_bytes {
         return Err("Local media exceeds the file size limit".into());
     }
+    Ok(expected)
+}
+
+/// Buffer an already opened local file, allowing mapping to fall back on the same inode.
+pub fn read_local_file_budgeted(
+    file: std::fs::File,
+    budget: &ByteBudget,
+    policy: &MediaPolicy,
+) -> Result<Vec<u8>, String> {
+    let expected = local_media_len(&file, policy)?;
     budget
         .claim(expected)
         .map_err(|()| over_budget("local file"))?;
@@ -189,10 +220,9 @@ pub fn fetch_with_policy(
     if src.starts_with("http://") || src.starts_with("https://") {
         return http_get(src, budget, policy);
     }
-    if src.starts_with("file://")
-        || src.starts_with('/') && policy.allow_local && std::path::Path::new(src).exists()
-    {
-        return fetch_local_with_policy(src, budget, policy);
+    if is_local_media_source(src, policy) {
+        let file = open_local_with_policy(src, policy)?;
+        return read_local_file_budgeted(file, budget, policy);
     }
     if let Some(rest) = src.strip_prefix("data:") {
         let encoded = rest
