@@ -1408,7 +1408,11 @@ class LayerwiseOffloadManager:
                 gpu_buffer = torch.empty(
                     cpu_buffer.shape, dtype=dtype, device=self.device
                 )
-                gpu_buffer.copy_(cpu_buffer, non_blocking=non_blocking)
+                gpu_buffer.copy_(
+                    cpu_buffer,
+                    non_blocking=non_blocking
+                    and (not current_platform.is_xpu() or cpu_buffer.is_pinned()),
+                )
                 # offsets count elements, so they still index the cast buffer
                 gpu_buffers[dtype] = self._in_use_dtype(gpu_buffer)
 
@@ -1453,7 +1457,11 @@ class LayerwiseOffloadManager:
                         dtype=meta["dtype"],
                         device=self.device,
                     )
-                    gpu_tensor.copy_(cpu_tensor, non_blocking=non_blocking)
+                    gpu_tensor.copy_(
+                        cpu_tensor,
+                        non_blocking=non_blocking
+                        and (not current_platform.is_xpu() or cpu_tensor.is_pinned()),
+                    )
                     target.data = self._wrap_for_target(
                         target, self._in_use_dtype(gpu_tensor)
                     )
