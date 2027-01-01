@@ -17,7 +17,20 @@ logger = logging.getLogger(__name__)
 
 
 def _zstd_decompress(raw: bytes) -> bytes:
-    return zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw)).read()
+    decompressor = zstandard.ZstdDecompressor()
+    frame = decompressor.decompressobj()
+    output = io.BytesIO()
+    chunk_size = zstandard.DECOMPRESSION_RECOMMENDED_INPUT_SIZE
+    for offset in range(0, len(raw), chunk_size):
+        chunk = raw[offset : offset + chunk_size]
+        while chunk:
+            if frame.eof:
+                frame = decompressor.decompressobj()
+            output.write(frame.decompress(chunk))
+            chunk = frame.unused_data
+    if not frame.eof:
+        raise ValueError("Incomplete zstd frame")
+    return output.getvalue()
 
 
 _DECOMPRESSORS = {"zstd": _zstd_decompress}
