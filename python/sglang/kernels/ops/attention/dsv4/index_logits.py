@@ -220,6 +220,15 @@ def sparse_logits(
     ue8m0), ``k_cache`` ``[pages, page_size, 1, 68]`` uint8 whose page stride is
     a multiple of 512 bytes, ``weights`` ``[rows, heads]`` bf16, ``schedule`` the
     ``build_sparse_indexer_schedule`` of the ``topk_blocks`` published blocks."""
+    from .fp4_sparse_mqa_logits_sm120 import (
+        fp4_paged_sparse_mqa_logits_sm120,
+        is_sm120_fp4_sparse_mqa_supported,
+    )
+
+    if is_sm120_fp4_sparse_mqa_supported():
+        return fp4_paged_sparse_mqa_logits_sm120(
+            q_fp4, q_sf, k_cache, weights, schedule, topk_blocks
+        )
     import deep_gemm
 
     return deep_gemm.fp8_fp4_paged_sparse_mqa_logits(

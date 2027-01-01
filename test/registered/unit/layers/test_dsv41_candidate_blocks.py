@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -149,6 +150,74 @@ class TestBlockIdsTail(CustomTestCase):
             ).tolist(),
             [3, 4, 5, 6, 7],
         )
+
+
+class TestMakeCandidateIndexerSm120(CustomTestCase):
+    def _make(
+        self, *, cp_size=1, topk_blocks=2048, block_size=8, deep_gemm_prefill=True
+    ):
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+        from sglang.srt.layers.attention.dsv4 import v41_indexer
+        from sglang.srt.layers.attention.dsv4.v41_indexer import dense_blocks
+        from sglang.srt.layers.attention.dsv4.v41_indexer.selector import TopKSelector
+
+        with (
+            patch.object(
+                v41_indexer, "is_sm120_fp4_sparse_mqa_supported", return_value=True
+            ),
+            patch.object(
+                v41_indexer, "preload_fp4_sparse_mqa_logits_sm120", return_value=None
+            ),
+            patch.object(
+                v41_indexer, "_use_deep_gemm_prefill", return_value=deep_gemm_prefill
+            ),
+            patch.object(v41_indexer, "_use_sm90_prefill_scores", return_value=False),
+            patch.object(
+                dense_blocks,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=False, is_sm120=True),
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_cp_size=cp_size),
+            ),
+            patch.object(torch.cuda, "Stream", return_value=None),
+        ):
+            return v41_indexer.make_candidate_indexer(
+                token_to_kv_pool=SimpleNamespace(),
+                req_to_token=torch.empty((1, 8), dtype=torch.int32),
+                page_size=256,
+                candidate_topk_blocks=topk_blocks,
+                candidate_block_size=block_size,
+                selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+            )
+
+    def test_sm120_routes_prefill_to_sparse_table_and_decode_to_dense_blocks(self):
+        from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+            DenseBlocksBackend,
+        )
+        from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
+            SparseTableBackend,
+        )
+
+        prefill, decode = self._make()
+        self.assertIsInstance(prefill, SparseTableBackend)
+        self.assertIsInstance(decode, DenseBlocksBackend)
+
+        for kwargs in (
+            dict(cp_size=2),
+            dict(topk_blocks=0),
+            dict(topk_blocks=4096),
+            dict(deep_gemm_prefill=False),
+        ):
+            with self.subTest(**kwargs):
+                prefill_fb, decode_fb = self._make(**kwargs)
+                self.assertIsInstance(prefill_fb, DenseBlocksBackend)
+                self.assertIsInstance(decode_fb, DenseBlocksBackend)
+
+        # Real SM120 decode DenseBlocksBackend only supports block_size == 8.
+        with self.assertRaises(AssertionError):
+            self._make(block_size=16)
 
 
 if __name__ == "__main__":

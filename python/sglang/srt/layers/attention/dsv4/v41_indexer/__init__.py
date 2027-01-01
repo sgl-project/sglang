@@ -12,6 +12,10 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import is_fp4_indexer_supported
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
+from sglang.kernels.ops.attention.dsv4.fp4_sparse_mqa_logits_sm120 import (
+    is_sm120_fp4_sparse_mqa_supported,
+    preload_fp4_sparse_mqa_logits_sm120,
+)
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     flat_index_logits_widen_to_fp8,
     index_weights_dtype,
@@ -151,11 +155,28 @@ def make_candidate_indexer(
         selector=selector,
     )
     # Without candidate blocks no layer is a candidate source or consumer.
-    # Stays strict SM100 on purpose: the sparse-table path needs DeepGEMM's
-    # paged sparse mqa-logits, whose kernels assert arch == 10, so widening
-    # this gate would only turn the dense-blocks fallback into a startup
-    # RuntimeError on SM120 (see #49173).
-    if not is_sm100() or candidate_topk_blocks <= 0:
+    if candidate_topk_blocks <= 0:
+        return dense_blocks, dense_blocks
+    if (
+        is_sm120_fp4_sparse_mqa_supported()
+        and candidate_topk_blocks <= 2048
+        and candidate_block_size == CANDIDATE_BLOCK_SIZE
+    ):
+        if not use_deep_gemm_prefill or get_parallel().attn_cp_size > 1:
+            return dense_blocks, dense_blocks
+        from .sparse_table import SparseTableBackend
+
+        preload_fp4_sparse_mqa_logits_sm120()
+        sparse_table = SparseTableBackend(
+            token_to_kv_pool=token_to_kv_pool,
+            page_size=page_size,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+            selector=selector,
+        )
+        return sparse_table, dense_blocks
+    # DeepGEMM's paged sparse mqa-logits kernels assert arch == 10 (see #49173).
+    if not is_sm100():
         return dense_blocks, dense_blocks
 
     from sglang.srt.layers.deep_gemm_wrapper.configurer import (

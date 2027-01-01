@@ -693,6 +693,18 @@ register_op(
     target="sglang.kernels.ops.attention.inkling2_rel_verify_mxfp8_sm120:rel_verify_mxfp8_partials_sm120",
 )
 
+for _fn in (
+    "build_sparse_indexer_schedule_sm120",
+    "fp4_paged_sparse_mqa_logits_sm120",
+):
+    register_op(
+        f"attention.dsv4_{_fn}",
+        KernelBackend.JIT,
+        _SM120_OR_SM121,
+        target=f"sglang.kernels.ops.attention.dsv4.fp4_sparse_mqa_logits_sm120:{_fn}",
+    )
+del _fn
+
 
 for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     register_op(
