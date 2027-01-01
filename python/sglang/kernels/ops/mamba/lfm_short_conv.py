@@ -249,7 +249,7 @@ def can_use_fused_lfm_short_conv(
     """Return whether the exact LFM2 BF16 width-3 contract is satisfied."""
     return (
         b.is_cuda
-        and current_arch().is_sm(9, 0)
+        and (current_arch().is_sm(9, 0) or current_arch().is_sm(8, 0))
         and b.device == c.device == x.device == weight.device == state.device
         and b.dtype == c.dtype == x.dtype == torch.bfloat16
         and b.shape == c.shape == x.shape
