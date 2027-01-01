@@ -1122,6 +1122,8 @@ Hooks can be registered using the **imperative API** or the **decorator API**:
 
 ```python
 # --- Imperative API ---
+import time
+
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
 def my_timer(original_fn, *args, **kwargs):
@@ -1137,6 +1139,8 @@ HookRegistry.register(
 )
 
 # --- Decorator API ---
+import time
+
 from sglang.srt.plugins.hook_registry import plugin_hook, HookType
 
 @plugin_hook(
