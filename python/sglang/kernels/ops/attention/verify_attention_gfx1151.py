@@ -21,8 +21,8 @@ import triton.language as tl
 
 from sglang.srt.utils import is_gfx115_supported
 
-# (BT, warps, HG) = (32, 4, 6) and 20 splits per kv head, swept on gfx1151 with Qwen3.8
-# shapes; HG = 3 avoids the accumulator's register spills but is 2-3x slower
+# BT and 20 splits per kv head swept on gfx1151 with Qwen3.8 shapes;
+# HG = 3 avoids the accumulator's register spills but is 2-3x slower
 NSPLIT = 20
 
 
@@ -188,13 +188,17 @@ def verify_attention_gfx1151(
     nsplit=NSPLIT,
     bt=32,
     num_warps=4,
-    hg=6,
+    hg=None,
 ):
     """``o[b * T + t, h]`` = attention of ``q[b * T + t, h]`` over ``seq_lens[b] + t + 1``
     tokens of request ``b`` (``req_to_token[req_pool_indices[b]]``); ``q`` and ``o`` are
-    ``[B * T, HQ, D]``, the caches ``[slots, HKV, D]``. Graph-capturable."""
+    ``[B * T, HQ, D]``, the caches ``[slots, HKV, D]``. Graph-capturable. ``hg`` defaults
+    to the GQA group size capped at 8: a group of 6 splits GQ=8 into two, the second one
+    padded to 8 rows."""
     rows, hq, d = q.shape
     hkv = k_buffer.shape[1]
+    if hg is None:
+        hg = min(hq // hkv, 8)
     T = num_tokens_per_req
     B = rows // T
     part = torch.empty(rows * hq * nsplit, d, device=q.device, dtype=torch.float32)
