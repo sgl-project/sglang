@@ -91,8 +91,9 @@ class TestAiterUnifiedWindow(CustomTestCase):
         for width in (127, 1023, 2047):
             layer = SimpleNamespace(sliding_window_size=width)
             for full in (False, True):
-                with self.subTest(width=width, full=full), (
-                    envs.SGLANG_AITER_FULL_SLIDING_WINDOW.override(full)
+                with (
+                    self.subTest(width=width, full=full),
+                    envs.SGLANG_AITER_FULL_SLIDING_WINDOW.override(full),
                 ):
                     window = aiter_backend.AiterAttnBackend._unified_window(
                         backend, layer
