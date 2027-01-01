@@ -38,27 +38,81 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <type_traits>
 
 namespace sglang {
 
 namespace device::mxfp4_moe {
 
-inline constexpr uint32_t kMaxM = 256;                   // tokens per call
-inline constexpr uint32_t kMaxWords = kMaxM / 32;        // 32-token words of a token bitmask
 inline constexpr uint32_t kAtomBytes = 512;              // one 128x4 scale atom
 inline constexpr uint32_t kWeightBoxTx = 128 * 128 / 2;  // a 128 x 128 fp4 box: tx counts the packed global bytes
 inline constexpr uint32_t kInfoDepth = 4;  // item info ring; also bounds the claim prefetch (see moe_kernel)
 inline constexpr uint32_t kNumThreads = 256;
 inline constexpr uint32_t kRouteThreads = 1024;
+inline constexpr uint32_t kRouteScanWords = 32;
+inline constexpr uint32_t kRouteStaticSmem = kRouteScanWords * sizeof(uint32_t);
+inline constexpr uint32_t kMaxM = 256;
+inline constexpr uint32_t kMaxWords = kMaxM / 32;
 inline constexpr uint32_t kSmemBudget = 227 * 1024;  // dynamic smem per CTA
 
-template <uint32_t kNumExperts_, uint32_t kTopK_, uint32_t kHidden_, uint32_t kInter_, uint32_t kBlockN_>
+// 32-bit vinfo[v] when kMaxM <= 256 and kMaxRows <= 4096 (e:10, row_base:12, n:6, chunk:4); vinfo[kMaxV] is count.
+struct VInfo32 {
+  using Bits = uint32_t;
+  uint32_t bits;
+  SGL_DEVICE static uint32_t pack(uint32_t e, uint32_t row_base, uint32_t n, uint32_t chunk) {
+    return e | (row_base << 10) | (n << 22) | (chunk << 28);
+  }
+  SGL_DEVICE uint32_t expert() const {
+    return bits & 1023u;
+  }
+  SGL_DEVICE uint32_t row_base() const {
+    return (bits >> 10) & 4095u;
+  }
+  SGL_DEVICE uint32_t num_tokens() const {
+    return (bits >> 22) & 63u;
+  }
+  SGL_DEVICE uint32_t chunk() const {
+    return bits >> 28;
+  }
+};
+using VInfo = VInfo32;
+
+// 64-bit vinfo[v] when kMaxM > 256 or kMaxRows > 4096 (e:16, row_base:24, n:8, chunk:16); vinfo[kMaxV] is count.
+struct VInfo64 {
+  using Bits = uint64_t;
+  uint64_t bits;
+  SGL_DEVICE static uint64_t pack(uint32_t e, uint32_t row_base, uint32_t n, uint32_t chunk) {
+    return uint64_t(e) | (uint64_t(row_base) << 16) | (uint64_t(n) << 40) | (uint64_t(chunk) << 48);
+  }
+  SGL_DEVICE uint32_t expert() const {
+    return static_cast<uint32_t>(bits & 0xFFFFu);
+  }
+  SGL_DEVICE uint32_t row_base() const {
+    return static_cast<uint32_t>((bits >> 16) & 0xFFFFFFu);
+  }
+  SGL_DEVICE uint32_t num_tokens() const {
+    return static_cast<uint32_t>((bits >> 40) & 0xFFu);
+  }
+  SGL_DEVICE uint32_t chunk() const {
+    return static_cast<uint32_t>(bits >> 48);
+  }
+};
+
+template <
+    uint32_t kNumExperts_,
+    uint32_t kTopK_,
+    uint32_t kHidden_,
+    uint32_t kInter_,
+    uint32_t kBlockN_,
+    uint32_t kMaxM_ = kMaxM>
 struct Shape {
   static constexpr uint32_t kNumExperts = kNumExperts_;  // local experts
   static constexpr uint32_t kTopK = kTopK_;
   static constexpr uint32_t kHidden = kHidden_;
   static constexpr uint32_t kInter = kInter_;    // intermediate shard (after padding to 128)
   static constexpr uint32_t kBlockN = kBlockN_;  // tokens per virtual expert = MMA N
+  static constexpr uint32_t kMaxM = kMaxM_;      // tokens per call (256 or 512)
+  static constexpr uint32_t kMaxWords = kMaxM / 32;
   static constexpr uint32_t kMaxRows = kMaxM * kTopK;
   // virtual experts: sum over touched experts of ceil(n_e / kBlockN) <= E + T * top-k / kBlockN
   static constexpr uint32_t kMaxV = kNumExperts + kMaxRows / kBlockN;
@@ -76,24 +130,26 @@ struct Shape {
   static constexpr uint32_t kW13SfPerExpert = 2 * kInter * (kHidden / 32);
   static constexpr uint32_t kW2SfPerExpert = kHidden * (kInter / 32);
 
+  static_assert(kMaxM == 256 || kMaxM == 512, "kMaxM must be 256 or 512");
   static_assert(kHidden % 512 == 0, "FC1 / FC2 K 256 stages, token scale rows in 16-byte vectors");
   static_assert(kInter % 128 == 0, "FC2 K-atoms of 128, intermediate scale atoms of 4 K-blocks");
   static_assert(kBlockN == 16 || kBlockN == 32, "MMA N % 16 at M 128; token scale atom rows < 32 (one per lane)");
   static_assert(kNumExperts % 4 == 0, "the routing kernel zeroes its bitmask in 16-byte vectors");
   static_assert(kNumExperts <= kRouteThreads, "routing: one thread per expert");
-  static_assert(kMaxRows <= 4 * kRouteThreads, "routing: four ids per thread");
-  // VInfo fields: expert 10 bits, first row 12 bits, tokens 6 bits, chunk 4 bits
-  static_assert(kNumExperts <= 1024 && kMaxRows <= 4096 && kBlockN < 64 && kMaxM / kBlockN <= 16);
+  static_assert(kMaxRows < (1u << 16), "routing scan packs (virtual experts, rows) into 16-bit halves");
   static_assert(kMaxV < (1u << 16), "routing scan packs (virtual experts, rows) into 16-bit halves");
+  static_assert(kNumExperts * kMaxWords * 6 + 1024 <= kSmemBudget, "routing dynamic smem");
 
   // workspace (one byte tensor, carved here): counters, vinfo, token bitmasks, intermediate scales, intermediate
+  using VInfo = std::conditional_t<(kMaxM <= 256 && kMaxRows <= 4096), VInfo32, VInfo64>;
+  using VInfoBits = typename VInfo::Bits;
   static constexpr uint64_t align_up(uint64_t x) {
     return (x + 255) / 256 * 256;
   }
   static constexpr uint32_t kActRows = kMaxRows + kBlockN;  // the last virtual expert's token box may read past
   static constexpr uint64_t kCountersOffset = 0;
   static constexpr uint64_t kVInfoOffset = align_up(kCountersOffset + kCounterWords * 4);
-  static constexpr uint64_t kTokenBitsOffset = align_up(kVInfoOffset + (kMaxV + 1) * 4);
+  static constexpr uint64_t kTokenBitsOffset = align_up(kVInfoOffset + (kMaxV + 1) * sizeof(VInfoBits));
   static constexpr uint64_t kActSfOffset = align_up(kTokenBitsOffset + uint64_t(kMaxV) * kMaxWords * 4);
   static constexpr uint64_t kActOffset = align_up(kActSfOffset + uint64_t(kMaxV) * kActSfAtoms * kAtomBytes);
   static constexpr uint64_t kWorkspaceBytes = align_up(kActOffset + uint64_t(kActRows) * kInter);
@@ -184,53 +240,36 @@ struct Ring {
   }
 };
 
-// vinfo[v] of virtual expert v (tokens <= 32, first row < 4096, chunk < 16); vinfo[kMaxV] is their count.
-struct VInfo {
-  uint32_t bits;
-  SGL_DEVICE static uint32_t pack(uint32_t e, uint32_t row_base, uint32_t n, uint32_t chunk) {
-    return e | (row_base << 10) | (n << 22) | (chunk << 28);
-  }
-  SGL_DEVICE uint32_t expert() const {
-    return bits & 1023;
-  }
-  SGL_DEVICE uint32_t row_base() const {
-    return (bits >> 10) & 4095;
-  }
-  SGL_DEVICE uint32_t num_tokens() const {
-    return (bits >> 22) & 63;
-  }
-  SGL_DEVICE uint32_t chunk() const {
-    return bits >> 28;
-  }
-};
-
 // ---- routing ---------------------------------------------------------------------------------------------------
 
-struct RouteParams {
+template <typename VInfoBits>
+struct RouteParamsT {
   const int32_t* __restrict__ topk_ids;  // [T, top-k]: global expert ids, or (id << 16) | bf16(weight) when kPacked
   uint16_t* __restrict__ topk_weights;   // kPacked only: [T, top-k] bf16, the weights of the packed form
   int32_t* __restrict__ expanded_idx;    // [T * top-k] -> permuted row, -1 for an id that is not a local expert
   uint32_t* __restrict__ token_bits;     // [kMaxV, kMaxWords]: v's expert's bitmask, bit t % 32 of word t / 32
-  uint32_t* __restrict__ vinfo;          // [kMaxV + 1]
+  VInfoBits* __restrict__ vinfo;         // [kMaxV + 1]
   uint32_t* __restrict__ counters;       // [kCounterWords], zeroed here for the MoE kernel
   uint32_t num_tokens;
   uint32_t expert_offset;  // global id of local expert 0
 };
+using RouteParams = RouteParamsT<uint32_t>;
 
 // The rows of an expert are its tokens in token order: the rank of token t in expert e is the number of set bits
 // below t in e's token bitmask. The histogram builds the bitmask with atomicOr, which is order-independent, so the
 // tables are deterministic. Ids outside [expert_offset, expert_offset + E) (other EP ranks, -1) get no row.
 // kWords: 32-token words of the bitmask this call needs (ceil(T / 32) rounded up to a power of two); the routing
-// kernel is issue-bound on its one SM, so small T skips the unused words
-template <class S, bool kPacked, uint32_t kWords>
-SGL_DEVICE void route(const RouteParams& p) {
+// kernel is issue-bound on its one SM, so small T skips the unused words.
+template <class S, bool kPacked, uint32_t kWords, uint32_t kMaxWords_, class VInfo_>
+SGL_DEVICE void route_impl(
+    const RouteParamsT<typename VInfo_::Bits>& p,
+    uint32_t* const s_bits,
+    uint16_t* const s_row,
+    uint32_t* const s_scan) {
   constexpr uint32_t kNumExperts = S::kNumExperts, kTopK = S::kTopK, kBlockN = S::kBlockN;
-  static_assert(kWords <= kMaxWords && (kWords & (kWords - 1)) == 0);
-  static_assert(kNumExperts * kWords * 6 + 32 * 4 <= 48 * 1024, "static smem");
+  constexpr uint32_t kIdPasses = (kWords * 32u * kTopK + 4u * kRouteThreads - 1u) / (4u * kRouteThreads);
+  static_assert(kWords <= kMaxWords_ && (kWords & (kWords - 1)) == 0);
   static_assert(kNumExperts >= 32, "invalid ids OR 0 into word lane_id of the first row");
-  __shared__ alignas(16) uint32_t s_bits[kWords][kNumExperts];  // word-major: conflict-free per expert
-  __shared__ uint16_t s_row[kWords][kNumExperts];               // first row of the tokens of word w of expert e
-  __shared__ uint32_t s_scan[32];
   const uint32_t tid = threadIdx.x;
   if (blockIdx.x == 1) {
     // CTA 1 only resets the MoE kernel's counters, once the previous kernels of the stream have completed
@@ -250,77 +289,89 @@ SGL_DEVICE void route(const RouteParams& p) {
     zero.store(s_bits, i);
   }
   PDLWaitPrimary<true>();
-  // thread i: ids [4 i, 4 i + 4) of the flat [T, top-k] tensor; id j belongs to token (4 i + j) / top-k
   const uint32_t num_ids = p.num_tokens * kTopK;
-  uint32_t t[4];
-  bool in[4];
-  AlignedVector<uint32_t, 4> ids;
-  ids.fill(0);
-  if constexpr (kTopK % 4 == 0) {
-    // the four ids share one token, and T * top-k has no partial chunk
+  uint32_t t[kIdPasses][4];
+  bool in[kIdPasses][4];
+  uint32_t ids_arr[kIdPasses][4];
+  bool valid[kIdPasses][4];
 #pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      t[j] = tid / (kTopK / 4);
-      in[j] = t[j] < p.num_tokens;
-    }
-    if (in[0]) ids.load(p.topk_ids, tid);
-  } else {
+  for (uint32_t pass = 0; pass < kIdPasses; ++pass) {
+    const uint32_t gtid = pass * kRouteThreads + tid;
+    AlignedVector<uint32_t, 4> ids;
+    ids.fill(0);
+    if constexpr (kTopK % 4 == 0) {
+      // the four ids share one token, and T * top-k has no partial chunk
 #pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      t[j] = (4 * tid + j) / kTopK;
-      in[j] = 4 * tid + j < num_ids;
-    }
-    if (in[3]) {
-      ids.load(p.topk_ids, tid);
+      for (uint32_t j = 0; j < 4; ++j) {
+        t[pass][j] = gtid / (kTopK / 4);
+        in[pass][j] = t[pass][j] < p.num_tokens;
+      }
+      if (in[pass][0]) ids.load(p.topk_ids, gtid);
     } else {
 #pragma unroll
       for (uint32_t j = 0; j < 4; ++j) {
-        if (in[j]) ids[j] = static_cast<uint32_t>(p.topk_ids[4 * tid + j]);
+        t[pass][j] = (4 * gtid + j) / kTopK;
+        in[pass][j] = 4 * gtid + j < num_ids;
+      }
+      if (in[pass][3]) {
+        ids.load(p.topk_ids, gtid);
+      } else {
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          if (in[pass][j]) ids[j] = static_cast<uint32_t>(p.topk_ids[4 * gtid + j]);
+        }
       }
     }
-  }
-  if constexpr (kPacked) {
-    // the packed form of the route + quant handoff: keep the ids, pass the weights on to the engine's finalize
-    AlignedVector<uint16_t, 4> weights;
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      weights[j] = static_cast<uint16_t>(ids[j] & 0xFFFF);
-      ids[j] >>= 16;
-    }
-    if (in[3]) {
-      weights.store(p.topk_weights, tid);
-    } else {
+    if constexpr (kPacked) {
+      // the packed form of the route + quant handoff: keep the ids, pass the weights on to the engine's finalize
+      AlignedVector<uint16_t, 4> weights;
 #pragma unroll
       for (uint32_t j = 0; j < 4; ++j) {
-        if (in[j]) p.topk_weights[4 * tid + j] = weights[j];
+        weights[j] = static_cast<uint16_t>(ids[j] & 0xFFFF);
+        ids[j] >>= 16;
+      }
+      if (in[pass][3]) {
+        weights.store(p.topk_weights, gtid);
+      } else {
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          if (in[pass][j]) p.topk_weights[4 * gtid + j] = weights[j];
+        }
       }
     }
-  }
-  // local expert ids; one unsigned compare rejects other ranks' experts and -1 (packed: 0xFFFF)
-  bool valid[4];
+    // local expert ids; one unsigned compare rejects other ranks' experts and -1 (packed: 0xFFFF)
 #pragma unroll
-  for (uint32_t j = 0; j < 4; ++j) {
-    ids[j] -= p.expert_offset;
-    valid[j] = in[j] && ids[j] < kNumExperts;
+    for (uint32_t j = 0; j < 4; ++j) {
+      ids[j] -= p.expert_offset;
+      ids_arr[pass][j] = ids[j];
+      valid[pass][j] = in[pass][j] && ids[j] < kNumExperts;
+    }
   }
   __syncthreads();
 #pragma unroll
-  for (uint32_t j = 0; j < 4; ++j) {
-    // ptxas branches around a predicated ATOMS (`@p red.shared` too), so an invalid id ORs 0 into a lane-distinct
-    // word instead: one branch-free ATOMS per id, no same-address serialization among the invalid lanes
-    uint32_t* const word = valid[j] ? &s_bits[t[j] / 32][ids[j]] : &s_bits[0][lane_id];
-    atomicOr(word, valid[j] ? 1u << (t[j] % 32) : 0u);
+  for (uint32_t pass = 0; pass < kIdPasses; ++pass) {
+#pragma unroll
+    for (uint32_t j = 0; j < 4; ++j) {
+      // ptxas branches around a predicated ATOMS (`@p red.shared` too), so an invalid id ORs 0 into a lane-distinct
+      // word instead: one branch-free ATOMS per id, no same-address serialization among the invalid lanes
+      uint32_t* const word =
+          valid[pass][j] ? &s_bits[(t[pass][j] / 32) * kNumExperts + ids_arr[pass][j]] : &s_bits[lane_id];
+      atomicOr(word, valid[pass][j] ? 1u << (t[pass][j] % 32) : 0u);
+    }
   }
   __syncthreads();
   // thread e: its bitmask, row count and virtual expert count; exclusive scan of both over the experts
   const uint32_t e = tid;
-  AlignedVector<uint32_t, kMaxWords> bits;  // stored full width: the scheduler reads kMaxWords words
-  bits.fill(0);
+  uint32_t bits_raw[kMaxWords_];
+#pragma unroll
+  for (uint32_t w = 0; w < kMaxWords_; ++w) {
+    bits_raw[w] = 0u;
+  }
   uint32_t cnt = 0;
 #pragma unroll
   for (uint32_t w = 0; w < kWords; ++w) {
-    bits[w] = e < kNumExperts ? s_bits[w][e] : 0u;
-    cnt += __popc(bits[w]);
+    bits_raw[w] = e < kNumExperts ? s_bits[w * kNumExperts + e] : 0u;
+    cnt += __popc(bits_raw[w]);
   }
   const uint32_t nv = div_ceil(cnt, kBlockN);
   const uint32_t packed = nv | (cnt << 16);  // sums: nv <= kMaxV, cnt <= kMaxRows
@@ -333,49 +384,77 @@ SGL_DEVICE void route(const RouteParams& p) {
     uint32_t r = r0;
 #pragma unroll
     for (uint32_t w = 0; w < kWords; ++w) {
-      s_row[w][e] = static_cast<uint16_t>(r);
-      r += __popc(bits[w]);
+      s_row[w * kNumExperts + e] = static_cast<uint16_t>(r);
+      r += __popc(bits_raw[w]);
     }
   }
   __syncthreads();
   if (e < kNumExperts) {
     for (uint32_t c = 0; c < nv; ++c) {
-      p.vinfo[v0 + c] = VInfo::pack(e, r0 + c * kBlockN, min(kBlockN, cnt - c * kBlockN), c);
-      bits.store(p.token_bits, v0 + c);
+      p.vinfo[v0 + c] = VInfo_::pack(e, r0 + c * kBlockN, min(kBlockN, cnt - c * kBlockN), c);
+      uint32_t* const dst = p.token_bits + size_t(v0 + c) * kMaxWords_;
+#pragma unroll
+      for (uint32_t q = 0; q < kMaxWords_ / 4; ++q) {
+        AlignedVector<uint32_t, 4> chunk;
+        chunk[0] = bits_raw[4 * q + 0];
+        chunk[1] = bits_raw[4 * q + 1];
+        chunk[2] = bits_raw[4 * q + 2];
+        chunk[3] = bits_raw[4 * q + 3];
+        chunk.store(dst, q);
+      }
     }
   }
   if (e == kNumExperts - 1) p.vinfo[S::kMaxV] = v0 + nv;
-  AlignedVector<uint32_t, 4> rows;
 #pragma unroll
-  for (uint32_t j = 0; j < 4; ++j) {
-    // in-bounds operands for an invalid id (no branch), its row is replaced by -1
-    const uint32_t w = valid[j] ? t[j] / 32 : 0u, id = valid[j] ? ids[j] : 0u;
-    const uint32_t below = s_bits[w][id] & ((1u << (t[j] % 32)) - 1);
-    rows[j] = valid[j] ? s_row[w][id] + __popc(below) : ~0u;
-  }
-  if (in[3]) {
-    rows.store(p.expanded_idx, tid);
-  } else if constexpr (kTopK % 4 != 0) {
+  for (uint32_t pass = 0; pass < kIdPasses; ++pass) {
+    const uint32_t gtid = pass * kRouteThreads + tid;
+    AlignedVector<uint32_t, 4> rows;
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
-      if (in[j]) p.expanded_idx[4 * tid + j] = static_cast<int32_t>(rows[j]);
+      // in-bounds operands for an invalid id (no branch), its row is replaced by -1
+      const uint32_t w = valid[pass][j] ? t[pass][j] / 32 : 0u;
+      const uint32_t id = valid[pass][j] ? ids_arr[pass][j] : 0u;
+      const uint32_t below = s_bits[w * kNumExperts + id] & ((1u << (t[pass][j] % 32)) - 1);
+      rows[j] = valid[pass][j] ? s_row[w * kNumExperts + id] + __popc(below) : ~0u;
+    }
+    if (in[pass][3]) {
+      rows.store(p.expanded_idx, gtid);
+    } else if constexpr (kTopK % 4 != 0) {
+#pragma unroll
+      for (uint32_t j = 0; j < 4; ++j) {
+        if (in[pass][j]) p.expanded_idx[4 * gtid + j] = static_cast<int32_t>(rows[j]);
+      }
     }
   }
 }
 
 template <class S, bool kPacked, uint32_t kWords>
-__global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const RouteParams p) {
-  route<S, kPacked, kWords>(p);
+SGL_DEVICE void route(const RouteParams& p) {
+  static_assert(S::kNumExperts * kWords * 6 + kRouteStaticSmem <= 48 * 1024, "static smem");
+  __shared__ alignas(16) uint32_t s_bits[kWords * S::kNumExperts];
+  __shared__ uint16_t s_row[kWords * S::kNumExperts];
+  __shared__ uint32_t s_scan[kRouteScanWords];
+  route_impl<S, kPacked, kWords, kMaxWords, VInfo>(p, s_bits, s_row, s_scan);
+}
+
+template <class S, bool kPacked, uint32_t kWords>
+__global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const RouteParamsT<typename S::VInfoBits> p) {
+  extern __shared__ __align__(16) uint8_t route_smem_raw[];
+  uint32_t* const s_bits = reinterpret_cast<uint32_t*>(route_smem_raw);  // [kWords][kNumExperts]
+  uint16_t* const s_row = reinterpret_cast<uint16_t*>(s_bits + kWords * S::kNumExperts);
+  __shared__ uint32_t s_scan[kRouteScanWords];
+  route_impl<S, kPacked, kWords, S::kMaxWords, typename S::VInfo>(p, s_bits, s_row, s_scan);
 }
 
 // ---- the MoE kernel ----------------------------------------------------------------------------------------------
 
+template <typename VInfoBits>
 struct Params {
   const uint8_t* __restrict__ w13_sf;       // [E, 2 I * H / 32]
   const uint8_t* __restrict__ w2_sf;        // [E, H * I / 32]
   const uint8_t* __restrict__ x_sf;         // [T, H / 32] e8m0
   const uint32_t* __restrict__ token_bits;  // [kMaxV, kMaxWords]
-  const uint32_t* __restrict__ vinfo;       // [kMaxV + 1]
+  const VInfoBits* __restrict__ vinfo;      // [kMaxV + 1]
   uint8_t* __restrict__ act;                // [kActRows, I] e4m3, permuted rows
   uint8_t* __restrict__ act_sf;             // [kMaxV * I / 128, 512] 128x4 atoms per virtual expert
   bf16_t* __restrict__ gemm2_out;           // [T * top-k, H] permuted rows
@@ -447,9 +526,9 @@ __global__ __launch_bounds__(kNumThreads, 1) void moe_kernel(
     const __grid_constant__ CUtensorMap tmap_w2,
     const __grid_constant__ CUtensorMap tmap_x,
     const __grid_constant__ CUtensorMap tmap_act,
-    const Params p) {
+    const Params<typename Sh::VInfoBits> p) {
   constexpr uint32_t kHidden = Sh::kHidden, kInter = Sh::kInter;
-  constexpr uint32_t kBlockN = Sh::kBlockN, kMaxV = Sh::kMaxV;
+  constexpr uint32_t kBlockN = Sh::kBlockN, kMaxV = Sh::kMaxV, kMaxWords = Sh::kMaxWords;
   constexpr uint32_t kFc1Tiles = Sh::kFc1Tiles, kFc2Items = Sh::kFc2Items;
   constexpr uint32_t kFc1Stages = Sh::kFc1Stages, kFc2Stages = Sh::kFc2Stages;
   constexpr uint32_t kStages = num_stages<kBlockN>();
@@ -494,7 +573,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void moe_kernel(
   __syncthreads();
   tcgen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
-  const uint32_t num_v = p.vinfo[kMaxV];
+  const uint32_t num_v = static_cast<uint32_t>(p.vinfo[kMaxV]);
 
   if (warp_id == WARP_TMA) {
     // producer (one lane): weight tiles + weight scale atoms + token tiles per stage
@@ -613,9 +692,18 @@ __global__ __launch_bounds__(kNumThreads, 1) void moe_kernel(
         const uint32_t i = __shfl_sync(warp::kFullMask, claim_next, 0);
         const uint32_t v = i / kFc1Tiles, tile = i % kFc1Tiles;
         // issued ahead of the bound check, so the first item's loads start right after the PDL wait
-        const VInfo info{p.vinfo[min(v, kMaxV - 1)]};
-        AlignedVector<uint32_t, kMaxWords> words;
-        words.load(p.token_bits, min(v, kMaxV - 1));
+        const typename Sh::VInfo info{p.vinfo[min(v, kMaxV - 1)]};
+        const uint32_t* const bits_src = p.token_bits + size_t(min(v, kMaxV - 1)) * kMaxWords;
+        uint32_t words[kMaxWords];
+#pragma unroll
+        for (uint32_t q = 0; q < kMaxWords / 4; ++q) {
+          AlignedVector<uint32_t, 4> chunk;
+          chunk.load(bits_src, q);
+          words[4 * q + 0] = chunk[0];
+          words[4 * q + 1] = chunk[1];
+          words[4 * q + 2] = chunk[2];
+          words[4 * q + 3] = chunk[3];
+        }
         if (i >= num_items) break;
         const uint32_t n = info.num_tokens(), first = info.chunk() * kBlockN;
         ptx::mbar_wait_parity(&smem.info_empty[iring.stage], iring.phase ^ 1);
@@ -675,7 +763,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void moe_kernel(
           v = num_full * 8 + r % num_rest;
           tile = r / num_rest;
         }
-        const VInfo info{p.vinfo[v]};
+        const typename Sh::VInfo info{p.vinfo[v]};
         // this virtual expert's FC1 items (any CTA) must be done
         while (atomic::ptx::load_acquire_u32(p.counters + v) < kFc1Tiles)
           ;
@@ -1017,11 +1105,12 @@ template <
     uint32_t kHidden,
     uint32_t kInter,
     uint32_t kBlockN,
+    uint32_t kMaxM,
     uint32_t kFc1Prefetch,  // see moe_kernel
     uint32_t kFc2Prefetch,
     auto kAct>  // FC1 activation
 struct MXFP4DecodeMoE {
-  using Sh = device::mxfp4_moe::Shape<kNumExperts, kTopK, kHidden, kInter, kBlockN>;
+  using Sh = device::mxfp4_moe::Shape<kNumExperts, kTopK, kHidden, kInter, kBlockN, kMaxM>;
 
   static int64_t workspace_bytes() {
     return static_cast<int64_t>(Sh::kWorkspaceBytes);
@@ -1112,12 +1201,12 @@ struct MXFP4DecodeMoE {
 
     const auto ws = static_cast<uint8_t*>(workspace.data_ptr());
     const auto counters = reinterpret_cast<uint32_t*>(ws + Sh::kCountersOffset);
-    const auto vinfo = reinterpret_cast<uint32_t*>(ws + Sh::kVInfoOffset);
+    const auto vinfo = reinterpret_cast<typename Sh::VInfoBits*>(ws + Sh::kVInfoOffset);
     const auto token_bits = reinterpret_cast<uint32_t*>(ws + Sh::kTokenBitsOffset);
     const auto act_sf = ws + Sh::kActSfOffset;
     const auto act = ws + Sh::kActOffset;
 
-    const RouteParams route_params{
+    const RouteParamsT<typename Sh::VInfoBits> route_params{
         .topk_ids = static_cast<const int32_t*>(topk_ids.data_ptr()),
         .topk_weights = packed ? static_cast<uint16_t*>(topk_weights.value().data_ptr()) : nullptr,
         .expanded_idx = static_cast<int32_t*>(expanded_idx.data_ptr()),
@@ -1128,14 +1217,33 @@ struct MXFP4DecodeMoE {
         .expert_offset = static_cast<uint32_t>(expert_offset),
     };
     const uint32_t num_words = div_ceil(num_tokens, 32u);
-    const auto pick = [&]<uint32_t kWords>() {
-      return packed ? route_kernel<Sh, true, kWords> : route_kernel<Sh, false, kWords>;
+    const auto launch_route = [&]<uint32_t kWords>() {
+      constexpr uint32_t kRouteSmem = kWords * kNumExperts * (sizeof(uint32_t) + sizeof(uint16_t));
+      if (packed) {
+        constexpr auto fn = route_kernel<Sh, true, kWords>;
+        if constexpr (kRouteSmem + kRouteStaticSmem > 48 * 1024) {
+          runtime::set_max_dynamic_smem_per_device<fn>(dev, kRouteSmem);
+        }
+        LaunchKernel(2, kRouteThreads, dev, kRouteSmem).enable_pdl(true)(fn, route_params);
+      } else {
+        constexpr auto fn = route_kernel<Sh, false, kWords>;
+        if constexpr (kRouteSmem + kRouteStaticSmem > 48 * 1024) {
+          runtime::set_max_dynamic_smem_per_device<fn>(dev, kRouteSmem);
+        }
+        LaunchKernel(2, kRouteThreads, dev, kRouteSmem).enable_pdl(true)(fn, route_params);
+      }
     };
-    const auto route = num_words <= 1   ? pick.template operator()<1>()
-                       : num_words <= 2 ? pick.template operator()<2>()
-                       : num_words <= 4 ? pick.template operator()<4>()
-                                        : pick.template operator()<kMaxWords>();
-    LaunchKernel(2, kRouteThreads, dev).enable_pdl(true)(route, route_params);
+    if (num_words <= 1) {
+      launch_route.template operator()<1>();
+    } else if (num_words <= 2) {
+      launch_route.template operator()<2>();
+    } else if (num_words <= 4) {
+      launch_route.template operator()<4>();
+    } else if (num_words <= 8) {
+      launch_route.template operator()<8>();
+    } else if constexpr (Sh::kMaxWords >= 16) {
+      launch_route.template operator()<16>();
+    }
 
     constexpr uint32_t kSmem = sizeof(Smem<kBlockN, num_stages<kBlockN>()>) + 1024;  // + the runtime alignment
     static_assert(kSmem <= kSmemBudget, "smem");
@@ -1173,7 +1281,7 @@ struct MXFP4DecodeMoE {
         {kInter},
         {128, kBlockN},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
-    const Params params{
+    const Params<typename Sh::VInfoBits> params{
         .w13_sf = static_cast<const uint8_t*>(w13_sf.data_ptr()),
         .w2_sf = static_cast<const uint8_t*>(w2_sf.data_ptr()),
         .x_sf = static_cast<const uint8_t*>(x_sf.data_ptr()),

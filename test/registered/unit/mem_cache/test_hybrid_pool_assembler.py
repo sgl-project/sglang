@@ -53,6 +53,7 @@ from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPoo
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import build_test_unified_pools
@@ -208,6 +209,27 @@ class TestDeepSeekV4SWAPageLayout(CustomTestCase):
 
 
 class TestHybridStageLayerMappings(CustomTestCase):
+    def test_mamba_and_kv_budgets(self):
+        full, swa, state = (SimpleNamespace(host_capacity_bytes=n) for n in (6, 2, 2))
+        sizes = hybrid_pool_assembler._mamba_host_sizes
+        for size, mamba, expected in (
+            (0, None, (None, None, 0)),
+            (100, None, (60, 20, 20)),
+            (100, 30, (75, 25, 30)),
+            (0, 30, (None, None, 30)),
+        ):
+            with (
+                self.subTest(size=size, mamba=mamba),
+                get_context().override_server_args(
+                    enable_hierarchical_cache=True,
+                    hicache_size=size,
+                    hicache_mamba_size=mamba,
+                ),
+            ):
+                self.assertEqual(sizes((full, swa), state), expected)
+                if mamba is not None:
+                    self.assertEqual(sizes((full,), state), (size or None, 30))
+
     def test_minimax_rejects_unrestorable_modes_before_host_allocation(self):
         for pp_size, index_kv_pool, error, message in (
             (2, None, NotImplementedError, "pipeline parallelism"),

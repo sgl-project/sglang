@@ -64,7 +64,11 @@ class Mxfp4HummingMoEMethod:
 
     def process_weights_after_loading(self, layer: Module) -> None:
         from sglang.srt.layers.quantization.humming_utils import (
+            humming_input_schema,
             prepare_humming_moe_layer,
+        )
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            _pad_intermediate_size,
         )
 
         # FP8 base normalization (ROCm-specific handling etc.)
@@ -73,10 +77,17 @@ class Mxfp4HummingMoEMethod:
         if getattr(layer, "_mega_moe_weights_built", False):
             return
 
+        input_schema = humming_input_schema(layer)
+        if input_schema.get_activation_bits() < 16:
+            # W2 activation groups must span the same padded K as the packed weights.
+            _pad_intermediate_size(layer, warn=False)
+
         log_info_on_rank0(
             logger,
             f"Preparing DeepSeekV4 MXFP4 experts for Humming backend "
-            f"(layer: {self.prefix})...",
+            f"(layer: {self.prefix}, intermediate: {layer.intermediate_size_per_partition}, "
+            f"activation bits: {input_schema.get_activation_bits()}, "
+            f"group size: {input_schema.input_scale_group_size})...",
         )
 
         layer.register_parameter(

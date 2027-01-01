@@ -15,7 +15,7 @@ from sglang.srt.layers.moe.topk import (
     apply_routing_simulation,
     routing_simulation_enabled,
 )
-from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel, get_platform
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import get_device_sm
 
@@ -32,9 +32,17 @@ class MegaGateRouting(NamedTuple):
     in_buffer: bool
 
 
+def _mega_gate_platform_supported() -> bool:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_gate import is_available
+
+        return is_available()
+    return _device_sm // 10 == 10
+
+
 def mega_gate_supported(moe) -> bool:
     if (
-        _device_sm // 10 != 10
+        not _mega_gate_platform_supported()
         or moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
@@ -84,13 +92,21 @@ def mega_gate_supported(moe) -> bool:
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get() or forward_batch is None:
         return False
-    # Prefill, decode and verify; draft extend keeps the regular router.
     mode = forward_batch.forward_mode
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_gate import batch_supported
+
+        return batch_supported(moe, hidden_states, mode)
     # The routing and the Mega-mHC input go to MegaMoE's buffer, sized to its token cap.
     max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    return (mode.is_decode() or mode.is_extend()) and _mega_gate_batch_supported(
+        moe, hidden_states, max_rows
+    )
+
+
+def _mega_gate_batch_supported(moe, hidden_states, max_rows):
     return (
-        (mode.is_decode() or mode.is_extend())
-        and moe.mega_gate_supported
+        moe.mega_gate_supported
         and 0 < hidden_states.shape[0] <= max_rows
         and not get_forward().sp_active
         and hidden_states.dtype == torch.bfloat16

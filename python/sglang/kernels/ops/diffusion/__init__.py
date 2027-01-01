@@ -238,12 +238,14 @@ _EXPORTS: dict[str, str] = {
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
+    "fused_sensenova_qknorm_3d_rope": "rope.sensenova_qknorm_3d_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
     "magi2_qkv_norm_rope_perm": "rope.magi2_qkv_norm_rope_triton",
+    "magi2_sink_perm_head_gate": "rope.magi2_unmerge_gate_triton",
     "magi2_unmerge_perm_head_gate_from_sdma_fp8": "rope.magi2_unmerge_gate_triton",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
@@ -615,6 +617,12 @@ _register(
 )
 _register("fused_ltx25_decoder_rope", KernelBackend.JIT, op="ltx25_decoder_rope")
 _register(
+    "fused_sensenova_qknorm_3d_rope",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    op="sensenova_qknorm_3d_rope",
+)
+_register(
     "fused_rope_rotate_half_fp32", KernelBackend.TRITON, op="rope_rotate_half_fp32"
 )
 _register(
@@ -694,6 +702,7 @@ _register(
     "quantize_magi2_experts_nvfp4", KernelBackend.FLASHINFER, spec.CUDA_SM100_OR_SM103
 )
 _register("magi2_route_tokens", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("magi2_sink_perm_head_gate", KernelBackend.TRITON)
 for _symbol in (
     "magi2_modality_rmsnorm",
     "magi2_mhc_pre_mix",
