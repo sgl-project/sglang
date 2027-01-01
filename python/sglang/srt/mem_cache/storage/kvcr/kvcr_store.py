@@ -68,6 +68,8 @@ _IDLE_POLL_MAX_SECONDS_WITHOUT_PEERS = 0.1
 # Parsed router hints kept per (envelope object, source offset): the prefetch
 # thread's operation and the scheduler's lookup may interleave. Arbitrary.
 _ROUTER_HINT_CACHE_SIZE = 8
+# KVCR's failure reasons for a page the hinted peer answered it does not hold.
+_PEER_MISSES = ("not_resident", "remembered_miss")
 
 # Pools HiCache restores as TRAILING_PAGES windows (SWA, its DeepSeek V4
 # compressor states, Mamba): a page need not have state in them.
@@ -372,6 +374,10 @@ class KVCRStore(HiCacheStorage):
         # its shared pools from that replica's first shard too.
         self._source_offset = 0 if self._shared else self._offset
         self._router_hints = OrderedDict()
+        # The last hinted lookup's envelope and length: the controller's
+        # re-query of a shorter agreed prefix (_lease_agreed_prefix) is not
+        # probed again.
+        self._trailing_probe = (None, 0)
         self._rank_local_pools = set(_RANK_SHARDED_POOLS)
         # This shard's and its writer's storage namespaces, fixed at start.
         self._namespace = self._shared_namespace = None
@@ -1040,8 +1046,6 @@ class KVCRStore(HiCacheStorage):
         return self._io(transfers, is_set=True, extra_info=extra_info)
 
     def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
-        from kvcr.types import QueryStatus
-
         required = list(pool_transfers or [])
         if str(PoolName.KV) in self._layouts:
             required = [PoolTransfer(PoolName.KV)] + required
@@ -1063,7 +1067,7 @@ class KVCRStore(HiCacheStorage):
         # writer's own answer decides.
         replica = self._shared and not self._writer
         queried = [t for t in required if not (replica and self._shares(str(t.name)))]
-        statuses = {}
+        statuses, hint = {}, None
         with self._lock:
             # A replica starts here too, not in its first (critical-path) read.
             self._start()
@@ -1083,30 +1087,146 @@ class KVCRStore(HiCacheStorage):
                 statuses[id(transfer)] = flat[
                     index * len(keys) : (index + 1) * len(keys)
                 ]
+            probed = {}
+            if hint is not None and self._fetch_hinted_trailing:
+                envelope = (extra_info.extra_info or {}).get("kv_hints")
+                probed = self._fetch_trailing(keys, required, statuses, hint, envelope)
+        return self._restorable(keys, required, statuses, probed)
+
+    def _restorable(self, keys, required, statuses, probed=None, optimistic=False):
+        """Resume boundaries every pool can serve.
+
+        FETCHABLE: a hint named the page, so a peer may hold it. Full pools
+        trust that. Trailing pools count local pages, except that a page in
+        ``probed`` ({id(transfer): {index: arrived}}) counts only if its fetch
+        succeeded; ``optimistic`` also trusts FETCHABLE trailing pages.
+        """
+        from kvcr.types import QueryStatus
+
         restorable, hits = set(range(1, len(keys) + 1)), {}
         for transfer in required:
             status = statuses.get(id(transfer))
             trailing = None
-            # FETCHABLE: a hint named the page, so a peer may hold it. Trailing
-            # pools trust that unless fetch_hinted_trailing is off; a wrong
-            # guess discards the hybrid prefetch, as for a full page.
             accepted = (QueryStatus.HIT, QueryStatus.FETCHABLE)
+            checked = {}
             if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 trailing = max(1, len(transfer.keys or []))
-                if not self._fetch_hinted_trailing:
+                if not optimistic:
                     accepted = (QueryStatus.HIT,)
+                    checked = (probed or {}).get(id(transfer), {})
             elif transfer.hit_policy != PoolHitPolicy.ALL_PAGES:
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             exists = (
                 [True] * len(keys)
                 if status is None
-                else [s in accepted for s, _ in status]
+                else [checked.get(i, s in accepted) for i, (s, _) in enumerate(status)]
             )
             valid = resume_boundaries(exists, trailing=trailing)
             hits[str(transfer.name)] = max(valid, default=0)
             restorable.intersection_update(valid)
         valid = sorted(restorable)
         return PoolTransferResult(max(valid, default=0), hits, valid)
+
+    def _fetch_trailing(self, keys, required, statuses, hint, envelope):
+        """Copy hinted trailing pages from the peer into local DRAM.
+
+        A hint names a page, not its trailing state, which exists only where a
+        write ended. Fetching hinted pages (pages the peer lacks just fail) and
+        counting only those that arrive lets ranks agree on a boundary they
+        all hold, instead of discarding a hybrid prefetch whose window is
+        missing. The windows at the prefix end are fetched first; the pages
+        below them only if one is incomplete and no peer pull stalled. Full
+        pages stay on the peer. Returns {id(transfer): {index: counts}}.
+        """
+        from kvcr.types import QueryStatus
+
+        last, length = self._trailing_probe
+        self._trailing_probe = (envelope, len(keys))
+        if last is envelope and len(keys) < length:
+            # The controller re-queries a shorter agreed prefix, which the
+            # first lookup probed, and ignores the answer.
+            return {}
+        end = self._restorable(keys, required, statuses, optimistic=True).kv_hit_pages
+        pool_pages, probed, first, rest = self._pool_pages(), {}, [], []
+        near, tails = {}, {}
+        for t in required:
+            if t.hit_policy != PoolHitPolicy.TRAILING_PAGES or id(t) not in statuses:
+                continue
+            pool, status = str(t.name), statuses[id(t)]
+            window = max(1, len(t.keys or []))
+            fetchable = [i for i in range(end) if status[i][0] == QueryStatus.FETCHABLE]
+            # KVCR reserves a slot per fetched page before the peer answers: at
+            # most one storage batch (what the op deadline is sized for) and
+            # half the pool.
+            budget = min(STORAGE_BATCH_SIZE, pool_pages[pool] // 2)
+            if window > budget:
+                # No window fits the budget: trust the hint, as before.
+                probed[id(t)] = dict.fromkeys(fetchable, True)
+                continue
+            fetchable = fetchable[-budget:]
+            if not fetchable:
+                continue
+            # The prefix's local trailing pages ride along: the fetch claims
+            # them, so its slot reservations cannot evict a reported window.
+            local = [i for i in range(end) if status[i][0] == QueryStatus.HIT]
+            tails[id(t)] = range(max(0, end - window), end)
+            near[id(t)] = [i for i in fetchable if i in tails[id(t)]]
+            first.append((id(t), pool, sorted(near[id(t)] + local)))
+            below = fetchable[: len(fetchable) - len(near[id(t)])]
+            if below:
+                rest.append((id(t), pool, below))
+        claims, failures = [], {}
+        try:
+            self._probe(keys, first, hint, probed, claims, failures)
+            incomplete = any(
+                not all(probed[tid].get(i) for i in tail) for tid, tail in tails.items()
+            )
+            # A pull that timed out would just time out again below.
+            stalled = any(
+                failures.get((tid, i), _PEER_MISSES[0]) not in _PEER_MISSES
+                for tid, pages in near.items()
+                for i in pages
+            )
+            if incomplete and not stalled:
+                self._probe(keys, rest, hint, probed, claims, failures)
+        finally:
+            if claims:
+                # The pages stay in local DRAM until evicted, so the read that
+                # follows normally finds them there.
+                self._runner.release(claims)
+        return probed
+
+    def _probe(self, keys, plans, hint, probed, claims, failures):
+        """Fetch each (id(transfer), pool, indices) under its own hint scope.
+
+        Records {index: arrived} in ``probed`` and each failure's reason in
+        ``failures``.
+        """
+        with ExitStack() as scopes:
+            handles = []
+            try:
+                for tid, pool, indices in plans:
+                    identities = [self._key(keys[i], pool) for i in indices]
+                    labels = [c.name for c in self._layouts[pool].components]
+                    # A failed peer read fails its request's hint: one per fetch.
+                    request_id = scopes.enter_context(self._hint(hint))
+                    handle = self._runner.fetch(
+                        identities, request_id=request_id, expected_layout=labels
+                    )
+                    handles.append((tid, indices, identities, handle))
+            finally:
+                # Wait on every submitted fetch, even if a later one failed to
+                # submit, so none leaks its claims.
+                for tid, indices, identities, handle in handles:
+                    results = self._wait(handle)
+                    for i, identity in zip(indices, identities):
+                        entry = results.get(identity)
+                        arrived = entry is not None and entry.success
+                        probed.setdefault(tid, {})[i] = arrived
+                        if not arrived:
+                            failures[tid, i] = getattr(entry, "reason", None)
+                        elif entry.release_handle is not None:
+                            claims.append(entry.release_handle)
 
     def batch_exists(self, keys, extra_info=None):
         return self.batch_exists_v2(keys, extra_info=extra_info).kv_hit_pages

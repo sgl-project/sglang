@@ -212,28 +212,30 @@ class _StrictPeerTransport(_CopyTransport):
         super().__init__(layouts)
         self.peers, self.reads = peers, []
 
-    def _authorized(self, request_id):
+    def _hinted(self, request_id):
         hint = self.hints.get(request_id)
         if hint is None:
-            return {}
+            return None, set()
         payload = hint["actions"][0]["payload"]
-        allowed = set(payload["block_hashes"])
+        return payload["source_control_endpoint"], set(payload["block_hashes"])
+
+    def _authorized(self, request_id):
+        source, allowed = self._hinted(request_id)
         return {
             key: data
-            for key, data in self.peers.get(
-                payload["source_control_endpoint"], {}
-            ).items()
+            for key, data in self.peers.get(source, {}).items()
             if int(key[:16], 16) in allowed
         }
 
     def query(self, keys, request_id=None):
-        available = self._authorized(request_id)
+        # Like KVCR, FETCHABLE means only that the hint names the page.
+        _, allowed = self._hinted(request_id)
         return [
             (
                 _QueryStatus.HIT
                 if key in self.storage
                 else _QueryStatus.FETCHABLE
-                if key in available
+                if int(key[:16], 16) in allowed
                 else _QueryStatus.MISS,
                 None,
             )
@@ -248,6 +250,25 @@ class _StrictPeerTransport(_CopyTransport):
             return super().deliver(blocks, request_id)
         finally:
             self.storage = prior
+
+    def fetch(self, keys, request_id=None, expected_layout=None):
+        """Copy hinted peer pages into local storage."""
+        self.fetches = getattr(self, "fetches", 0) + 1
+        available = self._authorized(request_id)
+        self.storage.update({k: available[k] for k in keys if k in available})
+        return self._complete(
+            {
+                k: SimpleNamespace(
+                    success=k in self.storage,
+                    release_handle=k,
+                    reason=None if k in self.storage else "not_resident",
+                )
+                for k in keys
+            }
+        )
+
+    def release(self, handles):
+        return [(handle, True) for handle in handles]
 
 
 def _hint_gate(backend, recorder, page_size=2):
@@ -691,8 +712,30 @@ class TestKVCRStorage(CustomTestCase):
             destination_pools[PoolName.MAMBA].buffers,
         ):
             self.assertTrue(torch.equal(expected[:1], actual[:1]))
-        self.assertFalse(transport.storage)
+        # The lookup confirmed the window by copying only that state locally.
+        self.assertEqual([k.rsplit(b"#", 1)[1] for k in transport.storage], [b"mamba"])
+        self.assertEqual(transport.fetches, 1)
         self.assertFalse(transport.hints)
+
+        # A window the peer lost falls back to the last one it still holds.
+        for buffer in source_pools[PoolName.MAMBA].buffers:
+            buffer[1].fill_(77)
+        checkpoint = PoolTransfer(
+            PoolName.MAMBA,
+            host_indices=torch.arange(2, 4),
+            keys=hashes[1:2],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        writer.batch_set_v2([checkpoint])
+        del source.storage[writer._key(hashes[-1], "mamba")]
+        transport.storage.clear()  # This replica evicted what it fetched.
+        fallback = submit("fallback", key, transfers(destination_pools)[1:])
+        self.assertEqual(c._storage_hit_query(fallback)[1], 4)
+        checkpoint.host_indices = torch.arange(2)
+        got = reader.batch_get_v2([checkpoint], extra_info=hinted)
+        self.assertEqual(list(got.values()), [[True]])
+        for actual in destination_pools[PoolName.MAMBA].buffers:
+            self.assertTrue(bool((actual[0] == 77).all()))
 
         other = RadixKey(array("q", range(8)), cache_salt="tenant-b")
         denied = submit("other", other, None)
@@ -1033,8 +1076,8 @@ class TestKVCRStorage(CustomTestCase):
                     )
 
     def test_fetch_hinted_trailing(self):
-        """A hinted Mamba page is a resume boundary unless the option is off."""
-        for extra, pages in (({}, 4), ({"fetch_hinted_trailing": False}, 0)):
+        """Without a hint, nothing is fetched and only local Mamba pages count."""
+        for extra, pages in (({}, 0), ({"fetch_hinted_trailing": False}, 0)):
             with self.subTest(extra=extra):
                 config = dataclasses.replace(self.config, extra_config=extra)
                 backend = KVCRStore(config, _HostPool())
@@ -1056,6 +1099,167 @@ class TestKVCRStorage(CustomTestCase):
                 self.assertEqual(
                     result.restorable_prefix_pages, list(range(1, pages + 1))
                 )
+
+    def _trailing_probe(self, extra, transfers, held, local=(), evicted=(), **kw):
+        """A KVCRStore whose runner fakes a peer holding ``held`` trailing pages.
+
+        ``held`` is a set of page indices, or a {pool: indices} mapping; local
+        pages answer HIT and, unless ``evicted``, arrive when fetched.
+        ``reason`` is a missing page's failure; ``raise_on`` fails that fetch.
+        """
+        config = dataclasses.replace(self.config, extra_config=extra)
+        backend = KVCRStore(config, _HostPool())
+        for transfer in transfers:
+            backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), transfer.name)
+        backend._namespace = storage_namespace(config, backend._layouts)
+        backend._router_hint = lambda *args, **kwargs: object()
+
+        def keys_at(pages):
+            return {
+                backend._key(self.keys[i], str(t.name))
+                for t in transfers
+                for i in (pages.get(t.name, ()) if isinstance(pages, dict) else pages)
+            }
+
+        on_peer, resident = keys_at(held), keys_at(local)
+        lost = keys_at(evicted)
+        probe = SimpleNamespace(calls=[], released=[], keys_at=keys_at)
+        done = []
+
+        def fetch(identities, request_id=None, expected_layout=None):
+            probe.calls.append((request_id, list(identities)))
+            if len(probe.calls) == kw.get("raise_on"):
+                raise RuntimeError("submit failed")
+            done.append(
+                (
+                    len(probe.calls),
+                    {
+                        k: SimpleNamespace(
+                            success=k in (on_peer | resident) - lost,
+                            release_handle=k,
+                            reason=kw.get("reason", "not_resident"),
+                        )
+                        for k in identities
+                    },
+                )
+            )
+            return len(probe.calls)
+
+        backend._runner = SimpleNamespace(
+            submit_hint=lambda hint, request_id=None: None,
+            discard_hint=lambda request_id: None,
+            query=lambda keys, request_id=None: [
+                (
+                    _QueryStatus.HIT if k in resident else _QueryStatus.FETCHABLE,
+                    None,
+                )
+                for k in keys
+            ],
+            fetch=fetch,
+            release=probe.released.extend,
+            poll_completed=lambda: [done.pop() for _ in list(done)],
+        )
+        probe.lookup = lambda keys, info: backend.batch_exists_v2(keys, transfers, info)
+        return probe
+
+    def _hinted_info(self):
+        return HiCacheStorageExtraInfo(extra_info={"kv_hints": object()})
+
+    def test_hinted_trailing_pages_count_only_if_they_arrive(self):
+        """With a hint, a trailing window counts only once its pages arrive."""
+        mamba = PoolTransfer(
+            PoolName.MAMBA, keys=self.keys[-1:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        swa = PoolTransfer(
+            PoolName.SWA, keys=self.keys[-2:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        small = {"local_dram_pool_pages": {"mamba": 4, "swa": 2}}
+        # (extra_config, transfers, pages the peer holds, local pages, evicted
+        #  local pages, fetches, boundaries, pages fetched and claimed)
+        cases = (
+            # The window at the end arrives: one fetch.
+            ({}, [mamba], {0, 1, 2, 3}, (), (), 1, [4], {3}),
+            # It does not: the pages below it are fetched next.
+            ({}, [mamba], {1, 2}, (), (), 2, [2, 3], {1, 2}),
+            ({}, [mamba, swa], {1, 2}, (), (), 4, [3], {1, 2}),
+            ({}, [mamba], set(), (), (), 2, [], set()),
+            # One pool's window missing sends every pool below.
+            (
+                {},
+                [mamba, swa],
+                {PoolName.MAMBA: {1, 3}, PoolName.SWA: {0, 1}},
+                (),
+                (),
+                4,
+                [2],
+                {PoolName.MAMBA: {1, 3}, PoolName.SWA: {0, 1}},
+            ),
+            # The local window at the end needs nothing below it.
+            ({}, [mamba], {1}, {3}, (), 1, [4], {3}),
+            # A local window evicted before its fetch claimed it does not count.
+            ({}, [mamba], {1}, {3}, {3}, 2, [2], {1}),
+            # Half the pool: only the last two hinted pages; local ones ride
+            # along so the fetch cannot evict them.
+            (small, [mamba], {1, 2}, (), (), 2, [3], {2}),
+            (small, [mamba], set(), {0}, (), 2, [1], {0}),
+            # A window larger than half the pool is trusted, as before.
+            (small, [swa], set(), (), (), 0, [1, 2, 3, 4], set()),
+            ({"fetch_hinted_trailing": False}, [mamba], {1, 2}, (), (), 0, [], set()),
+        )
+        for (
+            extra,
+            transfers,
+            held,
+            local,
+            evicted,
+            fetches,
+            boundaries,
+            claimed,
+        ) in cases:
+            with self.subTest(extra=extra, pools=len(transfers), held=held):
+                probe = self._trailing_probe(extra, transfers, held, local, evicted)
+                info = self._hinted_info()
+                result = probe.lookup(self.keys, info)
+                self.assertEqual(result.restorable_prefix_pages, boundaries)
+                self.assertEqual(result.kv_hit_pages, max(boundaries, default=0))
+                # Each fetch under its own hint scope.
+                self.assertEqual(len(probe.calls), fetches)
+                self.assertEqual(len({rid for rid, _ in probe.calls}), fetches)
+                self.assertEqual(sorted(probe.released), sorted(probe.keys_at(claimed)))
+                # The controller's re-query of a shorter agreed prefix is not
+                # probed again; a new operation's lookup is.
+                probe.calls.clear()
+                probe.lookup(self.keys[:-1], info)
+                self.assertFalse(probe.calls)
+                probe.lookup(self.keys[:-1], self._hinted_info())
+                self.assertEqual(bool(probe.calls), bool(fetches))
+
+    def test_hinted_trailing_probe_limits(self):
+        """No second pull after a timeout; at most one storage batch; no leaks."""
+        mamba = PoolTransfer(
+            PoolName.MAMBA, keys=self.keys[-1:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        swa = PoolTransfer(
+            PoolName.SWA, keys=self.keys[-2:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        # A window that timed out is not followed by a pull below it.
+        probe = self._trailing_probe({}, [mamba], {1, 2}, reason="deadline")
+        result = probe.lookup(self.keys, self._hinted_info())
+        self.assertEqual((result.restorable_prefix_pages, len(probe.calls)), ([], 1))
+        # A pool fetches at most one storage batch in all.
+        with patch(f"{KVCRStore.__module__}.STORAGE_BATCH_SIZE", 2):
+            probe = self._trailing_probe({}, [mamba], {1})
+            result = probe.lookup(self.keys, self._hinted_info())
+        self.assertEqual(result.restorable_prefix_pages, [])
+        self.assertEqual(
+            [ids for _, ids in probe.calls],
+            [list(probe.keys_at({3})), list(probe.keys_at({2}))],
+        )
+        # A fetch that fails to submit still releases what earlier ones claimed.
+        probe = self._trailing_probe({}, [mamba, swa], {0, 1, 2, 3}, raise_on=2)
+        with self.assertRaisesRegex(RuntimeError, "submit failed"):
+            probe.lookup(self.keys, self._hinted_info())
+        self.assertEqual(probe.released, list(probe.calls[0][1]))
 
     def test_sparse_checkpoints_intersect_prefix_sets(self):
         """KV max=4 and checkpoint max=3 do not imply that boundary 2 is valid."""
