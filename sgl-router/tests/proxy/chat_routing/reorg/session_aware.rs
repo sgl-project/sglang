@@ -68,7 +68,7 @@ async fn rejected_session_binding_advances_buckets_without_reassignment_or_dispa
     let store = AffinityStore::new(Duration::from_secs(60));
     let table = EngineReportedLoadTable::new();
     let mut rejected = SessionAwarePolicy::new(store.clone(), table.clone());
-    rejected.admission = Arc::new(RejectAll);
+    rejected.admission = Arc::new(RejectAll("full"));
     let accepted = SessionAwarePolicy::new(store.clone(), table.clone());
     let mut ctx = context(
         &[

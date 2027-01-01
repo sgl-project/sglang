@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
     Backend,
@@ -223,7 +224,15 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
             "unvalidated a2a backend",
             lambda: (
                 resolved_view(server_args).moe_a2a_backend
-                not in ("none", "deepep", "megamoe", "flashinfer")
+                not in (
+                    None,
+                    "none",
+                    "deepep",
+                    "deepep_v2",
+                    "megamoe",
+                    "flashinfer_nvlink_one_sided",
+                    "flashinfer_megamoe",
+                )
             ),
         ),
         # Multimodal prefill replay faults under BCG; allowlisted archs opt back in.
@@ -346,6 +355,93 @@ def apply_deepep_adjustments(server_args: Any):
             )
 
 
+def handle_cuda_graph_persistence(server_args: Any):
+    """Activate Foundry and pin what a restored graph cannot replay;
+    runs before the prefill defaults, a contrary explicit value falls back natively."""
+    cfg = resolving_view(server_args)
+    if cfg.cuda_graph_persistence is None:
+        if cfg.cuda_graph_persistence_config is not None:
+            raise ValueError(
+                "--cuda-graph-persistence-config requires --cuda-graph-persistence "
+                "{save,load}"
+            )
+        return
+    # Decided before Foundry is activated: activation pins this process's environment.
+    if (
+        cfg.disable_cuda_graph
+        or cfg.disable_decode_cuda_graph
+        or cfg.cuda_graph_backend_decode == Backend.DISABLED
+    ):
+        logger.info(
+            "--cuda-graph-persistence is inactive: decode CUDA graphs are disabled, "
+            "so there is nothing to persist."
+        )
+        _drop_cuda_graph_persistence(server_args)
+        return
+    unpersisted = _unpersisted_feature(cfg)
+    if unpersisted is not None:
+        logger.warning(
+            "--cuda-graph-persistence does not support %s; "
+            "persistence is disabled and the server initializes natively.",
+            unpersisted,
+        )
+        _drop_cuda_graph_persistence(server_args)
+        return
+    from sglang.srt.utils.foundry_adapter import activate_foundry
+
+    activate_foundry(server_args).pin_server_args(server_args)
+
+
+def _unpersisted_feature(cfg: Any) -> Optional[str]:
+    if cfg.enable_unified_memory:
+        return "--enable-unified-memory"
+    if cfg.is_embedding:
+        return "embedding models (--is-embedding)"
+    if cfg.enable_hierarchical_cache:
+        return "--enable-hierarchical-cache"
+    if cfg.enable_unified_cache_external_linker:
+        return "--enable-unified-cache-external-linker"
+    if cfg.debug_cuda_graph:
+        return "--debug-cuda-graph"
+    if envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
+        return "graph dedup (SGLANG_ENABLE_CUDA_GRAPH_DEDUP)"
+    if envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE.get():
+        # It runs its own FlashInfer tuning pass.
+        return "the PCIe IPC all-reduce (SGLANG_ENABLE_PCIE_IPC_ALLREDUCE)"
+    return None
+
+
+def _drop_cuda_graph_persistence(server_args: Any) -> None:
+    # The record then resolves as without the flag, in this process and its spawns.
+    declare_resolution(
+        server_args,
+        "handle_cuda_graph_persistence",
+        cuda_graph_persistence=None,
+        cuda_graph_persistence_config=None,
+    )
+
+
+def validate_cuda_graph_persistence(server_args: Any):
+    """After handle_other_validations: reject features Foundry cannot persist,
+    re-check the pins and the resolved graph config."""
+    cfg = resolving_view(server_args)
+    if cfg.cuda_graph_persistence is None:
+        return
+    from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+
+    get_foundry_adapter().validate_resolved_server_args(
+        server_args, unpersisted=_unpersisted_resolved_feature(cfg)
+    )
+
+
+def _unpersisted_resolved_feature(cfg: Any) -> Optional[str]:
+    # Resolved after handle_cuda_graph_persistence ran, so not in its list.
+    if cfg.enable_decoder_swa_bounded_replay:
+        # Its prefill-graph tail needs a warm-up forward before capture.
+        return "--enable-decoder-swa-bounded-replay"
+    return None
+
+
 def apply_inkling_prefill_cuda_graph_default(server_args: Any):
     """Inkling opts into full-graph prefill CUDA-graph capture. Must run
     before _handle_cuda_graph_config: the generic breakable default is
@@ -360,10 +456,13 @@ def apply_inkling_prefill_cuda_graph_default(server_args: Any):
         or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
     ):
         return
+    from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+
     arch = model_config_of(server_args).hf_config.architectures[0]
     if arch in (
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
+        *INKLING2_ARCHS,
     ):
         declare_resolution(
             server_args,

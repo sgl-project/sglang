@@ -9,8 +9,13 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.consts import SWA_POOL_SERVER_ARGS
 from sglang.test.kv_canary.e2e_base import CanaryE2EBase
 
-register_cuda_ci(est_time=294, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=256, stage="extra-a", runner_config="1-gpu-small-amd")
+register_cuda_ci(est_time=196, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(
+    est_time=170,
+    stage="extra-a",
+    runner_config="1-gpu-small-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class _PerturbRealKvUsedBase(CanaryE2EBase):
@@ -43,11 +48,6 @@ class _PerturbRealKvUsedBase(CanaryE2EBase):
         self.maybe_assert_swa_divergence_observed()
 
 
-class TestPerturbRealKvUsedMhaFull(_PerturbRealKvUsedBase):
-    model_mode = "mha"
-    target_group = TargetGroupKind.FULL
-
-
 class TestPerturbRealKvUsedSwaFull(_PerturbRealKvUsedBase):
     model_mode = "swa"
     target_group = TargetGroupKind.FULL
@@ -64,6 +64,13 @@ class TestPerturbRealKvUsedSwaSwa(_PerturbRealKvUsedBase):
         *_PerturbRealKvUsedBase.extra_server_args,
         *SWA_POOL_SERVER_ARGS,
     )
+
+
+class TestPerturbRealKvUsedHybridLinearMla(_PerturbRealKvUsedBase):
+    """A byte flip in a latent row of a hybrid's full-attention layers."""
+
+    model_mode = "hybrid_linear_mla"
+    target_group = TargetGroupKind.FULL
 
 
 if __name__ == "__main__":

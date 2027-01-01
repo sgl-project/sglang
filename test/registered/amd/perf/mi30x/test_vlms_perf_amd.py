@@ -2,7 +2,7 @@
 
 This test benchmarks Vision-Language Models on AMD MI30x/MI35x with 2 GPUs.
 
-Registry: nightly-amd-perf-vlm-2-gpu suite
+Registry: nightly-perf-vlm-test-2-gpu-amd suite
 
 Example usage:
     python -m pytest test_vlms_perf_amd.py -v
@@ -11,10 +11,9 @@ Example usage:
 import os
 import unittest
 import warnings
-from typing import List
 
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.nightly_bench_utils import BenchmarkResult
+from sglang.test.nightly_bench_utils import generate_simple_markdown_report
 from sglang.test.nightly_utils import NightlyBenchmarkRunner
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
@@ -24,7 +23,7 @@ from sglang.test.test_utils import (
 )
 
 # Register for AMD CI - VLM models benchmark (~120 min)
-register_amd_ci(est_time=7200, suite="nightly-amd-perf-vlm-2-gpu", nightly=True)
+register_amd_ci(est_time=7200, suite="nightly-perf-vlm-test-2-gpu-amd", nightly=True)
 
 RESULT_DIR = "performance_results_vlms_amd"
 
@@ -39,37 +38,6 @@ MODEL_DEFAULTS = [
         tp_size=2,
     ),
 ]
-
-
-def generate_simple_markdown_report(results: List[BenchmarkResult]) -> str:
-    """Generate a simplified markdown report without cost columns.
-
-    Skips the first result if it's a warmup run (duplicate batch_size).
-    """
-    model_header = results[0].model_path
-    if results[0].run_name and results[0].run_name != "default":
-        model_header += f" ({results[0].run_name})"
-
-    gpu_config = os.getenv("GPU_CONFIG", "AMD")
-    if gpu_config:
-        model_header += f" [{gpu_config}]"
-
-    summary = f"### {model_header}\n"
-    summary += "| batch size | input len | latency (s) | input throughput (tok/s) | output throughput (tok/s) | ITL (ms) |\n"
-    summary += "| ---------- | --------- | ----------- | ------------------------ | ------------------------- | -------- |\n"
-
-    # Skip first result if it's a warmup (same batch_size as second result)
-    report_results = (
-        results[1:]
-        if len(results) > 1 and results[0].batch_size == results[1].batch_size
-        else results
-    )
-
-    for result in report_results:
-        itl = 1 / (result.output_throughput / result.batch_size) * 1000
-        summary += f"| {result.batch_size} | {result.input_len} | {result.latency:.2f} | {result.input_throughput:.2f} | {result.output_throughput:.2f} | {itl:.2f} |\n"
-
-    return summary
 
 
 class TestNightlyVLMsPerfAMD(unittest.TestCase):
@@ -99,7 +67,7 @@ class TestNightlyVLMsPerfAMD(unittest.TestCase):
         cls.runner.setup_result_directory()
         cls.runner.full_report = f"## {cls.__name__}\n"
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         """Run benchmark for all configured VLM models."""
         all_model_succeed = True
 
@@ -132,7 +100,10 @@ class TestNightlyVLMsPerfAMD(unittest.TestCase):
 
                     if results:
                         self.runner.full_report += (
-                            generate_simple_markdown_report(results) + "\n"
+                            generate_simple_markdown_report(
+                                results, default_gpu_config="AMD", guard_itl=False
+                            )
+                            + "\n"
                         )
         finally:
             self.runner.write_final_report()
