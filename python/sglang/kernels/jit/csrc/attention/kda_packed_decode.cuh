@@ -22,6 +22,7 @@
 #include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/type.cuh>   // For bf16_t, fp32_t, device::cast
 #include <sgl_kernel/utils.cuh>  // For LaunchKernel
+#include <sgl_kernel/vec.cuh>    // For AlignedVector
 #include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
@@ -149,6 +150,111 @@ __launch_bounds__(kWarps * 32) void kda_packed_decode_kernel(const KdaPackedDeco
   PDLTriggerSecondary<kUsePDL>();
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+// Blackwell 256-bit vectorized path: 16 lanes per K=128 state row (8 floats =
+// 32B LDG.E.256 / STG.E.256 per lane), processing 2 V-rows per warp in parallel
+// and reducing warp-shuffle depth from 5 steps (<32>) to 4 steps (<16>).
+template <int kWarps, bool kUsePDL>
+__global__ void __launch_bounds__(kWarps * 32)
+    kda_packed_decode_v256_kernel(const KdaPackedDecodeParams __grid_constant__ params) {
+  using namespace device;
+  constexpr int K = 128;
+  constexpr int V = 128;
+  constexpr int kElems = 8;  // K / 16 lanes
+  constexpr int kNumSubwarps = kWarps * 2;
+  static_assert(V % kNumSubwarps == 0, "V must be divisible by 2 * kWarps");
+  using FVec8 = AlignedVector<fp32_t, kElems>;
+  using BVec8 = AlignedVector<bf16_t, kElems>;
+
+  const uint32_t i_nh = blockIdx.x;
+  const uint32_t n = i_nh / params.HV;
+  const uint32_t hv = i_nh % params.HV;
+  const uint32_t i_h = hv / (params.HV / params.H);
+  const uint32_t subwarp = threadIdx.x >> 4;
+  const uint32_t lane = threadIdx.x & 15;
+
+  // Prefetch static model weights before PDL wait.
+  const float exp_A = expf(params.A_log[hv]);
+  FVec8 dtv;
+  dtv.load(params.dt_bias + hv * K, lane);
+
+  PDLWaitPrimary<kUsePDL>();
+
+  bf16_t* o_ptr = params.o + (static_cast<int64_t>(n) * params.HV + hv) * V;
+  const int64_t sidx = params.indices[n];
+  if (sidx < 0) {
+    for (uint32_t i = threadIdx.x; i < V; i += kWarps * 32) {
+      o_ptr[i] = cast<bf16_t>(0.0f);
+    }
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+
+  const bf16_t* mixed = params.mixed_qkv + n * params.stride_mixed;
+  BVec8 qv, kv, av;
+  qv.load(mixed + i_h * K, lane);
+  kv.load(mixed + params.H * K + i_h * K, lane);
+  av.load(params.a + n * params.stride_a + hv * K, lane);
+
+  float q[kElems], k[kElems], decay[kElems];
+  float q_sq = 0.0f, k_sq = 0.0f;
+#pragma unroll
+  for (int e = 0; e < kElems; ++e) {
+    q[e] = cast<fp32_t>(qv[e]);
+    k[e] = cast<fp32_t>(kv[e]);
+    q_sq += q[e] * q[e];
+    k_sq += k[e] * k[e];
+    const float x = cast<fp32_t>(av[e]) + dtv[e];
+    float g;
+    if (params.use_lower_bound) {
+      g = params.lower_bound * activation::sigmoid(exp_A * x);
+    } else {
+      g = -exp_A * activation::softplus(x);
+    }
+    decay[e] = expf(g);
+  }
+  const float q_inv = (1.0f / sqrtf(warp::reduce_sum<16>(q_sq) + 1e-6f)) * params.scale;
+  const float k_inv = 1.0f / sqrtf(warp::reduce_sum<16>(k_sq) + 1e-6f);
+#pragma unroll
+  for (int e = 0; e < kElems; ++e) {
+    q[e] *= q_inv;
+    k[e] *= k_inv;
+  }
+  const float beta = activation::sigmoid(cast<fp32_t>(params.b[n * params.stride_b + hv]));
+
+  const bf16_t* v_ptr = mixed + 2 * params.H * K + hv * V;
+  fp32_t* h_base = params.state + sidx * params.stride_state + static_cast<int64_t>(hv) * V * K;
+
+  constexpr int kRowsPerSub = V / kNumSubwarps;
+#pragma unroll 4
+  for (int r = static_cast<int>(subwarp) * kRowsPerSub; r < static_cast<int>(subwarp + 1) * kRowsPerSub; ++r) {
+    FVec8 hv8;
+    hv8.load(h_base + r * K, lane);
+    float t = 0.0f;
+#pragma unroll
+    for (int e = 0; e < kElems; ++e) {
+      hv8[e] *= decay[e];
+      t += hv8[e] * k[e];
+    }
+    t = warp::reduce_sum<16>(t);
+    const float v_new = (cast<fp32_t>(v_ptr[r]) - t) * beta;
+    float o_acc = 0.0f;
+#pragma unroll
+    for (int e = 0; e < kElems; ++e) {
+      hv8[e] += v_new * k[e];
+      o_acc += hv8[e] * q[e];
+    }
+    o_acc = warp::reduce_sum<16>(o_acc);
+    hv8.store(h_base + r * K, lane);
+    if (lane == 0) {
+      o_ptr[r] = cast<bf16_t>(o_acc);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
+
 template <int kWarps, bool kUsePDL>
 struct KdaPackedDecodeKernel {
   static constexpr auto kernel = kda_packed_decode_kernel<kWarps, kUsePDL>;
@@ -220,6 +326,29 @@ struct KdaPackedDecodeKernel {
         .lower_bound = static_cast<fp32_t>(lower_bound),
         .use_lower_bound = use_lower_bound ? 1 : 0,
     };
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+    {
+      const bool aligned_v256 =
+          (reinterpret_cast<uintptr_t>(state.data_ptr()) % 32u == 0u) && (state.stride(0) % 8 == 0) &&
+          (reinterpret_cast<uintptr_t>(dt_bias.data_ptr()) % 32u == 0u) &&
+          (reinterpret_cast<uintptr_t>(mixed_qkv.data_ptr()) % 16u == 0u) && (mixed_qkv.stride(0) % 8 == 0) &&
+          (reinterpret_cast<uintptr_t>(a.data_ptr()) % 16u == 0u) && (a.stride(0) % 8 == 0);
+      if (aligned_v256) {
+        // Use 8 warps/CTA (16 sub-warps x 8 V-rows) for smaller grids to saturate SMs,
+        // and 4 warps/CTA (8 sub-warps x 16 V-rows) for larger grids to maximize occupancy.
+        const uint32_t num_ctas = B * HV;
+        if (num_ctas <= 512u) {
+          LaunchKernel(num_ctas, 8u * 32u, device.unwrap())
+              .enable_pdl(kUsePDL)(kda_packed_decode_v256_kernel<8, kUsePDL>, params);
+        } else {
+          LaunchKernel(num_ctas, 4u * 32u, device.unwrap())
+              .enable_pdl(kUsePDL)(kda_packed_decode_v256_kernel<4, kUsePDL>, params);
+        }
+        return;
+      }
+    }
+#endif
 
     LaunchKernel(B * HV, kWarps * 32, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
   }
