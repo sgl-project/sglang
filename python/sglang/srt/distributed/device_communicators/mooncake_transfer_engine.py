@@ -132,6 +132,7 @@ class MooncakeTransferEngine(KVTransferEngine):
 
         self.engine = TransferEngine()
         self.hostname = hostname
+        self._bind_device = gpu_id is not None
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
         # in which case RDMA HCA selection is irrelevant; pass empty device.
@@ -240,9 +241,13 @@ class MooncakeTransferEngine(KVTransferEngine):
             protocol = envs.MOONCAKE_PROTOCOL.get()
 
         def initialize_engine():
-            # Ascend Direct reads the device context of the deadline thread.
+            # The deadline thread does not inherit the caller's device context.
             if use_ascend_transfer and is_npu():
                 get_device_module().set_device(self.gpu_id)
+            elif getattr(self, "_bind_device", False):
+                from sglang.srt.disaggregation.common.utils import bind_thread_to_device
+
+                bind_thread_to_device(self.gpu_id)
             return self.engine.initialize(
                 hostname,
                 "P2PHANDSHAKE",
