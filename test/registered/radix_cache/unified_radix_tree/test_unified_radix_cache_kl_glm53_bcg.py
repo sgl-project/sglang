@@ -101,6 +101,8 @@ class TestUnifiedGLM53HiCacheSlowLoadBCG(CustomTestCase):
                     "extra_buffer",
                     "--mamba-track-interval",
                     str(TRACK_INTERVAL),
+                    "--hybrid-cache-checkpoints-level",
+                    "3",
                     "--enable-hierarchical-cache",
                     "--hicache-ratio",
                     "4",

@@ -663,6 +663,10 @@ class TestForwardPassMetrics(unittest.TestCase):
                 receiver.pp_group = SimpleNamespace(
                     is_last_rank=True, is_first_rank=False
                 )
+                receiver.device = "cpu"
+                receiver.req_to_token_pool = SimpleNamespace(
+                    req_to_token=torch.zeros((4, 4))
+                )
                 receiver.future_map = Mock()
                 req = _FakeReq(128, output_len=1)
                 req.rid = "req-0"
@@ -698,7 +702,11 @@ class TestForwardPassMetrics(unittest.TestCase):
                     patch("sglang.srt.managers.scheduler_pp_mixin.set_time_batch"),
                     patch(
                         "sglang.srt.managers.scheduler_pp_mixin.get_spec",
-                        return_value=SimpleNamespace(speculative_num_draft_tokens=3),
+                        return_value=SimpleNamespace(
+                            speculative_num_draft_tokens=3,
+                            speculative_num_steps=1,
+                            speculative_eagle_topk=1,
+                        ),
                     ),
                 ):
                     receiver._pp_launch_batch(0, batch, None, metadata, wire_queue)

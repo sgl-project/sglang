@@ -1,11 +1,11 @@
 # SubBlock sparse attention — training-free block sparsity for the MiniMax-H3 DiT
 
 Routes a SubBlock plan to SGLang's CuTe-DSL block-sparse FlashAttention kernel
-on SM90 or FlashInfer's architecture-specific blk64 kernels on SM100 and SM120.
+on SM90 or FlashInfer's architecture-specific blk64 kernels on SM100, SM103 and SM120.
 The architecture-neutral `"compute_mode": "sage_fp8"` selects online Sage-style
 FP8 compute; its current SM90 implementation uses the native SageAttention2
 INT8-QK/FP8-PV Hopper kernel. SM120 uses FlashInfer's CAKE Sage kernel
-with Q64 x K64 blocks. SM100 supports BF16 only.
+with Q64 x K64 blocks. SM100 and SM103 support BF16 only.
 Nothing is trained and no weights change: a cheap estimator runs before
 attention and hands the selected kernel a `q2k_block_index`.
 
@@ -46,7 +46,7 @@ are listed below.
 
 | | |
 | --- | --- |
-| GPU | **compute capability 9.0, 10.0, or 12.0** — H100 / H200 use SGLang's CuTe-DSL SM90 block-sparse FlashAttention kernel or the current `sage_fp8` implementation; B200 / GB200 use FlashInfer's architecture-specific `sm_100a` BF16 kernel; SM120 devices use FlashInfer's CuTe-DSL BF16 kernel or CAKE Sage FP8 kernel. Other capabilities, including 10.3 (B300 / GB300), are rejected. |
+| GPU | **compute capability 9.0, 10.0, 10.3, or 12.0** — H100 / H200 use SGLang's CuTe-DSL SM90 block-sparse FlashAttention kernel or the current `sage_fp8` implementation; B200 / GB200 and B300 / GB300 use FlashInfer's blk64 BF16 kernel; SM120 devices use FlashInfer's CuTe-DSL BF16 kernel or CAKE Sage FP8 kernel. Other capabilities are rejected. |
 | dtype | bfloat16 |
 | head_dim | 128 |
 | attention | non-causal, one contiguous sequence per call |
@@ -55,12 +55,9 @@ Inside the DiT, anything the kernel cannot serve — cross attention, the token
 refiner, sequences under `min_seq_len`, non-bf16 activations, head_dim != 128 —
 falls back to dense for that call, so no layer has to be excluded by hand.
 
-**On an unsupported GPU it is not a fallback, it is an error at startup.** The
-resolver accepts exactly compute capability 9.0, 10.0, or 12.0 before loading
-the selected kernel, so a B300 or another unsupported capability fails at
-launch rather than after ten dense denoise steps. The exact 10.0 check is
-required because FlashInfer's kernel is built for `sm_100a` and has no
-forward-compatible 10.3 cubin.
+On unsupported GPUs, the resolver raises an error at startup. SM103 requires
+FlashInfer's CuTe-DSL blk64 implementation, available in FlashInfer 0.7.7.
+The older kernel compiled for `sm_100a` cannot run on SM103.
 
 ## How the score works
 
@@ -96,7 +93,8 @@ rejected.
 | `min_seq_len` | 4096 | shorter sequences run dense |
 | `compute_mode` | `"bf16"` | compute path: `"bf16"` or architecture-dispatched `"sage_fp8"` |
 | `quantize_before_a2a` | `false` | experimental H3 SM120 prepared Sage2 exchange over NCCL; requires `sage_fp8` and newer FlashInfer |
-| `dense_compute_mode` | `"auto"` | SM120 DiT dense steps: `"auto"` uses Sage only with prepared exchange, `"bf16"` keeps the existing dense backend, `"sage_fp8"` explicitly enables dense Sage after ordinary exchange too |
+| `dense_compute_mode` | `"auto"` | SM120 DiT dense steps: `"auto"` uses Sage only with prepared exchange, `"bf16"` keeps the existing dense backend, `"sage_fp8"` explicitly enables dense Sage after ordinary exchange too; `"cake"` uses all-block CAKE with contiguous-index specialization and requires prepared exchange |
+| `prepared_backend` | `"nccl"` | communicator backend for prepared exchange; passed to FlashInfer, including explicit `"pcie"` with a compatible build |
 
 `compute_mode="sage_fp8"` is the stable public name, not a promise that every
 architecture quantizes every operand identically. On SM90 it calls
@@ -218,7 +216,7 @@ python test/manual/attention/test_subblock_sage_fp8_sm120.py
 ## Experimental H3 quantization before Ulysses (SM120)
 
 `quantize_before_a2a` defaults to `false`. An explicit opt-in uses FlashInfer's
-prepared Sage2 API to quantize local Q/K/V before NCCL all-to-all, then feeds
+prepared Sage2 API to quantize local Q/K/V before all-to-all, then feeds
 INT8 Q/K, FP8 V and their scales directly to the SM120 CAKE sparse kernel:
 
 ```bash
@@ -226,6 +224,10 @@ INT8 Q/K, FP8 V and their scales directly to the SM120 CAKE sparse kernel:
 --component-attention-backends text_encoder=torch_sdpa \
 --attention-backend-config '{"compute_mode":"sage_fp8","quantize_before_a2a":true}'
 ```
+
+The prepared path admits Ulysses degrees 2, 4 and 8 when the head count is
+divisible by the degree. The other eager-SM120 and packed-sequence guards
+remain unchanged.
 
 This draft path needs FlashInfer containing
 [#4924](https://github.com/flashinfer-ai/flashinfer/pull/4924),
@@ -236,14 +238,28 @@ The required interfaces are available in
 This branch inherits main's FlashInfer and matching JIT-cache pins.
 Older FlashInfer **0.7.3 does not include `prepare_qkv`** and raises an
 actionable error; this PR adds no dependency-pin override. Prepared exchange
-uses **NCCL**; the public FlashInfer API rejects
-prepared PCIe/RDMA communicators, so ordinary PCIe transport support does not
-make prepared low-precision RDMA available.
+uses NCCL by default. Explicit PCIe/RDMA requires a FlashInfer build containing
+[#9705](https://github.com/flashinfer-ai/flashinfer/pull/9705); the ordinary
+PCIe backend and the prepared NCCL API alone are not sufficient.
 
-`backend="nccl"` chooses the communicator backend. The low-precision pipeline
-is selected separately by `prepare_qkv(..., quantization="sage2")` and executed
-by `scatter_qkv()`: local statistics, FP32 statistics AllGather, quantize/pack,
-then the low-precision QKV AllToAll. Ordinary `scatter_heads()` is unchanged.
+Set `prepared_backend="pcie"` in the attention backend configuration to select
+that communicator. `FLASHINFER_ULYSSES_PCIE_ROUTE` selects its `p2p`, `rdma` or
+`hybrid` route, subject to FlashInfer's topology checks. RDMA additionally needs
+`FLASHINFER_ULYSSES_PCIE_NICS` in rank order. Backend names are passed unchanged
+to FlashInfer rather than maintained in a second SGLang allowlist.
+
+The low-precision pipeline is selected separately by
+`prepare_qkv(..., quantization="sage2")` and executed by `scatter_qkv()`:
+local statistics, FP32 statistics AllGather, quantize/pack, then the selected
+backend's low-precision QKV AllToAll. Ordinary `scatter_heads()` is unchanged.
+
+The synthetic acceptance script compares explicit PCIe against the NCCL
+reference, including reusable registered output and non-aligned live lengths:
+
+```bash
+FLASHINFER_ULYSSES_PCIE_ROUTE=p2p torchrun --standalone --nproc-per-node=4 \
+  python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py --backend pcie
+```
 
 Communication and attention are separate components:
 
@@ -301,6 +317,28 @@ dense fallback and works with FlashInfer alone; it does not require the
 optional `sageattention` package. Set `dense_compute_mode="bf16"` to keep
 that fallback even when prepared sparse exchange is enabled.
 
+For a controlled dense-kernel comparison, keep the other options unchanged:
+
+| `dense_compute_mode` | Dense implementation |
+| --- | --- |
+| `"sage_fp8"` | SageAttention2 |
+| `"cake"` | CAKE with `contiguous_block_indices=True` |
+
+CAKE requires `compute_mode="sage_fp8"` and
+`quantize_before_a2a=true`. The specialization is enabled only for complete
+dense routing: every query row selects all key blocks in order, with a uniform
+block count. Sparse and mixed rows retain the general-index path. The full
+index tensor is still supplied; this does not change its allocation policy.
+The default dense backend selection is unchanged.
+
+The synthetic GPU acceptance script checks dense CAKE transport output and buffer
+reuse (including non-aligned live lengths); it needs no model checkpoint:
+
+```bash
+torchrun --standalone --nproc-per-node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py \
+  --dense
+```
+
 To explicitly use dense Sage after the ordinary BF16 QKV exchange, install
 SageAttention for SM120 and configure:
 
@@ -318,13 +356,17 @@ in place as required by the prepared API. Live rows and projection-view strides
 are preserved; this keeps global K statistics independent of padding.
 
 Serialized inference retains only the current prepared geometry for each
-process group/device. Matching shapes, dtypes and live lengths reuse the same
+process group/device/backend. Matching shapes, dtypes and live lengths reuse the same
 workspace and receive/output buffers across layers, steps and requests. A
 change releases the old buffers before preparing a replacement, so serving
 many resolutions or prompt lengths does not accumulate workspaces or hit a
 lifetime entry limit. Failed initialization is not cached, and group teardown
-releases the current transport. Returned output tensors keep their storage
-valid after a replacement through PyTorch ownership.
+releases the current transport. `allocate_output` lazily allocates/registers the
+actual contiguous attention output on the first eager warmup gather and reuses
+it thereafter, without a shape-only allocation or an extra gather-output copy.
+Returned output borrows transport storage: consume it before the next gather
+or geometry replacement/close, and clone it when an independent retained
+result is needed. PCIe registrations do not survive communicator closure.
 
 Routing uses a **quantized-operand estimator**, including K tile scales but
 omitting Q scales and K channel means. It can select different blocks from the
@@ -333,10 +375,8 @@ no output equivalence or end-to-end speedup is claimed for the current main.
 
 Triton pre/post fusion packs the CAKE layouts and scales, pools the quantized
 operands without full BF16 Q/K materialization, expands mixed dense/sparse
-query rows, and writes the output while zeroing padding. Set
-`SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST=0` to compare with the unfused reference
-using the **same quantized-operand estimator**. Fusion equivalence does not
-establish equivalence to BF16 routing.
+query rows, and writes the output while zeroing padding. CUDA inputs use the
+fused path.
 
 Validation entry points:
 
@@ -344,18 +384,9 @@ Validation entry points:
 python -m pytest python/sglang/multimodal_gen/test/unit/test_minimax_h3_prepared_sage.py python/sglang/multimodal_gen/test/unit/test_cake_prepost_kernels.py python/sglang/multimodal_gen/test/unit/test_prepared_dense_sage.py -q
 torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py
 torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_dense_sage_ulysses.py
-H3_BENCH_RESULT=result.json torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/bench_h3_prepared_sage_ulysses.py
 ```
 
 The distributed check exercises strided QKV views, nonaligned shards, live
 tails, mixed query masks, persistent receive buffers and the output gather. It
-compares fused and unfused glue exactly; full H3 generation still needs a
-separate validation run.
-
-The benchmark uses H3's 56 heads, D=128 and a 37,765-token live sequence with
-strided QKV views and mixed dense/sparse query rows. It checks exact output
-agreement, warms both arms, then alternates fused/unfused measurements over
-six trials of ten calls. Reported latency is the median of the maximum-rank
-CUDA event time per trial. It measures prepared attention with the same
-quantized-operand estimator; it does not compare BF16 routing or establish an
-end-to-end model speedup. Run on otherwise idle GPUs.
+compares the selected transport with NCCL using the same CAKE consumer; full
+H3 generation still needs a separate validation run.

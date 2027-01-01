@@ -156,6 +156,12 @@ class SRTPlatform(DeviceMixin):
         """Optional DeepSeek V4 model operations; None keeps the native model path."""
         return None
 
+    def get_dwdp_manager_cls(self) -> type:
+        """Return the manager class used when DWDP is enabled."""
+        from sglang.srt.layers.moe.dwdp.dwdp_manager import DwdpManager
+
+        return DwdpManager
+
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
 
@@ -328,7 +334,14 @@ class SRTPlatform(DeviceMixin):
         Model and configuration checks still apply. Platforms whose answer
         depends on the launch can override this method.
         """
-        return algorithm.upper() in self.capabilities.supported_speculative_algorithms
+        algorithm = algorithm.upper()
+        if algorithm == "DFLASH":
+            return self.supports_dflash()
+        return algorithm in self.capabilities.supported_speculative_algorithms
+
+    def supports_dflash(self) -> bool:
+        """Allow a DFlash-specific override of the declared platform capability."""
+        return "DFLASH" in self.capabilities.supported_speculative_algorithms
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str

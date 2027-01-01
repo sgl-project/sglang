@@ -563,6 +563,9 @@ class MiniMaxH3ImagePipeline(MiniMaxH3Pipeline):
     """One image checkpoint for its declared t2i/edit tasks: H3 stages without audio."""
 
     pipeline_name = "MiniMaxH3ImagePipeline"
+    # RGB materialization, PNG encoding and transport are independent of
+    # the next forward. The worker bounds overlap with its finalize queue.
+    overlap_image_encoding = True
     default_model_subfolder = None
     is_video_pipeline = False
     pipeline_config_cls = MiniMaxH3ImagePipelineConfig
