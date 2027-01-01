@@ -1177,7 +1177,7 @@ class AudioEncoderMixin:
                 allow_patterns=["audio_tokenizer/*"],
             )
         audio_tokenizer_path = os.path.join(model_path, "audio_tokenizer")
-        dev = torch.device(f"cuda:{torch.cuda.current_device()}")
+        dev = torch.get_default_device()
         self.audio_tokenizer = self._load_mimo_audio_tokenizer(
             audio_tokenizer_path, dev
         )

@@ -1012,6 +1012,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                     return_value=(
                         [art_pil[0].feature],
                         art_pil[0].model_specific_data["image_grid_thw"],
+                        [("gpu", False)],
                     ),
                 ),
             ):
@@ -1037,6 +1038,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                     return_value=(
                         [snap_pil[0].feature],
                         snap_pil[0].model_specific_data["image_grid_thw"],
+                        [("gpu", False)],
                     ),
                 ),
             ):
@@ -1083,7 +1085,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                 feat_diff if int(e.media.flatten()[0].item()) == 99 else feat_a
                 for e in entries
             ]
-            return feats, grid.repeat(len(entries), 1)
+            return feats, grid.repeat(len(entries), 1), [("cpu", False)] * len(entries)
 
         two_img_prompt = (
             "cam0 <|vision_start|><|image_pad|><|vision_end|> "
@@ -1145,7 +1147,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
         prompt = "cam <|vision_start|><|image_pad|><|vision_end|>"
         events: list[str] = []
         orig_prep = processor.prepare_artifact_batch
-        orig_compose = processor.compose_image_artifacts
+        orig_compose = processor.compose_media_artifacts
 
         def tracked_prep(*args, **kwargs):
             events.append("prep")
@@ -1181,7 +1183,7 @@ class TestQwenFastImageTokenExpansion(CustomTestCase):
                     processor, "prepare_artifact_batch", side_effect=tracked_prep
                 ),
                 patch.object(
-                    processor, "compose_image_artifacts", side_effect=tracked_compose
+                    processor, "compose_media_artifacts", side_effect=tracked_compose
                 ),
             ):
                 return await asyncio.gather(
