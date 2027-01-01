@@ -2,6 +2,8 @@
 determinism (two ROCm Triton miscompilations showed up only as nondeterminism)."""
 
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -309,6 +311,231 @@ def test_route_topk_metadata_ids_stay_in_range_on_non_finite_rows(bad):
     finite = [0, 1, 3]
     ref = (torch.sigmoid(partials.sum(0)[finite]) + bias).topk(8, dim=-1).indices
     assert torch.equal(ids[finite].long().sort(-1).values, ref.sort(-1).values)
+
+
+_GFX942 = (
+    torch.cuda.is_available()
+    and torch.version.hip is not None
+    and torch.cuda.get_device_properties().gcnArchName.startswith("gfx942")
+)
+
+
+@pytest.mark.skipif(not _GFX942, reason="the FNUZ tile is gfx942's path")
+def test_mxfp8_fnuz_tile_matches_software_tile():
+    """For every non-NaN e4m3fn byte under UE8M0 exponents up to 253, the gfx942
+    FNUZ-conversion tile dequantizes to the software tile's value; only 0x80 (-0)
+    reads as +0."""
+    import triton
+    import triton.language as tl
+
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+
+    @triton.jit
+    def dump(W, WS, OUT, N, K: tl.constexpr, BN: tl.constexpr, FNUZ: tl.constexpr):
+        cols = tl.program_id(0) * BN + tl.arange(0, BN)
+        mask = cols < N
+        if FNUZ:
+            w = experts_hip._mxfp8_fnuz_tile(W, WS, 0, cols, mask, 0, N, K, BN, K)
+        else:
+            w = experts_hip._mxfp8_weight_tile(W, WS, 0, cols, mask, 0, N, K, BN, K)
+        tl.store(OUT + cols[:, None] * K + tl.arange(0, K)[None, :], w, mask[:, None])
+
+    n, k = 16, 256  # row r: every byte value (NaNs zeroed); scale exponents per row
+    w = torch.arange(256, dtype=torch.uint8, device="cuda")
+    w = torch.where((w & 0x7F) == 0x7F, 0, w).repeat(n, 1)
+    exps = torch.tensor(
+        [0, 1, 100, 117, 126, 127, 128, 140, 200, 250, 251, 252, 253, 253, 127, 127]
+    )
+    s = exps[:, None].repeat(1, k // 32).to(torch.uint8).cuda()
+    assert experts_hip.fnuz_compatible(w, "weight")
+    assert experts_hip.fnuz_compatible(s, "scale")
+    out = [torch.empty(n, k, dtype=torch.bfloat16, device="cuda") for _ in range(2)]
+    for fnuz, o in zip((False, True), out):
+        dump[(1,)](w.view(torch.float8_e4m3fn)[None], s[None], o, n, k, n, fnuz)
+    ref, got = out
+    assert not ref.isnan().any() and torch.equal(ref, got)  # == treats -0 as +0
+    differ = ref.view(torch.int16) != got.view(torch.int16)
+    assert torch.equal(differ, w == 0x80)
+
+
+def test_fnuz_compatible_rejects_nan_bytes_and_top_scales():
+    """The load-time check keeps weights with an e4m3fn NaN byte (0x7F, 0xFF) or a
+    UE8M0 exponent above 253 (whose doubled scale overflows) off the FNUZ tile."""
+    from sglang.kernels.ops.moe.inkling2_experts_hip import fnuz_compatible
+
+    w = torch.zeros(4, 64, dtype=torch.uint8, device="cuda")
+    s = torch.full((4, 2), 253, dtype=torch.uint8, device="cuda")
+    assert fnuz_compatible(w.view(torch.float8_e4m3fn), "weight")
+    assert fnuz_compatible(s, "scale")
+    for nan in (0x7F, 0xFF):
+        bad = w.clone()
+        bad[3, 63] = nan
+        assert not fnuz_compatible(bad.view(torch.float8_e4m3fn), "weight")
+    s[0, 1] = 254
+    assert not fnuz_compatible(s, "scale")
+
+
+@pytest.mark.skipif(not _GFX942, reason="the FNUZ tile is gfx942's path")
+@pytest.mark.parametrize("tokens", [1, 8, 60, 300])
+def test_expert_gemm_fnuz_matches_software_bitwise(tokens):
+    """On weights fnuz_compatible accepts (with -0 bytes, and a column of only -0), the
+    expert GEMM through the FNUZ tile is bitwise the software dequantization's, at
+    decode and prefill tiles."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+
+    torch.manual_seed(tokens)
+    nexp, num_experts, n, k, top_k, start = 16, 64, 512, 1024, 8, 16
+    w = (torch.randn(nexp, n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+    w.view(torch.uint8)[:, :, ::7] = 0x80
+    w.view(torch.uint8)[:, 5] = 0x80  # an output column whose every product is -0
+    s = torch.randint(100, 150, (nexp, n, k // 32), device="cuda", dtype=torch.uint8)
+    assert experts_hip.fnuz_compatible(w, "weight")
+    xq = experts_sm90.fake_quantize_mxfp8(
+        torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16)
+    )
+    ids = torch.stack(
+        [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(tokens)]
+    ).int()
+    ids[0, 0] = start
+    rows = ids.numel()
+    cfg = experts_hip.default_config(rows, num_experts)
+    route = experts_hip.route(ids.flatten(), start, nexp, num_experts, block_m=cfg.bm)
+    out = [
+        _sum_splits(
+            experts_hip.expert_gemm(
+                xq,
+                w,
+                s,
+                route,
+                n,
+                top_k,
+                torch.float32,
+                rows,
+                num_experts=num_experts,
+                fnuz=fnuz,
+            ),
+            torch.float32,
+        )
+        for fnuz in (False, True)
+    ]
+    flat = ids.flatten().long()
+    local = ((flat >= start) & (flat < start + nexp)).nonzero().flatten()
+    assert torch.equal(out[0][local].view(torch.int32), out[1][local].view(torch.int32))
+
+
+def _fnuz_experts(monkeypatch):
+    """MXFP8 experts as gfx942 holds them (no MFMA order), its FNUZ check on, and a
+    checkpoint for them."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+    from sglang.srt.model_loader.utils import set_default_torch_dtype
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+    from sglang.test.inkling2_test_utils import precision_group
+
+    monkeypatch.setattr(experts_hip, "FNUZ_CVT", True)
+    monkeypatch.setattr(experts_hip, "MFMA_ORDER", False)
+    monkeypatch.setattr(
+        moe,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            moe_tp_rank=0, moe_tp_size=1, moe_ep_rank=0, moe_ep_size=1
+        ),
+    )
+    prefix = "model.llm.layers.0.mlp.experts."
+    names = [prefix + name + "_weight" for name in ("w13", "w2")]
+    quant = Inkling2QuantConfig(
+        {"model": {"parameter_groups": [precision_group("mxfp8", names)]}}
+    )
+    config = SimpleNamespace(
+        hidden_size=64,
+        intermediate_size=128,
+        mlp_gate_softcap=4,
+        mlp_up_softcap=25,
+        num_experts_per_tok=2,
+        route_scale=8.0,
+    )
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        experts = moe.Inkling2Experts(config, 4, prefix, quant)
+    checkpoint = {}
+    for name, param in experts.named_parameters():
+        if param.dtype == torch.uint8:
+            value = torch.randint(120, 130, param.shape, device="cuda")
+        else:
+            value = torch.rand(param.shape, device="cuda") + 0.125
+        checkpoint[name] = value.to(param.dtype)
+    return experts, checkpoint
+
+
+def test_fnuz_needs_a_post_load_check(monkeypatch):
+    """Experts take the FNUZ tile only for bytes a post-load check has read, whether
+    weight loaders or a sharded-state copy wrote them."""
+    experts, checkpoint = _fnuz_experts(monkeypatch)
+    for name, param in experts.named_parameters():
+        param.weight_loader(param, checkpoint[name])
+    assert not experts.fnuz_ok("w13") and not experts.fnuz_ok("w2")
+    # sharded-state and remote loaders copy into the params, then run post-load
+    experts.w13_scale.data[0, 0, 0] = 254
+    experts.swizzle_nvfp4_scales()
+    assert not experts.fnuz_ok("w13") and experts.fnuz_ok("w2")
+
+
+@pytest.mark.parametrize("name,byte", [("w13_scale", 254), ("w2_weight", 0x7F)])
+def test_fnuz_reload_cannot_break_an_eligible_expert(monkeypatch, name, byte):
+    """Captured graphs keep the FNUZ tile, so bytes it cannot read are refused before
+    the weight loader or a direct update writes them, and fail post-load otherwise."""
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    experts, checkpoint = _fnuz_experts(monkeypatch)
+    for key, param in experts.named_parameters():
+        param.weight_loader(param, checkpoint[key])
+    experts.swizzle_nvfp4_scales()
+    assert experts.fnuz_ok("w13") and experts.fnuz_ok("w2")
+
+    param, good = experts.get_parameter(name), checkpoint[name].view(torch.uint8)
+    bad = checkpoint[name].clone()
+    bad.view(torch.uint8)[0, 0, 0] = byte
+    with pytest.raises(ValueError, match="FNUZ"):
+        param.weight_loader(param, bad)
+    assert torch.equal(param.view(torch.uint8), good)
+
+    updater = WeightUpdater(
+        tp_rank=0,
+        device="cuda",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: experts,
+        update_model_fields=lambda *args, **kwargs: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: None,
+    )
+    with (
+        patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        ),
+        patch(
+            "sglang.srt.model_executor.model_runner_components.weight_updater.monkey_patch_torch_reductions"
+        ),
+        get_parallel().override(tp_size=1, tp_rank=0, pp_size=1, pp_rank=0),
+    ):
+        success, message = updater.update_weights_from_tensor(
+            [(name, bad)], load_format="direct"
+        )
+        assert not success and "FNUZ" in message
+        assert torch.equal(param.view(torch.uint8), good)
+        success, message = updater.update_weights_from_tensor(
+            [(name, checkpoint[name])], load_format="direct"
+        )
+        assert success, message
+
+    param.data.copy_(bad)  # a sharded-state reload writes without a loader
+    with pytest.raises(ValueError, match="FNUZ"):
+        experts.swizzle_nvfp4_scales()
 
 
 def test_dynamic_conv_projection_partials():

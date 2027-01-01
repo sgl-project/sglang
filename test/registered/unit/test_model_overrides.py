@@ -582,6 +582,60 @@ class TestInkling2DataParallelism(_IsolatedPublish):
         resolve(arch="InklingForConditionalGeneration", attn_dp_size=2)
 
 
+class TestInkling2RocmDeterministicPrefillGraph(_IsolatedPublish):
+    """ROCm's Triton full-graph prefill has no deterministic mode: the Inkling2
+    default selected it and the first capture raised NotImplementedError."""
+
+    _CONFIG = {
+        "architectures": ["Inkling2ForConditionalGeneration"],
+        "model_type": "inkling2",
+        "text_config": {},
+        "vision_config": {},
+    }
+
+    def _prefill_backend(self, gfx="gfx942", **flags):
+        with tempfile.TemporaryDirectory() as model_dir:
+            with open(os.path.join(model_dir, "config.json"), "w") as f:
+                json.dump(self._CONFIG, f)
+            args = ServerArgs(
+                model_path=model_dir, device="cuda", tp_size=8, ep_size=8, **flags
+            )
+            with (
+                patch.dict(os.environ),
+                override_platform(
+                    is_hip=True,
+                    is_cuda=False,
+                    is_gfx942=gfx == "gfx942",
+                    is_gfx95=gfx == "gfx950",
+                ),
+            ):
+                args.resolve_once()
+        return resolution_result(args, "cuda_graph_config").prefill.backend
+
+    def test_default_is_eager_under_determinism(self):
+        for gfx in ("gfx942", "gfx950"):
+            with self.subTest(gfx=gfx):
+                self.assertEqual(self._prefill_backend(gfx), Backend.FULL)
+                self.assertEqual(
+                    self._prefill_backend(gfx, enable_deterministic_inference=True),
+                    Backend.DISABLED,
+                )
+        # Turns determinism on only after the graph default is chosen.
+        self.assertEqual(
+            self._prefill_backend(rl_on_policy_target="fsdp"), Backend.DISABLED
+        )
+
+    def test_explicit_full_graph_is_refused_under_determinism(self):
+        for flags in (
+            {"cuda_graph_backend_prefill": "full"},
+            {"cuda_graph_config": {"prefill": {"backend": "full"}}},
+        ):
+            with self.subTest(**flags):
+                self.assertEqual(self._prefill_backend(**flags), Backend.FULL)
+                with self.assertRaisesRegex(ValueError, "no full prefill CUDA graph"):
+                    self._prefill_backend(enable_deterministic_inference=True, **flags)
+
+
 class TestGoldenModelOverrides(_IsolatedPublish):
     """Per-arch golden diff for migrated families: the declarative path must
     reproduce the legacy imperative writes byte-identically in the resolution

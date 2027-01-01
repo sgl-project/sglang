@@ -48,6 +48,8 @@ def prepare_experts(experts):
                 f"{sorted(experts._aiter_checkpoint.keys() - experts.aiter_staged.keys())}"
             )
         return
+    if experts_hip.FNUZ_CVT and experts.uses_hip_path():
+        experts.check_fnuz()
     if experts._identity is None:
         experts._identity = torch.arange(
             1 << 17, dtype=torch.int32, device=experts.w13_weight.device
@@ -139,6 +141,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         rows,
         num_experts=experts.num_global_experts,
         mfma_order=experts.in_mfma_order("w13"),
+        fnuz=experts.fnuz_ok("w13"),
     )
     if nvfp4:
         hidden, hidden_amax = marlin_sm90.swiglu_fake_quantize(
@@ -169,6 +172,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
         rows,
         num_experts=experts.num_global_experts,
         mfma_order=experts.in_mfma_order("w2"),
+        fnuz=experts.fnuz_ok("w2"),
     )
     sums = marlin_sm90.source_partial(
         down, flat, scales, start, num_local, top_k, round_bf16=not nvfp4
