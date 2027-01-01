@@ -44,7 +44,7 @@ on the host; the runtime selects all NPUs of the node through `ASCEND_VISIBLE_DE
   <Tab title="A3 Series">
 
 ```shell Command
-export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B091
 
 docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_VISIBLE_DEVICES=0-15 \
@@ -61,7 +61,7 @@ docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
   <Tab title="950PR/DT Series">
 
 ```shell Command
-export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
+export IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B091
 
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
@@ -336,7 +336,7 @@ EvalScope documentation.
 ### SGLang Server Startup Failure
 
 1. Confirm the image tag, device mapping, and required environment match your hardware: A3 Series uses
-   `cann9.2.0-a3-B060` and `ASCEND_VISIBLE_DEVICES=0-15`; 950PR/DT Series uses `cann9.2.0-950-B060`,
+   `cann9.2.0-a3-B091` and `ASCEND_VISIBLE_DEVICES=0-15`; 950PR/DT Series uses `cann9.2.0-950-B091`,
    `ASCEND_VISIBLE_DEVICES=0-7`, and `ASCEND_USE_FIA=1`
 2. Check NPU status with `npu-smi info`
 3. First run requires model download unless you mounted pre-downloaded weights; set `HF_ENDPOINT=https://hf-mirror.com` if

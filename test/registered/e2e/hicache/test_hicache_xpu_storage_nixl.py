@@ -25,7 +25,7 @@ from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.hicache_xpu_common import XPU_AVAILABLE
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=250, suite="extra-test-1-gpu-xpu")
+register_xpu_ci(est_time=250, suite="extra-scheduled-test-1-gpu-xpu")
 
 
 @unittest.skipUnless(XPU_AVAILABLE, "Intel XPU not available")
