@@ -26,14 +26,19 @@ def load_mesh_processor():
     if _mesh_processor_kernel is not None:
         return _mesh_processor_kernel
 
-    _mesh_processor_kernel = load_extension_with_recovery(
-        name="mesh_processor_kernel",
-        sources=[
-            f"{_abs_path}/mesh_processor.cpp",
-        ],
-        extra_cflags=["-O3"],
-        verbose=False,
-    )
+    def build(*flags: str):
+        return load_extension_with_recovery(
+            name="mesh_processor_kernel",
+            sources=[f"{_abs_path}/mesh_processor.cpp"],
+            extra_cflags=["-O3", *flags],
+            extra_ldflags=list(flags),
+            verbose=False,
+        )
+
+    try:
+        _mesh_processor_kernel = build("-fopenmp")
+    except (RuntimeError, OSError, ImportError):
+        _mesh_processor_kernel = build()
     return _mesh_processor_kernel
 
 
@@ -61,4 +66,17 @@ def meshVerticeInpaint(
     )
 
 
-__all__ = ["load_mesh_processor", "meshVerticeInpaint"]
+def qemDecimate(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    target_faces: int,
+    max_rounds: int = 100,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Quadric-error edge-collapse mesh decimation in C++."""
+    kernel = load_mesh_processor()
+    vertices = np.ascontiguousarray(vertices, dtype=np.float64)
+    faces = np.ascontiguousarray(faces, dtype=np.int64)
+    return kernel.qemDecimate(vertices, faces, int(target_faces), int(max_rounds))
+
+
+__all__ = ["load_mesh_processor", "meshVerticeInpaint", "qemDecimate"]
