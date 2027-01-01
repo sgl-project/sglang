@@ -182,7 +182,6 @@ def _ep_routing(
     partial outputs are summed across ranks by the layer's all-reduce.
     """
     num_tokens, n_expts_tot = router_logits.shape
-    n_gates = num_tokens * topk
     device = router_logits.device
 
     if renormalize:
@@ -193,6 +192,39 @@ def _ep_routing(
         topk_weights, topk_ids = torch.topk(probs, topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32).contiguous()
     topk_weights = topk_weights.contiguous()
+    num_local_tokens = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
+    return _ep_sort(
+        routing_mod,
+        topk_ids,
+        topk_weights,
+        expert_map,
+        num_local_experts,
+        num_local_tokens,
+        n_expts_tot,
+    )
+
+
+def _ep_sort(
+    routing_mod,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    expert_map: torch.Tensor,
+    num_local_experts: int,
+    num_local_tokens: torch.Tensor,
+    n_expts_tot: int,
+):
+    """Expert-sort routed rows for one expert-parallel rank.
+
+    ``topk_ids`` [M, topk] int32 holds GLOBAL expert ids and ``topk_weights``
+    [M, topk] fp32 their gate weights. Gates of experts another rank owns land
+    in the sentinel bin and are excluded from the GEMM2 reduction via
+    ``gate_valid``. Only rows below ``num_local_tokens`` (a (1,) int32 device
+    tensor) get gates: an all-to-all receive buffer is valid only up to its
+    received-row count.
+    """
+    num_tokens, topk = topk_ids.shape
+    n_gates = num_tokens * topk
+    device = topk_ids.device
 
     # Same block_m heuristic as ``routing()``, keyed off the GLOBAL expert count.
     tokens_per_expt = max(1, n_gates // n_expts_tot)
@@ -201,7 +233,6 @@ def _ep_routing(
         num_local_experts, n_gates, block_m, device
     )
     token_offs_raw, token_offs_pad, block_pid_map = expt_data_bufs[:3]
-    num_local_tokens = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
 
     hist_full, gather_idx, scatter_idx, gate_scal, gate_valid, _ = (
         routing_mod.ep_sort_routing(
@@ -310,9 +341,20 @@ def aiter_w4a8_gfx1250_forward(
     preshuffled: bool = False,
     swizzle_mx_scale: Optional[str] = None,
     pad_hidden_to: Optional[int] = None,
+    dispatched: Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None,
 ) -> torch.Tensor:
     """MXFP4 W4A8 GPT-OSS MoE forward for gfx1250 via aiter triton
     ``moe_gemm_a8w4``.
+
+    ``dispatched`` = ``(topk_ids, topk_weights, num_valid_rows)`` takes rows an
+    expert-parallel all-to-all (MORI) has already routed and delivered:
+    ``topk_ids`` [M, topk] int32 GLOBAL expert ids, ``topk_weights`` [M, topk]
+    fp32, ``num_valid_rows`` (1,) int32 on the device; ``router_logits`` is
+    unused and ``expert_map`` is required. Output row r is the router-weighted
+    sum over row r's local experts; rows from ``num_valid_rows`` on get no
+    gate and are not meaningful (an all-to-all combine never reads them).
 
     ``w*`` / ``w*_scale`` / ``w*_bias`` must already be in the
     ``moe_gemm_a8w4`` layout produced by :func:`prepare_w4a8_gfx1250_weights`,
@@ -347,7 +389,28 @@ def aiter_w4a8_gfx1250_forward(
             hidden_states, (0, pad_hidden_to - hidden_states.shape[-1])
         )
 
-    if expert_map is not None:
+    if dispatched is not None:
+        if expert_map is None:
+            raise ValueError("dispatched rows need the EP expert_map")
+        topk_ids, topk_weights, num_valid_rows = dispatched
+        if topk_ids.shape != (hidden_states.shape[0], topk) or (
+            topk_weights.shape != topk_ids.shape
+        ):
+            raise ValueError(
+                f"dispatched topk_ids {tuple(topk_ids.shape)} / topk_weights "
+                f"{tuple(topk_weights.shape)} do not match "
+                f"{hidden_states.shape[0]} rows x topk {topk}"
+            )
+        routing_data, gather_idx, scatter_idx, gate_valid = _ep_sort(
+            routing_mod,
+            topk_ids.to(torch.int32).contiguous(),
+            topk_weights.to(torch.float32).contiguous(),
+            expert_map,
+            num_local_experts,
+            num_valid_rows,
+            expert_map.numel() - 1,
+        )
+    elif expert_map is not None:
         routing_data, gather_idx, scatter_idx, gate_valid = _ep_routing(
             routing_mod,
             router_logits,
