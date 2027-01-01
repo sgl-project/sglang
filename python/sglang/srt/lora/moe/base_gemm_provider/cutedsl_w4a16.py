@@ -92,7 +92,10 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         self._moe_sort = moe_sort
         self._run_grouped_gemm = _run_grouped_gemm
         self._uses_dynamic_scheduler = _uses_dynamic_scheduler
-        self._get_max_active_clusters = get_max_active_clusters
+        self._max_active_clusters = {
+            cluster: get_max_active_clusters(cluster[0] * cluster[1], device)
+            for _, _, _, cluster in _TILE_LADDER
+        }
         self._stage_kwargs = dict(
             num_local_experts=quant_info.num_local_experts,
             activation_type=None,
@@ -182,9 +185,7 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         )
         for weight, scales, alpha, rows_in, out, gather in stages:
             for dynamic in (False, True):
-                if dynamic and not self._reaches_dynamic_scheduler(
-                    weight, tactic, gather=gather
-                ):
+                if dynamic and not self._reaches_dynamic_scheduler(weight, tactic):
                     continue
                 self._launch(
                     state,
@@ -198,8 +199,25 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
                 )
         torch.cuda.synchronize(device)
 
+    def _use_dynamic_scheduler(
+        self,
+        weight: torch.Tensor,
+        rows: int,
+        num_tokens: int,
+        tactic: GemmTactic,
+    ) -> bool:
+        """Match FlashInfer's launch_w4a16_moe policy, including num_tokens <= 4 for down."""
+        return self._uses_dynamic_scheduler(
+            m=int(weight.shape[1]),
+            n=rows,
+            k=int(weight.shape[2]) * 2,
+            num_tokens=num_tokens,
+            tactic=tactic,
+            max_active_clusters=self._max_active_clusters[tactic[1]],
+        )
+
     def _reaches_dynamic_scheduler(
-        self, weight: torch.Tensor, tactic: GemmTactic, *, gather: bool
+        self, weight: torch.Tensor, tactic: GemmTactic
     ) -> bool:
         """Whether FlashInfer picks its dynamic scheduler for this stage at the largest
         batch the tactic serves; the choice only turns on as batches grow."""
@@ -210,17 +228,7 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         # rung takes any batch, which a large one stands for.
         tokens = max_rows * experts // top_k if max_rows is not None else 1 << 20
         tiles = self._get_max_num_tiles(tokens, top_k, experts, row_tile)
-        cluster = tactic[1]
-        return self._uses_dynamic_scheduler(
-            m=int(weight.shape[1]),
-            n=tiles * row_tile,
-            k=int(weight.shape[2]) * 2,
-            num_tokens=tokens if gather else None,
-            tactic=tactic,
-            max_active_clusters=self._get_max_active_clusters(
-                cluster[0] * cluster[1], weight.device
-            ),
-        )
+        return self._use_dynamic_scheduler(weight, tiles * row_tile, tokens, tactic)
 
     def _tiling(self, num_tokens: int, top_k: int) -> tuple[GemmTactic, int]:
         """The tactic and its tile capacity for any routing of the pairs."""
@@ -310,6 +318,13 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
     ) -> None:
         if row_state.rows == 0:
             return
+        if use_dynamic_scheduler is None:
+            use_dynamic_scheduler = self._use_dynamic_scheduler(
+                weight,
+                row_state.rows,
+                int(row_state.hidden_states.shape[0]),
+                row_state.tactic,
+            )
         self._run_grouped_gemm(
             weight=weight,
             weight_sf=scales,
@@ -323,8 +338,8 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
             tactic=row_state.tactic,
             gather_input=gather,
             gather_top_k=row_state.top_k if gather else 1,
-            # None: FlashInfer's choice, the dynamic scheduler on multi-wave launches.
             use_dynamic_scheduler=use_dynamic_scheduler,
+            max_active_clusters=self._max_active_clusters[row_state.tactic[1]],
             **self._stage_kwargs,
         )
 

@@ -230,11 +230,14 @@ def test_w4a16_multi_wave_stages_run_warmed_dynamic_scheduler():
     its dynamic tile scheduler: the provider compiled those kernels at construction,
     and their rows match the reference eagerly and under graph replay."""
     _skip_unless_sm100()
+    from unittest.mock import patch
+
     from flashinfer.cute_dsl.utils import get_max_active_clusters
     from flashinfer.fused_moe.cute_dsl.blackwell import moe_w4a16
 
-    # Down needs K >= 512 (two K tiles) for the dynamic scheduler.
-    experts, hidden_size, inter, top_k, tokens = 8, 1024, 512, 2, 4096
+    # Down has K=1024 (4 K tiles) and H=3072 (24 M CTAs), so even at T=4/5 it is
+    # multi-wave (24 * 8 = 192 clusters > max_active_clusters) and tests the T <= 4 guard.
+    experts, hidden_size, inter, top_k, tokens = 8, 3072, 1024, 2, 512
     gen = torch.Generator(device="cpu").manual_seed(41)
     fields, (w13_eff, w2_eff) = _quantize(
         _rand(gen, experts, 2 * inter, hidden_size),
@@ -244,14 +247,34 @@ def test_w4a16_multi_wave_stages_run_warmed_dynamic_scheduler():
     compiled = len(moe_w4a16._kernel_cache)
     hidden = _rand(gen, tokens, hidden_size, scale=0.5)
     topk_ids = _topk_ids(gen, tokens, experts=experts, top_k=top_k)
+
+    # T=4 lands on rung 1 (max 4 tokens -> _warm skips rung-1 dynamic), so down
+    # must stay static; T=5 switches to dynamic on rung 2 without compiling.
+    for small_tokens, want_dynamic in ((4, False), (5, True)):
+        small_state = provider.prepare(
+            hidden[:small_tokens], topk_ids[:small_tokens], top_k
+        )
+        small_act = _rand(gen, *provider.act_out_shape(small_state), scale=0.3)
+        small_down = torch.empty(
+            provider.down_out_shape(small_state), dtype=torch.bfloat16, device="cuda"
+        )
+        with patch.object(
+            moe_w4a16,
+            "_acquire_sched_counter",
+            wraps=moe_w4a16._acquire_sched_counter,
+        ) as acquire:
+            provider.down(small_state, small_act, small_down)
+        assert acquire.called is want_dynamic
+        assert len(moe_w4a16._kernel_cache) == compiled
+
     state = provider.prepare(hidden, topk_ids, top_k)
     cluster = state.tactic[1]
-    for weight, gather in ((provider._w13, True), (provider._w2, False)):
+    for weight in (provider._w13, provider._w2):
         assert moe_w4a16._uses_dynamic_scheduler(
             m=weight.shape[1],
             n=state.rows,
             k=weight.shape[2] * 2,
-            num_tokens=tokens if gather else None,
+            num_tokens=tokens,
             tactic=state.tactic,
             max_active_clusters=get_max_active_clusters(cluster[0] * cluster[1]),
         ), "the batch must be multi-wave for this test to reach the dynamic scheduler"
