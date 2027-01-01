@@ -2341,6 +2341,162 @@ class TestQwen3CoderDetector(unittest.TestCase):
         self.assertIsInstance(params["days"], int)
         self.assertEqual(params["days"], 5)
 
+    def _local_ref_place_tools(self):
+        return [
+            function_tool(
+                name="place",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "where": {"$ref": "#/$defs/Point"},
+                        "count": {"$ref": "#/$defs/Count"},
+                        "label": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "missing": {"$ref": "#/$defs/Missing"},
+                    },
+                    "$defs": {
+                        "Point": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                            },
+                        },
+                        "Count": {"type": "integer"},
+                    },
+                },
+            )
+        ]
+
+    def _local_ref_place_text(self):
+        return """<tool_call>
+<function=place>
+<parameter=where>
+{"x": 1.5, "y": 2}
+</parameter>
+<parameter=count>
+7
+</parameter>
+<parameter=label>
+hello
+</parameter>
+<parameter=days>
+3
+</parameter>
+<parameter=missing>
+{"a": 1}
+</parameter>
+</function>
+</tool_call>"""
+
+    def _assert_local_ref_place_args(self, arguments):
+        self.assertEqual(
+            arguments,
+            {
+                "where": {"x": 1.5, "y": 2},
+                "count": 7,
+                "label": "hello",
+                "days": 3,
+                "missing": '{"a": 1}',
+            },
+        )
+
+    def test_local_ref_parameters_are_parsed_as_declared_types(self):
+        """A local `$ref` parameter must coerce to the referenced type, not stay a JSON string."""
+        tools = self._local_ref_place_tools()
+        result = Qwen3CoderDetector().detect_and_parse(
+            self._local_ref_place_text(), tools
+        )
+        self.assertEqual(len(result.calls), 1)
+        self._assert_local_ref_place_args(json.loads(result.calls[0].parameters))
+
+    def test_local_ref_parameters_are_parsed_as_declared_types_streaming(self):
+        """Streaming must coerce local `$ref` parameters the same way as one-shot parse."""
+        tools = self._local_ref_place_tools()
+        text = self._local_ref_place_text()
+        detector = Qwen3CoderDetector()
+        collected = ""
+        for offset in range(0, len(text), 7):
+            for call in detector.parse_streaming_increment(
+                text[offset : offset + 7], tools
+            ).calls:
+                if call.parameters:
+                    collected += call.parameters
+        self._assert_local_ref_place_args(json.loads(collected))
+
+    def test_nested_ref_in_union_keeps_enum_string(self):
+        """A `$ref` whose `anyOf`/`oneOf` target contains another `$ref` must keep
+        enum strings such as `"high"` instead of coercing them as booleans.
+        Unresolved or cyclic inner `$ref` branches must not narrow the union."""
+        name_schema = {"type": "string", "enum": ["low", "high"]}
+        cases = [
+            (
+                "anyOf",
+                {
+                    "Level": {"anyOf": [{"$ref": "#/$defs/Name"}, {"type": "boolean"}]},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "oneOf",
+                {
+                    "Level": {"oneOf": [{"$ref": "#/$defs/Name"}, {"type": "boolean"}]},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "chained",
+                {
+                    "Level": {
+                        "anyOf": [{"$ref": "#/$defs/Alias"}, {"type": "boolean"}]
+                    },
+                    "Alias": {"$ref": "#/$defs/Name"},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "unresolved",
+                {
+                    "Level": {
+                        "anyOf": [
+                            {"$ref": "#/$defs/Missing"},
+                            {"type": "boolean"},
+                        ]
+                    },
+                },
+            ),
+            (
+                "cyclic",
+                {
+                    "Level": {
+                        "anyOf": [{"$ref": "#/$defs/Level"}, {"type": "boolean"}]
+                    },
+                },
+            ),
+        ]
+        text = """<tool_call>
+<function=set_level>
+<parameter=level>high</parameter>
+</function>
+</tool_call>"""
+        for case_name, defs in cases:
+            with self.subTest(case=case_name):
+                tools = [
+                    function_tool(
+                        name="set_level",
+                        parameters={
+                            "type": "object",
+                            "properties": {"level": {"$ref": "#/$defs/Level"}},
+                            "$defs": defs,
+                        },
+                    )
+                ]
+                result = Qwen3CoderDetector().detect_and_parse(text, tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"level": "high"}
+                )
+
     def test_boolean_parameter_conversion(self):
         """
         Test correct type conversion for boolean parameters.

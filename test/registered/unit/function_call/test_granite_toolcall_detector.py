@@ -100,6 +100,129 @@ class TestGraniteToolCallDetector(CustomTestCase):
             {"city": "Paris", "days": 3, "verbose": True},
         )
 
+    def test_local_ref_parameters_are_parsed_as_declared_types(self):
+        """A local `$ref` parameter must coerce to the referenced type, not stay a JSON string."""
+        tools = [
+            Tool(
+                function=Function(
+                    name="place",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "where": {"$ref": "#/$defs/Point"},
+                            "count": {"$ref": "#/$defs/Count"},
+                            "label": {"type": "string"},
+                            "days": {"type": "integer"},
+                            "missing": {"$ref": "#/$defs/Missing"},
+                        },
+                        "$defs": {
+                            "Point": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                },
+                            },
+                            "Count": {"type": "integer"},
+                        },
+                    },
+                )
+            )
+        ]
+        text = _call(
+            "place",
+            [
+                ("where", '{"x": 1.5, "y": 2}'),
+                ("count", "7"),
+                ("label", "hello"),
+                ("days", "3"),
+                ("missing", '{"a": 1}'),
+            ],
+        )
+        result = GraniteToolCallDetector().detect_and_parse(text, tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {
+                "where": {"x": 1.5, "y": 2},
+                "count": 7,
+                "label": "hello",
+                "days": 3,
+                "missing": '{"a": 1}',
+            },
+        )
+
+    def test_nested_ref_in_union_keeps_enum_string(self):
+        """A `$ref` whose `anyOf`/`oneOf` target contains another `$ref` must keep
+        enum strings such as `"high"` instead of coercing them as booleans.
+        Unresolved or cyclic inner `$ref` branches must not narrow the union."""
+        name_schema = {"type": "string", "enum": ["low", "high"]}
+        cases = [
+            (
+                "anyOf",
+                {
+                    "Level": {"anyOf": [{"$ref": "#/$defs/Name"}, {"type": "boolean"}]},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "oneOf",
+                {
+                    "Level": {"oneOf": [{"$ref": "#/$defs/Name"}, {"type": "boolean"}]},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "chained",
+                {
+                    "Level": {
+                        "anyOf": [{"$ref": "#/$defs/Alias"}, {"type": "boolean"}]
+                    },
+                    "Alias": {"$ref": "#/$defs/Name"},
+                    "Name": name_schema,
+                },
+            ),
+            (
+                "unresolved",
+                {
+                    "Level": {
+                        "anyOf": [
+                            {"$ref": "#/$defs/Missing"},
+                            {"type": "boolean"},
+                        ]
+                    },
+                },
+            ),
+            (
+                "cyclic",
+                {
+                    "Level": {
+                        "anyOf": [{"$ref": "#/$defs/Level"}, {"type": "boolean"}]
+                    },
+                },
+            ),
+        ]
+        text = _call("set_level", [("level", "high")])
+        for case_name, defs in cases:
+            with self.subTest(case=case_name):
+                tools = [
+                    Tool(
+                        function=Function(
+                            name="set_level",
+                            parameters={
+                                "type": "object",
+                                "properties": {"level": {"$ref": "#/$defs/Level"}},
+                                "$defs": defs,
+                            },
+                        )
+                    )
+                ]
+                result = GraniteToolCallDetector().detect_and_parse(text, tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"level": "high"}
+                )
+
     def test_content_is_not_stripped(self):
         # Newline handling belongs to the reasoning parser, not the tool parser.
         text = "\n\nanswer\n" + _call("noargs", [])

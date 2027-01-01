@@ -29,7 +29,7 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import (
     convert_string_union_value,
     get_schema_properties,
-    infer_type_from_json_schema,
+    infer_parameter_conversion_type,
     safe_literal_eval,
 )
 
@@ -109,11 +109,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
         return {}, {}
 
     @staticmethod
-    def _declared_type(schema: Any) -> str:
-        inferred = infer_type_from_json_schema(schema)
-        if inferred is None:
-            return "string"
-        return str(inferred).strip().lower()
+    def _declared_type(schema: Any, root_schema: Optional[dict] = None) -> str:
+        return infer_parameter_conversion_type(schema, root_schema)
 
     def _coerce(
         self,
@@ -135,7 +132,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 )
             return raw
 
-        kind = self._declared_type(schema_map[name])
+        kind = self._declared_type(schema_map[name], root_schema)
 
         if kind in _STRING_TYPES:
             return convert_string_union_value(
