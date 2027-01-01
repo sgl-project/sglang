@@ -86,11 +86,15 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         )
 
     def _assert_cached_content_matches_full_encoding(self, encoder, contents):
-        expected = [encoder._encode_content(content) for content in contents]
+        def run(content, cache=None):
+            try:
+                return ("ok", encoder._encode_content(content, prefix_cache=cache))
+            except ValueError as error:
+                return ("error", str(error))
+
+        expected = [run(content) for content in contents]
         cache = _RequestCache()
-        actual = [
-            encoder._encode_content(content, prefix_cache=cache) for content in contents
-        ]
+        actual = [run(content, cache) for content in contents]
         self.assertEqual(actual, expected)
 
     def test_state_tokens_are_reused_only_within_each_interleaved_request(self):
