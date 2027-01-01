@@ -46,3 +46,7 @@ class TestAiterBackendMissingImport(CustomTestCase):
         # bare stub runner is enough to reach it.
         with self.assertRaisesRegex(ImportError, "aiter"):
             AiterAttnBackend(object())
+
+
+if __name__ == "__main__":
+    unittest.main()
