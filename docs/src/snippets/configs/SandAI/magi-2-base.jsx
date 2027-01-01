@@ -107,16 +107,37 @@ export const config = (() => {
       }
       const dense = s.profile === "dense";
       const fp8 = s.profile === "fp8_dense";
+      const a8w4 = s.profile === "a8w4";
       if (nodes === 2 && sp === 8) {
         if (dense) {
           result.serve = "verified";
-          if (s.mode === "text" && s.clip === "full" && s.cache === "off" && quality === "lossless") {
-            result.request = "offline";
+          if (
+            s.mode === "text" &&
+            quality === "lossless" &&
+            s.cache === "off" &&
+            ["smoke", "low", "full", "long"].includes(s.clip)
+          ) {
+            result.request = "verified";
           }
         } else if (fp8) {
-          result.serve = "offline";
-          if (s.mode === "text" && s.clip === "full" && s.cache === "off" && quality === "high") {
-            result.request = "offline";
+          result.serve = "verified";
+          if (
+            s.mode === "text" &&
+            quality === "high" &&
+            ((s.cache === "off" && ["smoke", "low", "full"].includes(s.clip)) ||
+              (s.cache === "s5" && ["low", "full"].includes(s.clip)))
+          ) {
+            result.request = "verified";
+          }
+        } else if (a8w4) {
+          result.serve = "verified";
+          if (
+            s.mode === "text" &&
+            quality === "high" &&
+            ((s.cache === "off" && ["smoke", "full", "long"].includes(s.clip)) ||
+              (s.cache === "s5" && ["low", "full"].includes(s.clip)))
+          ) {
+            result.request = "verified";
           }
         }
       } else if (nodes === 1 && sp === 4 && (dense || fp8)) {
@@ -715,18 +736,20 @@ export const config = (() => {
           : verificationFor(s, nodes, n, tp, sp, ring, q);
         const warnings = [];
         if (ring > 1 || nodes > 1) {
-          if (nodes === 2 && s.hw === "mi355x" && n === 8 && ring === 2 && sp === 8 && (s.profile === "dense" || s.profile === "fp8_dense")) {
-            warnings.push("Cross-node Ring × Ulysses requires PR #62745. On 2 × 8 MI355X, BF16 HTTP /v1/videos passed on 5s 540p 25 fps; 10s/20s 720p scaling was measured offline per denoising step.");
+          if (nodes === 2 && s.hw === "mi355x" && n === 8 && ring === 2 && sp === 8 && ["dense", "fp8_dense", "a8w4"].includes(s.profile)) {
+            if (verification.request !== "verified") {
+              warnings.push("On 2 × 8 MI355X (U8×R2), HTTP /v1/videos is verified for selected text-to-video clip durations and Cache-DiT schedules; this exact request combination is unverified.");
+            }
           } else if (nodes === 1 && s.hw === "mi355x" && n === 8 && ring === 2 && sp === 4 && (s.profile === "dense" || s.profile === "fp8_dense")) {
-            warnings.push("Ring × Ulysses requires PR #62745. 1 × 8 MI355X U4×R2 was tested offline for 10s 720p parity.");
+            warnings.push("1 × 8 MI355X U4×R2 was tested offline for 10s 720p parity.");
           } else {
-            warnings.push("Cross-node Ring × Ulysses requires PR #62745. Full 482B multi-node serving and scaling are currently measured only on 2 × 8 MI355X (U8×R2); this configuration is unverified.");
+            warnings.push("Full 482B multi-node Ring × Ulysses serving is currently verified only on 2 × 8 MI355X (U8×R2); this configuration is unverified.");
           }
           if (s.cache !== "off") {
             warnings.push("With ring_degree > 1, Cache-DiT automatically uses modality-split TaylorSeer instead of audio_never_skip (passing audio_never_skip=true raises an error). Check speech timing against Cache-DiT off.");
           }
         }
-        if (verification.serve === "verified" && tier) {
+        if (verification.serve === "verified" && tier && !amd) {
           warnings.push("FP8 HTTP checks used development weights. Repeat the request with your checkpoint.");
         }
         if (s.checkpoint === "gptq_int4") {

@@ -11,6 +11,8 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import logging
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
+
 from .configuration_neo_chat import NEOChatConfig, NEOMoELLMConfig
 from .conversation import get_conv_template
 from .generation_graph import generation_graph
@@ -56,8 +58,8 @@ def prepare_flash_kv_cache(
     prefix_lengths: Optional[torch.Tensor] = None,
 ):
     """
-    Preallocate the full KV buffer for [prefix + current]. CUDA/SDPA use
-    [B, S, H, D], while NPU FIA keeps the source [B, H, S, D] layout.
+    Preallocate the full KV buffer for [prefix + current]. FlashAttention uses
+    [B, S, H, D], while NPU FIA and NVIDIA CUDA SDPA keep [B, H, S, D].
 
     This is done once before denoising loop.
     """
@@ -102,7 +104,9 @@ def prepare_flash_kv_cache(
             past_k.device.type == "npu" and lengths is not None and npu_fia_available()
         )
         use_cuda_bnsd_sdpa = (
-            past_k.device.type == "cuda" and effective_attn_backend() == "sdpa"
+            past_k.device.type == "cuda"
+            and current_platform.is_cuda()
+            and effective_attn_backend() == "sdpa"
         )
         if use_npu_fia:
             k_cache = torch.empty(
