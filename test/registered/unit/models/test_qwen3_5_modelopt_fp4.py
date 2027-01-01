@@ -196,14 +196,36 @@ class TestSiluFp4QuantFusionCompressedTensors(CustomTestCase):
         with patch.dict(sys.modules, {"flashinfer": flashinfer}):
             silu_and_mul_fp4_quant(mlp_a, torch.zeros(16, 256, dtype=torch.bfloat16))
             silu_and_mul_fp4_quant(mlp_b, torch.zeros(16, 256, dtype=torch.bfloat16))
-        self.assertEqual(len(seen_masked_m), 2)
+            # A cold shape during CUDA graph capture reuses the pre-built table
+            # without recording torch.full.
+            with (
+                patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=True
+                ),
+                patch.object(
+                    torch,
+                    "full",
+                    side_effect=AssertionError("torch.full must not run in capture"),
+                ),
+            ):
+                silu_and_mul_fp4_quant(
+                    mlp_a, torch.zeros(37, 256, dtype=torch.bfloat16)
+                )
+                silu_and_mul_fp4_quant(
+                    mlp_b, torch.zeros(37, 256, dtype=torch.bfloat16)
+                )
+        self.assertEqual(len(seen_masked_m), 4)
         self.assertIs(seen_masked_m[0], seen_masked_m[1])
         self.assertEqual(seen_masked_m[0].tolist(), [16])
+        self.assertIs(seen_masked_m[2], seen_masked_m[3])
+        self.assertEqual(seen_masked_m[2].tolist(), [37])
 
     def test_nvfp4_norm_quant_skips_lora_and_reads_live_scale(self):
         from sglang.srt.layers.quantization.nvfp4_norm_quant_fusion import (
             can_enable_nvfp4_norm_quant_fusion,
             get_nvfp4_input_scale,
+            maybe_enable_nvfp4_norm_quant_fusion,
         )
 
         linear = SimpleNamespace(
@@ -238,10 +260,16 @@ class TestSiluFp4QuantFusionCompressedTensors(CustomTestCase):
                 self.assertFalse(can_enable_nvfp4_norm_quant_fusion(linear))
             with patch(
                 "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.get_lora",
-                return_value=SimpleNamespace(enable_lora=False, lora_paths={"a": "/x"}),
+                return_value=SimpleNamespace(enable_lora=None, lora_paths={"a": "/x"}),
             ):
                 self.assertFalse(can_enable_nvfp4_norm_quant_fusion(linear))
+            with patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.get_lora",
+                return_value=SimpleNamespace(enable_lora=False, lora_paths={"a": "/x"}),
+            ):
+                self.assertTrue(maybe_enable_nvfp4_norm_quant_fusion(linear))
 
+        self.assertEqual(linear._nvfp4_input_scale_attr, "input_global_scale")
         self.assertEqual(get_nvfp4_input_scale(linear).item(), 3.0)
         updated = torch.tensor(9.5)
         linear.input_global_scale = updated

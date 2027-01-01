@@ -41,7 +41,7 @@ from sglang.srt.layers.layer_boundary.adapters.attention import (
     get_attn_tp_context,
     tp_gather,
 )
-from sglang.srt.layers.layer_boundary.contracts import EntryPath, ReadoutFusion
+from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 from sglang.srt.layers.layer_boundary.layout import (
     SumGroup,
     _cp_shard_token_rows,
@@ -662,9 +662,3 @@ def entry_reads_quantized(input_move, *steps) -> bool:
         or (isinstance(step, partial) and step.func in _QUANTIZED_READ_STEPS)
         for step in steps
     )
-
-
-def reads_quantized(entry: EntryPath) -> bool:
-    """Whether every step ``entry`` may run takes ``quant_format``, with no
-    move of the input after it."""
-    return entry.reads_quantized

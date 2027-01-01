@@ -33,7 +33,6 @@ from sglang.srt.layers.layer_boundary.contracts import (
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
 from sglang.srt.layers.layer_boundary.ops import sum_output
-from sglang.srt.layers.layer_boundary.prepare import reads_quantized
 from sglang.srt.layers.layer_boundary.residual import bind_update
 from sglang.srt.layers.layer_boundary.residual.access import buffer, from_pp
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
@@ -93,7 +92,7 @@ class StageBoundary:
     def reads_quantized(self, forward_batch: ForwardBatch) -> bool:
         """Whether this batch's read may take a non-empty ``quant_format``: it
         is the entry's last step, on the rows the stage computes."""
-        return reads_quantized(self.entry(forward_batch))
+        return self.entry(forward_batch).reads_quantized
 
     def _prepare(
         self,

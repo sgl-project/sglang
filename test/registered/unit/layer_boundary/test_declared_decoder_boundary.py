@@ -1235,15 +1235,22 @@ class TestNvfp4QuantizedReadGuard(CustomTestCase):
             self.assertTrue(attn_b.reads_quantized(batch))
             self.assertTrue(ffn_b.reads_quantized(batch))
 
-            # Non-DP prepare automatically requests planned default_quant_format="nvfp4".
-            norm._forward_method = norm.forward_cuda
-            stream = ResidualStream(torch.ones(2, HIDDEN, dtype=torch.bfloat16))
-            hidden = stream.record(
-                torch.ones(2, HIDDEN, dtype=torch.bfloat16), comm.PLAIN_ADD
-            )
-            batch.residual_stream = stream
-            quant_out = ffn_b.prepare(hidden, batch)
-            self.assertIs(quant_out, fake_fp4)
+            # Non-DP prepare automatically requests planned default_quant_format="nvfp4"
+            # and caches norm._forward_method once when fusion wins.
+            norm._forward_method = None
+            with patch.object(
+                norm, "_resolve_forward_method", return_value=norm.forward_cuda
+            ) as resolve_mock:
+                for _ in range(2):
+                    stream = ResidualStream(torch.ones(2, HIDDEN, dtype=torch.bfloat16))
+                    hidden = stream.record(
+                        torch.ones(2, HIDDEN, dtype=torch.bfloat16), comm.PLAIN_ADD
+                    )
+                    batch.residual_stream = stream
+                    quant_out = ffn_b.prepare(hidden, batch)
+                    self.assertIs(quant_out, fake_fp4)
+            self.assertEqual(resolve_mock.call_count, 1)
+            self.assertEqual(norm._forward_method, norm.forward_cuda)
 
             # Direct read with quant_format="" still returns a plain bf16 tensor.
             norm._forward_method = norm.forward_native

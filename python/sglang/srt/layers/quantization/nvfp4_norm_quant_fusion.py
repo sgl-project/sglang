@@ -26,14 +26,15 @@ from sglang.srt.utils import print_info_once
 from sglang.srt.utils.device import is_cuda
 
 
-def can_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> bool:
-    """Return True if ``linear`` can consume prequantized (fp4, sf_swizzled)
-    inputs from our SM100+ fused norm+NVFP4 quantize kernels."""
+def _nvfp4_input_scale_attr(linear: Optional[torch.nn.Module]) -> Optional[str]:
+    """Return the static input-scale attribute name if ``linear`` can consume
+    prequantized (fp4, sf_swizzled) inputs from our SM100+ fused norm+NVFP4
+    quantize kernels, otherwise None."""
     if linear is None or not is_cuda() or not get_platform().is_sm100:
-        return False
+        return None
     lora = get_lora()
-    if lora.enable_lora or lora.lora_paths:
-        return False
+    if lora.enable_lora or (lora.enable_lora is None and lora.lora_paths):
+        return None
     # FlashInfer 4-over-6 uses a different block scale search.
     if os.getenv("FLASHINFER_NVFP4_4OVER6", "").strip().lower() not in {
         "",
@@ -42,7 +43,7 @@ def can_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> boo
         "off",
         "no",
     }:
-        return False
+        return None
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,
     )
@@ -56,22 +57,33 @@ def can_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> boo
         and quant_method.quant_mode == "w4a4"
     ):
         if quant_method.quant_config.is_awq:
-            return False
-    elif not isinstance(scheme, CompressedTensorsW4A4Fp4):
-        return False
+            return None
+        scale_attr = "input_scale_inv"
+    elif isinstance(scheme, CompressedTensorsW4A4Fp4):
+        scale_attr = "input_global_scale"
+    else:
+        return None
     if get_fp4_gemm_runner_backend().is_marlin():
-        return False
+        return None
     input_size = getattr(linear, "input_size_per_partition", 0)
     if input_size <= 0 or input_size % 64 != 0:
-        return False
-    return True
+        return None
+    return scale_attr
+
+
+def can_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> bool:
+    """Return True if ``linear`` can consume prequantized (fp4, sf_swizzled)
+    inputs from our SM100+ fused norm+NVFP4 quantize kernels."""
+    return _nvfp4_input_scale_attr(linear) is not None
 
 
 def maybe_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> bool:
     """Mark ``linear`` as accepting prequantized NVFP4 tuples if eligible."""
-    if not can_enable_nvfp4_norm_quant_fusion(linear):
+    scale_attr = _nvfp4_input_scale_attr(linear)
+    if scale_attr is None:
         return False
     linear._accepts_prequantized_fp4 = True
+    linear._nvfp4_input_scale_attr = scale_attr
     print_info_once(
         "Enabled fused GemmaRMSNorm+NVFP4-quant for W4A4 FP4 linear inputs on SM100+."
     )
@@ -80,13 +92,7 @@ def maybe_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> b
 
 def get_nvfp4_input_scale(linear: torch.nn.Module) -> torch.Tensor:
     """Return the current FP32 static NVFP4 encode scale parameter for ``linear``."""
-    from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-        CompressedTensorsW4A4Fp4,
-    )
-
-    if isinstance(linear.scheme, CompressedTensorsW4A4Fp4):
-        return linear.input_global_scale
-    return linear.input_scale_inv
+    return getattr(linear, linear._nvfp4_input_scale_attr)
 
 
 def can_run_nvfp4_norm_quant(
@@ -103,9 +109,7 @@ def can_run_nvfp4_norm_quant(
         and (
             residual is None
             or (
-                residual.is_cuda
-                and residual.device == x.device
-                and residual.dtype == torch.bfloat16
+                residual.dtype == torch.bfloat16
                 and residual.shape == x.shape
                 and residual.is_contiguous()
             )

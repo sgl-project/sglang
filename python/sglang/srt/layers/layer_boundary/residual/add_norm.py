@@ -266,6 +266,13 @@ def _update_and_read_residual_aiter_fp8_per_token(
     )
 
 
+def _resolved_forward_method(norm):
+    method = norm._forward_method
+    if method is None:
+        method = norm._forward_method = norm._resolve_forward_method()
+    return method
+
+
 def _update_and_read_residual_cuda_fp8_group(
     norm, hidden_states, residual, post_residual_addition
 ):
@@ -292,7 +299,7 @@ def _update_and_read_residual_cuda_fp8_group(
         or norm.override_orig_dtype is not None
         or norm.fp32_residual
         or norm.variance_size_override is not None
-        or (norm._forward_method or norm._resolve_forward_method()) != norm.forward_cuda
+        or _resolved_forward_method(norm) != norm.forward_cuda
         or norm.is_torch_compile
         or bool(norm._forward_hooks)
         or bool(norm._forward_pre_hooks)
@@ -438,8 +445,7 @@ class NormQuantReadout:
             or self.nvfp4_consumer is None
             or post_residual_addition is not None
             or type(norm) is not GemmaRMSNorm
-            or (norm._forward_method or norm._resolve_forward_method())
-            != norm.forward_cuda
+            or _resolved_forward_method(norm) != norm.forward_cuda
             or norm.is_torch_compile
             or bool(norm._forward_hooks)
             or bool(norm._forward_pre_hooks)

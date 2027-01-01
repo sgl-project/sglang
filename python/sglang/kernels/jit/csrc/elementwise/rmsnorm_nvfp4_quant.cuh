@@ -309,7 +309,9 @@ __global__ void __launch_bounds__(kNumThreads)
 
   const float encode_scale = params.global_scale[0];
   const float fp4_max_rcp = activation::ptx::rcp_approx_ftz(6.0f);
-  const unsigned head_mask = 0xffu << ((static_cast<unsigned>(threadIdx.x) & 31u) & ~7u);
+  constexpr bool kFullWarpHeads = (kNumHeads % (32 / kHeadBlocks)) == 0;
+  const unsigned head_mask =
+      kFullWarpHeads ? 0xffffffffu : (0xffu << ((static_cast<unsigned>(threadIdx.x) & 31u) & ~7u));
 
   // Load weight slice [lane_in_head * 16 .. +16) once; shared across all heads.
   BF16Vec w_lo, w_hi;
