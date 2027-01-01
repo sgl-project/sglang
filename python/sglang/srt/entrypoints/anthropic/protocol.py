@@ -66,6 +66,17 @@ class ImageBlock(BaseModel):
     source: Optional[Union[dict[str, Any], str]] = None
 
 
+class VideoSource(BaseModel):
+    type: Literal["base64"]
+    media_type: Literal["video/mp4"]
+    data: str = Field(min_length=1, pattern=r"\S")
+
+
+class VideoBlock(BaseModel):
+    type: Literal["video"]
+    source: VideoSource
+
+
 class ToolUseBlock(BaseModel):
     type: Literal["tool_use"] = "tool_use"
     id: str
@@ -197,11 +208,23 @@ AnthropicContentBlock = Annotated[
 ]
 
 
+MessageContentBlock = Annotated[
+    Union[AnthropicContentBlock, VideoBlock], Field(discriminator="type")
+]
+
+
 class AnthropicMessage(BaseModel):
     role: Literal["user", "assistant", "system"]
-    content: Union[str, list[AnthropicContentBlock]]
+    content: Union[str, list[MessageContentBlock]]
     clear_at: Optional[Literal["next_user_message", "never"]] = None
     output_config: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def check_video_role(self):
+        if self.role != "user" and isinstance(self.content, list):
+            if any(isinstance(part, VideoBlock) for part in self.content):
+                raise ValueError("video is only allowed in user messages")
+        return self
 
 
 # ---------- Tools (discriminated by ``type`` family) ----------

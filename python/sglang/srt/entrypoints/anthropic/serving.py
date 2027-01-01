@@ -39,6 +39,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     InputJsonDelta,
     McpToolReference,
     McpToolsetReference,
+    MessageContentBlock,
     MessageDeltaEvent,
     MessageStartEvent,
     MessageStopEvent,
@@ -82,6 +83,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     refused_web_call,
     split_web_tool_calls,
 )
+from sglang.srt.multimodal.inline_video import MP4_DATA_URI, inline_mp4_part
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 logger = logging.getLogger(__name__)
@@ -168,7 +170,7 @@ def _anthropic_usage_from_openai(
 
 
 def _extract_system_text(
-    content: Union[str, list[AnthropicContentBlock]],
+    content: Union[str, list[MessageContentBlock]],
 ) -> Optional[str]:
     """Flatten a system message's content to a trimmed string, or ``None``."""
     if isinstance(content, str):
@@ -314,7 +316,7 @@ def _declare_inline_tools(
     return request.model_copy(update={"tools": tools, "messages": messages})
 
 
-def _referenced_tool_names(block: AnthropicContentBlock) -> list[Optional[str]]:
+def _referenced_tool_names(block: MessageContentBlock) -> list[Optional[str]]:
     if block.type == "tool_addition" and block.tool.type == "tool_reference":
         return [block.tool.name or block.tool.tool_name]
     if block.type == "tool_reference":
@@ -946,7 +948,7 @@ class AnthropicServing:
             return [tool_text], tool_text
 
         def _convert_assistant_thinking_blocks(
-            blocks: list[AnthropicContentBlock],
+            blocks: list[MessageContentBlock],
         ) -> tuple[Optional[str], Optional[str]]:
             """Reconstruct prior-turn thinking as ``(reasoning_content, text)``.
 
@@ -1119,6 +1121,11 @@ class AnthropicServing:
                     if use_join and tool_calls:
                         _flush_asst()
                     content_parts.append({"type": "text", "text": block.text})
+
+                elif block.type == "video":
+                    content_parts.append(
+                        inline_mp4_part(MP4_DATA_URI + block.source.data)
+                    )
 
                 elif block.type == "image" and block.source:
                     image_part = _convert_anthropic_image_source_to_openai_part(
