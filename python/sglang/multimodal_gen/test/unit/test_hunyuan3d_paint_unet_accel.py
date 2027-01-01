@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+from diffusers.image_processor import VaeImageProcessor
+from PIL import Image
+
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.models.dits.hunyuan3d_paint import (
+    Hunyuan3DPaintUNet,
+    _ChannelsLastTransformer2DModel,
+    _paint_sdpa,
+)
+from sglang.multimodal_gen.runtime.models.dits.stable_diffusion import (
+    StableDiffusionUNetConfig,
+    Transformer2DModel,
+)
+from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.paint import (
+    Hunyuan3DPaintTexGenStage,
+)
+
+
+def _tiny_unet_config() -> StableDiffusionUNetConfig:
+    return StableDiffusionUNetConfig.from_dict(
+        {
+            "sample_size": 8,
+            "in_channels": 4,
+            "out_channels": 4,
+            "center_input_sample": False,
+            "flip_sin_to_cos": True,
+            "freq_shift": 0,
+            "down_block_types": (
+                "CrossAttnDownBlock2D",
+                "CrossAttnDownBlock2D",
+                "CrossAttnDownBlock2D",
+                "DownBlock2D",
+            ),
+            "up_block_types": (
+                "UpBlock2D",
+                "CrossAttnUpBlock2D",
+                "CrossAttnUpBlock2D",
+                "CrossAttnUpBlock2D",
+            ),
+            "block_out_channels": (32, 32, 32, 32),
+            "layers_per_block": 2,
+            "downsample_padding": 1,
+            "dropout": 0.0,
+            "norm_num_groups": 8,
+            "norm_eps": 1e-5,
+            "cross_attention_dim": 16,
+            "attention_head_dim": (8, 8, 8, 8),
+            "transformer_layers_per_block": 1,
+            "use_linear_projection": True,
+        }
+    )
+
+
+def _reference_pil_views_to_tensor(
+    images: list[Image.Image],
+    size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    tensors = []
+    for image in images:
+        image = image.resize((size, size), Image.Resampling.BICUBIC)
+        if image.mode == "L":
+            image = image.point(lambda value: 255 if value > 1 else 0).convert("RGB")
+        pixels = np.asarray(image, dtype=np.float32) / 255
+        if pixels.shape[-1] == 4:
+            alpha = pixels[..., 3:]
+            pixels = pixels[..., :3] * alpha + (1 - alpha)
+        tensors.append(torch.from_numpy(pixels).permute(2, 0, 1).contiguous())
+    return torch.stack(tensors).unsqueeze(0).to(device=device, dtype=dtype)
+
+
+def test_channels_last_transformer2d_preserves_layout_and_state_dict():
+    torch.manual_seed(0)
+    ref = Transformer2DModel(
+        channels=32, num_heads=4, cross_attention_dim=16, norm_num_groups=8
+    ).eval()
+    opt = Transformer2DModel(
+        channels=32, num_heads=4, cross_attention_dim=16, norm_num_groups=8
+    ).eval()
+    opt.load_state_dict(ref.state_dict(), strict=True)
+    opt.__class__ = _ChannelsLastTransformer2DModel
+    assert list(opt.state_dict().keys()) == list(ref.state_dict().keys())
+
+    x_nchw = torch.randn(2, 32, 8, 8)
+    x_nhwc = x_nchw.to(memory_format=torch.channels_last)
+    enc = torch.randn(2, 5, 16)
+    with torch.no_grad():
+        out_ref = ref(x_nchw, enc)
+        out_nhwc = opt(x_nhwc, enc)
+        out_nchw = opt(x_nchw, enc)
+    assert out_nhwc.is_contiguous(memory_format=torch.channels_last)
+    assert out_nchw.is_contiguous()
+    torch.testing.assert_close(out_nhwc, out_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(out_nchw, out_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["RGB", "RGBA", "L", "mixed"])
+def test_pil_views_to_tensor_matches_reference_exact(mode: str):
+    rng = np.random.default_rng(123)
+    if mode in ("RGB", "mixed"):
+        imgs = [
+            Image.fromarray(rng.integers(0, 256, (128, 128, 3), dtype=np.uint8), "RGB")
+            for _ in range(6)
+        ]
+        if mode == "mixed":
+            imgs[-1] = imgs[-1].convert("RGBA")
+    elif mode == "RGBA":
+        imgs = [
+            Image.fromarray(rng.integers(0, 256, (128, 128, 4), dtype=np.uint8), "RGBA")
+            for _ in range(4)
+        ]
+    else:
+        imgs = [
+            Image.fromarray(rng.integers(0, 4, (128, 128), dtype=np.uint8), "L")
+            for _ in range(4)
+        ]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float16 if device.type == "cuda" else torch.float32
+    expected = _reference_pil_views_to_tensor(imgs, 64, device, dtype)
+    arrays = [Hunyuan3DPaintTexGenStage._pil_image_to_array(img, 64) for img in imgs]
+    actual = Hunyuan3DPaintTexGenStage._arrays_to_view_tensor(arrays, device, dtype)
+    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_paint_sdpa_matches_pytorch_reference():
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    for shape in [(2, 4096, 5, 64), (4, 256, 4, 64)]:
+        q = torch.randn(shape, device=device, dtype=torch.float16)
+        k = torch.randn(shape, device=device, dtype=torch.float16)
+        v = torch.randn(shape, device=device, dtype=torch.float16)
+        with torch.no_grad():
+            actual = _paint_sdpa(q, k, v)
+            expected = F.scaled_dot_product_attention(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            ).transpose(1, 2)
+        torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_paint_unet_cfg_fast_path_kv_cache_and_offload_reload_parity():
+    torch.manual_seed(7)
+    cfg = _tiny_unet_config()
+    device = torch.device("cuda")
+    dtype = torch.float16
+
+    model_opt = (
+        Hunyuan3DPaintUNet(cfg, is_turbo=False).to(device=device, dtype=dtype).eval()
+    )
+    model_ref = (
+        Hunyuan3DPaintUNet(cfg, is_turbo=False).to(device=device, dtype=dtype).eval()
+    )
+    model_ref.load_state_dict(model_opt.state_dict(), strict=True)
+
+    # Run reference in exact mode with fast CUDA paths disabled
+    def _run_two_steps(model: Hunyuan3DPaintUNet, seed: int, use_fast: bool):
+        g = torch.Generator(device=device).manual_seed(seed)
+        sample = torch.randn((2, 3, 4, 8, 8), generator=g, device=device, dtype=dtype)
+        ref_lat = torch.randn((1, 1, 4, 8, 8), generator=g, device=device, dtype=dtype)
+        ref_lat = torch.cat([torch.zeros_like(ref_lat), ref_lat])
+        norm_lat = torch.randn((2, 3, 4, 8, 8), generator=g, device=device, dtype=dtype)
+        pos_lat = torch.randn((2, 3, 4, 8, 8), generator=g, device=device, dtype=dtype)
+        cam_gen = torch.zeros((2, 3), device=device, dtype=torch.int64)
+        cam_ref = torch.zeros((2, 1), device=device, dtype=torch.int64)
+        ref_scale = torch.tensor([0.0, 1.0], device=device, dtype=dtype)
+        prompt = torch.cat(
+            [torch.zeros_like(model.learned_text_clip_gen), model.learned_text_clip_gen]
+        )
+        cond_dict: dict[str, torch.Tensor] = {}
+        outs = []
+        request_cache = {}
+        quality = "lossless" if use_fast else "exact"
+        batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
+        with torch.no_grad(), set_forward_context(0, None, forward_batch=batch):
+            for ts in (500, 250):
+                out = model(
+                    sample,
+                    torch.tensor(ts, device=device),
+                    prompt,
+                    ref_latents=ref_lat,
+                    num_in_batch=3,
+                    condition_embed_dict=cond_dict,
+                    request_cache=request_cache,
+                    normal_imgs=norm_lat,
+                    position_imgs=pos_lat,
+                    camera_info_gen=cam_gen,
+                    camera_info_ref=cam_ref,
+                    ref_scale=ref_scale,
+                    return_dict=False,
+                )[0]
+                outs.append(out)
+                sample = sample + 0.05
+        assert bool(request_cache) == use_fast
+        return outs, set(cond_dict.keys())
+
+    for seed in (42, 99):
+        ref, ref_keys = _run_two_steps(model_ref, seed, use_fast=False)
+        fast, fast_keys = _run_two_steps(model_opt, seed, use_fast=True)
+        assert fast_keys == ref_keys
+        for actual, expected in zip(fast, ref, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=5e-3, atol=5e-3)
+        if seed == 42:
+            model_opt.to("cpu").to(device)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_decode_postprocess_matches_vae_image_processor():
+    torch.manual_seed(0)
+    decoded = torch.randn((4, 3, 64, 64), device="cuda", dtype=torch.float16).clamp(
+        -1.2, 1.2
+    )
+    proc = VaeImageProcessor(vae_scale_factor=8)
+    expected_pils = proc.postprocess(decoded, output_type="pil")
+    vae = Mock(spec=AutoencoderKL)
+    vae.config = SimpleNamespace(
+        arch_config=SimpleNamespace(
+            scaling_factor=1.0, block_out_channels=(32, 32, 32, 32)
+        )
+    )
+    vae.decode.return_value = decoded
+    stage = Hunyuan3DPaintTexGenStage(
+        config=None, transformer=None, scheduler=None, vae=vae
+    )
+    with patch.object(stage, "use_declared_component", return_value=nullcontext(vae)):
+        actual_pils = stage._decode(
+            torch.zeros(4, 4, 8, 8, device="cuda"), quality="lossless"
+        )
+    for act, exp in zip(actual_pils, expected_pils, strict=True):
+        diff = np.abs(np.asarray(act, dtype=np.int16) - np.asarray(exp, dtype=np.int16))
+        assert int(diff.max()) <= 1
