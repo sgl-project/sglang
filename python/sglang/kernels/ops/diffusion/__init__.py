@@ -103,7 +103,9 @@ _EXPORTS: dict[str, str] = {
     "try_fused_bias_scale_residual_norm_scale_shift": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "triton_one_pass_rms_norm": "norm.rmsnorm_onepass_triton",
     "can_use_flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
+    "can_use_flux2_strided_qknorm_rope_qkv": "rope.flux2_qknorm_rope_triton",
     "flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
+    "flux2_strided_qknorm_rope_qkv": "rope.flux2_qknorm_rope_triton",
     "can_use_channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "can_use_channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
@@ -363,6 +365,8 @@ _EXPORTS: dict[str, str] = {
     "flashinfer_rmsnorm_diagnostic_hint": "sites.bitexact_gate",
     "tensors_equal": "sites.bitexact_gate",
     "FLUX2_NVFP4_SWIGLU_QUANT": "sites.flux2_nvfp4_swiglu_quant_site",
+    "FLUX1_SM90_FUSED": "sites.flux1_sm90_site",
+    "try_run_flux1_sm90_blocks": "sites.flux1_sm90_site",
     "FUSED_GATE_RMSNORM": "sites.fused_gate_rmsnorm_site",
     "WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT": "sites.wan_rocm_flydsl_norm_scale_shift_site",
     "fused_rmsnorm_scale": "sites.fused_gate_rmsnorm_site",
@@ -370,6 +374,13 @@ _EXPORTS: dict[str, str] = {
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
+    "FLUX2_SM90_HOPPER": "sites.flux2_sm90_hopper_site",
+    "can_use_flux2_sm90_ffn_swiglu": "sites.flux2_sm90_hopper_site",
+    "can_use_flux2_sm90_single_stream": "sites.flux2_sm90_hopper_site",
+    "flux2_sm90_ffn_swiglu": "sites.flux2_sm90_hopper_site",
+    "flux2_sm90_single_stream_in": "sites.flux2_sm90_hopper_site",
+    "flux2_sm90_single_stream_out": "sites.flux2_sm90_hopper_site",
+    "unwrap_flux2_sm90_linear": "sites.flux2_sm90_hopper_site",
     "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
     "can_use_linear_swiglu": "sites.fused_linear_swiglu_site",
     "fused_linear_swiglu": "sites.fused_linear_swiglu_site",
@@ -656,6 +667,18 @@ _register(
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM10X,
     op="linear_swiglu",
+)
+_register(
+    "flux2_sm90_single_stream_in",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_ONLY,
+    op="flux2_sm90_single_stream_in",
+)
+_register(
+    "flux2_sm90_ffn_swiglu",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_ONLY,
+    op="flux2_sm90_ffn_swiglu",
 )
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")

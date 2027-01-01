@@ -11,7 +11,9 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
+    FLUX1_SM90_FUSED,
     FLUX2_NVFP4_SWIGLU_QUANT,
+    FLUX2_SM90_HOPPER,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
     FUSED_LINEAR_SWIGLU,
@@ -46,6 +48,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     wrap_with_lora_layer,
 )
+from sglang.multimodal_gen.runtime.models.dits.flux_2 import Flux2FeedForward
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3MLP
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenImageCrossAttention,
@@ -66,6 +69,8 @@ requires_cuda = pytest.mark.skipif(
 # fusion -> why mounting it cannot drop an adapter's output
 _ADAPTER_SAFE_FUSIONS = {
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT: "norm, modulation and residual only; no linear",
+    FLUX1_SM90_FUSED: "_is_plain_bf16_linear rejects any linear exposing lora_A, "
+    "lora_B, or base_layer (e.g. BaseLayerWithLoRA wrappers)",
     FLUX2_NVFP4_SWIGLU_QUANT: "fuses only a linear_in that NVFP4 loading marked "
     "ready; a LoRA wrapper carries no such mark",
     NVFP4_BIAS_GELU: "rejects an fc_in without the ModelOpt FP4 method, "
@@ -118,7 +123,15 @@ def _minimax_h3_swiglu_mlp():
 
 
 # a site builder returns (site, names of its LoRA-wrappable linears, call)
+def _flux2_sm90_ffn():
+    site = Flux2FeedForward(dim=DIM, mult=3.0, bias=False)
+    return site, ("linear_in",), lambda site, x: site(x)
+
+
 _LORA_SITES = [
+    pytest.param(
+        FLUX2_SM90_HOPPER, _flux2_sm90_ffn, id="flux2_sm90_hopper", marks=requires_cuda
+    ),
     pytest.param(
         FUSED_LINEAR_GELU, _wan_gelu_mlp, id="linear_gelu", marks=requires_cuda
     ),
