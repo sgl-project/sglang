@@ -1,6 +1,7 @@
 import functools
 import logging
 import sys
+from contextlib import contextmanager
 from enum import IntEnum
 from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
@@ -24,6 +25,36 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 indexer_weight_stream = None
 gva_is_inited = False
+
+
+@contextmanager
+def expandable_segments_for_weights():
+    """Keep KV allocations on regular segments after loading decode weights."""
+    if torch.npu.memory.get_allocator_backend() != "native":
+        raise ValueError("Expandable weight segments require the native NPU allocator")
+
+    previous = torch._C._accelerator_getAllocatorSettings()
+    options = previous.replace(" ", "").split(",")
+    modes = [s for s in options if s.startswith("expandable_segments:")]
+    if modes != ["expandable_segments:False"]:
+        raise ValueError(
+            "SGLANG_NPU_ENABLE_WEIGHT_EXPANDABLE_SEGMENTS requires "
+            "explicit expandable_segments:False in PYTORCH_NPU_ALLOC_CONF"
+        )
+    options[options.index(modes[0])] = "expandable_segments:True"
+
+    # Reparse the full configuration so other allocator options survive both
+    # transitions. The setting is process-wide, so drain pending NPU work first.
+    set_settings = torch._C._accelerator_setAllocatorSettings
+    torch.npu.synchronize()
+    try:
+        set_settings(",".join(options))
+        try:
+            yield
+        finally:
+            torch.npu.synchronize()
+    finally:
+        set_settings(previous)
 
 
 def is_npu_op_supported(operator: Callable) -> bool:
