@@ -20,12 +20,14 @@ import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Union
 
 import msgspec
 from typing_extensions import Self
 
+from sglang.srt.constants import is_health_check_request
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.metrics_collector import (
     EncoderMetricsCollector,
@@ -51,6 +53,8 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 SGLANG_TEST_REQUEST_TIME_STATS = get_bool_env_var("SGLANG_TEST_REQUEST_TIME_STATS")
+# Max decode_loop slices traced per request; negative (default) = every decode step.
+SGLANG_TRACE_DECODE_MAX_STEPS = envs.SGLANG_TRACE_DECODE_MAX_STEPS.get()
 
 
 logger = logging.getLogger(__name__)
@@ -180,6 +184,10 @@ class RequestStage:
         level=1,
         # equal to "observe_queue_time"
         metrics_is_observed=False,
+    )
+    HICACHE_STORAGE_ADMISSION = RequestStageConfig(
+        "hicache_storage_admission",
+        level=1,
     )
     DECODE_FORWARD = RequestStageConfig(
         "decode_forward",
@@ -326,6 +334,8 @@ class ReqTimeStatsBase:
         bootstrap_room: Optional[int],
         external_trace_header: Optional[Dict[str, str]] = None,
     ):
+        if is_health_check_request(rid):
+            return
         if is_async_tracing_available():
             self.trace_ctx = TraceReqContextAsync(
                 rid=rid,
@@ -741,6 +751,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     storage_staging_wait_s: Optional[float] = None
     _storage_prefetch_wait: Optional[PollTimer] = None
     _storage_staging_wait: Optional[PollTimer] = None
+    _prefill_admission_reasons: Optional[Set[str]] = None
 
     def to_output_time_stats(self) -> SchedulerOutputTimeStats:
         # Scheduler timestamps are recorded for every request, so the output
@@ -817,6 +828,23 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         self.storage_staging_wait_s = None
         self._storage_prefetch_wait = None
         self._storage_staging_wait = None
+        self._prefill_admission_reasons = None
+
+    def record_admission_wait(self, reason: str, **counts: int) -> None:
+        """Emit a try_schedule event once per reason before the first forward pass."""
+        if self.forward_entry_time != 0.0 or not self.trace_ctx.tracing_enable:
+            return
+        if self._prefill_admission_reasons is None:
+            self._prefill_admission_reasons = set()
+        if reason in self._prefill_admission_reasons:
+            return
+        self._prefill_admission_reasons.add(reason)
+        self.trace_ctx.trace_event(
+            "try_schedule",
+            4,
+            convert_time_to_realtime_ns(time.perf_counter()),
+            {"reason": reason, **counts},
+        )
 
     def observe_storage_prefetch_ready(self, ready: bool):
         """Accumulate first blocked poll to the subsequent ready poll, per episode."""
@@ -967,8 +995,12 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
                         last_time = self.last_decode_scheduled_time
             stage = RequestStage.DECODE_LOOP
             self.observe_per_stage_req_latency(stage, ts - last_time)
-            attrs = {"decode_ct": self.decode_ct}
-            self.trace_slice(stage, last_time, ts, attrs)
+            if (
+                SGLANG_TRACE_DECODE_MAX_STEPS < 0
+                or self.decode_ct < SGLANG_TRACE_DECODE_MAX_STEPS
+            ):
+                attrs = {"decode_ct": self.decode_ct}
+                self.trace_slice(stage, last_time, ts, attrs)
             self.decode_ct += 1
 
     def set_last_scheduled_time(self, forward_mode: ForwardMode, ts=None, attrs=None):
@@ -991,9 +1023,14 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
                 )
                 self.last_decode_finish_time = ts
 
-            self.trace_ctx.trace_event(
-                "schedule", 3, convert_time_to_realtime_ns(ts), attrs
-            )
+            if (
+                SGLANG_TRACE_DECODE_MAX_STEPS < 0
+                or not forward_mode.is_decode()
+                or self.decode_ct < SGLANG_TRACE_DECODE_MAX_STEPS
+            ):
+                self.trace_ctx.trace_event(
+                    "schedule", 3, convert_time_to_realtime_ns(ts), attrs
+                )
 
         if forward_mode.is_decode():
             self.last_decode_scheduled_time = ts

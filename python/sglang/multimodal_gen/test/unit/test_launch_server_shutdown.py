@@ -1,21 +1,24 @@
 import multiprocessing as mp
 import os
-import pickle
 import signal
 import sys
 import time
 import unittest
+import warnings
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.multimodal_gen.runtime import launch_server as ls
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.entrypoints import launch_server as ls
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownReq
 
 
 def _startup_worker(spec):
-    outcome = pickle.loads(spec.server_args._pickle).outcome
+    from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
+
+    config = spec.server_args
+    outcome = ConfigDecoder(config.bindings).decode(config.data).outcome
     if spec.rank == 11:
         if outcome == "exit":
             os._exit(23)
@@ -255,6 +258,28 @@ class TestLaunchServerShutdown(unittest.TestCase):
         scheduler_client.assert_not_called()
         self.assertFalse(process.terminated)
         self.assertFalse(process.killed)
+
+    def test_legacy_launch_pool_disagg_server_import_is_deprecated_shim(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            from sglang.multimodal_gen.runtime.launch_server import (
+                launch_pool_disagg_server,
+            )
+
+        self.assertIs(launch_pool_disagg_server, ls.launch_pool_disagg_server)
+        self.assertTrue(
+            any(
+                issubclass(w.category, DeprecationWarning)
+                and "sglang.multimodal_gen.runtime.entrypoints.launch_server"
+                in str(w.message)
+                for w in caught
+            ),
+            f"Expected DeprecationWarning pointing to entrypoints.launch_server, got: {caught}",
+        )
+        with self.assertRaises(ImportError):
+            from sglang.multimodal_gen.runtime.launch_server import (  # noqa: F401
+                _nonexistent_symbol,
+            )
 
 
 if __name__ == "__main__":

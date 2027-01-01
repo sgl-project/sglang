@@ -739,5 +739,149 @@ def test_chain_commit_matches_explicit_accept_index():
         )
 
 
+@pytest.mark.parametrize(
+    "prompt,outputs,is_fake",
+    [
+        ([10], [20, 30], False),
+        ([10, 11, 12], [11, 12, 11, 12, 40], False),
+        ([10, 11, 12], [11, 12], True),
+    ],
+)
+def test_seed_disagg_decode_matches_continuous_history_and_fake_transfer(
+    prompt, outputs, is_fake
+):
+    from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+
+    window = _FEATURES.watermark_context_window
+    capacity = 2
+    vocab_size = 64
+    slot = torch.tensor([0], dtype=torch.int64, device="cuda")
+    rows = _server_rows(1, window, device="cuda")
+    sampling_info = SimpleNamespace(
+        temperatures=torch.ones((1, 1), dtype=torch.float32, device="cuda"),
+        top_ks=torch.full((1,), vocab_size, dtype=torch.int32, device="cuda"),
+        top_ps=torch.ones((1,), dtype=torch.float32, device="cuda"),
+        min_ps=torch.zeros((1,), dtype=torch.float32, device="cuda"),
+        facts=SamplingFacts.from_top_ks(
+            vocab_size, vocab_size, need_top_p=False, need_min_p=False
+        ),
+    )
+
+    ref = WatermarkState(
+        max_num_reqs=1,
+        context_window=window,
+        max_contexts_per_req=capacity,
+        vocab_size=vocab_size,
+        device="cuda",
+    )
+    ref.init_from_prompt(slot, [prompt[-window:]])
+    base_logits = torch.linspace(
+        -1.0, 1.0, vocab_size, dtype=torch.float32, device="cuda"
+    ).unsqueeze(0)
+    for i, token in enumerate(outputs):
+        if not (is_fake and i == 0):
+            ref.force(
+                base_logits.clone(),
+                slot,
+                sampling_info,
+                rows.keys,
+                rows.context_windows,
+                rows.enabled,
+            )
+        ref.append(slot, torch.tensor([token], dtype=torch.int64, device="cuda"))
+
+    pd_state = WatermarkState(
+        max_num_reqs=1,
+        context_window=window,
+        max_contexts_per_req=capacity,
+        vocab_size=vocab_size,
+        device="cuda",
+    )
+    req = SimpleNamespace(
+        kv=SimpleNamespace(req_pool_idx=0),
+        origin_input_ids=prompt,
+        output_ids=outputs,
+        sampling_params=SimpleNamespace(watermark=None, top_k=vocab_size),
+        bootstrap_host=FAKE_BOOTSTRAP_HOST if is_fake else "127.0.0.1",
+    )
+    GumbelEngine(pd_state).seed_disagg_decode([req], _FEATURES)
+
+    ref_tail = ref.contexts_tail(slot)[0]
+    pd_tail = pd_state.contexts_tail(slot)[0]
+    assert torch.equal(pd_tail, ref_tail)
+    ref_count = int(ref.num_watermarked_contexts[0].item())
+    pd_count = int(pd_state.num_watermarked_contexts[0].item())
+    assert pd_count == ref_count
+    assert torch.equal(
+        pd_state.watermarked_context_hashes[0, :pd_count],
+        ref.watermarked_context_hashes[0, :ref_count],
+    )
+
+    ref_next = base_logits.clone()
+    pd_next = base_logits.clone()
+    ref.force(
+        ref_next, slot, sampling_info, rows.keys, rows.context_windows, rows.enabled
+    )
+    pd_state.force(
+        pd_next, slot, sampling_info, rows.keys, rows.context_windows, rows.enabled
+    )
+    assert torch.equal(pd_next, ref_next)
+
+
+def test_init_from_prompt_reused_slots_mixed_history_lengths():
+    window = _FEATURES.watermark_context_window
+    vocab_size = 64
+    state = WatermarkState(
+        max_num_reqs=3,
+        context_window=window,
+        max_contexts_per_req=4,
+        vocab_size=vocab_size,
+        device="cuda",
+    )
+    slots = torch.tensor([0, 1, 2], dtype=torch.int64, device="cuda")
+
+    def _i32(h: int) -> int:
+        return h - 0x100000000 if h >= 0x80000000 else h
+
+    stale_hash_1 = _i32(hash_context([10, 11]))
+    stale_hash_2 = _i32(hash_context([20, 21]))
+    stale_hash_3 = _i32(hash_context([30, 31]))
+    # Prepopulate all 3 slots with full histories that include the next prompts' hashes.
+    state.init_from_prompt(
+        slots,
+        [[1, 2], [3, 4], [5, 6]],
+        [
+            [101, 102, stale_hash_1],
+            [stale_hash_2, 202, 203],
+            [301, stale_hash_3, 303],
+        ],
+    )
+    # Reinitialize reused slots with mixed lengths [2, 0, 1] excluding those stale hashes.
+    state.init_from_prompt(
+        slots,
+        [[10, 11], [20, 21], [30, 31]],
+        [[111, 112], [], [311]],
+    )
+    assert state.num_watermarked_contexts.tolist() == [2, 0, 1]
+
+    rows = _server_rows(3, window, device="cuda")
+    sampling_info = SimpleNamespace(
+        temperatures=torch.ones((3, 1), dtype=torch.float32, device="cuda"),
+        top_ks=torch.full((3,), vocab_size, dtype=torch.int32, device="cuda"),
+        top_ps=torch.ones((3,), dtype=torch.float32, device="cuda"),
+        min_ps=torch.zeros((3,), dtype=torch.float32, device="cuda"),
+        facts=SamplingFacts.from_top_ks(
+            vocab_size, vocab_size, need_top_p=False, need_min_p=False
+        ),
+    )
+    logits = torch.zeros((3, vocab_size), dtype=torch.float32, device="cuda")
+    state.force(
+        logits, slots, sampling_info, rows.keys, rows.context_windows, rows.enabled
+    )
+    # Stale tail hashes must not suppress forcing on any of the 3 reused slots.
+    assert state.num_watermarked_contexts.tolist() == [3, 1, 2]
+    assert torch.isfinite(logits).sum(dim=1).tolist() == [1, 1, 1]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

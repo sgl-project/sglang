@@ -26,6 +26,7 @@ from transformers.models.qwen2.modeling_qwen2 import Qwen2Model
 
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
@@ -1095,6 +1096,7 @@ class AudioEncoderMixin:
     )
 
     def build_audio_encoder(self, config) -> None:
+        self.audio_tokenizer = None
         if not isinstance(config, MiMoV2AudioConfig):
             config = MiMoV2AudioConfig(**vars(config))
 
@@ -1175,7 +1177,7 @@ class AudioEncoderMixin:
                 allow_patterns=["audio_tokenizer/*"],
             )
         audio_tokenizer_path = os.path.join(model_path, "audio_tokenizer")
-        dev = torch.device(f"cuda:{torch.cuda.current_device()}")
+        dev = torch.get_default_device()
         self.audio_tokenizer = self._load_mimo_audio_tokenizer(
             audio_tokenizer_path, dev
         )
@@ -1264,6 +1266,7 @@ class AudioEncoderMixin:
         Each item.feature is either a mel tensor or a list of mel tensors
         (long audio split into chunks).
         """
+        require_vision_tower(self.audio_tokenizer, type(self).__name__)
         all_mels = []
         for item in items:
             f = item.feature

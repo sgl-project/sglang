@@ -2,6 +2,7 @@ import contextlib
 import os
 import tempfile
 import threading
+import types
 import unittest
 import unittest.mock
 from types import SimpleNamespace
@@ -16,10 +17,11 @@ from sglang.kernels.ops.moe.paged_experts import (
     paged_experts_precopy_plan,
     paged_experts_rows_to_slots,
 )
+from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=75, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 E, K = 64, 16
 
@@ -39,8 +41,9 @@ class _State:
         self.dst = torch.zeros(num_slots, **i32)
         self.count = torch.zeros(1, **i32)
 
-    def decide(self, topk, weights=None):
-        """Run the decide kernel; return the runner inputs it wrote (slots, weights)."""
+    def decide(self, topk, weights=None, host_ids=False):
+        """Run the decide kernel; return the runner inputs it wrote (slots, weights).
+        ``host_ids``: the fused host copy's ids (K + e for an entry paged in)."""
         if weights is None:
             weights = torch.ones(topk.shape, device="cuda")
         run_ids, run_w = torch.empty_like(topk), torch.empty_like(weights)
@@ -56,6 +59,7 @@ class _State:
             self.count,
             run_ids,
             run_w,
+            host_ids=host_ids,
         )
         return run_ids, run_w
 
@@ -275,9 +279,10 @@ class TestPagedExpertsKernels(CustomTestCase):
             same_bytes,
         )
 
-        rows = {"w13": ((2, 2048), torch.bfloat16), "scales": ((3, 5), torch.float32)}
+        w13_shape = (2, mmap.PAGESIZE // 2)  # Two pages per bfloat16 row.
+        rows = {"w13": (w13_shape, torch.bfloat16), "scales": ((3, 5), torch.float32)}
         source = {
-            "w13": torch.randn(E, 2, 2048).bfloat16(),
+            "w13": torch.randn(E, *w13_shape).bfloat16(),
             "scales": torch.randn(E, 3, 5),
         }
         opened = []
@@ -822,6 +827,21 @@ class TestPrecopyPlan(CustomTestCase):
             )
 
 
+def _hc_read(hidden, lowrank=16):
+    """A Qwen4 hyper-connection FFN read on the GPU: four streams, per-branch norm, bf16."""
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    config = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=hidden,
+        params_dtype=torch.bfloat16,
+        hc_lowrank=lowrank,
+        hc_per_branch_norm=True,
+    )
+    read = GatedResidual(config).to(device="cuda", dtype=torch.bfloat16)
+    return read.requires_grad_(False)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "paged experts kernels need CUDA")
 class TestPrecopyInstall(CustomTestCase):
     """``precopy.install`` links each paged MoE layer to the next one whose router the plan can
@@ -831,7 +851,7 @@ class TestPrecopyInstall(CustomTestCase):
     own TopK config: the model config need not have ``num_experts_per_tok`` (HunYuan sets
     ``moe_topk``, possibly per layer) and has none here."""
 
-    def _model(self, scoring, stores=None, top_ks=None, routers=None):
+    def _model(self, scoring, stores=None, top_ks=None, routers=None, reads=()):
         from types import SimpleNamespace
 
         from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor
@@ -874,7 +894,11 @@ class TestPrecopyInstall(CustomTestCase):
                 ),
                 topk=SimpleNamespace(topk_config=config),
             )
-            layers.append(SimpleNamespace(mlp=mlp))
+            layer = SimpleNamespace(mlp=mlp)
+            if i in reads:
+                layer.mlp_hyper_connection = _hc_read(64)
+                layer.hc_count = 4
+            layers.append(layer)
         return SimpleNamespace(
             model=SimpleNamespace(layers=layers),
             config=SimpleNamespace(),
@@ -961,6 +985,21 @@ class TestPrecopyInstall(CustomTestCase):
             ]
             self.assertEqual(len(skipped), 0 if cls is SameCopy else 1)
 
+    def test_hyper_connection_reads_predict_the_next_layer(self):
+        """Between two layers with hyper-connection FFN reads (Qwen4) the pre-copy routes the
+        target's own read of the streams the predicting layer's read takes, for single-row
+        batches; a pair with a layer that has no such read keeps routing the MoE input, at any
+        batch size."""
+        from sglang.srt.layers.moe.paged_experts import precopy
+
+        model, methods = self._model(["softmax"] * 4, reads=(0, 1, 2))
+        reads = [l.mlp_hyper_connection for l in model.model.layers[:3]]
+        self.assertEqual(precopy.install(model), 3)
+        links = [m.device_executor.precopy_next for m in methods[:3]]
+        self.assertEqual([p.target_mix for p in links], [reads[1], reads[2], None])
+        self.assertEqual([p.max_rows for p in links], [1, 1, 0])
+        self.assertEqual([r.precopy for r in reads], [links[0], links[1], None])
+
 
 class _SlotReader:
     """Runner stand-in: each routed entry's slot content, [T, top_k, D]."""
@@ -974,7 +1013,7 @@ class _SlotReader:
 
 class _Identity:
     @staticmethod
-    def finish(merged, hidden_states, routed_scaling_factor):
+    def finish(merged, hidden_states, routed_scaling_factor, topk_output):
         return merged
 
 
@@ -985,9 +1024,13 @@ class TestPrecopyCaptured(CustomTestCase):
     expert, and after every step each slot holds what the maps say. The side stream spins
     between its plan and its copy, so the join is what keeps the copy ahead of the next layer."""
 
-    LAYERS, D, T, TOP_K = 3, 256, 1, 4
+    LAYERS, D, TOP_K = 3, 256, 4
 
-    def _chain(self, side_sleep, max_copies=2, margin=0.0, dtype=torch.bfloat16):
+    def _chain(
+        self, side_sleep, max_copies=2, margin=0.0, dtype=torch.bfloat16, reads=False
+    ):
+        """``reads``: each layer has a hyper-connection FFN read, linked as ``install`` links
+        two such layers."""
         from types import SimpleNamespace
 
         from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor
@@ -1014,7 +1057,10 @@ class TestPrecopyCaptured(CustomTestCase):
                 contract=_Identity(),
                 routed_scaling_factor=1.0,
             )
-            layers.append(SimpleNamespace(layer=layer, store=store, r=r, ex=ex))
+            read = _hc_read(E) if reads else None
+            layers.append(
+                SimpleNamespace(layer=layer, store=store, r=r, ex=ex, read=read)
+            )
         links = []
         for cur, nxt in zip(layers, layers[1:]):
             pre = Precopy(
@@ -1025,15 +1071,27 @@ class TestPrecopyCaptured(CustomTestCase):
                 margin,
                 max_copies,
                 32,
+                target_mix=nxt.read,
+                max_rows=1 if reads else 0,
             )
             pre.side_sleep = side_sleep
             cur.ex.precopy_next = pre
+            if reads:
+                cur.read.precopy = pre
             links.append(pre)
         return layers, links
 
     def _capture_and_run(
-        self, layers, steps=16, defer_join=False, skip_copy=False, dtype=torch.bfloat16
+        self,
+        layers,
+        steps=16,
+        defer_join=False,
+        skip_copy=False,
+        dtype=torch.bfloat16,
+        rows=1,
     ):
+        """Every row routes alike. With reads, the prediction is in each layer's four streams
+        and the MoE input is zero, from which no expert clears the plan's margin."""
         from sglang.srt.layers.moe.paged_experts import executor as executor_mod
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             StandardDispatchOutput,
@@ -1042,16 +1100,19 @@ class TestPrecopyCaptured(CustomTestCase):
         from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 
         i32 = dict(dtype=torch.int32, device="cuda")
-        ids = [torch.zeros(self.T, self.TOP_K, **i32) for _ in layers]
-        xs = [torch.zeros(self.T, E, dtype=dtype, device="cuda") for _ in layers]
-        w = torch.ones(self.T, self.TOP_K, device="cuda")
-        outs = [torch.zeros(self.T, self.TOP_K, self.D, device="cuda") for _ in layers]
+        ids = [torch.zeros(rows, self.TOP_K, **i32) for _ in layers]
+        xs = [torch.zeros(rows, E, dtype=dtype, device="cuda") for _ in layers]
+        streams = [torch.zeros(rows, 4 * E, dtype=dtype, device="cuda") for _ in layers]
+        w = torch.ones(rows, self.TOP_K, device="cuda")
+        outs = [torch.zeros(rows, self.TOP_K, self.D, device="cuda") for _ in layers]
         if skip_copy:
             for l in layers[:-1]:
                 l.ex.precopy_next.store = SimpleNamespace(gather=lambda **kw: None)
 
         def forward():
-            for l, i, x, o in zip(layers, ids, xs, outs):
+            for l, i, x, s, o in zip(layers, ids, xs, streams, outs):
+                if l.read is not None:
+                    l.read.mix(s)  # the layer's FFN read, before its MoE
                 d = StandardDispatchOutput(
                     hidden_states=x,
                     hidden_states_scale=None,
@@ -1088,8 +1149,8 @@ class TestPrecopyCaptured(CustomTestCase):
             routing = [
                 torch.randperm(E, generator=generator)[: self.TOP_K] for _ in layers
             ]
-            for li, (i, x) in enumerate(zip(ids, xs)):
-                i.copy_(routing[li].view(1, -1).int())
+            for li, (l, i, x, s) in enumerate(zip(layers, ids, xs, streams)):
+                i.copy_(routing[li].expand(rows, -1).int())
                 # Layer li's input predicts layer li+1: right on even steps, wrong on odd ones.
                 logits = torch.full((E,), -4.0)
                 if li + 1 < len(layers):
@@ -1099,11 +1160,14 @@ class TestPrecopyCaptured(CustomTestCase):
                         else torch.randperm(E, generator=generator)[: self.TOP_K]
                     )
                     logits[target] = 4.0 - 0.25 * torch.arange(self.TOP_K)
-                x.copy_(logits.view(1, -1).to(dtype))
+                if l.read is None:
+                    x.copy_(logits.expand(rows, -1).to(dtype))
+                else:
+                    s.copy_(logits.repeat(4).expand(rows, -1).to(dtype))
             graph.replay()
             torch.cuda.synchronize()
             for l, r_ids, o in zip(layers, routing, outs):
-                want = l.store.host["w"][r_ids.long()].view(1, self.TOP_K, self.D)
+                want = l.store.host["w"][r_ids.long()].expand(rows, -1, -1)
                 bad += not torch.equal(o.cpu(), want)
                 for s, e in enumerate(l.r.slot_expert.tolist()):
                     bad += not torch.equal(l.layer.w[s].cpu(), l.store.host["w"][e])
@@ -1137,6 +1201,81 @@ class TestPrecopyCaptured(CustomTestCase):
     def test_maps_moved_without_the_copy_is_caught(self):
         layers, _ = self._chain(side_sleep=0)
         self.assertGreater(self._capture_and_run(layers, skip_copy=True), 0)
+
+    def test_a_hyper_connection_link_predicts_from_the_streams(self):
+        """Qwen4: the side stream routes the next layer's read of the streams this layer's FFN
+        read took, so copies are used although the MoE input plans none; the graph keeps the
+        streams it reads, and every runner input and slot holds its expert."""
+        layers, links = self._chain(side_sleep=int(2e6), reads=True)
+        self.assertEqual(self._capture_and_run(layers), 0)
+        planned, used, wasted, _ = (
+            torch.stack([p.counts for p in links]).sum(0).tolist()
+        )
+        self.assertGreater(used, 0)
+        self.assertGreaterEqual(planned, used + wasted)
+        self.assertEqual([k.shape for k in links[0].keep], [(1, 4 * E)])
+
+    def test_a_hyper_connection_link_skips_several_rows(self):
+        """Several rows (speculative verify, batches) launch nothing on such a link, not even a
+        plan from the MoE input, which would count its predictions as skipped."""
+        layers, links = self._chain(side_sleep=0, reads=True)
+        self.assertEqual(self._capture_and_run(layers, rows=2), 0)
+        self.assertEqual(
+            torch.stack([p.counts for p in links]).sum(0).tolist(), [0, 0, 0, 0]
+        )
+        self.assertEqual(links[0].keep, [])
+        # Nor does the read hand them over: where no launch follows (a breakable prefill
+        # graph), the link would hold a prefill's streams.
+        layers[0].read.mix(torch.zeros(2, 4 * E, dtype=torch.bfloat16, device="cuda"))
+        self.assertIsNone(links[0].streams)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "hyper-connection kernels need CUDA")
+class TestPredictMix(CustomTestCase):
+    def test_gives_the_decode_mix_without_its_grid_barrier(self):
+        """``GatedResidual.predict_mix`` runs on the pre-copy side stream beside the main
+        stream's mix: it must give the decode mix's output (Qwen4 shapes, where on CUDA that is
+        the persistent kernel) without that kernel, whose grid-barrier counters are per device.
+        On SM120 it takes the SM120 mix kernel; its general path holds on every GPU."""
+        from sglang.kernels.ops.gemm import hc_mix, hc_mix_sm120
+
+        torch.manual_seed(0)
+        read = _hc_read(2048, lowrank=256)
+        read.hc_norm.weight.normal_(0, 0.2)
+        read.input_mix_weight_down.weight.normal_(0, 0.02)
+        read.input_mix_weight_up.weight.normal_(0, 0.2)
+        # Per-stream scales far apart, so a norm over the wrong group shows.
+        scale = torch.tensor([1.0, 3.0, 0.3, 10.0]).repeat_interleave(2048)
+        streams = (torch.randn(1, 4 * 2048) * scale).to("cuda", torch.bfloat16)
+        want, _ = read.mix(streams)
+
+        def shared_counters(device):
+            raise AssertionError("took the grid-barrier mix")
+
+        with patch.object(hc_mix, "_get_counters", shared_counters):
+            for sm120 in sorted({False, read._sm120_mix_ok}):
+                with (
+                    self.subTest(sm120=sm120),
+                    patch.object(read, "_sm120_mix_ok", sm120),
+                    patch.object(
+                        hc_mix_sm120,
+                        "hc_norm_mix_sm120",
+                        wraps=hc_mix_sm120.hc_norm_mix_sm120,
+                    ) as fast,
+                ):
+                    got = read.predict_mix(streams)
+                    self.assertEqual(fast.call_count, int(sm120))
+                    # bf16 tolerances of test_hc_mix.py.
+                    torch.testing.assert_close(got, want, rtol=1e-2, atol=5e-3)
+            # Control: the persistent kernel takes the patched counters.
+            with self.assertRaisesRegex(AssertionError, "grid-barrier"):
+                hc_mix.fused_hc_mix(
+                    streams,
+                    read.input_mix_weight_down.weight,
+                    read.input_mix_weight_up.weight,
+                    4,
+                    2048,
+                )
 
 
 def _gather_args(hosts, gpus):
@@ -1284,6 +1423,388 @@ class TestCompactedTritonCalls(CustomTestCase):
                 )
                 lookup_matters.append(full_config != row_config)
         self.assertTrue(any(lookup_matters))
+
+
+class _Layer:
+    """Every expert in a pinned host store, K GPU slots holding experts 0..K-1 at the start."""
+
+    def __init__(self, tensors):  # name -> [E, ...] tensor on the GPU
+        rows = {n: (tuple(t.shape[1:]), t.dtype) for n, t in tensors.items()}
+        self.store = HostExpertStore(rows, E)
+        for n, t in tensors.items():
+            self.store.host[n].copy_(t.cpu())
+        self.initial = {n: t[:K].clone() for n, t in tensors.items()}
+        self.slots = {n: t.clone() for n, t in self.initial.items()}
+
+    def reset(self):
+        for n, t in self.initial.items():
+            self.slots[n].copy_(t)
+
+    def gather(self, state):
+        """The copy kernel that runs before the MoE kernel without the host copy: bring the plan's experts into their slots."""
+        names = list(self.slots)
+        args = _gather_args(
+            [self.store.host[n] for n in names], [self.slots[n] for n in names]
+        )
+        paged_experts_gather(*args, state.src, state.dst, state.count)
+
+    def assert_slots_hold(self, case, state):
+        """Every slot holds, byte for byte, the expert the residency state says it holds."""
+        for n, gpu in self.slots.items():
+            for s, e in enumerate(state.slot_expert.tolist()):
+                case.assertTrue(
+                    torch.equal(gpu[s].cpu(), self.store.host[n][e]), f"{n} slot {s}"
+                )
+
+
+# Routings for 4 tokens x top-2 (8 entries, K = 16 slots, experts 0..15 resident at the start).
+ROUTINGS = {
+    "none missing": [[0, 1], [2, 3], [4, 5], [6, 7]],
+    "all missing": [[16, 17], [18, 19], [20, 21], [22, 23]],
+    "mixed": [[0, 40], [41, 3], [5, 42], [63, 7]],
+    "one missing expert in every token": [[50, 1], [50, 2], [50, 3], [50, 4]],
+    "padding": [[0, 40], [-1, 3], [41, -1], [-1, -1]],
+}
+
+
+class TestFusedHostCopyDecide(CustomTestCase):
+    def test_host_ids_mark_only_the_paged_in_entries(self):
+        """With host_ids the decide kernel makes the same decision (plan, slot tables) and
+        writes the same run ids, except that an entry whose expert is paged in gets K + e."""
+        weights = torch.rand(8, device="cuda")
+        for name, routing in ROUTINGS.items():
+            with self.subTest(routing=name):
+                topk = torch.tensor(routing, dtype=torch.int32, device="cuda").flatten()
+                copy_first, fused = _State(), _State()
+                ids_s, w_s = copy_first.decide(topk, weights, host_ids=False)
+                ids_f, w_f = fused.decide(topk, weights, host_ids=True)
+                for a in (
+                    "src",
+                    "dst",
+                    "count",
+                    "slot_expert",
+                    "expert_slot",
+                    "slot_lastuse",
+                ):
+                    self.assertTrue(
+                        torch.equal(getattr(copy_first, a), getattr(fused, a)), a
+                    )
+                self.assertTrue(torch.equal(w_s, w_f))
+                n = int(copy_first.count.item())
+                paged_in = set(copy_first.src[:n].tolist())
+                want = [
+                    K + e if e in paged_in else s
+                    for e, s in zip(topk.tolist(), ids_s.tolist())
+                ]
+                self.assertEqual(ids_f.tolist(), want)
+
+
+class TestFusedHostCopyTriton(CustomTestCase):
+    """The Triton MoE kernel reading missing experts from host memory: same output as
+    copy-then-compute, bit for bit, and every slot filled."""
+
+    setUpClass = classmethod(TestCompactedTritonCalls.setUpClass.__func__)
+    _run = TestCompactedTritonCalls._run
+
+    def setUp(self):
+        torch.manual_seed(0)
+        hidden, inter = 256, 128
+        self.layer = _Layer(
+            {
+                "w13": torch.randn(
+                    E, 2 * inter, hidden, device="cuda", dtype=torch.bfloat16
+                )
+                / 16,
+                "w2": torch.randn(E, hidden, inter, device="cuda", dtype=torch.bfloat16)
+                / 16,
+            }
+        )
+        self.x = torch.randn(4, hidden, device="cuda", dtype=torch.bfloat16)
+
+    def _paged_expert_info(self, state):
+        # What PagedExpertsMoEMethod._fuse_host_copy puts on the layer's runner config.
+        w13, w2 = (
+            dict(
+                host_table=self.layer.store.host[n],
+                expert_slot=state.expert_slot,
+                missing_expert_count=state.count,
+            )
+            for n in ("w13", "w2")
+        )
+        paged_expert_info = torch.empty(0, device="cuda")
+        paged_expert_info.info = (w13, w2)
+        return {"paged_expert_info": paged_expert_info}
+
+    def _copy_then_compute(self, topk, weights):
+        state = _State()
+        ids, w = state.decide(topk.flatten(), weights.flatten(), host_ids=False)
+        self.layer.reset()
+        self.layer.gather(state)
+        out = self._run(
+            self.x,
+            self.layer.slots["w13"],
+            self.layer.slots["w2"],
+            ids.view(topk.shape),
+            w.view(topk.shape),
+            {},
+        )
+        return out, state
+
+    def _fused(self, topk, weights):
+        state = _State()
+        ids, w = state.decide(topk.flatten(), weights.flatten(), host_ids=True)
+        self.layer.reset()
+        out = self._run(
+            self.x,
+            self.layer.slots["w13"],
+            self.layer.slots["w2"],
+            ids.view(topk.shape),
+            w.view(topk.shape),
+            self._paged_expert_info(state),
+        )
+        return out, state
+
+    def test_fused_equals_copy_then_compute_bitwise(self):
+        for name, routing in ROUTINGS.items():
+            with self.subTest(routing=name):
+                topk = torch.tensor(routing, dtype=torch.int32, device="cuda")
+                weights = torch.rand(topk.shape, device="cuda")
+                want, _ = self._copy_then_compute(topk, weights)
+                got, state = self._fused(topk, weights)
+                self.assertTrue(torch.equal(got, want))
+                self.layer.assert_slots_hold(self, state)
+
+    def test_many_tokens_on_one_paged_in_expert(self):
+        """32 tokens share expert 50 (missing), so several thread blocks read it from the
+        host and store it into the same slot; the other entry is a resident expert. More
+        entries than the decide kernel takes (K), so the residency is set by hand: expert 50
+        replaces expert 15 in slot 15."""
+        state = _State()
+        state.slot_expert[15] = 50
+        state.expert_slot[15], state.expert_slot[50] = -1, 15
+        state.src[0], state.dst[0], state.count[0] = 50, 15, 1
+        resident = torch.tensor(
+            [t % 8 for t in range(32)], dtype=torch.int32, device="cuda"
+        )
+        slot_ids = torch.stack([torch.full_like(resident, 15), resident], dim=1)
+        fused_ids = torch.stack([torch.full_like(resident, K + 50), resident], dim=1)
+        weights = torch.rand(32, 2, device="cuda")
+        x = torch.randn(32, self.x.shape[1], device="cuda", dtype=torch.bfloat16)
+        w13, w2 = self.layer.slots["w13"], self.layer.slots["w2"]
+
+        self.layer.reset()
+        self.layer.gather(state)
+        want = self._run(x, w13, w2, slot_ids, weights, {})
+        self.layer.reset()
+        got = self._run(x, w13, w2, fused_ids, weights, self._paged_expert_info(state))
+        self.assertTrue(torch.equal(got, want))
+        self.layer.assert_slots_hold(self, state)
+
+    def test_graph_replays_on_new_routing(self):
+        """decide + fused MoE captured once, replayed on new routings: each replay matches
+        copy-then-compute and leaves every slot holding its expert."""
+        state = _State()
+        paged_expert_info = self._paged_expert_info(state)
+        topk = torch.zeros(4, 2, dtype=torch.int32, device="cuda")
+        weights = torch.ones(4, 2, device="cuda")
+
+        def step():
+            ids, w = state.decide(topk.flatten(), weights.flatten(), host_ids=True)
+            return self._run(
+                self.x,
+                self.layer.slots["w13"],
+                self.layer.slots["w2"],
+                ids.view(4, 2),
+                w.view(4, 2),
+                paged_expert_info,
+            )
+
+        step()  # warm up (compiles) outside the capture
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = step()
+        generator = torch.Generator().manual_seed(1)
+        for _ in range(10):
+            routing = torch.stack(
+                [torch.randperm(E, generator=generator)[:2] for _ in range(4)]
+            )
+            topk.copy_(routing.to(torch.int32))
+            weights.copy_(torch.rand(4, 2, generator=generator))
+            graph.replay()
+            self.layer.assert_slots_hold(self, state)
+            # Every routed expert is now resident: the MoE kernel on slot ids, without the host copy,
+            # must agree.
+            slot_ids = state.expert_slot[topk.long()]
+            want = self._run(
+                self.x,
+                self.layer.slots["w13"],
+                self.layer.slots["w2"],
+                slot_ids,
+                weights,
+                {},
+            )
+            self.assertTrue(torch.equal(out, want))
+
+
+def _torch_moe(x, w1, w2, ids, weights):
+    """The MoE layer in PyTorch on dequantized weights (w1 [E, 2I, H] gate then up, w2
+    [E, H, I]), as test_marlin_moe.py's torch_experts computes it."""
+    from sglang.srt.layers.activation import SiluAndMul
+
+    out = torch.zeros(x.shape[0], w2.shape[1], dtype=torch.float32, device=x.device)
+    for t in range(x.shape[0]):
+        for e, w in zip(ids[t].tolist(), weights[t].tolist()):
+            if e < 0:
+                continue
+            h = SiluAndMul()((x[t : t + 1] @ w1[e].T))
+            out[t] += w * (h @ w2[e].T)[0].float()
+    return out.to(x.dtype)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0),
+    "Marlin needs SM80+",
+)
+class TestFusedHostCopyMarlin(CustomTestCase):
+    """NVFP4 experts through Marlin with the host copy: the output matches the PyTorch MoE on
+    the dequantized weights, and the slots hold their experts byte for byte. Same settings as test_marlin_moe.py: inputs and weights / 10, atol 5e-2,
+    rtol 0."""
+
+    FORMAT = "nvfp4"
+
+    def setUp(self):
+        from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            prepare_moe_mxfp4_layer_for_marlin,
+            prepare_moe_nvfp4_layer_for_marlin,
+        )
+        from sglang.test.test_marlin_utils import (
+            make_mxfp4_weight_and_ref,
+            make_nvfp4_weight_and_ref,
+        )
+
+        torch.manual_seed(0)
+        H, I, dtype = 256, 128, torch.bfloat16
+
+        def experts(n, k):
+            if self.FORMAT == "mxfp4":
+                # One MXFP4 weight per expert, scaled by 1/16 through its power-of-two scales.
+                parts = [make_mxfp4_weight_and_ref(n, k, dtype) for _ in range(E)]
+                return (
+                    torch.stack([p[0] for p in parts]),
+                    torch.stack([p[1] - 4 for p in parts]),
+                    None,
+                    torch.stack([p[2] / 16 for p in parts]),
+                )
+            # One NVFP4 weight per expert, scaled by 1/10 like test_marlin_moe.py's weights.
+            parts = [make_nvfp4_weight_and_ref(n, k, dtype) for _ in range(E)]
+            return (
+                torch.stack([p[0] for p in parts]),
+                torch.stack([p[1] for p in parts]),
+                torch.stack([p[2].float() / 10 for p in parts]),
+                torch.stack([p[3] / 10 for p in parts]),
+            )
+
+        q13, s13, g13, self.ref13 = experts(2 * I, H)
+        q2, s2, g2, self.ref2 = experts(H, I)
+        ns = types.SimpleNamespace(
+            w13_weight=q13,
+            w2_weight=q2,
+            w13_weight_scale=s13,
+            w2_weight_scale=s2,
+            w13_weight_scale_2=g13,
+            w2_weight_scale_2=g2,
+            moe_runner_config=types.SimpleNamespace(is_gated=True),
+            intermediate_size_per_partition=I,
+            params_dtype=dtype,
+        )
+        if self.FORMAT == "mxfp4":
+            prepare_moe_mxfp4_layer_for_marlin(ns)
+        else:
+            prepare_moe_nvfp4_layer_for_marlin(ns, group_size=16)
+        names = (
+            "w13_weight",
+            "w2_weight",
+            "w13_weight_scale",
+            "w2_weight_scale",
+            "w13_weight_scale_2",
+            "w2_weight_scale_2",
+        )
+        self.layer = _Layer(
+            {n: getattr(ns, n).data for n in names if getattr(ns, n) is not None}
+        )
+        self.x = torch.randn(4, H, device="cuda", dtype=dtype) / 10
+        self.workspace = lambda: marlin_make_workspace(self.x.device, 4)
+
+    def _paged_expert_info(self, state):
+        # What PagedExpertsMoEMethod._fuse_host_copy puts on the layer's runner config.
+        ptr = lambda n: paged_experts_host_device_pointer(self.layer.store.host[n])
+        w13, w2 = (
+            dict(
+                host_weight_address=ptr(w),
+                host_scales_address=ptr(f"{w}_scale"),
+                host_global_scale_address=(
+                    ptr(f"{w}_scale_2") if f"{w}_scale_2" in self.layer.slots else 0
+                ),
+                expert_slot=state.expert_slot,
+                missing_expert_count=state.count,
+            )
+            for w in ("w13_weight", "w2_weight")
+        )
+        paged_expert_info = torch.empty(0, device="cuda")
+        paged_expert_info.info = (w13, w2)
+        return paged_expert_info
+
+    def _run(self, ids, weights, paged_expert_info):
+        from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+            fused_marlin_moe,
+        )
+
+        s = self.layer.slots
+        return fused_marlin_moe(
+            self.x,
+            s["w13_weight"],
+            s["w2_weight"],
+            s["w13_weight_scale"],
+            s["w2_weight_scale"],
+            torch.empty(self.x.shape[0], 1, device="cuda"),
+            weights,
+            ids,
+            global_num_experts=K,
+            w1_global_scale=s.get("w13_weight_scale_2"),
+            w2_global_scale=s.get("w2_weight_scale_2"),
+            workspace=self.workspace(),
+            num_bits=4,
+            is_k_full=True,
+            activation="silu",
+            is_gated=True,
+            paged_expert_info=paged_expert_info,
+        )
+
+    def test_both_paths_match_the_torch_moe(self):
+        for name, routing in ROUTINGS.items():
+            with self.subTest(routing=name):
+                topk = torch.tensor(routing, dtype=torch.int32, device="cuda")
+                weights = torch.rand(topk.shape, device="cuda")
+                ref = _torch_moe(self.x, self.ref13, self.ref2, topk, weights)
+
+                fused = _State()
+                ids, w = fused.decide(topk.flatten(), weights.flatten(), host_ids=True)
+                self.layer.reset()
+                fused_out = self._run(
+                    ids.view(topk.shape),
+                    w.view(topk.shape),
+                    self._paged_expert_info(fused),
+                )
+
+                torch.testing.assert_close(fused_out, ref, atol=5e-2, rtol=0)
+                self.layer.assert_slots_hold(self, fused)
+
+
+class TestFusedHostCopyMarlinMXFP4(TestFusedHostCopyMarlin):
+    """The same with MXFP4 experts: power-of-two scales per group of 32, no global scale."""
+
+    FORMAT = "mxfp4"
 
 
 if __name__ == "__main__":
