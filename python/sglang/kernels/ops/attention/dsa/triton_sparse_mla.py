@@ -21,7 +21,12 @@ from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.environ import envs
-from sglang.srt.utils import get_device_core_count, is_gfx95_supported, print_info_once
+from sglang.srt.utils import (
+    get_device_core_count,
+    is_gfx95_supported,
+    is_gfx1250_supported,
+    print_info_once,
+)
 
 _ASYNC_COPY_OFF_ARCHES = frozenset({"gfx950"})
 _IS_FNUZ = is_fp8_fnuz()
@@ -2168,6 +2173,125 @@ _HIP_SPLIT_MIN_ROWS = 16
 _HIP_SPLIT_MAX_ROWS = 512
 
 
+_GFX1250_FLYDSL_MIN_SEQ = 65
+
+
+@functools.cache
+def _get_aiter_flydsl_sparse_mla_gfx1250():
+    """Return aiter.mla.mla_prefill_sparse_fp8 if installed, else None."""
+    try:
+        from aiter.mla import mla_prefill_sparse_fp8
+
+        return mla_prefill_sparse_fp8
+    except ImportError:
+        return None
+
+
+def _supports_aiter_flydsl_sparse_mla_gfx1250(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    d_v: int,
+    *,
+    kv_mxfp4: bool = False,
+    bf16_dot: bool = False,
+    kv_page_bounds: tuple[int, int] | None = None,
+    kv_b: torch.Tensor | None = None,
+    indices_b: torch.Tensor | None = None,
+    min_seq: int = _GFX1250_FLYDSL_MIN_SEQ,
+) -> bool:
+    if (
+        kv_mxfp4
+        or bf16_dot
+        or kv_page_bounds is not None
+        or not is_gfx1250_supported()
+        or q_nope.ndim != 3
+        or q_rope.ndim != 3
+        or indices.ndim not in (2, 3)
+        or (indices.ndim == 3 and indices.shape[1] != 1)
+        or not q_nope.is_cuda
+        or q_rope.device != q_nope.device
+        or kv.device != q_nope.device
+        or indices.device != q_nope.device
+        or torch.cuda.is_current_stream_capturing()
+        or q_nope.shape[0] < min_seq
+        or d_v != 512
+        or q_nope.shape[-1] != 512
+        or q_rope.shape != (q_nope.shape[0], q_nope.shape[1], 64)
+        or kv.ndim < 2
+        or kv.shape[-1] != 576
+        or q_nope.shape[1] == 0
+        or q_nope.shape[1] % 16 != 0
+        or kv.dtype != torch.float8_e4m3fn
+        or q_nope.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+        or q_rope.dtype != q_nope.dtype
+        or indices.dtype != torch.int32
+        or q_nope.stride(-1) != 1
+        or q_rope.stride(-1) != 1
+        or kv.stride(-1) != 1
+        or indices.stride(-1) != 1
+    ):
+        return False
+    if kv_b is not None:
+        if (
+            indices_b is None
+            or kv_b.device != q_nope.device
+            or indices_b.device != q_nope.device
+            or kv_b.ndim < 2
+            or indices_b.ndim not in (2, 3)
+            or (indices_b.ndim == 3 and indices_b.shape[1] != 1)
+            or kv_b.dtype != torch.float8_e4m3fn
+            or kv_b.shape[-1] != 576
+            or kv_b.stride(-1) != 1
+            or indices_b.dtype != torch.int32
+            or indices_b.stride(-1) != 1
+        ):
+            return False
+    return _get_aiter_flydsl_sparse_mla_gfx1250() is not None
+
+
+def flydsl_dual_bank_sparse_mla_gfx1250(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    prefix_kv: torch.Tensor,
+    prefix_slots: torch.Tensor,
+    current_kv: torch.Tensor,
+    current_slots: torch.Tensor,
+    sm_scale: float,
+    *,
+    valid_rows: torch.Tensor | None = None,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-launch dual-bank raw-576B FP8 sparse MLA prefill on gfx1250 via
+    aiter.mla.mla_prefill_sparse_fp8. Returns None when ineligible so callers
+    can fall back to Triton."""
+    if not _supports_aiter_flydsl_sparse_mla_gfx1250(
+        q_nope,
+        q_rope,
+        prefix_kv,
+        prefix_slots,
+        q_nope.shape[-1],
+        kv_b=current_kv,
+        indices_b=current_slots,
+    ):
+        return None
+    mla_prefill_sparse_fp8 = _get_aiter_flydsl_sparse_mla_gfx1250()
+    out, lse = mla_prefill_sparse_fp8(
+        q_nope,
+        prefix_kv,
+        prefix_slots,
+        sm_scale,
+        kv_format="fp8_e4m3fn",
+        q_rope=q_rope,
+        kv_b=current_kv,
+        indices_b=current_slots,
+        valid_rows=valid_rows,
+        return_lse=return_lse,
+    )
+    return (out, lse) if return_lse else out
+
+
 def triton_sparse_mla_fwd(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
@@ -2262,6 +2386,29 @@ def triton_sparse_mla_fwd(
                 kv_splits=decode_splits,
                 decode_tuned=True,
             )
+    if _supports_aiter_flydsl_sparse_mla_gfx1250(
+        q_nope,
+        q_rope,
+        kv,
+        indices,
+        d_v,
+        kv_mxfp4=kv_mxfp4,
+        bf16_dot=bf16_dot,
+        kv_page_bounds=kv_page_bounds,
+    ):
+        mla_prefill_sparse_fp8 = _get_aiter_flydsl_sparse_mla_gfx1250()
+        out, lse = mla_prefill_sparse_fp8(
+            q_nope,
+            kv,
+            indices,
+            sm_scale,
+            kv_format="fp8_e4m3fn",
+            q_rope=q_rope,
+            topk_length=topk_length,
+            return_lse=return_lse,
+        )
+        out = out.unsqueeze(0)
+        return (out, lse) if return_lse else out
     if (
         not kv_mxfp4
         and _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS
