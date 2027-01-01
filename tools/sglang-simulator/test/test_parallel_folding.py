@@ -321,7 +321,6 @@ def test_dcp_pool_sizing(monkeypatch, tp, dcp, budget_mb, rows):
             spec_algorithm=SpeculativeAlgorithm.NONE,
             is_draft_worker=False,
             post_capture_kv_active=False,
-            spec_aux_config=None,
             is_hybrid_swa=False,
             is_hybrid_swa_compress=False,
             use_mla_backend=False,

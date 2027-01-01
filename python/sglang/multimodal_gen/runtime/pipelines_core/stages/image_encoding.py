@@ -18,7 +18,10 @@ import torch
 from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 
-from sglang.multimodal_gen.configs.pipeline_configs.base import TextConditioningOutput
+from sglang.multimodal_gen.configs.pipeline_configs.base import (
+    TextConditioningOutput,
+    uses_hidden_states_only,
+)
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.cache.conditioning import use_gpu_conditioning_hash
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
@@ -121,6 +124,22 @@ def _build_image_source_fingerprint(batch: Req, *, prefer_vae_image: bool = Fals
     return ("image", _freeze_image_source_value(image))
 
 
+def hidden_states_only_encoder_kwargs(text_encoder) -> dict[str, int]:
+    if not isinstance(text_encoder, torch.nn.Module):
+        return {}
+    try:
+        params = inspect.signature(text_encoder.forward).parameters
+    except (TypeError, ValueError):
+        return {}
+    param = params.get("logits_to_keep")
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return {"logits_to_keep": 1}
+    return {}
+
+
 class ImageEncodingStage(PipelineStage):
     """
     Stage for encoding image prompts into embeddings for diffusion models.
@@ -155,6 +174,7 @@ class ImageEncodingStage(PipelineStage):
         self.image_processor = image_processor
         self.image_encoder = image_encoder
         self.text_encoder = text_encoder
+        self._logits_kwargs = hidden_states_only_encoder_kwargs(text_encoder)
 
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
@@ -183,15 +203,17 @@ class ImageEncodingStage(PipelineStage):
             )
         return uses
 
-    def encoding_image_edit(self, outputs, image_inputs, pipeline_config):
-        """Encode image-edit text features via pipeline-configured postprocess hook."""
+    def _resolve_text_postprocessor(self, pipeline_config):
         postprocess_funcs = getattr(pipeline_config, "postprocess_text_funcs", ())
-        if not postprocess_funcs or not callable(postprocess_funcs[0]):
+        postprocess = postprocess_funcs[0] if postprocess_funcs else None
+        if not callable(postprocess):
             raise ValueError(
                 "Image-edit pipeline requires a callable postprocess_text_funcs[0]."
             )
 
-        return postprocess_funcs[0](outputs, image_inputs)
+        if uses_hidden_states_only(postprocess):
+            return postprocess, self._logits_kwargs
+        return postprocess, {}
 
     @staticmethod
     def _prepare_text_encoder_inputs(image_inputs) -> dict[str, Any]:
@@ -309,8 +331,9 @@ class ImageEncodingStage(PipelineStage):
                         )
                 batch.image_embeds.append(image_embeds)
             elif self.text_encoder:
-                # if a text encoder is provided, e.g. Qwen-Image-Edit
-                # 1. neg prompt embeds
+                postprocess, logits_kwargs = self._resolve_text_postprocessor(
+                    server_args.pipeline_config
+                )
                 if batch.do_classifier_free_guidance:
                     neg_image_processor_kwargs = (
                         server_args.pipeline_config.prepare_image_processor_kwargs(
@@ -353,18 +376,18 @@ class ImageEncodingStage(PipelineStage):
                         )
                     with set_forward_context(current_timestep=0, attn_metadata=None):
                         outputs = self.text_encoder(
-                            **self._prepare_text_encoder_inputs(image_inputs)
+                            **self._prepare_text_encoder_inputs(image_inputs),
+                            **logits_kwargs,
                         )
                         if batch.do_classifier_free_guidance:
                             neg_outputs = self.text_encoder(
-                                **self._prepare_text_encoder_inputs(neg_image_inputs)
+                                **self._prepare_text_encoder_inputs(neg_image_inputs),
+                                **logits_kwargs,
                             )
 
                 prompt_embeds, prompt_embeds_mask, prompt_seq_lens = (
                     self._split_text_conditioning_output(
-                        self.encoding_image_edit(
-                            outputs, image_inputs, server_args.pipeline_config
-                        )
+                        postprocess(outputs, image_inputs)
                     )
                 )
                 all_prompt_embeds.append(prompt_embeds)
@@ -377,11 +400,7 @@ class ImageEncodingStage(PipelineStage):
                 if batch.do_classifier_free_guidance:
                     neg_prompt_embeds, neg_prompt_embeds_mask, neg_prompt_seq_lens = (
                         self._split_text_conditioning_output(
-                            self.encoding_image_edit(
-                                neg_outputs,
-                                neg_image_inputs,
-                                server_args.pipeline_config,
-                            )
+                            postprocess(neg_outputs, neg_image_inputs)
                         )
                     )
                     all_neg_prompt_embeds.append(neg_prompt_embeds)
@@ -664,7 +683,7 @@ class LTX2ImageEncodingStage(PipelineStage):
             try:
                 if server_args.pipeline_config.vae_tiling:
                     self.vae.enable_tiling()
-            except Exception:
+            except AttributeError:
                 pass
             should_cast_vae = not vae_autocast_enabled
             if not vae_autocast_enabled:

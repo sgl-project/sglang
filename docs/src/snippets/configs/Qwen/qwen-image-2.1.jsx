@@ -52,7 +52,7 @@ const config = {
       options: [
         {
           id: "resident", label: "Resident",
-          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark", "a3", "xeon"].includes(s.hw) || (s.hw === "arc_b" && Number(s.gpus_per_node) >= 2),
+          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark", "a3", "xeon"].includes(s.hw) || (["rtx5090", "rtx4090", "arc_b"].includes(s.hw) && Number(s.gpus_per_node) >= 2),
           disabled: (s) => ["rtx5090", "rtx4090", "arc_b"].includes(s.hw) && Number(s.gpus_per_node) === 1,
           disableReason: "The full resident pipeline exceeds one consumer GPU's memory. Select CPU offload.",
           flags: (s) => ["a3", "xeon"].includes(s.hw) ? [] : ["--performance-mode speed"],
@@ -65,7 +65,7 @@ const config = {
             && ["text", "edit"].includes(s.mode) && Number(s.outputs) === 1 && (!s.batching || s.batching === "off")
             ? ["--performance-mode manual", "--component-residency text_encoder=layerwise-offload"]
             : ["--performance-mode manual", "--dit-layerwise-offload true", ...(s.hw === "rtx4090" ? ["--text-encoder-cpu-offload true"] : [])],
-          recommendedWhen: (s) => ["rtx5090", "rtx4090"].includes(s.hw),
+          recommendedWhen: (s) => ["rtx5090", "rtx4090"].includes(s.hw) && Number(s.gpus_per_node) === 1,
           soft: (s) => !["rtxpro6000", "rtx5090", "rtx4090"].includes(s.hw) || Number(s.gpus_per_node) !== 1,
           softReason: "This offload topology has not completed an HTTP verification run.",
           description: "RTX 4090 and RTX 5090 keep the DiT and VAE on the card, on their platform attention kernel, and stream encoder layers. That is faster than streaming the DiT: measured 1024px / 40 steps on one RTX 5090, 14.12s against 19.95s, on 17.0GB against 19.3GB steady. Other offload recipes stream DiT layers. Requires sufficient host RAM.",
@@ -343,11 +343,18 @@ const config = {
         { id: "arc_b-2-tp", hw: "arc_b", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa"], batchSizes: [1], verifiedWhen: (s) => (!s.batching || s.batching === "off"), default: true },
       ],
       // B200 x2 (b200-2-tp above), 1024x1024 40 steps: TP2 1.43 s vs Ulysses 2
-      // 1.59 s.
-      autoTopology: (s) => Number(s.gpus_per_node) === 2
-        && ((s.weights === "turbo" && s.hw === "h200") || s.hw === "b200" || s.hw === "arc_b")
-        ? { tp_size: 2, ulysses_degree: 1, ring_degree: 1 }
-        : { tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 },
+      // 1.59 s. Multi-GPU 24/32 GB consumer cards also shard weights with TP2
+      // so the ~38.4 GiB resident pipeline fits per GPU (~19.2 GiB/GPU).
+      autoTopology: (s) => {
+        const gpus = Number(s.gpus_per_node);
+        if (["rtx5090", "rtx4090"].includes(s.hw) && gpus >= 2) {
+          return { tp_size: 2, ulysses_degree: gpus / 2, ring_degree: 1 };
+        }
+        return gpus === 2
+          && ((s.weights === "turbo" && s.hw === "h200") || s.hw === "b200" || s.hw === "arc_b")
+          ? { tp_size: 2, ulysses_degree: 1, ring_degree: 1 }
+          : { tp_size: 1, ulysses_degree: gpus, ring_degree: 1 };
+      },
       validateTopology: (s, topology) => {
         const errors = [];
         const nodes = Number(s.nodes);
@@ -399,7 +406,7 @@ const config = {
       const flags = [s.weights === "turbo" ? '--model-path "{{TURBO_MODEL_PATH}}"' : '--model-path "{{MODEL_PATH}}"'];
       if (world > 1) flags.push(`--num-gpus ${world}`);
       if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
-      if (world > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
+      if (topology.ulysses_degree > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
       if (topology.ring_degree > 1) flags.push(`--ring-degree ${topology.ring_degree}`);
       if (s.hw === "a3") flags.push("--warmup-mode request");
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");

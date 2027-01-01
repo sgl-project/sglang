@@ -506,6 +506,8 @@ def fused_marlin_moe(
         and gemm1_alpha is None
         and clamp_limit is None
         and not no_combine
+        and not apply_router_weight_on_input
+        and paged_expert_info is None
         and routed_scaling_factor in (None, 1.0)
     ):
         from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120

@@ -16,6 +16,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     FunctionResponse,
     ResponsesRequest,
+    Tool,
     ToolCall,
     ToolChoice,
 )
@@ -266,6 +267,7 @@ class InklingChatEncodingAdapter:
         finish_reason: dict[str, Any] | None,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> tuple[str, str, list[ToolCallItem]]:
         parser = InklingOutputParser(
             separate_reasoning=separate_reasoning,
@@ -287,6 +289,7 @@ class InklingChatEncodingAdapter:
         require_reasoning: bool,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> InklingResponsesStream:
         return InklingResponsesStream(
             separate_reasoning=separate_reasoning,
