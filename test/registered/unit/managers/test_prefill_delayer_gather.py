@@ -56,11 +56,12 @@ class TestPrefillDelayerGather(CustomTestCase):
                     max_prefill_bs=4,
                     waiting_queue_len=5,
                     queue_timeout_expired=True,
+                    local_force_extend=True,
                 )
                 parallel = get_parallel()
                 dp_groups = parallel.num_dp_ranks if parallel.attn_dp_enabled else 1
                 ranks_per_dp_group = parallel.tp_size // dp_groups
-                local = torch.tensor([1, 0, 3, 4, 5, 1])
+                local = torch.tensor([1, 0, 3, 4, 5, 1, 1])
                 expected = torch.stack(
                     [local + 100 * g * ranks_per_dp_group for g in range(dp_groups)]
                 )
