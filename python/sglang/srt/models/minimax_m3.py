@@ -114,10 +114,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
 )
 from sglang.srt.models.minimax_common.minimax_weight_loader import (
     mxfp8_linear_scale_alias,
@@ -405,11 +406,20 @@ class MiniMaxM3MLP(nn.Module):
         return x
 
 
-_SHARED_OVERLAP_RESERVED_SMS = 16
+def _get_minimax_m3_moe_cls():
+    if _is_gfx95_supported:
+        return _hip.moe_cls()
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.minimax_m3 import SailMiniMaxM3MoE
+
+        return SailMiniMaxM3MoE
+    return MiniMaxM3MoE
 
 
 class MiniMaxM3MoE(nn.Module):
     """MiniMax MoE implementation using DeepEP for Expert Parallel support."""
+
+    _shared_overlap_reserved_sms = 16
 
     def __init__(
         self,
@@ -497,6 +507,14 @@ class MiniMaxM3MoE(nn.Module):
             self.shared_experts = None
 
         self.bf16_router_gemm = envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
+        # MegaMoE routes and stages its inputs in one launch wherever the layer
+        # allows it, else runs the top-k kernel, its padding mask and the
+        # pre-dispatch. None: allowed, pending the expert format, which is known
+        # once the weights are processed (the first MegaMoE forward resolves it).
+        # _route_and_stage_mega_moe checks the per-batch inputs.
+        self.mega_moe_fused_routing = (
+            None if self._mega_moe_fused_routing_supported() else False
+        )
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.num_local_experts,
@@ -571,8 +589,10 @@ class MiniMaxM3MoE(nn.Module):
         residual: Optional[torch.Tensor] = None,
         next_norm: Optional[nn.Module] = None,
         next_attn_mxfp8_layout: Optional[str] = None,
+        mask_routes=None,
     ):
         from sglang.srt.layers.moe.mega_moe import (
+            _mega_moe_mma_type,
             is_mega_moe_experts_ready,
             run_mega_routed_experts,
         )
@@ -599,11 +619,26 @@ class MiniMaxM3MoE(nn.Module):
                 shared = self._forward_shared_experts(hidden_states)
         else:
             shared = self._forward_shared_experts(hidden_states) if num_tokens else None
+        trtllm_decode = (
+            self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode()
+        )
         topk_ids = topk_weights = None
+        staged_buf = None
         if num_tokens:
+            router_logits = self._compute_router_logits(hidden_states)
+            fused_routing = self.mega_moe_fused_routing
+            if fused_routing is None:
+                fused_routing = self.mega_moe_fused_routing = (
+                    _mega_moe_mma_type(self.experts) == "nvfp4xnvfp4"
+                )
+            if fused_routing and not trtllm_decode:
+                staged_buf = self._route_and_stage_mega_moe(
+                    hidden_states, router_logits, forward_batch
+                )
+        if num_tokens and staged_buf is None:
             output = self.topk(
                 hidden_states,
-                self._compute_router_logits(hidden_states),
+                router_logits,
                 num_token_non_padded=forward_batch.num_token_non_padded,
                 expert_location_dispatch_info=(
                     ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
@@ -612,7 +647,9 @@ class MiniMaxM3MoE(nn.Module):
                 ),
             )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
-        if self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode():
+            if mask_routes is not None:
+                topk_ids, topk_weights = mask_routes(topk_ids, topk_weights)
+        if trtllm_decode:
             if not num_tokens:
                 return hidden_states, None
             output = self._forward_trtllm_decode(hidden_states, topk_ids, topk_weights)
@@ -649,9 +686,11 @@ class MiniMaxM3MoE(nn.Module):
             activation=self.experts._minimax_activation,
             activation_clamp=self.config.swiglu_limit,
             min_reserved_num_sms=(
-                _SHARED_OVERLAP_RESERVED_SMS if reserve_shared_sms else 0
+                self._shared_overlap_reserved_sms if reserve_shared_sms else 0
             ),
             combine_epilogue=combine_epilogue,
+            buf=staged_buf,
+            inputs_staged=staged_buf is not None,
         )
         if combine_epilogue is not None:
             if y_sf is not None:
@@ -733,6 +772,109 @@ class MiniMaxM3MoE(nn.Module):
         if forked:
             torch.cuda.current_stream().wait_stream(self.alt_stream)
         return output + shared if shared is not None else output
+
+    _fused_routing_logged = False
+
+    def _mega_moe_fused_routing_supported(self) -> bool:
+        """Whether this layer can route and stage its MegaMoE inputs in one
+        launch, from what is fixed once it is built: SM10x (where the nvfp4
+        MegaMoE kernels run), a sigmoid + bias top-k the routing warp covers, and
+        no EPLB, expert dispatch, routed-experts capture or routing simulation."""
+        from sglang.srt.layers.moe.topk import routing_simulation_enabled
+
+        config = self.topk.topk_config
+        exec_config = get_exec()
+        return not (
+            not get_moe_a2a_backend().is_megamoe()
+            or not get_platform().is_sm100
+            or self.e_score_correction_bias is None
+            or config.scoring_func != "sigmoid"
+            or not config.renormalize
+            or config.use_grouped_topk
+            or config.num_shared_topk_slots
+            or config.custom_routing_function is not None
+            or config.torch_native
+            or getattr(self.topk, "enable_waterfill", False)
+            or exec_config.moe.enable_eplb
+            or (
+                exec_config.moe.ep_dispatch_algorithm is not None
+                and not self.topk.is_draft
+            )
+            or (
+                config.allow_routed_experts_capture
+                and exec_config.features.enable_return_routed_experts
+            )
+            or routing_simulation_enabled()
+        )
+
+    def _route_and_stage_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ):
+        """Select the top-k and stage the nvfp4 MegaMoE inputs in one launch,
+        with the bytes of the top-k kernel, its padding mask and the
+        pre-dispatch. Returns the staged symmetric buffer, or None, with nothing
+        launched, where the batch's inputs are not covered.
+
+        Only called when self.mega_moe_fused_routing holds. A forced fused-op
+        backend (SGLANG_FORCE_FUSED_OP_BACKEND, e.g. torch for a numerical
+        bisect) keeps self.topk: TopK only marks itself torch-native once its
+        forward_native has run, so the load-time check cannot see it."""
+        from sglang.kernels.fused_op import get_fused_op_backend
+        from sglang.kernels.ops.moe import megamoe_route_stage
+        from sglang.srt.layers.moe.mega_moe import mega_moe_symm_buffer
+        from sglang.srt.layers.moe.topk import resolve_routing_inputs
+
+        if get_fused_op_backend() is not None:
+            return None
+        config = self.topk.topk_config
+        num_token_non_padded, dispatch_info = resolve_routing_inputs(
+            layer_id=self.layer_id,
+            is_draft=self.topk.is_draft,
+            num_token_non_padded=forward_batch.num_token_non_padded,
+        )
+        bias = self.e_score_correction_bias.data
+        if dispatch_info is not None or not megamoe_route_stage.covered(
+            router_logits, bias, hidden_states, config.top_k
+        ):
+            return None
+        buf = mega_moe_symm_buffer(
+            self.experts,
+            hidden_size=self.config.hidden_size,
+            intermediate_size=self.config.intermediate_size,
+            top_k=self.config.num_experts_per_tok,
+            activation=self.experts._minimax_activation,
+            mma_type="nvfp4xnvfp4",
+        )
+        megamoe_route_stage.route_and_stage_nvfp4(
+            router_logits,
+            bias,
+            hidden_states,
+            buf,
+            config.top_k,
+            renormalize=config.renormalize,
+            routed_scaling_factor=(
+                1.0
+                if config.routed_scaling_factor is None
+                else config.routed_scaling_factor
+            ),
+            apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
+            num_token_non_padded=num_token_non_padded,
+        )
+        get_global_expert_distribution_recorder().on_select_experts(
+            topk_ids=buf.topk_idx[: hidden_states.shape[0]]
+        )
+        if not MiniMaxM3MoE._fused_routing_logged:
+            MiniMaxM3MoE._fused_routing_logged = True
+            logger.info(
+                "MiniMax-M3 MegaMoE routes and stages its inputs in one launch "
+                "(first: layer %s, %d rows)",
+                self.layer_id,
+                hidden_states.shape[0],
+            )
+        return buf
 
     def _forward_trtllm_decode(
         self,
@@ -1173,7 +1315,6 @@ class MiniMaxM3Attention(nn.Module):
             self.is_sparse_attention_layer
             and self.disable_index_value
             and _has_aiter_fused_qknorm
-            and envs.SGLANG_M3_USE_AITER_FUSED_QKNORM.get()
             and self.qk_norm_type == "per_head"
             and self.use_gemma_norm
             and self.head_dim == 128
@@ -1854,6 +1995,8 @@ class MiniMaxM3Attention(nn.Module):
 
 def _uses_push_plane_fusion() -> bool:
     """Fuse each TP boundary into one push-plane kernel (cluster launch: SM90+)."""
+    from sglang.srt.layers.communication.ar_fusion import fused_push_plane_allowed
+
     parallel = get_parallel()
     return bool(
         _is_cuda
@@ -1864,6 +2007,7 @@ def _uses_push_plane_fusion() -> bool:
         and not is_dp_attention_enabled()
         and not is_dense_ffn_fully_dp()
         and get_moe_a2a_backend().is_none()
+        and fused_push_plane_allowed()
     )
 
 
@@ -1915,7 +2059,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.is_layer_sparse = self._is_layer_sparse(config, layer_id)
 
         if self.is_layer_sparse:
-            self.mlp = (_hip.moe_cls() if _is_gfx95_supported else MiniMaxM3MoE)(
+            self.mlp = _get_minimax_m3_moe_cls()(
                 config=config,
                 layer_id=layer_id,
                 quant_config=quant_config,
@@ -2289,6 +2433,38 @@ class MiniMaxM3Model(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+def minimax_m3_stacked_params_mapping(text_config) -> list:
+    # Leading dots keep projection names distinct from sparse index projections.
+    mapping = list(LLAMA_STACKED_MAPPING.mappings)
+    if getattr(text_config, "sparse_attention_config", None) is not None:
+        mapping += [
+            (".index_qkv_proj", ".index_q_proj", "q"),
+            (".index_qkv_proj", ".index_k_proj", "k"),
+            (".index_qkv_proj", ".index_v_proj", "v"),
+        ]
+    return mapping
+
+
+def minimax_m3_expert_quantization_disable_reason(text_config, quant_config):
+    if not getattr(text_config, "n_shared_experts", None):
+        return "No shared experts are defined in the config."
+    if quant_config is not None and quant_config.get_name() in (
+        "modelopt_mixed",
+        "minimax_m3_nvfp4",
+    ):
+        return (
+            "Shared and routed experts may use different quantization formats "
+            "in mixed-precision checkpoints."
+        )
+    if quant_config is not None and not quant_config.can_fuse_shared_expert():
+        return (
+            "Quantization keeps shared experts at a higher precision than the "
+            "routed experts, so they cannot be fused into the quantized "
+            "routed-expert path."
+        )
+    return None
+
+
 class MiniMaxM3SparseForCausalLM(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
@@ -2342,22 +2518,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
-        if not getattr(hf_config, "n_shared_experts", None):
-            return "No shared experts are defined in the config."
-        if quant_config is not None and quant_config.get_name() in (
-            "modelopt_mixed",
-            "minimax_m3_nvfp4",
-        ):
-            return (
-                "Shared and routed experts may use different quantization formats "
-                "in mixed-precision checkpoints."
-            )
-        if quant_config is not None and not quant_config.can_fuse_shared_expert():
-            return (
-                "Quantization keeps shared experts at a higher precision than the "
-                "routed experts, so they cannot be fused into the quantized "
-                "routed-expert path."
-            )
+        reason = minimax_m3_expert_quantization_disable_reason(hf_config, quant_config)
+        if reason is not None:
+            return reason
         if not (_is_cuda or _is_hip):
             return "Shared experts fusion currently requires CUDA or ROCm devices."
         if _is_cuda and (_device_sm is not None) and (_device_sm < 80):
@@ -2446,23 +2609,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         """Load model weights with proper mapping for MiniMax architecture."""
 
-        stacked_params_mapping = [
-            # Leading "." on ".qkv_proj" prevents it from falsely matching the sparse
-            # index_q/k/v_proj weights (remapped separately below).
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
-
-        # Value-disabled layers have no ".index_v_proj" weight, so that entry never matches.
-        if getattr(self.config, "sparse_attention_config", None) is not None:
-            stacked_params_mapping += [
-                (".index_qkv_proj", ".index_q_proj", "q"),
-                (".index_qkv_proj", ".index_k_proj", "k"),
-                (".index_qkv_proj", ".index_v_proj", "v"),
-            ]
+        stacked_params_mapping = minimax_m3_stacked_params_mapping(self.config)
 
         expert_params_mapping = FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="w1",
@@ -2540,6 +2687,8 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                     is_expert_weight = True
 
                     name = name.replace(weight_name, param_name)
+                    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                        name = resolve_expert_param_name(name, params_dict) or name
                     if name not in params_dict:
                         continue
 

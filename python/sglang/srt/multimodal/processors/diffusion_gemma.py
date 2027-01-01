@@ -30,6 +30,7 @@ class DiffusionGemmaSGLangProcessor(SGLangBaseProcessor):
     """DiffusionGemma image processor."""
 
     models = [DiffusionGemmaForBlockDiffusion]
+    video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)

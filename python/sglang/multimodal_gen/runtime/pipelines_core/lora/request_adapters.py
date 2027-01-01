@@ -98,7 +98,7 @@ class RequestLoRARegistry:
         if len(victims) < excess:
             raise ValueError(
                 f"Cannot load LoRA adapter(s) {[n for n in needed if n not in loaded]}: "
-                f"{len(loaded)} adapter(s) are loaded (--max-loaded-loras="
+                f"{len(loaded)} adapter(s) are loaded (--max-device-loras="
                 f"{self.capacity}) and only {len(victims)} can be evicted"
             )
         return victims

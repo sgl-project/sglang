@@ -8,15 +8,12 @@ Run with ``python <this file>``; it relaunches under torchrun on 4 GPUs.
 
 from __future__ import annotations
 
-import atexit
-import logging
 import os
 
 import pytest
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.kernels.ops.communication.all_reduce import Communicator, PushPlane
@@ -26,8 +23,8 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(est_time=120, stage="extra-b", runner_config="4-gpu-b200")
@@ -42,15 +39,7 @@ TWO_SHOT_MIN_ROWS = 44
 @cache_once
 def _init():
     local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)), local_rank=local_rank, backend="nccl"
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
+    coord = init_world_group_once(non_default_stream=False)
     comm = CustomAllReduceV2(
         coord.cpu_group,
         torch.device(f"cuda:{local_rank}"),
@@ -107,9 +96,11 @@ def _rand(*shape, scale=1.0, same=False):
 
 
 def _routing(rows, top_k, dtype):
-    idx = torch.randperm(rows * top_k, device="cuda").int()
+    coord, _ = _init()
+    g = torch.Generator(device="cuda").manual_seed(rows * top_k + coord.rank)
+    idx = torch.randperm(rows * top_k, device="cuda", generator=g).int()
     idx[::5] = -1  # dropped slots contribute nothing, whatever their weight holds
-    weights = torch.rand(rows, top_k, device="cuda").to(dtype)
+    weights = torch.rand(rows, top_k, device="cuda", generator=g).to(dtype)
     weights.view(-1)[idx == -1] = float("nan")
     return idx, weights
 

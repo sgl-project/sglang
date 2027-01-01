@@ -13,7 +13,7 @@ import math
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
     VideoSparseAttentionH3Impl,
     VideoSparseAttentionH3MetadataBuilder,
     _compute_topk,
@@ -209,7 +209,7 @@ def test_regions_match_masked_dense_oracle(tile_size: int) -> None:
     assert torch.all(out[used:] == 0)
 
     # The deferred (Ulysses) gate fold sees the same per-block compression.
-    from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
         vsa_h3_fold_gate,
     )
 

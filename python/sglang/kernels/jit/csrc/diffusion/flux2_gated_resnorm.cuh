@@ -1,8 +1,8 @@
 // Bit-exact gated residual + LayerNorm + adaLN modulation.
 //
-// The D=2048 and D=6144 kernels reproduce both the eager bf16 residual update and
-// PyTorch's 128-thread vectorized LayerNorm Welford tree. Unsupported shapes
-// stay on the existing unfused model path.
+// The D=2048, D=4096, and D=6144 kernels reproduce both the eager bf16 residual
+// update and PyTorch's 128-thread vectorized LayerNorm Welford tree.
+// Unsupported shapes stay on the existing unfused model path.
 
 #pragma once
 
@@ -32,6 +32,9 @@ struct Params {
   const void* gate;
   const void* scale;
   const void* shift;
+  int64_t gate_row_stride;
+  int64_t scale_row_stride;
+  uint32_t tokens_per_batch;
   float eps;
 };
 
@@ -62,12 +65,11 @@ SGL_DEVICE float div_rn(float numerator, float denominator) {
   return out;
 }
 
-SGL_DEVICE WelfordState welford_push(WelfordState state, float value) {
+SGL_DEVICE WelfordState welford_push(WelfordState state, float value, float inv_count) {
   const float delta = __fsub_rn(value, state.mean);
-  const float count = __fadd_rn(state.count, 1.0f);
-  const float mean = __fmaf_rn(delta, reciprocal_nr(count), state.mean);
+  const float mean = __fmaf_rn(delta, inv_count, state.mean);
   const float centered = __fsub_rn(value, mean);
-  return WelfordState{mean, __fmaf_rn(delta, centered, state.m2), count};
+  return WelfordState{mean, __fmaf_rn(delta, centered, state.m2), state.count};
 }
 
 SGL_DEVICE WelfordState welford_combine(WelfordState lower, WelfordState upper) {
@@ -103,19 +105,28 @@ SGL_DEVICE WelfordState warp_welford(WelfordState state, int lane) {
   return state;
 }
 
-template <int kHidden>
+template <int kHidden, bool kHasShift = true, bool kWriteResidual = true>
 __global__ void kernel(const Params __grid_constant__ params) {
-  static_assert(kHidden == 2048 || kHidden == 6144);
+  static_assert(kHidden == 2048 || kHidden == 4096 || kHidden == 6144);
   constexpr int kIterations = kHidden / (kThreads * kVecElems);
+  constexpr bool kCacheResidualInRegs = !kWriteResidual;
   using namespace device;
   using Vec = AlignedVector<bf16_t, kVecElems>;
 
   const int tid = threadIdx.x;
   const int lane = tid & int(kWarpThreads - 1);
   const int warp = tid >> 5;
-  const int64_t row_offset = int64_t(blockIdx.x) * kHidden;
+  const int64_t batch_idx = int64_t(blockIdx.y);
+  const int64_t row_idx =
+      kHasShift ? int64_t(blockIdx.x) : (batch_idx * int64_t(params.tokens_per_batch) + int64_t(blockIdx.x));
+  const int64_t row_offset = row_idx * kHidden;
+  const bf16_t* gate_row =
+      static_cast<const bf16_t*>(params.gate) + (kHasShift ? int64_t(0) : batch_idx * params.gate_row_stride);
+  const bf16_t* scale_row =
+      static_cast<const bf16_t*>(params.scale) + (kHasShift ? int64_t(0) : batch_idx * params.scale_row_stride);
 
   WelfordState state{0.0f, 0.0f, 0.0f};
+  Vec residual_cache[kCacheResidualInRegs ? kIterations : 1];
 
 #pragma unroll
   for (int iteration = 0; iteration < kIterations; ++iteration) {
@@ -127,7 +138,7 @@ __global__ void kernel(const Params __grid_constant__ params) {
     Vec residual_out;
     update.load(static_cast<const bf16_t*>(params.update) + offset);
     residual.load(static_cast<const bf16_t*>(params.residual) + offset);
-    gate.load(static_cast<const bf16_t*>(params.gate) + gate_offset);
+    gate.load(gate_row + gate_offset);
 #pragma unroll
     for (int element = 0; element < kVecElems; ++element) {
       // Match residual_gate_add: bf16-round the product before the add.
@@ -136,11 +147,17 @@ __global__ void kernel(const Params __grid_constant__ params) {
       const bf16_t updated =
           static_cast<bf16_t>(__fadd_rn(static_cast<float>(residual[element]), static_cast<float>(product)));
       residual_out[element] = updated;
-      state = welford_push(state, static_cast<float>(updated));
+      state = welford_push(state, static_cast<float>(updated), 1.0f / float(iteration * kVecElems + element + 1));
     }
-    residual_out.store(static_cast<bf16_t*>(params.residual_out) + offset);
+    if constexpr (kCacheResidualInRegs) {
+      residual_cache[iteration] = residual_out;
+    }
+    if constexpr (kWriteResidual) {
+      residual_out.store(static_cast<bf16_t*>(params.residual_out) + offset);
+    }
   }
 
+  state.count = float(kIterations * kVecElems);
   // Match aten LayerNorm's four-warp tree: (0,2), (1,3), then (0,1).
   state = warp_welford(state, lane);
   __shared__ WelfordState warp_states[kWarps];
@@ -167,19 +184,30 @@ __global__ void kernel(const Params __grid_constant__ params) {
     Vec shift;
     Vec residual_out;
     Vec output;
-    scale.load(static_cast<const bf16_t*>(params.scale) + modulation_offset);
-    shift.load(static_cast<const bf16_t*>(params.shift) + modulation_offset);
-    residual_out.load(static_cast<const bf16_t*>(params.residual_out) + offset);
+    scale.load(scale_row + modulation_offset);
+    if constexpr (kHasShift) {
+      shift.load(static_cast<const bf16_t*>(params.shift) + modulation_offset);
+    }
+    if constexpr (kCacheResidualInRegs) {
+      residual_out = residual_cache[iteration];
+    } else {
+      residual_out.load(static_cast<const bf16_t*>(params.residual_out) + offset);
+    }
 #pragma unroll
     for (int element = 0; element < kVecElems; ++element) {
       // Match aten's bf16 LayerNorm output, then eager adaLN's bf16 rounding
-      // after 1+scale, multiply, and shift addition.
+      // after 1+scale, multiply, and optional shift addition.
       const bf16_t normalized = static_cast<bf16_t>(
           __fmul_rn(__fsub_rn(static_cast<float>(residual_out[element]), shared_mean), shared_rstd));
       const bf16_t one_plus_scale = static_cast<bf16_t>(__fadd_rn(1.0f, static_cast<float>(scale[element])));
       const bf16_t scaled =
           static_cast<bf16_t>(__fmul_rn(static_cast<float>(normalized), static_cast<float>(one_plus_scale)));
-      output[element] = static_cast<bf16_t>(__fadd_rn(static_cast<float>(scaled), static_cast<float>(shift[element])));
+      if constexpr (kHasShift) {
+        output[element] =
+            static_cast<bf16_t>(__fadd_rn(static_cast<float>(scaled), static_cast<float>(shift[element])));
+      } else {
+        output[element] = scaled;
+      }
     }
     output.store(static_cast<bf16_t*>(params.output) + offset);
   }
@@ -245,10 +273,137 @@ struct Kernel {
         .gate = gate.data_ptr(),
         .scale = scale.data_ptr(),
         .shift = shift.data_ptr(),
+        .gate_row_stride = 0,
+        .scale_row_stride = 0,
+        .tokens_per_batch = static_cast<uint32_t>(rows.unwrap()),
         .eps = static_cast<float>(eps),
     };
-    LaunchKernel(static_cast<uint32_t>(rows.unwrap()), kThreads, device.unwrap())(kernel<kHidden>, params);
+    LaunchKernel(static_cast<uint32_t>(rows.unwrap()), kThreads, device.unwrap())(kernel<kHidden, true, true>, params);
     return true;
+  }
+};
+
+template <int kHidden>
+struct ScaleOnlyKernel {
+  template <bool kWriteResidual>
+  static void run_impl(
+      tvm::ffi::TensorView output,
+      void* residual_out_ptr,
+      tvm::ffi::TensorView residual,
+      tvm::ffi::TensorView update,
+      tvm::ffi::TensorView gate,
+      tvm::ffi::TensorView scale,
+      double eps,
+      int64_t batch_size,
+      int64_t token_count,
+      DLDevice dev) {
+    using namespace host;
+    RuntimeCheck(batch_size > 0 && batch_size <= 65535, "batch out of range");
+    RuntimeCheck(token_count > 0 && token_count <= int64_t(UINT32_MAX), "tokens out of range");
+    const auto params = Params{
+        .output = output.data_ptr(),
+        .residual_out = residual_out_ptr,
+        .update = update.data_ptr(),
+        .residual = residual.data_ptr(),
+        .gate = gate.data_ptr(),
+        .scale = scale.data_ptr(),
+        .shift = nullptr,
+        .gate_row_stride = batch_size > 1 ? gate.stride(0) : 0,
+        .scale_row_stride = batch_size > 1 ? scale.stride(0) : 0,
+        .tokens_per_batch = static_cast<uint32_t>(token_count),
+        .eps = static_cast<float>(eps),
+    };
+    LaunchKernel(dim3(static_cast<uint32_t>(token_count), static_cast<uint32_t>(batch_size)), kThreads, dev)(
+        kernel<kHidden, false, kWriteResidual>, params);
+  }
+
+  static void run_with_residual(
+      tvm::ffi::TensorView output,
+      tvm::ffi::TensorView residual_out,
+      tvm::ffi::TensorView residual,
+      tvm::ffi::TensorView update,
+      tvm::ffi::TensorView gate,
+      tvm::ffi::TensorView scale,
+      double eps) {
+    using namespace host;
+    auto batch = SymbolicSize{"batch"};
+    auto tokens = SymbolicSize{"tokens"};
+    auto gate_stride = SymbolicSize{"gate_stride"};
+    auto scale_stride = SymbolicSize{"scale_stride"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({batch, tokens, kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(8)
+        .verify(output)
+        .verify(residual_out)
+        .verify(residual)
+        .verify(update);
+    TensorMatcher({batch, 1, kHidden})
+        .with_strides({gate_stride, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(8)
+        .verify(gate);
+    TensorMatcher({batch, 1, kHidden})
+        .with_strides({scale_stride, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(8)
+        .verify(scale);
+
+    run_impl<true>(
+        output,
+        residual_out.data_ptr(),
+        residual,
+        update,
+        gate,
+        scale,
+        eps,
+        batch.unwrap(),
+        tokens.unwrap(),
+        device.unwrap());
+  }
+
+  static void run_output_only(
+      tvm::ffi::TensorView output,
+      tvm::ffi::TensorView residual,
+      tvm::ffi::TensorView update,
+      tvm::ffi::TensorView gate,
+      tvm::ffi::TensorView scale,
+      double eps) {
+    using namespace host;
+    auto batch = SymbolicSize{"batch"};
+    auto tokens = SymbolicSize{"tokens"};
+    auto gate_stride = SymbolicSize{"gate_stride"};
+    auto scale_stride = SymbolicSize{"scale_stride"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({batch, tokens, kHidden})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(8)
+        .verify(output)
+        .verify(residual)
+        .verify(update);
+    TensorMatcher({batch, 1, kHidden})
+        .with_strides({gate_stride, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(8)
+        .verify(gate);
+    TensorMatcher({batch, 1, kHidden})
+        .with_strides({scale_stride, -1, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(8)
+        .verify(scale);
+
+    run_impl<false>(
+        output, nullptr, residual, update, gate, scale, eps, batch.unwrap(), tokens.unwrap(), device.unwrap());
   }
 };
 
