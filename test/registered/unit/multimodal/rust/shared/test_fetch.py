@@ -48,6 +48,21 @@ class TestRustMediaSourceLoading(CustomTestCase):
                 with self.subTest(source=source[:7]):
                     self.assertEqual(bytes(FETCH(source)), get_image_bytes(source))
 
+    def test_allowed_domains_disable_local_sources(self):
+        self.addCleanup(configure_media_url_security, *media_url_security_config())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "local image.png"
+            path.write_bytes(self.DATA)
+            configure_media_url_security(allowed_media_domains=["example.com"])
+            for loader in (FETCH, get_image_bytes):
+                for source in (str(path), path.as_uri()):
+                    with self.subTest(loader=loader, source=source[:7]):
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            "Local media access is disabled when allowed_media_domains is configured",
+                        ):
+                            loader(source)
+
     def test_http_source(self):
         data = self.DATA
 

@@ -131,6 +131,14 @@ fn fetch_local_with_policy(
     if !policy.allow_local {
         return Err("Local media files are not allowed".into());
     }
+    // Python's `_open_local_media_file`: an allowed-domain list limits media to
+    // those hosts, so local files and `file://` URLs are disabled with it (a
+    // path allowlist is Python-frontend-only and the Rust server refuses it).
+    if !policy.domains.is_empty() {
+        return Err(
+            "Local media access is disabled when allowed_media_domains is configured".into(),
+        );
+    }
     let path = if src.starts_with("file://") {
         Url::parse(src)
             .ok()
@@ -423,6 +431,45 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    /// Python `_open_local_media_file`: configuring `allowed_media_domains`
+    /// disables local media, both a path and a `file://` URL; without a domain
+    /// allowlist the same sources resolve. A path allowlist can opt back in in
+    /// Python, but is Python-frontend-only and refused by the Rust server.
+    #[test]
+    fn allowed_domains_disable_local_media() {
+        let path = std::env::temp_dir().join(format!("sglang-domain-local-{}", std::process::id()));
+        std::fs::write(&path, b"image").unwrap();
+        let budget = ByteBudget::new(1024);
+        let domain_policy = MediaPolicy {
+            domains: vec!["example.com".into()],
+            allow_local: true,
+            ..Default::default()
+        };
+        let local_policy = MediaPolicy {
+            allow_local: true,
+            ..Default::default()
+        };
+        for source in [
+            path.display().to_string(),
+            format!("file://{}", path.display()),
+        ] {
+            let err = fetch_with_policy(&source, &budget, &domain_policy)
+                .err()
+                .unwrap();
+            assert!(
+                err.contains(
+                    "Local media access is disabled when allowed_media_domains is configured"
+                ),
+                "{source}: {err}"
+            );
+            assert_eq!(
+                fetch_with_policy(&source, &budget, &local_policy).unwrap(),
+                b"image"
+            );
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     /// The convenience API keeps its 64 MiB budget, while a server request may

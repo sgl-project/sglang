@@ -265,8 +265,11 @@ mod tests {
     use super::*;
 
     fn fixture_policy() -> MediaPolicy {
+        // Loopback HTTP servers and local temp files; the domain allowlist and
+        // its local-media rule are covered by sglang-mm's fetch tests.
         MediaPolicy {
-            domains: vec!["127.0.0.1".into()],
+            allow_private: true,
+            allow_local: true,
             ..Default::default()
         }
     }

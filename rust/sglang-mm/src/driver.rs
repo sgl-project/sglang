@@ -232,7 +232,8 @@ mod tests {
             ],
         };
         let policy = fetch::MediaPolicy {
-            domains: vec!["127.0.0.1".into()],
+            allow_private: true,
+            allow_local: true,
             ..Default::default()
         };
         let out = process_with_policy(family.as_ref(), input, &policy).unwrap();
