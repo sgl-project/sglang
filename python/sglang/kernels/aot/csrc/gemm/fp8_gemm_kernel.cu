@@ -256,14 +256,19 @@ void launch_sm89_fp8_scaled_mm(
   Gemm gemm_op;
 
   size_t workspace_size = gemm_op.get_workspace_size(args);
-  auto const workspace_options = torch::TensorOptions().dtype(torch::kUInt8).device(a.device());
-  auto workspace = torch::empty(workspace_size, workspace_options);
+  std::optional<torch::Tensor> workspace;
+  void* workspace_ptr = nullptr;
+  if (workspace_size > 0) {
+    auto const workspace_options = torch::TensorOptions().dtype(torch::kUInt8).device(a.device());
+    workspace.emplace(torch::empty(workspace_size, workspace_options));
+    workspace_ptr = workspace->data_ptr();
+  }
   auto stream = at::cuda::getCurrentCUDAStream(a.get_device());
 
   auto can_implement = gemm_op.can_implement(args);
   TORCH_CHECK(can_implement == cutlass::Status::kSuccess)
 
-  auto status = gemm_op(args, workspace.data_ptr(), stream);
+  auto status = gemm_op(args, workspace_ptr, stream);
   TORCH_CHECK(status == cutlass::Status::kSuccess)
 }
 
@@ -309,131 +314,76 @@ void sm89_fp8_dispatch_shape(
     const torch::Tensor& scales_a,
     const torch::Tensor& scales_b,
     const c10::optional<torch::Tensor>& bias) {
-  uint32_t const m = a.size(0);
-  uint32_t const n = out.size(1);
+  uint64_t const m = static_cast<uint64_t>(a.size(0));
+  uint64_t const n = static_cast<uint64_t>(out.size(1));
 
-  if (m == 1) {
-    if (n <= 8192) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<16, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          7>(out, a, b, scales_a, scales_b, bias);
-    } else {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<32, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          5>(out, a, b, scales_a, scales_b, bias);
-    }
-  } else if (m <= 16) {
-    // M in (1, 16]
-    if (n <= 8192) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<16, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          4>(out, a, b, scales_a, scales_b, bias);
-    } else if (n <= 16384) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<32, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          5>(out, a, b, scales_a, scales_b, bias);
-    } else {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<16, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          7>(out, a, b, scales_a, scales_b, bias);
-    }
-  } else if (m <= 64) {
-    // M in (16, 64]
-    if (n <= 16384) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<32, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          7>(out, a, b, scales_a, scales_b, bias);
-    } else {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<16, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          7>(out, a, b, scales_a, scales_b, bias);
-    }
-  } else if (m <= 128) {
-    // M in (64, 128]
-    if (n <= 8192) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<64, 64, 128>,
-          cutlass::gemm::GemmShape<32, 64, 64>,
-          4>(out, a, b, scales_a, scales_b, bias);
-    } else if (n <= 16384) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<64, 64, 128>,
-          cutlass::gemm::GemmShape<32, 64, 64>,
-          5>(out, a, b, scales_a, scales_b, bias);
-    } else {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<32, 64, 128>,
-          cutlass::gemm::GemmShape<16, 64, 64>,
-          5>(out, a, b, scales_a, scales_b, bias);
-    }
-  } else if (m <= 256) {
-    // M in (128, 256]
-    if (n <= 8192) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<128, 64, 64>,
-          cutlass::gemm::GemmShape<64, 32, 64>,
-          5>(out, a, b, scales_a, scales_b, bias);
-    } else if (n <= 16384) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<64, 128, 64>,
-          cutlass::gemm::GemmShape<64, 32, 64>,
-          7>(out, a, b, scales_a, scales_b, bias);
-    } else {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<128, 64, 128>,
-          cutlass::gemm::GemmShape<64, 32, 128>,
-          4>(out, a, b, scales_a, scales_b, bias);
-    }
-  } else if (m <= 512) {
-    // M in (256, 512)
-    if (n <= 16384) {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<128, 128, 64>,
-          cutlass::gemm::GemmShape<64, 32, 64>,
-          2>(out, a, b, scales_a, scales_b, bias);
-    } else {
-      return sm89_fp8_dispatch_bias<
-          OutType,
-          cutlass::gemm::GemmShape<128, 128, 64>,
-          cutlass::gemm::GemmShape<64, 32, 64>,
-          4>(out, a, b, scales_a, scales_b, bias);
-    }
-  } else {
-    // M in (512, inf)
-    if (n <= 8192) {
+  if (m <= 16) {
+    return sm89_fp8_dispatch_bias<
+        OutType,
+        cutlass::gemm::GemmShape<16, 64, 128>,
+        cutlass::gemm::GemmShape<16, 64, 64>,
+        7>(out, a, b, scales_a, scales_b, bias);
+  }
+  if (m <= 64) {
+    return sm89_fp8_dispatch_bias<
+        OutType,
+        cutlass::gemm::GemmShape<32, 64, 128>,
+        cutlass::gemm::GemmShape<16, 64, 64>,
+        5>(out, a, b, scales_a, scales_b, bias);
+  }
+
+  // Pick the tile minimizing (ceil(grid / sm_count) * wave_cost); weights are
+  // measured full-wave latencies in us at K=4096 on RTX 4090 (128 SMs).
+  // Ties prefer the larger tile for better operand reuse.
+  uint64_t const sm_count =
+      static_cast<uint64_t>(std::max(1, at::cuda::getDeviceProperties(a.get_device())->multiProcessorCount));
+  auto wave_cost = [m, n, sm_count](uint64_t bm, uint64_t bn, uint64_t weight) -> uint64_t {
+    uint64_t const ctas = CEILDIV(m, bm) * CEILDIV(n, bn);
+    return CEILDIV(ctas, sm_count) * weight;
+  };
+
+  uint64_t best_cost = wave_cost(128, 128, 52);
+  int best_idx = 0;
+
+  uint64_t const cost_64x128 = wave_cost(64, 128, 27);
+  if (cost_64x128 < best_cost) {
+    best_cost = cost_64x128;
+    best_idx = 1;
+  }
+  uint64_t const cost_64x64 = wave_cost(64, 64, 16);
+  if (cost_64x64 < best_cost) {
+    best_cost = cost_64x64;
+    best_idx = 2;
+  }
+  if (wave_cost(32, 64, 11) < best_cost) {
+    best_idx = 3;
+  }
+
+  switch (best_idx) {
+    case 0:
       return sm89_fp8_dispatch_bias<
           OutType,
           cutlass::gemm::GemmShape<128, 128, 64>,
           cutlass::gemm::GemmShape<64, 32, 64>,
           3>(out, a, b, scales_a, scales_b, bias);
-    } else {
+    case 1:
       return sm89_fp8_dispatch_bias<
           OutType,
-          cutlass::gemm::GemmShape<128, 128, 64>,
+          cutlass::gemm::GemmShape<64, 128, 64>,
           cutlass::gemm::GemmShape<64, 32, 64>,
-          2>(out, a, b, scales_a, scales_b, bias);
-    }
+          5>(out, a, b, scales_a, scales_b, bias);
+    case 2:
+      return sm89_fp8_dispatch_bias<
+          OutType,
+          cutlass::gemm::GemmShape<64, 64, 128>,
+          cutlass::gemm::GemmShape<32, 64, 64>,
+          4>(out, a, b, scales_a, scales_b, bias);
+    default:
+      return sm89_fp8_dispatch_bias<
+          OutType,
+          cutlass::gemm::GemmShape<32, 64, 128>,
+          cutlass::gemm::GemmShape<16, 64, 64>,
+          5>(out, a, b, scales_a, scales_b, bias);
   }
 }
 #endif
