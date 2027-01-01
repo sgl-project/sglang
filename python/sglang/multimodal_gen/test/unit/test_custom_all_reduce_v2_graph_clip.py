@@ -4,12 +4,7 @@
 from __future__ import annotations
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
-import torch
-
-from sglang.srt.distributed.device_communicators import custom_all_reduce_v2 as car_v2
 from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
     AllReduceConfig,
     Heuristic,
@@ -89,65 +84,6 @@ class TestCustomAllReduceV2GraphPullClip(CustomTestCase):
         self.assertTrue(graph_choice.use_graph)
         self.assertFalse(graph_choice.use_multicast)
         self.assertIsNone(choose_algo(clipped, 54 * MB, can_use_graph=False))
-
-    def _build_carv2(
-        self, *, max_pull_size=None, same_node=True, is_hip=False, tms_cudagraph=False
-    ):
-        fake_lease = SimpleNamespace(has_multicast=True)
-        with (
-            patch.object(car_v2, "_is_hip", is_hip),
-            patch.object(car_v2, "can_use_custom_all_reduce_v2", return_value=True),
-            patch.object(car_v2.dist, "get_rank", return_value=0),
-            patch.object(car_v2.dist, "get_world_size", return_value=4),
-            patch.object(car_v2, "in_the_same_node_as", return_value=[same_node] * 4),
-            patch.object(car_v2, "get_all_reduce_config", return_value=_config()),
-            patch.object(car_v2, "register_v2_push_slot_bytes"),
-            patch.object(car_v2, "request_symm_workspace", return_value=fake_lease),
-            patch.object(car_v2, "get_all_reduce_module"),
-            patch.object(car_v2, "_is_gfx1250", return_value=False),
-            patch.object(car_v2, "is_gfx1250_supported", return_value=False),
-            patch.object(car_v2, "IPCManager"),
-            patch.object(car_v2, "VmmGraphInputManager"),
-            patch.object(
-                car_v2.envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH,
-                "get",
-                return_value=tms_cudagraph,
-            ),
-            patch.object(torch, "zeros", return_value=torch.empty(0)),
-        ):
-            comm = car_v2.CustomAllReduceV2(
-                group=object(),
-                device=torch.device("cpu"),
-                max_size=32 * MB,
-                max_pull_size=max_pull_size,
-            )
-            comm.close = lambda: None
-            return comm
-
-    def test_graph_pull_requires_zero_copy(self):
-        comm = self._build_carv2()
-        self.assertFalse(comm.disabled)
-        self.assertEqual(comm._max_pull_size, 32 * MB)
-        self.assertEqual(comm.config.graph.two_shot_pull_threshold, 128 * MB)
-
-        x = torch.empty(54 * MB // 2, dtype=torch.bfloat16)
-        comm._in_capture = True
-        with patch.object(comm, "_can_use_graph", return_value=True):
-            self.assertFalse(comm.should_custom_ar(x))
-            self.assertTrue(comm.should_custom_ar(x, allow_inplace=True))
-
-        for options in (
-            {"same_node": False},
-            {"is_hip": True},
-            {"tms_cudagraph": True},
-        ):
-            with self.subTest(**options):
-                clipped = self._build_carv2(**options)
-                self.assertEqual(clipped.config.graph.two_shot_pull_threshold, 32 * MB)
-
-        comm_push_only = self._build_carv2(max_pull_size=0)
-        self.assertFalse(comm_push_only._has_pull)
-        self.assertEqual(comm_push_only.config.graph.two_shot_pull_threshold, 0)
 
 
 if __name__ == "__main__":

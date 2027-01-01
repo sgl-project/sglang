@@ -52,7 +52,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.device_errors import is_out_of_memory_error
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    UnsynchronizedDistributedForwardError,
+    is_out_of_memory_error,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -225,12 +228,26 @@ def _prompt_inputs(
     return inputs, end + len(delimiter)
 
 
+_TP_LM_EMBED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_TP_LM_MASK_DTYPES = (torch.int64, torch.int32, torch.bool)
+
+
 class _AlreadySyncedRankError(RuntimeError):
     """Wraps an error already propagated across SP ranks by a collective."""
 
     def __init__(self, original: BaseException) -> None:
         super().__init__(str(original))
         self.original = original
+
+
+def _wrap_unsynced_tp_error(exc: Exception, *, rank: int) -> Exception:
+    if is_out_of_memory_error(exc) or UnsynchronizedDistributedForwardError.caused(exc):
+        return exc
+    wrapped = UnsynchronizedDistributedForwardError(
+        f"MAGI-2 Qwen TP rank {rank} failed after dispatch: {exc}"
+    )
+    wrapped.__cause__ = exc
+    return wrapped
 
 
 class Magi2BaseTextEncodingStage(PipelineStage):
@@ -274,11 +291,91 @@ class Magi2BaseTextEncodingStage(PipelineStage):
         return False
 
     def _is_tp_active(self, group) -> bool:
-        return (
+        if not (
             isinstance(self.text_encoder, _Magi2BaseTextEncoder)
             and self.text_encoder.tp_size > 1
             and group is not None
-            and group.world_size == self.text_encoder.tp_size
+        ):
+            return False
+        ring_ws = getattr(group, "ring_world_size", 1)
+        expected_tp = group.ulysses_world_size if ring_ws > 1 else group.world_size
+        return expected_tp == self.text_encoder.tp_size
+
+    @staticmethod
+    def _broadcast_tp_lm_tensors(
+        pg: dist.ProcessGroup,
+        device: torch.device,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Broadcast Qwen3.5 TP LM inputs strictly intra-node over ``ulysses_group``."""
+        src = dist.get_global_rank(pg, 0)
+        is_src = dist.get_rank(pg) == 0
+        bcast_dev = torch.device("cpu") if dist.get_backend(pg) == "gloo" else device
+        header = torch.zeros(7, dtype=torch.int64, device=bcast_dev)
+        if is_src:
+            assert attention_mask is not None and inputs_embeds is not None
+            b, s, h = inputs_embeds.shape
+            header[0] = b
+            header[1] = s
+            header[2] = h
+            header[3] = _TP_LM_EMBED_DTYPES.index(inputs_embeds.dtype)
+            header[4] = 0 if position_ids is None else position_ids.ndim
+            header[5] = (
+                position_ids.shape[0]
+                if position_ids is not None and position_ids.ndim == 3
+                else 0
+            )
+            header[6] = _TP_LM_MASK_DTYPES.index(attention_mask.dtype)
+        dist.broadcast(header, src=src, group=pg)
+        b, s, h, emb_dt_i, pos_ndim, pos_d0, mask_dt_i = [
+            int(v) for v in header.tolist()
+        ]
+        emb_dt = _TP_LM_EMBED_DTYPES[emb_dt_i]
+        mask_dt = _TP_LM_MASK_DTYPES[mask_dt_i]
+        if is_src:
+            assert attention_mask is not None and inputs_embeds is not None
+            emb_buf = inputs_embeds.to(device=bcast_dev, copy=False).contiguous()
+            mask_buf = attention_mask.to(device=bcast_dev, copy=False).contiguous()
+            pos_buf = (
+                position_ids.to(device=bcast_dev, copy=False).contiguous()
+                if position_ids is not None
+                else None
+            )
+        else:
+            emb_buf = torch.empty((b, s, h), dtype=emb_dt, device=bcast_dev)
+            mask_buf = torch.empty((b, s), dtype=mask_dt, device=bcast_dev)
+            if pos_ndim == 3:
+                pos_buf = torch.empty(
+                    (pos_d0, b, s), dtype=torch.int64, device=bcast_dev
+                )
+            elif pos_ndim == 2:
+                pos_buf = torch.empty((b, s), dtype=torch.int64, device=bcast_dev)
+            else:
+                pos_buf = None
+        dist.broadcast(emb_buf, src=src, group=pg)
+        dist.broadcast(mask_buf, src=src, group=pg)
+        if pos_buf is not None:
+            dist.broadcast(pos_buf, src=src, group=pg)
+        if is_src:
+            assert attention_mask is not None and inputs_embeds is not None
+            return attention_mask, inputs_embeds, position_ids
+        return (
+            mask_buf.to(device=device, non_blocking=True)
+            if bcast_dev != device
+            else mask_buf,
+            emb_buf.to(device=device, non_blocking=True)
+            if bcast_dev != device
+            else emb_buf,
+            (
+                pos_buf.to(device=device, non_blocking=True)
+                if bcast_dev != device
+                else pos_buf
+            )
+            if pos_buf is not None
+            else None,
         )
 
     def _resolve_vision_capable_ranks(self, group) -> tuple[int, ...]:
@@ -835,6 +932,8 @@ class Magi2BaseTextEncodingStage(PipelineStage):
     ) -> torch.Tensor:
         global _LOGGED_TP_ACTIVE
         use_tp = self._is_tp_active(group)
+        tp_dispatched = False
+        ring_tp = use_tp and getattr(group, "ring_world_size", 1) > 1
         if use_tp:
             if not _LOGGED_TP_ACTIVE:
                 _LOGGED_TP_ACTIVE = True
@@ -843,14 +942,29 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                     "Qwen3.5 62L LM with ViT cache and multi-rank DP ViT preserved",
                     self.text_encoder.tp_size,
                 )
-            payload: dict[str, Any] = {
-                "mode": "tp_lm",
-                "inputs_embeds": inputs_embeds.contiguous(),
-                "attention_mask": attention_mask.contiguous(),
-            }
-            if position_ids is not None:
-                payload["position_ids"] = position_ids.contiguous()
-            group.broadcast_tensor_dict(payload, src=0)
+            if ring_tp:
+                if inputs_embeds.dtype not in _TP_LM_EMBED_DTYPES:
+                    raise ValueError(
+                        f"Unsupported Qwen TP inputs_embeds dtype {inputs_embeds.dtype}"
+                    )
+                if attention_mask.dtype not in _TP_LM_MASK_DTYPES:
+                    raise ValueError(
+                        f"Unsupported Qwen TP attention_mask dtype {attention_mask.dtype}"
+                    )
+                # Signal SP peers with a tiny control message, then broadcast
+                # LM activations strictly intra-node on ring_rank 0's ulysses_group.
+                group.broadcast_tensor_dict({"mode": "tp_lm_ulysses"}, src=0)
+                tp_dispatched = True
+            else:
+                payload: dict[str, Any] = {
+                    "mode": "tp_lm",
+                    "inputs_embeds": inputs_embeds.contiguous(),
+                    "attention_mask": attention_mask.contiguous(),
+                }
+                if position_ids is not None:
+                    payload["position_ids"] = position_ids.contiguous()
+                group.broadcast_tensor_dict(payload, src=0)
+                tp_dispatched = True
         kwargs: dict[str, Any] = {
             "attention_mask": attention_mask,
             "inputs_embeds": inputs_embeds,
@@ -858,6 +972,14 @@ class Magi2BaseTextEncodingStage(PipelineStage):
         if position_ids is not None:
             kwargs["position_ids"] = position_ids
         try:
+            if ring_tp:
+                self._broadcast_tp_lm_tensors(
+                    group.ulysses_group,
+                    device,
+                    attention_mask=attention_mask,
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                )
             if encoder is not None:
                 hidden = encoder(**kwargs)
             else:
@@ -866,8 +988,12 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                 ) as enc:
                     hidden = enc(**kwargs)
         except Exception as exc:
-            if use_tp:
-                raise _AlreadySyncedRankError(exc) from exc
+            if tp_dispatched:
+                # Peers may already be inside ulysses_group or sp_group collectives;
+                # abort the replica via GPUWorker instead of attempting another broadcast.
+                raise _AlreadySyncedRankError(
+                    _wrap_unsynced_tp_error(exc, rank=0)
+                ) from exc
             raise
         result = hidden[0, start:].to(torch.bfloat16).contiguous()
         del hidden
@@ -1012,6 +1138,41 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                 )
         return payload["features"].to(device) if use_host else payload["features"]
 
+    def _run_peer_tp_lm(
+        self, *, group, msg: dict[str, Any], device: torch.device, rank: int
+    ) -> None:
+        try:
+            if msg.get("mode") == "tp_lm_ulysses":
+                attention_mask, inputs_embeds, position_ids = (
+                    self._broadcast_tp_lm_tensors(group.ulysses_group, device)
+                )
+                kwargs: dict[str, Any] = {
+                    "attention_mask": attention_mask,
+                    "inputs_embeds": inputs_embeds,
+                }
+                if position_ids is not None:
+                    kwargs["position_ids"] = position_ids
+            else:
+                kwargs = {
+                    "attention_mask": msg["attention_mask"],
+                    "inputs_embeds": msg["inputs_embeds"],
+                }
+                if "position_ids" in msg:
+                    kwargs["position_ids"] = msg["position_ids"]
+            with self.use_declared_component(
+                component_name="text_encoder",
+                module=self.text_encoder,
+            ) as enc:
+                hidden = enc(**kwargs)
+            del hidden
+            if device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as exc:
+            wrapped = _wrap_unsynced_tp_error(exc, rank=rank)
+            if wrapped is exc:
+                raise
+            raise wrapped from exc
+
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         group = get_tp_sp_group()
         rank = group.rank_in_group
@@ -1055,7 +1216,7 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                                 group=group,
                             )
                     except _AlreadySyncedRankError as synced:
-                        raise synced.original from None
+                        raise synced.original from synced.original.__cause__
                     except Exception as exc:
                         if group.world_size > 1:
                             group.broadcast_tensor_dict(
@@ -1085,21 +1246,14 @@ class Magi2BaseTextEncodingStage(PipelineStage):
                             except _AlreadySyncedRankError as synced:
                                 raise synced.original from None
                             continue
-                        if msg.get("mode") == "tp_lm":
-                            with self.use_declared_component(
-                                component_name="text_encoder",
-                                module=self.text_encoder,
-                            ) as enc:
-                                kwargs: dict[str, Any] = {
-                                    "attention_mask": msg["attention_mask"],
-                                    "inputs_embeds": msg["inputs_embeds"],
-                                }
-                                if "position_ids" in msg:
-                                    kwargs["position_ids"] = msg["position_ids"]
-                                hidden = enc(**kwargs)
-                            del hidden
-                            if device.type == "cuda" and torch.cuda.is_available():
-                                torch.cuda.empty_cache()
+                        if msg.get("mode") in ("tp_lm", "tp_lm_ulysses"):
+                            if msg.get("mode") == "tp_lm_ulysses" and (
+                                not self._is_tp_active(group)
+                            ):
+                                continue
+                            self._run_peer_tp_lm(
+                                group=group, msg=msg, device=device, rank=rank
+                            )
                             continue
                         payload = msg
                         break
