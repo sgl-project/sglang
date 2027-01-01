@@ -1,6 +1,6 @@
 from typing import List, Union
 
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.mllama import MllamaForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -35,4 +35,6 @@ class MllamaImageProcessor(BaseMultimodalProcessor):
             mm_items=mm_items,
             input_ids=input_ids.tolist(),
             im_token_id=self.mm_tokens.image_token_id,
+            # Every text token cross-attends to one encoder prefix of all images.
+            has_causal_image_positions=False,
         )

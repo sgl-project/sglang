@@ -16,15 +16,14 @@ import msgspec
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
+    json_list_type,
 )
-from sglang.srt.utils.common import json_list_type
 
 
 class Observability(msgspec.Struct):
     """Namespace ``observability``."""
 
     _NS_PATH = "observability"
-
     # -------------------------------------------------------------------------
     # Logging, metrics, and tracing
     # -------------------------------------------------------------------------
@@ -55,6 +54,10 @@ class Observability(msgspec.Struct):
         Optional[List[str]],
         "Target(s) for request logging: 'stdout' and/or directory path(s) for file output. Can specify multiple targets, e.g., '--log-requests-target stdout /my/path'. ",
     ] = None
+    log_schedule_decisions: A[
+        bool,
+        "Log the outcome of every prefill pass that evaluates the waiting queue: picked vs left in queue, running and preempted counts, KV free/evictable tokens, and the picked rids (first 16). Logged on attention TP/CP rank 0 only. Passes that return early (e.g. running batch full, no free request slots) are not logged, and a pass that picks nothing is logged only when its counters differ from the previous empty pass. Verbose, so off by default.",
+    ] = False
     uvicorn_access_log_exclude_prefixes: A[
         List[str],
         Arg(
@@ -66,14 +69,12 @@ class Observability(msgspec.Struct):
         Optional[str],
         "Folder path to dump requests from the last 5 min before a crash (if any). If not specified, crash dumping is disabled.",
     ] = None
-    show_time_cost: A[bool, "Show time cost of custom marks."] = False
     enable_metrics: A[bool, "Enable log prometheus metrics."] = False
-    smg_http_sidecar_port: A[
+    metrics_server_port: A[
         Optional[int],
-        Arg(
-            help="Port for the HTTP sidecar server in legacy SMG gRPC mode (--smg-grpc-mode). Serves Prometheus metrics and profiling endpoints. Defaults to --port + 1. Not used in HTTP mode.",
-            aliases=["--grpc-http-sidecar-port"],
-        ),
+        "Dedicated HTTP port for serving Prometheus /metrics. When set (with "
+        "--enable-metrics), /metrics is served only on this port and not on the "
+        "main API port. Unset by default (serves /metrics on --port).",
     ] = None
     enable_mfu_metrics: A[
         bool,
@@ -143,7 +144,7 @@ class Observability(msgspec.Struct):
     ] = False
     kv_events_config: A[
         Optional[str],
-        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port.",
+        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port. With the zmq publisher, the Rust server also streams the same batches on --grpc-port (sglang.api.v1.KvEvents). Set snapshot_endpoint (e.g. tcp://*:5559) to let a router that starts late fetch the current cache state; /server_info advertises its port too. Its exports are at least snapshot_min_interval seconds apart (default 1), and past snapshot_max_blocks cached blocks (default 1000000) it answers FAILED until restart. The snapshot endpoint is experimental.",
     ] = None
     load_publish_endpoint: A[
         Optional[str],
@@ -164,7 +165,7 @@ class Observability(msgspec.Struct):
     enable_trace: A[bool, "Enable opentelemetry trace"] = False
     trace_modules: A[
         str,
-        "Select the components to trace. Available options are 'request' and 'mooncake'. Format: <module1 name>,<module2 name>,...",
+        "Select the components to trace. Available options are 'request', 'mooncake', and 'hicache'. Format: <module1 name>,<module2 name>,...",
     ] = "request"
     otlp_traces_endpoint: A[
         str,
@@ -198,14 +199,14 @@ class Observability(msgspec.Struct):
     kv_canary: A[
         str,
         Arg(
-            help="KV cache canary mode. 'none' disables the canary (default). 'log' prints them while the server keeps running (production-safe). 'raise' fails the server on the first detected mismatch (CI lane).",
+            help="KV cache canary mode (NVIDIA CUDA only). 'none' disables checks (default). 'log' reports violations and continues serving. 'raise' raises an error when a violation is reported.",
             choices=["none", "log", "raise"],
         ),
     ] = "none"
     kv_canary_real_data: str = "none"
     kv_canary_sweep_interval: A[
         int,
-        "Every N forward steps, run a full-pool sweep.",
+        "Every N forward steps, sweep cached KV rows held by the unified radix cache (requires --kv-canary and the unified radix cache; 0 disables sweeps).",
     ] = 0
 
     # -------------------------------------------------------------------------

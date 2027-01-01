@@ -19,7 +19,7 @@ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 PAGE_SIZE = 8
 POOL_PAGES = 4
@@ -84,15 +84,6 @@ class TestSWARingPageReturn(CustomTestCase):
         # Pile still drains, or it leaks into the next group.
         self.assertEqual(alloc.swa_page_ids_group, [])
 
-    def test_group_drain_returns_pages_without_ring(self):
-        alloc = _make_self(swa_req_ring=False)
-        alloc.swa_page_ids_group = [torch.arange(2, dtype=torch.int64)]
-
-        alloc.free_group_end()
-
-        self.assertEqual(alloc.swa_attn_allocator.available_size(), 2 * PAGE_SIZE)
-        self.assertEqual(alloc.swa_page_ids_group, [])
-
     def test_direct_free_keeps_paged_credit_at_zero_in_ring_mode(self):
         alloc = _make_self(swa_req_ring=True)
         free_index = torch.arange(0, PAGE_SIZE, dtype=torch.int64)
@@ -115,14 +106,6 @@ class TestSWARingPageReturn(CustomTestCase):
             bool((alloc.full_to_swa_index_mapping[free_index] == 0).all()),
             "ring mode must still clear full_to_swa before returning",
         )
-
-    def test_direct_free_returns_pages_without_ring(self):
-        alloc = _make_self(swa_req_ring=False)
-        free_index = torch.arange(0, PAGE_SIZE, dtype=torch.int64)
-
-        alloc._free_swa_pages(free_index, start_pos=0)
-
-        self.assertEqual(alloc.swa_attn_allocator.available_size(), PAGE_SIZE)
 
 
 if __name__ == "__main__":

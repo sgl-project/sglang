@@ -21,7 +21,7 @@ from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import (
     Pi05PolicyModel,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
     finalize_fp8_weights,
     replace_projections,
 )
@@ -35,7 +35,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def tiny_core():

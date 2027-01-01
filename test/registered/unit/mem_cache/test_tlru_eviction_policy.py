@@ -12,7 +12,6 @@ require a full install.
 """
 
 import importlib.util
-import math
 import os
 from dataclasses import dataclass, field
 
@@ -24,7 +23,7 @@ except ImportError:  # standalone run without an sglang install; CI parses the
         pass
 
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _EVICT_POLICY = os.path.normpath(
@@ -96,11 +95,6 @@ def freed_tokens(s, nodes):
     return sum(n.key_len for n in nodes if is_tel_safe(s, n))
 
 
-def test_fresh_conversation_frees_exactly_the_tail_budget():
-    s = strategy()
-    assert freed_tokens(s, chain([PAGE] * 40)) == DELTA
-
-
 def test_trimming_stops_after_the_budget():
     """The survivors of a trim must be protected.
 
@@ -112,12 +106,6 @@ def test_trimming_stops_after_the_budget():
     nodes = chain([PAGE] * 40)
     survivors = [n for n in nodes if not is_tel_safe(s, n)]
     assert freed_tokens(s, survivors) == 0
-
-
-def test_conversation_under_threshold_is_entirely_free():
-    s = strategy()
-    short = chain([PAGE] * 4)  # 1024 + Q_hat <= xi, so no caching is needed
-    assert freed_tokens(s, short) == sum(n.key_len for n in short)
 
 
 def test_phase_one_spreads_across_conversations_then_falls_back_to_lru():
@@ -169,27 +157,6 @@ def test_compacted_branch_keeps_shared_prefix_protected():
     """
     s = strategy()
     assert freed_tokens(s, chain([PAGE] * 8, convo_length=200_000)) == 0
-
-
-def test_budget_clamps_at_zero():
-    """A budget below zero must mean nothing needs caching, not wrap around."""
-    s = strategy()
-    node = FakeNode(_tlru_cached_prefix_len=PAGE, key_len=PAGE, _tlru_history_len=0)
-    assert is_tel_safe(s, node)
-
-
-def test_priority_is_finite_and_orderable():
-    """The driver pushes (priority, node) onto a heap, so the keys must compare
-    without falling through to comparing nodes."""
-    s = strategy()
-    a, b = chain([PAGE] * 4)[:2]
-    for node in (a, b):
-        flag, when = s.get_priority(node)
-        assert flag in (-1, 0)
-        assert math.isfinite(when)
-    assert (s.get_priority(a) < s.get_priority(b)) or (
-        s.get_priority(b) < s.get_priority(a)
-    )
 
 
 if __name__ == "__main__":

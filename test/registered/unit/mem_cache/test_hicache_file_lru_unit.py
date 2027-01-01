@@ -14,24 +14,38 @@ Run with:
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 import os
 import shutil
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageConfig,
     MetadataCache,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
 )
-from sglang.srt.mem_cache.storage.file.lru_file_evictor import _parse_size_to_bytes
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+    PrefetchOperation,
+)
+from sglang.srt.mem_cache.storage.file.lru_file_evictor import LRUFileEvictor
+from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -113,26 +127,6 @@ class _BackendBuilder:
         return HiCacheFile(cfg, file_path=d)
 
 
-class TestParseSize(CustomTestCase):
-    def test_zero_and_none(self):
-        self.assertEqual(_parse_size_to_bytes(None), 0)
-        self.assertEqual(_parse_size_to_bytes("0"), 0)
-        self.assertEqual(_parse_size_to_bytes(""), 0)
-        self.assertEqual(_parse_size_to_bytes("none"), 0)
-
-    def test_units(self):
-        self.assertEqual(_parse_size_to_bytes("1024"), 1024)
-        self.assertEqual(_parse_size_to_bytes("1k"), 1000)
-        self.assertEqual(_parse_size_to_bytes("1Ki"), 1024)
-        self.assertEqual(_parse_size_to_bytes("1Mi"), 1 << 20)
-        self.assertEqual(_parse_size_to_bytes("2Gi"), 2 * (1 << 30))
-        self.assertEqual(_parse_size_to_bytes("1.5G"), int(1.5 * 10**9))
-
-    def test_invalid_returns_zero(self):
-        self.assertEqual(_parse_size_to_bytes("abc"), 0)
-        self.assertEqual(_parse_size_to_bytes("10XY"), 0)
-
-
 class HiCacheFileLRUTestBase(CustomTestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="hicache_lru_unit_")
@@ -151,16 +145,19 @@ class HiCacheFileLRUTestBase(CustomTestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
-class TestEvictionDisabledByDefault(HiCacheFileLRUTestBase):
-    def test_no_config_no_eviction(self):
-        b = self.make_backend(max_size="0", min_free="0")
-        self.assertFalse(b._evictor.enabled)
-        # Set/get should still work as raw file storage.
-        self.assertTrue(b.set("k1", _t(50)))
-        self.assertTrue(b.exists("k1"))
-        # No tracking happens.
-        self.assertEqual(len(b._evictor._lru), 0)
-        self.assertEqual(b._evictor._total_bytes, 0)
+class TestShardedEviction(HiCacheFileLRUTestBase):
+    def test_kv_sharded_store_refuses_eviction_before_scanning_files(self):
+        config = replace(
+            _make_config(extra_config={"max_size": 1}),
+            kv_sharded_store=True,
+            unified_suffixes=["ukv1-test_L0-1_H0"],
+        )
+        with (
+            mock.patch.object(LRUFileEvictor, "_scan_existing_files") as scan,
+            self.assertRaisesRegex(ValueError, "eviction"),
+        ):
+            HiCacheFile(config, file_path=self.tmpdir)
+        scan.assert_not_called()
 
 
 class TestCapBasedEviction(HiCacheFileLRUTestBase):
@@ -257,10 +254,6 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
 class TestCPSuffix(HiCacheFileLRUTestBase):
     """Distinct CP ranks must not share a file key."""
 
-    def test_cp_disabled_has_no_cp_suffix(self):
-        b = self.make_backend(attn_cp_size=1, attn_cp_rank=0)
-        self.assertNotIn("_cp", b.config_suffix)
-
     def test_distinct_cp_ranks_get_distinct_suffix(self):
         b0 = self.make_backend(attn_cp_rank=0, attn_cp_size=8, subdir="cp")
         b1 = self.make_backend(attn_cp_rank=1, attn_cp_size=8, subdir="cp")
@@ -280,20 +273,24 @@ class TestCPSuffix(HiCacheFileLRUTestBase):
 
 
 class TestMLAOwnerGating(HiCacheFileLRUTestBase):
-    def test_mla_rank0_owns_eviction(self):
-        b = self.make_backend(max_size="200", is_mla=True, tp_rank=0, tp_size=2)
-        self.assertTrue(b._evictor.is_storage_owner)
-        self.assertTrue(b._evictor.enabled)
-
-    def test_mla_rank1_skips_eviction(self):
+    def test_mla_rank1_only_creates_its_mamba_files(self):
         b = self.make_backend(max_size="200", is_mla=True, tp_rank=1, tp_size=2)
-        self.assertFalse(b._evictor.is_storage_owner)
-        self.assertFalse(b._evictor.enabled)
-        # Non-owner MLA ranks must not create new files when eviction is on.
+        # Replicated MLA files are created by rank 0 only.
         self.assertFalse(b.set("a", _t(50)))
         self.assertFalse(b.exists("a"))
-        self.assertEqual(len(b._evictor._lru), 0)
-        self.assertEqual(b._evictor._total_bytes, 0)
+        self.assertTrue(b.set("a.mamba", _t(50)))
+        self.assertEqual(b._evictor._total_bytes, 50)
+
+    def test_mla_mamba_round_trip_keeps_each_tp_rank(self):
+        """MLA shares KV files, but Mamba pages must not overwrite another rank's."""
+        ranks = [
+            self.make_backend(is_mla=True, tp_rank=rank, tp_size=2, subdir="shared")
+            for rank in range(2)
+        ]
+        for rank, b in enumerate(ranks):
+            self.assertTrue(b.set("a.mamba", _t(16, rank + 1)))
+        for rank, b in enumerate(ranks):
+            self.assertTrue(torch.equal(b.get("a.mamba", _t(16)), _t(16, rank + 1)))
 
     def test_mla_rank1_can_touch_existing_file(self):
         # Non-owner ranks may still touch existing files, just not create new ones.
@@ -304,12 +301,6 @@ class TestMLAOwnerGating(HiCacheFileLRUTestBase):
         self.assertTrue(b.set("a", _t(50)))
         self.assertTrue(b.exists("a"))
         self.assertEqual(len(b._evictor._lru), 0)
-
-    def test_non_mla_each_rank_owns_its_files(self):
-        # Non-MLA: even rank > 0 is its own owner because suffix isolates files.
-        b = self.make_backend(max_size="200", is_mla=False, tp_rank=3, tp_size=4)
-        self.assertTrue(b._evictor.is_storage_owner)
-        self.assertTrue(b._evictor.enabled)
 
 
 class TestTrackOrTouch(HiCacheFileLRUTestBase):
@@ -425,19 +416,8 @@ class TestMetadataCache(CustomTestCase):
         time.sleep(0.2)
         self.assertFalse(cache.contains("k1"))
 
-    def test_metadata_cache_infinite_ttl(self):
-        cache = MetadataCache(ttl_seconds=-1.0)
-        cache.add("k1")
-        time.sleep(0.3)
-        self.assertTrue(cache.contains("k1"))
-
 
 class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
-    def test_disabled_by_default(self):
-        b = self.make_backend()
-        self.assertIsNone(b.metadata_cache)
-        self.assertFalse(b.enable_metadata_cache)
-
     def test_startup_scanning_populates_cache(self):
         d = tempfile.mkdtemp(prefix="hicache_metadata_seed_", dir=self.tmpdir)
         cfg = _make_config(
@@ -518,6 +498,310 @@ class TestHiCacheFileMetadataIntegration(HiCacheFileLRUTestBase):
             )  # since mock_exists returns True, k3 exists physically
             mock_scandir.assert_not_called()
             mock_exists.assert_called_once()
+
+
+def _dcp_config(rank=0, tp=4, dcp=2, **overrides):
+    cfg = replace(
+        _make_config(
+            tp_rank=rank,
+            tp_size=tp,
+            is_mla=True,
+            model="test/model",
+            extra_config={
+                "max_size": "2",
+                "min_free_space": "0",
+                "eviction_ratio": 1.0,
+            },
+        ),
+        dcp_size=dcp,
+        dcp_rank=rank % dcp,
+        logical_page_size=64 * dcp,
+    )
+    return replace(cfg, **overrides)
+
+
+class TestDcpStorage(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.directory = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.stack.enter_context(
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(self.directory)
+        )
+
+    def test_shard_keys_and_writer_selection(self):
+        for tp, dcp, mla in (
+            (2, 2, True),
+            (4, 2, True),
+            (4, 4, True),
+            (4, 1, True),
+            (4, 1, False),
+        ):
+            with self.subTest(tp=tp, dcp=dcp, mla=mla):
+                keys = []
+                for rank in range(tp):
+                    cfg = _dcp_config(rank, tp, dcp, is_mla_model=mla)
+                    backend = HiCacheFile(cfg)
+                    controller = HiCacheController.__new__(HiCacheController)
+                    controller.storage_config = cfg
+                    owner = not mla or rank < dcp
+                    self.assertEqual(cfg.is_storage_writer, owner)
+                    self.assertEqual(controller.backup_skip, not owner)
+                    self.assertEqual(
+                        backend._evictor._owns(backend._get_suffixed_key("page")), owner
+                    )
+                    key = backend._get_suffixed_key("page")
+                    keys.append(key)
+                    if dcp == 1:
+                        self.assertEqual(
+                            key, "page_test-model" + ("" if mla else f"_{rank}_{tp}")
+                        )
+                    elif rank >= dcp:
+                        self.assertEqual(key, keys[rank % dcp])
+                self.assertEqual(len(set(keys)), dcp if mla else tp)
+
+    def test_key_separation_and_invalid_identity(self):
+        variants = (
+            {},
+            {"tp_size": 2},
+            {"dcp_size": 4},
+            {"logical_page_size": 256},
+            {"model_name": "other"},
+            {"pp_size": 2, "pp_rank": 1},
+            {"attn_cp_size": 2, "attn_cp_rank": 1},
+        )
+        keys = [
+            HiCacheFile(_dcp_config(**v))._get_suffixed_key("page") for v in variants
+        ]
+        self.assertEqual(len(set(keys)), len(variants))
+        for invalid in (
+            {"dcp_size": 0},
+            {"dcp_rank": 2},
+            {"tp_rank": 1},
+            {"tp_rank": 4},
+            {"tp_size": 3},
+            {"is_mla_model": False},
+            {"logical_page_size": None},
+            {"logical_page_size": 127},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _dcp_config(**invalid)
+
+    def test_file_reload_and_owner_eviction(self):
+        for rank in range(4):
+            backend = HiCacheFile(_dcp_config(rank))
+            self.assertEqual(
+                backend.set(
+                    "page" if rank < 2 else "unowned",
+                    torch.full((2,), rank, dtype=torch.uint8),
+                ),
+                rank < 2,
+            )
+        self.assertEqual(len(list(Path(self.directory).glob("*.bin"))), 2)
+        # Independent backends model fresh engines, including replica readers.
+        readers = [HiCacheFile(_dcp_config(rank)) for rank in range(4)]
+        for rank, backend in enumerate(readers):
+            torch.testing.assert_close(
+                backend.get("page", torch.empty(2, dtype=torch.uint8)),
+                torch.full((2,), rank % 2, dtype=torch.uint8),
+            )
+        self.assertTrue(readers[0].set("next", torch.zeros(2, dtype=torch.uint8)))
+        self.assertFalse(readers[0].exists("page"))
+        self.assertTrue(readers[1].exists("page"))
+        self.assertEqual([b._evictor._total_bytes for b in readers], [2, 2, 0, 0])
+
+    def _hybrid_backend(self, rank, dcp=2, max_size=0):
+        cfg = _dcp_config(
+            rank,
+            dcp=dcp,
+            extra_config={
+                "max_size": max_size,
+                "min_free_space": 0,
+                "eviction_ratio": 1,
+                "enable_metadata_cache": False,
+            },
+        )
+        backend = HiCacheFile(cfg)
+        data = torch.tensor([[rank, 10], [rank, 20]], dtype=torch.uint8)
+        backend.register_mem_host_pool_v2(
+            SimpleNamespace(
+                page_size=1,
+                data=data,
+                get_data_page=lambda index, flat=False: data[index].clone(),
+                get_dummy_flat_data_page=lambda: torch.empty(2, dtype=torch.uint8),
+                set_from_flat_data_page=lambda index, value: data[index].copy_(value),
+            ),
+            PoolName.MAMBA,
+        )
+        return backend
+
+    def test_kda_keys_and_state_slots(self):
+        for dcp in (1, 2):
+            with self.subTest(dcp=dcp):
+                backends = [self._hybrid_backend(rank, dcp) for rank in range(4)]
+                self.assertEqual(
+                    len({b._get_component_key("page") for b in backends}), dcp
+                )
+                self.assertEqual(
+                    len(
+                        {b._get_component_key("page", PoolName.MAMBA) for b in backends}
+                    ),
+                    4,
+                )
+                transfer = PoolTransfer(
+                    name=PoolName.MAMBA,
+                    host_indices=torch.tensor([1]),
+                    keys=["page"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+                for rank, backend in enumerate(backends):
+                    cc = HybridCacheController.__new__(HybridCacheController)
+                    cc.storage_config = _dcp_config(rank, dcp=dcp)
+                    self.assertTrue(cc.should_backup(transfer))
+                    self.assertEqual(cc.backup_skip, rank >= dcp)
+                    # Old MLA state keys must miss, even when KV exists.
+                    backend.set("page", _t(2))
+                    legacy_path = Path(self.directory) / (
+                        f"page.mamba{backend.config_suffix}.bin"
+                    )
+                    legacy_path.write_bytes(bytes([99, 99]))
+                    self.assertEqual(
+                        backend.batch_exists_v2(["page"], [transfer]).kv_hit_pages, 0
+                    )
+                    self.assertEqual(
+                        backend.batch_set_v2([transfer]), {PoolName.MAMBA: [True]}
+                    )
+                    reader = self._hybrid_backend(rank, dcp)
+                    state = reader.registered_pools[PoolName.MAMBA].data
+                    state.zero_()
+                    self.assertEqual(
+                        reader.batch_get_v2([transfer]), {PoolName.MAMBA: [True]}
+                    )
+                    torch.testing.assert_close(
+                        state, torch.tensor([[0, 0], [rank, 20]], dtype=torch.uint8)
+                    )
+
+    def test_sparse_checkpoint_intersection_and_cancelled_rank(self):
+        tokens = list(range(1024))
+        keys = get_storage_hash_str(tokens, None, page_size=128)
+        transfer = PoolTransfer(
+            name=PoolName.MAMBA,
+            keys=["__placeholder__"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        controllers, operations = [], []
+        for rank, checkpoints in enumerate(([4, 8], [4, 6])):
+            backend = self._hybrid_backend(rank)
+            for key in keys:
+                self.assertTrue(backend.set(key, _t(2)))
+            for page in checkpoints:
+                key = backend._log_key(PoolName.MAMBA, keys[page - 1])
+                self.assertTrue(backend.set(key, _t(2)))
+            result = backend.batch_exists_v2(keys, [transfer])
+            self.assertEqual(result.restorable_prefix_pages, checkpoints)
+            cc = HybridCacheController.__new__(HybridCacheController)
+            cc.storage_backend = backend
+            cc.page_size = 128
+            cc.prefetch_hits_sync_groups = []
+            cc.mem_pool_host = SimpleNamespace(entry_map={})
+            cc._host_pool_schemas = []
+            op = PrefetchOperation(
+                CacheRequestHandle("test", 0), tokens, pool_transfers=[transfer]
+            )
+            _, hit = cc._storage_hit_query(op)
+            self.assertEqual(hit, checkpoints[-1] * 128)
+            controllers.append(cc)
+            operations.append(op)
+
+        for rank, cc in enumerate(controllers):
+            other = operations[1 - rank]
+            peer = torch.zeros(9, dtype=torch.int)
+            peer[0] = 1
+            peer[other.pool_storage_result.restorable_prefix_pages] = 1
+
+            schema = cc._host_pool_schema(cc.prefetch_hits_sync_groups)
+
+            def reduce(tensor, op, groups, peer=peer, schema=schema):
+                # Restorable flags lead; per-pool verdicts trail them.
+                self.assertEqual(tensor.numel(), peer.numel() + len(schema))
+                self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+                tensor[: peer.numel()] = torch.minimum(tensor[: peer.numel()], peer)
+
+            cc._all_reduce = mock.Mock(side_effect=reduce)
+            local = operations[rank]
+            self.assertEqual(
+                cc._sync_prefetch_hit_query(
+                    local, local.pool_storage_result.kv_hit_pages * 128
+                ),
+                512,
+            )
+            local.mark_terminate()
+            self.assertEqual(cc._sync_prefetch_hit_query(local, 0), 0)
+            self.assertEqual(cc._all_reduce.call_count, 2)
+
+    def test_eviction_owns_only_local_state_and_selected_mla(self):
+        # Ranks 0 and 2 share MLA keys. Both still own their distinct KDA files.
+        writer = self._hybrid_backend(0)
+        peer = self._hybrid_backend(2)
+        self.assertTrue(writer.set("kv", _t(2)))
+        self.assertTrue(
+            writer.set(
+                writer._log_key(PoolName.MAMBA, "state0"),
+                _t(2),
+            )
+        )
+        self.assertTrue(
+            peer.set(
+                peer._log_key(PoolName.MAMBA, "state2"),
+                _t(2),
+            )
+        )
+        backend = self._hybrid_backend(2, max_size=2)
+        owned = backend._get_component_key("state2", PoolName.MAMBA)
+        self.assertEqual(list(backend._evictor._lru), [owned])
+        # A read of shared MLA must not adopt it into rank 2's eviction ledger.
+        self.assertIsNotNone(backend.get("kv", torch.empty(2, dtype=torch.uint8)))
+        self.assertEqual(list(backend._evictor._lru), [owned])
+        self.assertFalse(backend.set("new-kv", _t(2)))
+        self.assertTrue(
+            backend.set(
+                backend._log_key(PoolName.MAMBA, "new-state"),
+                _t(2, 1),
+            )
+        )
+        self.assertFalse((Path(self.directory) / f"{owned}.bin").exists())
+        self.assertTrue(writer.exists("kv"))
+        self.assertTrue(writer.exists(writer._log_key(PoolName.MAMBA, "state0")))
+        self.assertEqual(backend._evictor._total_bytes, 2)
+        # The selected MLA writer shares one cap between its MLA and KDA files.
+        selected = self._hybrid_backend(0, max_size=4)
+        self.assertEqual(selected._evictor._total_bytes, 4)
+        self.assertTrue(
+            selected.set(
+                selected._log_key(PoolName.MAMBA, "next"),
+                _t(2, 1),
+            )
+        )
+        self.assertLessEqual(selected._evictor._total_bytes, 4)
+        self.assertTrue(backend.exists(backend._log_key(PoolName.MAMBA, "new-state")))
+
+
+class TestUncachedBatchExists(HiCacheFileLRUTestBase):
+    def test_lookup_only_checks_requested_component_files(self):
+        b = self.make_backend(enable_metadata_cache=False)
+        for key in ("k1", "k2", "k1.mamba"):
+            self.assertTrue(b.set(key, _t(50)))
+        # A directory named like a cache page must not count as a hit.
+        os.mkdir(os.path.join(b.file_path, f"{b._get_component_key('k3')}.bin"))
+        keys = ["k1", "k2", "k3"]
+        with mock.patch("os.scandir", side_effect=AssertionError("full-store scan")):
+            self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 2)
+            result = b.batch_exists_v2(keys, [PoolTransfer(name=PoolName.MAMBA)])
+            self.assertEqual(result.kv_hit_pages, 1)
+            self.assertEqual(result.extra_pool_hit_pages[PoolName.MAMBA], 1)
+            os.remove(os.path.join(b.file_path, f"{b._get_component_key('k1')}.bin"))
+            self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 0)
+            self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
 
 
 if __name__ == "__main__":

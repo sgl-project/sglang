@@ -1,10 +1,7 @@
 import pytest
 import torch
 
-from sglang.kernels.ops.moe.ep_moe_kernels import (
-    post_reorder_deepgemm,
-    post_reorder_triton_kernel,
-)
+from sglang.kernels.ops.moe.ep_moe_kernels import post_reorder_deepgemm
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
@@ -55,7 +52,7 @@ def _ref(down_output, src2dst, topk_ids, topk_weights, top_k, hidden, rsf):
     out = torch.zeros(num_tokens, hidden, dtype=torch.float32, device=dev)
     do = down_output.float()
     for slot in range(top_k):
-        valid = topk_ids[:, slot] >= 0
+        valid = src2dst[:, slot] >= 0
         dst = src2dst[:, slot].long().clamp_min(0)
         out[valid] += (do[dst] * topk_weights[:, slot, None])[valid]
     return out * rsf
@@ -74,14 +71,34 @@ def test_post_reorder_deepgemm(num_tokens, pad_frac, rsf):
     new = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=dev)
     post_reorder_deepgemm(do, new, s2d, tids, tw, tk, num_tokens, hidden, rsf)
 
-    old = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=dev)
-    post_reorder_triton_kernel[(num_tokens,)](
-        do, old, s2d, tids, tw, tk, hidden, BLOCK_SIZE=512
-    )
-    old *= rsf
-
     torch.testing.assert_close(new.float(), ref, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(new.float(), old.float(), rtol=5e-2, atol=0.5)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden", "top_k_routed"),
+    [
+        (0, 4096, 8),
+        (512, 512, 4),
+        (256, 1536, 16),
+    ],
+)
+def test_post_reorder_deepgemm_edge_shapes(num_tokens, hidden, top_k_routed):
+    do, s2d, _, tw, tk = _build(
+        num_tokens,
+        hidden,
+        num_routed=16,
+        top_k_routed=top_k_routed,
+        with_shared=False,
+        pad_frac=0.5,
+    )
+    # Non-negative topk_ids with s2d == -1 matches EP remote-expert rows;
+    # make token 0 all-remote to verify it overwrites out with zeros.
+    s2d[:1] = -1
+    tids = torch.zeros_like(s2d)
+    ref = _ref(do, s2d, tids, tw, tk, hidden, 1.5)
+    out = torch.full((num_tokens, hidden), 7.0, dtype=torch.bfloat16, device=dev)
+    post_reorder_deepgemm(do, out, s2d, tids, tw, tk, num_tokens, hidden, 1.5)
+    torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
