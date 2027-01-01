@@ -85,6 +85,7 @@ export const config = {
       title: "Layers",
       scope: "request",
       kind: "number",
+      unit: "layers",
       min: 1,
       max: 8,
       default: 4,

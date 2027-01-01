@@ -761,6 +761,76 @@ const run = async () => {
     }
 
     // =========================================================================
+    // 5b. COMMAND ACTIONS + WARNING ICONS + AGENTX TABS AND DEPLOYMENT OPTIONS
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+      for (const [route, scopes] of [
+        ["/cookbook/autoregressive/GLM/GLM-5.3", ["#deployment-configurator", "[data-sg-playground]"]],
+        ["/cookbook/diffusion/MiniMax/MiniMax-H3", [".sgd-ar-builder"]],
+      ]) {
+        for (const width of [1440, 1024, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          await gotoPage(page, route, false, `${scopes[scopes.length - 1]} .sg-cmd-head-actions button`);
+          for (const scope of scopes) {
+            const boxes = await page.locator(`${scope} .sg-cmd-head-actions`).first().locator("button").evaluateAll(
+              (els) => els.map((el) => { const b = el.getBoundingClientRect(); return { top: b.top, width: b.width }; }),
+            );
+            record(
+              `Command actions ${scope} at ${width}: Copy, cURL, and Env share one row and one width`,
+              boxes.length === 3 && boxes.every((b) => Math.abs(b.top - boxes[0].top) <= 0.5 && Math.abs(b.width - boxes[0].width) <= 0.5),
+              JSON.stringify(boxes),
+            );
+          }
+        }
+      }
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      for (const dark of [false, true]) {
+        await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3", dark, '[data-callout-type="warning"]');
+        const icon = await page.evaluate(() => {
+          const host = document.querySelector('[data-callout-type="warning"] [data-component-part="callout-icon"]');
+          const mark = host && getComputedStyle(host, "::before");
+          const svg = host && host.querySelector("svg");
+          return host && {
+            mask: String(mark.maskImage || mark.webkitMaskImage).includes("data:image/svg"),
+            tinted: mark.backgroundColor === getComputedStyle(host).color,
+            original: svg ? getComputedStyle(svg).display : "none",
+          };
+        });
+        record(
+          `Warning callout ${dark ? "dark" : "light"}: shared triangle replaces the default icon`,
+          Boolean(icon && icon.mask && icon.tinted && icon.original === "none"),
+          JSON.stringify(icon),
+        );
+      }
+
+      for (const width of [1440, 1024, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3", false, ".sg-agentx-tabs");
+        const tabs = await page.evaluate(() => {
+          const bar = document.querySelector(".sg-agentx-tabs");
+          const box = bar.getBoundingClientRect();
+          const items = [...bar.querySelectorAll('[role="tab"]')].map((el) => el.getBoundingClientRect());
+          const grid = document.querySelector(".sg-agentx-deploy-grid");
+          return {
+            scrolls: bar.scrollWidth > bar.clientWidth + 1,
+            left: items[0].left - box.left,
+            right: box.right - items[items.length - 1].right,
+            gridOverflow: grid ? grid.scrollWidth - grid.clientWidth : 0,
+          };
+        });
+        record(
+          `AgentX tabs at ${width}: equal side insets, or a scrolling row when the tabs overflow`,
+          (tabs.scrolls || Math.abs(tabs.left - tabs.right) <= 1.5) && tabs.gridOverflow <= 1,
+          JSON.stringify(tabs),
+        );
+      }
+      await ctx.close();
+    }
+
+    // =========================================================================
     // 6. MODEL DIRECTORY + POPULAR MODELS + DARK-MODE LOGOS + LEGACY MDX TABLES
     // =========================================================================
     {
@@ -814,27 +884,26 @@ const run = async () => {
       for (const section of ["autoregressive", "diffusion"]) {
         for (const isDark of [false, true]) {
           await gotoPage(page, `/cookbook/${section}/intro`, isDark, ".sgc-provider .sgc-mark");
-          const marks = await page.evaluate(async () => {
-            const shown = [...document.querySelectorAll(".sgc-provider .sgc-mark img")].filter(
-              (img) => getComputedStyle(img).display !== "none",
-            );
+          const otherTheme = isDark ? "-light." : "-dark.";
+          await page.waitForFunction(
+            (part) => !document.querySelector(`.sgc-provider .sgc-mark img[src*="${part}"]`), otherTheme, { timeout: 5000 },
+          ).catch(() => {});
+          const marks = await page.evaluate(async (part) => {
+            const shown = [...document.querySelectorAll(".sgc-provider .sgc-mark img")];
+            shown.forEach((img) => { img.loading = "eager"; });
             await Promise.all(shown.map((img) => img.decode().catch(() => {})));
             const isBare = (el) => ["rgba(0, 0, 0, 0)", "transparent"].includes(getComputedStyle(el).backgroundColor);
             return {
               tiles: document.querySelectorAll(".sgc-provider").length,
               withMark: shown.length + document.querySelectorAll(".sgc-provider .sgc-mark-initial").length,
               broken: shown.filter((img) => !img.naturalWidth).map((img) => img.src),
-              wrongTheme: shown
-                .filter((img) => img.classList.contains(
-                  document.documentElement.classList.contains("dark") ? "sgc-mark-light" : "sgc-mark-dark",
-                ))
-                .map((img) => img.src),
+              wrongTheme: shown.filter((img) => img.src.includes(part)).map((img) => img.src),
               backed: shown.filter((img) => !isBare(img) || !isBare(img.parentElement)).map((img) => img.src),
               oversized: shown
                 .filter((img) => img.getBoundingClientRect().height > 32.5 || img.getBoundingClientRect().width > 80.5)
                 .map((img) => img.src),
             };
-          });
+          }, otherTheme);
           record(
             `${section} overview ${isDark ? "Dark" : "Light"}: one themed, transparent mark per provider`,
             marks.tiles > 0 && marks.withMark === marks.tiles
@@ -854,6 +923,7 @@ const run = async () => {
         search: location.search,
         heading: document.activeElement?.textContent,
         vendors: [...new Set([...document.querySelectorAll(".sgc-model-card-vendor")].map((el) => el.textContent.trim()))],
+        headImages: document.querySelectorAll(".sgc-provider-head img").length,
       }));
       await page.goBack();
       await page.waitForSelector(".sgc-provider-shelf", { timeout: 10000 }).catch(() => {});
@@ -861,9 +931,62 @@ const run = async () => {
       record(
         "Provider view: filters by vendor, focuses its heading, and Back restores the shelf",
         providerView.search === "?provider=Google" && providerView.heading === "Google"
-          && providerView.vendors.join() === "Google" && shelfBack === 1,
+          && providerView.vendors.join() === "Google" && providerView.headImages === 0 && shelfBack === 1,
         JSON.stringify({ ...providerView, shelfBack }),
       );
+
+      await page.locator(".sgc-provider", { hasText: "Google" }).click();
+      await page.locator(".sgc-dir-back").press("Enter");
+      await page.waitForFunction(() => document.activeElement?.classList.contains("sgc-provider"), null, { timeout: 5000 }).catch(() => {});
+      const backFocus = await page.evaluate(() => ({ search: location.search, focused: document.activeElement?.textContent }));
+      record(
+        "Provider view: the All providers button clears the filter and focuses the provider tile",
+        backFocus.search === "" && String(backFocus.focused).startsWith("Google"),
+        JSON.stringify(backFocus),
+      );
+
+      // Provider order: every option lists the same providers, and Name is alphabetical
+      const shelfNames = () => page.$$eval(".sgc-provider-name", (els) => els.map((el) => el.textContent.trim()));
+      const orders = [];
+      for (const option of ["Recently Updated", "Name", "Most Recipes"]) {
+        await page.locator(".sgc-dir-sort button").first().click();
+        await page.locator(".sgc-dir-sort-option", { hasText: new RegExp(`^${option}$`) }).click();
+        orders.push(await shelfNames());
+      }
+      const byName = [...orders[1]].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+      record(
+        "Provider order: three orders over one provider set, with Name alphabetical",
+        orders[1].length > 1 && orders[1].join() === byName.join()
+          && orders.every((names) => [...names].sort().join() === [...orders[1]].sort().join())
+          && orders[0].join() !== orders[1].join() && orders[2].join() !== orders[1].join(),
+        JSON.stringify(orders.map((names) => names.slice(0, 4))),
+      );
+
+      // Long lists: every step shows more cards until all are visible, then Show fewer restores the first step
+      const cardCount = () => page.locator(".sgc-model-card").count();
+      const firstCount = await cardCount();
+      const steps = [firstCount];
+      for (let guard = 0; guard < 20; guard += 1) {
+        const more = page.locator(".sgc-dir-expand button", { hasText: / more|remaining / }).first();
+        if (!(await more.count())) break;
+        await more.click();
+        steps.push(await cardCount());
+      }
+      await page.locator(".sgc-dir-expand button", { hasText: "Show fewer" }).first().click();
+      const collapsed = await cardCount();
+      record(
+        "Model Directory: Show more steps through the list and Show fewer returns to the first step",
+        steps.length > 2 && steps.every((count, i) => i === 0 || count > steps[i - 1]) && collapsed === firstCount,
+        JSON.stringify({ steps, collapsed }),
+      );
+
+      // Tag rows: one line per card, and the last chip ends inside the row
+      const tagRows = await page.evaluate(() => [...document.querySelectorAll(".sgc-model-card-tags")].filter((row) => {
+        const kids = [...row.children].map((el) => el.getBoundingClientRect());
+        return kids.length && (kids[kids.length - 1].right > row.getBoundingClientRect().right + 0.6
+          || kids.some((box) => Math.abs(box.top - kids[0].top) > 1));
+      }).length);
+      record("Model Directory: tag rows stay on one line inside the card", tagRows === 0, `overflowing=${tagRows}`);
 
       // Cookbook Overview (/cookbook/intro): PopularModels SVG chevrons + 320px & 24px font-scale zero overflow
       await gotoPage(page, "/cookbook/intro", true, 'button[aria-label="Previous model"]');
@@ -1157,14 +1280,18 @@ const run = async () => {
         const tabs = h && h.querySelector('[role="tablist"]');
         const btn = h && h.querySelector(".sg-command-action-btn");
         const hs = [badge, tabs, btn].filter(Boolean).map((el) => el.getBoundingClientRect().height);
+        const mids = [badge, tabs, btn].filter(Boolean).map((el) => {
+          const q = el.getBoundingClientRect();
+          return q.top + q.height / 2;
+        });
         return {
           heights: hs.map((v) => +v.toFixed(1)),
-          spread: hs.length === 3 ? +(Math.max(...hs) - Math.min(...hs)).toFixed(2) : 99,
+          midSpread: hs.length === 3 ? +(Math.max(...mids) - Math.min(...mids)).toFixed(2) : 99,
         };
       });
       record(
-        "Deployment cmd-head (Round-3): Verified badge, tabs, and action buttons share uniform 22px height",
-        depR3.spread <= 0.5,
+        "Deployment cmd-head (Round-3): 22px Verified badge and 26px tabs and action buttons share one midline",
+        depR3.heights.join() === "22,26,26" && depR3.midSpread <= 0.5,
         JSON.stringify(depR3),
       );
 
@@ -1215,7 +1342,7 @@ const run = async () => {
         const sr = stepper && stepper.getBoundingClientRect();
         return {
           resDelta: lr && sr ? +Math.abs(((lr.top + lr.bottom) / 2) - ((sr.top + sr.bottom) / 2)).toFixed(2) : 99,
-          discH: Math.round(document.querySelector(".sgd-ar-builder .sg-dep-disclosure-pill")?.getBoundingClientRect().height || 0),
+          discH: Math.round(document.querySelector(".sgd-ar-builder .sg-dep-disclosure-btn")?.getBoundingClientRect().height || 0),
         };
       });
       const copyBtn = page.locator(".sgd-ar-builder .sg-cmd-head-actions button").first();
@@ -1224,8 +1351,8 @@ const run = async () => {
       await page.waitForTimeout(80);
       const copyW1 = (await copyBtn.boundingBox()).width;
       record(
-        "Diffusion Builder (Round-3): Resources label aligned, 28px disclosure, Copy zero width jump",
-        diffR3.resDelta <= 1.5 && diffR3.discH >= 28 && Math.abs(copyW1 - copyW0) <= 0.5,
+        "Diffusion Builder (Round-3): Resources label aligned, 26px disclosure, Copy zero width jump",
+        diffR3.resDelta <= 1.5 && diffR3.discH === 26 && Math.abs(copyW1 - copyW0) <= 0.5,
         JSON.stringify({ ...diffR3, copyDW: +(copyW1 - copyW0).toFixed(2) }),
       );
 
@@ -1786,7 +1913,7 @@ const run = async () => {
           inputSize: parseFloat(getComputedStyle(input).fontSize),
           midDelta: +Math.max(...[minus.querySelector("svg"), plus.querySelector("svg"), field.querySelector(".sg-dep-stepper-label")].map((el) => Math.abs(mid(el) - mid(input)))).toFixed(2),
           minusHit: at(minus),
-          discHit: at(document.querySelector(".sg-dep-disclosure-pill")),
+          discHit: at(document.querySelector(".sg-dep-disclosure-btn")),
           copyHit: at(document.querySelector(".sgd-ar-builder .sg-cmd-head-actions button")),
           sameFace: face(document.querySelector(".sgd-ar-builder .sg-cmd-pre")) === face(document.querySelector(".code-block pre code")),
         };
@@ -1794,7 +1921,7 @@ const run = async () => {
       record(
         "Diffusion builder on touch: frameless stepper field, 16px input, centered glyphs, 44px targets, shared code face",
         builder.fieldBorder === "0px" && builder.inputSize >= 16 && builder.midDelta <= 1.5 &&
-          builder.minusHit.h >= 44 && builder.discHit.h >= 43 && builder.copyHit.h >= 43 && builder.sameFace,
+          builder.minusHit.h >= 44 && builder.discHit.h >= 44 && builder.copyHit.h >= 43 && builder.sameFace,
         JSON.stringify(builder),
       );
 

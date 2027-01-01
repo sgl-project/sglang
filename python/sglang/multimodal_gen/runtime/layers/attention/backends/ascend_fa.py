@@ -308,7 +308,7 @@ class AscendFAImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_metadata: AttentionMetadata,
+        attn_metadata: AttentionMetadata | None = None,
         return_softmax_lse: bool = False,
     ) -> torch.Tensor:
         metadata = self._resolve_metadata(attn_metadata)

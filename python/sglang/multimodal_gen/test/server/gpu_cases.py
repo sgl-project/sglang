@@ -3,9 +3,11 @@ import shlex
 from dataclasses import replace
 from pathlib import Path
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_FLUX2_FP8_TRANSFORMER,
+    MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
     MODELOPT_FLUX2_NVFP4_WEIGHTS,
     MODELOPT_HUNYUANVIDEO_FP8_TRANSFORMER,
     MODELOPT_NVFP4_B200_ENV_VARS,
@@ -16,6 +18,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_WAN22_NVFP4_B200_ENV_VARS,
     MODELOPT_WAN22_NVFP4_MODEL,
     T2V_PROMPT,
+    CONVROT_INT8_I2V_CI_sampling_params,
     COSMOS3_NANO_CI_sampling_params,
     DiffusionSamplingParams,
     DiffusionServerArgs,
@@ -758,6 +761,7 @@ if not current_platform.is_hip():
 if current_platform.is_hip():
     ONE_GPU_MODELOPT_FP8_CASES = []
     ONE_GPU_MODELOPT_NVFP4_CASES = []
+    ONE_GPU_CONVROT_INT8_CASES = []
 else:
     ONE_GPU_MODELOPT_FP8_CASES = [
         _make_modelopt_ci_case(
@@ -808,6 +812,17 @@ else:
             run_perf_check=True,
         ),
         _make_modelopt_ci_case(
+            "flux_2_klein_modelopt_nvfp4_t2i",
+            model_path=MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
+            modality="image",
+            sampling_params=T2I_sampling_params,
+            extras=[],
+            env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
+            run_consistency_check=True,
+            run_perf_check=True,
+            disabled="reducing CI load;",
+        ),
+        _make_modelopt_ci_case(
             "ideogram4_nvfp4_t2i",
             model_path="Comfy-Org/Ideogram-4",
             modality="image",
@@ -836,6 +851,25 @@ else:
             env_vars=MODELOPT_WAN22_NVFP4_B200_ENV_VARS,
             run_consistency_check=True,
             run_perf_check=True,
+        ),
+    ]
+    # ConvRot INT8 smoke case (Wan2.2 I2V); the first-frame check covers conditioning.
+    ONE_GPU_CONVROT_INT8_CASES = [
+        _make_modelopt_ci_case(
+            "wan22_convrot_int8_i2v",
+            model_path=DEFAULT_WAN_2_2_I2V_A14B_MODEL_NAME_FOR_TEST,
+            modality="video",
+            sampling_params=CONVROT_INT8_I2V_CI_sampling_params,
+            extras=[
+                "--quantization",
+                "convrot_int8",
+                "--quantization-ignored-layers",
+                "proj_out",
+            ],
+            # Consistency: no golden file at the pinned ci-data-diffusion revision yet.
+            run_consistency_check=False,
+            min_input_first_frame_psnr=18.0,
+            disabled="reducing CI load",
         ),
     ]
 
@@ -874,6 +908,65 @@ MINIMAX_H3_IMAGE_B200_CASES = [
 ]
 
 ONE_GPU_B200_CASES = ONE_GPU_MODELOPT_NVFP4_CASES + MINIMAX_H3_IMAGE_B200_CASES
+
+# Use assembled checkpoints on the runner data disk. The two sources have
+# different load costs and need separate performance and audio/video references.
+_MAGI2_BASE_SERVER = DiffusionServerArgs(
+    model_path=str(Path(envs.SGLANG_DIFFUSION_CACHE_ROOT) / "MAGI-2-NVFP4"),
+    modality="video",
+    num_gpus=4,
+    ulysses_degree=4,
+    extras=[
+        "--attention-backend fa",
+        "--use-fsdp-inference false",
+        "--warmup-mode off",
+        "--component-residency all=component-offload text_encoder=layerwise-offload dit=resident",
+    ],
+    env_vars={
+        "HF_HUB_OFFLINE": "1",
+        "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+        "SGLANG_MAGI2_BASE_TIER": "nvfp4_cost",
+        "SGLANG_DIFFUSION_SYNC_STAGE_PROFILING": "1",
+    },
+)
+_MAGI2_BASE_T2VA = DiffusionSamplingParams(
+    prompt="A ferry crosses a quiet harbor. Waves lap against the hull.",
+    output_size="1280x720",
+    seconds=2,
+    num_frames=50,
+    expect_audio_output=True,
+    extras={
+        "quality": "high",
+        "enable_cache_dit": False,
+        "guidance_scale": 1,
+        "num_inference_steps": 16,
+        "seed": 42,
+    },
+)
+
+FOUR_GPU_B200_CASES = [
+    DiffusionTestCase(
+        "magi2_base_t2va_nvfp4_cost",
+        _MAGI2_BASE_SERVER,
+        _MAGI2_BASE_T2VA,
+        perf_repeat_requests=2,
+        run_component_accuracy_check=False,
+        run_models_api_check=False,
+        run_t2v_input_reference_check=False,
+    ),
+    DiffusionTestCase(
+        "magi2_base_t2va_bf16_cost",
+        replace(
+            _MAGI2_BASE_SERVER,
+            model_path=str(Path(envs.SGLANG_DIFFUSION_CACHE_ROOT) / "MAGI-2"),
+        ),
+        _MAGI2_BASE_T2VA,
+        perf_repeat_requests=2,
+        run_component_accuracy_check=False,
+        run_models_api_check=False,
+        run_t2v_input_reference_check=False,
+    ),
+]
 
 MINIMAX_H3_FOUR_GPU_H100_CASES = [
     DiffusionTestCase(
@@ -1622,6 +1715,7 @@ if not current_platform.is_hip():
     )
 
 ONE_GPU_CASES += ONE_GPU_MODELOPT_FP8_CASES
+ONE_GPU_CASES += ONE_GPU_CONVROT_INT8_CASES
 TWO_GPU_CASES = _with_default_num_gpus(TWO_GPU_CASES, 2)
 
 

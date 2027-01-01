@@ -311,6 +311,7 @@ class Inkling2Experts(nn.Module):
             ROUTE_MAX_ROWS * config.num_experts_per_tok, ROUTE_MAX_IDS
         )
         self.top_k = config.num_experts_per_tok
+        self._verify_gemm_tokens = range(0)
         self.route_scale = config.route_scale
         self.mega = None
         self._mega_padded = None
@@ -702,6 +703,13 @@ class Inkling2Experts(nn.Module):
                 weight.data = weight.data.new_empty((weight.shape[0], 0, 0))
                 scale.data = scale.data.new_empty((scale.shape[0], 0, 0))
             if self._marlin:
+                self._verify_gemm_tokens = marlin_sm90.verify_gemm_tokens(
+                    top_k=self.top_k,
+                    experts=self.w13_weight.shape[0],
+                    hidden=self.output_sizes["w2"],
+                    intermediate=self.output_sizes["w13"] // 2,
+                    nvfp4=self._marlin["w13"][2] is not None,
+                )
                 self._identity = torch.arange(
                     1 << 17, dtype=torch.int32, device=self.w13_weight.device
                 )
@@ -1142,15 +1150,20 @@ class Inkling2Experts(nn.Module):
                 nvfp4,
                 combine,
             )
-        if not batch_invariant and marlin_sm90.uses_decode_compact(
-            self._marlin["w13"],
-            self._marlin["w2"],
-            tokens,
-            num_local,
-            top_k,
-            x.shape[1],
-            w13_n,
-            w2_n,
+        verify_gemm = not batch_invariant and tokens in self._verify_gemm_tokens
+        if (
+            not batch_invariant
+            and not verify_gemm
+            and marlin_sm90.uses_decode_compact(
+                self._marlin["w13"],
+                self._marlin["w2"],
+                tokens,
+                num_local,
+                top_k,
+                x.shape[1],
+                w13_n,
+                w2_n,
+            )
         ):
             return self._forward_source_decode_compact(
                 x,
@@ -1182,8 +1195,15 @@ class Inkling2Experts(nn.Module):
                 tokens=tokens,
             )
         else:
-            routing = marlin_sm90.route(counts, offsets, n, tokens, dst2src)
-            matmul = partial(marlin_sm90.gemm, routing=routing)
+            routing = marlin_sm90.route(
+                counts,
+                offsets,
+                n,
+                tokens,
+                dst2src,
+                block_size=16 if verify_gemm else None,
+            )
+            matmul = partial(marlin_sm90.gemm, routing=routing, verify_gemm=verify_gemm)
         caps = (self.gate_cap, self.up_cap)
         if nvfp4:
             xq, x_amax = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=True)
