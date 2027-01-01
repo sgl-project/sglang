@@ -156,6 +156,8 @@ _EXPORTS: dict[str, str] = {
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
+    "can_use_sana_cnhw_bias_silu_dw3x3_glu_cuda": "conv.sana_glumb_dw3x3_glu_jit",
+    "sana_cnhw_bias_silu_dw3x3_glu_cuda": "conv.sana_glumb_dw3x3_glu_jit",
     "aten_head_rmsnorm": "norm.aten_head_rmsnorm_triton",
     "aten_rms_norm_rocm": "norm.aten_rms_norm_rocm_triton",
     "aten_rms_norm_neox_rope_qk_rocm": "norm.aten_rms_norm_rocm_triton",
@@ -267,6 +269,8 @@ _EXPORTS: dict[str, str] = {
     "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
+    "can_use_sana_linear_attention_triton": "attention.sana_linear_attention_triton",
+    "sana_linear_attention_packed_qkv": "attention.sana_linear_attention_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
     "fused_bigdn_func": "attention.sana_wm_gdn_triton",
     "fused_qk_inv_rms": "attention.sana_wm_gdn_triton",
@@ -389,8 +393,23 @@ _EXPORTS: dict[str, str] = {
     "MINIMAX_H3_NORM_MODULATE": "sites.minimax_h3_norm_modulate_site",
     "NVFP4_BIAS_GELU": "sites.nvfp4_bias_gelu_site",
     "QWEN_IMAGE_ADDED_QKV": "sites.qwen_image_added_qkv_site",
+    "SANA_FUSED_DIT": "sites.sana_fused_dit_site",
+    "is_sana_sm90_supported": "sites.sana_fused_dit_site",
+    "SANA_SM120": "sites.sana_sm120_site",
+    "can_use_sana_sm120_blocks": "sites.sana_sm120_site",
+    "is_sana_sm120_supported": "sites.sana_sm120_site",
+    "sana_sm120_add_ln_modulate": "sites.sana_sm120_site",
+    "sana_sm120_conv1x1_bias_silu": "sites.sana_sm120_site",
+    "sana_sm120_conv1x1_linear": "sites.sana_sm120_site",
+    "sana_sm120_linear_attn_d32": "sites.sana_sm120_site",
+    "sana_sm120_ln_modulate": "sites.sana_sm120_site",
+    "sana_sm120_nhwc_dwconv3x3_bias_glu": "sites.sana_sm120_site",
+    "sana_sm120_qkv_gemm": "sites.sana_sm120_site",
     "SANA_VIDEO_LINEAR_ATTENTION": "sites.sana_video_linear_attention_site",
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
+    "SANA_VIDEO_SM120": "sites.sana_video_sm120_site",
+    "is_sana_video_sm120_supported": "sites.sana_video_sm120_site",
+    "try_sana_video_sm120_blocks_and_norm_out": "sites.sana_video_sm120_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
     "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
@@ -449,6 +468,17 @@ _register(
     "fused_depthwise_conv3x3_bias_glu",
     KernelBackend.KDA,
     op="depthwise_conv3x3_bias_glu",
+)
+_register(
+    "sana_cnhw_bias_silu_dw3x3_glu_cuda",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    op="sana_cnhw_bias_silu_dw3x3_glu",
+)
+_register(
+    "sana_linear_attention_packed_qkv",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
 )
 _register("add_transposed_residual", KernelBackend.KDA, spec.CUDA_SM10X)
 _register(
