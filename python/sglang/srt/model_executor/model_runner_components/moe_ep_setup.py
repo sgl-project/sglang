@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.eplb.lplb_solver import (
     LPLBSolver,
@@ -19,6 +18,7 @@ from sglang.srt.layers.moe.topk import (
     fused_shared_expert_weight,
     is_routed_scaling_factor_fused_in_topk,
 )
+from sglang.srt.layers.moe.utils import shared_expert_tp1_enabled
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import is_npu, log_info_on_rank0
 from sglang.srt.utils.aiter import use_aiter
@@ -210,7 +210,7 @@ def check_quantized_moe_compatibility(
             )
 
         if (
-            not envs.SGLANG_SHARED_EXPERT_TP1.get()
+            not shared_expert_tp1_enabled()
             and (moe_intermediate_size // moe_tp_size) % weight_block_size_n != 0
             and not _use_aiter
             # Fp8MoEMethod refines such shards or rejects them at weight creation,

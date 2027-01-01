@@ -121,7 +121,7 @@ def _supports_bf16_fp32_output(torch_version: str, hip_version: Optional[str]) -
 
 def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     if (
-        x.is_cuda
+        (x.is_cuda or x.device.type == "xpu")
         and x.dtype == torch.bfloat16
         and y.dtype == torch.bfloat16
         and _supports_bf16_fp32_output(torch.__version__, torch.version.hip)

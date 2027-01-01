@@ -16,7 +16,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
 )
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_xpu
 
 
 def vision_topk(
@@ -90,6 +90,27 @@ def vision_topk(
         if packed_topk is not None:
             return StandardTopKOutputPacked(weights, indices, logits, packed_topk)
         return StandardTopKOutput(weights, indices, logits)
+    if is_xpu() and num_shared_topk_slots == 0 and _xpu_kernel_fits(config, logits):
+        weights, indices, padded_rows_masked = _xpu_vision_topk(
+            logits,
+            correction_bias,
+            correction_bias_vl,
+            input_ids,
+            moe,
+            config,
+            num_token_non_padded=num_token_non_padded,
+            mask_padded_rows=expert_location_dispatch_info is None,
+        )
+        weights, indices = _finish_vision_topk(
+            moe,
+            logits,
+            weights,
+            indices,
+            num_token_non_padded,
+            expert_location_dispatch_info,
+            padded_rows_masked=padded_rows_masked,
+        )
+        return StandardTopKOutput(weights, indices, logits)
     scores = F.softplus(logits.float()).sqrt()
     if input_ids is None:
         bias = correction_bias
@@ -128,6 +149,58 @@ def vision_topk(
         expert_location_dispatch_info,
     )
     return StandardTopKOutput(weights, indices, logits)
+
+
+def _xpu_kernel_fits(config, logits) -> bool:
+    # biased_topk_xpu's limits: up to 512 experts and top-k 16.
+    return config.top_k <= 16 and logits.shape[-1] <= 512
+
+
+def _xpu_vision_topk(
+    logits,
+    correction_bias,
+    correction_bias_vl,
+    input_ids,
+    moe,
+    config,
+    num_token_non_padded,
+    mask_padded_rows,
+):
+    """The torch path below on XPU's biased top-k kernel: one launch per bias,
+    then one launch picks the image-token result per row and masks padded rows."""
+    from sglang.kernels.ops.moe.xpu_routing_fused import finish_route_xpu
+    from sglang.srt.layers.moe.topk import biased_topk_xpu
+
+    def route(bias):
+        return biased_topk_xpu(
+            hidden_states=logits,
+            gating_output=logits,
+            correction_bias=bias.float(),
+            topk=config.top_k,
+            renormalize=config.renormalize and config.top_k > 1,
+            scoring_func="sqrtsoftplus",
+            routed_scaling_factor=config.routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
+        )
+
+    weights, indices = route(correction_bias)
+    weights_vl, indices_vl = (
+        (None, None) if input_ids is None else route(correction_bias_vl)
+    )
+    # The kernel reads the pad count from device memory; anything else keeps the eager mask.
+    mask_padded_rows = mask_padded_rows and isinstance(
+        num_token_non_padded, torch.Tensor
+    )
+    finish_route_xpu(
+        weights=weights,
+        ids=indices,
+        weights_alt=weights_vl,
+        ids_alt=indices_vl,
+        input_ids=input_ids,
+        alt_token_id=moe.config.image_token_id,
+        num_token_non_padded=num_token_non_padded if mask_padded_rows else None,
+    )
+    return weights, indices, mask_padded_rows
 
 
 def _finish_vision_topk(

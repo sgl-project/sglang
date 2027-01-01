@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
 import torch
+import triton
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     TopKOp,
@@ -16,7 +17,10 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     candidate_topk,
     select_candidate_block_ids,
     select_candidate_block_ids_triton,
+    sparse_candidate_logits_xpu,
     topk_among_blocks,
+    write_candidate_selection_xpu,
+    write_sparse_selection_xpu,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
@@ -25,7 +29,9 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
 )
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.utils import is_xpu
 
 from .scoring import (
     CandidateRows,
@@ -33,20 +39,31 @@ from .scoring import (
     PagedDecodeScores,
     decode_scores,
     dense_prefill_topk,
+    get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
+    get_index_k_cache,
+    index_q_and_weights,
     prefill_requests,
     score_tiles,
     select_decode,
     write_decode,
     write_prefill,
+    xpu_paged_logits,
+    xpu_paged_topk,
+    xpu_score_rows_per_chunk,
 )
 from .types import (
     CandidateMetadata,
     DecodeInputs,
     PrefillInputs,
     RowShard,
+    gather_row_buffers,
     get_tail_row_indices,
+    segment_row_runs,
+    shard_row_buffers,
 )
+
+_is_xpu = is_xpu()
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -134,6 +151,9 @@ class DenseBlocksBackend:
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
         self.selector = selector
+        # fp4_paged_sparse_mqa_logits over the published candidate blocks;
+        # the index-K pool is paged at 128 slots for it (deepseek_v4_memory_pool).
+        self.xpu_sparse_logits = _is_xpu and candidate_block_size in (8, 16)
         platform = get_platform()
         self.can_pack_decode_candidates = platform.is_sm90
         if candidate_topk_blocks > 0 and (platform.is_sm90 or platform.is_sm120):
@@ -141,6 +161,8 @@ class DenseBlocksBackend:
             assert candidate_block_size == CANDIDATE_BLOCK_SIZE
 
     def publish_prefill(self, inputs: PrefillInputs):
+        if _is_xpu:
+            return self._xpu_publish_prefill(inputs)
         if self.use_deep_gemm_publish:
             return self._deep_gemm_publish_prefill(inputs)
         return self._torch_publish_prefill(inputs)
@@ -150,6 +172,10 @@ class DenseBlocksBackend:
         inputs: PrefillInputs,
         published: Optional[BlockIds],
     ) -> None:
+        if _is_xpu:
+            assert published is not None
+            self._xpu_consume_prefill(inputs, published)
+            return
         if self.use_deep_gemm_consume:
             self._deep_gemm_consume_prefill(inputs, published)
             return
@@ -172,6 +198,8 @@ class DenseBlocksBackend:
         self._torch_consume_prefill(inputs, published)
 
     def publish_decode(self, inputs: DecodeInputs):
+        if _is_xpu:
+            return self._xpu_decode(inputs, None)
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -224,6 +252,10 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        if _is_xpu:
+            assert published is not None
+            self._xpu_decode(inputs, published)
+            return
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -250,6 +282,302 @@ class DenseBlocksBackend:
             topk_op=self.selector.dense,
         )
         write_decode(inputs, d, idx.masked_fill(idx < 0, d.lmax))
+
+    def _xpu_paged_rows(
+        self,
+        *,
+        q,
+        scales,
+        weights,
+        lengths,
+        cache,
+        page_table,
+        max_len,
+        page_size,
+        out_pages,
+        out_raw,
+        published_blocks,
+    ):
+        rows = q.shape[0]
+        result = None
+        if published_blocks is None:
+            result = torch.full(
+                (rows, min(self.topk_blocks, triton.cdiv(max_len, self.block_size))),
+                -1,
+                dtype=torch.int32,
+                device=q.device,
+            )
+        if rows == 0 or max_len == 0:
+            return result
+        topk = out_raw.shape[1] if out_raw is not None else out_pages.shape[1]
+        if published_blocks is not None and self.xpu_sparse_logits:
+            self._xpu_sparse_consume(
+                q=q,
+                scales=scales,
+                weights=weights,
+                lengths=lengths,
+                cache=cache,
+                page_table=page_table,
+                page_size=page_size,
+                out_pages=out_pages,
+                out_raw=out_raw,
+                published_blocks=published_blocks,
+                topk=topk,
+            )
+            return result
+        rows_per_chunk = xpu_score_rows_per_chunk(max_len)
+        for start in range(0, rows, rows_per_chunk):
+            chunk = slice(start, min(start + rows_per_chunk, rows))
+            chunk_lengths = lengths[chunk].to(torch.int32).contiguous()
+            chunk_pages = page_table[chunk].to(torch.int32).contiguous()
+            scores = xpu_paged_logits(
+                q=(q[chunk], scales[chunk]),
+                cache=cache,
+                weights=weights[chunk],
+                lengths=chunk_lengths,
+                page_table=chunk_pages,
+                max_len=max_len,
+            )
+            page_out = out_pages[chunk] if out_pages is not None else None
+            raw_out = out_raw[chunk] if out_raw is not None else None
+            if result is not None:
+                result[chunk] = self._xpu_publish_chunk(
+                    scores=scores,
+                    lengths=chunk_lengths,
+                    page_table=chunk_pages,
+                    page_size=page_size,
+                    out_pages=page_out,
+                    out_raw=raw_out,
+                )
+            elif topk:
+                write_candidate_selection_xpu(
+                    selected=topk_among_blocks(
+                        scores=scores,
+                        lens=chunk_lengths,
+                        blocks=published_blocks[chunk],
+                        k=topk,
+                        block_size=self.block_size,
+                    ),
+                    page_table=chunk_pages,
+                    page_size=page_size,
+                    out_pages=page_out,
+                    out_raw=raw_out,
+                )
+        return result
+
+    def _xpu_publish_chunk(
+        self, *, scores, lengths, page_table, page_size, out_pages, out_raw
+    ):
+        """This chunk's candidate blocks, after writing its own top-k selection."""
+        blocks = select_candidate_block_ids(
+            scores, lengths[:, None], self.topk_blocks, self.block_size
+        )
+        xpu_paged_topk(
+            scores=scores,
+            lengths=lengths,
+            page_table=page_table,
+            page_size=page_size,
+            out_pages=out_pages,
+            out_raw=out_raw,
+        )
+        return blocks
+
+    def _xpu_sparse_consume(
+        self,
+        *,
+        q,
+        scales,
+        weights,
+        lengths,
+        cache,
+        page_table,
+        page_size,
+        out_pages,
+        out_raw,
+        published_blocks,
+        topk,
+    ) -> None:
+        """A consumer's top-k over the sparse logits of the published blocks:
+        each row scores at most topk_blocks * block_size tokens, not its context."""
+        from sgl_kernel import fp4_paged_sparse_mqa_logits, topk_transform_ragged
+
+        rows, width = published_blocks.shape
+        if topk == 0 or width == 0:
+            return
+        assert cache.stride(0) % 512 == 0, (
+            "sparse candidate logits need a 512 B index-K page stride (page size 128)"
+        )
+        # The kernel takes a multiple of 4 blocks per row; -1 pads past the valid ones.
+        num_blocks = triton.cdiv(width, 4) * 4
+        blocks = torch.nn.functional.pad(
+            published_blocks.to(torch.int32), (0, num_blocks - width), value=-1
+        ).contiguous()
+        columns = num_blocks * self.block_size
+        # The budget counts fp32 columns; each column also has a bf16 sparse logit.
+        rows_per_chunk = xpu_score_rows_per_chunk(columns + columns // 2)
+        for start in range(0, rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, rows)
+            chunk_rows = end - start
+            chunk_lengths = lengths[start:end].to(torch.int32).contiguous()
+            chunk_pages = page_table[start:end].to(torch.int32).contiguous()
+            chunk_blocks = blocks[start:end]
+            sparse = fp4_paged_sparse_mqa_logits(
+                q_fp4=(q[start:end], scales[start:end]),
+                kv_cache=cache,
+                weights=weights[start:end],
+                seq_lens=chunk_lengths,
+                block_tables=chunk_pages,
+                sparse_block_ids=chunk_blocks,
+                sparse_block_size=self.block_size,
+            )
+            logits, logits_lengths = sparse_candidate_logits_xpu(
+                sparse=sparse,
+                lengths=chunk_lengths,
+                blocks=chunk_blocks,
+                block_size=self.block_size,
+            )
+            selected = torch.empty(
+                (chunk_rows, topk), dtype=torch.int32, device=q.device
+            )
+            topk_transform_ragged(
+                scores=logits,
+                seq_lens=logits_lengths,
+                out_indices=selected,
+                out_offsets=torch.zeros_like(chunk_lengths),
+            )
+            page_out = out_pages[start:end] if out_pages is not None else None
+            raw_out = out_raw[start:end] if out_raw is not None else None
+            write_sparse_selection_xpu(
+                columns=selected,
+                lengths=chunk_lengths,
+                blocks=chunk_blocks,
+                block_size=self.block_size,
+                page_table=chunk_pages,
+                page_size=page_size,
+                out_pages=page_out,
+                out_raw=raw_out,
+            )
+
+    def _xpu_publish_prefill(self, inputs: PrefillInputs):
+        return self._xpu_prefill_impl(inputs, None)
+
+    def _xpu_consume_prefill(self, inputs: PrefillInputs, published: BlockIds) -> None:
+        self._xpu_prefill_impl(inputs, published)
+
+    def _xpu_prefill_impl(self, inputs: PrefillInputs, published: Optional[BlockIds]):
+        inputs.reset_outputs()
+        assert inputs.seq_lens_cpu is not None and inputs.rows_per_request is not None
+        rows = inputs.positions.numel()
+        max_len = max(
+            (length // inputs.compress_ratio for length in inputs.seq_lens_cpu),
+            default=0,
+        )
+        if published is None:
+            blocks = torch.full(
+                (rows, min(self.topk_blocks, triton.cdiv(max_len, self.block_size))),
+                -1,
+                dtype=torch.int32,
+                device=inputs.positions.device,
+            )
+        else:
+            assert published.blocks.shape[0] == rows
+            blocks = published.blocks
+        if rows == 0 or max_len == 0:
+            if published is None:
+                return BlockIds(blocks=blocks, rows_per_request=inputs.rows_per_request)
+            return None
+        q, scales, weights = index_q_and_weights(
+            indexer=inputs.indexer,
+            x=inputs.x,
+            q_lora=inputs.q_lora,
+            freqs_cis=inputs.freqs_cis,
+            positions=inputs.positions,
+        )
+        lengths = ((inputs.positions + 1) // inputs.compress_ratio).to(torch.int32)
+        page_size = self.token_to_kv_pool.get_index_k_page_size(inputs.compress_ratio)
+        pages = expand_index_page_table(
+            inputs.kv_page_table,
+            full_page_size=self.token_to_kv_pool.page_size,
+            compress_ratio=inputs.compress_ratio,
+            index_page_size=page_size,
+        )
+        cache = get_index_k_cache(
+            token_to_kv_pool=self.token_to_kv_pool,
+            layer_id=inputs.layer_id,
+            page_size=page_size,
+        )
+        assert sum(inputs.rows_per_request) == rows
+        # With a row shard this rank scores its share and the selections (and a
+        # publish's blocks) are all-gathered; buffer rows are relative to the
+        # share's first row.
+        shard = inputs.row_shard
+        segments = (
+            [(slice(0, rows), 0)] if shard is None else shard.local_segments(rows)
+        )
+        outputs = [inputs.out_page_indices, inputs.out_raw_indices]
+        if published is None:
+            outputs.append(blocks)
+        buffers = shard_row_buffers(shard, rows, outputs)
+        page_out, raw_out = buffers[0], buffers[1]
+        block_out = buffers[2] if published is None else None
+        for local_rows, offset, start, end in segment_row_runs(
+            inputs.rows_per_request, segments
+        ):
+            local = slice(
+                offset + start - local_rows.start, offset + end - local_rows.start
+            )
+            result = self._xpu_paged_rows(
+                q=q[start:end].unsqueeze(1),
+                scales=scales[start:end].unsqueeze(1),
+                weights=weights[start:end],
+                lengths=lengths[start:end],
+                cache=cache,
+                # The extend page table has one row per query row, not per request.
+                page_table=pages[start : start + 1].expand(end - start, -1),
+                max_len=max_len,
+                page_size=page_size,
+                out_pages=page_out[local] if page_out is not None else None,
+                out_raw=raw_out[local],
+                published_blocks=None if published is None else blocks[start:end],
+            )
+            if published is None:
+                block_out[local].copy_(result)
+        gather_row_buffers(shard, rows, outputs, buffers)
+        if published is None:
+            return BlockIds(blocks=blocks, rows_per_request=inputs.rows_per_request)
+        return None
+
+    def _xpu_decode(self, inputs: DecodeInputs, published: Optional[BlockIds]):
+        inputs.reset_outputs()
+        metadata = inputs.paged_metadata
+        rows = inputs.positions.numel()
+        if published is not None:
+            assert published.blocks.shape[0] == rows
+        if rows == 0 or metadata.max_compressed_seq_len == 0:
+            if published is None:
+                return BlockIds(
+                    blocks=torch.empty(
+                        (rows, 0), dtype=torch.int32, device=inputs.positions.device
+                    )
+                )
+            return None
+        data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
+        n = metadata.rows_per_request
+        pages = metadata.page_table[::n].repeat_interleave(n, dim=0).contiguous()
+        blocks = self._xpu_paged_rows(
+            q=data.q_fp4,
+            scales=data.q_sf,
+            weights=data.weights,
+            lengths=metadata.compressed_seq_lens.reshape(-1),
+            cache=data.k_cache,
+            page_table=pages,
+            max_len=metadata.max_compressed_seq_len,
+            page_size=metadata.compressed_page_size,
+            out_pages=inputs.out_page_indices,
+            out_raw=None,
+            published_blocks=None if published is None else published.blocks,
+        )
+        return BlockIds(blocks=blocks) if published is None else None
 
     # ---------- DeepGEMM: flattened-K scores ----------
 

@@ -197,7 +197,9 @@ class TestXpuNativeMoeGuards(CustomTestCase):
             4, 64, device="xpu", dtype=torch.bfloat16, generator=generator
         )
         dispatch_output = SimpleNamespace(
-            hidden_states=hidden, topk_output=_topk_output(4)
+            hidden_states=hidden,
+            topk_output=_topk_output(4),
+            hidden_states_pre_quant=None,
         )
 
         def run(activation):

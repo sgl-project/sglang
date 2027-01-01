@@ -69,14 +69,26 @@ from sglang.srt.speculative.spec_utils import (
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_npu, is_xpu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 logger = logging.getLogger(__name__)
 
+
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
+
+
+def _capturing(device: torch.device) -> bool:
+    """Whether ``device``'s current stream is mid graph capture."""
+    if _is_xpu:
+        return torch.xpu.is_current_stream_capturing()
+    if _is_npu:
+        return torch.npu.is_current_stream_capturing()
+    return _is_cuda and torch.cuda.is_current_stream_capturing()
+
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
@@ -1051,10 +1063,7 @@ class DsparkVerifyEpilogue:
             self.verify_lens_buf[:bs],
             self.inject_gate_buf,
         )
-        if committed_engram and (
-            (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-            or (_is_npu and torch.npu.is_current_stream_capturing())
-        ):
+        if committed_engram and _capturing(candidates.device):
             self.folds_engram_commit = True
         if self._post_fold:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)
@@ -1143,10 +1152,9 @@ class DsparkVerifyEpilogue:
         if self.commit_ctx is None:
             return
         if self.future_relay is None:
-            assert not (
-                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
-                or (_is_npu and torch.npu.is_current_stream_capturing())
-            ), "the future relay is built at a warmup, before capture"
+            assert not _capturing(req_pool_indices.device), (
+                "the future relay is built at a warmup, before capture"
+            )
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
                 device=req_pool_indices.device,

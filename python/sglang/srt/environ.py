@@ -2406,6 +2406,7 @@ class Envs:
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
     # FlashMLA's 2026.09.30 kernels) or "auto" (v41 on SM100, v4 elsewhere).
+    # Unset on XPU with DeepSeek-V4.1: auto (v41_new when the build reads it).
     SGLANG_DSV4_KV_LAYOUT = EnvStr("v4")
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
@@ -2467,7 +2468,8 @@ class Envs:
     # bf16 logits vary with the tile's row count, so picks near the selection
     # floor can differ there. Also shard SM120 ratio-1 verify candidates
     # with static verification, deterministic top-k v2 and overlap disabled.
-    SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
+    # Unset: on for DeepSeek-V4.1 on XPU, off elsewhere.
+    SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(None)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
     SGLANG_OPT_DSV4_NONPAGED_INDEXER_MIN_QUERY_TOKENS = EnvInt(8192)

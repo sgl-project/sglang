@@ -23,14 +23,16 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     fp4_index_logits_decode,
     fp4_index_logits_paged,
 )
-from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack_weights
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils import is_xpu
+from sglang.srt.utils.device import async_h2d, repeat_by_counts
 
 from .types import DecodeInputs, PrefillInputs, RowShard
+
+_is_xpu = is_xpu()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
@@ -41,6 +43,55 @@ if TYPE_CHECKING:
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
 _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
+# fp32 logits per XPU chunk; matches the DeepGEMM budget above.
+_XPU_SCORE_BUDGET_BYTES = 2 << 30
+
+
+def xpu_score_rows_per_chunk(max_len: int) -> int:
+    """Query rows per XPU fp32 logits chunk of width ``max_len``."""
+    return max(1, _XPU_SCORE_BUDGET_BYTES // max(max_len * 4, 1))
+
+
+def xpu_paged_logits(*, q, cache, weights, lengths, page_table, max_len):
+    """fp32 ``[rows, max_len]`` FP4 index logits on XPU; columns at or past a
+    row's ``lengths`` are left unset."""
+    from sgl_kernel import fp4_paged_mqa_logits
+
+    return fp4_paged_mqa_logits(
+        q_fp4=q,
+        kv_cache=cache,
+        weights=weights.float(),
+        seq_lens=lengths,
+        block_tables=page_table,
+        schedule_metadata=None,
+        max_seq_len=max_len,
+        clean_logits=False,
+        zero_invalid_logits=False,
+    )
+
+
+def xpu_paged_topk(*, scores, lengths, page_table, page_size, out_pages, out_raw):
+    """Each row's top-k of ``scores`` below ``lengths``: KV slots into
+    ``out_pages`` (when given) and request-local positions into ``out_raw``."""
+    from sgl_kernel import topk_transform, topk_transform_ragged
+
+    if out_pages is not None:
+        topk_transform(
+            scores=scores,
+            seq_lens=lengths,
+            page_tables=page_table,
+            out_page_indices=out_pages,
+            page_size=page_size,
+            out_raw_indices=out_raw,
+        )
+        return
+    assert out_raw is not None
+    topk_transform_ragged(
+        scores=scores,
+        seq_lens=lengths,
+        out_indices=out_raw,
+        out_offsets=torch.zeros_like(lengths),
+    )
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
@@ -173,6 +224,13 @@ def index_q_and_weights(
     ``indexer.head_weights_raw(x)`` when the caller already projected it."""
     rows, heads = x.shape[0], indexer.n_local_heads
     q, _ = indexer.wq_b(q_lora)
+    if _is_xpu:
+        from sgl_kernel import index_q_rope_pack_weights as index_q_rope_pack_weights
+    else:
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
+            index_q_rope_pack_weights,
+        )
+
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
@@ -227,7 +285,7 @@ def prefill_k_slots(
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
     lens = async_h2d(lens_per_request, dtype=torch.int64, device=device)
     starts_dev = async_h2d(starts, dtype=torch.int64, device=device)
-    request = torch.repeat_interleave(
+    request = repeat_by_counts(
         torch.arange(len(lens_per_request), device=device), lens, output_size=columns
     )
     position = torch.arange(columns, device=device) - starts_dev[request]
@@ -263,7 +321,7 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
     starts_dev = async_h2d(starts, dtype=torch.int32, device=device)
     return PrefillIndexPlan(
-        request_starts=torch.repeat_interleave(
+        request_starts=repeat_by_counts(
             starts_dev,
             inputs.rows_per_request_device.to(torch.int64),
             output_size=num_tokens,
@@ -421,7 +479,7 @@ def prefill_requests(
             repeats = async_h2d(
                 inputs.rows_per_request, dtype=torch.int32, device=pos.device
             )
-        req = torch.repeat_interleave(
+        req = repeat_by_counts(
             inputs.req_pool_indices, repeats, output_size=pos.numel()
         )
     assert inputs.seq_lens_cpu is not None

@@ -17,7 +17,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.dsv4 import (
-    fused_q_indexer_rope_hadamard_fp4_quant,
     fused_q_indexer_rope_hadamard_quant,
     plan_topk_v2,
     topk_transform_paged_aot,
@@ -60,6 +59,8 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.utils import is_cuda, is_hip, is_xpu
+
+_is_xpu = is_xpu()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -798,9 +799,14 @@ class C4IndexerBackendMixin:
             weights = weights.squeeze(2)
         if use_fp4_indexer and not use_aiter_fp4:
             weights = weights.float()
-            if envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
+            if _is_xpu:
+                from sgl_kernel import fp4_paged_mqa_logits
+
+                fn = fp4_paged_mqa_logits
+            elif envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
                 raise RuntimeError("DeepSeek V4 FP4 indexer requires DeepGEMM indexer.")
-            from deep_gemm import fp8_fp4_paged_mqa_logits as fn
+            else:
+                from deep_gemm import fp8_fp4_paged_mqa_logits as fn
         elif use_aiter_fp4:
             fn = None
         elif envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
@@ -814,7 +820,7 @@ class C4IndexerBackendMixin:
                 fn = fp8_paged_mqa_logits_torch_sm120
             else:
                 fn = fp8_paged_mqa_logits_torch
-        elif is_xpu():
+        elif _is_xpu:
             from sgl_kernel import fp8_paged_mqa_logits_triton
 
             # TODO: switch from triton to SYCL when OOM is resolved
@@ -1178,7 +1184,18 @@ class C4Indexer(nn.Module):
                 positions,
             )
             return (q_fp4, q_scale), weight
+        if self.use_fp4_indexer and _is_xpu:
+            # Same signature and return layout as the CUDA op below.
+            from sgl_kernel import fused_q_indexer_rope_hadamard_fp4_quant
+
+            return fused_q_indexer_rope_hadamard_fp4_quant(
+                q, weight, self.weight_scale, self.freqs_cis, positions
+            )
         if self.use_fp4_indexer:
+            from sglang.kernels.ops.attention.dsv4 import (
+                fused_q_indexer_rope_hadamard_fp4_quant,
+            )
+
             return fused_q_indexer_rope_hadamard_fp4_quant(
                 q.contiguous(), weight, self.weight_scale, self.freqs_cis, positions
             )

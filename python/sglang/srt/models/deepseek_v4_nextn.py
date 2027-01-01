@@ -50,6 +50,7 @@ from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
     _DeepSeekV4QuantTargetMapper,
     wo_a_fp8_gemm_enabled,
+    xpu_keeps_mxfp8_wo_a,
 )
 from sglang.srt.runtime_context import get_context, get_parallel
 
@@ -275,6 +276,9 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.quant_config = quant_config
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
+        self.use_xpu_mxfp8_wo_a = not self.wo_a_fp8 and xpu_keeps_mxfp8_wo_a(
+            quant_config
+        )
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
 

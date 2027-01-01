@@ -445,8 +445,9 @@ def expand_index_page_table(
     blocks_per_page = slots_per_page // index_page_size
     if blocks_per_page == 1:
         return page_table
+    # Plain Triton, so XPU takes the same single launch.
     if (
-        page_table.is_cuda
+        (page_table.is_cuda or page_table.is_xpu)
         and page_table.stride(1) == 1
         and blocks_per_page & (blocks_per_page - 1) == 0
     ):

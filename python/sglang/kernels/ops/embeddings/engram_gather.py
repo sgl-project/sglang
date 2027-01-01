@@ -254,7 +254,9 @@ def engram_gather(
     assert dim > 0 and dim & (dim - 1) == 0 and block_size > 0, (dim, block_size)
     assert dim % block_size == 0, (dim, block_size)
     assert (
-        ids.is_cuda and ids.is_contiguous() and ids.dtype in (torch.int32, torch.int64)
+        (ids.is_cuda or ids.is_xpu)
+        and ids.is_contiguous()
+        and ids.dtype in (torch.int32, torch.int64)
     )
     assert out.is_contiguous() and out.dtype == torch.bfloat16
     assert out.device == ids.device and out.shape == (ids.numel(), dim), out.shape

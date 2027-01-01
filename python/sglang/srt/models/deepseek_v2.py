@@ -146,6 +146,7 @@ from sglang.srt.layers.moe.utils import (
     is_deepep_class_backend,
     is_sbo_enabled,
     is_tbo_enabled,
+    shared_expert_tp1_enabled,
     should_add_replicated_moe_output,
     sum_post_experts_output,
     uses_striped_fused_shared_slots,
@@ -165,6 +166,10 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     routed_hidden_size,
 )
 from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
+from sglang.srt.layers.quantization.xpu_mxfp8_fused import (
+    swiglu_clamp_mxfp8,
+    takes_xpu_mxfp8_input,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer
@@ -596,6 +601,9 @@ class DeepseekV2MLP(nn.Module):
                     bias=0,
                     interleaved=False,
                 )
+            elif _is_xpu and takes_xpu_mxfp8_input(self.down_proj):
+                # down_proj takes the MXFP8 straight from the activation kernel.
+                x = swiglu_clamp_mxfp8(gate_up, float(self.swiglu_limit))
             else:
                 M, N = gate_up.shape
                 x = gate_up.new_empty((M, N // 2))
@@ -1040,7 +1048,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_mscclpp()
                 or get_moe_a2a_backend().is_mlu()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
-                or envs.SGLANG_SHARED_EXPERT_TP1.get()
+                or shared_expert_tp1_enabled()
             )
             self.shared_experts = DeepseekV2MLP(
                 hidden_size=config.hidden_size,
