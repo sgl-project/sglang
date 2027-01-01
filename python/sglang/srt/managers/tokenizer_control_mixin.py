@@ -205,6 +205,17 @@ def _check_lora_update_supported() -> None:
         raise ValueError(
             "LoRA is not enabled. Please set `--enable-lora` to enable LoRA."
         )
+    if get_serving().tokenizer_worker_num > 1:
+        # Each tokenizer worker keeps its own LoRA registry; dynamic updates
+        # are not synchronized across workers (issue #31084).
+        raise ValueError(
+            "Dynamic LoRA updates are not supported with "
+            "--tokenizer-worker-num > 1: each tokenizer worker keeps its "
+            "own LoRA registry and dynamic updates are not synchronized "
+            "across workers (https://github.com/sgl-project/sglang/issues/31084). "
+            "Launch with --tokenizer-worker-num 1, or preload adapters at "
+            "startup via --lora-paths."
+        )
     if get_parallel().dp_size != 1:
         raise ValueError(
             "data-parallel replicas are not supported for dynamic lora loading"
