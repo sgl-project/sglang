@@ -332,10 +332,15 @@ async def async_request_trt_llm(
                         data = json.loads(payload_bytes)
                         output.generated_text += data["text_output"]
                         timer.record()
+                        output.success = True
 
-                    output.latency = timer.last_time - st
-                    output.success = True
-                    output.output_len = request_func_input.output_len
+                    if output.success:
+                        output.latency = timer.last_time - st
+                        output.output_len = request_func_input.output_len
+                    else:
+                        output.error = (
+                            "TensorRT-LLM stream ended without an output event"
+                        )
 
                 else:
                     output.error = (
