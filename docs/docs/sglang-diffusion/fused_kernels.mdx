@@ -92,6 +92,7 @@ These fusion families mount under both `quality="lossless"` and
 | Wan NVFP4 linear + GELU | Bias-add and GELU fused into Wan's NVFP4 FFN projection output |
 | Qwen-Image added-QKV | Added Q/K/V projections fused into joint-buffer production |
 | LayerNorm + modulate | `layer_norm(x, weight=(1 + scale), bias=shift)` in place of affine-free LN plus a separate modulate |
+| Wan ROCm Triton LayerNorm + scale/shift | With `SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=1`, standard Wan can fuse the optional gated residual, LayerNorm and modulation in FP32. Rounding can differ from native LayerNorm, so `exact` uses the native path. Video sparse attention retains its separate dispatch. |
 | LTX-2 RMSNorm + modulate | `rms_norm(x) * (1 + scale) + shift` in one launch |
 | HunyuanVideo strided QK RMSNorm | Per-head QK RMSNorm over the packed QKV layout |
 | LingBot Video fused RMSNorm | Replaces the handwritten cast, square, mean, rsqrt, and multiply chain with existing Triton RMSNorm kernels |
@@ -111,7 +112,7 @@ These fusion families mount only under `quality="high"`:
 | Gate RMSNorm (BF16-native) | `RMSNorm + tanh + mul + add` in one pass |
 | SANA-Video BF16-input linear attention | Keeps the first linear-attention GEMM's inputs in BF16 with FP32 accumulation/output; the second GEMM remains FP32 |
 | SANA-Video 2.0 BF16-input softmax attention | Hands the anchor layers' BF16-valued Q/K/V to SDPA without the FP32 upcast, so flash attention is eligible; QK^T, softmax and PV still accumulate in FP32, and only the probabilities round to BF16 before the PV GEMM |
-| Wan ROCm FlyDSL norm + scale/shift | FlyDSL (residual +) norm + scale/shift for Wan on ROCm with `SGLANG_USE_ROCM_FLYDSL`; converts the FP32 gate/modulation operands and residuals to BF16. Below `high`, these layers run the native path |
+| Wan ROCm FlyDSL norm + scale/shift | With `SGLANG_USE_ROCM_FLYDSL=1`, FlyDSL converts the FP32 gate/modulation operands and residuals to BF16. At `high`, eligible FlyDSL kernels take precedence over Triton when both flags are set. |
 
 ## Kernel inventory
 

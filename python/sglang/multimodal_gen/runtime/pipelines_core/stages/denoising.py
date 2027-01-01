@@ -40,6 +40,7 @@ from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
     VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
+    WAN_ROCM_TRITON_NORM_SCALE_SHIFT,
     QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
@@ -218,6 +219,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # Ideogram's reference keeps the norm statistics in fp32; the
     # BF16-native kernel rounds them, which lowers accumulation precision
     ("high", FUSED_GATE_RMSNORM),
+    ("lossless", WAN_ROCM_TRITON_NORM_SCALE_SHIFT),
     # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
     ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
     ("lossless", HUNYUAN_QKNORM),
