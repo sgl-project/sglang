@@ -29,6 +29,17 @@ namespace {
 constexpr size_t kMaxExtendPrepackBytes = 256ULL * 1024 * 1024;
 constexpr int kPrepackSubChunk = 64;
 
+// The window includes the query itself. Cross-attention sees the full encoder.
+inline int right_context(int kv_total, int64_t window, bool is_cross_attn, bool is_causal) {
+  if (is_cross_attn) {
+    return kv_total;
+  }
+  if (is_causal) {
+    return 0;
+  }
+  return window > 0 ? std::min<int64_t>(kv_total, window - 1) : kv_total;
+}
+
 // Pack K tokens in [chunk_start, chunk_start + chunk_len) into VNNI-2 dst (straddling prefix/extend if needed).
 template <typename scalar_t, typename packed_t, typename index_t>
 inline void pack_k_range(
@@ -350,7 +361,8 @@ void extend_attention_kernel_impl(
       const int m_size = std::min(BLOCK_M, seq_len_extend - m);
 
       const int kv_total = is_cross_attn ? static_cast<int>(encoder_lens[bs]) : seq_len;
-      const int kv_end = (!is_cross_attn && is_causal) ? std::min(kv_total, seq_len_prefix + m + m_size) : kv_total;
+      const int right = right_context(kv_total, sliding_window_size, is_cross_attn, is_causal);
+      const int kv_end = std::min(kv_total, seq_len_prefix + m + m_size + right);
       const int kv_start =
           (!is_cross_attn && sliding_window_size > 0)
               ? (std::max(0, seq_len_prefix + m - static_cast<int>(sliding_window_size) + 1) / BLOCK_N) * BLOCK_N
@@ -412,8 +424,7 @@ void extend_attention_kernel_impl(
             /* C     */ s_i);
 
         const bool has_tree_mask_block = (tree_mask != nullptr) && (n + n_size > seq_len_prefix);
-        const bool is_causal_block =
-            !is_cross_attn && is_causal && (tree_mask == nullptr) && (n + n_size - 1 > seq_len_prefix + m);
+        const bool mask_right = tree_mask == nullptr && n + n_size > seq_len_prefix + m + right + 1;
         const bool is_swa_block = !is_cross_attn && (sliding_window_size > 0) &&
                                   (seq_len_prefix + m + m_size - static_cast<int>(sliding_window_size) > n);
         const bool is_first = (n == kv_start);
@@ -437,7 +448,7 @@ void extend_attention_kernel_impl(
 
         for (int row = 0; row < m_size; ++row) {
           const int q_pos = seq_len_prefix + m + row;
-          int valid_n = is_causal_block ? std::min(n_size, std::max(0, q_pos - n + 1)) : n_size;
+          int valid_n = mask_right ? std::clamp(q_pos + right + 1 - n, 0, n_size) : n_size;
           if (is_swa_block) {
             const int swa_mask_cols = std::max(0, q_pos - static_cast<int>(sliding_window_size) + 1 - n);
             if (swa_mask_cols >= valid_n) {
@@ -666,7 +677,8 @@ void extend_attention_kernel_impl(
                              : mb;
       const int m = mb_idx * BLOCK_M;
       const int m_len = std::min(BLOCK_M, esl - m);
-      const int kv_e = (!is_cross_attn && is_causal) ? std::min(kv_total, psl + m + m_len) : kv_total;
+      const int right = right_context(kv_total, sliding_window_size, is_cross_attn, is_causal);
+      const int kv_e = std::min(kv_total, psl + m + m_len + right);
       const int kv_s = (!is_cross_attn && sliding_window_size > 0)
                            ? (std::max(0, psl + m - static_cast<int>(sliding_window_size) + 1) / BLOCK_N) * BLOCK_N
                            : 0;
