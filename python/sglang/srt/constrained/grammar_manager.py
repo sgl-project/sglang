@@ -35,6 +35,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# A prompt continued inside a reasoning block (``continue_final_message``) can
+# close it on its very first token, so thinking never starts.  With a thinking
+# budget set, hold the end token back for this many thinking tokens (never
+# more than the budget) so the reasoning gets started; after the window the
+# model ends its thinking by itself.  Do not ban for the whole budget: that
+# turns "must think" into "must think to the cap".
+CONTINUED_THINK_MIN_TOKENS = 256
+
 
 class GrammarManager:
     def __init__(self, scheduler: Scheduler):
@@ -229,6 +237,10 @@ class GrammarManager:
         thinking_budget = self._get_request_thinking_budget(req)
         if thinking_budget is not None:
             req.grammar.max_think_tokens = thinking_budget
+            if get_request_reasoning_open(req.sampling_params.custom_params):
+                req.grammar.min_think_tokens = min(
+                    thinking_budget, CONTINUED_THINK_MIN_TOKENS
+                )
 
     def process_req_with_grammar(self, req: Req) -> bool:
         # Init grammar cache for this request

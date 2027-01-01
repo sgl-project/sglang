@@ -461,6 +461,31 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         self.assertIs(req.grammar, grammar_obj)
         self.assertEqual(req.grammar.max_think_tokens, 3)
 
+    def test_continued_reasoning_gets_a_min_think_window_within_budget(self):
+        mgr = self._make_mgr()
+        mgr._enable_strict_thinking = True
+        for reasoning_open, budget, expected in (
+            (True, 3, 3),
+            (True, 4096, 256),
+            (False, 3, -1),
+        ):
+            with self.subTest(reasoning_open=reasoning_open, budget=budget):
+                grammar_obj = ReasonerGrammarObject(
+                    grammar=None, think_end_ids=[0], max_think_tokens=99
+                )
+                grammar_obj.maybe_init_reasoning(True)
+                mgr.grammar_backend.init_strict_reasoning_grammar.return_value = (
+                    grammar_obj
+                )
+                custom_params = {"thinking_budget": budget}
+                if reasoning_open:
+                    custom_params[REQUEST_REASONING_OPEN_KEY] = True
+                req = _make_req(custom_params=custom_params)
+                req.require_reasoning = True
+                mgr.process_req_with_grammar(req)
+
+                self.assertEqual(req.grammar.min_think_tokens, expected)
+
 
 class TestAbortRequests(unittest.TestCase):
     def setUp(self):

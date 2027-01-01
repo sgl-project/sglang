@@ -54,6 +54,7 @@ Enable `--reasoning-parser` so responses separate `reasoning_content` from the f
 ### Behavior
 
 - When the budget is spent during thinking, the vocab mask allows only the `</think>` token sequence, so the cap is exact. The model then produces the final answer.
+- A request whose prompt continues inside an open reasoning block (`continue_final_message`) and has a thinking budget also gets a short opening floor: the think-end token is blocked for the first `min(budget, 256)` thinking tokens and then released, so the model ends its thinking by itself. Such a prompt can otherwise close the block on its very first token (0 thinking tokens). The floor is deliberately short — banning the end token for the whole budget would turn "must think" into "must think to the cap", costing latency without an accuracy gain.
 - With strict thinking enabled and no budget set, behavior is unchanged except that model-specific excluded tokens (for Qwen3, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) are blocked during the thinking phase.
 - To apply a server-wide cap to every request, set the environment variable `SGLANG_MAX_THINK_TOKENS` (default `-1`, no cap).
 
