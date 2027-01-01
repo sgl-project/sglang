@@ -13,6 +13,7 @@ Sliding window and attention sink features are supported.
 """
 
 import contextlib
+import functools
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -127,6 +128,29 @@ _PRIMS_TS_TARGET_MULTI_KV_HEAD_MIN_HEADS = 4
 # per block position.
 VERIFY_SHARED_WINDOW = "shared_window"
 VERIFY_PER_POSITION_WINDOW = "per_position_window"
+
+
+@functools.lru_cache(maxsize=None)
+def _verify_window_graph_variants(
+    window: Optional[int], block: int
+) -> Optional[SeqLenBucketGraphVariants]:
+    """The verify graphs of a draft whose narrowest bidirectional sliding
+    window is ``window``, or None when every batch takes the per-position calls.
+
+    One shared window reads what the per-position windows read while the KV,
+    prefix plus block, is at most ``window + 1`` keys. The host lengths bound
+    the prefix: a compact draft's and a DSpark batch's leave out the block, so
+    the limit leaves room for it. Under a draft KV ring they also count the
+    keys below the ring's floor, which only the device holds.
+    """
+    if window is None or block <= 1 or window + 1 <= block:
+        return None
+    return SeqLenBucketGraphVariants(
+        graph_limits=((VERIFY_SHARED_WINDOW, window + 1 - block),),
+        fallback_label=VERIFY_PER_POSITION_WINDOW,
+        uses_max_seq_len_host=True,
+    )
+
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
 
@@ -1084,27 +1108,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ) -> Optional[SeqLenBucketGraphVariants]:
         if capture_forward_mode != ForwardMode.TARGET_VERIFY:
             return None
-        return self._verify_window_graph_variants(captured_req_width)
-
-    def _verify_window_graph_variants(
-        self, block: int
-    ) -> Optional[SeqLenBucketGraphVariants]:
-        """The verify graphs of a bidirectional sliding-window draft, or None
-        when every batch takes the per-position calls.
-
-        One shared window reads what the per-position windows read while the KV
-        is at most ``window_left + 1`` keys. The host lengths may leave out the
-        verify block, so the limit leaves room for it. A DSpark draft batch has
-        no host lengths, only the scheduler's bound on its allocated KV lengths,
-        which no prefix exceeds.
-        """
-        window = self._per_position_verify_window
-        if window is None or block <= 1 or window + 1 <= block:
-            return None
-        return SeqLenBucketGraphVariants(
-            graph_limits=((VERIFY_SHARED_WINDOW, window + 1 - block),),
-            fallback_label=VERIFY_PER_POSITION_WINDOW,
-            uses_max_seq_len_host=True,
+        return _verify_window_graph_variants(
+            self._per_position_verify_window, captured_req_width
         )
 
     def _decode_bidirectional_window_verify(
@@ -2002,7 +2007,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 tokens_per_req = forward_batch.input_ids.shape[0] // batch_size
                 if self._prims_ts is not None:
                     self._prims_ts.prepare(batch_size, tokens_per_req)
-                verify_variants = self._verify_window_graph_variants(tokens_per_req)
+                verify_variants = _verify_window_graph_variants(
+                    self._per_position_verify_window, tokens_per_req
+                )
                 metadata.shares_verify_window = (
                     verify_variants is not None
                     and verify_variants.select(forward_batch) == VERIFY_SHARED_WINDOW

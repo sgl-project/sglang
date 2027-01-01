@@ -1124,6 +1124,8 @@ def test_bidirectional_window_verify_graph_variants(monkeypatch):
     backend, _ = _windowed_ring_backend(monkeypatch)
     variants = backend.get_decode_graph_variants(ForwardMode.TARGET_VERIFY, 8)
     assert variants.capture_labels == (VERIFY_SHARED_WINDOW, VERIFY_PER_POSITION_WINDOW)
+    # Eager verify asks every step, so the policy is built once.
+    assert backend.get_decode_graph_variants(ForwardMode.TARGET_VERIFY, 8) is variants
 
     def select(seq_lens):
         return variants.select(
