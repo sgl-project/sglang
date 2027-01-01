@@ -28,14 +28,23 @@ logger = logging.getLogger(__name__)
 
 @cache_once
 def _block_quota() -> int:
-    # ROCm keeps its original two CTAs; more is unmeasured there.
-    return 2 if is_hip_runtime() else hicache_host_link_block_quota()
+    if not is_hip_runtime():
+        return hicache_host_link_block_quota()
+    return 32 if _gfx1250_transfer() else 2
+
+
+@cache_once
+def _gfx1250_transfer() -> bool:
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return is_hip_runtime() and is_gfx1250_supported()
 
 
 @cache_once
 def _jit_transfer_mamba_module() -> Module:
     return load_jit(
-        "transfer_mamba",
+        "transfer_mamba_gfx1250" if _gfx1250_transfer() else "transfer_mamba",
+        extra_cuda_cflags=["-DSGLANG_MAMBA_GFX1250"] if _gfx1250_transfer() else [],
         cuda_files=["kvcacheio/transfer_mamba.cuh"],
         cuda_wrappers=[
             ("transfer_kv_mamba_pf_lf", "&TransferMambaKernel::run_pf_lf"),
