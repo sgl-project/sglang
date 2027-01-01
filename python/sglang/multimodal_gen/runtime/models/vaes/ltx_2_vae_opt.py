@@ -43,7 +43,7 @@ def maybe_optimize_ltx2_vae(vae: nn.Module) -> nn.Module:
     if getattr(vae, "_sgl_ltx2_gate", None) is not None:
         return vae
 
-    gate = VaeFastPathGate()
+    gate = getattr(vae, "_fast_path_gate", None) or VaeFastPathGate()
     n_res = 0
     n_dec = 0
     for module in vae.modules():
