@@ -113,6 +113,7 @@ class Mxfp8RoutedInputPreQuant(NamedTuple):
 
 class Mxfp4FlashinferTrtllmMoEMethod:
     fuse_routed_scaling_factor_in_topk = True
+    _bypassed_routing_method: Optional[RoutingMethodType] = None
 
     def configure_bypassed_topk(self, config: TopKConfig) -> bool:
         """Select the FlashInfer routing contract before Top-K can be bypassed."""
@@ -329,16 +330,34 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
             cuda_mxfp4_decode_moe_supported,
+            cuda_mxfp4_prefill_moe_supported,
         )
 
         # apply() calls flashinfer with its default SwiGLU and the per-expert clamp
-        layer.use_cuda_mxfp4_decode_moe = cuda_mxfp4_decode_moe_supported(
-            layer,
-            "swiglu",
-            layer.w2_weight.shape[2] * 2,  # after the 128 padding
-            routed_hidden_size(layer),
-            with_bias=False,
-            precision=self.flashinfer_mxfp4_moe_precision,
+        padded_inter = layer.w2_weight.shape[2] * 2  # after the 128 padding
+        hidden_size = routed_hidden_size(layer)
+        can_use_cuda_moe = self._bypassed_routing_method is None
+        layer.use_cuda_mxfp4_decode_moe = (
+            can_use_cuda_moe
+            and cuda_mxfp4_decode_moe_supported(
+                layer,
+                "swiglu",
+                padded_inter,
+                hidden_size,
+                with_bias=False,
+                precision=self.flashinfer_mxfp4_moe_precision,
+            )
+        )
+        layer.use_cuda_mxfp4_prefill_moe = (
+            can_use_cuda_moe
+            and cuda_mxfp4_prefill_moe_supported(
+                layer,
+                "swiglu",
+                padded_inter,
+                hidden_size,
+                with_bias=False,
+                precision=self.flashinfer_mxfp4_moe_precision,
+            )
         )
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             reserve_trtllm_moe_workspace,
@@ -482,7 +501,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         else:
             raise NotImplementedError(f"Unsupported mxfp4 moe precision: {precision}")
 
-        from sglang.kernels.ops.moe import mxfp4_decode_moe
+        from sglang.kernels.ops.moe import mxfp4_decode_moe, mxfp4_prefill_moe
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
             get_trtllm_moe_workspace,
@@ -500,10 +519,15 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             deferred_output_shape = num_tokens > 32
         else:
             deferred_output_shape = 96 < num_tokens <= 384
-        use_cuda_moe = (
-            layer.use_cuda_mxfp4_decode_moe
-            and not bypassed
-            and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+        use_cuda_moe = (not bypassed) and (
+            (
+                layer.use_cuda_mxfp4_decode_moe
+                and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+            )
+            or (
+                layer.use_cuda_mxfp4_prefill_moe
+                and num_tokens <= mxfp4_prefill_moe.MAX_TOKENS
+            )
         )
         symm_output = None
         if not defer_finalize or (deferred_output_shape and not use_cuda_moe):
@@ -645,6 +669,8 @@ def register_fused_all_reduce_comm(*, max_push_size: Optional[int] = None) -> No
     global _fused_all_reduce_lease
     if _fused_all_reduce_lease is not None:
         return
+    if not ar_fusion.fused_push_plane_allowed():
+        return
     from sglang.srt.distributed.device_communicators.symm_workspace import (
         V2_PUSH_SLOT,
         WorkspaceRequest,
@@ -672,10 +698,16 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
     fused collective family.
 
     The deferred-finalize handle type carries its own numeric contract (every
-    producer folds the routed scaling; no consumer rescales)."""
+    producer folds the routed scaling; no consumer rescales).
+
+    The lease is checked first because this runs per boundary per forward: a run
+    that never registered the plane is already answered, and the run-mode reads
+    stay off that path."""
     global _fused_all_reduce_registered
     lease = _fused_all_reduce_lease
     if lease is None or lease.world_size != get_parallel().tp_size:
+        return False
+    if not ar_fusion.fused_push_plane_allowed():
         return False
     if not _fused_all_reduce_registered:
         ar_fusion.register_comm(lease.get_communicator, world_size=lease.world_size)
