@@ -107,9 +107,13 @@ _UNSUPPORTED_OPTIONS = {
     "print_requests": False,
     "prompt_suffix": "",
     "fake_prefill": False,
+    "profile_start_step": None,
     "profile_steps": None,
     "profile_num_steps": None,
     "profile_by_stage": False,
+    "profile_stages": None,
+    "profile_output_dir": None,
+    "profile_prefix": None,
 }
 
 
@@ -136,6 +140,12 @@ def check_supported(args: Any) -> None:
         for name, unset in _UNSUPPORTED_OPTIONS.items()
         if getattr(args, name, unset) != unset
     ]
+    activities = getattr(args, "profile_activities", None)
+    if activities is not None:
+        from sglang.benchmark.options import ServerProfileArgs
+
+        if tuple(activities) != ServerProfileArgs.profile_activities:
+            requested.append("profile_activities")
     if requested:
         raise UnsupportedByRustClient(
             "--rust-client does not implement: "
