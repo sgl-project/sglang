@@ -31,7 +31,7 @@ __Note__: The permissions to trigger CI tests are defined separately according t
 ## Pull Request Merge Process
 1. The author submits a pull request (PR) and fills out the PR checklist.
 2. A bot assigns this PR to a Merge Oncall and @-mentions them. At the same time, GitHub will automatically request reviews from Codeowners.
-3. Someone tags the PR with a `run-ci` label ([help](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests)). Then the author can trigger CI by pushing new commits.
+3. A maintainer (write access, or `can_tag_run_ci_label` in `CI_PERMISSIONS.json`) comments `/tag-and-rerun-ci` ([help](https://docs.sglang.io/developer_guide/contribution_guide.html#how-to-trigger-ci-tests)), which adds the `run-ci` label and approves the PR's current commit. If the PR's author can approve (write access, or `can_tag_run_ci_label`), `run-ci` alone is enough: every push runs CI. Otherwise, after every push a maintainer reviews the new changes and approves the new commit with `/approve-ci`; adding `run-ci` in the UI approves nothing. A command approves only a head pushed before the comment was posted; an edited comment approves nothing.
 4. The Merge Oncall coordinates the review (e.g., asking people to review) and approves the PR; the Codeowners also approve the PR. If the assigned Merge Oncall is not responsive, the author can ping other related Merge Oncalls and Reviewers in the list below.
 5. The code can now be merged:
    - **Ideal case:** For each modified file, one Codeowner has approved the PR. The PR has also passed the required CI tests. Then, anyone with write permission can merge the PR.
@@ -115,8 +115,6 @@ related files
 [@slin1237](https://github.com/slin1237) (Simo Lin)
 
 related files
-- sgl-model-gateway
-- python/sglang/srt/grpc
 - python/sglang/srt/entrypoints
 
 ### Other Notes
@@ -133,7 +131,7 @@ This section lists the oncalls for each hardware platform. The format is @github
 [@Kangyan-Zhou](https://github.com/Kangyan-Zhou) (Kangyan Zhou), [@ch-wan](https://github.com/ch-wan) (Cheng Wan), [@HanHan009527](https://github.com/HanHan009527) (hanhan), [@ishandhanani](https://github.com/ishandhanani) (Ishan Dhanani), [@ShangmingCai](https://github.com/ShangmingCai) (Shangming Cai), [@alisonshao](https://github.com/alisonshao) (Alison Shao).
 
 ### AMD GPUs
-[@saienduri](https://github.com/saienduri) (Sai Enduri), [@HaiShaw](https://github.com/HaiShaw) (Henry HAI)
+[@HaiShaw](https://github.com/HaiShaw) (Henry HAI), [@1am9trash](https://github.com/1am9trash) (Thomas Wang), [@yctseng0211](https://github.com/yctseng0211) (YC Tseng), [@kkHuang-amd](https://github.com/kkHuang-amd) (kk Huang)
 
 ### Intel CPU and XPU
 [@mingfeima](https://github.com/mingfeima) (Mingfei Ma), [@DiweiSun](https://github.com/DiweiSun) (Diwei Sun)

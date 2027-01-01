@@ -38,7 +38,7 @@ Connect to a standalone SGLang Diffusion server.
    - `SGLDiffusion Generate Video`: For text-to-video, image-to-video, and video-to-video (connect a `VIDEO`).
    - Both nodes have an `enhance_prompt` toggle (the server needs `--prompt-enhancer-config`); the rewritten prompt comes out as `revised_prompt`.
    - `SGLDiffusion Generate MiniMax-H3`: For joint video-and-audio on a standalone server.
-4. **LoRA Support**: Use `SGLDiffusion Server Set LoRA` and `SGLDiffusion Server Unset LoRA`.
+4. **LoRA Support**: Use `SGLDiffusion Server Set LoRA` and `SGLDiffusion Server Unset LoRA`. LoRA changes are admin endpoints: launch the server with `--admin-api-key`, and set `SGLANG_ADMIN_API_KEY` to the same key in ComfyUI's environment, or the server answers HTTP 403.
 
 ### Mode 2: Integrated Mode (Tight Integration)
 ComfyUI keeps CLIP, VAE, and the sampler loop. SGLang loads only the DiT and
@@ -157,6 +157,43 @@ Reference workflow files are provided in the `workflows/` directory:
 
 For other workflows supporting the models, you can easily use SGLang by replacing the official `UNET Loader` node with the `SGLDUNETLoader` node. Similarly, for LoRA support, replace the official LoRA loader with the `SGLDiffusion LoRA Loader`.
 
+### Converting a workflow
+
+An offline converter makes those swaps and lists what is left to do by hand. It
+reads a UI or API workflow JSON and needs neither ComfyUI nor a GPU:
+
+```bash
+python -m sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.convert my_workflow.json
+# writes my_workflow_sgld.json and the report my_workflow_sgld.md;
+# -o picks the output path, -o - prints the workflow (report on stderr)
+```
+
+It changes, also inside subgraphs:
+
+- `UNETLoader` / `UnetLoaderGGUF` with an H3 / Qwen-Image / Z-Image / FLUX.1
+  file -> `SGLDUNETLoader`. Other models (e.g. an LTX or Wan stage) stay on
+  ComfyUI.
+- `LoraLoaderModelOnly` and `LoraLoader` whose MODEL comes from an SGLD loader ->
+  `SGLDiffusion LoRA Loader`. That node applies only the diffusion-model half of
+  a LoRA: for `LoraLoader`, the nodes that used its CLIP output are wired to its
+  CLIP input, so the LoRA's text-encoder half is dropped (the report lists each).
+
+The report also lists what it does not convert:
+
+- **Speed-only patch nodes** on the SGLD model (SageAttention patches such as
+  `PathchSageAttentionKJ`, `ModelAttentionBackend`, TeaCache / EasyCache and
+  other step caches, Sol / sparse attention, `TorchCompileModel`). The DiT runs
+  in the SGLD worker, so remove or bypass them and set the equivalent in
+  `SGLDiffusion Options`: `attention_backend` (e.g. `sage_attention2`),
+  `cache_mode` (e.g. `cache_dit` on H3), `execution_mode` (`torch_compile`).
+  The report names every MODEL -> MODEL node on the SGLD model except
+  `ModelSampling*`.
+- **LoRA stack nodes** (rgthree Power Lora Loader, AusBoss, LoraManager): replace
+  them with chained `SGLDiffusion LoRA Loader` nodes, one per LoRA.
+
+Without conversion, a stock LoRA or patch node on an SGLD model fails at run time
+with an error that names the converter.
+
 To use these workflows:
 1. Open ComfyUI.
 2. Load the workflow JSON file from the `workflows/` directory.
@@ -225,7 +262,7 @@ flowchart LR
 Per sampler step:
 
 1. The adapter turns ComfyUI `apply_model` tensors into an SGLang `Req`.
-2. Local ZMQ pickle replaces CUDA tensors with IPC handles so latents stay on GPU.
+2. Local ZMQ messages carry CUDA IPC handles in MessagePack so latents stay on GPU.
 3. Rank 0 materializes the handles. Multi-rank `comfyui_mode` then detaches CUDA tensors and broadcasts them over NCCL; the general SP / CFG / TP path is still the original whole-list `broadcast_pyobj`.
 4. The worker pipeline is the native model class with modules trimmed to `transformer` + pass-through scheduler. A single-file checkpoint goes through `comfyui_checkpoints`. After the first step, conditioning stays in a worker session; later steps send latents and the timestep.
 

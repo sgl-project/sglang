@@ -33,7 +33,7 @@ from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.quant_ref_utils import nvfp4_kv_quantize
 
-register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 DEVICE = "cuda"
 FP8 = torch.float8_e4m3fn
@@ -287,9 +287,14 @@ def test_fused_indexer_on_nvfp4_matches_two_pass_selection(
 )
 @pytest.mark.parametrize("prefix,q_len", [(20000, 300), (0, 2048)])
 @pytest.mark.parametrize("kv_scale", [1.0, 0.5])
-@pytest.mark.parametrize("pair_min_tokens", [1 << 30, 1], ids=["decode", "pair"])
+@pytest.mark.parametrize(
+    "pair_min_tokens,num_q_heads",
+    # 8 = 64 heads at tp8: half the 16-row tile, and no pair kernel
+    [(1 << 30, NUM_Q_HEADS), (1, NUM_Q_HEADS), (1 << 30, 8)],
+    ids=["decode", "pair", "decode-tp8"],
+)
 def test_gluon_prefill_on_fp8_kv_matches_triton(
-    monkeypatch, prefix, q_len, kv_scale, pair_min_tokens
+    monkeypatch, prefix, q_len, kv_scale, pair_min_tokens, num_q_heads
 ):
     """Gluon on an fp8 pool must attend like the Triton kernel, scales included."""
     monkeypatch.setattr(
@@ -297,7 +302,7 @@ def test_gluon_prefill_on_fp8_kv_matches_triton(
     )
     seq, b = _extend(prefix, q_len)
     topk = _topk(q_len, seq, b)
-    q = torch.randn(q_len, NUM_Q_HEADS, 128, device=DEVICE, dtype=torch.bfloat16)
+    q = torch.randn(q_len, num_q_heads, 128, device=DEVICE, dtype=torch.bfloat16)
     k = (torch.randn(seq + 256, 1, 128, device=DEVICE) * 2).to(FP8)
     v = (torch.randn(seq + 256, 1, 128, device=DEVICE) * 2).to(FP8)
     seq_lens_cpu = torch.tensor([seq])

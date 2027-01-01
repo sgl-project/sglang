@@ -30,6 +30,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.helios import (
     HeliosMidConfig,
     HeliosT2VConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
+    HiDreamO1ImagePipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
     FastHunyuanConfig,
     HunyuanConfig,
@@ -46,6 +49,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
     LingBotVideoMoEPipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
+    LingBotVLA2PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
     LingBotWorldCausalDMDConfig,
@@ -75,7 +81,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.stablediffusion3 import (
     StableDiffusion3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
-    SelfForcingWanT2V480PConfig,
+    Wan2_2_S2V_14B_Config,
     WanI2V480PConfig,
     WanI2V720PConfig,
     WanT2V480PConfig,
@@ -95,6 +101,7 @@ __all__ = [
     "HeliosT2VConfig",
     "HunyuanConfig",
     "FastHunyuanConfig",
+    "HiDreamO1ImagePipelineConfig",
     "Hunyuan3D2PipelineConfig",
     "HunyuanImage3PipelineConfig",
     "Ideogram4PipelineConfig",
@@ -115,13 +122,14 @@ __all__ = [
     "WanI2V480PConfig",
     "WanT2V720PConfig",
     "WanI2V720PConfig",
-    "SelfForcingWanT2V480PConfig",
+    "Wan2_2_S2V_14B_Config",
     "ZImagePipelineConfig",
     "LTX2PipelineConfig",
     "LTX23PipelineConfig",
     "LingBotWorldCausalDMDConfig",
     "LingBotWorldV2CausalDMDConfig",
     "LingBotVideoMoEPipelineConfig",
+    "LingBotVLA2PipelineConfig",
     "FastH3PipelineConfig",
     "MiniMaxH3PipelineConfig",
 ]

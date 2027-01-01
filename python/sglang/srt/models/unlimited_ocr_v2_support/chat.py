@@ -15,9 +15,9 @@ import uuid
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, Optional
 
+import meteorjson
 import msgspec
-import orjson
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from sglang.srt.configs.model_config import UNLIMITED_OCR_V2_ARCH
 from sglang.srt.configs.unlimited_ocr import merge_mm_processor_kwargs
@@ -28,19 +28,21 @@ from sglang.srt.configs.unlimited_ocr_v2 import (
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionResponse,
     ChatCompletionStreamResponse,
+    CompletionTokensDetails,
     PromptTokensDetails,
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import should_include_usage
-from sglang.srt.environ import envs
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.models.unlimited_ocr_v2_support import (
     document_prefetch as uocr_doc_prefetch,
 )
 from sglang.srt.models.unlimited_ocr_v2_support import document_reuse as uocr_doc_reuse
 from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.runtime_context import get_mm, get_serving
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
@@ -53,7 +55,6 @@ def _is_context_error_message(message: str) -> bool:
     return any(
         marker in message
         for marker in (
-            "longer than the model's context length",
             "exceeds the model's maximum context length",
             "Multimodal prompt is too long after expanding multimodal tokens",
             "exceeds the maximum allowed length",
@@ -65,8 +66,8 @@ def _is_doc_split_context_error(response) -> bool:
     if not isinstance(response, ORJSONResponse) or response.status_code != 400:
         return False
     try:
-        message = orjson.loads(response.body).get("message", "")
-    except orjson.JSONDecodeError:
+        message = meteorjson.loads(response.body).get("message", "")
+    except meteorjson.JSONDecodeError:
         return False
     return _is_context_error_message(message)
 
@@ -442,6 +443,7 @@ def _merged_usage(batches) -> UsageInfo:
         if detail_rows
         else None
     )
+    reasoning_tokens = sum(batch.get("reasoning_tokens", 0) for batch in batches)
     return UsageInfo(
         prompt_tokens=sum(batch["prompt_tokens"] for batch in batches),
         completion_tokens=sum(batch["completion_tokens"] for batch in batches),
@@ -449,7 +451,10 @@ def _merged_usage(batches) -> UsageInfo:
             batch["prompt_tokens"] + batch["completion_tokens"] for batch in batches
         ),
         prompt_tokens_details=prompt_details,
-        reasoning_tokens=sum(batch.get("reasoning_tokens", 0) for batch in batches),
+        reasoning_tokens=reasoning_tokens,
+        completion_tokens_details=CompletionTokensDetails(
+            reasoning_tokens=reasoning_tokens
+        ),
     )
 
 
@@ -879,9 +884,6 @@ class ChatDocSplitter:
                 "doc-split requires a positive token budget"
             )
         progress = _SplitProgress(remaining_tokens=int(original_max_tokens))
-        prefetch = (
-            envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.get() and doc_reuse_id is not None
-        )
         pending = None
         try:
             for bi, (lo, hi, emit_from) in enumerate(plan):
@@ -911,7 +913,11 @@ class ChatDocSplitter:
                     sub_rid = sub.rid
                     task = asyncio.ensure_future(self._handle_window(sub, raw_request))
                 # 2. send the successor before awaiting this window's response
-                if prefetch and bi + 1 < len(plan):
+                expected_predecessor = None
+                if doc_reuse_id is not None and bi + 1 < len(plan):
+                    if isinstance(self._tokenizer_manager, TokenizerManager):
+                        self._tokenizer_manager.expect_predecessor_dispatch(sub_rid)
+                        expected_predecessor = sub_rid
                     pending = self._prefetch_window(
                         request,
                         raw_request,
@@ -921,7 +927,13 @@ class ChatDocSplitter:
                         doc_reuse_id=doc_reuse_id,
                         after=sub_rid,
                     )
-                response = await task
+                try:
+                    response = await task
+                finally:
+                    if expected_predecessor is not None:
+                        self._tokenizer_manager.clear_predecessor_dispatch(
+                            expected_predecessor
+                        )
                 if not isinstance(response, ChatCompletionResponse):
                     # a rejected window cannot release its parked successor
                     if pending is not None:
@@ -1068,9 +1080,6 @@ class ChatDocSplitter:
             doc_reuse_id=doc_reuse_id,
             rids=rids,
         )
-        prefetch = (
-            envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.get() and doc_reuse_id is not None
-        )
         current = pending = None
         try:
             pending = open_window(bi=0, remaining=totals.remaining)
@@ -1082,7 +1091,7 @@ class ChatDocSplitter:
                 has_next = bi + 1 < len(plan)
                 try:
                     async for delta in chunks:
-                        if prefetch and has_next and pending is None:
+                        if doc_reuse_id is not None and has_next and pending is None:
                             pending = open_window(
                                 bi=bi + 1, remaining=totals.remaining, after=rids[-1]
                             )

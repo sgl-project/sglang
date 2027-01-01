@@ -1,13 +1,13 @@
 # Generates a PEP 503 simple index for sgl-fa3 wheels under
 # sgl-whl/cu<version>/sgl-fa3/index.html. Mirrors update_flashmla_whl_index.py
-# so consumers can `pip install sgl-fa3 --extra-index-url https://...whl/cu130`.
+# so consumers can `pip install sgl-fa3 --extra-index-url https://...whl/cu134`.
 
 import argparse
 import hashlib
 import pathlib
 import re
 
-SUPPORTED_CUDA_VERSIONS = ["130"]
+SUPPORTED_CUDA_VERSIONS = ["134"]
 
 
 def update_wheel_index(cuda_version, wheel_dir):

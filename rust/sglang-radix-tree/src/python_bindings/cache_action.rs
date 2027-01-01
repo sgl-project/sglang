@@ -10,8 +10,12 @@ use crate::cache_action::{
 impl FreeDeviceKV {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
-        let indices = PyList::new(py, self.indices.into_iter().map(PyTensor))?;
-        (tag, indices).into_py_any(py)
+        let indices = self
+            .indices
+            .into_iter()
+            .map(|free| device_free_to_py(py, free))
+            .collect::<PyResult<Vec<_>>>()?;
+        (tag, PyList::new(py, indices)?).into_py_any(py)
     }
 }
 
@@ -19,12 +23,13 @@ impl FreeDeviceKVFullOnly {
     pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
         let indices = PyList::new(py, self.indices.into_iter().map(PyTensor))?;
-        (tag, indices).into_py_any(py)
+        (tag, indices, self.tree_owned).into_py_any(py)
     }
 }
 
 impl BackupKV {
-    pub(crate) fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    #[doc(hidden)]
+    pub fn into_py_tagged(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let tag = self.tag();
         (tag, self.node_ids).into_py_any(py)
     }
