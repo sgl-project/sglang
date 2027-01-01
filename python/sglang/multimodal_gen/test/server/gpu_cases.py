@@ -3,9 +3,11 @@ import shlex
 from dataclasses import replace
 from pathlib import Path
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_FLUX2_FP8_TRANSFORMER,
+    MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
     MODELOPT_FLUX2_NVFP4_WEIGHTS,
     MODELOPT_HUNYUANVIDEO_FP8_TRANSFORMER,
     MODELOPT_NVFP4_B200_ENV_VARS,
@@ -810,6 +812,17 @@ else:
             run_perf_check=True,
         ),
         _make_modelopt_ci_case(
+            "flux_2_klein_modelopt_nvfp4_t2i",
+            model_path=MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
+            modality="image",
+            sampling_params=T2I_sampling_params,
+            extras=[],
+            env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
+            run_consistency_check=True,
+            run_perf_check=True,
+            disabled="reducing CI load;",
+        ),
+        _make_modelopt_ci_case(
             "ideogram4_nvfp4_t2i",
             model_path="Comfy-Org/Ideogram-4",
             modality="image",
@@ -895,6 +908,65 @@ MINIMAX_H3_IMAGE_B200_CASES = [
 ]
 
 ONE_GPU_B200_CASES = ONE_GPU_MODELOPT_NVFP4_CASES + MINIMAX_H3_IMAGE_B200_CASES
+
+# Use assembled checkpoints on the runner data disk. The two sources have
+# different load costs and need separate performance and audio/video references.
+_MAGI2_BASE_SERVER = DiffusionServerArgs(
+    model_path=str(Path(envs.SGLANG_DIFFUSION_CACHE_ROOT) / "MAGI-2-NVFP4"),
+    modality="video",
+    num_gpus=4,
+    ulysses_degree=4,
+    extras=[
+        "--attention-backend fa",
+        "--use-fsdp-inference false",
+        "--warmup-mode off",
+        "--component-residency all=component-offload text_encoder=layerwise-offload dit=resident",
+    ],
+    env_vars={
+        "HF_HUB_OFFLINE": "1",
+        "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+        "SGLANG_MAGI2_BASE_TIER": "nvfp4_cost",
+        "SGLANG_DIFFUSION_SYNC_STAGE_PROFILING": "1",
+    },
+)
+_MAGI2_BASE_T2VA = DiffusionSamplingParams(
+    prompt="A ferry crosses a quiet harbor. Waves lap against the hull.",
+    output_size="1280x720",
+    seconds=2,
+    num_frames=50,
+    expect_audio_output=True,
+    extras={
+        "quality": "high",
+        "enable_cache_dit": False,
+        "guidance_scale": 1,
+        "num_inference_steps": 16,
+        "seed": 42,
+    },
+)
+
+FOUR_GPU_B200_CASES = [
+    DiffusionTestCase(
+        "magi2_base_t2va_nvfp4_cost",
+        _MAGI2_BASE_SERVER,
+        _MAGI2_BASE_T2VA,
+        perf_repeat_requests=2,
+        run_component_accuracy_check=False,
+        run_models_api_check=False,
+        run_t2v_input_reference_check=False,
+    ),
+    DiffusionTestCase(
+        "magi2_base_t2va_bf16_cost",
+        replace(
+            _MAGI2_BASE_SERVER,
+            model_path=str(Path(envs.SGLANG_DIFFUSION_CACHE_ROOT) / "MAGI-2"),
+        ),
+        _MAGI2_BASE_T2VA,
+        perf_repeat_requests=2,
+        run_component_accuracy_check=False,
+        run_models_api_check=False,
+        run_t2v_input_reference_check=False,
+    ),
+]
 
 MINIMAX_H3_FOUR_GPU_H100_CASES = [
     DiffusionTestCase(

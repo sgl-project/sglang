@@ -52,6 +52,7 @@ def _make_dispatcher(*, dispatch_type, max_num_tokens, quant_config):
     dispatcher.ep_size = 1
     dispatcher.invalid_token_expert_id = 8
     dispatcher.payload_in_workspace = False
+    dispatcher._keep_fp32_topk_weights = False
     dispatcher.quant_config = quant_config
     dispatcher.moe_a2a = _RecordingCommunication()
     dispatcher.decode_a2a_namespace = _WorkspaceNamespace.DECODE
