@@ -127,6 +127,28 @@ def send_one_prompt(
 ):
     base_url = resolve_base_url(args.base_url, args.host, args.port)
 
+    prompt_text = args.prompt
+    # If need image
+    if args.image:
+        assert args.batch_size == 1 and not args.random_input_len
+        prompt_text = (
+            "Human: Describe this image in a very short sentence.\n\nAssistant:"
+        )
+        image_data = "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png"
+    elif args.many_images:
+        prompt_text = (
+            "Human: I have one reference image and many images."
+            "Describe their relationship in a very short sentence.\n\nAssistant:"
+        )
+        image_data = [
+            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
+            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
+            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
+            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
+        ]
+    else:
+        image_data = None
+
     # Construct the input
     if args.random_input_len is not None:
         # Generate random input ids within the vocab size
@@ -145,35 +167,14 @@ def send_one_prompt(
         # Use the user inputs
         input_ids = None
         if args.batch_size == 1:
-            prompt = args.prompt
+            prompt = prompt_text
         else:
             if args.different_prompts:
                 prompt = [
-                    f"Test case {i + 1}: " + args.prompt for i in range(args.batch_size)
+                    f"Test case {i + 1}: " + prompt_text for i in range(args.batch_size)
                 ]
             else:
-                prompt = [args.prompt] * args.batch_size
-
-    # If need image
-    if args.image:
-        assert args.batch_size == 1 and not args.random_input_len
-        args.prompt = (
-            "Human: Describe this image in a very short sentence.\n\nAssistant:"
-        )
-        image_data = "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png"
-    elif args.many_images:
-        args.prompt = (
-            "Human: I have one reference image and many images."
-            "Describe their relationship in a very short sentence.\n\nAssistant:"
-        )
-        image_data = [
-            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
-            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
-            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
-            "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png",
-        ]
-    else:
-        image_data = None
+                prompt = [prompt_text] * args.batch_size
 
     # If need json output
     if args.json:
