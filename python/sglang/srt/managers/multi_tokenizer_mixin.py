@@ -77,6 +77,7 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
+from sglang.srt.managers.worker_rid import strip_any_worker_rid_suffix
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
 from sglang.srt.runtime_context import (
@@ -571,7 +572,7 @@ class MultiTokenizerRouter:
                         # A broadcast can lose the race to dispatch or to a
                         # timeout. Keep the owner until we know which won.
                         self._shm_waiter_workers[rid] = ipc_name
-                        if rid in self.pending_aborts:
+                        if self._has_pending_abort(rid):
                             self.socket_mapping.send_output(
                                 ipc_name, AbortBroadcastReq(rid=rid, abort_all=False)
                             )
@@ -579,12 +580,12 @@ class MultiTokenizerRouter:
                         # No generate will follow this unregister. An abort
                         # for this waiter must not survive into the next RID.
                         del self._shm_waiter_workers[rid]
-                        self.pending_aborts.discard(rid)
+                        self._discard_pending_abort(rid)
                 continue
 
             if isinstance(recv_obj, AbortConsumedReq):
                 for rid in recv_obj.rids:
-                    self.pending_aborts.discard(rid)
+                    self._discard_pending_abort(rid)
                     if self._shm_waiter_workers is not None:
                         self._shm_waiter_workers.pop(rid, None)
                 continue
@@ -644,8 +645,27 @@ class MultiTokenizerRouter:
         return [
             req.rid
             for req in tokenized_requests(recv_obj)
-            if self.pending_aborts.consume(req.rid)
+            if self._consume_pending_abort(req.rid)
         ]
+
+    # A worker that does not hold a request forwards its abort under the rid the
+    # client sent, while the request itself arrives under its own worker's suffix.
+    def _has_pending_abort(self, rid: str) -> bool:
+        return (
+            rid in self.pending_aborts
+            or strip_any_worker_rid_suffix(rid) in self.pending_aborts
+        )
+
+    def _consume_pending_abort(self, rid: str) -> bool:
+        found = self._has_pending_abort(rid)
+        self._discard_pending_abort(rid)
+        return found
+
+    def _discard_pending_abort(self, rid: Optional[str]) -> None:
+        if rid is None:
+            return
+        self.pending_aborts.discard(rid)
+        self.pending_aborts.discard(strip_any_worker_rid_suffix(rid))
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""
@@ -656,12 +676,12 @@ class MultiTokenizerRouter:
     async def _distribute_result_to_workers(self, recv_obj):
         if isinstance(recv_obj, BaseReq):
             # Any output shows the scheduler held the rid: the abort took effect.
-            self.pending_aborts.discard(recv_obj.rid)
+            self._discard_pending_abort(recv_obj.rid)
             ipc_names = [recv_obj.http_worker_ipc]
         elif isinstance(recv_obj, BaseBatchReq):
             if self.pending_aborts:
                 for rid in recv_obj.rids or []:
-                    self.pending_aborts.discard(rid)
+                    self._discard_pending_abort(rid)
             ipc_names = recv_obj.http_worker_ipcs
         else:
             raise ValueError(f"Unknown recv_obj type: {type(recv_obj)}")
