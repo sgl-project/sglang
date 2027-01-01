@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -45,7 +46,6 @@ class StridedRun(msgspec.Struct, frozen=True):
 
 
 _DONE = Result(Status.DONE)
-_PENDING = Result(Status.PENDING)
 
 # (ptr, length, device): one engine registration.
 _Region = Tuple[int, int, int]
@@ -88,19 +88,22 @@ class NixlRemoteBuffers(RemoteBuffers):
         self.devices = devices
 
 
+class NixlTransferError(RuntimeError):
+    """A post or poll failed, so a NIC may still be touching the buffers."""
+
+    def __init__(self, reason: str, *, rejected: bool = False):
+        super().__init__(reason)
+        self.rejected = rejected
+
+
+class NixlFailure(Result, frozen=True, kw_only=True):
+    # Keep creation errors distinct from writes whose completion is unknown.
+    error: Exception
+
+
 class NixlHandle(Handle):
-    def __init__(
-        self,
-        *,
-        xfer: Any = None,
-        result: Optional[Result] = None,
-        error: Optional[BaseException] = None,
-    ):
-        self.xfer = xfer
-        # Set once final; a handle that never posted starts final.
+    def __init__(self, result: Result):
         self.result = result
-        # What NIXL raised creating, posting or polling this transfer, if anything.
-        self.error = error
 
 
 class _Layout(msgspec.Struct, frozen=True):
@@ -114,6 +117,8 @@ class _Layout(msgspec.Struct, frozen=True):
 
 
 class NixlTransport(Transport):
+    """Synchronous writes over a NIXL agent shared by the transfer workers."""
+
     def __init__(self, *, agent: Any):
         # One agent per KVManager, owned here: close() also drops its peers.
         self._agent = agent
@@ -240,6 +245,9 @@ class NixlTransport(Transport):
 
         A key keeps its address while a local prepared layout uses it: that
         dlist holds the address it had when prepared."""
+        # Fresh scratch keys need no scan of concurrently changing layouts.
+        if not keys:
+            return
         in_use = {
             run.key
             for layout in self._layouts.get(None, {}).values()
@@ -414,8 +422,10 @@ class NixlTransport(Transport):
     def write_all(
         self, remote: NixlRemoteBuffers, copies: Sequence[Copy]
     ) -> List[NixlHandle]:
-        """One NIXL transfer per (source, destination) memory kind: a NIXL
-        descriptor list holds a single memory kind."""
+        """NIXL requires one descriptor list per memory kind. Finish each
+        group before submitting the next and report one final result."""
+        if not copies:
+            return []
         groups: Dict[Tuple[str, str], List[Copy]] = {}
         for c in copies:
             kinds = (
@@ -423,14 +433,16 @@ class NixlTransport(Transport):
                 _mem_kind(remote.devices[c.dst]),
             )
             groups.setdefault(kinds, []).append(c)
-        return [
-            self._post_copies(remote=remote, kinds=kinds, copies=group)
-            for kinds, group in groups.items()
-        ]
+        try:
+            for kinds, group in groups.items():
+                self._write_copies(remote, kinds, group)
+        except Exception as exc:
+            return [NixlHandle(NixlFailure(Status.FAILED, reason=str(exc), error=exc))]
+        return [NixlHandle(_DONE)]
 
-    def _post_copies(
-        self, *, remote: NixlRemoteBuffers, kinds: Tuple[str, str], copies: List[Copy]
-    ) -> NixlHandle:
+    def _write_copies(
+        self, remote: NixlRemoteBuffers, kinds: Tuple[str, str], copies: List[Copy]
+    ) -> None:
         src_reqs = np.vstack(
             [self._descs(*self._locate(None, c.src), c.ranges[:, 0], c) for c in copies]
         )
@@ -440,20 +452,13 @@ class NixlTransport(Transport):
                 for c in copies
             ]
         )
-        try:
-            xfer = self._agent.initialize_xfer(
-                "WRITE",
-                self._agent.get_xfer_descs(src_reqs, kinds[0]),
-                self._agent.get_xfer_descs(dst_reqs, kinds[1]),
-                remote.agent_name,
-            )
-        except Exception as e:
-            reason = f"NIXL could not create the transfer: {e}"
-            return NixlHandle(result=Result(Status.FAILED, reason=reason), error=e)
-        if not xfer:
-            reason = "NIXL could not create the transfer"
-            return NixlHandle(result=Result(Status.FAILED, reason=reason))
-        return self._post(xfer)
+        xfer = self._agent.initialize_xfer(
+            "WRITE",
+            self._agent.get_xfer_descs(src_reqs, kinds[0]),
+            self._agent.get_xfer_descs(dst_reqs, kinds[1]),
+            remote.agent_name,
+        )
+        self._transfer_sync(xfer)
 
     def _locate(
         self, remote: Optional[NixlRemoteBuffers], key: BufferKey
@@ -550,55 +555,41 @@ class NixlTransport(Transport):
         remote: NixlRemoteBuffers,
         dst_layout: str,
         dst_indices: np.ndarray,
-    ) -> List[NixlHandle]:
+    ) -> None:
         """Write the blocks of local `src_layout` at `src_indices` into those of
         the peer's `dst_layout` at `dst_indices`."""
         src = self._layouts[None][src_layout].dlist
         dst = self._layouts[remote][dst_layout].dlist
-        try:
-            xfer = self._agent.make_prepped_xfer(
-                "WRITE", src, src_indices, dst, dst_indices
-            )
-        except Exception as e:
-            reason = f"NIXL could not create the transfer: {e}"
-            return [NixlHandle(result=Result(Status.FAILED, reason=reason), error=e)]
-        if not xfer:
-            reason = "NIXL could not create the transfer"
-            return [NixlHandle(result=Result(Status.FAILED, reason=reason))]
-        return [self._post(xfer)]
+        xfer = self._agent.make_prepped_xfer(
+            "WRITE", src, src_indices, dst, dst_indices
+        )
+        self._transfer_sync(xfer)
 
-    def _post(self, xfer: Any) -> NixlHandle:
-        # The NIXL Python API raises on a failed post rather than returning "ERR".
+    def _transfer_sync(self, xfer: Any) -> None:
+        if not xfer:
+            raise RuntimeError("NIXL could not create the transfer")
+        # A rejected post can already have writes on the wire. Creation
+        # failures above are safe to report without suppressing the abort ACK.
         try:
             state = self._agent.transfer(xfer)
-        except Exception as e:
-            reason, error = f"NIXL rejected the post: {e}", e
-        else:
-            if state != "ERR":
-                return NixlHandle(xfer=xfer)
-            reason, error = "NIXL rejected the post", None
-        return NixlHandle(
-            xfer=xfer, result=Result(Status.FAILED, reason=reason), error=error
-        )
+        except Exception as exc:
+            raise NixlTransferError(
+                f"NIXL rejected the post: {exc}", rejected=True
+            ) from exc
+        if state == "ERR":
+            raise NixlTransferError("NIXL rejected the post", rejected=True)
+        while state != "DONE":
+            try:
+                state = self._agent.check_xfer_state(xfer)
+            except Exception as exc:
+                raise NixlTransferError(f"NIXL state unreadable: {exc}") from exc
+            if state == "ERR":
+                raise NixlTransferError("NIXL reported ERR")
+            if state != "DONE":
+                time.sleep(0)
 
     def status(self, handle: NixlHandle) -> Result:
-        if handle.result is not None:
-            return handle.result
-        try:
-            state = self._agent.check_xfer_state(handle.xfer)
-        except Exception as e:
-            # Not proof that the write into the peer's memory is over.
-            result = Result(Status.FAILED, reason=f"NIXL state unreadable: {e}")
-            handle.error = e
-        else:
-            if state == "DONE":
-                result = _DONE
-            elif state == "ERR":
-                result = Result(Status.FAILED, reason="NIXL reported ERR")
-            else:
-                return _PENDING
-        handle.result = result
-        return result
+        return handle.result
 
     def close(self) -> None:
         self._layouts.clear()
