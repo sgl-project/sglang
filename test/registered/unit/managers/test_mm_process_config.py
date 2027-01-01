@@ -135,6 +135,37 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
 
+    def test_single_worker_yields_to_tokenizer_loop_and_serializes_calls(self):
+        """The loop can run a callback while two batches share one worker."""
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultiModalProcessorOutput,
+        )
+
+        proc = self._make_processor({}, mm_processor_worker_num=1)
+        self.addCleanup(proc.shutdown)
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            caller = threading.get_ident()
+
+            def process(batch, tokens):
+                worker = threading.get_ident()
+                self.assertNotEqual(worker, caller)
+                resumed = threading.Event()
+                loop.call_soon_threadsafe(resumed.set)
+                self.assertTrue(resumed.wait(timeout=5))
+                return worker
+
+            proc.process_and_combine_mm_data = process
+            batch = BaseMultiModalProcessorOutput(input_text="")
+            first, second = await asyncio.gather(
+                proc.process_and_combine_mm_data_async(batch, None),
+                proc.process_and_combine_mm_data_async(batch, None),
+            )
+            self.assertEqual(first, second)
+
+        asyncio.run(run())
+
     def _decode_slots(self, **kwargs):
         from transformers import BaseImageProcessor
 
