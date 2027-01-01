@@ -2217,6 +2217,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             # user-facing hint still reports when headroom allows resident mode.
             return COMPONENT_OFFLOAD if mode == SNAPSHOT_OFFLOAD else mode
 
+        use_dtypes = self._residency_component_use_dtypes()
         candidates = collect_residency_targets(
             modules=modules,
             residency_mode_of=_hint_residency_mode,
@@ -2231,7 +2232,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             # this hint only consumes permanent-residency targets; HostPin
             # alternatives cannot change its answer
             allow_host_pin_reallocation=False,
-            mixed_dtype_components=self._mixed_dtype_residency_components(),
+            mixed_dtype_components={
+                name for name, dtypes in use_dtypes.items() if len(dtypes) > 1
+            },
+            component_use_dtypes=use_dtypes,
             h2d_bandwidth=self._resolve_h2d_bandwidth(),
         )
 
@@ -2373,6 +2377,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     ) -> list[ResidencyTarget]:
         assert self.pipeline is not None
         modules = self._auto_residency_modules()
+        use_dtypes = self._residency_component_use_dtypes()
         return collect_residency_targets(
             modules=modules,
             residency_mode_of=self.server_args.residency_mode,
@@ -2381,7 +2386,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             custom_strategy_names=self._fixed_custom_residency_strategy_names(),
             num_inference_steps=workload.num_inference_steps,
             allow_host_pin_reallocation=allow_host_pin_reallocation,
-            mixed_dtype_components=self._mixed_dtype_residency_components(),
+            mixed_dtype_components={
+                name for name, dtypes in use_dtypes.items() if len(dtypes) > 1
+            },
+            component_use_dtypes=use_dtypes,
             required_resident_components={
                 name
                 for name in modules
@@ -2896,15 +2904,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             skip_reason=skip_reason,
         )
 
-    def _mixed_dtype_residency_components(self) -> set[str]:
+    def _residency_component_use_dtypes(self) -> dict[str, set[torch.dtype | None]]:
         if self.pipeline is None:
-            return set()
+            return {}
         manager = get_global_component_residency_manager(
             self.pipeline, self.server_args
         )
-        return manager.components_with_mixed_use_dtypes(
-            self.pipeline.stages, self.server_args
-        )
+        return manager.component_use_dtypes(self.pipeline.stages, self.server_args)
 
     def _auto_residency_modules(self) -> dict[str, object]:
         assert self.pipeline is not None
