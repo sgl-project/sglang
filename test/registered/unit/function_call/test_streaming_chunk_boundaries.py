@@ -639,6 +639,35 @@ class TestStreamingChunkBoundaries(CustomTestCase):
                     EXPECTED_CALLS,
                 )
 
+    def test_deepseekv31_quoted_call_end(self):
+        """A call-end marker inside a JSON string must reach the client exactly once."""
+        marker = "<｜tool▁call▁end｜>"
+        args = {"city": f"before {marker} after"}
+        header = "<｜tool▁call▁begin｜>get_weather<｜tool▁sep｜>"
+        prefix = "<｜tool▁calls▁begin｜>" + header
+        suffix = marker + "<｜tool▁calls▁end｜>"
+        raw = json.dumps(args, ensure_ascii=False)
+        before, after = raw.split(marker)
+
+        for tail in (suffix, marker + header + before + marker):
+            with self.subTest(non_stream_tail=tail):
+                parser = FunctionCallParser(tools=TOOLS, tool_call_parser="deepseekv31")
+                content, calls = parser.parse_non_stream(prefix + raw + tail)
+                self.assertEqual(content, "")
+                self.assertEqual(
+                    [(c.name, json.loads(c.parameters)) for c in calls],
+                    [("get_weather", args)],
+                )
+
+        for chunks in ([marker], list(marker)):
+            with self.subTest(marker_chunks=len(chunks)):
+                content, names, arguments = _stream(
+                    "deepseekv31", [prefix + before, *chunks, after + suffix]
+                )
+                self.assertEqual(content, "")
+                self.assertEqual(names, {0: ["get_weather"]})
+                self.assertEqual(arguments, {0: raw})
+
     def _check_stream(self, parser_name: str, chunks: List[str]):
         content, names, arguments = _stream(parser_name, chunks)
         self.assertEqual(content.strip(), "", "tool-call text leaked into content")
