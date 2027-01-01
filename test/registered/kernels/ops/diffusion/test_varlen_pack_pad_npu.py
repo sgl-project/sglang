@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import types
 from unittest import mock
 
 import pytest
@@ -214,8 +215,7 @@ def test_layer_forward_npu_masked_fa_dispatch_and_parity():
         def forward_varlen(self, q, k, v, cu_seqlens, max_seqlen, attn_metadata):
             return q + k * 0.5 + v * 0.25
 
-    attn = USPAttention.__new__(USPAttention)
-    attn.attn_impl = _IdentityAttnImpl()
+    attn = types.SimpleNamespace(attn_impl=_IdentityAttnImpl())
 
     for B, P, S, H, D in [(1, 16, 64, 8, 64), (2, 16, 64, 8, 64)]:
         qp = torch.randn(B, P, H, D, device=dev, dtype=torch.bfloat16)
@@ -257,7 +257,8 @@ def test_layer_forward_npu_masked_fa_dispatch_and_parity():
                     wraps=npu_mod._launch_scatter_to_padded_npu,
                 ) as spy_scat,
             ):
-                got = attn._forward_npu_masked_fa(
+                got = USPAttention._forward_npu_masked_fa(
+                    attn,
                     qm,
                     km,
                     vm,
@@ -285,7 +286,8 @@ def test_layer_forward_npu_masked_fa_dispatch_and_parity():
                     wraps=npu_mod._launch_scatter_to_padded_npu,
                 ) as spy_scat,
             ):
-                got = attn._forward_npu_masked_fa(
+                got = USPAttention._forward_npu_masked_fa(
+                    attn,
                     qm,
                     km,
                     vm,
@@ -316,7 +318,9 @@ def test_layer_forward_npu_masked_fa_dispatch_and_parity():
                     wraps=npu_mod._launch_scatter_to_padded_npu,
                 ) as spy_scat,
             ):
-                got = attn._forward_npu_masked_fa(q_cat, k_cat, v_cat, meta, None)
+                got = USPAttention._forward_npu_masked_fa(
+                    attn, q_cat, k_cat, v_cat, meta, None
+                )
                 assert spy_pack.call_count == 0
                 assert spy_scat.call_count == 1
                 assert torch.equal(got, ref)
