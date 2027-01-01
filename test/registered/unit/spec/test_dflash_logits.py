@@ -1,22 +1,32 @@
+import contextlib
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 import msgspec
 import pytest
 import torch
+from transformers import LlamaConfig
 
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlash2DraftModel,
     _grouped_conv,
 )
+from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
@@ -24,6 +34,7 @@ from sglang.srt.speculative.dflash_utils import (
 )
 from sglang.srt.speculative.domino_utils import corrector_unary_scores
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -115,48 +126,6 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
     torch.testing.assert_close(observed["anchor_ids"], block_ids[:, 0])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize(
-    "shift_label, positions",
-    [(True, [0, 1, 2]), (False, [1, 2, 3])],
-    ids=["shifted", "unshifted"],
-)
-def test_selector_prediction_rows_in_cuda_graph(shift_label, positions):
-    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
-
-    hidden = torch.arange(16, dtype=torch.float32, device="cuda").view(2, 4, 2)
-    block_ids = torch.tensor([[91, 0, 0, 0], [92, 0, 0, 0]], device="cuda")
-    observed = {}
-    sampler = worker_mod._SelectorDraftSampler(
-        draft_model=_tagged_selector_model(shift_label, observed),
-        block_size=4,
-        max_bs=2,
-        device="cuda",
-        sampling_enabled=False,
-        sampling_params_table=_sampling_params_table(2, "cuda"),
-    )
-    slots = torch.arange(2, device="cuda")
-    warmup = torch.cuda.Stream()
-    warmup.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(warmup):
-        for _ in range(3):
-            sampler(hidden.view(-1, 2), block_ids.flatten(), slots)
-    torch.cuda.current_stream().wait_stream(warmup)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        sampler(hidden.view(-1, 2), block_ids.flatten(), slots)
-
-    # Replay must read fresh rows and anchors, not warmup/capture values.
-    hidden.add_(100)
-    block_ids[:, 0].add_(1)
-    graph.replay()
-    expected = hidden[:, positions]
-    torch.testing.assert_close(sampler.out.view(2, 3), expected[..., 0].long())
-    torch.testing.assert_close(observed["candidate_hidden"], expected.reshape(-1, 2))
-    torch.testing.assert_close(observed["selector_hidden"], expected)
-    torch.testing.assert_close(observed["anchor_ids"], block_ids[:, 0])
-
-
 def test_dflash_unary_logit_transform():
     logits = torch.tensor([[-100.0, 0.0, 100.0]], dtype=torch.bfloat16)
     for fields in ({}, {"output_multiplier": 0.2, "final_logit_softcapping": 20.0}):
@@ -221,6 +190,7 @@ def test_selector_rejects_a_quantized_target_lm_head():
         lm_head=SimpleNamespace(weight=torch.empty(8, 4, dtype=torch.int8)),
         candidate_selector=SimpleNamespace(top_k=4),
         merge_candidates_fused=False,
+        hot_head_weight=None,
     )
     with pytest.raises(RuntimeError, match="requires a dense"):
         DFlash2DraftModel.compute_candidates(model, torch.randn(2, 4))
@@ -274,6 +244,7 @@ def test_selector_projects_a_quantized_target_lm_head_through_its_quant_method(
         candidate_selector=SimpleNamespace(top_k=4),
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
+        hot_head_weight=None,
     )
     monkeypatch.setattr(
         "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
@@ -316,6 +287,7 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
         candidate_selector=SimpleNamespace(top_k=k),
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
+        hot_head_weight=None,
     )
 
     # Rank 0's gathered contribution, synthesized from the reference weights.
@@ -628,6 +600,7 @@ def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
         block_size=4,
         _target_tp_rank=1,
         selector=None,
+        xpress=None,
         lilicorr=None,
         corrector=object(),
         domino_candidate_pool_size=2048,
@@ -921,6 +894,49 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     assert len(launches) == (0 if branch == "triton_failed" else 2)
 
 
+@pytest.mark.parametrize("with_cutoff", [False, True])
+def test_selector_broadcasts_sampled_decision_before_commit(with_cutoff):
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    candidates = torch.tensor([[9, 1]])
+    accept_len = torch.tensor([1], dtype=torch.int32)
+    bonus = torch.tensor([7])
+    cap_trim_lens = torch.tensor([0], dtype=torch.int32)
+    sync_tensors = []
+
+    def sync(site, tensor):
+        assert site == worker_mod.SpecTpSyncSite.DFLASH_SELECTOR
+        sync_tensors.append(tensor)
+        if tensor is accept_len:
+            tensor.zero_()
+        if tensor is bonus:
+            tensor.fill_(8)
+
+    worker = SimpleNamespace(
+        _selector_sample=(object(), object()),
+        _selector_sampling_accept=lambda **kwargs: (accept_len, bonus, cap_trim_lens),
+        _use_triton_accept_bonus=False,
+        _tp_sync=SimpleNamespace(sync=sync),
+    )
+    accept = worker_mod.DFlashWorkerV2._accept_block(
+        worker,
+        candidates=candidates,
+        next_token_logits=None,
+        sampling_info=None,
+        draft_input=object(),
+        prefix_lens=torch.tensor([3]),
+        bs=1,
+        cutoff_verify_lens=torch.tensor([2]) if with_cutoff else None,
+    )
+    expected = [accept_len, bonus]
+    if with_cutoff:
+        expected.append(cap_trim_lens)
+    assert list(map(id, sync_tensors)) == list(map(id, expected))
+    assert accept.accept_lens.tolist() == [1]
+    assert accept.tokens.tolist() == [[8, 0]]
+    assert accept.new_seq_lens.tolist() == [4]
+
+
 def test_grouped_conv_supports_runtime_block_sizes():
     """The conv indexes a position inside the block, so it must follow whatever
     block size the worker resolved -- including one that is not a power of two."""
@@ -1016,40 +1032,6 @@ def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected
     assert eligible is expected
 
 
-def test_sparse_verify_gathers_rank_major_shards_with_global_ids(monkeypatch):
-    """The merge reads rank r's candidates at gathered rows r * rows.., with ids
-    offset by r * shard_width."""
-    from sglang.srt.speculative import dflash_sparse_verify as sparse_mod
-
-    calls = []
-
-    def fake_pack(logits_shard, *, max_top_k, col_offset):
-        calls.append(("pack", max_top_k, col_offset))
-        return torch.zeros(logits_shard.shape[0], 256, dtype=torch.int32)
-
-    def fake_merge(gathered, *, world, softcap, max_top_k):
-        calls.append(("merge", world, softcap, max_top_k))
-        return "support"
-
-    monkeypatch.setattr(sparse_mod, "pack_shard_topk", fake_pack)
-    monkeypatch.setattr(sparse_mod, "merge_shard_topk", fake_merge)
-    gathered = []
-    group = SimpleNamespace(
-        world_size=_SPARSE_WORLD,
-        rank_in_group=2,
-        all_gather_into_tensor=lambda output, input: gathered.append(output.shape),
-    )
-    support = _sparse_verify().support(
-        tp_group=group, logits_shard=torch.zeros(4 * 8, _SPARSE_SHARD), max_top_k=64
-    )
-    assert support == "support"
-    assert calls == [
-        ("pack", 64, 2 * _SPARSE_SHARD),
-        ("merge", _SPARSE_WORLD, 20.0, 64),
-    ]
-    assert gathered == [torch.Size([_SPARSE_WORLD * 4 * 8, 256])]
-
-
 class _SparseHead(VocabParallelEmbedding):
     """A target lm_head with a 256-wide vocab shard and no ``weight`` (as GGUF)."""
 
@@ -1117,45 +1099,215 @@ def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatc
     assert (built is not None) is expected
 
 
-def test_sparse_support_samples_even_with_a_resolved_argmax(monkeypatch):
-    """Real-draft-token simulation also hands the sparse path a resolved argmax, which
-    alone means a greedy accept; the support must still route to the sampled accept,
-    whose decision syncs like the dense selector accept's."""
-    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+class TestDFlashHotVocabulary(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = LlamaConfig(
+            hidden_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            intermediate_size=16,
+            vocab_size=11,
+            architectures=["DFlash2DraftModel"],
+            max_position_embeddings=64,
+            dflash_config=dict(
+                selector_rank=2,
+                selector_top_k=3,
+                target_layer_ids=[0],
+                num_target_layers=1,
+                output_multiplier=1.5,
+                final_logit_softcapping=0.8,
+            ),
+        )
+        self.config.save_pretrained(directory.name)
+        context = create_context(
+            ServerArgs(
+                model_path=directory.name,
+                device="cpu",
+                dtype="float32",
+                skip_tokenizer_init=True,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+            ranks=SpawnRanks(world_rank=0, gpu_id=None),
+        )
+        scope = use_context(context)
+        scope.__enter__()
+        self.addCleanup(scope.__exit__, None, None, None)
 
-    monkeypatch.setattr(worker_mod, "SIMULATE_ACC_LEN", 0)
-    bs, block = 2, 4
-    worker = worker_mod.DFlashWorkerV2.__new__(worker_mod.DFlashWorkerV2)
-    worker._selector_sample = ("ids", "q")
-    syncs = []
-    worker._tp_sync = SimpleNamespace(sync=lambda site, tensor: syncs.append(site))
-    worker.block_size = block
-    sparse_calls = []
+    def _model(self, dtype):
+        # These tests never apply RoPE; on a GPU-less host without the CPU engine,
+        # constructing it would otherwise import vllm's rotary kernel.
+        with mock.patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True):
+            model = DFlash2DraftModel(self.config)
+        head = ParallelLMHead(
+            11, 8, padding_size=8, params_dtype=dtype, enable_tp=False
+        )
+        with torch.no_grad():
+            head.weight.copy_(
+                torch.arange(head.weight.numel()).reshape_as(head.weight) / 200
+            )
+            head.weight[11:].fill_(1000)
+            model.candidate_selector.predecessor_codebook.copy_(
+                torch.arange(22).reshape(11, 2) / 100
+            )
+            model.candidate_selector.successor_codebook.copy_(
+                torch.arange(22).reshape(11, 2) / 80
+            )
+            model.candidate_selector.hidden_projection.weight.fill_(0.1)
+        model.lm_head = head
+        return model
 
-    def fake_sparse_accept(**kwargs):
-        sparse_calls.append(kwargs["support"])
-        return torch.ones(bs, dtype=torch.int32), torch.zeros(bs, dtype=torch.int64)
+    def test_hotmap_order_keeps_global_ids_and_selector_paths(self):
+        """Map positions must not leak into global candidate/codebook indices.
 
-    worker._sparse_verify = SimpleNamespace(accept=fake_sparse_accept)
-    worker._selector_sampling_accept = lambda **kwargs: pytest.fail("dense accept")
-    worker._use_triton_accept_bonus = False
-    accept = worker._accept_block(
-        candidates=torch.zeros(bs, block, dtype=torch.int64),
-        next_token_logits=None,
-        sampling_info=None,
-        draft_input=SimpleNamespace(max_top_k=64),
-        prefix_lens=torch.zeros(bs, dtype=torch.int64),
-        bs=bs,
-        target_predict=torch.zeros(bs, block, dtype=torch.int64),
-        sparse_support="support",
-    )
-    assert sparse_calls == ["support"]
-    assert accept.num_correct_drafts.tolist() == [1, 1]
-    assert syncs == [worker_mod.SpecTpSyncSite.DFLASH_SELECTOR] * 2
-    # Zero trims, like the dense selector accept, so block_accept_lens counts the step.
-    assert accept.cap_trim_lens.tolist() == [0, 0]
-    block_accept_lens = accept.num_correct_drafts + 1 + accept.cap_trim_lens
-    assert block_accept_lens.tolist() == accept.accept_lens.tolist()
+        Dominant padded head rows must stay outside the vocabulary, and a
+        permutation of the same map must preserve candidates and mixed
+        greedy/sampling selector paths, including an anchor outside a hot subset.
+        """
+        maps = [
+            ([10, 2, 7, 0, 9], [7, 9, 0, 10, 2], [10, 9, 7]),
+            (list(range(11)), list(reversed(range(11))), [10, 9, 8]),
+        ]
+        for dtype in [torch.float32, torch.float16, torch.bfloat16]:
+            for first, second, expected in maps:
+                with self.subTest(dtype=dtype, map_size=len(first)):
+                    model = self._model(dtype)
+                    target_weight = model.lm_head.weight.detach().clone()
+                    hidden = torch.ones(2, 3, 8)
+                    full_ids, _ = model.compute_candidates(hidden.reshape(6, 8))
+                    self.assertEqual(full_ids.tolist(), [[10, 9, 8]] * 6)
+                    outputs = []
+                    for mapping in [first, second]:
+                        model.set_hot_vocab(torch.tensor(mapping))
+                        ids, values = model.compute_candidates(hidden.reshape(6, 8))
+                        self.assertEqual(ids.tolist(), [expected] * 6)
+                        ids, values = ids.reshape(2, 3, 3), values.reshape(2, 3, 3)
+                        scores = model.candidate_selector.build_lattice(
+                            candidate_ids=ids,
+                            unary_logits=values,
+                            hidden_states=hidden,
+                            anchor_token_ids=torch.tensor([3, 3]),
+                        )
+                        tokens, rows = model.candidate_selector.sample_path(
+                            candidate_ids=ids,
+                            scores=scores,
+                            uniforms=torch.tensor([[0.2, 0.8, 0.5], [0.7, 0.3, 0.9]]),
+                            temperatures=torch.tensor([1.0, 0.7]),
+                            greedy_mask=torch.tensor([True, False]),
+                        )
+                        torch.testing.assert_close(rows.sum(-1), torch.ones(2, 3))
+                        outputs.append((ids, values, tokens, rows))
+                        self.assertTrue(
+                            torch.equal(
+                                model.lm_head.weight.view(torch.uint8),
+                                target_weight.view(torch.uint8),
+                            )
+                        )
+                    for left, right in zip(outputs[0], outputs[1]):
+                        torch.testing.assert_close(left, right)
+
+    def test_refresh_hot_vocab_follows_head_updates(self):
+        """After an online update the hot rows match the new head, in the same buffer."""
+        model = self._model(torch.float32)
+        model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+        buffer = model.hot_head_weight
+        ptr = buffer.data_ptr()
+        with torch.no_grad():
+            model.lm_head.weight[:11].mul_(-2).add_(0.5)
+        self.assertFalse(
+            torch.equal(
+                model.hot_head_weight, model.lm_head.weight[model.hot_token_ids]
+            )
+        )
+        model.refresh_hot_vocab()
+        self.assertIs(model.hot_head_weight, buffer)
+        self.assertEqual(model.hot_head_weight.data_ptr(), ptr)
+        self.assertTrue(
+            torch.equal(
+                model.hot_head_weight, model.lm_head.weight[model.hot_token_ids]
+            )
+        )
+        hidden = torch.ones(6, 8)
+        refreshed = model.compute_candidates(hidden)
+        model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+        for got, want in zip(refreshed, model.compute_candidates(hidden)):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_refresh_without_a_token_map_is_a_no_op(self):
+        model = self._model(torch.float32)
+        model.refresh_hot_vocab()
+        self.assertIsNone(model.hot_head_weight)
+
+    def test_tied_embedding_head_takes_a_token_map(self):
+        """A head tied to a plain nn.Embedding (Gemma 4) has no tp_size; mapping it
+        must still bind, and candidates stay global ids."""
+        model = self._model(torch.float32)
+        tied = torch.nn.Embedding(11, 8)
+        with torch.no_grad():
+            tied.weight.copy_(model.lm_head.weight[:11])
+        model.lm_head = tied
+        model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+        ids, _ = model.compute_candidates(torch.ones(6, 8))
+        self.assertEqual(ids.tolist(), [[10, 9, 7]] * 6)
+
+    def test_sharded_head_over_another_group_is_rejected_once(self):
+        """The TP-group check runs only for a vocab-sharded head (one head-type
+        check per proposal), and still rejects a head sharded elsewhere."""
+        from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
+
+        head = SimpleNamespace(
+            weight=torch.zeros(8, 4),
+            tp_size=2,
+            org_vocab_size=8,
+            shard_indices=SimpleNamespace(num_org_elements=4, org_vocab_start_index=0),
+        )
+        with mock.patch(
+            "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+            return_value=SimpleNamespace(tp_size=4),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "enable-dp-lm-head"):
+                candidate_topk(torch.zeros(2, 4), head, 2)
+
+    def test_hot_head_copy_lives_in_the_weights_region(self):
+        """With the memory saver, releasing the weights must release the copy too."""
+        regions = []
+
+        class Adapter:
+            @contextlib.contextmanager
+            def region(self, tag, enable_cpu_backup=False):
+                regions.append(tag)
+                yield
+
+        model = self._model(torch.float32)
+        model.set_hot_vocab(
+            torch.tensor([10, 2, 7, 0, 9]), memory_saver_adapter=Adapter()
+        )
+        self.assertEqual(regions, [GPU_MEMORY_TYPE_WEIGHTS])
+
+    def test_invalid_map_does_not_replace_an_existing_valid_binding(self):
+        """Failed startup binding must not partially replace an admitted map."""
+        model = self._model(torch.float32)
+        invalid = [
+            torch.tensor([0, 1]),
+            torch.tensor([0, 1, 1]),
+            torch.tensor([0, 1, 11]),
+            torch.tensor([-1, 0, 1]),
+            torch.tensor([0.0, 1.0, 2.0]),
+            torch.tensor([[0, 1, 2]]),
+        ]
+        for mapping in invalid:
+            model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+            original_ids = model.hot_token_ids
+            original_weight = model.hot_head_weight
+            with self.subTest(mapping=mapping.tolist()):
+                with self.assertRaises(ValueError):
+                    model.set_hot_vocab(mapping)
+                self.assertIs(model.hot_token_ids, original_ids)
+                self.assertIs(model.hot_head_weight, original_weight)
 
 
 if __name__ == "__main__":

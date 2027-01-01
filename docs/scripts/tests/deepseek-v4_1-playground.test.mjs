@@ -4,15 +4,15 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const root = new URL("../../", import.meta.url);
-const configSource = readFileSync(
-  new URL("src/snippets/configs/deepseek-ai/deepseek-v4_1.jsx", root),
-  "utf8",
-);
-const configLiteral = configSource
-  .slice(configSource.indexOf("export const config =") + "export const config =".length)
-  .trim()
-  .replace(/;\s*$/, "");
-const config = new Function(`return (${configLiteral});`)();
+const loadConfig = (name) => {
+  const source = readFileSync(new URL(`src/snippets/configs/deepseek-ai/${name}.jsx`, root), "utf8");
+  const literal = source
+    .slice(source.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "");
+  return new Function(`return (${literal});`)();
+};
+const config = loadConfig("deepseek-v4_1");
 
 const playgroundSource = readFileSync(
   new URL("src/snippets/_playground.jsx", root),
@@ -28,11 +28,23 @@ const applySpeculativeOption = new Function(
   "cpEnabledIn",
   `${playgroundSource.slice(speculativeHelperStart, speculativeHelperEnd)}\nreturn applySpeculativeOption;`,
 )((flags) => flags.some((flag) => flag.startsWith("--attn-cp-size")));
+const flagSelectStart = playgroundSource.indexOf("    flagSelects: {");
+const flagSelectApplyStart = playgroundSource.indexOf("      apply: ", flagSelectStart);
+const flagSelectApplyEnd = playgroundSource.indexOf("\n      },", flagSelectApplyStart);
+assert.ok(flagSelectStart >= 0 && flagSelectApplyStart > flagSelectStart);
+assert.ok(flagSelectApplyEnd > flagSelectApplyStart);
+const applyFlagSelect = new Function(
+  "flagSelectFacts",
+  "flagSelectOptions",
+  `return (${playgroundSource
+    .slice(flagSelectApplyStart, flagSelectApplyEnd + "\n      }".length)
+    .trimStart().replace(/^apply: /, "")});`,
+)(() => ({}), (spec) => spec.options);
 const rendererStart = playgroundSource.indexOf("  const renderCommandLines =");
 const rendererEnd = playgroundSource.indexOf("\n  // ===", rendererStart);
 assert.ok(rendererStart >= 0 && rendererEnd > rendererStart, "Could not locate renderCommandLines");
 const rendererSource = playgroundSource.slice(rendererStart, rendererEnd);
-const renderCommandLines = new Function(
+const createRenderCommandLines = (cfg) => new Function(
   "config",
   "resolveModelName",
   "interpolate",
@@ -43,21 +55,22 @@ const renderCommandLines = new Function(
   "findFlagArg",
   "resolveRouter",
   "matchConstraint",
-  `${rendererSource}\nreturn renderCommandLines;`,
+  `${rendererSource}\nreturn renderCommandLines`,
 )(
-  config,
-  (selection) => config.modelNames[`${selection.variant}|${selection.quant}`] || "test-model",
+  cfg,
+  (selection) => cfg.modelNames?.[`${selection.variant}|${selection.quant}`] || "test-model",
   (text, values, modelName) => text
     .replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => values[key] ?? `{{${key}}}`)
     .replaceAll("{{MODEL_NAME}}", modelName),
   (nodes) => Number.parseInt(nodes, 10) || 1,
   ["--attn-dp-size", "--attention-data-parallel-size"],
   {},
-  config.playgroundFeatures || {},
+  cfg.playgroundFeatures || {},
   () => null,
   () => null,
   () => true,
 );
+const renderCommandLines = createRenderCommandLines(config);
 
 const selection = {
   hw: "a5",
@@ -84,11 +97,132 @@ const envValues = {
   HF_TOKEN: "test-token",
 };
 
+for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
+  test(`Flash-1214 ${hw} uses the local checkpoint for static DSpark`, () => {
+    const sel = { ...selection, hw, variant: "flash-1214", quant };
+    const recipe = config.cells.find(({ match }) =>
+      Object.entries(sel).every(([key, value]) => match[key] === value),
+    );
+    assert.ok(recipe);
+    const inputs = Object.fromEntries(Object.entries(config.placeholders)
+      .filter(([, spec]) => !spec.showWhen || spec.showWhen(sel))
+      .map(([key, spec]) => [key, spec.default]));
+    const command = renderCommandLines(recipe, recipe.flags, recipe.env, sel, inputs, null, "python");
+    assert.doesNotMatch(command, /1017|\{\{/);
+    assert.ok(command.includes("--model-path /path/to/DeepSeek-V4.1-Flash-1214"));
+    assert.ok(command.includes(`--tp-size ${tp}`));
+    assert.ok(command.includes(`--attn-dp-size ${tp}`));
+    assert.ok(command.includes("--speculative-algorithm DSPARK"));
+    assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
+    assert.ok(command.includes("--served-model-name dsv41"));
+    assert.ok(command.includes("--port 8001"));
+    const curl = config.curl(sel).replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => inputs[key]);
+    assert.ok(curl.includes(":8001/v1/chat/completions"));
+    assert.ok(config.curl(sel).includes('"model": "dsv41"'));
+    if (hw === "a3") {
+      assert.ok(command.includes("--speculative-draft-model-path " + inputs.A3_1214_MODEL_PATH));
+      assert.ok(command.includes("--speculative-draft-model-quantization modelslim"));
+    }
+  });
+}
+
+const v4Config = loadConfig("deepseek-v4");
+for (const [cfg, select, variant, hw] of [
+  [config, "dsparkBlockSize", "flash-1214", "a3"],
+  [config, "dsparkBlockSize", "flash-1214", "a5"],
+  [v4Config, "dsparkDraftTokens", "flash-official", "a3"],
+  [v4Config, "dsparkDraftTokens", "pro-official", "a3"],
+  [v4Config, "dsparkDraftTokens", "flash-official", "a5"],
+]) {
+  test(`${variant} ${hw} derives the verify window after changing DSpark block size`, () => {
+    const recipe = cfg.cells.find(({ match }) => match.hw === hw && match.variant === variant);
+    const sel = recipe.match;
+    const fc = cfg.playgroundFeatures.flagSelects.filter(({ id }) => id === select);
+    const h = {
+      dpAttnOnIn: () => true,
+      evaluateChip: () => ({ disabled: false }),
+      findFlagArg: () => null,
+      insertBeforeTail: (flags, additions) => [...flags, ...additions],
+      stripEnvByPrefix: (env) => env,
+    };
+    for (const size of ["2", "auto"]) {
+      const { flags } = applyFlagSelect({
+        flags: recipe.flags, env: recipe.env, value: { [select]: size }, fc,
+        sel: { ...sel, specAlgorithm: "DSPARK" }, h,
+      });
+      assert.ok(flags.includes("--speculative-algorithm DSPARK"));
+      assert.ok(!flags.some((flag) => flag.startsWith("--speculative-num-draft-tokens ")));
+      assert.equal(flags.find((flag) => flag.startsWith("--speculative-dspark-block-size ")),
+        size === "auto" ? undefined : `--speculative-dspark-block-size ${size}`);
+    }
+  });
+}
+
+test("Ascend recipes select the V4.1 reasoning parser", () => {
+  const ascend = config.cells.filter(({ match }) => ["a3", "a5"].includes(match.hw));
+  assert.equal(ascend.length, 4);
+  for (const { match, flags } of ascend) {
+    assert.ok(flags.includes("--reasoning-parser deepseek-v41"), `${match.hw} ${match.variant}`);
+  }
+});
+
+test("Flash-1214 Ascend launch and cURL use the same configured port", () => {
+  for (const [hw, quant] of [["a3", "w4a8"], ["a5", "fp4"]]) {
+    const sel = { ...selection, hw, variant: "flash-1214", quant };
+    const recipe = config.cells.find(({ match }) =>
+      Object.entries(sel).every(([key, value]) => match[key] === value),
+    );
+    const inputs = Object.fromEntries(Object.entries(config.placeholders)
+      .map(([key, spec]) => [key, spec.default]));
+    inputs.ASCEND_1214_PORT = "8123";
+    const command = renderCommandLines(recipe, recipe.flags, recipe.env, sel, inputs, null, "python");
+    const curl = config.curl(sel).replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => inputs[key]);
+    assert.ok(command.includes("--port 8123"));
+    assert.ok(curl.includes(":8123/v1/chat/completions"));
+  }
+});
+
+test("A PD role points the Flash-1214 Ascend cURL at the router", () => {
+  const start = playgroundSource.indexOf("  const curlPort =");
+  const end = playgroundSource.indexOf("\n  const routerText =", start);
+  assert.ok(start >= 0 && end > start, "Could not locate curlPort");
+  const curlTextFor = new Function(
+    "config", "base", "baseCell", "pdRouter", "PD_PORTS", "pdMode", "env", "modelName", "interpolate",
+    `${playgroundSource.slice(start, end)}\nreturn curlText;`,
+  );
+  const router = config.playgroundFeatures.pdDisagg.router;
+  const interpolate = (text, env) => text.replace(/{{(\w+)}}/g, (_, key) => env[key] ?? key);
+  const env = { CURL_HOST: "localhost", CURL_PORT: "30000", ASCEND_1214_PORT: "8001" };
+  const sel = { ...selection, variant: "flash-1214" };
+  for (const [pdRouter, pdMode, port] of [[router, "prefill", router.port], [null, "off", 8001]]) {
+    const curl = curlTextFor(config, sel, {}, pdRouter, {}, pdMode, env, "test-model", interpolate);
+    assert.ok(curl.includes(`localhost:${port}/v1/chat/completions`), curl);
+  }
+});
+
+test("Playground Env offers only the host and port fields that the selected recipe uses", () => {
+  const start = playgroundSource.indexOf("  const placeholderGroups =");
+  const end = playgroundSource.indexOf("\n  const handleSaveEnv", start);
+  assert.ok(start >= 0 && end > start, "Could not locate placeholderGroups");
+  const groupsFor = new Function(
+    "config", "base", `${playgroundSource.slice(start, end)}\nreturn placeholderGroups;`,
+  );
+  const isEndpoint = (key) => /(^|_)(PORT|HOST|HOST_IP)$/.test(key);
+  for (const recipe of config.cells) {
+    const text = JSON.stringify([recipe.flags, recipe.env]) + config.curl(recipe.match);
+    const used = Object.keys(config.placeholders)
+      .filter((key) => isEndpoint(key) && text.includes(`{{${key}}}`));
+    const offered = Object.values(groupsFor(config, recipe.match))
+      .flat().map(({ key }) => key).filter(isEndpoint);
+    assert.deepEqual(offered.sort(), used.sort(), JSON.stringify(recipe.match));
+  }
+});
+
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
   assert.ok(command.includes("source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh"));
   assert.ok(command.includes("source /usr/local/Ascend/nnal/atb/set_env.sh"));
-  assert.ok(command.includes("python3 -m sglang.launch_server"));
+  assert.ok(command.includes("sglang serve"));
   assert.ok(command.includes("HCCL_OP_EXPANSION_MODE=AIV"));
   assert.ok(command.includes("--attn-dp-size 8"));
   assert.doesNotMatch(command, /--enable-dp-attention|--dp-size 8/);
@@ -130,7 +264,7 @@ test("A5 Playground DSpark selection emits its flags and environment", () => {
 
   assert.ok(command.includes("--speculative-algorithm DSPARK"));
   assert.ok(command.includes("--speculative-draft-attention-backend ascend"));
-  assert.ok(command.includes("--speculative-num-draft-tokens 6"));
+  assert.doesNotMatch(command, /--speculative-num-draft-tokens/);
   assert.ok(command.includes("--speculative-dspark-block-size 5"));
   assert.ok(command.includes("SGLANG_ENABLE_SPEC_V2=1"));
   assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
@@ -271,4 +405,54 @@ test("Vera Rubin recipe uses the Hugging Face checkpoint and model context defau
     assert.ok(rendered.includes("--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017"));
     assert.ok(!rendered.includes("--context-length"));
   }
+});
+
+test("Playground Docker mode emits HF_TOKEN only when declared in config.placeholders", () => {
+  const nemotronSource = readFileSync(
+    new URL("src/snippets/configs/nvidia/nemotron-3.5-decision.jsx", root),
+    "utf8",
+  );
+  const nemotronConfig = new Function(`return (${nemotronSource
+    .slice(nemotronSource.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "")})`)();
+  const nemotronCell = nemotronConfig.cells[0];
+  const noPlaceholdersConfig = { ...nemotronConfig, placeholders: undefined };
+  const gatedConfig = {
+    ...nemotronConfig,
+    placeholders: {
+      ...nemotronConfig.placeholders,
+      HF_TOKEN: { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
+    },
+  };
+  for (const cfg of [nemotronConfig, noPlaceholdersConfig]) {
+    const publicRender = createRenderCommandLines(cfg);
+    for (const values of [
+      { HOST_IP: "0.0.0.0", PORT: "30000" },
+      { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "saved-token" },
+    ]) {
+      const cmd = publicRender(
+        nemotronCell,
+        nemotronCell.flags,
+        nemotronCell.env || [],
+        nemotronCell.match,
+        values,
+        null,
+        "docker",
+      );
+      assert.doesNotMatch(cmd, /HF_TOKEN/);
+      assert.ok(cmd.includes("-v ~/.cache/huggingface:/root/.cache/huggingface"));
+    }
+  }
+  const gatedRender = createRenderCommandLines(gatedConfig);
+  const gatedCmd = gatedRender(
+    nemotronCell,
+    nemotronCell.flags,
+    nemotronCell.env || [],
+    nemotronCell.match,
+    { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "test-token" },
+    null,
+    "docker",
+  );
+  assert.ok(gatedCmd.includes('--env "HF_TOKEN=test-token"'));
 });

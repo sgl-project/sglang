@@ -20,6 +20,7 @@ class PeriodicCanaryStatsLogger:
         self,
         *,
         config: CanaryConfig,
+        runner_label: str,
         device_state: CanaryDeviceState,
         active_tags: tuple[CanaryLaunchTag, ...],
         outer_step_counter_getter: Callable[[], int],
@@ -27,6 +28,7 @@ class PeriodicCanaryStatsLogger:
         d2h_stream: torch.Stream,
     ) -> None:
         self._config = config
+        self._runner_label = runner_label
         self._device_state = device_state
         self._active_tags = active_tags
         self._outer_step_counter_getter = outer_step_counter_getter
@@ -55,8 +57,9 @@ class PeriodicCanaryStatsLogger:
 
     def _postprocess_on_host(self, host_data: dict[str, Any]) -> None:
         logger.info(
-            "[canary] step=%d protected_tokens=%d sweep_passes=%d violations=%d "
-            "launch_tags_active=%d/%d",
+            "[canary] runner=%s step=%d protected_tokens=%d sweep_passes=%d "
+            "violations=%d launch_tags_active=%d/%d",
+            self._runner_label,
             int(host_data["step"]),
             int(host_data["slot_sum"].item()),
             self._sweep_orchestrator.sweep_passes,

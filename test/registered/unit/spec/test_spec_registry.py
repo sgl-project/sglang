@@ -109,6 +109,7 @@ class TestServerArgsHook(_RegistryIsolated):
             return MagicMock
 
         server_args = SimpleNamespace(
+            device="cuda",
             disaggregation_mode="null",
             disaggregation_decode_enable_radix_cache=False,
             speculative_draft_model_path=None,
@@ -119,6 +120,7 @@ class TestServerArgsHook(_RegistryIsolated):
             _speculative_moe_runner_backend_explicitly_set=None,
             speculative_algorithm="my_handle_args",
             speculative_use_block_verification=False,
+            speculative_use_rejection_sampling=False,
             decrypted_draft_config_file=None,
             trust_remote_code=False,
             speculative_draft_window_size=None,
@@ -141,6 +143,7 @@ class TestDecodeRadixCacheOptIn(_RegistryIsolated):
 
     def _decode_radix_args(self, algorithm):
         return SimpleNamespace(
+            device="cuda",
             disaggregation_mode="decode",
             disaggregation_decode_enable_radix_cache=True,
             speculative_draft_model_path=None,
@@ -151,6 +154,7 @@ class TestDecodeRadixCacheOptIn(_RegistryIsolated):
             _speculative_moe_runner_backend_explicitly_set=None,
             speculative_algorithm=algorithm,
             speculative_use_block_verification=False,
+            speculative_use_rejection_sampling=False,
             decrypted_draft_config_file=None,
             trust_remote_code=False,
             speculative_draft_window_size=None,

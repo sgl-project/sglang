@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 
 
 # N and S change with the resolution, so they stay out of the constexprs. N is a
@@ -77,6 +78,12 @@ def fused_rope_rotate_half_fp32(q, k, cos, sin):
         raise ValueError(
             "Expected contiguous CUDA FP16/BF16 Q/K [B,S,H,128] and FP32 cos/sin [S,128]"
         )
+    return _launch_rope(q, k, cos, sin)
+
+
+# Grad mode is not part of a launch signature. Validate it before replay.
+@replay_launches
+def _launch_rope(q, k, cos, sin):
     out_q, out_k = torch.empty_like(q), torch.empty_like(k)
     _, seq, heads, dim = q.shape
     with torch.cuda.device(q.device):
@@ -154,15 +161,18 @@ def prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, eps):
     ):
         return None
 
-    def launch():
-        _, seq, heads, dim = q.shape
-        rows = q.numel() // dim
-        block = min(16, triton.next_power_of_2(max(1, rows // 512)))
-        out_q, out_k = torch.empty_like(q), torch.empty_like(k)
-        with torch.cuda.device(q.device):
-            _rmsnorm_rope_rotate_half_fp32_kernel[(triton.cdiv(rows, block), 2)](
-                q, k, wq, wk, cos, sin, out_q, out_k, rows, seq, heads, eps, block
-            )
-        return out_q, out_k
+    return lambda: _launch_rmsnorm_rope(q, k, wq, wk, cos, sin, eps)
 
-    return launch
+
+# Keep the plan across prepare calls, with fresh tensors supplied on every launch.
+@replay_launches
+def _launch_rmsnorm_rope(q, k, wq, wk, cos, sin, eps):
+    _, seq, heads, dim = q.shape
+    rows = q.numel() // dim
+    block = min(16, triton.next_power_of_2(max(1, rows // 512)))
+    out_q, out_k = torch.empty_like(q), torch.empty_like(k)
+    with torch.cuda.device(q.device):
+        _rmsnorm_rope_rotate_half_fp32_kernel[(triton.cdiv(rows, block), 2)](
+            q, k, wq, wk, cos, sin, out_q, out_k, rows, seq, heads, eps, block
+        )
+    return out_q, out_k
