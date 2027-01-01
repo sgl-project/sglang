@@ -18,6 +18,7 @@ import logging
 from itertools import islice
 from typing import Any, Dict, Optional, Union
 
+import msgspec
 import torch
 from torch import nn
 from transformers import PretrainedConfig
@@ -50,6 +51,55 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Ernie4_5_VLMoeMLP
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
+
+
+class _VisualMoERouting(msgspec.Struct, frozen=True):
+    all_visual: bool = False
+    any_visual: bool = False
+    text_indices: Optional[torch.Tensor] = None
+    vision_indices: Optional[torch.Tensor] = None
+
+
+_ALL_TEXT_ROUTING = _VisualMoERouting()
+_ALL_VISUAL_ROUTING = _VisualMoERouting(all_visual=True, any_visual=True)
+
+
+def _build_visual_moe_routing(
+    visual_token_mask: Optional[torch.Tensor],
+    forward_batch: Optional[ForwardBatch] = None,
+) -> _VisualMoERouting:
+    if visual_token_mask is None:
+        return _ALL_TEXT_ROUTING
+    if (
+        get_is_capture_mode()
+        or (forward_batch is not None and forward_batch.forward_mode.is_cuda_graph())
+        or (visual_token_mask.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        # Skip D2H sync during graph capture or graph-mode execution.
+        return _ALL_TEXT_ROUTING
+
+    mask_1d = visual_token_mask.reshape(-1)
+    num_tokens = mask_1d.numel()
+    if num_tokens == 0:
+        return _ALL_TEXT_ROUTING
+    if mask_1d.dtype != torch.bool:
+        mask_1d = mask_1d.bool()
+
+    num_visual = int(mask_1d.sum().item())
+    if num_visual == 0:
+        return _ALL_TEXT_ROUTING
+    if num_visual == num_tokens:
+        return _ALL_VISUAL_ROUTING
+
+    num_text = num_tokens - num_visual
+    # Stable sort partitions indices with fixed shape and no extra D2H sync.
+    order = torch.argsort(mask_1d.to(torch.int8), stable=True)
+    return _VisualMoERouting(
+        all_visual=False,
+        any_visual=True,
+        text_indices=order[:num_text],
+        vision_indices=order[num_text:],
+    )
 
 
 class Ernie4_5_VLMoeAttention(nn.Module):
@@ -264,7 +314,8 @@ class Ernie4_5_VLMoeMoE(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        visual_token_mask: torch.Tensor,
+        visual_token_mask: Optional[torch.Tensor],
+        visual_moe_routing: Optional[_VisualMoERouting] = None,
         **kwargs: object,
     ) -> torch.Tensor:
         shared_output = (
@@ -277,17 +328,10 @@ class Ernie4_5_VLMoeMoE(nn.Module):
         hidden_dim = hidden_states.shape[-1]
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        capturing = get_is_capture_mode()
+        if visual_moe_routing is None:
+            visual_moe_routing = _build_visual_moe_routing(visual_token_mask)
 
-        if visual_token_mask is not None and not capturing:
-            all_visual = visual_token_mask.all()
-            any_visual = visual_token_mask.any()
-        else:
-            # During CUDA Graph capture, all set false
-            all_visual = False
-            any_visual = False
-
-        if all_visual:
+        if visual_moe_routing.all_visual:
             # vision modal input processing directly
             vision_router_logits, _ = self.vision_experts_gate(
                 hidden_states.to(dtype=torch.float32)
@@ -298,37 +342,47 @@ class Ernie4_5_VLMoeMoE(nn.Module):
             final_hidden_states = self.vision_experts(
                 hidden_states=hidden_states, topk_output=vision_topk_output
             )
-        elif any_visual:
-            visual_token_mask = visual_token_mask.repeat(1, self.hidden_size).bool()
-            text_token_mask = ~visual_token_mask
-            final_hidden_states = torch.zeros_like(hidden_states)
+        elif visual_moe_routing.any_visual:
+            text_indices = visual_moe_routing.text_indices
+            vision_indices = visual_moe_routing.vision_indices
+            if (
+                text_indices is None
+                or vision_indices is None
+                or text_indices.numel() + vision_indices.numel()
+                != hidden_states.shape[0]
+            ):
+                raise ValueError(
+                    "Mixed MoE routing requires one text or vision index per token."
+                )
+            final_hidden_states = torch.empty_like(hidden_states)
 
-            text_hidden_states = hidden_states[text_token_mask].reshape(
-                -1, self.hidden_size
-            )
-            vision_hidden_states = hidden_states[visual_token_mask].reshape(
-                -1, self.hidden_size
-            )
-
+            text_hidden_states = torch.index_select(hidden_states, 0, text_indices)
             text_router_logits, _ = self.text_experts_gate(
                 text_hidden_states.to(dtype=torch.float32)
             )
             text_topk_output = self.text_experts_topk(
                 text_hidden_states, text_router_logits
             )
-            final_hidden_states[text_token_mask] = self.text_experts(
+            text_output = self.text_experts(
                 hidden_states=text_hidden_states, topk_output=text_topk_output
-            ).flatten()
+            )
+            final_hidden_states.index_copy_(
+                0, text_indices, text_output.to(final_hidden_states.dtype)
+            )
 
+            vision_hidden_states = torch.index_select(hidden_states, 0, vision_indices)
             vision_router_logits, _ = self.vision_experts_gate(
                 vision_hidden_states.to(dtype=torch.float32)
             )
             vision_topk_output = self.vision_experts_topk(
                 vision_hidden_states, vision_router_logits
             )
-            final_hidden_states[visual_token_mask] = self.vision_experts(
+            vision_output = self.vision_experts(
                 hidden_states=vision_hidden_states, topk_output=vision_topk_output
-            ).flatten()
+            )
+            final_hidden_states.index_copy_(
+                0, vision_indices, vision_output.to(final_hidden_states.dtype)
+            )
 
         else:
             # text modal input processing directly
@@ -449,6 +503,7 @@ class Ernie4_5_VLMoeDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         visual_token_mask: torch.Tensor | None,
+        visual_moe_routing: Optional[_VisualMoERouting] = None,
         **kwargs: object,
     ) -> torch.Tensor:
         # Self Attention
@@ -463,7 +518,16 @@ class Ernie4_5_VLMoeDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, Ernie4_5_VLMoeMoE):
-            hidden_states = self.mlp(hidden_states, visual_token_mask, **kwargs)
+            hidden_states = self.mlp(
+                hidden_states,
+                visual_token_mask,
+                visual_moe_routing=(
+                    visual_moe_routing
+                    if visual_moe_routing is not None
+                    else _build_visual_moe_routing(visual_token_mask, forward_batch)
+                ),
+                **kwargs,
+            )
         else:
             hidden_states = self.mlp(hidden_states)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
@@ -501,6 +565,10 @@ class Ernie4_5_VLMoeModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Ernie4_5_VLMoeDecoderLayer.stage_facts(config, idx),
         )
+        self.has_moe_layers = any(
+            isinstance(layer.mlp, Ernie4_5_VLMoeMoE)
+            for layer in islice(self.layers, self.start_layer, self.end_layer)
+        )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -532,12 +600,18 @@ class Ernie4_5_VLMoeModel(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
+        visual_moe_routing = (
+            _build_visual_moe_routing(visual_token_mask, forward_batch)
+            if self.has_moe_layers
+            else None
+        )
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             hidden_states = layer(
                 positions,
                 hidden_states,
                 forward_batch,
                 visual_token_mask,
+                visual_moe_routing=visual_moe_routing,
             )
 
         if not self.pp_group.is_last_rank:

@@ -9,6 +9,10 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner import model_capture_mode
+from sglang.srt.models.ernie45_moe_vl import _build_visual_moe_routing
 from sglang.test.test_utils import CustomTestCase
 
 IM_PATCH_ID, VIDEO_START_ID, VIDEO_END_ID = 100, 101, 102
@@ -75,6 +79,42 @@ class TestErnie45VLVisualTokenMask(CustomTestCase):
                     _make_forward_batch(decode=decode, image=image, video=video),
                 )
                 self.assertIsNone(mask)
+
+
+class TestVisualMoERouting(CustomTestCase):
+    def test_mixed_mask_partitions_indices_in_order(self):
+        mask = torch.tensor([False, True, True, True, False, True, False]).repeat(8)
+        routing = _build_visual_moe_routing(mask[:, None])
+
+        self.assertFalse(routing.all_visual)
+        self.assertTrue(routing.any_visual)
+        indices = torch.arange(mask.numel())
+        self.assertTrue(torch.equal(routing.text_indices, indices[~mask]))
+        self.assertTrue(torch.equal(routing.vision_indices, indices[mask]))
+
+    def test_graph_modes_skip_mask_sync(self):
+        mask = torch.tensor([[True], [False]])
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            input_ids=torch.zeros(2, dtype=torch.long),
+            req_pool_indices=torch.arange(2),
+            seq_lens=torch.ones(2, dtype=torch.int32),
+            out_cache_loc=torch.arange(2),
+            seq_lens_sum=2,
+        )
+        self.assertTrue(_build_visual_moe_routing(mask, batch).any_visual)
+
+        with patch.object(torch.Tensor, "item", side_effect=AssertionError):
+            with model_capture_mode():
+                capture_routing = _build_visual_moe_routing(mask, batch)
+            self.assertFalse(capture_routing.any_visual)
+            self.assertFalse(capture_routing.all_visual)
+
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+            graph_routing = _build_visual_moe_routing(mask, batch)
+            self.assertFalse(graph_routing.any_visual)
+            self.assertFalse(graph_routing.all_visual)
 
 
 if __name__ == "__main__":
