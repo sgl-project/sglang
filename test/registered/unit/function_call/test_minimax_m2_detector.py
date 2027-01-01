@@ -94,6 +94,57 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
             f'<invoke name="noop"></invoke>{TOOL_CALL_END}'
         )
 
+    def test_repeated_parameters_keep_first_value_once(self):
+        """Repeated parameters in one invoke must emit each key once with its first value across chunkings and parse modes."""
+        text = (
+            f'{TOOL_CALL_START}<invoke name="get_weather">'
+            f'<parameter name="city">London</parameter>'
+            f'<parameter name="city">Tokyo</parameter>'
+            f'<parameter name="days">1</parameter>'
+            f'<parameter name="days">5</parameter></invoke>'
+            f'<invoke name="get_weather">'
+            f'<parameter name="city">Paris</parameter></invoke>{TOOL_CALL_END}'
+        )
+        expected = [
+            ("get_weather", [("city", "London"), ("days", 1)]),
+            ("get_weather", [("city", "Paris")]),
+        ]
+        expected_history = [
+            {"name": "get_weather", "arguments": {"city": "London", "days": 1}},
+            {"name": "get_weather", "arguments": {"city": "Paris"}},
+        ]
+
+        reference = MinimaxM2Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(
+            [
+                (c.name, json.loads(c.parameters, object_pairs_hook=list))
+                for c in reference.calls
+            ],
+            expected,
+        )
+
+        tokens = []
+        for part in re.split(f"({TOOL_CALL_START}|{TOOL_CALL_END})", text):
+            tokens.extend(
+                [part] if part in (TOOL_CALL_START, TOOL_CALL_END) else list(part)
+            )
+        for label, chunks in {"whole": [text], "per_token": tokens}.items():
+            with self.subTest(chunking=label):
+                detector = MinimaxM2Detector()
+                calls = {}
+                for chunk in chunks:
+                    for c in detector.parse_streaming_increment(
+                        chunk, self.tools
+                    ).calls:
+                        name, args = calls.get(c.tool_index, (None, ""))
+                        calls[c.tool_index] = (name or c.name, args + c.parameters)
+                got = [
+                    (calls[i][0], json.loads(calls[i][1], object_pairs_hook=list))
+                    for i in sorted(calls)
+                ]
+                self.assertEqual(got, expected)
+                self.assertEqual(detector.prev_tool_call_arr, expected_history)
+
 
 if __name__ == "__main__":
     unittest.main()

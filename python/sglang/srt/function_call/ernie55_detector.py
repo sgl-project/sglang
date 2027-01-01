@@ -196,6 +196,7 @@ class Ernie5_5Detector(InvokeFormatDetector):
         self._param: Optional[str] = None
         self._param_raw = ""
         self._param_is_string = False
+        self._param_duplicate = False
         # Value chars already sent; None until a string value is quoted.
         self._param_sent: Optional[int] = None
 
@@ -272,6 +273,7 @@ class Ernie5_5Detector(InvokeFormatDetector):
 
     def _open_invoke(self, name: str, calls: List[ToolCallItem]) -> None:
         self._in_invoke, self._invoke_name, self._args = True, name, {}
+        self._param, self._param_raw, self._param_duplicate = None, "", False
         self.current_tool_id = len(self.prev_tool_call_arr)
         self.prev_tool_call_arr.append({"name": name, "arguments": self._args})
         self.streamed_args_for_tool.append("")
@@ -296,14 +298,19 @@ class Ernie5_5Detector(InvokeFormatDetector):
             return False
         self._param = param.group(1).strip()
         self._param_raw, self._param_sent = "", None
-        types = {
-            t.lower() for t in self._param_types(self._invoke_name, self._param, tools)
-        }
-        # convert_param_value_with_types returns raw text (or None for a null word)
-        # for exactly these types, so the value can be sent as it grows.
-        self._param_is_string = bool(types & STRING_TYPES) and (
-            types <= _NULLABLE_STRING_TYPES
-        )
+        self._param_duplicate = self._param in self._args
+        if self._param_duplicate:
+            self._param_is_string = False
+        else:
+            types = {
+                t.lower()
+                for t in self._param_types(self._invoke_name, self._param, tools)
+            }
+            # convert_param_value_with_types returns raw text (or None for a null word)
+            # for exactly these types, so the value can be sent as it grows.
+            self._param_is_string = bool(types & STRING_TYPES) and (
+                types <= _NULLABLE_STRING_TYPES
+            )
         self._buf = self._buf[param.end() :]
         return True
 
@@ -326,6 +333,9 @@ class Ernie5_5Detector(InvokeFormatDetector):
         end, tag = min(ends)
         # Only </parameter> belongs to the value; the others close more.
         self._buf = raw[end + len(tag) :] if tag == _PARAM_END else raw[end:]
+        if self._param_duplicate:
+            self._param, self._param_raw, self._param_duplicate = None, "", False
+            return True
         value = raw[:end].rstrip("\n")
         if self._param_sent is None:
             converted = self._parse_parameter(
