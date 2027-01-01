@@ -187,6 +187,7 @@ class TestFusedMarlinMoe(CustomTestCase):
             w2_weight_scale=torch.full((experts, dim, 1), 0.0625),
             hidden_size=dim,
             intermediate_size_per_partition=dim,
+            num_experts=experts,
             num_local_experts=experts,
             moe_runner_config=SimpleNamespace(
                 is_gated=True, activation="silu", apply_router_weight_on_input=False

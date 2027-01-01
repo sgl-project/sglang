@@ -47,6 +47,7 @@ def masked_provider(request):
 
     w13, w2 = weight(2 * _INTERMEDIATE, _HIDDEN), weight(_HIDDEN, _INTERMEDIATE)
     geometry = dict(
+        num_experts=_EXPERTS,
         num_local_experts=_EXPERTS,
         intermediate_size=_INTERMEDIATE,
         hidden_size=_HIDDEN,

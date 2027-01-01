@@ -127,6 +127,7 @@ class TestMarlinBlockSize(CustomTestCase):
             group_size=group,
             hidden_size=shape[0],
             intermediate_size=shape[1],
+            num_experts=experts,
             num_local_experts=experts,
             gate_up_slices=2,
             w13_qweight=SimpleNamespace(device=device),

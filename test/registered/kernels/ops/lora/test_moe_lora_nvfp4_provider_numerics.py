@@ -61,6 +61,7 @@ def _marlin_quant_info(family, w13, w2, gated):
     layer = SimpleNamespace(
         **{key: SimpleNamespace(data=value) for key, value in fields.items()},
         moe_runner_config=SimpleNamespace(is_gated=gated),
+        num_experts=w2.shape[0],
         num_local_experts=w2.shape[0],
         intermediate_size_per_partition=w2.shape[2],
         hidden_size=w2.shape[1],

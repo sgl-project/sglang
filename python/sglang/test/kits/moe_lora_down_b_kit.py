@@ -161,6 +161,7 @@ def _build_runner(plan, launch_config, base_gemm_rows: str, gpu, num_experts: in
         MoeLoraBf16QuantInfo(
             w13_weight=gpu["w13_weight"],
             w2_weight=gpu["w2_weight"],
+            num_experts=num_experts,
             num_local_experts=num_experts,
             intermediate_size=_INTERMEDIATE,
             hidden_size=_HIDDEN,

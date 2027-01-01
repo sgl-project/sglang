@@ -31,6 +31,7 @@ def _provider(num_experts: int, hidden: int, intermediate: int, gen):
         MoeLoraBf16QuantInfo(
             w13_weight=w13.cuda(),
             w2_weight=w2.cuda(),
+            num_experts=num_experts,
             num_local_experts=num_experts,
             intermediate_size=intermediate,
             hidden_size=hidden,

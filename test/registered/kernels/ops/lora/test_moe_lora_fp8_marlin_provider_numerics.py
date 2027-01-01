@@ -90,6 +90,7 @@ def _bind(family, w13_q, w2_q, w13_scales, w2_scales):
         moe_runner_config=SimpleNamespace(
             is_gated=True, activation="silu", apply_router_weight_on_input=False
         ),
+        num_experts=w13_q.shape[0],
         num_local_experts=w13_q.shape[0],
         intermediate_size_per_partition=w2_q.shape[2],
         hidden_size=w2_q.shape[1],
@@ -119,6 +120,7 @@ def _load_mxfp8_layer(w13: torch.Tensor, w2: torch.Tensor):
             w2_weight=torch.nn.Parameter(w2, requires_grad=False),
             w13_weight_scale_inv=torch.nn.Parameter(w13_scale, requires_grad=False),
             w2_weight_scale_inv=torch.nn.Parameter(w2_scale, requires_grad=False),
+            num_experts=w2.shape[0],
             num_local_experts=w2.shape[0],
             hidden_size=w2.shape[1],
             intermediate_size_per_partition=w2.shape[2],
@@ -561,6 +563,7 @@ def test_compressed_tensors_marlin_keeps_separate_gate_and_up_scales():
     down_scale = gate_up_scale[:, 0].contiguous()
     layer = torch.nn.Module()
     layer.moe_tp_size = 1
+    layer.num_experts = _E
     layer.num_local_experts = _E
     layer.hidden_size = hidden_size
     layer.intermediate_size_per_partition = intermediate

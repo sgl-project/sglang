@@ -305,6 +305,7 @@ def test_selected_pipeline_matches_reference_in_eager_and_cuda_graph(
         MoeLoraBf16QuantInfo(
             w13_weight=gpu["w13_weight"],
             w2_weight=gpu["w2_weight"],
+            num_experts=_EXPERTS,
             num_local_experts=_EXPERTS,
             intermediate_size=intermediate_size,
             hidden_size=hidden_size,
@@ -478,6 +479,7 @@ def test_fp8_base_pipeline_matches_reference_under_graph_replay(
             w2_weight=w2_codes.to(device),
             w2_scale=w2_scales.to(device),
             block_shape=(128, 128),
+            num_experts=_FP8_EXPERTS,
             num_local_experts=_FP8_EXPERTS,
             intermediate_size=_INTERMEDIATE,
             hidden_size=_HIDDEN,
