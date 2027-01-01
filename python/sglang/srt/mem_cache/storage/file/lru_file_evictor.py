@@ -227,6 +227,25 @@ class LRUFileEvictor:
             if cur is not None:
                 self._total_bytes -= cur
 
+    def forget_if_missing(self, suffixed_key: str, tensor_path: str) -> None:
+        """Drop the local charge after confirming that a tracked file is absent."""
+        if not self._eviction_enabled:
+            return
+        with self._lock:
+            size = self._lru.get(suffixed_key)
+            if size is None or suffixed_key in self._pending_writes:
+                return
+            # Publication may finish after a reader observes a miss. Check again
+            # while reserve and commit are excluded by the accounting lock.
+            try:
+                os.stat(tensor_path)
+            except FileNotFoundError:
+                del self._lru[suffixed_key]
+                self._total_bytes -= size
+            except OSError:
+                # Other stat failures do not establish absence.
+                pass
+
     def touch(self, suffixed_key: str, tensor_path: str) -> None:
         """Mark key as MRU, adopting an untracked on-disk file if needed."""
         if not self._eviction_enabled or not self._owns(suffixed_key):
