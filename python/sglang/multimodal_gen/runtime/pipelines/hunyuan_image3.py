@@ -3,7 +3,6 @@ import os
 from typing import Any
 
 import torch
-from torch.distributed import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from transformers import AutoTokenizer
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
@@ -14,7 +13,10 @@ from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
 )
-from sglang.multimodal_gen.runtime.loader.fsdp_load import shard_model
+from sglang.multimodal_gen.runtime.loader.fsdp_load import (
+    build_fsdp_device_mesh,
+    shard_model,
+)
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_checkpoint_files,
 )
@@ -24,6 +26,11 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
+)
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    get_hf_config,
+    load_dict,
+    maybe_download_model,
 )
 from sglang.multimodal_gen.runtime.models.dits.hunyuan_image3 import (
     HunyuanImage3ForCausalMM,
@@ -51,11 +58,6 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_hf_config,
-    load_dict,
-    maybe_download_model,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
@@ -231,10 +233,8 @@ class HunyuanImage3Pipeline(LoRAPipeline, ComposedPipelineBase):
             reduce_dtype=torch.float32,
             mp_policy=mp_policy,
         )
-        device_mesh = init_device_mesh(
-            current_platform.device_type,
-            mesh_shape=(server_args.hsdp_replicate_dim, server_args.hsdp_shard_dim),
-            mesh_dim_names=("replicate", "shard"),
+        device_mesh = build_fsdp_device_mesh(
+            server_args.hsdp_replicate_dim, server_args.hsdp_shard_dim
         )
         shard_model(
             model,

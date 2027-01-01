@@ -13,13 +13,16 @@ from dataclasses import replace
 
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
     HIDREAM_O1_COND_KEY,
     HIDREAM_O1_NEG_COND_KEY,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -36,7 +39,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
 
 logger = init_logger(__name__)

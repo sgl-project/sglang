@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import Any, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsa import (
@@ -15,11 +16,15 @@ from sglang.kernels.ops.attention.dsa import (
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
-from sglang.srt.utils import is_gfx95_supported, print_info_once
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, print_info_once
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
 
 logger = logging.getLogger(__name__)
 
 _is_gfx95 = is_gfx95_supported()
+_is_gfx942 = is_gfx942_supported()
 
 
 class _PerForwardMemo:
@@ -44,6 +49,15 @@ class _PerForwardMemo:
         return self._value
 
 
+class FlyDSLLogitsInputs(msgspec.Struct, frozen=True, kw_only=True):
+    """Prefill logits inputs: Q [rows, num_heads, head_dim], K [keys, head_dim]."""
+
+    num_heads: int
+    head_dim: int
+    q_dtype: torch.dtype
+    kv_dtype: torch.dtype
+
+
 # Index-K write slots and paged-logits lengths of this DCP rank.
 _dcp_local_store_loc = _PerForwardMemo()
 # Target verify on the shared-index-K path: each request's full length and page-table row.
@@ -57,21 +71,29 @@ _paged_logits_schedule = _PerForwardMemo()
 
 
 def _localize_store_loc(
-    out_loc: torch.Tensor, dcp_size: int, dcp_rank: int
+    out_loc: torch.Tensor, dcp_size: int, dcp_rank: int, skip_reserved: bool = False
 ) -> torch.Tensor:
     # Widened slot s lives on rank s % N at local row s // N; -1 skips the write.
-    owned = (out_loc >= 0) & (out_loc % dcp_size == dcp_rank)
+    # Reserved slot 0 is padding on every rank: localized, it would become row 0.
+    owned = (out_loc > 0 if skip_reserved else out_loc >= 0) & (
+        out_loc % dcp_size == dcp_rank
+    )
     return torch.where(owned, out_loc // dcp_size, -1)
 
 
 def dcp_local_store_loc(
-    forward_batch, layer_id: int, out_loc: torch.Tensor, dcp_size: int, dcp_rank: int
+    forward_batch,
+    layer_id: int,
+    out_loc: torch.Tensor,
+    dcp_size: int,
+    dcp_rank: int,
+    skip_reserved: bool = False,
 ) -> torch.Tensor:
     """This rank's index-K rows for the widened write locs, -1 where AITER's store skips."""
     return _dcp_local_store_loc.get(
-        key=(id(forward_batch), out_loc.data_ptr(), out_loc.shape),
+        key=(id(forward_batch), out_loc.data_ptr(), out_loc.shape, skip_reserved),
         layer_id=layer_id,
-        compute=lambda: _localize_store_loc(out_loc, dcp_size, dcp_rank),
+        compute=lambda: _localize_store_loc(out_loc, dcp_size, dcp_rank, skip_reserved),
     )
 
 
@@ -81,13 +103,18 @@ def store_fp4_index_k(
     """The MXFP4 index-K store: this DCP rank's rows of the batch's keys."""
     from sglang.kernels.ops.attention.dsa import fp4_index_hip
 
+    # Global slot 0 is padding that many rows may name at once; a localized row 0
+    # on a DCP rank is a real row, so the localization drops slot 0 instead.
     out_loc = forward_batch.out_cache_loc
     if dcp_size > 1:
         out_loc = dcp_local_store_loc(
-            forward_batch, layer_id, out_loc, dcp_size, dcp_rank
+            forward_batch, layer_id, out_loc, dcp_size, dcp_rank, skip_reserved=True
         )
     fp4_index_hip.store_fp4_index_k(
-        key, *pool.get_index_k_fp4_buffers(layer_id), out_loc.contiguous()
+        key,
+        *pool.get_index_k_fp4_buffers(layer_id),
+        out_loc.contiguous(),
+        skip_reserved=dcp_size == 1,
     )
 
 
@@ -337,6 +364,7 @@ def hist_topk_paged(
         logits,
         ws.ghist[:rows],
         loader.LOGITS_BLOCKS_PER_ROW,
+        0,  # Keep the original per-row logits kernel.
     )
     topk_mod.topk_transform(
         logits,
@@ -408,6 +436,154 @@ def store_index_k_prenorm(indexer, forward_batch, layer_id: int, key) -> None:
         kn.variance_epsilon,
         pool.get_index_k_with_scale_buffer(layer_id=layer_id).view(fp8_dtype),
         forward_batch.out_cache_loc.contiguous(),
+    )
+
+
+def fp4_index_front_static_ok(indexer) -> bool:
+    """Init-static portion of ``fuse_fp4_index_front`` (model/indexer geometry)."""
+    from sglang.kernels.ops.attention.dsa import fp4_index_hip
+
+    kn = indexer.k_norm
+    return (
+        indexer.fp4_index_k
+        and indexer.skip_rope
+        and indexer.bf16_head_gate
+        and indexer.head_dim == 128
+        and indexer.block_size == 128
+        and isinstance(kn, Fp32LayerNormHip)
+        and kn.use_bias
+        and kn.elementwise_affine
+        and fp4_index_hip.front_covered(indexer.n_heads, kn.weight, kn.bias)
+    )
+
+
+def fuse_fp4_index_front(
+    indexer,
+    forward_batch,
+    *,
+    num_rows: Optional[int] = None,
+    device: Optional[torch.device] = None,
+    static_ok: Optional[bool] = None,
+) -> bool:
+    """Whether the FP4 indexer's k_norm, key store, and query/gate pack run in one launch."""
+    from sglang.kernels.ops.attention.fla.layernorm_gated import calc_rows_per_block
+    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
+    from sglang.srt.layers.cp.utils import is_cp_active
+    from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    if static_ok is None:
+        static_ok = fp4_index_front_static_ok(indexer)
+    if not static_ok:
+        return False
+    mode = forward_batch.forward_mode
+    dcp_size = _index_k_dcp()[0]
+    if not (
+        (
+            mode.is_decode_or_idle()
+            or mode.is_target_verify()
+            or (dcp_size == 1 and mode.is_draft_extend_v2())
+        )
+        and not is_cp_active(forward_batch)
+    ):
+        return False
+    if num_rows is not None and num_rows > 0:
+        row_device = device if device is not None else indexer.k_norm.weight.device
+        if row_device.type == "cuda" and calc_rows_per_block(num_rows, row_device) != 1:
+            return False
+    pool = get_token_to_kv_pool()
+    inner_pool = pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+    return pool.index_page_size == 64 and not isinstance(
+        inner_pool, LayerSplitDSATokenToKVPool
+    )
+
+
+def _fp8_ds_mla_layer_buffer(
+    pool, layer_id: int, rows: Fp8DsMlaRows, loc: torch.Tensor
+) -> Optional[Tuple[torch.Tensor, bool, int, int]]:
+    from sglang.kernels.ops.kvcache.mla_buffer import (
+        set_mla_kv_buffer_fp8_ds_mla_covered,
+    )
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
+
+    inner_pool = pool
+    if isinstance(pool, HybridLinearKVPool):
+        route = pool.layer_router.layer(layer_id)
+        if not route.owner or route.view is not pool.full_kv_pool:
+            return None
+        inner_pool = pool.full_kv_pool
+    if not (
+        isinstance(inner_pool, DSATokenToKVPool)
+        and inner_pool.dsa_kv_cache_store_fp8
+        and inner_pool.supports_external_mla_kv_write
+        and not inner_pool.write_loc_is_dcp_resolved
+    ):
+        return None
+    kv_buffer = pool.get_key_buffer(layer_id)
+    if kv_buffer.device != loc.device or not set_mla_kv_buffer_fp8_ds_mla_covered(
+        kv_buffer, rows.k_nope, rows.k_rope
+    ):
+        return None
+    inner_pool.detect_mla_write_oob(loc, "set_mla_kv_buffer (MLA, FP4 front)")
+    return kv_buffer, inner_pool.kv_scale_ue8m0, *inner_pool.fp8_ds_mla_write_dcp()
+
+
+def fp4_index_front_prenorm(
+    indexer,
+    forward_batch,
+    layer_id: int,
+    key: torch.Tensor,
+    query: torch.Tensor,
+    gate: torch.Tensor,
+    mla_rows: Optional[Fp8DsMlaRows] = None,
+) -> Optional[Tuple[Any, torch.Tensor]]:
+    """Declined MLA rows retain the backend's KV write (``stored=False``)."""
+    from sglang.kernels.ops.attention.dsa import fp4_index_hip
+    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    pool = get_token_to_kv_pool()
+    out_loc = forward_batch.out_cache_loc
+    dcp_size, dcp_rank = _index_k_dcp()
+    kn = indexer.k_norm
+    k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
+    q_3d = query.view(-1, indexer.n_heads, indexer.head_dim)
+    if not fp4_index_hip.front_operands_covered(
+        key=key,
+        norm_weight=kn.weight,
+        norm_bias=kn.bias,
+        k_payload=k_payload,
+        k_scale=k_scale,
+        loc=out_loc,
+        query=q_3d,
+        gate=gate,
+    ):
+        return None
+    mla_store = (
+        _fp8_ds_mla_layer_buffer(pool, layer_id, mla_rows, out_loc)
+        if mla_rows is not None
+        else None
+    )
+    mla_buffer, ue8m0, mla_world, mla_rank = mla_store or (None, False, 1, 0)
+    return fp4_index_hip.indexer_fp4_front_prenorm(
+        key=key,
+        norm_weight=kn.weight,
+        norm_bias=kn.bias,
+        norm_eps=kn.variance_epsilon,
+        k_payload=k_payload,
+        k_scale=k_scale,
+        loc=out_loc,
+        query=q_3d,
+        gate=gate,
+        softmax_scale=indexer.softmax_scale,
+        k_dcp_world_size=dcp_size,
+        k_dcp_rank=dcp_rank,
+        mla_rows=mla_rows if mla_buffer is not None else None,
+        mla_kv_buffer=mla_buffer,
+        mla_scale_ue8m0=ue8m0,
+        mla_dcp_world_size=mla_world,
+        mla_dcp_rank=mla_rank,
     )
 
 
@@ -669,9 +845,9 @@ def fp4_prefill(
 # once per process: a missing FlyDSL warns once, not once per layer
 @functools.cache
 def _prefill_mqa_logits_fn():
-    # gfx950: AITER's FlyDSL fp8_mqa_logits instead of Triton; same fp8 inputs and
-    # fp32 accumulation, only the summation order differs
-    if _is_gfx95:
+    # gfx950 / gfx942: AITER's FlyDSL fp8_mqa_logits instead of Triton;
+    # same fp8 inputs and fp32 accumulation, only the fp32 operation order differs
+    if _is_gfx95 or _is_gfx942:
         try:
             from aiter.ops.flydsl import flydsl_fp8_mqa_logits
 
@@ -709,6 +885,127 @@ def ragged_mqa_logits(
     kv, scale = kv_fp8
     # clean_logits=False: the top-k transform masks invalid positions via ks/ke
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
+
+
+def warmup_flydsl_prefill_logits(
+    *,
+    inputs: FlyDSLLogitsInputs,
+    clean_logits: bool,
+    device: Optional[torch.device] = None,
+) -> bool:
+    """gfx942: False when FlyDSL fp8_mqa_logits cannot score ``inputs``;
+    else it is built now, as each variant JIT-compiles at its first launch."""
+    return _build_flydsl_prefill_logits(inputs, clean_logits, device)
+
+
+# positional: functools.cache keys keyword arguments by the order a call writes them
+@functools.cache
+def _build_flydsl_prefill_logits(
+    inputs: FlyDSLLogitsInputs, clean_logits: bool, device: Optional[torch.device]
+) -> bool:
+    if not _is_gfx942:
+        return False
+    logits_fn = _prefill_mqa_logits_fn()
+    if logits_fn.__name__ != "flydsl_fp8_mqa_logits":
+        return False
+    device = device or torch.device("cuda", torch.cuda.current_device())
+    config = f"{inputs}, clean_logits={clean_logits} on {device}"
+    # the gfx942 kernel's 16x16x32 MFMA tiles 16 heads and 32 dims
+    if inputs.num_heads % 16 or inputs.head_dim % 32:
+        logger.info(
+            "DSA indexer: FlyDSL prefill logits not used for %s: shape not tiled.",
+            config,
+        )
+        return False
+    variant = "none launched"
+    try:
+        from aiter.ops.flydsl.fp8_mqa_logits_kernels import KERNEL_VARIANTS
+
+        # keys: twice AITER's _SplitPolicy.min_seq_len_kv for gfx942 (4096),
+        # so the launch also splits the keys over the CUs and queries the device once
+        rows, keys = 4, 8192
+        q = torch.zeros(
+            (rows, inputs.num_heads, inputs.head_dim), dtype=torch.uint8, device=device
+        )
+        kv = torch.zeros((keys, inputs.head_dim), dtype=torch.uint8, device=device)
+        scale = torch.ones(keys, dtype=torch.float32, device=device)
+        weights = torch.ones(
+            (rows, inputs.num_heads), dtype=torch.float32, device=device
+        )
+        starts = torch.zeros(rows, dtype=torch.int32, device=device)
+        ends = torch.full((rows,), keys, dtype=torch.int32, device=device)
+        # None last: AITER's own choice, which raises when it has no variant to launch
+        for variant in (*KERNEL_VARIANTS, None):
+            logits_fn(
+                q.view(inputs.q_dtype),
+                kv.view(inputs.kv_dtype),
+                scale,
+                weights,
+                starts,
+                ends,
+                clean_logits=clean_logits,
+                variant=variant,
+            )
+    except Exception:
+        # AITER may pick any variant for some shape; Triton scores every shape
+        logger.warning(
+            "DSA indexer: FlyDSL prefill logits warmup failed for %s (variant: %s); "
+            "keeping Triton.",
+            config,
+            variant or "AITER's own choice",
+            exc_info=True,
+        )
+        return False
+    logger.info("DSA indexer: FlyDSL prefill logits on for %s.", config)
+    return True
+
+
+def kpool_flydsl_logits_inputs(
+    *, num_heads: int, head_dim: int
+) -> Optional[FlyDSLLogitsInputs]:
+    """gfx942: the k-pool indexer's prefill logits inputs, built for FlyDSL now;
+    None when the build is refused or fails (the indexer keeps Triton)."""
+    from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+    # as IndexerKPool._fp8_mqa_logits gets them: act_quant's queries, K viewed as e4m3fn
+    inputs = FlyDSLLogitsInputs(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        q_dtype=fp8_dtype,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+    built = warmup_flydsl_prefill_logits(inputs=inputs, clean_logits=True)
+    return inputs if built else None
+
+
+def flydsl_prefill_logits_fn(
+    *,
+    inputs: FlyDSLLogitsInputs,
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    weights: torch.Tensor,
+    ks: torch.Tensor,
+    ke: torch.Tensor,
+) -> Optional[Callable]:
+    """FlyDSL fp8_mqa_logits, or None for rows other than ``inputs`` built at load;
+    it reads weights and windows by raw pointer: contiguous fp32 and int32, or None."""
+    given = FlyDSLLogitsInputs(
+        num_heads=q.shape[1], head_dim=q.shape[2], q_dtype=q.dtype, kv_dtype=kv.dtype
+    )
+    if (
+        given == inputs
+        and weights.dtype == torch.float32
+        and weights.is_contiguous()
+        and ks.dtype == torch.int32
+        and ke.dtype == torch.int32
+    ):
+        return _prefill_mqa_logits_fn()
+    print_info_once(
+        f"DSA indexer: FlyDSL prefill logits built for {inputs} skipped, keeping "
+        f"Triton: got {given}, weights {weights.dtype} (contiguous: "
+        f"{weights.is_contiguous()}), windows {ks.dtype} / {ke.dtype}"
+    )
+    return None
 
 
 # Prefill extends whose rows see this many keys on average take the filter top-k,
@@ -812,15 +1109,38 @@ def filter_topk(
     )
 
 
+# Bytes a TP-split top-k gather buffer may take before the gather runs in rounds. A
+# fixed size, so that every rank decides the same: the logits budget follows a card's
+# free memory and must not decide a collective
+TP_SPLIT_GATHER_MAX_BYTES = 1 << 30
+
+
 def tp_split_topk_rows(
-    tp_split, rows: int, topk: int, device
+    tp_split,
+    rows: int,
+    topk: int,
+    device,
+    *,
+    out: Optional[torch.Tensor] = None,
+    max_bytes: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """An equal-stride ``[world * max(sizes), topk]`` top-k buffer and this rank's
     ``rows`` of its slot, so the TP-split gather is aiter's in-place all-gather instead
-    of PyNCCL ``all_gatherv``."""
+    of PyNCCL ``all_gatherv``. With ``max_bytes``, a buffer that would be larger has
+    slots of the rows that fit, gathered in rounds, and this rank's rows are those of
+    ``out``, the gathered top-k."""
     group = tp_split.group
     sizes = tp_split.rows_per_rank
     slot = max(sizes)
+    if max_bytes is not None:
+        # int32 rows; from the bound and host-side row counts alone, as on every rank
+        slot_cap = max(1, max_bytes // (group.world_size * topk * 4))
+        if slot > slot_cap:
+            buf = torch.empty(
+                (group.world_size * slot_cap, topk), device=device, dtype=torch.int32
+            )
+            # rank order is row order: where the gather would put this rank's rows
+            return buf, out[tp_split.row_lo : tp_split.row_hi]
     buf = torch.empty((group.world_size * slot, topk), device=device, dtype=torch.int32)
     mine = group.rank_in_group * slot
     return buf, buf[mine : mine + rows]
@@ -833,11 +1153,44 @@ def tp_split_gather_topk(tp_split, buf: torch.Tensor, out: torch.Tensor) -> None
     sizes = tp_split.rows_per_rank
     slot = buf.shape[0] // group.world_size
     mine = group.rank_in_group * slot
+    if slot < max(sizes):
+        # a buffer held to its byte bound: the largest shard takes several rounds
+        _tp_split_gather_topk_rounds(tp_split, buf, out)
+        return
     # int32 rows travel as float32 bits (the custom all-gather is typed)
     group.all_gather_into_tensor(
         buf.view(torch.float32), buf[mine : mine + slot].view(torch.float32)
     )
     torch.cat([buf[r * slot : r * slot + n] for r, n in enumerate(sizes)], out=out)
+
+
+def _tp_split_gather_topk_rounds(
+    tp_split, buf: torch.Tensor, out: torch.Tensor
+) -> None:
+    """``tp_split_gather_topk`` for slots smaller than the largest shard: every round
+    all-gathers each shard's next slot of rows. ``out`` holds this rank's rows already;
+    the other ranks' rows are copied to theirs."""
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
+    world, rank = group.world_size, group.rank_in_group
+    slot = buf.shape[0] // world
+    starts = [sum(sizes[:r]) for r in range(world)]
+    largest = max(sizes)
+    for sent in range(0, largest, slot):
+        # the last round's slots shrink to the rows still to come, so the rounds
+        # move as many rows as the one padded gather
+        width = min(slot, largest - sent)
+        counts = [max(0, min(size - sent, width)) for size in sizes]
+        wire = buf[: world * width]
+        mine = wire[rank * width : (rank + 1) * width]
+        row = starts[rank] + sent
+        mine[: counts[rank]] = out[row : row + counts[rank]]
+        # int32 rows travel as float32 bits (the custom all-gather is typed)
+        group.all_gather_into_tensor(wire.view(torch.float32), mine.view(torch.float32))
+        for r, count in enumerate(counts):
+            if r != rank and count:
+                row = starts[r] + sent
+                out[row : row + count] = wire[r * width : r * width + count]
 
 
 class Fp32LayerNormHip(LayerNorm):

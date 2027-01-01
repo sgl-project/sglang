@@ -23,10 +23,26 @@ class RocmDeviceMixin(CudaDeviceMixin):
 class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
     """Default in-tree ROCm SRT platform."""
 
+    def get_megakernel_target(self):
+        return self.device_name
+
     capabilities = PlatformCapabilities(
+        supports_megakernel=True,
         supports_triton=True,
         graph_capture=True,
+        supports_decode_context_parallel=True,
         piecewise_graph=True,
         hicache_device_kernels=True,
         supports_pynccl=True,
+        supported_speculative_algorithms=frozenset(
+            {
+                "EAGLE",
+                "EAGLE3",
+                "STANDALONE",
+                "FROZEN_KV_MTP",
+                "NGRAM",
+                "DFLASH",
+                "DSPARK",
+            }
+        ),
     )

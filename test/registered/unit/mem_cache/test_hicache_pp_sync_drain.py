@@ -3,7 +3,6 @@
 import threading
 import time
 import unittest
-from collections import deque
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -19,6 +18,7 @@ from sglang.srt.disaggregation.kv_events import (
     StorageMedium,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
@@ -43,25 +43,6 @@ def _page(block_hash, parent=None):
         medium=StorageMedium.CPU,
         ownership="kvcr",
     )
-
-
-class _FakeWork:
-    def __init__(self):
-        self.waited = False
-
-    def wait(self):
-        self.waited = True
-
-
-class _Holder:
-    pass  # carries only the attributes the PP-sync window touches
-
-
-def _holder(*, window: int) -> _Holder:
-    holder = _Holder()
-    holder.pp_sync_window = window
-    holder.work_rounds = deque([[]])
-    return holder
 
 
 class _PublishingBackend:
@@ -332,38 +313,6 @@ class TestRealDrain(CustomTestCase):
             )
 
 
-def _round(holder: _Holder, *, sends: int) -> list[_FakeWork]:
-    # one scheduler round: bound the outstanding sends, then issue this round's
-    UnifiedRadixCache._bound_async_work(holder)
-    works = [_FakeWork() for _ in range(sends)]
-    holder.work_rounds[-1].extend(works)
-    return works
-
-
-class TestPPSyncWindow(CustomTestCase):
-    """Sends inside the window are never waited on, so a rank is not tied to the next
-    rank's progress; sends older than the window are, so the list stays bounded."""
-
-    def test_rounds_within_window_are_not_waited(self):
-        holder = _holder(window=3)
-        rounds = [_round(holder, sends=2) for _ in range(3)]
-        self.assertFalse(any(w.waited for works in rounds for w in works))
-
-        _round(holder, sends=1)
-        self.assertTrue(all(w.waited for w in rounds[0]))
-        self.assertFalse(any(w.waited for works in rounds[1:] for w in works))
-        self.assertEqual(len(holder.work_rounds), 3)
-
-    def test_window_one_is_the_single_round_drain(self):
-        holder = _holder(window=1)
-        first = _round(holder, sends=2)
-        self.assertFalse(any(w.waited for w in first))
-
-        _round(holder, sends=1)
-        self.assertTrue(all(w.waited for w in first))
-        self.assertEqual(len(holder.work_rounds), 1)
-
-
 class _StoreGroup:
     """broadcast_object stand-in: PP0's store publishes its address, PP1 reads it."""
 
@@ -385,8 +334,7 @@ class TestUnifiedPPSyncBatching(CustomTestCase):
         )
         cache.pp_rank = pp_rank
         cache.pp_size = 2
-        cache.pp_sync_window = 1
-        cache.work_rounds = deque([[]])
+        cache.pp_sync_send_window = PPSyncSendWindow(rounds=1)
         cache.host_memory_mode = "cache"
         # The per-tick deadline vote runs under storage; no live prefetch
         # means it issues no collective, which the asserts below pin.

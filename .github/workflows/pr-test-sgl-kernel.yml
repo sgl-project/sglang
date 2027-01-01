@@ -28,8 +28,7 @@ on:
 # Workflow-level env is NOT inherited from the caller in reusable workflows.
 # The github context (including github.event_name) IS inherited from the caller.
 env:
-  # Trial branch: each job installs into its own /tmp venv, removed by the cleanup step.
-  USE_VENV: "1"
+  USE_VENV: false
   # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
   # some self-hosted runners export an older CU_VERSION into the job environment.
   CU_VERSION: cu134
@@ -122,7 +121,7 @@ jobs:
         run: |
           CUSTOM_BUILD_SGL_KERNEL=${{inputs.sgl_kernel}} bash scripts/ci/cuda/ci_install_dependency.sh
 
-      - name: Run benchmark tests
+      - name: "Run test: sgl-kernel benchmarks"
         timeout-minutes: 45
         run: |
           cd python/sglang/kernels/aot/benchmark
@@ -180,7 +179,7 @@ jobs:
         run: |
           CUSTOM_BUILD_SGL_KERNEL=${{inputs.sgl_kernel}} bash scripts/ci/cuda/ci_install_dependency.sh diffusion
 
-      - name: Run sgl-kernel unit tests on B200
+      - name: "Run test: sgl-kernel B200"
         timeout-minutes: 30
         run: |
           cd python/sglang/kernels/aot

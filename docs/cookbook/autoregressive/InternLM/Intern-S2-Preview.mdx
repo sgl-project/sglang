@@ -1,7 +1,7 @@
 ---
 title: Intern-S2-Preview
 metatags:
-    description: "Deploy Intern-S2-Preview with SGLang"
+    description: "Deploy Intern-S2-Preview with SGLang."
 modalities: [text]
 capabilities: [vlm, mllm, vqa, moe, reasoning, tool-calling]
 ---
@@ -48,9 +48,10 @@ docker run --gpus all \
 
 **Interactive Command Generator**: Use the selector below to generate the deployment command for your hardware and parser configuration.
 
-import { InternS2PreviewDeployment } from "/src/snippets/autoregressive/intern-s2-preview-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/internlm/intern-s2-preview.jsx";
 
-<InternS2PreviewDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 

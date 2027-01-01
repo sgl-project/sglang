@@ -11,6 +11,7 @@ from sglang.kernels.ops.kvcache.dsv4_request_window_copy import (
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_device_stream_capturing
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 
 _is_hip = is_hip()
@@ -108,14 +109,14 @@ def window_layout(
     n = pos.numel()
     if n == 0:
         raise ValueError("request-window layout needs at least one query")
-    if req.is_cuda and not _is_hip:
+    if not _is_hip and req.device.type in ("cuda", "npu"):
         from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 
         group, first, last = _first_row_offsets(req)
         if (
             num_groups is not None
             and resolve_level() >= InvariantCheckLevel.WARN
-            and not _capturing()
+            and not is_device_stream_capturing(req.device)
         ):
             expect(_WINDOW_GROUPS_FIT, group[-1:] < num_groups, msg="request runs")
         return WindowLayout(
@@ -269,10 +270,6 @@ def copy_packed_tokens(src, dst, src_loc, dst_loc, *, page_size, layout=KVLayout
     copy_packed_rows(src, dst, src_loc, dst_loc, page_size=page_size, layout=layout)
 
 
-def _capturing() -> bool:
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-
-
 class PackedWindowView(msgspec.Struct, frozen=True, kw_only=True):
     """Nonallocating view of packed pages consumed by attention and PD."""
 
@@ -281,11 +278,12 @@ class PackedWindowView(msgspec.Struct, frozen=True, kw_only=True):
     kv_layout: KVLayout
     dtype: torch.dtype
     kv_buffer: tuple[torch.Tensor, ...]
+    flat_row_bytes: Optional[int] = None
 
     @property
     def kv_cache_total_dim(self) -> int:
         """Packed bytes per token in the attention kernel's paged view."""
-        return self.kv_layout.bytes_per_token
+        return self.flat_row_bytes or self.kv_layout.bytes_per_token
 
 
 class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
@@ -297,6 +295,14 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
     capacity: int
     workspace_rows: int
     kv_layout: KVLayout
+    # Flat pages have model-dependent row widths and no padding between pages.
+    flat_row_bytes: Optional[int] = None
+
+    @property
+    def page_bytes(self) -> int:
+        if self.flat_row_bytes is not None:
+            return self.flat_row_bytes * self.page_size
+        return self.kv_layout.page_bytes(self.page_size)
 
     def __post_init__(self):
         if (
@@ -310,6 +316,8 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
             < 1
         ):
             raise ValueError("request-window extents must be positive")
+        if self.flat_row_bytes is not None and self.flat_row_bytes < 1:
+            raise ValueError("flat row width must be positive")
         if self.capacity % self.page_size or self.workspace_rows % self.page_size:
             raise ValueError("request-window extents must contain whole pages")
 
@@ -329,14 +337,21 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
 
     @property
     def nbytes(self):
-        page_bytes = self.kv_layout.page_bytes(self.page_size)
         return (
             self.layers * self.state_pages + self.workspace_pages
-        ) * page_bytes + self.layers * self.tag_rows * 8
+        ) * self.page_bytes + self.layers * self.tag_rows * 8
 
     @classmethod
     def create(
-        cls, *, num_slots, layers, page_size, capacity, workspace_rows, kv_layout
+        cls,
+        *,
+        num_slots,
+        layers,
+        page_size,
+        capacity,
+        workspace_rows,
+        kv_layout,
+        flat_row_bytes=None,
     ):
         return cls(
             num_slots=num_slots,
@@ -345,6 +360,7 @@ class RequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
             capacity=-(-capacity // page_size) * page_size,
             workspace_rows=-(-workspace_rows // page_size) * page_size,
             kv_layout=kv_layout,
+            flat_row_bytes=flat_row_bytes,
         )
 
 
@@ -383,6 +399,9 @@ class RequestWindow:
             raise ValueError("request-window tags do not match the declared extent")
         self.tags = tags
         self.workspace = workspace
+        # Attention may use typed views while PD exports the original packed pages.
+        self._state_buffers = state.kv_buffer
+        self._workspace_buffer = workspace.kv_buffer[0]
         self.layout = None
         self.prepared = None
         self._idle_layout = None
@@ -440,46 +459,52 @@ class RequestWindow:
     def initialize_dummy_history(self):
         layout = self.layout
         self.tags.fill_(-1)
-        loc = self.row_loc(layout.history_req, layout.history_pos)
         for buf in self.state.kv_buffer:
             buf.zero_()
-        self.tags[:, loc] = layout.history_pos
+        # Empty groups must write the zero row, not overwrite live tags in slot 0.
+        if layout.history_src.numel():
+            self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
         self.prepared = None
 
     def buffer(self, layer):
-        if _is_hip and self.layout is not None and self.layout.direct:
-            return self.state.kv_buffer[layer]
+        if self.layout is not None and self.layout.direct:
+            return self._state_buffers[layer]
         # The runner's capture scope includes eager warmups before CUDA capture
         # starts, so the phase is part of the key: leaving the scope revalidates.
-        in_capture = get_is_capture_mode() or _capturing()
+        in_capture = get_is_capture_mode() or is_device_stream_capturing(
+            self.tags.device
+        )
         prepared_key = (layer, in_capture)
         if self.prepared != prepared_key:
             layout = self.layout
             if layout is None:
                 raise RuntimeError("request-window metadata was not activated")
             src = layout.history_src
-            # Signal-only: skip building the predicate when detection is off.
-            if not in_capture and resolve_level() >= InvariantCheckLevel.WARN:
-                expect(
-                    _SWA_HISTORY_PRESENT,
-                    (self.tags[layer, src] == layout.history_pos)
-                    | ~layout.history_valid,
-                    msg="replay or window ownership is invalid",
-                )
-            copy_packed_tokens(
-                self.state.kv_buffer[layer],
-                self.workspace.kv_buffer[0],
-                src,
-                layout.history_loc,
-                page_size=self.page_size,
-                layout=self.state.kv_layout,
-            )
+            if src.numel():
+                if not in_capture and resolve_level() >= InvariantCheckLevel.WARN:
+                    expect(
+                        _SWA_HISTORY_PRESENT,
+                        (self.tags[layer, src] == layout.history_pos)
+                        | ~layout.history_valid,
+                        msg="replay or window ownership is invalid",
+                    )
+                self._copy_history(layer, layout)
             self.prepared = prepared_key
-        return self.workspace.kv_buffer[0]
+        return self._workspace_buffer
+
+    def _copy_history(self, layer: int, layout: WindowLayout) -> None:
+        copy_packed_tokens(
+            self.state.kv_buffer[layer],
+            self.workspace.kv_buffer[0],
+            layout.history_src,
+            layout.history_loc,
+            page_size=self.page_size,
+            layout=self.state.kv_layout,
+        )
 
     def commit(self, layer):
         layout = self.layout
-        if _is_hip and layout.direct:
+        if layout is not None and layout.direct:
             # The store already wrote the ring. Every layer gets the same rows, so
             # one tag update at the forward's first layer covers all of them.
             if self._tags_layout is not layout or layer <= self._tags_layer:

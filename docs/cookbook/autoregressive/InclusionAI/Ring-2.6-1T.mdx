@@ -40,9 +40,10 @@ For other installation methods, please refer to the [official SGLang installatio
 
 Use the selector below to generate a single-node command for the tested hardware targets.
 
-import { Ring261TDeployment } from '/src/snippets/autoregressive/ring-26-1t-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/inclusionAI/ring-26-1t.jsx";
 
-<Ring261TDeployment />
+<Deployment config={config} />
 
 ### Configuration Tips
 

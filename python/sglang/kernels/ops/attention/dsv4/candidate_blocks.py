@@ -22,7 +22,7 @@ from .topk import plan_topk_v2, topk_transform_paged_v2
 from .utils import make_name
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _candidate_row_lens_kernel(
     LENS,
     NBLOCKS,

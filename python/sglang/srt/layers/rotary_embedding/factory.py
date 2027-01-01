@@ -347,7 +347,9 @@ def get_rope(
                 **extra_kwargs,
             )
         elif scaling_type == "proportional":
-            rotary_emb = Gemma4RotaryEmbedding(*rope_args, dtype)
+            rotary_emb = Gemma4RotaryEmbedding(
+                *rope_args, dtype, scaling_factor=rope_scaling.get("factor", 1.0)
+            )
         else:
             raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
     _ROPE_DICT[key] = rotary_emb
