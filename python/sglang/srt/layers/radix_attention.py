@@ -198,7 +198,7 @@ class RadixAttention(nn.Module):
             if (
                 self.allow_fused_kv_store
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
-                and enable_fused_set_kv_buffer(forward_batch)
+                and enable_fused_set_kv_buffer(forward_batch, self)
             ):
                 q, k = self.rotary_emb(
                     positions,

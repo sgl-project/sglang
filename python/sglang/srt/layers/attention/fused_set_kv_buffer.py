@@ -32,8 +32,11 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 
 
-def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
-    """CUDA needs a bfloat16 KV cache; HIP takes bf16/fp16/fp8, including SHUFFLE 5D pools."""
+def enable_fused_set_kv_buffer(
+    forward_batch: ForwardBatch,
+    layer: RadixAttention,
+):
+    """CUDA needs a bfloat16 KV cache without KV scales; HIP takes bf16/fp16/fp8, including SHUFFLE 5D pools."""
     # The fused RoPE writer cannot localize DCP slots or filter token owners.
     if get_parallel().dcp_enabled:
         return False
@@ -41,6 +44,8 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     return (
         _is_cuda
         and pool.dtype == torch.bfloat16
+        and layer.k_scale is None
+        and layer.v_scale is None
         and pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None
         and not is_cp_active(forward_batch)
         and getattr(forward_batch, "dcp_kv_mask", None) is None
