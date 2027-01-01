@@ -20,7 +20,10 @@ import torch.distributed as dist
 
 from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.distributed import init_distributed_environment
-from sglang.srt.distributed.parallel_state import initialize_model_parallel
+from sglang.srt.distributed.parallel_state import (
+    initialize_model_parallel,
+    set_custom_all_reduce,
+)
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.layers.engram import EngramEmbedding, EngramLayout
@@ -56,6 +59,7 @@ def main():
         attn_cp_size=world,
         disable_custom_all_reduce=True,
     )
+    set_custom_all_reduce(False)
     initialize_model_parallel()
     get_context().override(
         "cp-benchmark", engram_config=EngramConfig(placement="cpu", lookup="all_reduce")
