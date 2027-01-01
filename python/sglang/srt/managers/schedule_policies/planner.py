@@ -27,6 +27,8 @@ from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
 from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
 from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillFirstRanker,
+    ShortestPrefillTiers,
+    validate_chunk_share_and_tiers,
 )
 from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanker
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
@@ -103,6 +105,8 @@ class SchedulePlanner:
         enable_uniboost_gamma_ada: bool = False,
         uniboost_rank_invariant: bool = False,
         uniboost_step_clock: Optional[Callable[[], int]] = None,
+        prefill_chunk_share_min_tokens: int = 0,
+        shortest_prefill_tiers: Optional[ShortestPrefillTiers] = None,
     ):
         self.on_bounded_lpm_state_change: Optional[Callable[[bool], None]] = None
         try:
@@ -165,7 +169,10 @@ class SchedulePlanner:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
                 return ShortestPrefillFirstRanker(
-                    tree_cache, shortest_prefill_aging_factor, priority_sign
+                    tree_cache,
+                    shortest_prefill_aging_factor,
+                    priority_sign,
+                    shortest_prefill_tiers,
                 )
             elif p == SchedulePolicy.UNIBOOST:
                 return UniBoostRanker(
@@ -177,6 +184,12 @@ class SchedulePlanner:
                 )
             raise ValueError(f"No ranker for schedule_policy: {p}")
 
+        validate_chunk_share_and_tiers(
+            policy=policy_enum.value,
+            share_min_tokens=prefill_chunk_share_min_tokens,
+            has_tiers=shortest_prefill_tiers is not None,
+            aging_factor=shortest_prefill_aging_factor,
+        )
         self.ranker = make_ranker(policy_enum)
         # A ranker that matches every waiting request falls back to FCFS without
         # a prefix cache. UniBoost matches only a head window and still works
@@ -184,9 +197,9 @@ class SchedulePlanner:
         if isinstance(self.ranker.match_plan, QueueMatch) and tree_cache.disable:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
-        self._lpm_with_priority = (
-            policy_enum == SchedulePolicy.LPM and enable_priority_scheduling
-        )
+        self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
+        self._is_lpm = policy_enum == SchedulePolicy.LPM
+        self._lpm_with_priority = self._is_lpm and enable_priority_scheduling
         # A fixed bounded batch could hold a new higher-priority request behind
         # committed lower-priority members, so lpm with priority sorts per pass instead.
         if self._lpm_with_priority and bounded_lpm_enabled:
@@ -202,12 +215,14 @@ class SchedulePlanner:
                 self._rank_bounded_batch,
                 WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
-            if policy_enum == SchedulePolicy.LPM and bounded_lpm_enabled
+            if self._is_lpm and bounded_lpm_enabled
             else None
         )
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
+        # Passes each waiting request has spent in the unprioritized long-queue LPM head.
+        self._long_lpm_head_passes: dict[int, int] = {}
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
@@ -218,9 +233,17 @@ class SchedulePlanner:
         running_reqs: Optional[List[Req]] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
+        consensus_now: Optional[float] = None,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them. Under the
+        shortest-prefill-first age caps, `consensus_now` is the attention group's
+        agreed monotonic clock (see `needs_consensus_clock`)."""
         waiting_queue = list(waiting)
+        self.ranker.set_consensus_clock(consensus_now)
+        if consensus_now is not None and self.needs_consensus_clock:
+            for r in waiting_queue:
+                if r.prefill_queue_clock is None:
+                    r.prefill_queue_clock = consensus_now
         if (
             self._bounded is not None
             and self._bounded.refresh(waiting_queue)
@@ -229,14 +252,18 @@ class SchedulePlanner:
             self.on_bounded_lpm_state_change(self._bounded.active)
 
         if self.bounded_lpm_active:
+            self._long_lpm_head_passes.clear()
             self._bounded.reset_skipped()
             # Non-members keep the FCFS refresh cadence and cap.
             tail = self._bounded.outside_members(waiting_queue)
             self._prepare_unranked_tail(tail, bootstrap_queue)
             return self._bounded.order(tail)
 
-        if self._lpm_with_priority:
+        if self._lpm_with_priority or (
+            self._is_lpm and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+        ):
             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+        self._long_lpm_head_passes.clear()
 
         ranker = self._active_ranker(waiting_queue)
         if (
@@ -284,13 +311,12 @@ class SchedulePlanner:
         return waiting_queue
 
     def _sort_lpm_with_priority(
-        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
-    ) -> List[Req]:
-        """Priority first, then longest cached prefix within a priority.
+        self, waiting_queue: list[Req], bootstrap_queue: Iterable[Req]
+    ) -> list[Req]:
+        """Longest cached prefix first, within a priority if priorities are on.
 
         Only the first WAITING_QUEUE_PREFIX_MATCH_MAX requests in (priority, arrival)
-        order are prefix-matched; the tail keeps that order, so priority still holds
-        where plain lpm falls back to unsorted FCFS.
+        order are prefix-matched; the tail keeps that order.
         """
         self._priority_fcfs.sort(waiting_queue, set())
         # NOTE: a decode server's prefix_len and last_node come from prealloc or
@@ -304,7 +330,23 @@ class SchedulePlanner:
         temporary_deprioritized = self._compute_prefix_matches(
             head, self.ranker.match_plan.leader_key
         )
+        head_order = {id(r): idx for idx, r in enumerate(head)}
         self.ranker.sort(head, temporary_deprioritized)
+        if not self._lpm_with_priority and tail:
+            # Cap how many passes a request in the head window can be passed over.
+            next_passes = {
+                id(r): self._long_lpm_head_passes.get(id(r), 0) + 1 for r in head
+            }
+            self._long_lpm_head_passes = next_passes
+            starved = [
+                r for r in head if next_passes[id(r)] > WAITING_QUEUE_PREFIX_MATCH_MAX
+            ]
+            if starved:
+                starved.sort(key=lambda r: head_order[id(r)])
+                starved_ids = {id(r) for r in starved}
+                head = starved + [r for r in head if id(r) not in starved_ids]
+        else:
+            self._long_lpm_head_passes.clear()
         return head + tail
 
     def _matches_unranked_waiting(self) -> bool:
@@ -363,7 +405,6 @@ class SchedulePlanner:
         bootstrap_max = envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.get()
         if (
             not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
-            or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
             or get_disagg().disaggregation_mode == "decode"
             or get_memory().radix_eviction_policy.lower()
             not in ("lru", "joint_lru", "state_cost")
@@ -513,41 +554,91 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
-    def next_chunk_tokens(
+    def _priority_tier(self, req: Req) -> int:
+        sign = self._priority_fcfs.priority_sign
+        return req.priority * sign if sign is not None else 0
+
+    @property
+    def needs_consensus_clock(self) -> bool:
+        return self.ranker.uses_consensus_clock
+
+    def plan_chunked_req(
         self,
         chunked_req: Req,
-        waiting_queue: List[Req],
+        waiting_queue: Iterable[Req],
         budget: int,
         page_size: int,
         *,
-        processed_tokens: int,
-    ) -> int:
-        """The most tokens the chunked request may take this pass out of
-        ``budget``; 0 skips it."""
+        processed_tokens: int = 0,
+        now: Optional[float] = None,
+    ) -> tuple[int, Optional[Callable[[Req, int], bool]]]:
+        """Return ``(tokens, share_allows)`` for the resumed chunked request:
+        ``(0, None)`` skips it, ``(budget, None)`` runs it without sharing, and
+        ``(floor, allows)`` holds ``floor`` tokens while waiters approved by
+        ``allows(req, rem_chunk_tokens)`` join before expanding."""
         if self._forced_skip.skips():
-            return 0
-        if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
-            return budget
+            return 0, None
+        if not self.ranker.ranks_by_prefill_work and not self._chunk_share_min_tokens:
+            return budget, None
+        candidates = list(waiting_queue)
+        if not candidates:
+            return budget, None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_rank = self.ranker.prefill_rank(
-            chunked_req, remaining, processed_tokens
+        rule = self.ranker.chunk_share_rule(
+            self.tree_cache,
+            chunked_req,
+            remaining,
+            budget,
+            self._chunk_share_min_tokens,
+            page_size,
+            processed_tokens=processed_tokens,
+            now=now,
         )
-        reserved = 0
-        for req in waiting_queue:
+        if rule is not None:
+            keep, eligible = rule
+        elif self._chunk_share_min_tokens:
+            keep = ceil_div(self._chunk_share_min_tokens, page_size) * page_size
+            eligible = None
+        else:
+            return budget, None
+        if budget - keep < page_size:
+            return budget, None
+        if eligible is None:
+            if (
+                not self.tree_cache.disable
+                and not self.waiting_queue_prefix_matched(candidates)
+                and not (
+                    self._is_lpm
+                    and not self._lpm_with_priority
+                    and not self.bounded_lpm_active
+                    and len(candidates) > WAITING_QUEUE_PREFIX_MATCH_MAX
+                    and self._long_lpm_head_passes
+                )
+                and get_disagg().disaggregation_mode != "decode"
+            ):
+                # Fit is judged by uncached length. Head last, as in
+                # _touch_waiting_prefixes, so LRU evicts in reverse queue order.
+                for r in reversed(candidates[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
+                    self._match_for_ranking(r)
+            chunked_tier = self._priority_tier(chunked_req)
+
+            def eligible(req: Req) -> bool:
+                return (
+                    self._priority_tier(req) <= chunked_tier
+                    and prefill_work(self.tree_cache, req) < remaining
+                )
+
+        def allows(req: Req, rem_chunk_tokens: int) -> bool:
+            if not eligible(req):
+                return False
             work = prefill_work(self.tree_cache, req)
-            charge = ceil_div(work, page_size) * page_size
             # Admission also charges the chunk a hit's encoder replay rows. It
             # re-matches the prefix, but a longer page-aligned match adds at most
             # as many replay rows as it drops extend tokens, so this still fits.
             cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += prefill_replay_len(req, cached)
-            if (
-                self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
-            ):
-                break
-            reserved += charge
-        if not reserved:
-            return budget
-        # Page alignment keeps continuation boundaries allocator-compatible.
-        return (budget - reserved) // page_size * page_size
+            charge = ceil_div(work, page_size) * page_size + prefill_replay_len(
+                req, cached
+            )
+            return charge <= rem_chunk_tokens
+
+        return keep, allows

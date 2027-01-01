@@ -172,8 +172,8 @@ def _check_page_size_1_graph_compat(*, use_mla: bool, graphs_disabled: bool) -> 
     if not use_mla and not graphs_disabled:
         raise ValueError(
             "page_size 1 on the intel_xpu attention backend requires CUDA graph "
-            "disabled (it is off by default on XPU): the page_size 1 kernel path "
-            "cannot be captured."
+            "disabled; pass --disable-decode-cuda-graph and disable prefill graph "
+            "if enabled. The page_size 1 kernel path cannot be captured."
         )
 
 
@@ -389,9 +389,9 @@ class XPUAttentionBackend(AttentionBackend):
         self.num_attention_heads = (
             model_runner.model_config.hf_text_config.num_attention_heads
         )
-        self.tp_size = get_parallel().tp_size
-        assert self.num_attention_heads % self.tp_size == 0
-        self.num_local_heads = self.num_attention_heads // self.tp_size
+        attn_tp_size = get_parallel().attn_tp_size
+        assert self.num_attention_heads % attn_tp_size == 0
+        self.num_local_heads = self.num_attention_heads // attn_tp_size
         self.device = model_runner.device
         self.decode_cuda_graph_metadata = {}
         self.target_verify_metadata = {}
@@ -435,7 +435,7 @@ class XPUAttentionBackend(AttentionBackend):
             self.use_mla or self._tree_expand_width <= TREE_EXPAND_MAX_DRAFT_TOKENS
         )
         self._tree_sliding_windows = tuple(
-            sorted({window for _, window in self._decode_layer_shapes if window >= 0})
+            sorted({shape[1] for shape in self._decode_layer_shapes if shape[1] >= 0})
         )
         self._tree_expand_scratch_width, self._tree_expand_scratch_page = (
             _tree_expand_scratch_layout(
@@ -491,13 +491,13 @@ class XPUAttentionBackend(AttentionBackend):
 
             # Encoder-decoder cross-/self-attention below uses a dynamic-shape
             # varlen KV gather (page_size=1 semantics) that cannot be captured.
-            # XPU disables CUDA graph by default, so this holds; the guard fails
-            # loudly if a future XPU graph path is force-enabled instead of
-            # silently mis-indexing through the paged graph-metadata path.
+            # The guard fails loudly if a graph is explicitly enabled instead
+            # of silently mis-indexing through the paged graph-metadata path.
             assert cuda_graph_fully_disabled(), (
                 "Encoder-decoder models (e.g. Whisper) on the intel_xpu attention "
-                "backend require CUDA graph disabled (off by default on XPU); the "
-                "graph decode path cannot run the varlen KV gather."
+                "backend require CUDA graph disabled; pass "
+                "--disable-decode-cuda-graph and disable prefill graph if enabled. "
+                "The graph decode path cannot run the varlen KV gather."
             )
         if self.page_size == 1:
             from sglang.srt.model_executor.cuda_graph_config import (
@@ -591,8 +591,8 @@ class XPUAttentionBackend(AttentionBackend):
 
         if not cuda_graph_fully_disabled():
             raise ValueError(
-                "DCP on intel_xpu requires CUDA graph disabled (it is off by "
-                "default on XPU)."
+                "DCP on intel_xpu requires CUDA graph disabled; pass "
+                "--disable-decode-cuda-graph and disable prefill graph if enabled."
             )
 
     def _set_kv_buffer_mha(
@@ -629,6 +629,29 @@ class XPUAttentionBackend(AttentionBackend):
             v,
             layer.k_scale,
             layer.v_scale,
+        )
+
+    @staticmethod
+    def _neutralize_empty_prefix_rows(
+        output: torch.Tensor,
+        lse: torch.Tensor,
+        forward_batch: ForwardBatch,
+        chunk_idx: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Zero the rows of a prefix chunk that attended no keys.
+
+        A batch mixing requests with and without a prefix in this chunk gives the
+        varlen kernel a zero k length for some rows, and it returns NaN there.
+        merge_state would then poison the whole request; -inf weighs it 0 instead.
+        """
+        if not forward_batch.prefix_chunk_has_zero_kv[chunk_idx]:
+            return output, lse
+        rows = (forward_batch.prefix_chunk_seq_lens[chunk_idx] == 0).repeat_interleave(
+            forward_batch.extend_seq_lens, output_size=output.shape[0]
+        )
+        return (
+            output.masked_fill_(rows.view(-1, 1, 1), 0.0),
+            lse.masked_fill_(rows.unsqueeze(-1), -float("inf")),
         )
 
     def _init_forward_metadata_dcp(self, forward_batch: ForwardBatch):
@@ -685,6 +708,19 @@ class XPUAttentionBackend(AttentionBackend):
                 owned, forward_batch.out_cache_loc // self.dcp_size, -1
             )
 
+        if self.use_mla:
+            self._ensure_mla_decode_workspace(forward_batch.batch_size)
+            self._ensure_mla_prefill_workspace(forward_batch.batch_size)
+            # flash_mla_decode wants block_num % (128 / page_size) == 0, which a
+            # short per-rank shard misses. cache_seqlens bounds the reads.
+            align = max(1, 128 // self.page_size)
+            table = dcp_metadata.page_table
+            if table is not None and table.shape[1] % align:
+                pad = align - table.shape[1] % align
+                dcp_metadata.page_table = torch.cat(
+                    [table, table[:, -1:].expand(-1, pad)], dim=1
+                ).contiguous()
+
         self.forward_metadata = metadata
         self.dcp_metadata = dcp_metadata
 
@@ -696,7 +732,7 @@ class XPUAttentionBackend(AttentionBackend):
         return dict(
             max_seq_len=self.max_kv_len,
             num_batches=batch_size,
-            num_heads=self.num_local_heads,
+            num_heads=self.num_local_heads * self.dcp_size,
             page_size=self.page_size,
             num_kv_splits=self._MLA_DECODE_NUM_KV_SPLITS,
         )
@@ -706,7 +742,7 @@ class XPUAttentionBackend(AttentionBackend):
         if size < 0:
             raise RuntimeError(
                 f"flash_mla {kind} workspace size overflowed ({size} bytes) for "
-                f"num_batches={batch_size}, num_heads={self.num_local_heads}, "
+                f"num_batches={batch_size}, num_heads={self.num_local_heads * self.dcp_size}, "
                 f"max_seq_len={self.max_kv_len}, page_size={self.page_size}, "
                 f"num_kv_splits={self._MLA_DECODE_NUM_KV_SPLITS}"
             )
@@ -865,7 +901,7 @@ class XPUAttentionBackend(AttentionBackend):
                 ]
 
             # TODO: we need to test this part for llama 4 eagle case
-            self._init_local_attn_metadata(forward_batch, metadata, device)
+            self._init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
             if self.topk <= 1:
                 # The DSpark draft block forward reuses TARGET_VERIFY but feeds
@@ -898,7 +934,7 @@ class XPUAttentionBackend(AttentionBackend):
                     forward_batch.req_pool_indices, : metadata.max_seq_len_k
                 ]
 
-                self._init_local_attn_metadata(forward_batch, metadata, device)
+                self._init_local_attn_metadata(metadata, device)
             else:
                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
@@ -992,7 +1028,7 @@ class XPUAttentionBackend(AttentionBackend):
 
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
-                self._init_local_attn_metadata(forward_batch, metadata, device)
+                self._init_local_attn_metadata(metadata, device)
 
         # Encoder metadata for cross attention
         if forward_batch.encoder_lens is not None:
@@ -1140,11 +1176,20 @@ class XPUAttentionBackend(AttentionBackend):
             else (-1, -1)
         )
 
-        if self.dcp_size > 1:
+        if self.dcp_size > 1 and not self.use_mla:
             assert not is_hybrid_swa, _DCP_SWA_MSG
             assert slopes is None, _DCP_ALIBI_MSG
             return self._forward_extend_dcp(
                 q, k, v, layer, forward_batch, causal, sinks
+            )
+        if self.dcp_size > 1:
+            # The model gathers the prefix latent itself, so each rank already
+            # attends the whole sequence and needs no DCP stage here. The branch
+            # below reads only cu_seqlens_q / max_seq_len_q, never the page table.
+            assert not is_hybrid_swa, _DCP_SWA_MSG
+            assert forward_batch.attn_attend_prefix_cache is not None, (
+                "DCP on intel_xpu needs the chunked-prefix MLA prefill path; "
+                "absorbed MLA extend has no cross-rank merge"
             )
 
         if forward_batch.forward_mode.is_target_verify() and self.topk > 1:
@@ -1172,7 +1217,9 @@ class XPUAttentionBackend(AttentionBackend):
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
-            kwargs["sinks"] = sinks
+            # sgl_kernel reads the sink buffer as q's dtype, so a bf16 sink
+            # under fp16 q would be reinterpreted rather than converted.
+            kwargs["sinks"] = sinks.to(q.dtype)
         if slopes is not None:
             kwargs["alibi_slopes"] = slopes
 
@@ -1355,6 +1402,10 @@ class XPUAttentionBackend(AttentionBackend):
                 if forward_batch.mha_return_lse:
                     output, lse, *rest = output
                     lse = torch.transpose(lse, 0, 1).contiguous()
+                    if forward_batch.attn_attend_prefix_cache:
+                        output, lse = self._neutralize_empty_prefix_rows(
+                            output, lse, forward_batch, chunk_idx
+                        )
                     return output, lse
                 return output
             else:
@@ -1851,6 +1902,62 @@ class XPUAttentionBackend(AttentionBackend):
             o = cp_lse_ag_out_rs_mha(out.float(), lse, self.dcp_group)
         return o.to(q.dtype).view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
+    def _forward_decode_dcp_mla(
+        self,
+        q: torch.Tensor,
+        q_rope: Optional[torch.Tensor],
+        layer: RadixAttention,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """This rank's absorbed-MLA decode partial and its base-2 LSE.
+
+        Unlike the MHA path, the MLA model owns both the Q all-gather and the
+        cross-rank merge (deepseek_common/attention_forward_methods/forward_mla.py),
+        so q already carries every rank's heads and the merge wants the partial
+        state rather than a finished output.
+        """
+        dcp = self.dcp_metadata
+        num_tokens = q.shape[0]
+        if dcp.page_table is None:
+            # This rank owns no position of any request in the batch, so there is
+            # no page table to read. Contribute a neutral state to the merge.
+            return (
+                q.new_zeros((num_tokens, layer.tp_q_head_num * layer.v_head_dim)),
+                q.new_full(
+                    (num_tokens, layer.tp_q_head_num),
+                    -float("inf"),
+                    dtype=torch.float32,
+                ),
+            )
+        kv_cache = self.kv_layers.read(layer.layer_id).key().to(q.dtype)
+        if q_rope is not None:
+            q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
+            q_rope = q_rope.view(
+                -1, layer.tp_q_head_num, layer.head_dim - layer.v_head_dim
+            )
+        else:
+            q_all = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+            q_nope = q_all[:, :, : layer.v_head_dim]
+            q_rope = q_all[:, :, layer.v_head_dim :]
+
+        out, lse = flash_mla_decode(
+            q_nope,
+            q_rope,
+            kv_cache.view(-1, self.page_size, layer.head_dim),
+            dcp.cache_seqlens_int32,
+            dcp.page_table,
+            self.workspace_decode,
+            layer.scaling,
+            # Pinned for the same batch-invariance reason as the non-DCP call.
+            num_kv_splits=self._MLA_DECODE_NUM_KV_SPLITS,
+            return_lse=True,
+        )
+        # A rank owning no position of a request gets NaN out and -inf lse back.
+        # The merge weights it 0, but 0 * NaN stays NaN.
+        empty = dcp.empty_lse_rows
+        out.masked_fill_(empty.view(-1, 1, 1), 0.0)
+        lse.masked_fill_(empty.unsqueeze(-1), -float("inf"))
+        return out.flatten(1), lse
+
     @staticmethod
     def _single_token_self_attn(
         q: torch.Tensor,
@@ -2015,12 +2122,16 @@ class XPUAttentionBackend(AttentionBackend):
         if self.dcp_size > 1:
             assert window_size == (-1, -1), _DCP_SWA_MSG
             assert slopes is None, _DCP_ALIBI_MSG
+            if self.use_mla:
+                return self._forward_decode_dcp_mla(q, q_rope, layer)
             return self._forward_decode_dcp(q, layer, sinks)
 
         # For fa3 interface version compatibility, we put new fields into conditional keyword args
         kwargs = {}
         if sinks is not None:
-            kwargs["sinks"] = sinks
+            # sgl_kernel reads the sink buffer as q's dtype, so a bf16 sink
+            # under fp16 q would be reinterpreted rather than converted.
+            kwargs["sinks"] = sinks.to(q.dtype)
         if slopes is not None:
             kwargs["alibi_slopes"] = slopes
 
@@ -2649,7 +2760,7 @@ class XPUAttentionBackend(AttentionBackend):
         else:
             # cache_seqlens_int32, cu_seqlens_k, page_table (and swa_page_table)
             # in one fused Triton launch.
-            self._set_decode_page_metadata(
+            self._set_graph_page_metadata(
                 metadata=metadata,
                 req_pool_indices=req_pool_indices,
                 seq_lens=seq_lens,
@@ -2735,29 +2846,26 @@ class XPUAttentionBackend(AttentionBackend):
                 copy_tree_cascade_(dst, src)
         return static
 
-    def _set_decode_page_metadata(
+    def _set_graph_page_metadata(
         self,
         *,
         metadata: FlashAttentionMetadata,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         seq_len_delta: int,
+        zero_tail: bool = False,
     ) -> None:
-        """Fill ``cache_seqlens_int32``, ``cu_seqlens_k`` and the page table(s)
-        for (speculative) decode with one fused Triton launch.
+        """Fill KV lengths, their prefix sum and page tables in one Triton launch.
 
-        Uses the same ``normal_decode_set_metadata`` kernel as the FlashAttention
-        backend instead of the separate gather / floor-divide / int32 cast /
-        copy / zero_ sequence plus the seq-len cast and cumsum.
-
-        Contract (shared with the FlashAttention backend): only the live prefix
-        of each page-table row, ``cdiv(seq_len + seq_len_delta, page_size)``
-        pages, is rewritten; columns past it keep their previous values.
-        Consumers bound their reads by ``cache_seqlens_int32``, and stale
-        entries are always in-range page ids written by earlier steps (or zero
-        from allocation), so whole-table gathers stay in bounds too.
+        Decode rewrites only live pages, bounded by cache_seqlens_int32.
+        Full prefill also clears inactive pages across the captured width,
+        including rows that became padding on a shorter replay.
         """
-        max_seq_pages = (metadata.max_seq_len_k + self.page_size - 1) // self.page_size
+        max_seq_pages = (
+            metadata.page_table.shape[1]
+            if zero_tail
+            else (metadata.max_seq_len_k + self.page_size - 1) // self.page_size
+        )
         use_swa = self.use_sliding_window_kv_pool
         normal_decode_set_metadata(
             cache_seqlens_int32=metadata.cache_seqlens_int32,
@@ -2769,6 +2877,7 @@ class XPUAttentionBackend(AttentionBackend):
             seq_lens=seq_lens,
             seq_len_delta=seq_len_delta,
             page_size=self.page_size,
+            zero_tail=zero_tail,
             swa_page_table=metadata.swa_page_table if use_swa else None,
             full_to_swa_index_mapping=(
                 self.token_to_kv_pool.full_to_swa_index_mapping if use_swa else None
@@ -2839,9 +2948,6 @@ class XPUAttentionBackend(AttentionBackend):
             )
             self.full_cg_prefill_metadata = m
             self._full_cg_prefill_context_len = effective_context_len
-            self.full_cg_prefill_strided_indices = torch.arange(
-                0, effective_context_len, self.page_size, device=device
-            )
             if self.use_sliding_window_kv_pool:
                 assert forward_batch.out_cache_loc is not None
                 m.swa_page_table = torch.zeros(
@@ -2859,11 +2965,6 @@ class XPUAttentionBackend(AttentionBackend):
         )
 
         seq_lens = forward_batch.seq_lens[:bs]
-        m.cache_seqlens_int32.copy_(seq_lens.to(torch.int32))
-        m.cu_seqlens_k[1:].copy_(torch.cumsum(seq_lens.to(torch.int32), dim=0))
-        m.cu_seqlens_q[1:].copy_(
-            torch.cumsum(forward_batch.extend_seq_lens[:bs].to(torch.int32), dim=0)
-        )
         seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
             max_seq_len_k = int(seq_lens_cpu[:bs].max().item())
@@ -2871,50 +2972,26 @@ class XPUAttentionBackend(AttentionBackend):
             max_seq_len_k = int(seq_lens[:bs].max().item())
 
         captured_limit = getattr(self, "_full_cg_prefill_context_len", None)
-        if max_seq_len_k > 0:
-            if captured_limit is not None and max_seq_len_k > captured_limit:
-                raise ValueError(
-                    f"Replay max_seq_len_k ({max_seq_len_k}) exceeds captured "
-                    f"full-CG prefill context limit ({captured_limit})."
-                )
-            num_pages = (max_seq_len_k + self.page_size - 1) // self.page_size
-            valid_mask = (
-                self.full_cg_prefill_strided_indices[:num_pages][None, :]
-                < seq_lens[:, None]
+        if captured_limit is not None and max_seq_len_k > captured_limit:
+            raise ValueError(
+                f"Replay max_seq_len_k ({max_seq_len_k}) exceeds captured "
+                f"full-CG prefill context limit ({captured_limit})."
             )
-            token_slots = self.req_to_token[
-                forward_batch.req_pool_indices[:bs][:, None],
-                self.full_cg_prefill_strided_indices[:num_pages][None, :],
-            ]
-            safe_token_slots = torch.where(
-                valid_mask, token_slots, torch.zeros_like(token_slots)
-            )
-            page_table_slice = (
-                safe_token_slots // self.page_size
-                if self.page_size > 1
-                else safe_token_slots
-            )
-            page_table_slice = torch.where(
-                valid_mask, page_table_slice, torch.zeros_like(page_table_slice)
-            )
-            m.page_table[:, :num_pages].copy_(page_table_slice.to(torch.int32))
-            m.page_table[:, num_pages:].zero_()
-            if self.use_sliding_window_kv_pool:
-                swa_starts = self.token_to_kv_pool.translate_loc_from_full_to_swa(
-                    safe_token_slots
-                )
-                swa_page_slice = (
-                    swa_starts // self.page_size if self.page_size > 1 else swa_starts
-                )
-                swa_page_slice = torch.where(
-                    valid_mask, swa_page_slice, torch.zeros_like(swa_page_slice)
-                )
-                m.swa_page_table[:, :num_pages].copy_(swa_page_slice.to(torch.int32))
-                m.swa_page_table[:, num_pages:].zero_()
-        else:
-            m.page_table.zero_()
-            if self.use_sliding_window_kv_pool:
-                m.swa_page_table.zero_()
+
+        self._set_graph_page_metadata(
+            metadata=m,
+            req_pool_indices=forward_batch.req_pool_indices[:bs],
+            seq_lens=seq_lens,
+            seq_len_delta=0,
+            zero_tail=True,
+        )
+        # A prefix hit shortens the query without changing the full KV length.
+        torch.cumsum(
+            forward_batch.extend_seq_lens[:bs],
+            dim=0,
+            dtype=torch.int32,
+            out=m.cu_seqlens_q[1:],
+        )
 
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
             num_out = forward_batch.out_cache_loc.shape[0]
@@ -2946,7 +3023,6 @@ class XPUAttentionBackend(AttentionBackend):
 
     def _init_local_attn_metadata(
         self,
-        forwardbatch: ForwardBatch,
         metadata: FlashAttentionMetadata,
         device,
     ):

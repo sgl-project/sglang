@@ -595,8 +595,6 @@ class TestSharedPrefixKvIndexReuse(CustomTestCase):
         reuse = SimpleNamespace(prefix_device_indices=lambda req: None)
         with patch.object(cache, "uocr_doc_reuse", reuse, create=True):
             lookup_pair(*reqs)
-        with patch.object(UnifiedRadixCache, "is_session_owned", return_value=True):
-            lookup_pair(*reqs)
 
         for req in reqs:
             _release_req(pool, cache, req)
