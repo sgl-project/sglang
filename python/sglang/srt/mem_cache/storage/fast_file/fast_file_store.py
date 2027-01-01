@@ -58,12 +58,14 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
+    DEFAULT_FILE_STORAGE_DIR,
     HiCacheFile,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
     MetadataCache,
     PoolName,
     PoolTransfer,
+    ensure_file_storage_dir,
 )
 from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
@@ -75,7 +77,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_STORAGE_DIR = "/tmp/hicache"
 _DEFAULT_READ_WORKERS = 1
 _DEFAULT_METADATA_TTL_S = 5.0
 
@@ -95,7 +96,7 @@ class HiCacheFastFile(HiCacheFile):
         self,
         storage_config: HiCacheStorageConfig,
         mem_pool_host: Optional[HostKVCache] = None,
-        file_path: str = _DEFAULT_STORAGE_DIR,
+        file_path: str = DEFAULT_FILE_STORAGE_DIR,
     ):
         # HiCacheFile.__init__ is intentionally not called: it wires the
         # reference backend's evictor and metadata cache. The key scheme and
@@ -115,6 +116,7 @@ class HiCacheFastFile(HiCacheFile):
         self.file_path = os.path.join(
             self.storage_root, self._namespace_name(storage_config, mem_pool_host)
         )
+        ensure_file_storage_dir(self.storage_root)
         os.makedirs(self.file_path, exist_ok=True)
 
         self.read_workers = int(
