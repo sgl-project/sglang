@@ -35,14 +35,15 @@ def _store_sf_interleaved_kernel(
     Output is [num_pages, nheads, 128] of u32 where the 128 positions
     follow the interleave pattern: index = (page_offset % 32) * 4 + (page_offset // 32).
     """
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     tok_start = pid * BLOCK_T
     tok_offsets = tok_start + tl.arange(0, BLOCK_T)
     mask = tok_offsets < num_tokens
 
-    # Slot 0 is the reserved CUDA-graph padding sink; skip writes to it.
-    slots = tl.load(loc_ptr + tok_offsets, mask=mask, other=0)
-    mask = mask & (slots != 0)
+    # Slot 0 is the reserved CUDA-graph padding sink and negative slots are
+    # unallocated sentinels; skip writes to them.
+    slots = tl.load(loc_ptr + tok_offsets, mask=mask, other=0).to(tl.int64)
+    mask = mask & (slots > 0)
     page_offsets = slots % page_size
     page_idxs = slots // page_size
 
@@ -75,6 +76,8 @@ def store_sf_interleaved(
     )
     num_tokens, nheads, sf_dim = sf_in.shape
     assert sf_dim == 4, f"Expected sf_dim=4 (hdim=128, sf_vec_size=32), got {sf_dim}"
+    if num_tokens == 0 or nheads == 0:
+        return
 
     # View as u32: 4 contiguous e8m0 bytes → 1 u32
     sf_in_u8 = sf_in.view(torch.uint8) if sf_in.dtype == torch.float8_e8m0fnu else sf_in
@@ -115,20 +118,24 @@ def _store_sf_token_major_kernel(
     H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    token = tl.program_id(0)
+    token = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK)
     slot = tl.load(loc + token).to(tl.int64)
-    mask = (col < H * 4) & (slot != 0)
-    value = tl.load(src + token * S0 + (col // 4) * S1 + col % 4, mask=mask, other=0)
+    mask = (col < H * 4) & (slot > 0)
+    value = tl.load(
+        src + token * S0 + (col // 4).to(tl.int64) * S1 + col % 4,
+        mask=mask,
+        other=0,
+    )
     tl.store(dst + slot * D0 + col, value, mask=mask)
 
 
 def store_sf_token_major(sf_in: torch.Tensor, sf_out: torch.Tensor, loc: torch.Tensor):
     """Store four UE8M0 scales per head in strided unified token envelopes."""
     assert sf_in.shape[1:] == sf_out.shape[1:] and sf_in.shape[-1] == 4
-    assert sf_out.stride(1) == 4 and sf_out.stride(2) == sf_in.stride(2) == 1
-    if loc.numel() == 0:
+    if loc.numel() == 0 or sf_in.shape[0] == 0 or sf_in.shape[1] == 0:
         return
+    assert sf_out.stride(1) == 4 and sf_out.stride(2) == sf_in.stride(2) == 1
     _store_sf_token_major_kernel[(loc.numel(),)](
         sf_in.view(torch.uint8),
         sf_out.view(torch.uint8),

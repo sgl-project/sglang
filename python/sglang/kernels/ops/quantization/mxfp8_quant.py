@@ -31,8 +31,10 @@ def _mxfp8_quant_kernel(
     ssk,
     BLOCK_M: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_b = tl.program_id(1)
+    pid = tl.program_id(0)
+    num_k_blocks = K // 32
+    pid_m = (pid // num_k_blocks).to(tl.int64)
+    pid_b = (pid % num_k_blocks).to(tl.int64)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_k = pid_b * 32 + tl.arange(0, 32)
     m_mask = offs_m < M
@@ -68,12 +70,23 @@ def to_mxfp8(x: torch.Tensor) -> MXFP8Tensor:
             f"got {x.shape[-1]}."
         )
     orig_shape = x.shape
-    x2d = x.contiguous().view(-1, orig_shape[-1])
-    M, K = x2d.shape
+    K = orig_shape[-1]
+    if x.numel() == 0:
+        return MXFP8Tensor(
+            data=torch.empty(orig_shape, dtype=torch.float8_e4m3fn, device=x.device),
+            scale=torch.empty(
+                (*orig_shape[:-1], K // MXFP8_BLOCK_SIZE),
+                dtype=torch.uint8,
+                device=x.device,
+            ),
+        )
+    x2d = x.contiguous().view(-1, K)
+    M = x2d.shape[0]
     xq = torch.empty_like(x2d, dtype=torch.float8_e4m3fn)
-    scales = torch.empty((M, K // MXFP8_BLOCK_SIZE), dtype=torch.uint8, device=x.device)
+    num_k_blocks = K // MXFP8_BLOCK_SIZE
+    scales = torch.empty((M, num_k_blocks), dtype=torch.uint8, device=x.device)
     block_m = 64
-    grid = (triton.cdiv(M, block_m), K // MXFP8_BLOCK_SIZE)
+    grid = (triton.cdiv(M, block_m) * num_k_blocks,)
     _mxfp8_quant_kernel[grid](
         x2d,
         xq,
