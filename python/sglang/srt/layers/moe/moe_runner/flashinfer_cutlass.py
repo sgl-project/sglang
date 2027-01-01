@@ -277,15 +277,12 @@ def _prepare_input(
 
 
 def _sm120_mtp_mma_supported() -> bool:
-    import os
+    from sglang.srt.layers.quantization.fp4_utils import uses_default_nvfp4_quantization
 
-    # Matches only FlashInfer's default FP4 quantizer with the fused FC2 epilogue.
     return (
         is_sm120()
         and envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
-        and not envs.FLASHINFER_NVFP4_4OVER6.get()
-        and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
-        and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+        and uses_default_nvfp4_quantization()
     )
 
 
