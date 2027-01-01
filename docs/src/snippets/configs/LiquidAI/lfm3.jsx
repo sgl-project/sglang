@@ -146,8 +146,8 @@ sgl-eval run gsm8k \\
     // Verified: h200 (both variants), 2026-10-26, BF16, TP1, flashinfer.
     // H100: vendor-tested in FP16, not re-run by us. EVERYTHING ELSE below is
     // an inferred starting point (verified: false): same recipe on the other
-    // NVIDIA platforms; aiter backend + SGLANG_USE_AITER=1 + the torch
-    // gated-conv fallback on AMD.
+    // NVIDIA platforms; aiter backend + SGLANG_USE_AITER=1 on AMD (the ROCm
+    // gated-conv path uses the Triton kernels).
 
     // ====================================================================
     // H200 (sm90) — verified 2026-10-26 (BF16, TP1, flashinfer). First in the
@@ -357,8 +357,8 @@ sgl-eval run gsm8k \\
     // ====================================================================
     // AMD MI300X / MI325X (gfx942) / MI350X / MI355X (gfx950) — inferred.
     // The LFM3 overrides default the attention backend to aiter on HIP; the
-    // flag is pinned explicitly here. The gated-conv blocks take the PyTorch
-    // fallback path on ROCm (the CuTe DSL kernel is CUDA sm90/sm100/sm120).
+    // flag is pinned explicitly here. The gated-conv blocks use the Triton
+    // kernels on ROCm (the CuTe DSL kernel is CUDA sm90/sm100/sm120).
     // ====================================================================
     {
       match: { hw: "mi300x", variant: "1.7b", quant: "bf16", strategy: "balanced", nodes: "single" },
