@@ -10,6 +10,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=70, stage="base-b", runner_config="1-gpu-large")
 register_amd_ci(est_time=2, suite="base-b-test-1-gpu-small-amd")
 
 
@@ -43,6 +44,111 @@ class TestRMSNormInputShape(CustomTestCase):
                     actual[0], expected[0], atol=1e-2, rtol=1.5e-2
                 )
                 torch.testing.assert_close(actual[1], expected[1], atol=1e-2, rtol=1e-2)
+
+    def test_jit_rmsnorm_family_dispatch(self):
+        """SM89/SM90/SM100 route standard RMSNorm (+ residual / FP8 quant) through the
+        JIT family while keeping fp32 and unsupported hidden sizes on the fallback."""
+        expected_jit = layernorm._is_jit_rmsnorm_arch_supported()
+        layer = RMSNorm(1024).to(device="cuda", dtype=torch.bfloat16)
+        self.assertEqual(layer.use_jit_rmsnorm, expected_jit)
+        if not expected_jit:
+            return
+
+        torch.manual_seed(0)
+        scale = torch.tensor([0.05], device="cuda", dtype=torch.float32)
+        for dtype in (torch.bfloat16, torch.float16):
+            layer = RMSNorm(1024).to(device="cuda", dtype=dtype)
+            layer.weight.data.normal_(mean=1.0, std=0.1)
+            for num_tokens in (7, 513):
+                with self.subTest(dtype=dtype, num_tokens=num_tokens):
+                    x = torch.randn(num_tokens, 1024, device="cuda", dtype=dtype)
+                    res = torch.randn_like(x)
+                    with torch.inference_mode():
+                        ref_plain = layer.forward_native(x.clone())
+                        ref_fused, ref_res = layer.forward_native(
+                            x.clone(), res.clone()
+                        )
+                        with mock.patch.object(
+                            layernorm, "_jit_rmsnorm", wraps=layernorm._jit_rmsnorm
+                        ) as jit_plain:
+                            out_plain = layer(x.clone())
+                        jit_plain.assert_called_once()
+                        torch.testing.assert_close(
+                            out_plain, ref_plain, atol=1e-2, rtol=1.5e-2
+                        )
+
+                        with mock.patch.object(
+                            layernorm,
+                            "_jit_fused_add_rmsnorm",
+                            wraps=layernorm._jit_fused_add_rmsnorm,
+                        ) as jit_fused:
+                            out_fused, out_res = layer(x.clone(), res.clone())
+                        jit_fused.assert_called_once()
+                        torch.testing.assert_close(
+                            out_fused, ref_fused, atol=1e-2, rtol=1.5e-2
+                        )
+                        torch.testing.assert_close(
+                            out_res, ref_res, atol=1e-2, rtol=1e-2
+                        )
+
+                        with mock.patch.object(
+                            layernorm,
+                            "_jit_rmsnorm_quant",
+                            wraps=layernorm._jit_rmsnorm_quant,
+                        ) as jit_q:
+                            q_out, _, _ = layer.forward_with_per_tensor_quant_fusion(
+                                x.clone(), scale
+                            )
+                        jit_q.assert_called_once()
+                        self.assertEqual(q_out.dtype, torch.float8_e4m3fn)
+
+                        with mock.patch.object(
+                            layernorm,
+                            "_jit_fused_add_rmsnorm_quant",
+                            wraps=layernorm._jit_fused_add_rmsnorm_quant,
+                        ) as jit_fq:
+                            (fq_out, _, _), fq_res = (
+                                layer.forward_with_per_tensor_quant_fusion(
+                                    x.clone(), scale, res.clone()
+                                )
+                            )
+                        jit_fq.assert_called_once()
+                        self.assertEqual(fq_out.dtype, torch.float8_e4m3fn)
+                        torch.testing.assert_close(
+                            fq_res, ref_res, atol=1e-2, rtol=1e-2
+                        )
+
+        # Unsupported hidden size (< 32) falls back to sgl_kernel; fp32 HF falls back to native.
+        small = RMSNorm(24).to(device="cuda", dtype=torch.bfloat16)
+        self.assertFalse(small.use_jit_rmsnorm)
+        x_small = torch.randn(4, 24, device="cuda", dtype=torch.bfloat16)
+        with (
+            torch.inference_mode(),
+            mock.patch.object(
+                layernorm, "_jit_rmsnorm", wraps=layernorm._jit_rmsnorm
+            ) as jit_plain,
+        ):
+            out_small = small(x_small)
+        jit_plain.assert_not_called()
+        torch.testing.assert_close(
+            out_small, small.forward_native(x_small), atol=1e-2, rtol=1.5e-2
+        )
+
+        fp32_layer = RMSNorm(1024, cast_x_before_out_mul=True).to(
+            device="cuda", dtype=torch.float32
+        )
+        x_f32 = torch.randn(4, 1024, device="cuda", dtype=torch.float32)
+        with (
+            torch.inference_mode(),
+            mock.patch.object(
+                layernorm, "_jit_rmsnorm", wraps=layernorm._jit_rmsnorm
+            ) as jit_plain,
+        ):
+            out_f32 = fp32_layer(x_f32)
+        jit_plain.assert_not_called()
+        torch.testing.assert_close(
+            out_f32, fp32_layer.forward_native(x_f32), atol=1e-4, rtol=1e-4
+        )
 
 
 class TestGemma3RMSNormInputShape(CustomTestCase):
