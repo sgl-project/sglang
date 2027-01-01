@@ -2556,18 +2556,32 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                     )
                 self.assertNotEqual(sized.residency_mode("text_encoder"), RESIDENT)
 
-    def test_auto_tier_skips_batching_shared_memory_and_unsized_checkpoints(self):
+    def test_auto_tier_skips_batching_and_unsized_and_sizes_shared_memory(self):
         unsized = self._zimage_turbo()
         self.assertEqual(unsized.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
         batching = self._zimage_turbo(
             checkpoint_sizes=self.ZIMAGE_TURBO_SIZES, batching_max_size=2
         )
         self.assertEqual(batching.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
-        with patch.object(
-            current_platform, "device_shares_host_memory", return_value=True
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
         ):
-            shared = self._zimage_turbo(checkpoint_sizes=self.ZIMAGE_TURBO_SIZES)
-        self.assertEqual(shared.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+            # 19.3 GiB Z-Image-Turbo needs 31.3 GiB on a shared pool (12 GiB floor).
+            shared_fits = self._zimage_turbo(
+                memory_gb=128,
+                available_memory_gb=64,
+                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+            )
+            shared_tight = self._zimage_turbo(
+                memory_gb=32,
+                available_memory_gb=28,
+                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+            )
+        self.assertEqual(shared_fits.residency_mode("text_encoder"), RESIDENT)
+        self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
     _P2P_TOPOLOGY_TARGET = (
         "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"

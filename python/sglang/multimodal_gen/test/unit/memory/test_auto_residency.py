@@ -95,6 +95,16 @@ from sglang.multimodal_gen.runtime.warmup.request_builder import (
 PLANNER_UNAVAILABLE = "residency planner not available"
 
 
+@pytest.fixture(autouse=True)
+def _discrete_host_for_planner_tests(monkeypatch):
+    # Pin discrete-GPU assumptions when this suite runs on unified-memory hosts.
+    monkeypatch.setattr(
+        type(current_platform),
+        "device_shares_host_memory",
+        classmethod(lambda cls: False),
+    )
+
+
 def _record(
     *,
     width=832,

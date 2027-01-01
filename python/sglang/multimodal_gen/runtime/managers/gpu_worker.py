@@ -73,6 +73,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HOST_COPY_RESERVE_BYTES,
     host_memory_available_bytes,
+    physical_host_memory_available_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     WarmupPhasePeak,
@@ -130,7 +131,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
     component_current_device_weight_bytes,
     component_runtime_weight_bytes,
     layerwise_host_pin_capacity_bytes,
+    layerwise_mapped_bytes,
     layerwise_pinned_host_bytes,
+    layerwise_streamed_mapped_bytes,
+    shared_pool_device_budget_bytes,
+    shared_pool_mapped_stream_cost_multiplier,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     DEFAULT_H2D_BANDWIDTH,
@@ -2274,13 +2279,21 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 remaining_gpu_mem_gb -= usage_gb
         return can_stay_resident
 
-    def _auto_residency_budget_bytes(self) -> int:
+    def _auto_residency_budget_bytes(self, *, streamed_mapped_bytes: int = 0) -> int:
         # Free VRAM plus this process's reserved allocator pool excludes memory
         # held by unrelated processes while preserving reusable local capacity.
-        free_bytes, _ = torch.get_device_module().mem_get_info()
-        budget_bytes = int(free_bytes) + int(
-            torch.get_device_module().memory_reserved()
-        )
+        reserved_bytes = int(torch.get_device_module().memory_reserved())
+        if current_platform.device_shares_host_memory():
+            # Shared pool: MemFree omits reclaimable page cache; reserve the
+            # cache holding layers streamed on every step.
+            budget_bytes = shared_pool_device_budget_bytes(
+                available_host_bytes=physical_host_memory_available_bytes(),
+                reserved_device_bytes=reserved_bytes,
+                streamed_mapped_bytes=streamed_mapped_bytes,
+            )
+        else:
+            free_bytes, _ = torch.get_device_module().mem_get_info()
+            budget_bytes = int(free_bytes) + reserved_bytes
         test_cap_gib = envs.SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB
         if test_cap_gib is not None:
             budget_bytes = min(budget_bytes, int(test_cap_gib * GIB_BYTES))
@@ -2370,9 +2383,36 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         request_duration_ns: int = 0,
         latency_upper_bound_ns_by_component: dict[str, int] | None = None,
         h2d_bandwidth: H2DBandwidth | None = None,
+        estimated_peak_bytes: int | None = None,
     ) -> list[ResidencyTarget]:
         assert self.pipeline is not None
         modules = self._auto_residency_modules()
+        shared_memory_pool = current_platform.device_shares_host_memory()
+        mapped_stream_cost_multiplier = 0
+        if shared_memory_pool:
+            mapped_total = layerwise_mapped_bytes(modules)
+            (
+                mapped_stream_cost_multiplier,
+                cache_capacity,
+                device_growth,
+            ) = shared_pool_mapped_stream_cost_multiplier(
+                mapped_total_bytes=mapped_total,
+                available_host_bytes=physical_host_memory_available_bytes(),
+                estimated_peak_bytes=estimated_peak_bytes or 0,
+                allocated_device_bytes=int(
+                    torch.get_device_module().memory_allocated()
+                ),
+            )
+            logger.info(
+                "Shared pool: layerwise components map %.1f GiB, the page cache "
+                "can hold %.1f GiB (%.1f GiB available, %.1f GiB of device growth "
+                "ahead); mapped streaming is priced at %dx.",
+                mapped_total / GIB_BYTES,
+                cache_capacity / GIB_BYTES,
+                (cache_capacity + device_growth) / GIB_BYTES,
+                device_growth / GIB_BYTES,
+                mapped_stream_cost_multiplier,
+            )
         return collect_residency_targets(
             modules=modules,
             residency_mode_of=self.server_args.residency_mode,
@@ -2403,6 +2443,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             request_duration_ns=request_duration_ns,
             latency_upper_bound_ns_by_component=latency_upper_bound_ns_by_component,
             h2d_bandwidth=self._resolve_h2d_bandwidth(h2d_bandwidth),
+            shared_memory_pool=shared_memory_pool,
+            mapped_stream_cost_multiplier=mapped_stream_cost_multiplier,
         )
 
     def _warn_incomplete_phase_peaks(
@@ -2788,7 +2830,14 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             reference_probe_duration_ns = probe_duration_ns
             self._auto_residency_reference_probe_duration_ns = probe_duration_ns
         bandwidth = self._resolve_h2d_bandwidth(h2d_bandwidth)
-        budget_bytes = self._auto_residency_budget_bytes()
+        shared_memory_pool = current_platform.device_shares_host_memory()
+        budget_bytes = (
+            self._auto_residency_budget_bytes(
+                streamed_mapped_bytes=layerwise_streamed_mapped_bytes(modules)
+            )
+            if shared_memory_pool
+            else self._auto_residency_budget_bytes()
+        )
         pin_budget = self.server_args.host_pin_budget()
         host_transition_headroom_bytes = (
             self._host_transition_headroom_bytes() if include_candidates else 0
@@ -2808,6 +2857,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             candidate_started = time.perf_counter()
             candidates = self._collect_auto_residency_targets(
                 workload,
+                estimated_peak_bytes=estimated_peak_bytes,
                 used_components=(
                     measured_used_components if has_component_use_measurement else None
                 ),
@@ -2878,6 +2928,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ),
             current_active_weight_bytes_by_component=runtime_weights_by_component,
             node_rank=self.server_args.node_rank,
+            host_shares_device_pool=shared_memory_pool,
             pinned_host_bytes=pinned_host_bytes,
             host_pin_capacity_bytes=host_pin_capacity_bytes,
             host_transition_headroom_bytes=host_transition_headroom_bytes,

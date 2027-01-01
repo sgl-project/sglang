@@ -1995,6 +1995,16 @@ class LayerwiseOffloadManager:
             )
         return totals
 
+    def mapped_layer_bytes(self) -> dict[int, int]:
+        """Per-layer bytes served straight from the checkpoint mapping."""
+        return {
+            layer_idx: sum(
+                tensor.numel() * tensor.element_size() for tensor in weights.values()
+            )
+            for layer_idx, weights in self._mapped_cpu_weights.items()
+            if weights
+        }
+
     def pinned_host_weight_bytes(self) -> int:
         layer_bytes = self.layer_host_store_bytes()
         return sum(
