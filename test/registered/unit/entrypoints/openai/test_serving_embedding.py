@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     MultimodalEmbeddingInput,
 )
 from sglang.srt.entrypoints.openai.serving_embedding import OpenAIServingEmbedding
+from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -146,6 +147,28 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         self.assertEqual(adapted_request.text, "Hello, how are you?")
         # self.assertEqual(adapted_request.rid, "test-id")
         self.assertEqual(processed_request, self.basic_req)
+
+    def test_convert_single_request_embed_overrides_resolve(self):
+        """A single prompt's overrides resolve for both text and token-id inputs."""
+        overrides = [[[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.7, 0.8]]]
+        for prompt in ("Hello, how are you?", [1, 50, 2, 50]):
+            with self.subTest(prompt=prompt):
+                request = EmbeddingRequest(
+                    model="test-model",
+                    input=prompt,
+                    encoding_format="float",
+                    embed_override_token_id=50,
+                    embed_overrides=overrides,
+                )
+                adapted_request, _ = (
+                    self.serving_embedding._convert_to_internal_request(request)
+                )
+                adapted_request.normalize_batch_and_arguments()
+                self.assertTrue(adapted_request.is_single)
+                positional = PositionalEmbeds(
+                    embeds=adapted_request.embed_overrides, positions=[1, 3]
+                )
+                self.assertEqual(tuple(positional.embeds.shape), (2, 4))
 
     def test_convert_list_string_request(self):
         """Test converting list of strings request to internal format."""
