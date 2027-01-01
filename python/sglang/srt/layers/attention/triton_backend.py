@@ -2963,6 +2963,7 @@ class TritonAttnBackend(AttentionBackend):
             aux_tensors=aux_tensors,
             lse=lse,
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
+            is_prefill=forward_batch.forward_mode == ForwardMode.EXTEND,
         )
 
         return o

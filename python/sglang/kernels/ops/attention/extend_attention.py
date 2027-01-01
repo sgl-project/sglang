@@ -1649,6 +1649,7 @@ def extend_attention_fwd_unified(
     aux_tensors=None,
     lse=None,
     is_target_verify: bool = False,
+    is_prefill: bool = False,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1674,6 +1675,7 @@ def extend_attention_fwd_unified(
                          (None if sliding window not used)
         xai_temperature_len: XAI temperature length
         is_target_verify: Whether this batch verifies speculative tokens.
+        is_prefill: Whether this is an ordinary EXTEND batch.
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
@@ -1694,11 +1696,14 @@ def extend_attention_fwd_unified(
     kv_head_num = k_buffer.shape[-2]
     kv_group_num = q.shape[1] // kv_head_num
 
-    # Short verify batches still use one query tile per request.
-    # Keep the KV tile and warp count to preserve the reduction order.
+    # Keep draft, mixed and direct callers on their existing tiles.
+    short_query = (
+        0 < max_len_extend <= 16
+        if is_target_verify
+        else is_prefill and custom_mask is None and 0 < max_len_extend <= 32
+    )
     if (
-        is_target_verify
-        and 0 < max_len_extend <= 16
+        short_query
         and Lq == Lv
         and Lq in (256, 512)
         and q.dtype == k_buffer.dtype == v_buffer.dtype == torch.bfloat16
@@ -1713,7 +1718,7 @@ def extend_attention_fwd_unified(
         and not _is_hip
         and current_arch().is_sm(12, 0)
     ):
-        BLOCK_M = 16
+        BLOCK_M = min(BLOCK_M, 16 if max_len_extend <= 16 else 32)
 
     USE_CUSTOM_MASK = custom_mask is not None
     HAS_SINK = sinks is not None
