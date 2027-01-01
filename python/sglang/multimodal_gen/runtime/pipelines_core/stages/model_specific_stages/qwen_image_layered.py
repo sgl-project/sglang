@@ -11,10 +11,14 @@ from diffusers.utils.torch_utils import randn_tensor
 from sglang.kernels.ops.activation.activation import (
     silu_and_mul_with_activation_rounding,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    RESIDENT,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     retrieve_timesteps,
@@ -130,7 +134,7 @@ def _can_use_qwen25vl_caption_cuda_graph(
         torch.version.hip is not None
         or device.type != "cuda"
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability(device)[0] != 9
+        or torch.cuda.get_device_capability(device) != (9, 0)
     ):
         return False
     resolved = _normalize_device(device)
@@ -176,6 +180,8 @@ def _can_use_qwen25vl_caption_cuda_graph(
                 or lin.weight.dtype is not torch.bfloat16
             ):
                 return False
+        if len({proj.bias is None for proj in (sa.q_proj, sa.k_proj, sa.v_proj)}) > 1:
+            return False
         if any(
             proj.bias is not None
             for proj in (sa.o_proj, mlp.down_proj, mlp.gate_proj, mlp.up_proj)
@@ -190,7 +196,7 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
     Step-0 multimodal prefill runs through ``text_encoder(...)`` unchanged (preserving
     vision encoding, 3D M-RoPE, and ``rope_deltas`` bit-for-bit), copies prefill KV
     into static FA3 buffers, and runs all subsequent 1-token decode steps via a single
-    captured CUDA Graph with zero extra weight VRAM (zero-copy merged views).
+    captured CUDA Graph with shared weight storage after initialization.
     """
 
     def __init__(
@@ -199,11 +205,6 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         device: torch.device,
         max_cache_len: int = 4096,
     ):
-        import sgl_fa3
-        import sgl_kernel
-
-        self._sgl_fa3 = sgl_fa3
-        self._sgl_kernel = sgl_kernel
         self.text_encoder = text_encoder
         self.lm = text_encoder.model.language_model
         self.device = _normalize_device(device)
@@ -216,60 +217,29 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         self.head_dim = int(self.lm.layers[0].self_attn.head_dim)
         self.q_dim = self.num_heads * self.head_dim
         self.kv_dim = self.num_kv_heads * self.head_dim
-        self.inter_dim = int(cfg.intermediate_size)
         self.vocab_size = int(text_encoder.lm_head.weight.shape[0])
         self.eps = float(cfg.rms_norm_eps)
 
-        # Zero-copy merged QKV (weight + bias) and GateUp parameter views.
+        # Capture uses packed tensors. Publish their views only after capture
+        # succeeds so a failed initialization leaves the encoder untouched.
+        views = []
+
+        def pack(*params: nn.Parameter) -> torch.Tensor:
+            packed = torch.cat([p.detach() for p in params])
+            views.extend(zip(params, packed.split([p.shape[0] for p in params])))
+            return packed
+
         self.qkv_weights: list[torch.Tensor] = []
         self.qkv_biases: list[torch.Tensor | None] = []
         self.gu_weights: list[torch.Tensor] = []
         for layer in self.lm.layers:
-            sa = layer.self_attn
-            qkv_w = torch.cat(
-                (sa.q_proj.weight.data, sa.k_proj.weight.data, sa.v_proj.weight.data),
-                dim=0,
-            ).contiguous()
-            sa.q_proj.weight = nn.Parameter(qkv_w[: self.q_dim], requires_grad=False)
-            sa.k_proj.weight = nn.Parameter(
-                qkv_w[self.q_dim : self.q_dim + self.kv_dim], requires_grad=False
+            sa, mlp = layer.self_attn, layer.mlp
+            q, k, v = sa.q_proj, sa.k_proj, sa.v_proj
+            self.qkv_weights.append(pack(q.weight, k.weight, v.weight))
+            self.qkv_biases.append(
+                pack(q.bias, k.bias, v.bias) if q.bias is not None else None
             )
-            sa.v_proj.weight = nn.Parameter(
-                qkv_w[self.q_dim + self.kv_dim :], requires_grad=False
-            )
-            self.qkv_weights.append(qkv_w)
-
-            if (
-                sa.q_proj.bias is not None
-                and sa.k_proj.bias is not None
-                and sa.v_proj.bias is not None
-            ):
-                qkv_b = torch.cat(
-                    (sa.q_proj.bias.data, sa.k_proj.bias.data, sa.v_proj.bias.data),
-                    dim=0,
-                ).contiguous()
-                sa.q_proj.bias = nn.Parameter(qkv_b[: self.q_dim], requires_grad=False)
-                sa.k_proj.bias = nn.Parameter(
-                    qkv_b[self.q_dim : self.q_dim + self.kv_dim], requires_grad=False
-                )
-                sa.v_proj.bias = nn.Parameter(
-                    qkv_b[self.q_dim + self.kv_dim :], requires_grad=False
-                )
-                self.qkv_biases.append(qkv_b)
-            else:
-                self.qkv_biases.append(None)
-
-            mlp = layer.mlp
-            gu_w = torch.cat(
-                (mlp.gate_proj.weight.data, mlp.up_proj.weight.data), dim=0
-            ).contiguous()
-            mlp.gate_proj.weight = nn.Parameter(
-                gu_w[: self.inter_dim], requires_grad=False
-            )
-            mlp.up_proj.weight = nn.Parameter(
-                gu_w[self.inter_dim :], requires_grad=False
-            )
-            self.gu_weights.append(gu_w)
+            self.gu_weights.append(pack(mlp.gate_proj.weight, mlp.up_proj.weight))
 
         self.k_caches = [
             torch.empty(
@@ -314,10 +284,13 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         self.graph: torch.cuda.CUDAGraph | None = None
         self.static_logits: torch.Tensor | None = None
         self._capture_graph()
+        for param, view in views:
+            param.data = view
 
     def _decode_step_eager(self) -> torch.Tensor:
-        sgl_fa3 = self._sgl_fa3
-        sgl_kernel = self._sgl_kernel
+        import sgl_fa3
+        import sgl_kernel
+
         layers = self.lm.layers
         hd = self.head_dim
         half = hd // 2
@@ -439,9 +412,10 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         eos_token_ids: set[int] | None = None,
     ) -> list[int] | None:
         p_len = int(input_ids.shape[1])
-        max_steps = min(max_new_tokens, self.max_cache_len - p_len)
-        if max_steps <= 0:
+        if max_new_tokens <= 0:
             return []
+        if p_len + max_new_tokens > self.max_cache_len:
+            return None
 
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
@@ -460,12 +434,23 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
             int(rope_deltas.reshape(-1)[0].item()) if rope_deltas is not None else 0
         )
         start_rope_pos = p_len + rope_delta
-        if start_rope_pos < 0 or start_rope_pos + max_steps > self.max_rope_len:
+        if start_rope_pos < 0 or start_rope_pos + max_new_tokens > self.max_rope_len:
             return None
 
         pkv = prefill_out.past_key_values
+        expected = (1, self.num_kv_heads, p_len, self.head_dim)
         for i in range(self.num_layers):
-            k_i, v_i = _extract_pkv_layer(pkv, i)
+            try:
+                k_i, v_i = _extract_pkv_layer(pkv, i)
+            except (AttributeError, IndexError, KeyError, TypeError):
+                return None
+            if not all(
+                isinstance(t, torch.Tensor)
+                and t.shape == expected
+                and t.dtype == torch.bfloat16
+                for t in (k_i, v_i)
+            ):
+                return None
             self.k_caches[i][:, :p_len].copy_(k_i.transpose(1, 2))
             self.v_caches[i][:, :p_len].copy_(v_i.transpose(1, 2))
 
@@ -478,7 +463,7 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
         self.out_buf[0].copy_(next_tok[0, 0])
 
         eos_set = eos_token_ids or set()
-        if max_steps == 1 or (eos_set and int(self.out_buf[0].item()) in eos_set):
+        if max_new_tokens == 1 or (eos_set and int(self.out_buf[0].item()) in eos_set):
             return [int(self.out_buf[0].item())]
 
         self.static_tok.copy_(next_tok)
@@ -490,7 +475,7 @@ class _Qwen25VLMultimodalCaptionCUDAGraphDecoder:
 
         produced = 1
         last_checked = 1
-        for step in range(1, max_steps):
+        for step in range(1, max_new_tokens):
             self.graph.replay()
             produced = step + 1
             if eos_set and (produced - last_checked) >= _CAPTION_EOS_CHECK_STRIDE:
@@ -590,9 +575,11 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
     def _get_or_init_caption_cg_decoder(
         self, device: torch.device, required_len: int
     ) -> _Qwen25VLMultimodalCaptionCUDAGraphDecoder | None:
-        if self._caption_cg_disabled or getattr(
-            self.text_encoder, "layerwise_offload_managers", None
-        ):
+        if self._caption_cg_disabled:
+            return None
+        # Replay depends on the captured encoder weights staying resident.
+        if self.server_args.residency_mode("text_encoder") != RESIDENT:
+            self._caption_cg_decoder = None
             return None
         resolved = _normalize_device(device)
         if self._caption_cg_decoder is not None:
@@ -629,7 +616,9 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
             return None
         return self._caption_cg_decoder
 
-    def get_image_caption(self, prompt_image, use_en_prompt=True, device=None):
+    def get_image_caption(
+        self, prompt_image, use_en_prompt=True, device=None, *, quality: str = "exact"
+    ):
         if use_en_prompt:
             prompt = self.image_caption_prompt_en
         else:
@@ -641,7 +630,12 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
             return_tensors="pt",
         ).to(device)
         with set_forward_context(current_timestep=0, attn_metadata=None):
-            if device is not None and model_inputs["input_ids"].shape[0] == 1:
+            # Rounding differences can change greedy tokens and the resulting layers.
+            if (
+                quality_allows(quality, "high")
+                and device is not None
+                and model_inputs["input_ids"].shape[0] == 1
+            ):
                 decoder = self._get_or_init_caption_cg_decoder(
                     device,
                     int(model_inputs["input_ids"].shape[1]) + _CAPTION_MAX_NEW_TOKENS,
@@ -966,7 +960,10 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
             self.text_encoder = text_encoder
             if not prompt or prompt.isspace():
                 prompt = self.get_image_caption(
-                    prompt_image, use_en_prompt=use_en_prompt, device=device
+                    prompt_image,
+                    use_en_prompt=use_en_prompt,
+                    device=device,
+                    quality=batch.quality,
                 )
 
             prompt_embeds, prompt_embeds_mask = self.encode_prompt(
