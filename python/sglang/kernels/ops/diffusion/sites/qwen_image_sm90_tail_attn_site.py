@@ -1,24 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Hopper SM90 single-segment zero-pack tail-masked FA3 path for Qwen-Image.
+"""Keep padded Qwen-Image text and image attention in one Hopper graph.
 
-Under Breakable CUDA Graph (BCG) text bucketing, single-request Qwen-Image
-pads text tokens on the right (``[valid_txt | pad_txt]``) and passes a
-prefix-contiguous ``encoder_hidden_states_mask``. The reference path runs
-separate QK-norm+RoPE, breaks the CUDA graph on every block (61 segments),
-packs valid text+image tokens into an unpadded buffer, runs varlen FA3, and
-scatters the output back.
-
-Under ``quality="lossless"`` / ``"high"`` on NVIDIA Hopper (SM90) with FA3
-(``ver=3``) and ``B=1, SP=1``, this site places ``[img | valid_txt | pad_txt]``
-via a single ``qwen_qkv_epilogue`` launch so all valid tokens are contiguous
-at ``[0 : S_img + valid_txt]``. Varlen FA3 then runs directly inside the
-captured CUDA graph using a GPU-computed ``cu_seqlens = [0, S_img + valid_txt]``
-(zero CPU sync, zero pack/scatter kernels, 61 segments -> 1 monolithic segment).
-
-Because permuting ``[txt, img]`` -> ``[img, txt]`` changes softmax summation
-order at the BF16 rounding level (~1 ULP, mathematically identical attention),
-this optimization is gated under ``QualityGatedFusion`` (``"lossless"`` tier)
-and remains unmounted and 100% bit-exact untouched under ``quality="exact"``.
+FA3 sees two sequences, the padding and then the valid text followed by the
+image. Only the short text block moves. Keeping valid keys in reference order
+avoids changing the softmax reduction across denoising steps.
 """
 
 from __future__ import annotations

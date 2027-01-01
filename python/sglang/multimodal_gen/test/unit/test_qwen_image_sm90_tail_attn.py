@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 )
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenImageCrossAttention,
+    _sm90_text_layout,
 )
 
 
@@ -32,7 +33,7 @@ requires_sm90_cuda = pytest.mark.skipif(
 
 @requires_sm90_cuda
 @torch.no_grad()
-def test_qwen_qkv_epilogue_img_first_and_cold_capture_guard(monkeypatch):
+def test_qwen_qkv_epilogue_cold_capture_guard(monkeypatch):
     torch.manual_seed(0)
     device = torch.device("cuda")
     s_img, s_txt, heads, hd = 256, 64, 24, 128
@@ -50,20 +51,13 @@ def test_qwen_qkv_epilogue_img_first_and_cold_capture_guard(monkeypatch):
         stream = torch.cuda.Stream()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-            cold = try_fused_qwen_qkv_epilogue(*args, img_first=True)
+            cold = try_fused_qwen_qkv_epilogue(*args)
         assert cold is None
-
-    text_first = try_fused_qwen_qkv_epilogue(*args, img_first=False)
-    image_first = try_fused_qwen_qkv_epilogue(*args, img_first=True)
-    assert len(text_first) == len(image_first) == 3
-    for ref, actual in zip(text_first, image_first):
-        assert torch.equal(actual[:, :s_img], ref[:, s_txt:])
-        assert torch.equal(actual[:, s_img:], ref[:, :s_txt])
 
 
 @requires_sm90_cuda
 @pytest.mark.usefixtures("single_process_model_parallel")
-@pytest.mark.parametrize("valid_txt", [1, 17, 47, 64])
+@pytest.mark.parametrize("valid_txt", [0, 1, 17, 47, 63, 64])
 @torch.no_grad()
 def test_qwen_cross_attn_sm90_tail_parity_and_cudagraph_replay(valid_txt: int) -> None:
     torch.manual_seed(13)
@@ -113,8 +107,9 @@ def test_qwen_cross_attn_sm90_tail_parity_and_cudagraph_replay(valid_txt: int) -
 
     with set_forward_context(current_timestep=0, attn_metadata=None):
         ref_img, ref_txt = attend(txt_mask, attn_mask=joint_mask)
-    cu = torch.tensor([0, s_img + valid_txt], device=device, dtype=torch.int32)
-    fast_img, fast_txt = attend(txt_mask, sm90_tail_cu_seqlens=cu)
+    fast_img, fast_txt = attend(
+        txt_mask, sm90_text_layout=_sm90_text_layout(txt_mask, s_img)
+    )
 
     assert torch.allclose(fast_img, ref_img, rtol=2e-2, atol=2e-2)
     assert torch.allclose(
@@ -122,14 +117,14 @@ def test_qwen_cross_attn_sm90_tail_parity_and_cudagraph_replay(valid_txt: int) -
     )
     assert torch.isfinite(fast_txt).all()
 
-    cu_buf = torch.tensor([0, s_img + bucket], device=device, dtype=torch.int32)
     mask_buf = torch.ones(1, bucket, device=device, dtype=torch.bool)
     g = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(g):
-        g_img, g_txt = attend(mask_buf, sm90_tail_cu_seqlens=cu_buf)
+        g_img, g_txt = attend(
+            mask_buf, sm90_text_layout=_sm90_text_layout(mask_buf, s_img)
+        )
 
-    cu_buf[1] = s_img + valid_txt
     mask_buf.copy_(txt_mask)
     g.replay()
     torch.cuda.synchronize()

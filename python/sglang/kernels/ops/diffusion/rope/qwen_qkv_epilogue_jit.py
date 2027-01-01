@@ -72,8 +72,6 @@ def try_fused_qwen_qkv_epilogue(
     txt_cache: torch.Tensor,
     img_eps: float,
     txt_eps: float,
-    *,
-    img_first: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Fuse Q/K normalization, RoPE, and QKV joint-buffer writes.
 
@@ -139,44 +137,21 @@ def try_fused_qwen_qkv_epilogue(
     joint_q = torch.empty(joint_shape, dtype=img_q.dtype, device=img_q.device)
     joint_k = torch.empty_like(joint_q)
     joint_v = torch.empty_like(joint_q)
-    if img_first:
-        # Kernel places its `txt_*` stream at [0..first_len-1] and `img_*` at
-        # [first_len..total-1]; swapping inputs emits contiguous [img | txt].
-        qwen_qkv_epilogue_module().qwen_qkv_epilogue(
-            joint_q.view(-1, heads, _HEAD_DIM),
-            joint_k.view(-1, heads, _HEAD_DIM),
-            joint_v.view(-1, heads, _HEAD_DIM),
-            txt_q.view(-1, heads, _HEAD_DIM),
-            txt_k.view(-1, heads, _HEAD_DIM),
-            txt_v.view(-1, heads, _HEAD_DIM),
-            img_q.view(-1, heads, _HEAD_DIM),
-            img_k.view(-1, heads, _HEAD_DIM),
-            img_v.view(-1, heads, _HEAD_DIM),
-            weights[2],
-            weights[3],
-            weights[0],
-            weights[1],
-            txt_cache,
-            img_cache,
-            float(txt_eps),
-            float(img_eps),
-        )
-    else:
-        qwen_qkv_epilogue_module().qwen_qkv_epilogue(
-            joint_q.view(-1, heads, _HEAD_DIM),
-            joint_k.view(-1, heads, _HEAD_DIM),
-            joint_v.view(-1, heads, _HEAD_DIM),
-            img_q.view(-1, heads, _HEAD_DIM),
-            img_k.view(-1, heads, _HEAD_DIM),
-            img_v.view(-1, heads, _HEAD_DIM),
-            txt_q.view(-1, heads, _HEAD_DIM),
-            txt_k.view(-1, heads, _HEAD_DIM),
-            txt_v.view(-1, heads, _HEAD_DIM),
-            *weights,
-            img_cache,
-            txt_cache,
-            float(img_eps),
-            float(txt_eps),
-        )
+    qwen_qkv_epilogue_module().qwen_qkv_epilogue(
+        joint_q.view(-1, heads, _HEAD_DIM),
+        joint_k.view(-1, heads, _HEAD_DIM),
+        joint_v.view(-1, heads, _HEAD_DIM),
+        img_q.view(-1, heads, _HEAD_DIM),
+        img_k.view(-1, heads, _HEAD_DIM),
+        img_v.view(-1, heads, _HEAD_DIM),
+        txt_q.view(-1, heads, _HEAD_DIM),
+        txt_k.view(-1, heads, _HEAD_DIM),
+        txt_v.view(-1, heads, _HEAD_DIM),
+        *weights,
+        img_cache,
+        txt_cache,
+        float(img_eps),
+        float(txt_eps),
+    )
     _WARMED = True
     return joint_q, joint_k, joint_v

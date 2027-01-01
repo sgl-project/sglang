@@ -751,6 +751,17 @@ def _sync_into_buffer(*, value: torch.Tensor, buf_view: torch.Tensor) -> None:
         buf_view.copy_(value)
 
 
+def _sm90_text_layout(mask: torch.Tensor, image_len: int):
+    # The padder produces a prefix mask for a single request. Split off the
+    # padding as its own FA3 sequence, leaving [valid text, image] in order.
+    width = mask.shape[1]
+    pad = width - mask.sum(dtype=torch.int32)
+    cu = torch.empty(3, dtype=torch.int32, device=mask.device)
+    cu[0], cu[1], cu[2] = 0, pad, width + image_len
+    idx = torch.arange(width, dtype=torch.int32, device=mask.device)
+    return cu, (idx - pad) % width, (idx + pad) % width
+
+
 class QwenImageCrossAttention(nn.Module):
     # Per-instance values are set in __init__; the class defaults keep forward()
     # valid on modules built around it (object.__new__ in the epilogue tests).
@@ -1144,9 +1155,9 @@ class QwenImageCrossAttention(nn.Module):
 
             img_cache, txt_cache = image_rotary_emb
 
-        sm90_tail_cu_seqlens = cross_attention_kwargs.get("sm90_tail_cu_seqlens")
+        sm90_text_layout = cross_attention_kwargs.get("sm90_text_layout")
         if (
-            sm90_tail_cu_seqlens is not None
+            sm90_text_layout is not None
             and encoder_hidden_states_mask is not None
             and img_cache is not None
             and txt_cache is not None
@@ -1155,7 +1166,7 @@ class QwenImageCrossAttention(nn.Module):
             and joint_qkv_bufs is None
             and self.can_use_sm90_tail_attn()
         ):
-            img_first_qkv = try_fused_qwen_qkv_epilogue(
+            fused_qkv = try_fused_qwen_qkv_epilogue(
                 img_query,
                 img_key,
                 img_value,
@@ -1170,22 +1181,25 @@ class QwenImageCrossAttention(nn.Module):
                 txt_cache,
                 self.norm_q.variance_epsilon,
                 self.norm_added_q.variance_epsilon,
-                img_first=True,
             )
-            if img_first_qkv is not None:
+            if fused_qkv is not None:
                 from sglang.kernels.ops.attention.flash_attention import (
                     flash_attn_varlen_func,
                 )
 
-                jq, jk, jv = img_first_qkv
+                cu, rotate, restore = sm90_text_layout
+                jq, jk, jv = fused_qkv
+                for qkv in fused_qkv:
+                    text = qkv[0, :seq_len_txt]
+                    text.copy_(text.index_select(0, rotate))
                 img_seq_len = img_query.shape[1]
                 max_seqlen = img_seq_len + seq_len_txt
                 joint_hidden_states = flash_attn_varlen_func(
                     jq[0],
                     jk[0],
                     jv[0],
-                    cu_seqlens_q=sm90_tail_cu_seqlens,
-                    cu_seqlens_k=sm90_tail_cu_seqlens,
+                    cu_seqlens_q=cu,
+                    cu_seqlens_k=cu,
                     max_seqlen_q=max_seqlen,
                     max_seqlen_k=max_seqlen,
                     softmax_scale=self.attn.softmax_scale,
@@ -1193,12 +1207,13 @@ class QwenImageCrossAttention(nn.Module):
                     ver=3,
                 ).unsqueeze(0)
                 joint_hidden_states = joint_hidden_states.flatten(2, 3).to(jq.dtype)
-                img_attn_output = joint_hidden_states[:, :img_seq_len]
-                # Mask padded text tail rows to 0 so uninitialized FA3 tail slots
-                # cannot leak NaN/Inf into downstream token-wise layers.
+                img_attn_output = joint_hidden_states[:, seq_len_txt:]
+                txt_attn_output = joint_hidden_states[0, :seq_len_txt].index_select(
+                    0, restore
+                )
                 txt_attn_output = torch.where(
                     encoder_hidden_states_mask.unsqueeze(-1),
-                    joint_hidden_states[:, img_seq_len:],
+                    txt_attn_output.unsqueeze(0),
                     0,
                 )
                 img_attn_output, img_attn_bias = self.to_out[0](img_attn_output)
@@ -2678,13 +2693,9 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 )
             )
             if use_sm90_tail:
-                valid_txt = encoder_hidden_states_mask.sum(dim=1, dtype=torch.int32)
-                cu_seqlens = torch.empty(
-                    2, dtype=torch.int32, device=hidden_states.device
+                block_attention_kwargs["sm90_text_layout"] = _sm90_text_layout(
+                    encoder_hidden_states_mask, image_seq_len
                 )
-                cu_seqlens[0] = 0
-                cu_seqlens[1] = valid_txt[0] + image_seq_len
-                block_attention_kwargs["sm90_tail_cu_seqlens"] = cu_seqlens
             else:
                 image_mask = torch.ones(
                     (batch_size, image_seq_len),
