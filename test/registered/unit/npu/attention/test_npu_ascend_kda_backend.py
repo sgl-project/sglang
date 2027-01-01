@@ -105,7 +105,8 @@ def _make_backend(dispatcher=None, layer_cache=None):
 class TestInit(CustomTestCase):
     def test_conv_shape_is_transposed_and_extend_kernel_installed(self):
         conv = torch.zeros(2, 3, 5)
-        dispatcher = _Dispatcher()
+        dispatcher = _Dispatcher(packed=True)
+        dispatcher.supports_packed_decode_safe_gate = True
         model_runner: Any = SimpleNamespace(
             req_to_token_pool=SimpleNamespace(
                 mamba_pool=SimpleNamespace(
@@ -117,9 +118,15 @@ class TestInit(CustomTestCase):
         def _base_init(self, model_runner):
             self.kernel_dispatcher = dispatcher
 
-        with patch.object(KDAAttnBackend, "__init__", _base_init):
+        with (
+            patch.object(KDAAttnBackend, "__init__", _base_init),
+            patch.object(kda_mod, "is_npu_arch35", return_value=True),
+        ):
             backend = AscendKDAAttnBackend(model_runner)
 
+        self.assertIsInstance(dispatcher.decode_kernel, kda_mod._AscendKDADecodeKernel)
+        self.assertFalse(dispatcher.supports_packed_decode)
+        self.assertFalse(dispatcher.supports_packed_decode_safe_gate)
         self.assertEqual(backend.conv_states_shape, torch.Size((2, 5, 3)))
         self.assertIsInstance(
             backend.kernel_dispatcher.extend_kernel, _AscendKDAExtendKernel

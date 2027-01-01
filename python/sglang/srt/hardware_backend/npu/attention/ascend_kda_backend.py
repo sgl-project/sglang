@@ -12,7 +12,9 @@ from sgl_kernel_npu.operators.attention.kda import (
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.kernels.ops.attention.linear.kda_decode_arch35 import kda_decode_arch35
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     ragged_verify_dense_scatter_indices,
@@ -266,6 +268,57 @@ class _AscendKDAExtendKernel:
         return out
 
 
+class _AscendKDADecodeKernel:
+    """Ascend 950 state-contiguous KDA decode (``kda_decode_arch35``).
+
+    Covers plain decode only (committed-state update). Target verify and other
+    modes keep their existing dispatch paths. See
+    ``kernels/ops/attention/linear/kda_decode_arch35.py``.
+    """
+
+    # Safe-gate (lower_bound) is implemented in the dedicated kernel; the
+    # dispatcher consults this instead of the TritonKDAKernel isinstance check.
+    supports_lower_bound = True
+
+    def decode(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        lower_bound: Optional[float] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        o = kda_decode_arch35(
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            lower_bound=lower_bound,
+            **kwargs,
+        )
+        return o
+
+    def target_verify(self, *args, **kwargs):
+        raise NotImplementedError(
+            "_AscendKDADecodeKernel is decode-only; verify stays on the "
+            "shared recurrent kernel."
+        )
+
+
 class AscendKDAAttnBackend(KDAAttnBackend):
     """Ascend implementation of Kimi Delta Attention.
 
@@ -302,6 +355,12 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel(
             use_flash_kda=envs.SGLANG_NPU_FLASH_KDA.get()
         )
+        # Arch35 (Ascend 950) plain decode uses the dedicated state-contiguous
+        # kernel; target verify is selected separately by the dispatcher.
+        if is_npu_arch35():
+            self.kernel_dispatcher.decode_kernel = _AscendKDADecodeKernel()
+            self.kernel_dispatcher.supports_packed_decode = False
+            self.kernel_dispatcher.supports_packed_decode_safe_gate = False
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
