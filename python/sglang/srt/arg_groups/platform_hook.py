@@ -25,7 +25,11 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import is_host_cpu_arm64
+from sglang.srt.utils.device import (
+    cpu_has_amx_fp16_support,
+    cpu_has_amx_support,
+    is_host_cpu_arm64,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -646,6 +650,25 @@ def handle_cpu_backends(server_args: Any):
             server_args,
             "_handle_cpu_backends",
             sampling_backend="pytorch",
+        )
+
+
+def validate_cpu_dtype(server_args: Any):
+    """Refuse float16 on an AMX CPU without AMX-FP16. The CPU engine packs weights
+    for the AMX kernels with every attention backend, and those read packed float16
+    only with AMX-FP16."""
+    cfg = resolving_view(server_args)
+    if cfg.device != "cpu" or not cpu_has_amx_support() or cpu_has_amx_fp16_support():
+        return
+
+    import torch
+
+    from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+    text_config = model_config_of(server_args).hf_text_config
+    if _get_and_verify_dtype(text_config, cfg.dtype) == torch.float16:
+        raise ValueError(
+            "float16 needs a CPU with AMX-FP16. Please use --dtype bfloat16."
         )
 
 

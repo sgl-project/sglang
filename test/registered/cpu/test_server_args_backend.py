@@ -6,12 +6,10 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups.model_override_base import MODEL_OVERRIDES
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.platform_hook import handle_cpu_backends
-from sglang.srt.arg_groups.validation_hook import (
-    validate_device_dtype,
-    validate_ib_devices,
-)
+from sglang.srt.arg_groups.validation_hook import validate_ib_devices
 from sglang.srt.configs.model_config import _get_and_verify_dtype
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -55,35 +53,53 @@ class TestServerArgsCPUBackend(CustomTestCase):
 class TestCPUFloat16(CustomTestCase):
     """The AMX kernels need AMX-FP16 for float16."""
 
-    def _patch_cpu(self, module, has_amx_fp16):
-        for name, value in (
-            ("cpu_has_amx_support", True),
-            ("cpu_has_amx_fp16_support", has_amx_fp16),
+    def _patch_cpu(self, has_amx_fp16):
+        for module in (
+            "sglang.srt.arg_groups.platform_hook",
+            "sglang.srt.configs.model_config",
         ):
-            patcher = patch(f"{module}.{name}", return_value=value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            for name, value in (
+                ("cpu_has_amx_support", True),
+                ("cpu_has_amx_fp16_support", has_amx_fp16),
+            ):
+                self.enterContext(patch(f"{module}.{name}", return_value=value))
+
+    def _resolve(self, dtype):
+        config = {
+            "architectures": ["LlamaForCausalLM"],
+            "model_type": "llama",
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 2,
+            "vocab_size": 128,
+            "dtype": "bfloat16",
+        }
+        with tempfile.TemporaryDirectory() as model_path:
+            with open(os.path.join(model_path, "config.json"), "w") as f:
+                json.dump(config, f)
+            ServerArgs(model_path=model_path, device="cpu", dtype=dtype).resolve_once()
 
     def test_auto_dtype(self):
         module = "sglang.srt.configs.model_config"
         for has_amx_fp16, expected in ((False, torch.bfloat16), (True, torch.float16)):
-            self._patch_cpu(module, has_amx_fp16)
+            self._patch_cpu(has_amx_fp16)
             with patch(f"{module}.is_cpu", return_value=True):
                 for checkpoint_dtype in ("float16", "float32"):
                     config = {"dtype": checkpoint_dtype, "model_type": "llama"}
                     self.assertEqual(_get_and_verify_dtype(config, "auto"), expected)
 
     def test_explicit_float16(self):
-        module = "sglang.srt.arg_groups.validation_hook"
-        self._patch_cpu(module, has_amx_fp16=False)
-        for dtype in ("float16", "half"):
-            with self.assertRaisesRegex(ValueError, "AMX-FP16"):
-                validate_device_dtype(dtype, "cpu")
-            validate_device_dtype(dtype, "cuda")
-        for dtype in ("auto", "bfloat16"):
-            validate_device_dtype(dtype, "cpu")
-        self._patch_cpu(module, has_amx_fp16=True)
-        validate_device_dtype("float16", "cpu")
+        self._patch_cpu(has_amx_fp16=False)
+        for dtype in ("float16", "half", "FLOAT16", torch.float16):
+            with self.subTest(dtype=dtype):
+                with self.assertRaisesRegex(ValueError, "AMX-FP16"):
+                    self._resolve(dtype)
+        self._resolve("bfloat16")
+        with patch.dict(MODEL_OVERRIDES, {"LlamaForCausalLM": {"dtype": "bfloat16"}}):
+            self._resolve("float16")
+        self._patch_cpu(has_amx_fp16=True)
+        self._resolve("float16")
 
 
 class TestServerArgsIBDeviceValidation(CustomTestCase):
