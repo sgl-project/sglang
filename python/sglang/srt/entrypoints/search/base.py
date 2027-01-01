@@ -42,9 +42,19 @@ def error_detail(response_text: str) -> str:
     return truncate_error_body(response_text)
 
 
+def _normalize_domain(value: str) -> str:
+    """A rule without surrounding whitespace or DNS root dots."""
+    value = value.strip()
+    host, sep, rest = value.partition("/")
+    host = host.strip(".")
+    return f"{host}{sep}{rest}" if host else ""
+
+
 def _covers(domain: str, rule: str) -> bool:
-    domain = domain.lower().lstrip(".")
-    rule = rule.lower().lstrip(".")
+    domain = _normalize_domain(domain).lower()
+    rule = _normalize_domain(rule).lower()
+    if not domain or not rule:
+        return False
     return domain == rule or domain.endswith("." + rule)
 
 
@@ -65,9 +75,17 @@ def resolve_domain_filters(
     exclusions (e.g. ``sub.example.com`` under ``example.com``) are kept so
     backends never silently widen past the caller's blocklist.
     """
-    allowed = [d.strip() for d in (domains or []) if isinstance(d, str) and d.strip()]
+    allowed = [
+        normalized
+        for domain in (domains or [])
+        if isinstance(domain, str) and domain.strip()
+        if (normalized := _normalize_domain(domain))
+    ]
     excluded = [
-        d.strip() for d in (exclude_domains or []) if isinstance(d, str) and d.strip()
+        normalized
+        for domain in (exclude_domains or [])
+        if isinstance(domain, str) and domain.strip()
+        if (normalized := _normalize_domain(domain))
     ]
     if domains and not allowed:
         return None
