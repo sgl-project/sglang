@@ -34,6 +34,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.hunyuan3d import (
     Hunyuan3D2PipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.entrypoints.openai import (
     image_api,
     media_input,
@@ -688,6 +689,36 @@ def test_build_sampling_params_falls_back_to_tempdir_when_output_disabled(
     in_tmp = os.path.join(tempfile.gettempdir(), "report.json")
     utils.build_sampling_params("request", prompt="p", perf_dump_path=in_tmp)
     assert captured["perf_dump_path"] == in_tmp
+
+
+def test_video_rejects_request_output_path_before_creating_it(monkeypatch, tmp_path):
+    """An out-of-root video output_path must be rejected without first creating
+    the directory on disk."""
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    escape = tmp_path / "escape"
+    args = SimpleNamespace(
+        model_path="m",
+        input_save_path=None,
+        output_path=str(output_root),
+        pipeline_config=SimpleNamespace(
+            resolve_task_type=lambda *a, **k: ModelTaskType.T2V
+        ),
+    )
+    monkeypatch.setattr(video_api, "get_global_server_args", lambda: args)
+    monkeypatch.setattr(utils, "get_global_server_args", lambda: args)
+    monkeypatch.setattr(
+        video_api, "resolve_sampling_params_cls", lambda server_args: SamplingParams
+    )
+    app = FastAPI()
+    app.include_router(video_api.router)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/videos", json={"prompt": "p", "output_path": str(escape)}
+        )
+    assert response.status_code == 400, response.text
+    assert "output_path" in response.json()["detail"]
+    assert not escape.exists()
 
 
 @pytest.mark.parametrize(
