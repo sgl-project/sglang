@@ -20,6 +20,17 @@ import triton.language as tl
 _IS_HIP = torch.version.hip is not None
 _PRENORM_BYPASS = threading.local()
 _NPU_VECTORCORE_CACHE: dict[int, int] = {}
+_ACL_FORMAT_ND = 2
+
+
+def _ensure_npu_nd(t: torch.Tensor, *, allow_strided_nd: bool = False) -> torch.Tensor:
+    import torch_npu
+
+    if int(torch_npu.get_npu_format(t)) != _ACL_FORMAT_ND:
+        return torch_npu.npu_format_cast(t, _ACL_FORMAT_ND).contiguous()
+    if allow_strided_nd and t.stride(-1) == 1:
+        return t
+    return t if t.is_contiguous() else t.contiguous()
 
 
 def _npu_num_vectorcore(device_index: int) -> int:
@@ -650,6 +661,12 @@ def magi2_modality_rmsnorm(
 
     n_rows = tokens * heads
     if x.device.type == "npu":
+        x = _ensure_npu_nd(x, allow_strided_nd=True)
+        x_stride_t = x.stride(0)
+        x_stride_h = 0 if x.ndim == 2 else x.stride(1)
+        eff_weight = _ensure_npu_nd(eff_weight)
+        if eff_mod > 1 and eff_ids is not None:
+            eff_ids = _ensure_npu_nd(eff_ids)
         dev_idx = (
             x.device.index if x.device.index is not None else torch.npu.current_device()
         )

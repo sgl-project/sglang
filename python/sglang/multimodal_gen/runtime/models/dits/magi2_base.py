@@ -510,6 +510,7 @@ def _swiglu(x):
             or (
                 magi2_npu.is_npu_tensor(x)
                 and _npu_dit_triton_available()
+                and _npu_is_plain_nd(x)
                 and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
                 and x.shape[-1] % 2 == 0
             )
@@ -718,6 +719,7 @@ def _pre_norm(norm, x, ids):
     if (
         magi2_npu.is_npu_tensor(x)
         and _npu_dit_triton_available()
+        and _npu_is_plain_nd(x, norm.weight, ids)
         and x.ndim in (2, 3)
         and x.dtype in (torch.bfloat16, torch.float16)
         and not torch.is_grad_enabled()
@@ -915,6 +917,19 @@ def _npu_dit_triton_available():
     return find_spec("triton") is not None
 
 
+def _npu_is_plain_nd(*tensors) -> bool:
+    try:
+        import torch_npu
+    except ImportError:
+        return False
+    return all(
+        t is None
+        or t.device.type != "npu"
+        or (t.layout == torch.strided and int(torch_npu.get_npu_format(t)) == 2)
+        for t in tensors
+    )
+
+
 class _HyperConnection(nn.Module):
     def __init__(self, cfg, modalities):
         super().__init__()
@@ -1104,6 +1119,7 @@ class _HyperConnection(nn.Module):
         triton_mix = (
             npu_mhc
             and _npu_dit_triton_available()
+            and _npu_is_plain_nd(streams, pre_weight, post_weight, mix)
             and streams.dtype == torch.bfloat16
             and streams.shape[-1] == 6144
             and not torch.is_grad_enabled()
@@ -1123,6 +1139,7 @@ class _HyperConnection(nn.Module):
             )
             fuse_norm = (
                 type(norm) is Magi2ModalityRMSNorm
+                and _npu_is_plain_nd(norm.weight, ids)
                 and norm.weight.is_contiguous()
                 and (
                     norm.num_modality == 1

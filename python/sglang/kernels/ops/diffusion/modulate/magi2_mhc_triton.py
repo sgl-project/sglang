@@ -24,6 +24,21 @@ else:
     libdevice = None
 
 _NPU_VECTORCORE_CACHE: dict[int, int] = {}
+_ACL_FORMAT_ND = 2
+
+
+def _is_npu_nd(t: torch.Tensor) -> bool:
+    import torch_npu
+
+    return int(torch_npu.get_npu_format(t)) == _ACL_FORMAT_ND
+
+
+def _ensure_npu_nd(t: torch.Tensor) -> torch.Tensor:
+    import torch_npu
+
+    if int(torch_npu.get_npu_format(t)) != _ACL_FORMAT_ND:
+        return torch_npu.npu_format_cast(t, _ACL_FORMAT_ND).contiguous()
+    return t if t.is_contiguous() else t.contiguous()
 
 
 def _npu_num_vectorcore(device_index: int) -> int:
@@ -1191,9 +1206,9 @@ def magi2_mhc_pre_mix_rmsnorm_npu(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """UB-safe persistent-grid fused mHC pre-mix + ModalityRMSNorm for Ascend NPU."""
-    streams = streams.contiguous()
-    pre_w = pre_w.contiguous()
-    norm_weight = norm_weight.contiguous()
+    streams = _ensure_npu_nd(streams)
+    pre_w = _ensure_npu_nd(pre_w)
+    norm_weight = _ensure_npu_nd(norm_weight)
     tokens, num_stream, hidden = streams.shape
     x_out = (
         out
@@ -1205,11 +1220,12 @@ def magi2_mhc_pre_mix_rmsnorm_npu(
     if out is not None:
         if (
             not out.is_contiguous()
+            or not _is_npu_nd(out)
             or out.shape != (tokens, hidden)
             or out.device != streams.device
         ):
             raise ValueError(
-                f"Expected contiguous out with shape {(tokens, hidden)} on "
+                f"Expected contiguous plain-ND out with shape {(tokens, hidden)} on "
                 f"{streams.device}, got shape {tuple(out.shape)} on {out.device}"
             )
     if pre_w.numel() != tokens * num_stream:
@@ -1223,7 +1239,7 @@ def magi2_mhc_pre_mix_rmsnorm_npu(
             raise ValueError(
                 f"Expected norm_ids with 1 or {tokens} elements, got {norm_ids.numel()}"
             )
-        norm_ids = norm_ids.contiguous()
+        norm_ids = _ensure_npu_nd(norm_ids)
         ids_scalar = norm_ids.numel() == 1
     else:
         ids_scalar = False
@@ -1262,8 +1278,10 @@ def _launch_pre_mix_1d(
     if tokens == 0 or hidden == 0:
         return
     if streams.device.type == "npu":
-        streams = streams.contiguous()
-        pre_w = pre_w.contiguous()
+        if not _is_npu_nd(x_out):
+            raise ValueError("x_out must use plain ND storage format on NPU")
+        streams = _ensure_npu_nd(streams)
+        pre_w = _ensure_npu_nd(pre_w)
         block_c = 2048 if hidden >= 2048 else max(16, triton.next_power_of_2(hidden))
         num_c = triton.cdiv(hidden, block_c)
         dev_idx = (
@@ -1890,11 +1908,25 @@ def magi2_mhc_post_mix(
     mix_w = mix_w.contiguous()
 
     tokens, num_stream, hidden = streams.shape
-    out = streams if inplace else torch.empty_like(streams)
-    if tokens == 0 or hidden == 0:
-        return out
-
     if streams.device.type == "npu":
+        if inplace and not _is_npu_nd(streams):
+            raise ValueError(
+                "In-place mHC on NPU requires plain ND storage format (ACL_FORMAT_ND)"
+            )
+        streams_nd = _ensure_npu_nd(streams)
+        y = _ensure_npu_nd(y)
+        post_w = _ensure_npu_nd(post_w)
+        mix_w = _ensure_npu_nd(mix_w)
+        if has_addends:
+            add1 = _ensure_npu_nd(add1)
+            add2 = _ensure_npu_nd(add2)
+        launch_out = (
+            streams_nd
+            if inplace
+            else torch.empty(streams.shape, dtype=streams.dtype, device=streams.device)
+        )
+        if tokens == 0 or hidden == 0:
+            return launch_out
         block_c = 2048 if hidden >= 2048 else max(16, triton.next_power_of_2(hidden))
         num_c = triton.cdiv(hidden, block_c)
         dev_idx = (
@@ -1905,13 +1937,13 @@ def magi2_mhc_post_mix(
         num_programs = min(_npu_num_vectorcore(dev_idx) * 8, tokens * num_c, 65535)
         with torch.npu.device(dev_idx):
             _mhc_post_mix_npu_kernel[(num_programs,)](
-                streams,
+                streams_nd,
                 y,
                 add1 if has_addends else y,
                 add2 if has_addends else y,
                 post_w,
                 mix_w,
-                out,
+                launch_out,
                 tokens,
                 num_programs,
                 C=hidden,
@@ -1920,6 +1952,10 @@ def magi2_mhc_post_mix(
                 NUM_C=num_c,
                 HAS_ADDENDS=has_addends,
             )
+        return launch_out
+
+    out = streams if inplace else torch.empty_like(streams)
+    if tokens == 0 or hidden == 0:
         return out
 
     if _IS_HIP:

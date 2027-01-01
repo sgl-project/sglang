@@ -345,6 +345,19 @@ def slice_modality_ids(
     return sliced
 
 
+def _npu_is_plain_nd(*tensors) -> bool:
+    try:
+        import torch_npu
+    except ImportError:
+        return False
+    return all(
+        t is None
+        or t.device.type != "npu"
+        or (t.layout == torch.strided and int(torch_npu.get_npu_format(t)) == 2)
+        for t in tensors
+    )
+
+
 class Magi2ModalityRMSNorm(nn.Module):
     """Modality selects which weight applies; it is not a batch axis."""
 
@@ -389,6 +402,7 @@ class Magi2ModalityRMSNorm(nn.Module):
                     current_platform.is_npu()
                     and x.device.type == "npu"
                     and _TRITON_AVAILABLE
+                    and _npu_is_plain_nd(x, self.weight, modality_ids)
                     and (modality_ids is None or modality_ids.device == x.device)
                 )
             )

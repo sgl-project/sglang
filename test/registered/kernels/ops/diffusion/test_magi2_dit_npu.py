@@ -402,3 +402,157 @@ def test_magi2_dit_npu_dispatch_and_fallbacks():
             _ = magi2_base._pre_norm(norm, x_n, ids_npu)
             _ = norm(x_n, ids_npu)
             _ = hc(streams_g.detach(), None, _IdBranch())
+
+
+@_NPU_ONLY
+def test_npu_fractal_nz_kernel_safety():
+    """FRACTAL_NZ (format 29) inputs must not be silently misindexed as row-major ND."""
+    import torch_npu
+
+    from sglang.kernels.ops.diffusion.activation.magi2_swiglu7_triton import (
+        magi2_swiglu7_contiguous,
+    )
+    from sglang.kernels.ops.diffusion.modulate.magi2_mhc_triton import (
+        magi2_mhc_post_mix,
+        magi2_mhc_pre_mix_rmsnorm_npu,
+    )
+    from sglang.kernels.ops.diffusion.norm.magi2_modality_rmsnorm_triton import (
+        magi2_modality_rmsnorm,
+    )
+
+    torch.manual_seed(17)
+    x_sw = torch.randn(16, 64, device="npu", dtype=torch.bfloat16)
+    x_sw_nz = torch_npu.npu_format_cast(x_sw, 29)
+    ref_sw = _eager_swiglu7(x_sw)
+    torch.testing.assert_close(
+        magi2_swiglu7_contiguous(x_sw_nz).float(),
+        ref_sw.float(),
+        atol=2e-2,
+        rtol=1e-2,
+    )
+
+    x_n = torch.randn(16, 64, device="npu", dtype=torch.bfloat16)
+    x_n_nz = torch_npu.npu_format_cast(x_n, 29)
+    w_n = torch.randn(64, device="npu", dtype=torch.bfloat16)
+    ref_n = _eager_modality_rmsnorm(x_n, w_n, None, num_modality=1, eps=1e-6)
+    torch.testing.assert_close(
+        magi2_modality_rmsnorm(x_n_nz, w_n, None, num_modality=1, eps=1e-6).float(),
+        ref_n.float(),
+        atol=3e-2,
+        rtol=1e-2,
+    )
+
+    streams = torch.randn(16, 4, 64, device="npu", dtype=torch.bfloat16)
+    streams_nz = torch_npu.npu_format_cast(streams, 29)
+    pre_w = torch.randn(16, 4, device="npu", dtype=torch.float32)
+    post_w = torch.randn(16, 4, device="npu", dtype=torch.float32)
+    mix_w = torch.randn(16, 4, 4, device="npu", dtype=torch.float32)
+    y = torch.randn(16, 64, device="npu", dtype=torch.bfloat16)
+    y_nz = torch_npu.npu_format_cast(y, 29)
+    ref_pre = _eager_mhc_pre_mix_rmsnorm(
+        streams, pre_w, w_n, None, num_modality=1, eps=1e-6
+    )
+    torch.testing.assert_close(
+        magi2_mhc_pre_mix_rmsnorm_npu(
+            streams_nz, pre_w, w_n, None, num_modality=1
+        ).float(),
+        ref_pre.float(),
+        atol=3e-2,
+        rtol=1e-2,
+    )
+    ref_post = _eager_mhc_post_mix(streams, y, post_w, mix_w)
+    torch.testing.assert_close(
+        magi2_mhc_post_mix(streams_nz, y_nz, post_w, mix_w, inplace=False).float(),
+        ref_post.float(),
+        atol=3e-2,
+        rtol=1e-2,
+    )
+    streams_ip = torch_npu.npu_format_cast(streams.clone(), 29)
+    if int(torch_npu.get_npu_format(streams_ip)) != 2:
+        with pytest.raises(ValueError, match="plain ND"):
+            magi2_mhc_post_mix(streams_ip, y_nz, post_w, mix_w, inplace=True)
+    else:
+        out_ip = magi2_mhc_post_mix(streams_ip, y_nz, post_w, mix_w, inplace=True)
+        assert out_ip.data_ptr() == streams_ip.data_ptr()
+        torch.testing.assert_close(
+            out_ip.float(), ref_post.float(), atol=3e-2, rtol=1e-2
+        )
+
+
+@_NPU_ONLY
+def test_npu_fractal_nz_model_guards():
+    """Model-level NPU guards must reject FRACTAL_NZ inputs instead of launching Triton."""
+    import torch_npu
+
+    from sglang.multimodal_gen.runtime.models.dits import magi2_base
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        Magi2ModalityRMSNorm,
+    )
+
+    torch.manual_seed(17)
+    x_sw = torch.randn(16, 64, device="npu", dtype=torch.bfloat16)
+    x_sw_nz = torch_npu.npu_format_cast(x_sw, 29)
+    ref_sw = _eager_swiglu7(x_sw)
+    x_n = torch.randn(16, 64, device="npu", dtype=torch.bfloat16)
+    x_n_nz = torch_npu.npu_format_cast(x_n, 29)
+    w_n = torch.randn(64, device="npu", dtype=torch.bfloat16)
+    ref_n = _eager_modality_rmsnorm(x_n, w_n, None, num_modality=1, eps=1e-6)
+
+    norm = Magi2ModalityRMSNorm(64, num_modality=1).to("npu", dtype=torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.copy_(w_n)
+    with (
+        torch.no_grad(),
+        patch.object(magi2_base, "request_allows", return_value=True),
+        patch(
+            "sglang.multimodal_gen.runtime.models.dits.magi2_layers.request_allows",
+            return_value=True,
+        ),
+        patch(
+            "sglang.kernels.ops.diffusion.magi2_swiglu7_contiguous",
+            side_effect=AssertionError("FRACTAL_NZ must bypass SwiGLU Triton"),
+        ),
+        patch(
+            "sglang.kernels.ops.diffusion.magi2_modality_rmsnorm",
+            side_effect=AssertionError("FRACTAL_NZ must bypass RMSNorm Triton"),
+        ),
+    ):
+        if int(torch_npu.get_npu_format(x_sw_nz)) != 2:
+            torch.testing.assert_close(
+                magi2_base._swiglu(x_sw_nz).float(),
+                ref_sw.float(),
+                atol=2e-2,
+                rtol=1e-2,
+            )
+            torch.testing.assert_close(
+                magi2_base._pre_norm(norm, x_n_nz, None).float(),
+                ref_n.float(),
+                atol=3e-2,
+                rtol=1e-2,
+            )
+            torch.testing.assert_close(
+                norm(x_n_nz, None).float(),
+                ref_n.float(),
+                atol=3e-2,
+                rtol=1e-2,
+            )
+        # Always verify non-ND format guard explicitly even when internal formats are off.
+        with patch.object(torch_npu, "get_npu_format", return_value=29):
+            torch.testing.assert_close(
+                magi2_base._swiglu(x_sw).float(),
+                ref_sw.float(),
+                atol=2e-2,
+                rtol=1e-2,
+            )
+            torch.testing.assert_close(
+                magi2_base._pre_norm(norm, x_n, None).float(),
+                ref_n.float(),
+                atol=3e-2,
+                rtol=1e-2,
+            )
+            torch.testing.assert_close(
+                norm(x_n, None).float(),
+                ref_n.float(),
+                atol=3e-2,
+                rtol=1e-2,
+            )

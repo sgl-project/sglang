@@ -19,6 +19,15 @@ else:
     libdevice = None
 
 _NPU_VECTORCORE_CACHE: dict[int, int] = {}
+_ACL_FORMAT_ND = 2
+
+
+def _ensure_npu_nd(t: torch.Tensor) -> torch.Tensor:
+    import torch_npu
+
+    if int(torch_npu.get_npu_format(t)) != _ACL_FORMAT_ND:
+        return torch_npu.npu_format_cast(t, _ACL_FORMAT_ND).contiguous()
+    return t if t.is_contiguous() else t.contiguous()
 
 
 def _npu_num_vectorcore(device_index: int) -> int:
@@ -125,6 +134,7 @@ def magi2_swiglu7_contiguous(
         return out
 
     if x.device.type == "npu":
+        x = _ensure_npu_nd(x)
         if x.dtype == torch.float32:
             block_n = 2048 if half >= 2048 else max(16, triton.next_power_of_2(half))
         else:
