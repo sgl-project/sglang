@@ -20,7 +20,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import is_cpu, is_cuda
+from sglang.srt.utils import is_cpu, is_cuda, is_hip
 
 __all__ = [
     "CompressedTensorsW8A8Int8",
@@ -30,8 +30,32 @@ __all__ = [
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
+_is_hip = is_hip()
 if _is_cuda:
     from sgl_kernel import int8_scaled_mm
+
+
+def _int8_scaled_mm_hip(
+    x_q: torch.Tensor,
+    weight: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: Optional[torch.Tensor],
+) -> torch.Tensor:
+    # torch._int_mm on ROCm requires M > 16; pad and slice back for small batches.
+    orig_shape = x_q.shape
+    x_q = x_q.reshape(-1, orig_shape[-1])
+    x_scale = x_scale.reshape(-1)
+    m = x_q.shape[0]
+    if m <= 16:
+        pad = 17 - m
+        x_q = torch.cat([x_q, x_q.new_zeros((pad, x_q.shape[1]))], dim=0)
+        x_scale = torch.cat([x_scale, x_scale.new_ones(pad)], dim=0)
+    out = int8_scaled_mm_via_int_mm(
+        x_q, weight, x_scale, weight_scale, out_dtype, bias
+    )[:m]
+    return out.reshape(*orig_shape[:-1], out.shape[-1])
 
 
 def _requantize_int8_with_max_scale(
@@ -244,6 +268,15 @@ class CompressedTensorsW8A8Int8(CompressedTensorsLinearScheme):
             )
 
         x_q, x_scale = per_token_quant_int8(x)
+        if _is_hip:
+            return _int8_scaled_mm_hip(
+                x_q,
+                layer.weight,
+                x_scale,
+                layer.weight_scale,
+                x.dtype,
+                bias,
+            )
 
         return int8_scaled_mm(
             x_q, layer.weight, x_scale, layer.weight_scale, out_dtype=x.dtype, bias=bias
