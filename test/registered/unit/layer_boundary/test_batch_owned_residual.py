@@ -13,7 +13,7 @@ from sglang.srt.layers.layer_boundary.residual import batch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestBatchOwnedResidual(CustomTestCase):
@@ -34,6 +34,26 @@ class TestBatchOwnedResidual(CustomTestCase):
         self.assertIsNone(fresh.pending)
         self.assertIsNone(fresh.residual)
         self.assertIsNone(ref())
+
+    def test_pass_restart_completes_only_its_own_batch(self):
+        first, second = SimpleNamespace(), SimpleNamespace()
+        batch.start(first)
+        batch.start(second)
+        other = batch.stream_of(second)
+        prior = torch.full((2, 4), 3.0)
+        other.write(prior)
+        stream = batch.stream_of(first)
+        stream.write(prior.clone())
+        group = SimpleNamespace(all_reduce=Mock(side_effect=lambda x: x * 2))
+        output = stream.record(
+            UnreducedOutput(torch.ones_like(prior), group=group), PLAIN_ADD
+        )
+        value = batch.restart_pass(output, first, norm=torch.square)
+        torch.testing.assert_close(value, torch.full_like(prior, 25.0))
+        group.all_reduce.assert_called_once()
+        self.assertIsNone(batch.stream_of(first).pending)
+        self.assertIsNone(batch.stream_of(first).residual)
+        self.assertIs(batch.stream_of(second).residual, prior)
 
     def test_terminal_completion_releases_batch_before_final_norm(self):
         fb = SimpleNamespace(residual_stream=None)

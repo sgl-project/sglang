@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -34,6 +35,10 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     _OngoingPrefetch,
 )
 from sglang.srt.mem_cache.utils import get_hash_str
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import fork_ranks
 from sglang.test.tree_slots import index_slots
@@ -47,7 +52,7 @@ def _window_hit(req):
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
 
-register_cpu_ci(est_time=46, suite="base-a-test-cpu")
+register_cpu_ci(est_time=88, suite="base-a-test-cpu")
 
 _REQ = CacheRequestHandle("r", 0)
 
@@ -148,9 +153,11 @@ def _staged_fixture(full_match=2):
         cache_request_handle=_REQ,
         prefix_len=2,
         last_node=1,
+        bidir_prefix_len=-1,
         kv=ReqKvInfo(cache_protected_len=2),
         extra_key=None,
         cache_salt=None,
+        _user_cache_salt=None,
         host_hit_length=0,
         host_hit_is_storage=False,
         host_loaded_length=0,
@@ -232,7 +239,7 @@ def _arm_tick(cache, sync_counts=False):
     live-prefetch digest check runs."""
     cache.pp_size = 1
     cache.enable_storage = True
-    cache._bound_async_work = Mock()
+    cache.pp_sync_send_window = PPSyncSendWindow(rounds=1)
     cache.flush_pending_backups = Mock()
     if sync_counts:
         cc = cache.cache_controller
@@ -319,6 +326,52 @@ def _two_rank_divergent_live_sets(rank, rendezvous):
 
 
 class TestWaitingStorageSpan(unittest.TestCase):
+    def test_media_identity_survives_prefetch_trim_and_staging(self):
+        cache, pipeline, req = _staged_fixture(full_match=4)
+        pipeline.staged_prefetches.clear()
+        identity = MediaPrefixIdentity.from_spans(
+            [MediaCacheSpan(1, 2, bytes(32)), MediaCacheSpan(6, 7, bytes([1]) * 32)]
+        )
+        cache.prefetch_from_storage(
+            _REQ,
+            0,
+            list(range(2, 8)),
+            matched_prefix_tokens=[0, 1],
+            media_identity=identity,
+        )
+        info = cache.ongoing_prefetch[_REQ]
+        self.assertEqual(info.prefetch_key.media_identity, identity.slice(2, 8))
+        self.assertEqual(
+            pipeline.prefetch_prefix_key(_REQ).media_identity, identity.slice(0, 2)
+        )
+        operation = info.operation
+        # Use the real trim path: the retained suffix must keep prior media history.
+        operation.hash_value = ["a", "b", "c"]
+        operation.all_hash_values = list(operation.hash_value)
+        info, hit_tokens, _ = cache._trim_buffer_prefetch_full_head(
+            _REQ, info, operation, 4, 6
+        )
+        self.assertEqual(info.prefetch_key.media_identity, identity.slice(4, 8))
+        self.assertEqual(
+            pipeline.prefetch_prefix_key(_REQ).media_identity, identity.slice(0, 4)
+        )
+        info = info._replace(host_indices=torch.arange(4))
+        staged = pipeline._build_staged_prefetch(
+            _REQ,
+            info,
+            list(range(4)),
+            hit_tokens,
+            ["b", "c"],
+            [],
+            4,
+            media_identity=identity,
+        )
+        self.assertEqual(staged.media_identity, identity)
+        pipeline.staged_prefetches[_REQ] = staged
+        self.assertTrue(pipeline.prepare_staged_prefetch(req))
+        matched_key = cache.tree_core.match_full_device_prefix.call_args.args[0]
+        self.assertEqual(matched_key.media_identity, identity)
+
     def test_query_result_waits_for_scheduler_acceptance(self):
         cache, pipeline, _ = _staged_fixture()
         pipeline.staged_prefetches.clear()
@@ -640,11 +693,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
                 )
                 held = pipeline.staged_prefetches[req.cache_request_handle]
                 pipeline.anchor_lock_cap_tokens = 8
-                pipeline._prefetch_prefix_ctx[req.cache_request_handle] = (
-                    [0, 1],
-                    None,
-                    None,
-                )
+                pipeline.set_prefix_ctx(req.cache_request_handle, [0, 1])
                 self.assertEqual(
                     pipeline.try_lock_anchor(req.cache_request_handle, 0), ("locked", 2)
                 )
