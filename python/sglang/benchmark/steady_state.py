@@ -139,7 +139,9 @@ def _output_tokens_in_window(
         output_tokens += output_len * fraction_in_window
         retokenized_tokens += retokenized_len * fraction_in_window
 
-        event_weight = output_len / len(timestamps)
+        # Unreported output_len may be the request cap; match traffic_metrics.py.
+        peak_output_len = output_len if output.output_len_reported else retokenized_len
+        event_weight = peak_output_len / len(timestamps)
         token_events.extend(
             (timestamp, event_weight) for timestamp in timestamps_in_window
         )

@@ -45,6 +45,34 @@ def _request(start_time, latency, ttft, itl, output_len):
 
 
 class TestSteadyStateMetrics(unittest.TestCase):
+    def test_peak_output_throughput_ignores_unreported_cap(self):
+        """Peak weights use reported usage when present, else retokenized length."""
+        cases = (
+            (False, "one two three", 0.1, [0.1, 0.1], 128, 3),
+            (False, "", 0.0, [], 128, 0),
+            (True, "one two three", 0.1, [0.1, 0.1], 8, 8),
+        )
+        for reported, text, ttft, itl, output_len, expected_peak in cases:
+            with self.subTest(reported=reported, text=text):
+                output = _RequestOutput(
+                    generated_text=text,
+                    success=True,
+                    start_time=1.0,
+                    latency=0.5,
+                    ttft=ttft,
+                    itl=itl,
+                    output_len=output_len,
+                    output_len_reported=reported,
+                )
+                metrics = calculate_steady_state_metrics(
+                    outputs=[output],
+                    tokenizer=_StringTokenizer(),
+                    concurrency_ratio=1.0,
+                )
+                self.assertEqual(metrics.peak_output_throughput, expected_peak)
+                self.assertEqual(metrics.total_output, output_len)
+                self.assertEqual(metrics.total_output_retokenized, len(text.split()))
+
     def test_usage_only_tokens_are_counted_at_completion(self):
         """Count reported tokens at completion without moving an unreported cap."""
         outputs = [
