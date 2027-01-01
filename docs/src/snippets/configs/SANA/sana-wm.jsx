@@ -5,7 +5,7 @@ export const config = (() => {
       streaming: "Efficient-Large-Model/SANA-WM_streaming",
     })[s.checkpoint || "dense"];
   const plan = (s) => {
-    const flags = ["--model-path " + modelOf(s), ...["--host 127.0.0.1", "--port {{PORT}}"]];
+    const flags = ["--model-path " + modelOf(s), "--port {{PORT}}"];
     let gpus = 1;
     let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
     const env = [];
