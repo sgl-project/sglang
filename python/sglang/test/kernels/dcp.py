@@ -42,5 +42,14 @@ def lse_weighted_combine_cpu(
     weight_sum = weights.sum(dim=0, keepdim=True)
     weights = weights / weight_sum.clamp_min(1.0)
 
+    # Match the kernel contract: empty/invalid shards (sanitized lse=-inf,
+    # weight 0) contribute exactly zero even if their partial output holds
+    # NaN/inf garbage (NaN * 0 = NaN). Valid shards keep NaN propagation,
+    # including when their weight underflows to 0.
+    valid = partial_lses != float("-inf")
+    partial_outputs = torch.where(
+        valid.unsqueeze(-1), partial_outputs, torch.zeros_like(partial_outputs)
+    )
+
     combined = (partial_outputs * weights.unsqueeze(-1)).sum(dim=0)
     return combined

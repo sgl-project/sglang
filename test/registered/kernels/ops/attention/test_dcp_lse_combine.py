@@ -207,6 +207,83 @@ class TestLSECombineEdgeCases(_CudaLSETest):
         self.assertTrue((combined[0] == 1).all())
         self.assertTrue((combined[1] == 0).all())
 
+    def test_empty_shard_nan_output_does_not_contaminate(self):
+        """An empty shard (lse=-inf) holding NaN/inf garbage must contribute
+        exactly zero, not NaN * 0 = NaN."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+        from sglang.test.kernels.dcp import lse_weighted_combine_cpu
+
+        for is_base_e in (True, False):
+            with self.subTest(is_base_e=is_base_e):
+                torch.manual_seed(42)
+                outputs = torch.randn(
+                    3, 2, 4, 64, device=self.device, dtype=torch.bfloat16
+                )
+                outputs[1] = float("nan")
+                outputs[1, 0, 0, :32] = float("inf")
+                lses = torch.zeros(3, 2, 4, device=self.device)
+                lses[1] = -torch.inf
+
+                combined, _ = dcp_lse_combine_triton(
+                    outputs, lses, is_lse_base_on_e=is_base_e
+                )
+                self.assertFalse(torch.isnan(combined).any())
+                # Equal LSE on the two valid shards -> their mean.
+                expected = (outputs[0].float() + outputs[2].float()) / 2
+                torch.testing.assert_close(
+                    combined.float().cpu(), expected.cpu(), atol=1e-2, rtol=1e-2
+                )
+                cpu_result = lse_weighted_combine_cpu(
+                    outputs.cpu(), lses.cpu(), is_lse_base_on_e=is_base_e
+                )
+                torch.testing.assert_close(
+                    combined.float().cpu(), cpu_result.float(), atol=1e-2, rtol=1e-2
+                )
+
+    def test_all_empty_shards_nan_output_stays_zero(self):
+        """All shards empty with NaN partials -> zeros, not NaN."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        for is_base_e in (True, False):
+            with self.subTest(is_base_e=is_base_e):
+                outputs = torch.full(
+                    (2, 2, 4, 64),
+                    float("nan"),
+                    device=self.device,
+                    dtype=torch.bfloat16,
+                )
+                # -inf, NaN and +inf LSEs all sanitize to empty shards.
+                lses = torch.full((2, 2, 4), -torch.inf, device=self.device)
+                lses[0, 0] = float("nan")
+                lses[1, 1] = torch.inf
+
+                combined, combined_lse = dcp_lse_combine_triton(
+                    outputs, lses, is_lse_base_on_e=is_base_e, return_lse=True
+                )
+                self.assertTrue((combined == 0).all())
+                self.assertTrue(torch.isneginf(combined_lse).all())
+
+    def test_valid_shard_nan_still_propagates(self):
+        """A shard with a finite LSE containing NaN must still poison the
+        output, even when its weight underflows to 0."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        for is_base_e in (True, False):
+            with self.subTest(is_base_e=is_base_e):
+                outputs = torch.ones(
+                    2, 1, 1, 64, device=self.device, dtype=torch.bfloat16
+                )
+                outputs[1] = float("nan")
+                # Finite but negligible LSE: exp/exp2 weight underflows to 0,
+                # yet the shard is valid, so its NaN must propagate.
+                lses = torch.tensor(
+                    [[[0.0]], [[-1000.0]]], device=self.device, dtype=torch.float32
+                )
+                combined, _ = dcp_lse_combine_triton(
+                    outputs, lses, is_lse_base_on_e=is_base_e
+                )
+                self.assertTrue(torch.isnan(combined).all())
+
     def test_one_shard_dominant(self):
         """One shard has much larger LSE -- output should be close to that shard."""
         from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
