@@ -3,9 +3,10 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from collections import defaultdict
+import time
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from typing import Any, Callable
 
 import torch
@@ -41,6 +42,14 @@ CHUNK_PAGES = 64
 # Budget by ranges because pool layouts attach different counts per object;
 # 8192 stays below gRPC's default message limit.
 RANGES_PER_CALL = int(os.getenv("UMBP_RANGES_PER_CALL", "8192"))
+
+# UMBP_QUEUE_PREFETCH=1: a queued request's store hit is sent to the store as
+# batch_prefetch, which stages SSD-held objects in its DRAM tier in the
+# background, so the layer-wise load that follows reads DRAM.
+QUEUE_PREFETCH = os.getenv("UMBP_QUEUE_PREFETCH", "0") == "1"
+HINT_KEYS_PER_CALL = max(1, int(os.getenv("UMBP_HINT_KEYS_PER_CALL", "4096")))
+# Seconds within which a hinted key is not sent again.
+HINT_DEDUP_S = float(os.getenv("UMBP_HINT_DEDUP_S", "10"))
 
 
 def _storage_suffix(
@@ -376,6 +385,22 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         self._closed = False
         self._load_thread.start()
         self._offload_thread.start()
+        self.supports_load_hints = QUEUE_PREFETCH and hasattr(
+            self.storage.client, "batch_prefetch"
+        )
+        # Bound queued hashes if storage is slower than the waiting queue.
+        self._hint_queue: Queue[tuple[str, list[PoolTransfer]] | None] = Queue(
+            maxsize=64
+        )
+        self._hint_thread = None
+        if self.supports_load_hints:
+            self._stats |= {"hint": 0, "hint_keys": 0, "hint_queued": 0}
+            self._hint_thread = threading.Thread(
+                target=self._hint_thread_func,
+                daemon=True,
+                name=f"umbp-hint-tp{tp_rank}",
+            )
+            self._hint_thread.start()
 
     def _register_buffers(self) -> None:
         seen = set()
@@ -486,6 +511,56 @@ class UMBPDirectLinker(UnifiedCacheLinker):
 
     def prefetch(self, transfers: list[PoolTransfer]) -> None:
         return None
+
+    def hint_load(self, rid: str, transfers: list[PoolTransfer]) -> None:
+        if self._hint_thread is not None and not self._closed:
+            try:
+                self._hint_queue.put_nowait((rid, transfers))
+            except Full:
+                # This hint only changes residency. The real load checks again.
+                pass
+
+    def _hint_object_keys(self, rid: str, transfers: list[PoolTransfer]) -> list[str]:
+        pages = max(self.lookup(rid, transfers), default=0)
+        if not pages:
+            return []
+        kv = next(t for t in transfers if t.name == PoolName.KV)
+        prefix = kv.keys[:pages]
+        keys: list[str] = []
+        for transfer in self.pool_group.resolve_transfers(transfers):
+            # A partial hit moves the window's end, not just its length.
+            page_keys = prefix
+            if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                page_keys = prefix[-max(1, len(transfer.keys or ())) :]
+            keys.extend(self._object_keys_for_pages(page_keys, transfer)[0])
+        return keys
+
+    def _hint_thread_func(self) -> None:
+        recent: OrderedDict[str, float] = OrderedDict()
+        while True:
+            item = self._hint_queue.get()
+            try:
+                if item is None:
+                    return
+                candidates = self._hint_object_keys(*item)
+                now = time.monotonic()
+                while recent and next(iter(recent.values())) < now - HINT_DEDUP_S:
+                    recent.popitem(last=False)
+                keys = list(
+                    dict.fromkeys(key for key in candidates if key not in recent)
+                )
+                self._stats["hint"] += 1
+                self._stats["hint_keys"] += len(keys)
+                for start in range(0, len(keys), HINT_KEYS_PER_CALL):
+                    chunk = keys[start : start + HINT_KEYS_PER_CALL]
+                    self._stats["hint_queued"] += int(
+                        self.storage.client.batch_prefetch(chunk)
+                    )
+                    recent.update(dict.fromkeys(chunk, now))
+            except Exception:
+                logger.warning("UMBP load hint failed", exc_info=True)
+            finally:
+                self._hint_queue.task_done()
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Lookup establishes a restorable boundary before insert de-duplicates
@@ -895,8 +970,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         for thread, queue in (
             (self._offload_thread, self._offload_queue),
             (self._load_thread, self._load_queue),
+            (self._hint_thread, self._hint_queue),
         ):
-            if thread.is_alive():
+            if thread is not None and thread.is_alive():
                 queue.put(None)
                 thread.join()
         if self._standalone_process_mode and self._registered:

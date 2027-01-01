@@ -161,6 +161,32 @@ class TestUnifiedKeys(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "one KV head group per rank"):
             self._make_linker(head_partition=2)
 
+    def test_queue_hints_stage_only_the_hit_and_deduplicate_chunks(self):
+        batches = []
+        present = set()
+        mode = Enum("DeploymentMode", "Local StandaloneProcess")
+        client = SimpleNamespace(
+            get_deployment_mode=lambda: mode.Local,
+            supports_ranged_io=lambda: True,
+            register_memory=lambda ptr, size: True,
+            batch_exists=lambda keys: [key in present for key in keys],
+            batch_prefetch=lambda keys: batches.append(keys) or len(keys),
+        )
+        self.enterContext(mock.patch.object(umbp_direct_linker, "QUEUE_PREFETCH", True))
+        self.enterContext(
+            mock.patch.object(umbp_direct_linker, "HINT_KEYS_PER_CALL", 2)
+        )
+        self.enterContext(mock.patch.object(umbp_direct_linker, "HINT_DEDUP_S", 60))
+        linker, _ = self._make_linker(head_partition=4, client=client)
+        pages = ["a", "b", "c", "missing", "d"]
+        transfer = PoolTransfer(name=PoolName.KV, keys=pages)
+        keys, _ = linker._object_keys_for_pages(pages, transfer)
+        present.update(keys[:3] + keys[4:])
+        linker.hint_load("first", [transfer])
+        linker.hint_load("second", [transfer])
+        linker.close()
+        self.assertEqual(batches, [keys[:2], keys[2:3]])
+
     def test_unified_offload_and_layer_wise_restore(self):
         objects = {}
 
