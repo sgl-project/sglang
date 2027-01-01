@@ -483,10 +483,10 @@ class SchedulerPPMixin:
         )
 
     def _pp_pd_early_send_last_chunks(
-        self: Scheduler, batch: ScheduleBatch, result, launch_event, local_result: bool
+        self: Scheduler, batch: ScheduleBatch, result, launch_event
     ) -> None:
         """Queue final KV sends at launch. Only the last stage sends the first token
-        and draft rows, for a batch on the output ring in _pp_pd_flush_early_sends."""
+        and draft rows."""
         reqs = [
             (i, req)
             for i, req in enumerate(batch.reqs)
@@ -544,9 +544,9 @@ class SchedulerPPMixin:
             )
             token_event = self.device_module.Event()
             token_event.record(self.device_module.current_stream())
-        if not local_result:
+        if not all(_may_send_last_chunk_early(req) for req in batch.reqs):
             # Sent now, these would return well before the batch's requests that
-            # wait for the ring, and new arrivals would bunch up.
+            # wait for the result, and new arrivals would bunch up.
             self.disagg_prefill_early_send_pending.append(
                 (batch.forward_iter, token_event, reqs)
             )
@@ -555,8 +555,8 @@ class SchedulerPPMixin:
             self._pp_pd_send_last_chunk_early(req, token_event, send_aux=True)
 
     def _pp_pd_flush_early_sends(self: Scheduler, due_forward_iter: int = -1) -> None:
-        """Last stage: send the held last chunks of ring batches whose forward ended,
-        or whose result is processed next (up to due_forward_iter)."""
+        """Last stage: send the held last chunks of batches whose forward ended, or
+        whose result is processed next (up to due_forward_iter)."""
         pending = self.disagg_prefill_early_send_pending
         while pending:
             forward_iter, token_event, reqs = pending[0]
@@ -810,10 +810,7 @@ class SchedulerPPMixin:
                     )
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
-                            cur_batch,
-                            result,
-                            self.launch_event,
-                            self.mb_metadata[mb_id].pd_local_result,
+                            cur_batch, result, self.launch_event
                         )
                 if early_send:
                     self._pp_pd_flush_early_sends()
