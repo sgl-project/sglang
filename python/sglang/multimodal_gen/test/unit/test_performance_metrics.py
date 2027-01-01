@@ -1722,7 +1722,7 @@ def _residency_manager_stubs():
             gpu_worker_module,
             "get_global_component_residency_manager",
             return_value=SimpleNamespace(
-                components_with_mixed_use_dtypes=lambda *_args: set()
+                component_use_dtypes=lambda *_args: {},
             ),
         ),
         patch.object(

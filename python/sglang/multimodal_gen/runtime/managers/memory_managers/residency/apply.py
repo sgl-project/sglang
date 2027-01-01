@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -541,7 +541,7 @@ def rollback_residency_changes(
         and adjustment.component_name not in resident_restore_names
     ]
     defer_repins = bool(resident_snapshot_restores)
-    deferred_repins: list[tuple[AppliedResidencyChange, object]] = []
+    deferred_repins: list[tuple[str, Callable[[], None]]] = []
 
     def _restore_batch(
         batch: Sequence[AppliedResidencyChange], *, allow_repin: bool
@@ -549,22 +549,23 @@ def rollback_residency_changes(
         for adjustment in batch:
             try:
                 module = _adjusted_module(adjustment, modules)
-                if adjustment.previous_layerwise_resident_layers is not None:
-                    needs_repin = _rollback_layerwise_change(
+                repin = (
+                    _rollback_layerwise_change(
                         adjustment,
                         module=module,
                         server_args=server_args,
                         restore_pins=allow_repin,
                     )
-                else:
-                    needs_repin = _rollback_component_change(
+                    if adjustment.previous_layerwise_resident_layers is not None
+                    else _rollback_component_change(
                         adjustment,
                         module=module,
                         server_args=server_args,
                         allow_repin=allow_repin,
                     )
-                if needs_repin:
-                    deferred_repins.append((adjustment, module))
+                )
+                if repin is not None:
+                    deferred_repins.append((adjustment.component_name, repin))
             except Exception as e:
                 errors.append(f"{adjustment.component_name}: {describe_error(e)}")
 
@@ -578,18 +579,11 @@ def rollback_residency_changes(
             torch.get_device_module().synchronize()
         release_unused_pinned_memory()
 
-    for adjustment, module in deferred_repins:
+    for component_name, repin in deferred_repins:
         try:
-            if adjustment.previous_layerwise_resident_layers is not None:
-                _finish_deferred_layerwise_repin(
-                    adjustment, module=module, server_args=server_args
-                )
-            elif isinstance(module, nn.Module):
-                _repin_snapshot_if_needed(
-                    adjustment, module=module, server_args=server_args
-                )
+            repin()
         except Exception as e:
-            errors.append(f"{adjustment.component_name}: {describe_error(e)}")
+            errors.append(f"{component_name}: {describe_error(e)}")
 
     _restore_batch(remaining, allow_repin=True)
 
@@ -613,14 +607,14 @@ def _rollback_component_change(
     module: object,
     server_args: ServerArgs,
     allow_repin: bool,
-) -> bool:
-    """Restore a non-layerwise module; return True when pin re-acquisition is deferred."""
+) -> Callable[[], None] | None:
+    """Restore a non-layerwise module; return a deferred repin action when needed."""
     _restore_auto_residency_mode(adjustment, server_args=server_args)
     restored_mode = server_args.residency_mode(adjustment.component_name)
     # A layerwise manager owns this placement (e.g. the
     # offload_during_compile window); moving it would strand its state.
     if not isinstance(module, nn.Module) or is_layerwise_offloaded_module(module):
-        return False
+        return None
     if restored_mode == RESIDENT:
         clear_weight_snapshot(module)
         if not is_fsdp_managed_module(module):
@@ -628,7 +622,7 @@ def _rollback_component_change(
                 current_platform.get_local_torch_device(),
                 non_blocking=True,
             )
-        return False
+        return None
     if restored_mode == SNAPSHOT_OFFLOAD:
         if not restore_weight_snapshot(module):
             module.to("cpu")
@@ -636,11 +630,15 @@ def _rollback_component_change(
             _repin_snapshot_if_needed(
                 adjustment, module=module, server_args=server_args
             )
-            return False
-        return adjustment.previous_snapshot_pinned
+            return None
+        if adjustment.previous_snapshot_pinned:
+            return lambda: _repin_snapshot_if_needed(
+                adjustment, module=module, server_args=server_args
+            )
+        return None
     release_pinned_cpu_weights(module)
     module.to("cpu")
-    return False
+    return None
 
 
 def _adjusted_module(
@@ -687,8 +685,8 @@ def _rollback_layerwise_change(
     module: object,
     server_args: ServerArgs,
     restore_pins: bool = True,
-) -> bool:
-    """Restore a layerwise module; return True when pin re-acquisition is deferred."""
+) -> Callable[[], None] | None:
+    """Restore a layerwise module; return a deferred repin action when needed."""
     if not isinstance(module, LayerwiseOffloadableModuleMixin):
         raise RuntimeError("lost layerwise offload capability")
     name = adjustment.component_name
@@ -702,8 +700,10 @@ def _rollback_layerwise_change(
                     adjustment, module=module, server_args=server_args
                 )
             elif adjustment.previous_snapshot_pinned:
-                return True
-        return False
+                return lambda: _repin_snapshot_if_needed(
+                    adjustment, module=module, server_args=server_args
+                )
+        return None
     currently_enabled = {
         manager.enabled for manager in module.layerwise_offload_managers
     }
@@ -734,20 +734,8 @@ def _rollback_layerwise_change(
     )
     if adjustment.previous_layerwise_pinned_layers is None:
         raise RuntimeError("lost previous layerwise host placement")
+    previous_pins = adjustment.previous_layerwise_pinned_layers
     if not restore_pins:
-        return True
-    module.restore_layerwise_pinned_layers(adjustment.previous_layerwise_pinned_layers)
-    return False
-
-
-def _finish_deferred_layerwise_repin(
-    adjustment: AppliedResidencyChange, *, module: object, server_args: ServerArgs
-) -> None:
-    if not isinstance(module, LayerwiseOffloadableModuleMixin):
-        raise RuntimeError("lost layerwise offload capability")
-    if not adjustment.previous_layerwise_configured:
-        _repin_snapshot_if_needed(adjustment, module=module, server_args=server_args)
-        return
-    if adjustment.previous_layerwise_pinned_layers is None:
-        raise RuntimeError("lost previous layerwise host placement")
-    module.restore_layerwise_pinned_layers(adjustment.previous_layerwise_pinned_layers)
+        return lambda: module.restore_layerwise_pinned_layers(previous_pins)
+    module.restore_layerwise_pinned_layers(previous_pins)
+    return None

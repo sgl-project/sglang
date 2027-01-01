@@ -33,6 +33,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     apply as apply_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    strategies as strategies_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     targets as targets_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
@@ -4847,19 +4850,16 @@ class _SizedLayerwiseManager(LayerwiseOffloadManager):
         layer_bytes: int,
         *,
         layers_attr_str: str = "blocks",
-        resident_layers: int = 0,
-        pinned: tuple[int, ...] = (),
         prefetch_size: int = 1,
-        pin_cpu_memory: bool = True,
     ):
         super().__init__(
             model=model,
             layers_attr_str=layers_attr_str,
             num_layers=num_layers,
             enabled=False,
-            pin_cpu_memory=pin_cpu_memory,
+            pin_cpu_memory=True,
             prefetch_size=prefetch_size,
-            resident_layers=resident_layers,
+            resident_layers=0,
             initialize=False,
         )
         self.enabled = True
@@ -4867,10 +4867,7 @@ class _SizedLayerwiseManager(LayerwiseOffloadManager):
         self._weight_metadata = {}
         self._mps_cpu_weights = {}
         self._layer_bytes = {i: layer_bytes for i in range(num_layers)}
-        pinned_set = set(pinned)
-        self._layer_hosting = {
-            i: ("pinned" if i in pinned_set else "pageable") for i in range(num_layers)
-        }
+        self._layer_hosting = {i: "pinned" for i in range(num_layers)}
 
     def layer_weight_bytes(self) -> dict[int, int]:
         return self._layer_bytes
@@ -4889,8 +4886,6 @@ class _SizedLayerwiseModule(LayerwiseOffloadableModuleMixin, nn.Module):
         *,
         configured: bool = False,
         prefetch_size: int = 1,
-        resident_layers: int = 0,
-        pinned: tuple[int, ...] | None = None,
     ):
         nn.Module.__init__(self)
         self.layer_names = [layer_name]
@@ -4906,8 +4901,6 @@ class _SizedLayerwiseModule(LayerwiseOffloadableModuleMixin, nn.Module):
                     num_layers,
                     layer_bytes,
                     layers_attr_str=layer_name,
-                    resident_layers=resident_layers,
-                    pinned=tuple(range(num_layers)) if pinned is None else pinned,
                     prefetch_size=prefetch_size,
                 )
             ]
@@ -4936,11 +4929,9 @@ def _plan_sized_scenario(
     phase_active: dict[str, tuple[str, ...]],
     stage_ms: dict[str, float],
     component_stages: dict[str, tuple[str, ...]],
-    allow_snapshot: bool = True,
-    prefetch_value: float = 1.0,
     used_components: list[str] | None = None,
 ) -> tuple[AutoResidencyPlan, list[ResidencyTarget], dict[str, int]]:
-    _patch_discrete_cuda(monkeypatch, is_cuda=allow_snapshot, shared=False)
+    _patch_discrete_cuda(monkeypatch, is_cuda=True, shared=False)
     layer_size_by_list = {
         id(getattr(mod, mod.layer_names[0])): mod.layer_bytes
         for mod in modules.values()
@@ -4987,7 +4978,7 @@ def _plan_sized_scenario(
         explicit_residency_mode_of=lambda _name: None,
         custom_strategy_names=(),
         num_inference_steps=steps,
-        layerwise_tuning_of=_tuning(prefetch_value),
+        layerwise_tuning_of=_tuning(1.0),
         pin_cpu_memory=True,
         used_components=(list(modules) if used_components is None else used_components),
         layerwise_layer_uses=layer_uses,
@@ -5458,7 +5449,7 @@ class TestLayerwiseComputeOverlapScoring:
         }
 
         def plan_z_image(
-            *, vram_gib: float, stage_ms: dict[str, float] | None = None
+            *, vram_gib: float
         ) -> tuple[AutoResidencyPlan, list[ResidencyTarget], dict[str, int]]:
             return _plan_sized_scenario(
                 monkeypatch,
@@ -5479,17 +5470,12 @@ class TestLayerwiseComputeOverlapScoring:
                     "denoise": ("transformer", "vae"),
                     "decode": ("vae",),
                 },
-                stage_ms=(
-                    {"encode": 700.0, "denoise": 1900.0, "decode": 300.0}
-                    if stage_ms is None
-                    else stage_ms
-                ),
+                stage_ms={"encode": 700.0, "denoise": 1900.0, "decode": 300.0},
                 component_stages={
                     "text_encoder": ("encode",),
                     "transformer": ("denoise",),
                     "vae": ("decode",),
                 },
-                allow_snapshot=True,
             )
 
         # On discrete CUDA with both layerwise and snapshot enabled at 16 GiB:
@@ -5562,7 +5548,6 @@ class TestLayerwiseComputeOverlapScoring:
             phase_active={"denoise": ("transformer", "vae"), "decode": ("vae",)},
             stage_ms={"denoise": 1900.0, "decode": 300.0},
             component_stages={"transformer": ("denoise",), "vae": ("decode",)},
-            allow_snapshot=True,
         )
         assert all(
             c.overlappable_streamed_bytes == 0
@@ -5598,8 +5583,6 @@ class _HostResidentTableEncoder(LayerwiseOffloadableModuleMixin, nn.Module):
                 num_layers,
                 layer_bytes,
                 layers_attr_str="blocks",
-                resident_layers=0,
-                pinned=tuple(range(num_layers)),
                 prefetch_size=1,
             )
         ]
@@ -5799,6 +5782,7 @@ class TestSnapshotOffloadAccountingRegressions:
             current_mode: str = COMPONENT_OFFLOAD,
             pinned_bytes: int = 0,
             mmap_snapshot: bool = False,
+            use_dtypes: set[torch.dtype | None] | None = None,
         ) -> dict[str, int]:
             monkeypatch.setattr(
                 targets_module,
@@ -5806,13 +5790,13 @@ class TestSnapshotOffloadAccountingRegressions:
                 lambda _m: pinned_bytes,
             )
             monkeypatch.setattr(
-                targets_module,
+                strategies_module,
                 "host_copies_would_not_fit",
                 lambda _b: mmap_snapshot,
             )
             if mmap_snapshot:
                 monkeypatch.setattr(
-                    targets_module,
+                    strategies_module,
                     "MappedRegions",
                     lambda: SimpleNamespace(holds=lambda _p: True),
                 )
@@ -5822,6 +5806,9 @@ class TestSnapshotOffloadAccountingRegressions:
                 explicit_residency_mode_of=lambda _name: None,
                 custom_strategy_names=(),
                 num_inference_steps=1,
+                component_use_dtypes=(
+                    {"vae": use_dtypes} if use_dtypes is not None else None
+                ),
             )
             by_mode = {c.target_mode(): c for c in cands}
             return {
@@ -5846,10 +5833,19 @@ class TestSnapshotOffloadAccountingRegressions:
         assert partial[RESIDENT] == 3 * weight_bytes
         assert partial[SNAPSHOT_OFFLOAD] == 2 * weight_bytes
 
-        # 4. Mapped-snapshot path under host pressure avoids D2H writeback: 3x H2D.
-        mapped = mode_h2d_deltas(pinned_bytes=0, mmap_snapshot=True)
+        # 4. Mapped-snapshot path under host pressure avoids D2H writeback (3x
+        # H2D) when use dtype matches the mapped parameter dtype, but falls back
+        # to full 4x H2D+D2H when a single requested use dtype differs.
+        mapped = mode_h2d_deltas(
+            pinned_bytes=0, mmap_snapshot=True, use_dtypes={torch.float32}
+        )
         assert mapped[RESIDENT] == 3 * weight_bytes
         assert mapped[SNAPSHOT_OFFLOAD] == 2 * weight_bytes
+        mapped_dtype_mismatch = mode_h2d_deltas(
+            pinned_bytes=0, mmap_snapshot=True, use_dtypes={torch.bfloat16}
+        )
+        assert mapped_dtype_mismatch[RESIDENT] == 4 * weight_bytes
+        assert mapped_dtype_mismatch[SNAPSHOT_OFFLOAD] == 3 * weight_bytes
 
         # 5. Non-observed COMPONENT_OFFLOAD option (from RESIDENT) keeps cold 4x cost.
         from_resident = mode_h2d_deltas(current_mode=RESIDENT, pinned_bytes=0)
@@ -5863,7 +5859,7 @@ class TestSnapshotOffloadAccountingRegressions:
             targets_module, "pinned_cpu_weight_bytes", lambda _m: dit_bytes
         )
         monkeypatch.setattr(
-            targets_module, "host_copies_would_not_fit", lambda _b: False
+            strategies_module, "host_copies_would_not_fit", lambda _b: False
         )
         dit_cands = collect_residency_targets(
             modules={"transformer": dit},
@@ -5943,8 +5939,8 @@ class TestSnapshotOffloadAccountingRegressions:
         assert args.auto_modes["transformer"] == RESIDENT
         assert args.auto_modes["vae"] == COMPONENT_OFFLOAD
         assert weight_snapshot(resident_mod) is None
-        torch.testing.assert_close(resident_mod.weight, expected_res)
-        torch.testing.assert_close(comp_mod.weight, expected_comp)
+        torch.testing.assert_close(resident_mod.weight.cpu(), expected_res)
+        torch.testing.assert_close(comp_mod.weight.cpu(), expected_comp)
 
         # 2. Joint rollback handoff: B (SNAPSHOT_OFFLOAD -> RESIDENT, device
         # growth > 0) must release device memory first, then A (RESIDENT ->
@@ -6011,7 +6007,14 @@ class TestSnapshotOffloadAccountingRegressions:
         assert args.auto_modes["transformer"] == RESIDENT
         assert args.auto_modes["text_encoder"] == SNAPSHOT_OFFLOAD
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.skipif(
+        not (
+            current_platform.is_cuda()
+            and torch.cuda.is_available()
+            and not current_platform.device_shares_host_memory()
+        ),
+        reason="requires discrete CUDA",
+    )
     def test_real_pinned_snapshot_apply_use_and_rollback_round_trip(self, monkeypatch):
         from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
             ComponentUse,
@@ -6020,9 +6023,6 @@ class TestSnapshotOffloadAccountingRegressions:
         from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
             SnapshotOffloadStrategy,
         )
-
-        if current_platform.device_shares_host_memory():
-            pytest.skip("snapshot offload is discrete CUDA only")
 
         module = nn.Linear(64, 64).to("cuda")
         expected_weight = module.weight.detach().clone().cpu()

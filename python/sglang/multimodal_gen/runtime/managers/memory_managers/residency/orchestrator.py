@@ -12,7 +12,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply impo
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
     current_placement_allocation_limit_shortfall_bytes,
-    current_placement_reserve_shortfall_bytes,
+    current_placement_reserve_deficit_bytes,
     plan_auto_residency,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
@@ -435,7 +435,7 @@ class AutoResidencyController:
                 already_failed=False,
             )
 
-        shortfall_bytes = current_placement_reserve_shortfall_bytes(reports)
+        reserve_deficit_bytes = current_placement_reserve_deficit_bytes(reports)
         allocation_shortfall_bytes = current_placement_allocation_limit_shortfall_bytes(
             reports
         )
@@ -454,7 +454,7 @@ class AutoResidencyController:
         )
         excess_bytes = max(
             allocation_shortfall_bytes,
-            max(0, shortfall_bytes - allowed_shortfall_bytes),
+            max(0, reserve_deficit_bytes - allowed_shortfall_bytes),
         )
         if excess_bytes > 0:
             shortfall_gib = excess_bytes / GIB_BYTES

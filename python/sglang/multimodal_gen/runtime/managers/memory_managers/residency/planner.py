@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
     NoFeasiblePlacementError,
@@ -94,10 +94,11 @@ def vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> 
     return max(int(budget_bytes * reserve_fraction), capped_floor)
 
 
-def _current_placement_reserve_deficit_bytes(
-    reports: Sequence[RankResidencyReport],
+def current_placement_reserve_deficit_bytes(
+    reports: Iterable[RankResidencyReport],
 ) -> int:
     """Return the largest explicit VRAM reserve deficit of the measured placement."""
+    reports = list(reports)
     if not reports:
         return 0
     target_workload_measured = not any(report.warmup_oom for report in reports) and any(
@@ -162,7 +163,7 @@ def current_placement_reserve_shortfall_bytes(
     """
     reports = list(reports)
     return max(
-        _current_placement_reserve_deficit_bytes(reports),
+        current_placement_reserve_deficit_bytes(reports),
         current_placement_allocation_limit_shortfall_bytes(reports),
     )
 
@@ -611,7 +612,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         for report in reports
     }
     reserve = max(reserves_by_rank.values())
-    current_placement_reserve_shortfall = _current_placement_reserve_deficit_bytes(
+    current_placement_reserve_shortfall = current_placement_reserve_deficit_bytes(
         reports
     )
 

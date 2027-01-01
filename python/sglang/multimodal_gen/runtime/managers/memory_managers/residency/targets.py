@@ -6,11 +6,10 @@ from __future__ import annotations
 from itertools import chain, product
 from typing import Callable, Collection, Iterable, Mapping, Sequence
 
+import torch
 import torch.nn as nn
 
-from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
-    host_copies_would_not_fit,
     tensor_storage_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
@@ -37,6 +36,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy imp
     SNAPSHOT_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    component_uses_mapped_snapshot,
     is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
@@ -91,23 +91,26 @@ def _host_resident_table_weight_bytes(module: nn.Module) -> int:
     )
 
 
-def _component_uses_mapped_snapshot(
-    module: nn.Module, *, weight_bytes: int, mixed_dtype: bool = False
+def _observed_component_avoids_writeback(
+    module: nn.Module,
+    *,
+    weight_bytes: int,
+    mixed_dtype: bool,
+    use_dtypes: Collection[torch.dtype | None] | None,
 ) -> bool:
-    """Whether ``ComponentOffloadStrategy`` keeps an mmap snapshot (no D2H)."""
-    if not _supports_snapshot_offload() or mixed_dtype:
-        return False
+    """Whether an observed ``COMPONENT_OFFLOAD`` module skips D2H writeback."""
     if weight_snapshot(module) is not None:
         return True
-    parameters = list(module.parameters())
-    if not parameters or not all(
-        p.device.type == "cpu" and not p.is_pinned() for p in parameters
-    ):
+    if mixed_dtype:
         return False
-    if not host_copies_would_not_fit(weight_bytes):
-        return False
-    regions = MappedRegions()
-    return all(regions.holds(p) for p in parameters)
+    target_dtype: torch.dtype | None = None
+    if use_dtypes:
+        if len(use_dtypes) > 1:
+            return False
+        target_dtype = next(iter(use_dtypes))
+    return component_uses_mapped_snapshot(
+        module, target_dtype=target_dtype, weight_bytes=weight_bytes
+    )
 
 
 def _host_to_device_transfer_work(
@@ -1048,14 +1051,14 @@ def _unconfigured_layerwise_targets(
     module: LayerwiseOffloadableModuleMixin,
     current_mode: str,
     full_weight_bytes: int,
-    current_pinned_bytes: int = 0,
-    coarse_transfer_work: int | None = None,
+    current_pinned_bytes: int,
+    coarse_transfer_work: int,
     num_inference_steps: int,
     prefetch_value: float,
     residency_policy: str,
     pin_cpu_memory: bool,
     allow_host_pin_reallocation: bool,
-    allow_snapshot_offload: bool = False,
+    allow_snapshot_offload: bool,
     tune_residency_policy: bool,
     component_used: bool,
     layer_uses_by_name: Mapping[str, tuple[int, ...]] | None,
@@ -1100,12 +1103,6 @@ def _unconfigured_layerwise_targets(
         layer_uses=layer_uses,
         pageable_cost_multiplier=pageable_cost_multiplier,
     )
-    if coarse_transfer_work is None:
-        coarse_transfer_work = _component_offload_transfer_work(
-            full_weight_bytes,
-            component_used=component_used,
-            pageable_cost_multiplier=pageable_cost_multiplier,
-        )
     maximum_transfer_work = max(layerwise_maximum_transfer_work, coarse_transfer_work)
     coarse_savings = max(0, maximum_transfer_work - coarse_transfer_work)
     current_resident = current_mode == RESIDENT
@@ -1287,6 +1284,7 @@ def collect_residency_targets(
     num_inference_steps: int,
     allow_host_pin_reallocation: bool = True,
     mixed_dtype_components: Iterable[str] = (),
+    component_use_dtypes: Mapping[str, Collection[torch.dtype | None]] | None = None,
     required_resident_components: Iterable[str] = (),
     layerwise_tuning_of: Callable[[str, bool], tuple[float, float, str, str]]
     | None = None,
@@ -1456,10 +1454,15 @@ def collect_residency_targets(
             # for transitions into component-offload from other placements.
             observed_component_avoids_writeback = (
                 current_component
-                and _component_uses_mapped_snapshot(
+                and _observed_component_avoids_writeback(
                     module,
                     weight_bytes=weight_bytes,
                     mixed_dtype=name in mixed_dtype_names,
+                    use_dtypes=(
+                        component_use_dtypes.get(name)
+                        if component_use_dtypes is not None
+                        else None
+                    ),
                 )
             )
             component_transfer_work = _component_offload_transfer_work(
