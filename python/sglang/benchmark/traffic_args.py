@@ -384,7 +384,8 @@ class TrafficArgs(
             metavar="KEY:VALUE",
             help="SLOs for goodput as KEY:VALUE pairs in milliseconds, with KEY in "
             f"{', '.join(GOODPUT_SLO_METRICS)}, e.g. --goodput ttft:500 tpot:50. A request "
-            "counts toward goodput only if it succeeds and meets every given SLO.",
+            "counts toward goodput only if it succeeds and meets every given SLO. "
+            "Embedding backends support only e2el.",
         )
         parser.add_argument(
             "--print-requests",
