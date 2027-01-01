@@ -37,6 +37,7 @@ from collections import deque
 from contextlib import nullcontext
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from http import HTTPStatus
 from typing import (
     Any,
@@ -390,6 +391,7 @@ class ReqState:
     unsent_tokens: int = 0
     abort_sent: bool = False
     abort_exact_only: bool = False
+    log_on_finish: Optional[Callable[[dict], None]] = None
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
     prompt_released: bool = False
     # Held at generate_request's pause gate; an abort_all leaves it to run
@@ -406,6 +408,12 @@ class ReqState:
     # Sender cache generation observed before async multimodal preprocessing, so
     # work that predates /flush_cache cannot repopulate the new SHM generation.
     mm_shm_cache_gen: Optional[int] = None
+
+    def log_unread_output(self, out: dict) -> None:
+        if self.log_on_finish is not None:
+            asyncio.get_running_loop().call_soon(
+                self.log_on_finish, build_beam_search_out(out)
+            )
 
     def release_mm_shm_leases(self) -> None:
         leases = self.mm_shm_leases
@@ -1550,6 +1558,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # undelivered states, but abort dispatched requests for scheduler-side
             # cleanup.
             self._release_req_states_on_failure(request_states)
+            # The response reader normally logs the final output. If it closed,
+            # the output may already be queued or still on its way.
+            if (
+                self.request_logger.log_requests
+                and isinstance(obj, GenerateReqInput)
+                and obj.stream
+                and not obj.no_logs
+            ):
+                for state in request_states.values():
+                    if not state.dispatched or (state.finished and not state.out_list):
+                        continue
+                    state.log_on_finish = partial(
+                        self.request_logger.log_finished_request,
+                        state.obj,
+                        request=request,
+                    )
+                    if state.finished:
+                        state.log_unread_output(state.out_list[-1])
             raise
         finally:
             for state in request_states.values():
@@ -3967,17 +3993,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 out = build_beam_search_out(out)
 
             if finished:
-                # Record response sent time right before we log finished results and metrics.
-                if not state.time_stats.response_sent_to_client_time:
-                    state.time_stats.set_response_sent_to_client_time()
-                    out["meta_info"]["response_sent_to_client_ts"] = (
-                        state.time_stats.get_response_sent_to_client_realtime()
-                    )
-                self.request_logger.log_finished_request(
-                    obj,
-                    out,
-                    request=request,
-                )
+                # A sibling reader may still wake up after the batch stream closed.
+                if state.log_on_finish is None:
+                    if not state.time_stats.response_sent_to_client_time:
+                        state.time_stats.set_response_sent_to_client_time()
+                        out["meta_info"]["response_sent_to_client_ts"] = (
+                            state.time_stats.get_response_sent_to_client_realtime()
+                        )
+                    self.request_logger.log_finished_request(obj, out, request=request)
 
                 if self.request_metrics_exporter_manager.exporter_enabled():
                     asyncio.create_task(
@@ -4961,6 +4984,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if beam_out_dict is not None:
                 out_dict = beam_out_dict
+                # The first beam carries a copy of the metadata returned to the client.
+                meta_info = out_dict["beam_results"][0]["meta_info"]
             elif isinstance(recv_obj, BatchStrOutput):
                 # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
                 is_stream = getattr(state.obj, "stream", False)
@@ -5123,6 +5148,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state.release_mm_shm_leases()
                 state.release_shm_feature_lease()
                 self._notify_dispatch_waiters(rid)
+
+                state.log_unread_output(out_dict)
 
             dumpable = (
                 state.finished and state.obj.log_metrics and not state.prompt_released
@@ -6047,6 +6074,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     meta_info["output_token_sampling_mask_length"] = 0
         meta_info["completion_tokens"] = len(output_ids)
+        if self.enable_metrics:
+            meta_info.update(
+                state.time_stats.convert_to_output_meta_info(
+                    completion_tokens=len(output_ids)
+                )
+            )
         if is_stream and self.incremental_streaming_output:
             output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
         out = {
@@ -6063,6 +6096,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state.release_shm_feature_lease()
         self._notify_dispatch_waiters(recv_obj.rid)
 
+        state.log_unread_output(out)
         state.out_list.append(out)
         state.event.set()
 
