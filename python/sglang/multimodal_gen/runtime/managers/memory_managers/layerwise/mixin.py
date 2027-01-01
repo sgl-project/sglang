@@ -22,6 +22,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager im
     LORA_ADAPTER_PARAM_SUFFIXES,
     PARK_SIGNIFICANCE,
     LayerwiseOffloadManager,
+    LayerwisePrefetchPoint,
     detach_host_resident_tables,
     offload_param_name_aliases,
     release_unused_pinned_memory,
@@ -60,6 +61,12 @@ class LayerwiseOffloadableModuleMixin:
     # Pin those host copies. Default off: page-locked RAM cannot be reclaimed
     # (H3 12GB decode is tight). Models that restore on the request tail opt in.
     pin_parked_non_layer_weights: bool = False
+
+    def layerwise_prefetch_points(
+        self, layer_name: str, server_args: ServerArgs
+    ) -> Sequence[LayerwisePrefetchPoint] | None:
+        """Optionally defer each block's prefetch to a point inside its forward."""
+        return None
 
     def _managed_layer_parameter_names(self) -> set:
         """Managed parameter names, including ``*.base_layer.weight`` aliases."""
@@ -394,6 +401,11 @@ class LayerwiseOffloadableModuleMixin:
             manager = LayerwiseOffloadManager(
                 model=self,
                 layers_attr_str=layer_name,
+                prefetch_points=(
+                    None
+                    if envs.SGLANG_DIFFUSION_DISABLE_DEFERRED_PREFETCH
+                    else self.layerwise_prefetch_points(layer_name, server_args)
+                ),
                 num_layers=num_layers,
                 enabled=True,
                 pin_cpu_memory=server_args.pin_cpu_memory,

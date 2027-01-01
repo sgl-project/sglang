@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache, partial
+from itertools import combinations
 from typing import Any, Literal
 
 import msgspec
@@ -54,6 +55,9 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
     request_allows,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    LayerwisePrefetchPoint,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -1406,6 +1410,7 @@ class _Attention(nn.Module):
     ):
         super().__init__()
         self.layer_idx = layer_idx
+        self.prefetch_point = LayerwisePrefetchPoint()
         self.size, self.rank = size, rank
         self.ring_group = ring_group
         self.ring_size = int(ring_size)
@@ -2566,6 +2571,7 @@ class _Attention(nn.Module):
         has_nonvideo: bool = False,
         nonvideo_span: tuple[int, int] | None = None,
     ):
+        self.prefetch_point.flush()
         if self._asym_kv_capture is not None:
             gqa_ratio = self.num_heads // self.num_kv_heads
             kv0 = (0 if heads is None else heads.start) // gqa_ratio
@@ -2687,6 +2693,7 @@ class _Attention(nn.Module):
     ) -> torch.Tensor:
         """Run exact non-video attention on replicated ``x`` (``[N_nv, C]``)
         using this rank's cached post-RoPE video KV shard ``(k_vid, v_vid)``."""
+        self.prefetch_point.flush()
         x = _pre_norm(self.pre_norm, x, ids)
         tokens = x.size(0)
         qkv = self.linear_qkv(x, ids)
@@ -4677,6 +4684,40 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                         block.mlp.moe_mlp.direct_ep8 = exchange
         self.register_buffer("bands", freq_bands(cfg.rope_bands), persistent=False)
         self.__post_init__()
+
+    def layerwise_prefetch_points(self, layer_name, server_args):
+        if (
+            layer_name != "blocks"
+            or self.size <= 1
+            or not current_platform.is_cuda()
+            or server_args.nnodes != 1
+            or server_args.disagg_mode
+        ):
+            return None
+
+        from sglang.multimodal_gen.runtime.platforms.cuda import (
+            device_id_to_physical_device_id,
+            query_nvlink_connected,
+        )
+        from sglang.multimodal_gen.third_party import pynvml
+
+        # Match the launcher's rank mapping without a collective during setup.
+        ranks = dist.get_process_group_ranks(self.group)
+        base = server_args.base_gpu_id if server_args.stage_role else 0
+        devices = server_args.gpu_ids or range(base, base + server_args.num_gpus)
+        try:
+            if devices[dist.get_rank()] != torch.cuda.current_device():
+                return None
+            physical = [device_id_to_physical_device_id(devices[r]) for r in ranks]
+            if not any(
+                query_nvlink_connected(a, b) is False
+                for a, b in combinations(physical, 2)
+            ):
+                return None
+        except (IndexError, ValueError, RuntimeError, pynvml.NVMLError) as exc:
+            logger.info("Skipping deferred prefetch, GPU topology unavailable: %s", exc)
+            return None
+        return [block.attention.prefetch_point for block in self.blocks]
 
     def post_load_weights(self):
         # to_empty leaves non-persistent tensors uninitialized.

@@ -3550,3 +3550,105 @@ def test_magi2_ipc_first_conversion_restores_live_weight_snapshot(
     ok2, msg2 = _ipc_split_lora(updater, 1, lora_a * 2.0, lora_b)
     assert ok2, msg2
     assert weight_snapshot(model) is None
+
+
+def test_nonvideo_cached_kv_flushes_deferred_prefetch_before_all_gather(monkeypatch):
+    """Cached-KV non-video attention must flush the next block's deferred prefetch."""
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+        LayerwiseOffloadManager,
+    )
+    from sglang.multimodal_gen.test.unit.memory._helpers import _patch_fake_device
+
+    _patch_fake_device(monkeypatch)
+    cfg = _tiny(num_layers=2, mm_layers=(0, 1), moe_layers=())
+    arch = cfg.arch_config
+    ep_g = object()
+    with (
+        patch.object(torch.distributed, "get_world_size", return_value=2),
+        patch.object(torch.distributed, "get_rank", return_value=0),
+    ):
+        model = Magi2BaseDiT(cfg, ep_group=ep_g).eval()
+    gen = torch.Generator().manual_seed(17)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.05)
+
+    tokens = 4
+    streams = torch.randn(
+        tokens, arch.num_stream, arch.hidden_size, generator=gen, dtype=torch.bfloat16
+    )
+    ids = torch.ones(tokens, dtype=torch.long)
+    rope = (
+        torch.ones(tokens, arch.head_dim // 4, dtype=torch.float32),
+        torch.zeros(tokens, arch.head_dim // 4, dtype=torch.float32),
+    )
+    perm = torch.arange(tokens)
+    k_vid = torch.randn(
+        1,
+        6,
+        arch.num_query_groups // 2,
+        arch.head_dim,
+        generator=gen,
+        dtype=torch.bfloat16,
+    )
+    v_vid = torch.randn(
+        1,
+        6,
+        arch.num_query_groups // 2,
+        arch.head_dim,
+        generator=gen,
+        dtype=torch.bfloat16,
+    )
+
+    seen_at_gather: list[tuple[bool, bool]] = []
+    manager: LayerwiseOffloadManager | None = None
+
+    def fake_all_gather(out, src, group=None):
+        if manager is not None:
+            seen_at_gather.append(
+                (
+                    1 in manager._gpu_layers,
+                    model.blocks[1].attention.linear_qkv.weight.numel() > 1,
+                )
+            )
+        out.copy_(torch.cat([src, src], dim=0))
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fake_all_gather)
+
+    with torch.no_grad():
+        reference = model.blocks[0](
+            streams,
+            ids,
+            rope,
+            0,
+            perm,
+            perm,
+            cached_video_kv=(k_vid, v_vid, None),
+        )
+
+    manager = LayerwiseOffloadManager(
+        model=model,
+        layers_attr_str="blocks",
+        num_layers=2,
+        enabled=True,
+        pin_cpu_memory=False,
+        prefetch_size=1,
+        prefetch_points=[block.attention.prefetch_point for block in model.blocks],
+    )
+    try:
+        with torch.no_grad():
+            actual = model.blocks[0](
+                streams,
+                ids,
+                rope,
+                0,
+                perm,
+                perm,
+                cached_video_kv=(k_vid, v_vid, None),
+            )
+        assert seen_at_gather == [(True, True)]
+        assert model.blocks[0].attention.prefetch_point.pending is None
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    finally:
+        manager.release_all()
+        manager.remove_forward_hooks()
