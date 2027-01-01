@@ -41,7 +41,7 @@ This section provides deployment configurations optimized for different hardware
 <Deployment config={config} />
 
 ### 3.2 Configuration Tips
-**Context length vs memory**: Ministral-3 advertises a long context window; if you are memory-constrained, start by lowering --context-length (for example 32768) and increase once things are stable.
+**Context length vs memory**: Ministral-3 advertises a long context window. If you are memory-constrained, start by lowering `--context-length` (for example `32768`) and increase once things are stable.
 
 **Pre-installation steps**: Adding the following steps after launching the docker
 ```shell Command

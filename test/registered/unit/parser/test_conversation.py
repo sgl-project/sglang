@@ -695,10 +695,13 @@ class TestGenerateChatConv(CustomTestCase):
         """Create a real ChatCompletionRequest with given messages."""
         return ChatCompletionRequest(messages=messages, model="test")
 
+    def _chatml(self, messages):
+        request = self._make_request(messages)
+        return generate_chat_conv(request, "chatml")
+
     def test_simple_user_message(self):
         """Test basic user string message."""
-        request = self._make_request([_user("Hello")])
-        conv = generate_chat_conv(request, "chatml")
+        conv = self._chatml([_user("Hello")])
         # user message + blank assistant placeholder
         self.assertEqual(len(conv.messages), 2)
         self.assertIn("Hello", conv.messages[0][1])
@@ -706,19 +709,18 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_system_then_user(self):
         """Test system message followed by user message."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 ChatCompletionMessageGenericParam(role="system", content="Be helpful"),
                 _user("Hi"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(conv.system_message, "Be helpful")
         self.assertIn("Hi", conv.messages[0][1])
 
     def test_system_message_as_list(self):
         """Test system message given as a single-element list of text parts."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 ChatCompletionMessageGenericParam(
                     role="system", content=[_text("System text")]
@@ -726,7 +728,6 @@ class TestGenerateChatConv(CustomTestCase):
                 _user("Hi"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(conv.system_message, "System text")
 
     def test_system_message_invalid_list_raises(self):
@@ -744,14 +745,13 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_multi_turn_conversation(self):
         """Test multi-turn user/assistant conversation."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 _user("What is 2+2?"),
                 ChatCompletionMessageGenericParam(role="assistant", content="4"),
                 _user("And 3+3?"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         # 3 explicit messages + 1 blank assistant placeholder
         self.assertEqual(len(conv.messages), 4)
         self.assertEqual(conv.messages[1][1], "4")
@@ -759,7 +759,7 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_assistant_message_as_list(self):
         """Test assistant message given as a single-element list of text parts."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 _user("Hi"),
                 ChatCompletionMessageGenericParam(
@@ -768,7 +768,6 @@ class TestGenerateChatConv(CustomTestCase):
                 _user("How are you?"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(conv.messages[1][1], "Hello!")
 
     def test_assistant_invalid_list_raises(self):
@@ -786,7 +785,7 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_user_message_with_image(self):
         """Test user message with image content part."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 _user(
                     [
@@ -796,7 +795,6 @@ class TestGenerateChatConv(CustomTestCase):
                 )
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.image_data), 1)
         self.assertEqual(conv.image_data[0].url, "http://example.com/cat.jpg")
         msg = conv.messages[0][1]
@@ -804,7 +802,7 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_user_message_with_video(self):
         """Test user message with video content part."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 _user(
                     [
@@ -819,13 +817,12 @@ class TestGenerateChatConv(CustomTestCase):
                 )
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.video_data), 1)
         self.assertEqual(conv.video_data[0], "http://example.com/vid.mp4")
 
     def test_user_message_with_audio(self):
         """Test user message with audio content part."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 _user(
                     [
@@ -840,7 +837,6 @@ class TestGenerateChatConv(CustomTestCase):
                 )
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.audio_data), 1)
         self.assertEqual(conv.audio_data[0], "http://example.com/audio.wav")
 
@@ -851,7 +847,7 @@ class TestGenerateChatConv(CustomTestCase):
         a request body does, which is where the conversion happens; the parser
         itself only knows about `audio_url`.
         """
-        request = self._make_request(
+        conv = self._chatml(
             [
                 {
                     "role": "user",
@@ -865,7 +861,6 @@ class TestGenerateChatConv(CustomTestCase):
                 }
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.audio_data), 1)
         self.assertEqual(conv.audio_data[0], "data:audio/wav;base64,QUJD")
 
@@ -929,8 +924,7 @@ class TestGenerateChatConv(CustomTestCase):
         """Test that >16 images triggers newline before text content."""
         image_parts = [_image(f"http://example.com/img{i}.jpg") for i in range(17)]
         content = [_text("Describe all")] + image_parts
-        request = self._make_request([_user(content)])
-        conv = generate_chat_conv(request, "chatml")
+        conv = self._chatml([_user(content)])
         self.assertEqual(len(conv.image_data), 17)
         # With >16 images, text content is prefixed with "\n"
         self.assertIn("\nDescribe all", conv.messages[0][1])

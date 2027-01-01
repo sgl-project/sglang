@@ -24,12 +24,13 @@ import msgspec
 import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDSparkRuntime
+from sglang.srt.kernel_plugins.megakernel import model_forward_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
+    active_flag,
     built_megakernel,
     megakernel_agree,
     megakernel_enabled,
 )
-from sglang.srt.kernel_plugins.nvidia.settings import FLAG
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -96,6 +97,9 @@ BINDINGS: dict[str, WorkerMember] = {
     # the stock round's phases, for a runtime that composes its round from both
     "proposer": WorkerMember("_proposer", object),
     "draft_sampler": WorkerMember("_draft_sampler", object),  # set by init_cuda_graphs
+    "greedy_draft": WorkerMember("_greedy_draft", bool),
+    "sharded_accept": WorkerMember("_sharded_accept", bool),
+    "set_draft_sampler_buffers": WorkerMember("set_draft_sampler_buffers", Callable),
     "draft_context": WorkerMember("_draft_context", Callable),
     "observe_acceptance": WorkerMember("_observe_acceptance", Callable),
     "commit_target_mamba_states": WorkerMember(
@@ -111,7 +115,9 @@ class DSparkBinding:
 
     def __init__(self, worker: DSparkWorkerV2, names: frozenset[str]) -> None:
         if unknown := sorted(names - BINDINGS.keys()):
-            raise RuntimeError(f"{FLAG}: the DSPARK binding has no name {unknown}")
+            raise RuntimeError(
+                f"{active_flag()}: the DSPARK binding has no name {unknown}"
+            )
         self._worker = worker
         self._names = names
 
@@ -134,7 +140,7 @@ def bind_dspark_runtime(
     """The runtime the target's build names, bound to ``worker``, or None for SGLang's
     round (flag off, no build, a build naming none, or attention DP, whose ranks hold
     different batches). Collective."""
-    if not megakernel_enabled():
+    if not model_forward_enabled() and not megakernel_enabled():
         return None
     built = built_megakernel(target_model)
     offers = isinstance(built, SupportsDSparkRuntime)
@@ -144,13 +150,13 @@ def bind_dspark_runtime(
     if built is not None and not offers and get_parallel().tp_rank == 0:
         logger.info(
             "%s: the megakernel offers no DSpark runtime; DSpark phases run stock",
-            FLAG,
+            active_flag(),
         )
     if path and attn_dp and get_parallel().tp_rank == 0:
         logger.info(
             "%s: DSpark phases run stock under attention DP, whose ranks hold "
             "different batches",
-            FLAG,
+            active_flag(),
         )
     if not path or attn_dp:
         return None

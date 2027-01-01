@@ -162,7 +162,9 @@ class FP8FlashAttentionSM120Impl(AttentionImpl):
     # --- AttentionImpl --------------------------------------------------------
 
     def ulysses_qkv_format(self, query, key, value, group):
-        from sglang.multimodal_gen.runtime.layers.usp import ulysses_group_agrees
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            group_agrees,
+        )
 
         # The shard checks see what forward() would see after the exchange and
         # agree across ranks; the device may not, so it is voted on once.
@@ -175,8 +177,8 @@ class FP8FlashAttentionSM120Impl(AttentionImpl):
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
-        if not ulysses_group_agrees(
-            "fp8_fa_sm120", _on_sm120(query.device), query.device
+        if not group_agrees(
+            "fp8_fa_sm120", _on_sm120(query.device), group, query.device
         ):
             return None
         return _HeadScaledFp8Format(self.softmax_scale, group)

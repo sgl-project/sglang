@@ -396,5 +396,48 @@ def test_selection_is_deterministic():
     assert torch.equal(first["counts"], second["counts"])
 
 
+def test_sparse_attention_fp8_kv_with_scales_matches_reference():
+    positions = [5, 100, 300]
+    inputs = _selection_inputs(positions)
+    workspace = _select(inputs)
+    rows, heads, head_dim = len(positions), 16, 192
+    num_tokens = int(inputs["mapping"].max()) + 1
+    q = torch.randn(rows, heads, head_dim, device="cuda").bfloat16()
+    k_cache = torch.randn(num_tokens, 1, head_dim, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    v_cache = torch.randn(num_tokens, 1, head_dim, device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    k_scale, v_scale = 0.35, 0.65
+    scale = head_dim**-0.5
+    out = step5_dsa_sparse_attention(
+        q,
+        k_cache,
+        v_cache,
+        packed=workspace["packed"],
+        counts=workspace["counts"],
+        lengths=workspace["lengths"],
+        out=torch.empty_like(q),
+        scale=scale,
+        region_size=REGION,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    )
+    k_ref = k_cache.bfloat16() * k_scale
+    v_ref = v_cache.bfloat16() * v_scale
+    for row in range(rows):
+        expected = _expected_blocks(inputs, row)
+        position = int(inputs["positions"][row])
+        logical = torch.tensor(expected, device="cuda")[:, None] * REGION
+        logical = (logical + torch.arange(REGION, device="cuda")).flatten()
+        logical = logical[logical <= position]
+        slots = inputs["mapping"][row + 1, logical].long()
+        expected_out = ref.sparse_attention(
+            q[row], k_ref, v_ref, token_slots=slots, scale=scale
+        )
+        torch.testing.assert_close(out[row], expected_out, atol=2e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -35,14 +35,18 @@ pub mod test_support {
     pub use crate::api_server::http::pre_generate::test_support::*;
     pub use crate::utils::runtime::test_support::*;
 }
+pub use api_server::http::connections::{AcceptedOn, ListenerKind};
 pub use api_server::http::multimodal_processing::{
     MultimodalProcessing, ProcessedMultimodal, ProcessingError,
+};
+pub use api_server::http::tls::{
+    ClientIdentityExtractor, UriSanIdentities, client_config as tls_client_config,
 };
 pub use message::buffers::ExternalBuffer;
 pub use message::config::{
     AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
-    MmResample, MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs,
-    ServerArgs,
+    MmResample, MmSpec, MmVideoSpec, ModelConfig, PlaintextListenerRoutes, RequestLogConfig,
+    RuntimeLoggingConfig, RustServerServerArgs, ServerArgs, TlsClientAuth, TlsConfig,
 };
 pub use message::finish_reason::AbortReason;
 pub use message::multimodal::{MediaHints, MmItem};
@@ -64,7 +68,7 @@ pub use multi_modality::worker::{
 };
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
-pub use tokenizer_manager::channel::PushedCounters;
+pub use tokenizer_manager::channel::{PushedCounters, SchedulerWaker};
 
 use std::sync::Arc;
 
@@ -73,7 +77,9 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::message::config::RuntimeConfig;
-use crate::utils::startup::{advertise_listener_ports, grpc_listen_addr, listen_addr, value_error};
+use crate::utils::startup::{
+    advertise_listener_ports, grpc_listen_addr, listen_addr, tls_listen_addr, value_error,
+};
 use crate::utils::{logging, runtime, shm::ShmSegment};
 
 /// Data past which `push_decode_result_batch` builds its frame without the GIL.
@@ -153,6 +159,46 @@ impl ShmBuffer {
     }
 }
 
+/// The requests of one request dump, which [`Server::wait_request_dump`] hands
+/// over for Python to name the file and add the launch state.
+#[pyclass(frozen)]
+pub struct RequestDump {
+    /// Taken by `write`.
+    dump: std::sync::Mutex<Option<api_server::core::RequestDump>>,
+    /// The `dump_requests_folder` it was collected for.
+    #[pyo3(get)]
+    folder: String,
+    #[pyo3(get)]
+    num_requests: usize,
+}
+
+impl RequestDump {
+    fn new(dump: api_server::core::RequestDump) -> Self {
+        Self {
+            folder: dump.folder().to_owned(),
+            num_requests: dump.len(),
+            dump: std::sync::Mutex::new(Some(dump)),
+        }
+    }
+}
+
+#[pymethods]
+impl RequestDump {
+    /// Write the dump to `path`, without the GIL: `launch_state`, a protocol 3
+    /// pickle of a dict, with the dict's `requests` added. Once only.
+    fn write(
+        &self,
+        py: Python<'_>,
+        path: std::path::PathBuf,
+        launch_state: PyBackedBytes,
+    ) -> PyResult<()> {
+        let dump = self.dump.lock().unwrap().take();
+        let dump =
+            dump.ok_or_else(|| value_error("request dump", "already written".to_string()))?;
+        Ok(py.detach(|| dump.write(&path, &launch_state))?)
+    }
+}
+
 /// Hand one buffer across: the inline vector becomes a numpy array owning it,
 /// viewed with the buffer's shape; the shm segment becomes its name; an
 /// external buffer becomes the object its processor builds.
@@ -221,9 +267,9 @@ pub struct GenerateExt(pub Vec<u8>);
 
 /// `process(input_ids, images, videos, audios) -> (input_ids, payload)`, called
 /// with the GIL on each MM worker: the Python processor's expanded ids and its
-/// pickled `MultimodalProcessorOutput`. A `ValueError` is the client's (400).
-/// The payload rides the ring as the zero-padded i64 feature of one opaque item
-/// (`pickle.loads` ignores the padding), so it lives exactly as long as its request.
+/// MessagePack metadata and aligned tensor buffers. A `ValueError` is the client's (400).
+/// The ring stores the payload as the zero-padded i64 feature of one opaque item.
+/// The header gives the byte lengths, excluding padding.
 struct PythonMmProcessor {
     process: Py<PyAny>,
 }
@@ -323,6 +369,7 @@ impl Server {
             Vec::new(),
             std::collections::HashMap::new(),
             false,
+            None,
         )
     }
 
@@ -403,6 +450,12 @@ impl Server {
         self.push_frame(py, crate::message::response::frame_health_ack())
     }
 
+    /// Notify active gRPC streams that prefill first scheduled `rids`.
+    /// Blocks for backpressure; `False` only on shutdown.
+    pub fn push_prefill_started(&self, py: Python<'_>, rids: Vec<String>) -> bool {
+        self.push_frame(py, crate::message::response::frame_prefill_started(&rids))
+    }
+
     /// Spawn the MM worker pool for the pipeline in `spec` (built from the
     /// resolved processor config; see `RustMmProcessor.resolve_spec` and
     /// `RustServer._build_mm_spec`). Image-only requests are processed entirely
@@ -439,6 +492,14 @@ impl Server {
     pub fn crash_dump_snapshot<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         let snapshot = py.detach(|| self.rt.crash_dump_snapshot())?;
         Some(PyBytes::new(py, &snapshot))
+    }
+
+    /// Block, without the GIL, until `dump_requests_threshold` requests
+    /// finished for a `dump_requests_folder` (`/configure_logging`), and
+    /// return them to be written; `None` once the server has shut down.
+    pub fn wait_request_dump(&self, py: Python<'_>) -> Option<RequestDump> {
+        py.detach(|| self.rt.wait_request_dump())
+            .map(RequestDump::new)
     }
 
     /// Write out the request-log lines still buffered (a crash dump does,
@@ -541,7 +602,9 @@ impl Server {
     /// writes to Python's `AUTH_LEVELS` at install does on the Python server.
     /// `keep_received_body` has native `/generate` keep the bodies the MM
     /// processor asks for (see [`MmProcessor::keeps_received_body`]); off, it
-    /// costs nothing.
+    /// costs nothing. `client_identity_extractor` reads the identities of the
+    /// `--ssl-port` listener's clients (see [`ClientIdentityExtractor`]);
+    /// `None` reads their URI SANs ([`UriSanIdentities`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_extensions(
         mut server_args: ServerArgs,
@@ -558,6 +621,7 @@ impl Server {
         server_info_state_keys: Vec<String>,
         auth_levels: std::collections::HashMap<String, AuthLevel>,
         keep_received_body: bool,
+        client_identity_extractor: Option<Arc<dyn ClientIdentityExtractor>>,
     ) -> PyResult<Self> {
         server_args.api_keys.declared_levels = auth_levels;
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
@@ -571,11 +635,14 @@ impl Server {
             .map_err(|e| value_error("bad listen address", e))?;
         let grpc_addr = grpc_listen_addr(&server_args, port_offset)
             .map_err(|e| value_error("bad gRPC listen address", e))?;
+        let tls_addr = tls_listen_addr(&server_args, port_offset)
+            .map_err(|e| value_error("bad TLS listen address", e))?;
         let server_args = advertise_listener_ports(server_args, http_addr, grpc_addr);
 
         let cfg = RuntimeConfig {
             rust_server_args: RustServerServerArgs {
                 http_addr,
+                tls_addr,
                 grpc_addr,
                 http_api_worker_num: server_args.http_api_worker_num(),
                 to_scheduler_cap,
@@ -595,6 +662,7 @@ impl Server {
             abort_hook,
             server_info_state_keys,
             keep_received_body,
+            client_identity_extractor,
         };
         let rt =
             runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
@@ -606,6 +674,13 @@ impl Server {
     /// preprocessing or tokenization), which `/v1/loads` reports.
     pub fn pushed_counters(&self) -> Arc<PushedCounters> {
         self.rt.pushed.clone()
+    }
+
+    /// Ends the scheduler's parked wait for requests (`wait_request`), for an
+    /// embedding package that queues its own work for the scheduler outside
+    /// the request ring.
+    pub fn scheduler_waker(&self) -> SchedulerWaker {
+        self.rt.to_scheduler_rx.waker()
     }
 
     /// Start the shared worker pool with a processor supplied by an external
@@ -645,7 +720,12 @@ pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ModelConfig>()?;
     m.add_class::<MetricsConfig>()?;
     m.add_class::<Http2Config>()?;
+    m.add_class::<TlsConfig>()?;
+    m.add_class::<TlsClientAuth>()?;
+    m.add_class::<PlaintextListenerRoutes>()?;
     m.add_class::<RequestLogConfig>()?;
+    m.add_class::<RuntimeLoggingConfig>()?;
+    m.add_class::<RequestDump>()?;
     m.add_class::<ServerArgs>()?;
     m.add_class::<MmFamily>()?;
     m.add_class::<MmResample>()?;

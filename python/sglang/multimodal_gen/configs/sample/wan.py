@@ -7,7 +7,10 @@ from typing import Any
 
 import numpy as np
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -348,6 +351,19 @@ class Wan2_2_S2V_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         ]
     )
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return frozenset({"audio_path", "pose_video_path"})
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        return {
+            **super().request_media_fields(),
+            "image_path": MediaFieldSpec(localize=True),
+            "audio_path": MediaFieldSpec(localize=True),
+            "pose_video_path": MediaFieldSpec(localize=True),
+        }
+
     def __post_init__(self) -> None:
         # The S2V DiT is not a CachableDiT, so the denoising stage would accept both
         # flags and never consult them.
@@ -455,7 +471,7 @@ class Wan_Animate_2_14B_SamplingParam(Wan2_2_Base_SamplingParams):
         fps = int(req.fps)
 
         # Don't write next to a supplied reference: it can be read-only.
-        from sglang.multimodal_gen.runtime.server_warmup import _warmup_uploads_dir
+        from sglang.multimodal_gen.runtime.warmup.server import _warmup_uploads_dir
 
         video_path = os.path.join(
             _warmup_uploads_dir(server_args),

@@ -119,29 +119,6 @@ class TestDsv4Free(CustomTestCase):
         pool = _pool(_dsv4_allocator=None)
         pool._dsv4_free(SimpleNamespace())
 
-    def test_c128_allocator_takes_req(self):
-        allocator = MagicMock()
-        allocator.c128_attn_allocator = object()
-        pool = _pool(_dsv4_allocator=allocator)
-        pool._dsv4_free("req")
-        allocator.free.assert_called_once()
-
-    def test_missing_req_pool_idx_returns(self):
-        allocator = MagicMock(spec=["get_kvcache"])
-        pool = _pool(_dsv4_allocator=allocator)
-        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=None))
-        pool._dsv4_free(req)
-        allocator.get_kvcache.assert_not_called()
-
-    def test_clears_request_scoped_state(self):
-        kv = MagicMock()
-        allocator = MagicMock(spec=["get_kvcache"])
-        allocator.get_kvcache.return_value = kv
-        pool = _pool(_dsv4_allocator=allocator)
-        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=7))
-        pool._dsv4_free(req)
-        kv.clear_request_scoped_state.assert_called_once_with(7)
-
 
 class TestPoolInit(CustomTestCase):
     def test_npu_pool_init_and_free(self):

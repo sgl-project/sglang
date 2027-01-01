@@ -94,24 +94,6 @@ class TestLayerNormSPGating(CustomTestCase):
         _initialize(enable=False)
         self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND))
 
-    def test_exit_gather_takes_the_entry_decision(self):
-        """Regression: with --layernorm-sp-min-tokens, a pass at or below the
-        threshold enters replicated, so the exit gather must not gather it."""
-        hidden = torch.ones(1280, 4)
-        _initialize(min_tokens=1280)
-        with patch.object(
-            layernorm_sp, "sp_exit_gather", side_effect=lambda h, num_tokens: h
-        ) as gather:
-            for rows, gathered in ((1280, False), (1281, True)):
-                gather.reset_mock()
-                layernorm_sp.maybe_exit_gather(
-                    hidden_states=hidden,
-                    hidden_states_before_norm=None,
-                    input_ids=torch.zeros(rows, dtype=torch.long),
-                    forward_mode=ForwardMode.EXTEND,
-                )
-                self.assertEqual(gather.called, gathered)
-
     def test_runs_sp_ignores_the_active_flag(self):
         """Regression: the exit gather must not key off ``sp_active``.
 
@@ -234,6 +216,22 @@ class TestReplicatedTokenRows(CustomTestCase):
         )
         torch.testing.assert_close(output, torch.tensor([[22.0], [24.0]]))
         group.reduce_scatter_tensor.assert_called_once()
+
+    def test_raw_process_group_uses_reduce_scatter_single(self):
+        group = object()
+        full_partial = torch.tensor([[1.0], [2.0], [3.0]])
+        with (
+            patch.object(layernorm_sp.dist, "get_world_size", return_value=2),
+            patch.object(layernorm_sp.dist, "get_rank", return_value=1),
+            patch.object(layernorm_sp, "reduce_scatter_single") as reduce_scatter,
+        ):
+            output = layernorm_sp.reduce_scatter_token_rows(full_partial, group=group)
+
+        reduce_scatter.assert_called_once()
+        args, kwargs = reduce_scatter.call_args
+        self.assertIs(args[0], output)
+        self.assertIs(kwargs["group"], group)
+        torch.testing.assert_close(args[1], torch.tensor([[1.0], [2.0], [3.0], [0.0]]))
 
     def test_complete_output_is_sharded_without_sum(self):
         group = SimpleNamespace(

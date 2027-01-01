@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_sm90_supported
 from sglang.srt.utils.device import is_sail
 
@@ -91,6 +92,29 @@ def _pick_inner_iter(
             if ni % larger == 0 and blocks >= 0.8 * slots * -(-blocks // slots):
                 return larger
     return it
+
+
+# Batch-invariant mode sums a row's selected key blocks in at most this many groups,
+# fixed by the block count; measured on MI350X, 4 runs prefill about as fast as the
+# default pick, while one block per group held 16x its transient partials.
+_BATCH_INVARIANT_MAX_GROUPS = 4
+
+
+def _batch_invariant_inner_iter(ni: int) -> int:
+    """The smallest divisor of ni that leaves at most _BATCH_INVARIANT_MAX_GROUPS
+    groups (ni is 33 for GLM-5.3-Flash's 2,048 + tail index columns, so not a power of 2)."""
+    lowest = -(-ni // _BATCH_INVARIANT_MAX_GROUPS)
+    return next(d for d in range(lowest, ni + 1) if ni % d == 0)
+
+
+def _sparse_fwd_inner_iter(
+    seq: int, ni: int, cu: int, block_per_cu: int, **pick_kwargs
+) -> int:
+    # A row's selected key blocks are summed in groups of inner_iter, so in
+    # batch-invariant mode the grouping must not follow the batch's token count.
+    if is_batch_invariant_mode_enabled():
+        return _batch_invariant_inner_iter(ni)
+    return _pick_inner_iter(seq, ni, cu, block_per_cu, **pick_kwargs)
 
 
 @tilelang.jit(
@@ -228,17 +252,27 @@ def sparse_attention_fwd_kernel_v1(
                     mask[bi_i] = Indices[b_i, s_i, g_i, i_i * BI + bi_i] >= 0
 
                 for bi_i, d_i in T.Parallel(BI, D):
-                    KV_shared[bi_i, d_i] = KV[
-                        b_i, Indices[b_i, s_i, g_i, i_i * BI + bi_i], g_i, d_i
-                    ]
+                    idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
+                    # Graph-padded columns have index -1.  Mask before QK/PV
+                    # GEMMs because score masking cannot contain 0 * NaN.
+                    KV_shared[bi_i, d_i] = T.if_then_else(
+                        idx >= 0,
+                        KV[b_i, T.if_then_else(idx >= 0, idx, 0), g_i, d_i],
+                        T.cast(0, dtype),
+                    )
                 if has_tail:
                     for bi_i, d_i in T.Parallel(BI, D_tail):
-                        K_tail_shared[bi_i, d_i] = KV[
-                            b_i,
-                            Indices[b_i, s_i, g_i, i_i * BI + bi_i],
-                            g_i,
-                            D + d_i,
-                        ]
+                        idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
+                        K_tail_shared[bi_i, d_i] = T.if_then_else(
+                            idx >= 0,
+                            KV[
+                                b_i,
+                                T.if_then_else(idx >= 0, idx, 0),
+                                g_i,
+                                D + d_i,
+                            ],
+                            T.cast(0, dtype),
+                        )
 
                 for h_i, bi_i in T.Parallel(H_per_block, BI):
                     acc_s[h_i, bi_i] = T.if_then_else(
@@ -296,7 +330,9 @@ def sparse_attention_fwd_kernel_v1(
                 T.copy(acc_s, S_shared)
                 T.gemm(S_shared, KV_shared, acc_o, policy=T.GemmWarpPolicy.FullCol)
 
-            # Rescale
+            # A fully padded query has a zero accumulator and no softmax mass.
+            for h_i in T.Parallel(H_per_block):
+                sumexp[h_i] = T.if_then_else(sumexp[h_i] == 0.0, 1.0, sumexp[h_i])
             for h_i, d_i in T.Parallel(H_per_block, D):
                 acc_o[h_i, d_i] /= sumexp[h_i]
             for h_i in T.Parallel(H_per_block):
@@ -550,8 +586,9 @@ def sparse_attention_fwd_kernel_v2(
                     T.barrier_arrive(bar_sScale_and_sS_ready)
                     T.barrier_arrive(bar_k_1_free[0])
 
-                # Rescale
+                # Both halves must use the same safe divisor for padded queries.
                 for h_i in T.Parallel(H_per_block):
+                    sumexp[h_i] = T.if_then_else(sumexp[h_i] == 0.0, 1.0, sumexp[h_i])
                     sum_exp_shared[h_i] = sumexp[h_i]
                 T.barrier_arrive(bar_final)
                 for h_i, d_i in T.Parallel(H_per_block, D // 2):
@@ -597,7 +634,6 @@ def sparse_attention_fwd_kernel_v2(
             elif tx >= 256:
                 # producer
                 T.set_max_nreg(80, 0)
-                indices_local[0] = 0
                 for i_i in T.serial(T.ceildiv(NI, 2)):
                     # Buffer 0
                     T.barrier_wait(bar_k_0_free[0], ((i_i & 1) ^ 1))
@@ -609,8 +645,11 @@ def sparse_attention_fwd_kernel_v2(
                             b_i, s_i, g_i, (i_i * 2) * BI + r * 16 + (tx - 256) // 8
                         ]
                         is_kv_valid_0[r * 16 + (tx - 256) // 8] = indices_tmp[0] >= 0
-                        if is_kv_valid_0[r * 16 + (tx - 256) // 8]:
-                            indices_local[0] = indices_tmp[0]
+                        indices_local[0] = T.if_then_else(
+                            is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                            indices_tmp[0],
+                            0,
+                        )
 
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for u in T.serial(4):
@@ -618,31 +657,43 @@ def sparse_attention_fwd_kernel_v2(
                                     KV_shared_0_l[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                                     KV_shared_0_r[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for v in T.vectorized(8):
                                 K_tail_shared_0[
                                     r * 16 + (tx - 256) // 8, (tx - 256) % 8 * 8 + v
-                                ] = KV[
-                                    b_i,
-                                    indices_local[0],
-                                    g_i,
-                                    D + (tx - 256) % 8 * 8 + v,
-                                ]
+                                ] = T.if_then_else(
+                                    is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                                    KV[
+                                        b_i,
+                                        indices_local[0],
+                                        g_i,
+                                        D + (tx - 256) % 8 * 8 + v,
+                                    ],
+                                    T.cast(0, dtype),
+                                )
 
                     T.cp_async_barrier_noinc(bar_k_0_ready[0])
 
@@ -656,8 +707,11 @@ def sparse_attention_fwd_kernel_v2(
                             b_i, s_i, g_i, (i_i * 2 + 1) * BI + r * 16 + (tx - 256) // 8
                         ]
                         is_kv_valid_1[r * 16 + (tx - 256) // 8] = indices_tmp[0] >= 0
-                        if is_kv_valid_1[r * 16 + (tx - 256) // 8]:
-                            indices_local[0] = indices_tmp[0]
+                        indices_local[0] = T.if_then_else(
+                            is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                            indices_tmp[0],
+                            0,
+                        )
 
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for u in T.serial(4):
@@ -665,31 +719,43 @@ def sparse_attention_fwd_kernel_v2(
                                     KV_shared_1_l[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                                     KV_shared_1_r[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for v in T.vectorized(8):
                                 K_tail_shared_1[
                                     r * 16 + (tx - 256) // 8, (tx - 256) % 8 * 8 + v
-                                ] = KV[
-                                    b_i,
-                                    indices_local[0],
-                                    g_i,
-                                    D + (tx - 256) % 8 * 8 + v,
-                                ]
+                                ] = T.if_then_else(
+                                    is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                                    KV[
+                                        b_i,
+                                        indices_local[0],
+                                        g_i,
+                                        D + (tx - 256) % 8 * 8 + v,
+                                    ],
+                                    T.cast(0, dtype),
+                                )
 
                     T.cp_async_barrier_noinc(bar_k_1_ready[0])
 
@@ -812,17 +878,24 @@ def sparse_mla_fwd_decode_partial(
 
                 for bi_i in T.Parallel(BI):
                     mask[bi_i] = Indices[b_i, s_i, g_i, topk_block_i * BI + bi_i] >= 0
+                # Masked slots load zeros. CUDA-graph padding rows write row 0,
+                # and a non-finite value there turns -inf + q·k and 0 * v into
+                # NaN for every later request.
                 for bi_i, d_i in T.Parallel(BI, D):
                     idx = Indices[b_i, s_i, g_i, topk_block_i * BI + bi_i]
-                    KV_shared[bi_i, d_i] = KV[
-                        b_i, T.if_then_else(idx >= 0, idx, 0), g_i, d_i
-                    ]
+                    KV_shared[bi_i, d_i] = T.if_then_else(
+                        idx >= 0,
+                        KV[b_i, T.if_then_else(idx >= 0, idx, 0), g_i, d_i],
+                        T.cast(0, dtype),
+                    )
                 if has_tail:
                     for bi_i, d_i in T.Parallel(BI, D_tail):
                         idx = Indices[b_i, s_i, g_i, topk_block_i * BI + bi_i]
-                        K_tail_shared[bi_i, d_i] = KV[
-                            b_i, T.if_then_else(idx >= 0, idx, 0), g_i, D + d_i
-                        ]
+                        K_tail_shared[bi_i, d_i] = T.if_then_else(
+                            idx >= 0,
+                            KV[b_i, T.if_then_else(idx >= 0, idx, 0), g_i, D + d_i],
+                            T.cast(0, dtype),
+                        )
 
                 for h_i, bi_i in T.Parallel(H_per_block, BI):
                     acc_s[h_i, bi_i] = T.if_then_else(
@@ -1090,6 +1163,7 @@ def sparse_mla_fwd_decode_partial_fp8(
             T.fill(sumexp, 0)
             T.fill(m_i, -(2**30))
 
+            fp8_zero = T.cast(0, fp8_dtype)
             if has_tail:
                 T.copy(q_fp8[b_i, s_i, H0:H1, d_v:], q_tail_buf)
             T.copy(q_fp8[b_i, s_i, H0:H1, 0:group_size], q_tile0)
@@ -1109,24 +1183,36 @@ def sparse_mla_fwd_decode_partial_fp8(
 
                 for bi_i in T.Parallel(BI):
                     idx = indices[b_i, s_i, g_i, topk_block_i * BI + bi_i]
-                    valid = idx >= 0
-                    page_idx_shared[bi_i] = T.if_then_else(valid, idx, 0)
-                    mask[bi_i] = valid
+                    page_idx_shared[bi_i] = idx
+                    mask[bi_i] = idx >= 0
 
                 for bi_i, j in T.Parallel(BI, group_size):
                     page = page_idx_shared[bi_i]
-                    kv_tile0[bi_i, j] = kv_fp8[b_i, page, g_i, j]
-                    kv_tile1[bi_i, j] = kv_fp8[b_i, page, g_i, group_size + j]
+                    # A masked score cannot discard NaN from either QK or PV.
+                    valid = page >= 0
+                    row = T.if_then_else(valid, page, 0)
+                    kv_tile0[bi_i, j] = T.if_then_else(
+                        valid, kv_fp8[b_i, row, g_i, j], fp8_zero
+                    )
+                    kv_tile1[bi_i, j] = T.if_then_else(
+                        valid, kv_fp8[b_i, row, g_i, group_size + j], fp8_zero
+                    )
                     if num_main_tiles == 4:
-                        kv_tile2[bi_i, j] = kv_fp8[b_i, page, g_i, 2 * group_size + j]
-                        kv_tile3[bi_i, j] = kv_fp8[b_i, page, g_i, 3 * group_size + j]
+                        kv_tile2[bi_i, j] = T.if_then_else(
+                            valid, kv_fp8[b_i, row, g_i, 2 * group_size + j], fp8_zero
+                        )
+                        kv_tile3[bi_i, j] = T.if_then_else(
+                            valid, kv_fp8[b_i, row, g_i, 3 * group_size + j], fp8_zero
+                        )
 
                 if has_tail:
                     for bi_i, j in T.Parallel(BI, d_tail):
                         page = page_idx_shared[bi_i]
-                        k_tail_shared[bi_i, j] = kv_fp8[
-                            b_i, page, g_i, rope_offset_fp8 + j
-                        ]
+                        valid = page >= 0
+                        row = T.if_then_else(valid, page, 0)
+                        k_tail_shared[bi_i, j] = T.if_then_else(
+                            valid, kv_fp8[b_i, row, g_i, rope_offset_fp8 + j], fp8_zero
+                        )
 
                 for h_i, bi_i in T.Parallel(h_per_block, BI):
                     acc_s[h_i, bi_i] = T.if_then_else(
@@ -1288,7 +1374,7 @@ def tilelang_sparse_fwd(
                 block_I, threads, block_per_cu, cu = 64, 256, 1, 304
             ni = topk // block_I
             # Any divisor is measured on CUDA only; ROCm keeps trying ni, ni // 2, ...
-            inner_iter = _pick_inner_iter(
+            inner_iter = _sparse_fwd_inner_iter(
                 q.shape[0],
                 ni,
                 cu,
@@ -1319,7 +1405,7 @@ def tilelang_sparse_fwd(
                 else:
                     block_I, threads, block_per_cu, cu = 32, 128, 1, 304
                 ni = topk // block_I
-                inner_iter = _pick_inner_iter(q.shape[0], ni, cu, block_per_cu)
+                inner_iter = _sparse_fwd_inner_iter(q.shape[0], ni, cu, block_per_cu)
             kernel_partial = sparse_mla_fwd_decode_partial(
                 num_heads,
                 d_v,
@@ -1361,6 +1447,22 @@ def tilelang_sparse_fwd(
                 sm_scale=sm_scale,
                 block_I=32,
                 head_tile=16,
+            )
+        elif (
+            current_arch().is_sm(10)
+            and d_v == 512
+            and tail_dim == 64
+            and num_heads > 32
+        ):
+            # SM10x has no wgmma, so a 64-head tile with 64-row KV tiles needs 231680
+            # bytes of shared memory, above the 231424 it can use; 32-row tiles fit.
+            kernel = sparse_attention_fwd_kernel_v2(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                block_I=32,
             )
         elif (
             _is_sm90

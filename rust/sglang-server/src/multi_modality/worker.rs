@@ -25,7 +25,7 @@ use crate::message::request::{MmData, Request, RequestKind};
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::to_scheduler::{Limits, input_length_error};
 use crate::tokenizer_manager::wiring::TmEvent;
-use crate::utils::error::{Error, QueueStage};
+use crate::utils::error::Error;
 use crate::utils::fsm::Event;
 use crate::utils::runtime::Runnable;
 use crate::utils::threads::ThreadPanics;
@@ -598,6 +598,7 @@ fn tensor_data(data: TensorData) -> BufferData {
         TensorData::F32(v) => BufferData::F32(v),
         TensorData::I64(v) => BufferData::I64(v),
         TensorData::Bf16(v) => BufferData::U16(v),
+        TensorData::U8(v) => BufferData::U8(v),
     }
 }
 
@@ -1097,7 +1098,7 @@ impl MmWorker {
             Err(error) => return self.hand_on(req, Err(error)),
         };
         let Ok(permit) = permits.clone().try_acquire_owned() else {
-            return self.hand_on(req, Err(Error::QueueFull(QueueStage::Mm)));
+            return self.hand_on(req, Err(Error::MmOffloadFull));
         };
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         mm.cancellation.on_cancel(move || {
@@ -1323,7 +1324,7 @@ mod tests {
     use sglang_processor::dynamo_multimodal::processor as dynamo;
 
     use super::*;
-    use crate::message::buffers::find;
+    use crate::message::buffers::{DType, find};
     use crate::message::config::HiddenStatesMode;
     use crate::utils::shm::{shm_path, unique_name};
 
@@ -1818,6 +1819,36 @@ mod tests {
         }
         drop(buffers);
         assert!(names.iter().all(|n| !shm_path(n).exists()), "drop unlinks");
+    }
+
+    /// A u8 feature (resized pixels a model normalizes itself) keeps its
+    /// element type on both transports: inline as a u8 buffer, and in shm as
+    /// exactly its bytes, viewed as uint8.
+    #[test]
+    fn u8_features_travel_as_u8() {
+        let pixels: Vec<u8> = (0..12).map(|v| v * 20).collect();
+        let feature = || Tensor {
+            shape: vec![3, 2, 2],
+            data: TensorData::U8(pixels.clone()),
+        };
+        let inline = place_features(vec![feature()], false, |_| unreachable!());
+        assert_eq!(inline[0].shape, [3, 2, 2]);
+        assert!(matches!(
+            &inline[0].store,
+            BufferStore::Inline(BufferData::U8(v)) if *v == pixels
+        ));
+
+        let name = unique_name("test");
+        let namer = name.clone();
+        let shm = place_features(vec![feature()], true, move |_| namer.clone());
+        assert!(matches!(
+            shm[0].store,
+            BufferStore::Shm {
+                dtype: DType::U8,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(shm_path(&name)).unwrap(), pixels);
     }
 
     /// An empty tensor has no segment to make: it stays inline while its
@@ -2896,10 +2927,7 @@ mod tests {
         let full = returned(&tm_rx);
         assert_eq!(full.rid.as_str(), "ok");
         assert!(
-            matches!(
-                full.state,
-                RequestState::Failed(Error::QueueFull(QueueStage::Mm))
-            ),
+            matches!(full.state, RequestState::Failed(Error::MmOffloadFull)),
             "{:?}",
             full.state
         );

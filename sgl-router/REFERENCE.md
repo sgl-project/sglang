@@ -228,7 +228,12 @@ client sent. The router picks the first of these that applies:
 
 1. A hash of the sticky routing key or session id, so a conversation keeps
    its rank and router replicas agree.
-2. The rank with the deepest cached prefix in the local KV tree.
+2. The rank with the deepest cached prefix in the local KV tree. Under
+   `--policy cache_aware`, a rank's prefix counts only when it passes the
+   same hit thresholds worker selection uses
+   (`--cache-affinity-min-matched-tokens`, default 1024, and
+   `--cache-affinity-min-match-ratio`), so a short shared system or tool
+   preamble does not pin every new session onto the one rank that holds it.
 3. The rank with the fewest requests this router has in flight on it; with
    `--dp-rank-policy round_robin`, the worker's ranks in turn; or with
    `--dp-rank-policy least_tokens`, the rank expected to hold the fewest KV
@@ -250,6 +255,19 @@ by different signals. The decode request names the prefill rank in
 `disagg_prefill_dp_rank`, and the bootstrap room satisfies
 `room % prefill_dp_size == prefill_rank`.
 
+For PD decode, `least_in_flight` uses the engine's load feed when every rank
+has reported within 1.5 seconds. The router scans every rank and picks the
+fewest running plus queued requests, charging each rank the requests this
+router dispatched to it since its report -- scaled by the replica count to
+stand in for the other routers' unseen dispatches -- and crediting local
+completions since that report. Ties break by scan order, which starts at the
+reported request total modulo the rank count, shifted by this replica's
+stagger (`--replica-index`/`--replica-count`, or peer-discovered; random
+without coordinates), so replicas rotate in phase but land on different
+ranks. Missing or stale reports restore local in-flight ranking. Each
+worker's round-robin sequence starts at a random offset so independent
+routers need not start on the same rank.
+
 A decode rank picked on arrival only starts decoding once prefill has queued,
 computed and sent the KV, so when prefill queues are long, even ranks with
 equal requests in flight run unequal batches. `--decode-dispatch-limit N` still
@@ -258,7 +276,8 @@ rank on to decode before decode streams their first token; the rest wait at
 the router in arrival order and get their decode rank when they are sent.
 Prefill must start a request before decode connects, so prefill engines need
 `--optimistic-prefill-attempts` above 0 or
-`--disaggregation-decode-allocation-policy prefill_complete`; the router
+`--disaggregation-decode-allocation-policy` set to `prefill_complete`,
+`prefill_start` or `just_in_time`. The router
 refuses to register a prefill whose `/server_info` reports neither, since its
 gated requests could never start. A request that expires or loses its
 client while waiting has its prefill aborted; requests with a caller-set `rid`
@@ -570,56 +589,54 @@ across engines whose own flags the router operator may not control.
 
 ## Chat rendering
 
-The router renders chat requests with dynamo-render (`dynamo-renderer`): the model's
-HF Jinja template from `tokenizer_config.json` or a sibling
-`chat_template.jinja`, or dynamo-render's built-in DeepSeek encoder (V4 family, V3.2)
-for template-less models. Cache-aware routing hashes the rendered tokens so its
-prefix queries match the blocks the engine caches. Models the engine encodes in
-code but dynamo-render cannot tokenize here (Inkling) route via raw prompt
-text, as does any model whose template fails to load or render.
+The router renders chat requests through `sglang-processor` (wrapping
+`dynamo-renderer`): the model's HF Jinja template from `tokenizer_config.json`
+or a sibling `chat_template.jinja`, or `sglang-processor`'s built-in DeepSeek
+(V4 family) and Kimi-K3 encoders for template-less models. Cache-aware routing
+hashes the rendered tokens so its prefix queries match the blocks the engine
+caches. Models whose template fails to load or whose request triggers a
+rendering fallback omit generated routing tokens (while still honoring caller
+`input_ids` when supplied).
 
 Some chats additionally forward the rendered tokens to the engine as
 `input_ids`, retaining the original messages, so the engine skips
-re-tokenizing. How many depends on the model's renderer. DeepSeek-V4's, V4.1's
-and Kimi-K3's native encoders and GLM-5.3's, MiniMax-M3's, Qwen3.8's and StepFun's
-templates are fixture-verified against SGLang's request normalization, so they forward every
-chat except multimodal ones, those with caller-provided `input_ids`, and those
-whose assistant history carries a `reasoning` alias or thinking content parts. Renderers
-without that verification (HF Jinja templates)
-forward only plain text chat requests (string `content`, no tools, no template
-kwargs or reasoning controls or historical `reasoning_content` or `reasoning`, no
-assistant continuation, no consecutive users or non-leading system turns) and warn
-`UNVERIFIED` at startup; every other request shape is rendered for routing
-only. A `continue_final_message` prefix is tokenized on its own with the special
-tokens the tokenizer adds around a text, less one leading BOS, as SGLang's
-`_append_assistant_prefix_to_prompt_ids` does.
+re-tokenizing. How many depends on the model's renderer and worker settings.
+DeepSeek-V4's, V4.1's, and Kimi-K3's/K3.1's native encoders and GLM-5.3's, MiniMax-M3's,
+Qwen3.8's and StepFun's templates are fixture-verified against SGLang's request
+normalization, so they forward every chat except multimodal ones, caller-provided
+`input_ids`, `web_search_options`, assistant `reasoning` alias fields, and
+`thinking`/`reasoning` content parts. Generic HF Jinja templates forward only guarded plain-text chat
+shapes (string `content`, no tools, no template kwargs or reasoning controls or
+historical `reasoning_content`/`reasoning`, no assistant continuation, no
+consecutive users or non-leading system turns) and check template content
+format and strict Jinja parity before accepting a request, declining to the
+engine with `NeedsRenderFallback` when MiniJinja semantics could differ from
+Python Jinja2. A `continue_final_message` prefix is tokenized on its own with
+the special tokens the tokenizer adds around a text, less one leading BOS, as
+SGLang's `_append_assistant_prefix_to_prompt_ids` does.
 
-Use matching model files on the router and workers, and set
-the same `--default-chat-template-kwargs`, `SGLANG_DEFAULT_THINKING`,
-`SGLANG_DSV4_REASONING_EFFORT`, and `SGLANG_DSV41_REASONING_EFFORT` on both.
-The router reads these render defaults from its own configuration and environment;
-it does not discover the workers' settings. Point `--tokenizer-path` at the workers'
-model snapshot so the V4 effort profile is read from the same
-`encoding/encoding_dsv4.py`.
+The router discovers each worker's OpenAI rendering settings from `/server_info`
+and enables `input_ids` forwarding only when all workers for the model report
+matching settings (including `frontend`), use compatible reasoning/tool parsers
+and tokenizer affixes, do not override `--chat-template` or
+`--hf-chat-template-name`, and match the router's
+`--default-chat-template-kwargs`. When worker settings are unknown,
+conflicting, or incompatible, both `input_ids` forwarding and router-generated
+cache-aware routing tokens are omitted so the policy never scores against
+mismatched IDs (original messages reach the workers, and caller-supplied
+`input_ids` are still honored). Use matching model files on the router and
+workers, and set the same `--default-chat-template-kwargs`,
+`SGLANG_DEFAULT_THINKING`, `SGLANG_DSV4_REASONING_EFFORT`, and
+`SGLANG_DSV41_REASONING_EFFORT` on both. Point `--tokenizer-path` at the
+workers' model snapshot so `sglang-processor` resolves the same checkpoint
+configuration, tokenizer, and DeepSeek recipe settings.
 
-Set `--disable-input-ids-forwarding` for this router's model when worker-side
-rendering has not been verified to match. This disables router-generated IDs
-for every routing policy; cache-aware routing still renders and tokenizes
-locally, and the original messages reach the workers for engine processing.
-Caller-supplied `input_ids` remain caller-owned and pass through unchanged.
-
-Forwarding logs its assumptions at startup. In particular, disable it when the
-router's render defaults differ from the workers', for worker template overrides
-not reflected in the router's model files, for worker parser overrides such as
-`--tool-call-parser deepseekv32` that select a native encoder over a shipped
-template, or conversation templates with stop strings (the engine's `input_ids`
-path skips those template stops). Disabling forwarding preserves engine behavior
-but does not establish parity for local routing hashes.
-
-Also set `--disable-input-ids-forwarding` for array-only templates: Dynamo may wrap
-string content into arrays differently from the worker. The pinned Dynamo renderer does not expose
-its conversion flag, so the router cannot automatically block these templates.
-Detailed content-format parity coverage follows in #39133.
+Set `--disable-input-ids-forwarding` for this router's model to disable
+router-generated `input_ids` unconditionally for every routing policy; when
+worker settings match and are compatible, cache-aware routing still renders and
+tokenizes locally while the original messages reach the workers for engine
+processing. Caller-supplied `input_ids` remain caller-owned and pass through
+unchanged.
 
 The Dynamo crates are pinned exactly and `Cargo.lock` is committed; CI builds
 with `--locked`, so rendered bytes cannot change without a reviewed diff.
@@ -1021,9 +1038,9 @@ change for a launch that passed no `--chat-routing`:
   the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
   `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
   `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
-  `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
-  other than 2; the pressure-guard flags; `--worker-queue-limit`,
-  `--saturation-queue-floor` and `--cache-switch-margin-tokens`;
+  `--stable-pair`; the `global-*` session affinity modes; the pressure-guard
+  flags; `--worker-queue-limit`, `--saturation-queue-floor` and
+  `--cache-switch-margin-tokens`;
   `--route-by-uncached-tokens`; and the legacy `--bucket-config` schema.
 
 `--chat-routing legacy` restores the previous path with all of the above, and

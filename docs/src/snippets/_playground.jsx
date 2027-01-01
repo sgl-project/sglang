@@ -564,6 +564,13 @@ export const Playground = ({ config }) => {
       return { id: value, label: value, flags: [`${flag} ${value}`] };
     });
   };
+  const rangeOptionFor = (spec, val) => {
+    if (!spec.range || val === null || val === undefined || val === "") return null;
+    const n = Number(val);
+    if (!Number.isInteger(n) || n < spec.range.min || n > spec.range.max) return null;
+    const str = String(n);
+    return { id: str, label: str, flags: [`${spec.range.flag} ${str}`] };
+  };
 
   // Optional config constraints are shared by UI changes and command output.
   const normalizeDeltas = (deltas, derived, base, changedAxis = null) =>
@@ -654,9 +661,12 @@ export const Playground = ({ config }) => {
         // below the command box) rather than banned.
 
         if (value.tp !== null && !blocked("tp", value.tp)) {
+          // An existing flag keeps its line, so picking the base value again restores the base command.
           const tpHead = h.flagSpelling(flags, h.TP_HEADS, "--tp");
+          const tpAt = flags.findIndex((f) => h.TP_HEADS.includes(f.split(/[\s=]/)[0]));
           flags = h.stripFlagsByFirstToken(flags, h.TP_HEADS);
-          flags = h.insertAfter(flags, h.ANCHOR_NEAR_MODEL_PATH, [`${tpHead} ${value.tp}`]);
+          if (tpAt === -1) flags = h.insertAfter(flags, h.ANCHOR_NEAR_MODEL_PATH, [`${tpHead} ${value.tp}`]);
+          else flags.splice(tpAt, 0, `${tpHead} ${value.tp}`);
         }
         // CP override: an explicit size pick, or a strategy-only pick on a
         // base that already carries CP. Strategy precedence: explicit knob >
@@ -897,7 +907,7 @@ export const Playground = ({ config }) => {
         // gate is applied to the emit branches, not to `mq` itself.
         const mq = fc.megamoeQuant;
         const mqActive = !!mq && !(mq.hideHw || []).includes(sel && sel.hw);
-        if (mq) {
+        if (mq && (value.backend !== null || value.mmQuant != null)) {
           const quantKeys = [];
           const quantFlagHeads = [];
           for (const o of (mq.options || [])) {
@@ -1028,9 +1038,10 @@ export const Playground = ({ config }) => {
         // strip+emit when nothing differs from base.
         const eff = {};
         const baseOf = {};
+        const cur = value || {};
         for (const item of items) {
           baseOf[item.id] = derived ? !!derived[item.id] : false;
-          const v = value[item.id];
+          const v = cur[item.id];
           eff[item.id] = (v === null || v === undefined) ? baseOf[item.id] : v;
         }
         const anyOverride = items.some((it) => eff[it.id] !== baseOf[it.id]);
@@ -1049,9 +1060,10 @@ export const Playground = ({ config }) => {
           .map((item) => ({ item, c: h.evaluateChip(item, base) }))
           .filter(({ c }) => !c.hidden);
         if (visible.length === 0) return null;
+        const cur = value || {};
         // Effective on/off: explicit pick > derived > off.
         const effOn = (id) => {
-          const v = value[id];
+          const v = cur[id];
           if (v !== null && v !== undefined) return v;
           if (derived && derived[id] !== undefined) return derived[id];
           return false;
@@ -1064,7 +1076,7 @@ export const Playground = ({ config }) => {
                 {visible.map(({ item, c }) => (
                   <span key={item.id} className="sg-pg-field" style={s.field}>
                     {renderChip(item.label, effOn(item.id), true,
-                      () => setValue({ ...value, [item.id]: !effOn(item.id) }),
+                      () => setValue({ ...cur, [item.id]: !effOn(item.id) }),
                       { isToggle: true, disabled: c.disabled, disabledReason: c.disableReason })}
                   </span>
                 ))}
@@ -1328,10 +1340,14 @@ export const Playground = ({ config }) => {
           flags = h.insertBeforeTail(flags, adds);
 
           // Role-specific serving port so the router's prefill / decode targets
-          // line up (and prefill+decode don't collide on a single host).
-          const servePort = PD_PORTS[mode].serve;
-          flags = flags.map((f) =>
-            f.split(/[\s=]/)[0] === "--port" ? `--port ${servePort}` : f);
+          // line up (and prefill+decode don't collide on a single host). When
+          // the base cell already carries this PD role, renderCommandLines
+          // applies the role port so untouched flags stay matched to baseCell.
+          if (sel.pdMode !== mode) {
+            const servePort = PD_PORTS[mode].serve;
+            flags = flags.map((f) =>
+              f.split(/[\s=]/)[0] === "--port" ? `--port ${servePort}` : f);
+          }
 
           // `stripEnv` drops BASE-CELL env keys the role re-values, so a role
           // that disagrees with the base on a key emits one assignment rather
@@ -1733,7 +1749,7 @@ export const Playground = ({ config }) => {
         return { flags, env };
       },
 
-      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, renderSelect, renderAxisNote, derived }) => {
+      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, renderSelect, renderAxisNote, derived, renderUiIcon, armRoll, paintRoll, commitRangeNumber }) => {
         if (fc.onlyHw && !fc.onlyHw.includes(base.hw)) return null;
         const setSlot = (k, v) => setValue({ ...value, [k]: v });
         const roleOverride = umbpRoleOverride(fc, base, h);
@@ -1811,11 +1827,22 @@ export const Playground = ({ config }) => {
           const prefixes = spec.stripPrefixes || [];
           const fam = flags.filter((f) => prefixes.includes(f.split(/[\s=]/)[0]));
           let hit = null;
-          for (const opt of flagSelectOptions(spec)) {
-            if (typeof opt.flags === "function") continue;
-            const of = opt.flags || [];
-            if (of.length === fam.length && of.every((x) => fam.includes(x))) {
-              hit = opt.id; break;
+          if (spec.range && fam.length === 1) {
+            const m = /^(\S+)[\s=]+(-?\d+)$/.exec(fam[0].trim());
+            if (m && m[1] === spec.range.flag) {
+              const n = Number(m[2]);
+              if (Number.isInteger(n) && n >= spec.range.min && n <= spec.range.max) {
+                hit = String(n);
+              }
+            }
+          }
+          if (hit === null) {
+            for (const opt of flagSelectOptions(spec)) {
+              if (typeof opt.flags === "function") continue;
+              const of = opt.flags || [];
+              if (of.length === fam.length && of.every((x) => fam.includes(x))) {
+                hit = opt.id; break;
+              }
             }
           }
           out[spec.id] = hit;
@@ -1838,7 +1865,7 @@ export const Playground = ({ config }) => {
           if (v === null || v === undefined) continue;          // inherit base
           const d = derived ? derived[spec.id] : null;
           if (v === d) continue;                                // already == base
-          const opt = flagSelectOptions(spec).find((o) => o.id === v);
+          const opt = flagSelectOptions(spec).find((o) => o.id === v) || rangeOptionFor(spec, v);
           if (!opt) continue;
           if (h.evaluateChip(opt, evalBase).disabled) continue;
           // `flags` may be a function of the whole row-value object (cross-row
@@ -1934,24 +1961,56 @@ export const Playground = ({ config }) => {
             );
             continue;
           }
-          // `control: "slider"` renders the same option list as a range input —
-          // for dense ordered scales (1..7) where chips are just noise. Option
-          // ORDER is the scale; the option id is still what apply() consumes.
+          // `control: "slider"` renders ordered numeric scales as a range input
+          // with rolling digit readouts. Non-numeric checkpoint default options
+          // stay accessible through a companion Default button so the track
+          // stays purely numeric and positioned accurately.
           if (spec.control === "slider") {
-            const idx = Math.max(0, opts.findIndex((c) => c.value === display));
-            const cur = opts[idx];
+            const autoOpt = !spec.range ? opts.find((o) => !/^-?\d+$/.test(String(o.value))) : null;
+            const trackOpts = autoOpt ? opts.filter((o) => /^-?\d+$/.test(String(o.value))) : opts;
+            const isDefault = Boolean(autoOpt && display === autoOpt.value);
+            const resolvedNum = spec.resolvedDefault !== undefined && spec.resolvedDefault !== null
+              ? Number(spec.resolvedDefault)
+              : null;
+            const resolvedIdx = resolvedNum !== null
+              ? trackOpts.findIndex((o) => Number(o.value) === resolvedNum)
+              : -1;
+            const activeIdx = isDefault
+              ? (resolvedIdx >= 0 ? resolvedIdx : 0)
+              : Math.max(0, trackOpts.findIndex((c) => c.value === display));
+            const cur = isDefault && resolvedIdx < 0 ? autoOpt : trackOpts[activeIdx];
             const minVal = spec.range ? spec.range.min : 0;
-            const maxVal = spec.range ? spec.range.max : Math.max(0, opts.length - 1);
+            const maxVal = spec.range ? spec.range.max : Math.max(0, trackOpts.length - 1);
             const stepVal = spec.range ? (spec.range.step || 1) : 1;
-            const curVal = spec.range && cur ? Number(cur.value) : idx;
+            const parsedDisplay = spec.range && display !== null && display !== undefined && display !== "" ? Number(display) : NaN;
+            const curVal = spec.range
+              ? (Number.isFinite(parsedDisplay) ? Math.min(maxVal, Math.max(minVal, parsedDisplay)) : (cur ? Number(cur.value) : minVal))
+              : activeIdx;
             const ratio = maxVal > minVal ? Math.max(0, Math.min(1, (curVal - minVal) / (maxVal - minVal))) : 0;
             const tickCount = maxVal > minVal ? Math.round((maxVal - minVal) / stepVal) + 1 : 0;
             const ticks = tickCount >= 2 && tickCount <= 12
               ? Array.from({ length: tickCount }, (_, ti) => ti / (tickCount - 1))
               : [];
-            const sizerLabels = opts.length <= 20
-              ? opts.map((o) => o.label)
-              : [opts.reduce((best, o) => (String(o.label || "").length > String(best || "").length ? o.label : best), cur ? cur.label : "-")];
+            const shownLabel = spec.range
+              ? String(curVal)
+              : (isDefault ? (resolvedNum !== null ? String(resolvedNum) : autoOpt.label) : (cur ? cur.label : "-"));
+            const sizerPool = autoOpt && resolvedNum !== null ? trackOpts : opts;
+            const sizerLabels = sizerPool.length <= 20
+              ? sizerPool.map((o) => o.label)
+              : [sizerPool.reduce((best, o) => (String(o.label || "").length > String(best || "").length ? o.label : best), shownLabel)];
+            const hasNumericInput = Boolean(spec.range && spec.range.numericInput);
+            const unitSuffix = spec.unit ? ` ${spec.unit}` : "";
+            const sliderRollId = `pg-slider-${axisId}-${spec.id}`;
+            const curNumeric = /^-?\d+$/.test(shownLabel) ? Number(shownLabel) : null;
+            const onSliderChange = (e) => {
+              const nextOpt = spec.range ? null : trackOpts[Number(e.target.value)];
+              const nextRaw = spec.range ? e.target.value : (nextOpt ? nextOpt.value : "");
+              const nextNumeric = /^-?\d+$/.test(String(nextRaw)) ? Number(nextRaw) : null;
+              if (curNumeric !== null && nextNumeric !== null && nextNumeric !== curNumeric) {
+                armRoll(null, sliderRollId, nextNumeric > curNumeric ? 1 : -1);
+              }
+              setValue({ ...value, [spec.id]: nextRaw });
+            };
             cards.push(
               <div key={`${axisId}-${spec.id}`} className="sg-pg-axis" style={s.axisRow}>
                 <div className="sg-pg-row" data-pg-control="slider" style={s.compactRow}>
@@ -1973,24 +2032,86 @@ export const Playground = ({ config }) => {
                       <input
                         type="range"
                         className="sg-pg-slider-input"
-                        aria-label={spec.title}
-                        aria-valuetext={cur ? cur.label : ""}
+                        aria-label={spec.unit ? `${spec.title} (${spec.unit})` : spec.title}
+                        aria-valuetext={spec.range ? `${curVal}${unitSuffix}` : (isDefault ? autoOpt.label : shownLabel)}
                         min={minVal}
                         max={maxVal}
                         step={stepVal}
                         value={curVal}
-                        onChange={(e) => setValue({
-                          ...value,
-                          [spec.id]: spec.range ? e.target.value : opts[Number(e.target.value)].value,
-                        })}
+                        onChange={onSliderChange}
                       />
                     </div>
-                    <span className="sg-pg-slider-val" style={s.sliderVal}>
-                      {sizerLabels.map((lbl, li) => (
-                        <span key={li} className="sg-pg-slider-val-sizer" aria-hidden="true">{lbl}</span>
-                      ))}
-                      <span className="sg-pg-slider-val-live">{cur ? cur.label : "-"}</span>
-                    </span>
+                    {!hasNumericInput ? (
+                      <span
+                        className="sg-pg-slider-val"
+                        data-default={isDefault ? "true" : undefined}
+                        style={s.sliderVal}
+                      >
+                        {sizerLabels.map((lbl, li) => (
+                          <span key={li} className="sg-pg-slider-val-sizer" aria-hidden="true">{lbl}</span>
+                        ))}
+                        <span className="sg-pg-slider-val-live">{shownLabel}</span>
+                        <i
+                          className="sg-num-roll sg-pg-slider-roll"
+                          aria-hidden="true"
+                          ref={(el) => paintRoll(el, sliderRollId, shownLabel)}
+                        />
+                      </span>
+                    ) : (
+                      <span className="sg-pg-slider-num-group">
+                        <span className="sg-pg-slider-num-box">
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            className="sg-pg-slider-num"
+                            aria-label={spec.unit ? `${spec.title} (${spec.unit})` : spec.title}
+                            min={minVal}
+                            max={maxVal}
+                            step={1}
+                            ref={(el) => {
+                              if (!el) return;
+                              const canonical = `${curVal}|${minVal}|${maxVal}`;
+                              const changedExternally = el.dataset.canonical !== canonical;
+                              el.dataset.canonical = canonical;
+                              if (changedExternally || document.activeElement !== el) {
+                                const next = String(curVal);
+                                if (el.value !== next) el.value = next;
+                              }
+                            }}
+                            defaultValue={String(curVal)}
+                            onBlur={(e) => commitRangeNumber(e, curVal, minVal, maxVal, (v) => setValue({ ...value, [spec.id]: String(v) }))}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                commitRangeNumber(e, curVal, minVal, maxVal, (v) => setValue({ ...value, [spec.id]: String(v) }));
+                                e.currentTarget.blur();
+                              } else if (e.key === "Escape") {
+                                e.currentTarget.value = String(curVal);
+                                e.currentTarget.blur();
+                              }
+                            }}
+                          />
+                          <i
+                            className="sg-num-roll sg-pg-slider-num-roll"
+                            aria-hidden="true"
+                            ref={(el) => paintRoll(el, sliderRollId, String(curVal))}
+                          />
+                        </span>
+                        {spec.unit && <span className="sg-pg-slider-unit">{spec.unit}</span>}
+                      </span>
+                    )}
+                    {autoOpt && (
+                      <button
+                        type="button"
+                        className="sg-command-action-btn sg-dep-reset-btn"
+                        style={s.iconButton}
+                        disabled={isDefault}
+                        title={isDefault ? autoOpt.label : `Reset to ${autoOpt.label}`}
+                        onClick={() => setValue({ ...value, [spec.id]: autoOpt.value })}
+                      >
+                        {renderUiIcon("reset", 12)}
+                        <span>Default</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2143,6 +2264,12 @@ export const Playground = ({ config }) => {
         `--node-rank {{NODE_RANK}}`,
         `--dist-init-addr {{NODE0_IP}}:${distPort}`);
     }
+    const effectivePdServePort = (pdMode && PD_PORTS[pdMode]) ? PD_PORTS[pdMode].serve
+      : (!cell.pd && !config.resolveRecipe && sel.pdMode && PD_PORTS[sel.pdMode])
+        ? PD_PORTS[sel.pdMode].serve : undefined;
+    if (effectivePdServePort !== undefined) {
+      f = f.map((x) => x.split(/[\s=]/)[0] === "--port" ? `--port ${effectivePdServePort}` : x);
+    }
     let cmd;
     if (mode === "docker") {
       // Image keyed by `hw|variant|quant` (most specific), then `variant|quant`,
@@ -2156,7 +2283,7 @@ export const Playground = ({ config }) => {
       const image = (cell.pd && cell.dockerImage) || di[`${sel.hw}|${sel.variant}|${sel.quant}`]
         || di[`${sel.variant}|${sel.quant}`]
         || di[`${sel.hw}|${sel.quant}|${sel.strategy}`]
-        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang:dev";
+        || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang-nightly:dev";
       const dockerRunCommand = typeof config.dockerRunCommand === "function"
         ? config.dockerRunCommand(sel)
         : (config.dockerRunCommand || "sglang serve");
@@ -2223,6 +2350,11 @@ export const Playground = ({ config }) => {
               "  -v /etc/ascend_install.info:/etc/ascend_install.info",
               "  -v /var/queue_schedule:/var/queue_schedule",
               "  -v ~/.cache/:/root/.cache/",
+            ]
+          : (config.hardware || []).some((hw) => hw.id === sel.hw && hw.vendor === "tpu")
+          ? [
+              "docker run --privileged",
+              "  --shm-size 64g",
             ]
           : [
               "docker run --gpus all",
@@ -2348,14 +2480,16 @@ export const Playground = ({ config }) => {
   // ==========================================================================
   // Format a cell object as the cookbook config does, for paste into
   // `cells: [...]`. Keeps {{MODEL_NAME}} etc. as raw placeholders.
+  const activeSelEntries = (sel) => Object.entries(sel || {}).filter(
+    ([k, v]) => v !== undefined && v !== ""
+      && (!pgFeatures.baseSummaryDims || pgFeatures.baseSummaryDims.includes(k))
+      && (!config.resolveRecipe || !(config.overlayDims || []).some(
+        (d) => d.id === k && !rowVisible(d, sel)))
+  );
   const serializeCell = (sel, env, flags) => {
-    const matchEntries = [
-      `hw: ${JSON.stringify(sel.hw)}`,
-      `variant: ${JSON.stringify(sel.variant)}`,
-      `quant: ${JSON.stringify(sel.quant)}`,
-      `strategy: ${JSON.stringify(sel.strategy)}`,
-      `nodes: ${JSON.stringify(sel.nodes)}`,
-    ].join(", ");
+    const matchEntries = activeSelEntries(sel)
+      .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+      .join(", ");
     const fmtList = (items) => {
       if (!items || items.length === 0) return "[]";
       const lines = items.map((s) => `        ${JSON.stringify(s)},`).join("\n");
@@ -2380,7 +2514,7 @@ export const Playground = ({ config }) => {
     const repo  = gh.repo  || "sglang";
     const tmpl  = gh.issueTemplate || "3-playground-verified-cell.yml";
     const cookbookModel = gh.cookbookModel || config.modelName || "";
-    const combo = `${sel.hw} / ${sel.variant} / ${sel.quant} / ${sel.strategy} / ${sel.nodes}`;
+    const combo = activeSelEntries(sel).map(([, v]) => String(v)).join(" / ");
     const params = new URLSearchParams({
       template: tmpl,
       title: `[Playground] Verified cell: ${combo}`,
@@ -2396,23 +2530,23 @@ export const Playground = ({ config }) => {
   };
 
   // ==========================================================================
-  // 8. Style helper (dark-mode-aware)
+  // 8. Styles. Colors, radii, and type sizes come from the --sg-* tokens in custom.css
   // ==========================================================================
-  const makeStyles = (isDark) => ({
+  const s = {
     container: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "3px" },
     card: {
       padding: "8px 12px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
-      background: isDark ? "#242424" : "#fff",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
+      background: "var(--sg-surface)",
       minWidth: 0,
       maxWidth: "100%",
       boxSizing: "border-box",
     },
     axesCard: {
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderRadius: "4px",
-      background: isDark ? "#242424" : "#fff",
+      border: "1px solid var(--sg-line)",
+      borderRadius: "var(--sg-radius-card)",
+      background: "var(--sg-surface)",
       minWidth: 0,
       maxWidth: "100%",
       boxSizing: "border-box",
@@ -2426,11 +2560,11 @@ export const Playground = ({ config }) => {
     cardStack: { display: "flex", flexDirection: "column", gap: "3px" },
     baseStrip: {
       padding: "8px 12px",
-      borderRadius: "4px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#242424" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      fontSize: "12px",
+      borderRadius: "var(--sg-radius-card)",
+      border: "1px solid var(--sg-line)",
+      background: "var(--sg-surface)",
+      color: "var(--sg-ink)",
+      fontSize: "var(--sg-text-sm)",
       display: "flex", flexWrap: "wrap", alignItems: "flex-start", justifyContent: "space-between", gap: "8px 10px",
       maxWidth: "100%",
       boxSizing: "border-box",
@@ -2444,19 +2578,19 @@ export const Playground = ({ config }) => {
     },
     baseStripLabel: {
       display: "inline-flex", alignItems: "center", minHeight: "24px",
-      fontSize: "12px", fontWeight: 600, lineHeight: "1.2", whiteSpace: "nowrap",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-md)", fontWeight: 500, lineHeight: "1.2", whiteSpace: "nowrap",
+      color: "var(--sg-muted)",
     },
     baseStripSummary: {
       display: "inline-flex", alignItems: "center",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "11px", fontWeight: 500, lineHeight: "1",
+      fontFamily: "var(--sg-mono)",
+      fontSize: "var(--sg-text-xs)", fontWeight: 500, lineHeight: "1",
       minHeight: "26px",
       padding: "3px 8px",
-      borderRadius: "5px",
-      background: isDark ? "#181818" : "#f5f5f5",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      color: isDark ? "#ededed" : "#171717",
+      borderRadius: "var(--sg-radius-control)",
+      background: "var(--sg-well)",
+      border: "1px solid var(--sg-line)",
+      color: "var(--sg-ink)",
       maxWidth: "100%",
       boxSizing: "border-box",
       overflowWrap: "anywhere",
@@ -2468,25 +2602,24 @@ export const Playground = ({ config }) => {
     baseStripActions: {
       display: "inline-flex", alignItems: "center", gap: "6px", flexShrink: 0,
     },
-    title: { fontSize: "13px", fontWeight: "600", color: isDark ? "#ededed" : "#171717", marginBottom: "8px" },
+    title: { fontSize: "var(--sg-text-md)", fontWeight: "600", color: "var(--sg-ink)", marginBottom: "8px" },
     compactRow: {
       display: "flex", flexWrap: "wrap",
       gap: "10px", rowGap: "6px",
       minWidth: 0,
     },
     axisTitle: {
-      fontSize: "11.5px", fontWeight: 600,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-md)", fontWeight: 500,
+      color: "var(--sg-muted)",
       lineHeight: "1.35",
       maxWidth: "100%",
       overflowWrap: "anywhere",
     },
     sliderVal: {
-      fontSize: "12px", fontWeight: 600,
-      fontVariantNumeric: "tabular-nums",
-      color: isDark ? "#ededed" : "#171717",
+      fontSize: "var(--sg-text-md)", fontWeight: 600,
+      color: "var(--sg-ink)",
       minWidth: "24px",
-      textAlign: "left",
+      textAlign: "right",
       whiteSpace: "nowrap",
     },
     field: {
@@ -2494,27 +2627,17 @@ export const Playground = ({ config }) => {
       gap: "6px", maxWidth: "100%", minWidth: 0,
     },
     fieldLabel: {
-      fontSize: "11px", fontWeight: 500,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontWeight: 500,
+      color: "var(--sg-muted)",
       maxWidth: "100%",
       overflowWrap: "anywhere",
     },
-    select: {
-      padding: "0 10px",
-      minWidth: "68px",
-      maxWidth: "100%",
-      boxSizing: "border-box",
-      borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px",
-      fontSize: "12px",
-      cursor: "pointer",
-      lineHeight: "1.25",
-    },
+    select: { minWidth: "68px", maxWidth: "100%" },
     rowFlex: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", flex: 1, minWidth: 0 },
     subRow: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px", minWidth: 0 },
     subLabel: {
-      fontSize: "11px", fontWeight: 600,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", fontWeight: 500,
+      color: "var(--sg-muted)",
       minWidth: "96px", maxWidth: "100%",
       letterSpacing: "0.02em",
       overflowWrap: "anywhere",
@@ -2524,11 +2647,12 @@ export const Playground = ({ config }) => {
       display: "inline-flex",
       alignItems: "center",
       justifyContent: "center",
+      minHeight: "28px",
       padding: "4px 10px",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px",
+      borderRadius: "var(--sg-radius-control)",
       cursor: "pointer",
-      fontSize: "12px",
+      fontSize: "var(--sg-text-md)",
       fontWeight: 500,
       lineHeight: "1.3",
       userSelect: "none",
@@ -2542,35 +2666,70 @@ export const Playground = ({ config }) => {
     chipChecked: {
       background: "#C54E36", color: "white", borderColor: "#C54E36",
     },
-    chipDisabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
+    chipDisabled: { cursor: "not-allowed", opacity: "var(--sg-disabled-opacity)" },
     commandWrap: {
       position: "relative", minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
-      background: isDark ? "#181818" : "#f5f5f5",
-      borderRadius: "6px",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      background: "var(--sg-well)",
+      borderRadius: "var(--sg-radius-inner)",
+      border: "1px solid var(--sg-line)",
       overflow: "hidden",
     },
     commandHeader: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
-      gap: "6px 8px",
-      padding: "6px 8px",
-      borderBottom: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#242424" : "#fafafa",
+      gap: "6px 10px",
+      padding: "6px 10px",
+      borderBottom: "1px solid var(--sg-line)",
+      background: "var(--sg-bar)",
     },
     commandFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 12px",
-      padding: "6px 12px",
-      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      background: isDark ? "#242424" : "#fafafa",
-      fontSize: "12px",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      padding: "6px 10px",
+      borderTop: "1px solid var(--sg-line)",
+      background: "var(--sg-bar)",
+      fontSize: "var(--sg-text-sm)",
+      color: "var(--sg-muted)",
     },
+    ratingGroup: {
+      display: "inline-grid",
+      gridTemplateColumns: "minmax(50px, 1fr) 1px minmax(50px, 1fr)",
+      alignItems: "center",
+      borderRadius: "9999px",
+      border: "1px solid var(--sg-ctrl-line)",
+      background: "var(--sg-field)",
+    },
+    ratingDivider: {
+      width: "1px",
+      height: "14px",
+      alignSelf: "center",
+      background: "var(--sg-ctrl-line)",
+    },
+    ratingButton: (vote, active, busy) => ({
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
+      height: "26px",
+      padding: "0 10px",
+      border: "none",
+      borderRadius: vote === "up" ? "9999px 0 0 9999px" : "0 9999px 9999px 0",
+      ...(active
+        ? {
+            background: vote === "up"
+              ? "var(--sg-ok-bg)"
+              : "var(--sg-down-bg)",
+            color: vote === "up"
+              ? "var(--sg-ok-ink)"
+              : "var(--sg-down-ink)",
+          }
+        : {}),
+      fontSize: "var(--sg-text-sm)", fontWeight: active ? 600 : 500,
+      lineHeight: "1",
+      cursor: busy ? "not-allowed" : "pointer",
+      opacity: busy ? 0.6 : 1,
+    }),
     commandPre: {
       padding: "12px 16px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "12px", lineHeight: "1.5",
-      color: isDark ? "#ededed" : "#262626",
+      fontFamily: "var(--sg-mono)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "1.5",
+      color: "var(--sg-ink)",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
     },
     // Amber callout for a prerequisite an axis option carries — rendered
@@ -2578,70 +2737,49 @@ export const Playground = ({ config }) => {
     // than on the composed command.
     axisNote: {
       display: "flex", alignItems: "flex-start", gap: "7px",
-      margin: "6px 0 0", padding: "6px 10px", borderRadius: "6px",
-      fontSize: "11px", lineHeight: "1.65",
-      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
-      color: isDark ? "#fde68a" : "#92400e",
-      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
+      margin: "6px 0 0", padding: "6px 10px", borderRadius: "var(--sg-radius-inner)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "18px",
+      background: "var(--sg-warn-bg)",
+      color: "var(--sg-warn-ink)",
+      border: "1px solid var(--sg-warn-border)",
     },
     // Amber callout under the playground command when the effective (post-
     // override) command turns speculative decoding on without setting
     // --max-running-requests (SGLang then caps it at 48).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "8px 12px", padding: "8px 12px", borderRadius: "8px",
-      fontSize: "12px", lineHeight: "1.65",
-      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
-      color: isDark ? "#fde68a" : "#92400e",
-      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "var(--sg-radius-inner)",
+      fontSize: "var(--sg-text-sm)", lineHeight: "18px",
+      background: "var(--sg-warn-bg)",
+      color: "var(--sg-warn-ink)",
+      border: "1px solid var(--sg-warn-border)",
     },
     mtpWarnIcon: {
-      display: "inline-flex", flexShrink: 0, marginTop: "2px",
+      display: "inline-flex", flexShrink: 0, marginTop: "1px", color: "var(--sg-warn-icon)",
     },
-    diffLineUnchanged: { display: "block" },
+    // Hanging indent: wrapped rows start at the flag column and stay clear of the 2ch diff gutter.
+    commandLine: { display: "block", paddingInlineStart: "2ch", textIndent: "-2ch" },
+    diffLineUnchanged: { display: "block", paddingInlineStart: "4ch", textIndent: "-4ch" },
     diffLineAdded: {
       display: "block",
-      background: isDark ? "rgba(16,185,129,0.15)" : "rgba(16,185,129,0.18)",
-      color: isDark ? "#6ee7b7" : "#065f46",
+      background: "var(--sg-add-bg)",
+      color: "var(--sg-ok-ink)",
       boxShadow: "inset 3px 0 0 #10b981",
-      paddingInline: "8px", marginInline: "-8px",
+      paddingInline: "calc(8px + 4ch) 8px", marginInline: "-8px", textIndent: "-4ch",
     },
     diffLineRemoved: {
       display: "block",
-      background: isDark ? "rgba(239,68,68,0.12)" : "rgba(239,68,68,0.10)",
-      color: isDark ? "#fca5a5" : "#991b1b",
+      background: "var(--sg-del-bg)",
+      color: "var(--sg-err-ink)",
       boxShadow: "inset 3px 0 0 #ef4444",
-      paddingInline: "8px", marginInline: "-8px",
+      paddingInline: "calc(8px + 4ch) 8px", marginInline: "-8px", textIndent: "-4ch",
     },
-    // Three-state badge — matches _deployment.jsx's verified / in-progress / unverified badge.
-    badge: (status) => ({
-      display: "inline-flex", alignItems: "center", gap: "6px",
-      minHeight: "22px", boxSizing: "border-box",
-      padding: "3px 8px", borderRadius: "10px",
-      background: {
-        verified:      isDark ? "#0f2e22" : "#d1fae5",
-        "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
-        unverified:    isDark ? "#431c10" : "#fef3c7",
-      }[verifyStatusOf(status)],
-      color: {
-        verified:      isDark ? "#6ee7b7" : "#065f46",
-        "in-progress": isDark ? "#bfdbfe" : "#1e40af",
-        unverified:    isDark ? "#fde68a" : "#92400e",
-      }[verifyStatusOf(status)],
-      fontSize: "11px", fontWeight: 600, lineHeight: "16px", whiteSpace: "nowrap",
-    }),
-    badgeDot: (status) => ({
-      width: "8px", height: "8px", borderRadius: "50%",
-      background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b" }[
-        verifyStatusOf(status)
-      ],
-    }),
     iconButton: {
-      padding: "3px 10px",
+      minHeight: "26px", padding: "0 10px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
-      borderRadius: "6px",
-      fontSize: "11px", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
-      display: "inline-flex", alignItems: "center", gap: "5px",
+      borderRadius: "var(--sg-radius-control)",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
       whiteSpace: "nowrap",
     },
     copyLabelStack: {
@@ -2650,21 +2788,26 @@ export const Playground = ({ config }) => {
     copyLabelItem: {
       gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px",
     },
-    iconRow: { display: "inline-flex", flexWrap: "wrap", gap: "5px" },
+    iconRow: {
+      display: "inline-grid",
+      gridAutoFlow: "column",
+      gridAutoColumns: "1fr",
+      gap: "6px",
+    },
     runModeWrap: {
       display: "inline-flex", alignItems: "center",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      borderRadius: "6px",
-      background: isDark ? "#181818" : "#f4f4f5",
-      fontSize: "11px", fontWeight: 600,
+      border: "1px solid var(--sg-ctrl-line)",
+      borderRadius: "var(--sg-radius-control)",
+      background: "var(--sg-well)",
+      fontSize: "var(--sg-text-sm)", fontWeight: 600,
       userSelect: "none",
     },
     runModeChip: (active, index = 0, count = 2) => ({
       display: "inline-flex",
       alignItems: "center",
       justifyContent: "center",
-      height: "20px",
-      padding: "0 10px",
+      height: "24px",
+      padding: "0 8px",
       boxSizing: "border-box",
       border: "none",
       borderRadius: count === 1
@@ -2675,19 +2818,17 @@ export const Playground = ({ config }) => {
             ? "0 5px 5px 0"
             : "0",
       ...(index < count - 1
-        ? { borderRight: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}` }
+        ? { borderRight: "1px solid var(--sg-ctrl-line)" }
         : {}),
       cursor: "pointer",
       lineHeight: "1",
-      fontSize: "11px",
+      fontSize: "var(--sg-text-sm)",
       fontWeight: 600,
       ...(active
         ? {
-            background: isDark ? "#333333" : "#ffffff",
-            color: isDark ? "#f5f5f5" : "#171717",
-            boxShadow: isDark
-              ? "inset 0 0 0 1px rgba(255,255,255,0.14)"
-              : "inset 0 0 0 1px rgba(0,0,0,0.08)",
+            background: "var(--sg-raised)",
+            color: "var(--sg-ink)",
+            boxShadow: "var(--sg-raised-shadow)",
           }
         : {}),
     }),
@@ -2696,27 +2837,28 @@ export const Playground = ({ config }) => {
     // `container-type: inline-size` trap that catches plain fixed-position
     // modals. ::backdrop can't be styled inline (injected via useEffect).
     dialog: {
-      background: isDark ? "#242424" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      borderRadius: "8px", padding: "20px",
+      background: "var(--sg-surface)",
+      color: "var(--sg-ink)",
+      borderRadius: "var(--sg-radius-surface)", padding: "20px",
       maxWidth: "720px", width: "92%",
       maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
-      border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      border: "1px solid var(--sg-line)",
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
       margin: "auto",
+      outline: "none",
     },
     modalHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", marginBottom: "14px" },
-    modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
+    modalTitle: { fontSize: "var(--sg-text-lg)", fontWeight: 600, lineHeight: "1.3" },
     modalSubtitle: {
-      fontSize: "11px", marginTop: "3px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontSize: "var(--sg-text-xs)", marginTop: "3px",
+      fontFamily: "var(--sg-mono)",
+      color: "var(--sg-muted)",
       wordBreak: "break-all",
     },
     modalCloseBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       width: "28px", height: "28px", padding: 0, boxSizing: "border-box", lineHeight: 0,
-      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", flexShrink: 0,
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "var(--sg-radius-control)", cursor: "pointer", flexShrink: 0,
     },
     formGrid: {
       display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
@@ -2725,92 +2867,106 @@ export const Playground = ({ config }) => {
     formField: { display: "flex", flexDirection: "column", justifyContent: "flex-start", gap: "5px" },
     formLabel: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
-      fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "1.4", color: "var(--sg-ink)",
     },
     formKeyBadge: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "10.5px", fontWeight: 400,
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      fontFamily: "var(--sg-mono)",
+      fontSize: "var(--sg-text-xs)", fontWeight: 400,
+      color: "var(--sg-muted)",
     },
     formInput: {
-      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "13px", lineHeight: "normal",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
-      borderRadius: "6px",
-      background: isDark ? "#181818" : "#fff",
-      color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "var(--sg-text-md)", lineHeight: "normal",
+      border: "1px solid var(--sg-ctrl-line)",
+      borderRadius: "var(--sg-radius-control)",
+      background: "var(--sg-field)",
+      color: "var(--sg-ink)",
+      fontFamily: "var(--sg-mono)",
     },
     sectionHeading: {
-      fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
+      fontSize: "var(--sg-text-xs)", fontWeight: 600, textTransform: "uppercase",
       letterSpacing: "0.05em",
-      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      color: "var(--sg-muted)",
       margin: "14px 0 8px 0",
     },
     modalFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "10px", marginTop: "16px", paddingTop: "12px",
-      borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
+      borderTop: "1px solid var(--sg-line)",
     },
     modalFooterCode: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "11px", fontWeight: 500,
-      color: isDark ? "#d4d4d4" : "#262626",
+      fontFamily: "var(--sg-mono)",
+      fontSize: "var(--sg-text-xs)", fontWeight: 500,
+      color: "var(--sg-ink)",
     },
     modalFooterNote: {
-      fontSize: "11px", lineHeight: "1.4", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
+      fontSize: "var(--sg-text-xs)", lineHeight: "1.4", color: "var(--sg-muted)", margin: 0,
     },
     modalActionGrid: {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "13px", lineHeight: "1", justifyContent: "center",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "var(--sg-text-sm)", lineHeight: "1", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       minHeight: "28px", padding: "0 14px", boxSizing: "border-box",
       background: "#C54E36",
       color: "white",
-      border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
-      fontSize: "13px", fontWeight: 500, lineHeight: "1",
+      border: "1px solid #C54E36", borderRadius: "var(--sg-radius-control)", cursor: "pointer",
+      fontSize: "var(--sg-text-sm)", fontWeight: 500, lineHeight: "1",
     },
-  });
+  };
 
   // ==========================================================================
   // 9. React state + effects
   // ==========================================================================
-  const [isDark, setIsDark] = useState(false);
-  useEffect(() => {
-    const check = () => {
-      const html = document.documentElement;
-      setIsDark(
-        html.classList.contains("dark") ||
-          html.getAttribute("data-theme") === "dark" ||
-          html.style.colorScheme === "dark"
-      );
-    };
-    check();
-    const observer = new MutationObserver(check);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-theme", "style"],
-    });
-    return () => observer.disconnect();
-  }, []);
 
   // Env / placeholder values, shared with _deployment.jsx via STORAGE_KEY.
   const [env, setEnv] = useState(() => placeholderDefaults(config.placeholders));
+  // Host, port and token apply to every page. Paths and other fields belong to one page.
+  const SHARED_ENV_KEYS = ["HOST_IP", "PORT", "HF_TOKEN", "CURL_HOST", "CURL_PORT"];
+  const pageEnvKey = () => `${STORAGE_KEY}:${window.location.pathname}`;
+  const loadEnvStore = (key) => {
+    try { return JSON.parse(window.localStorage.getItem(key)) || {}; } catch { return {}; }
+  };
+  const readEnv = () => {
+    const defaults = placeholderDefaults(config.placeholders);
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    const out = { ...defaults };
+    for (const key of Object.keys(defaults)) {
+      const value = (SHARED_ENV_KEYS.includes(key) ? shared : own)[key];
+      if (typeof value === "string" && value.trim()) out[key] = value;
+    }
+    if (!shared.CURL_PORT && defaults.CURL_PORT === defaults.PORT) out.CURL_PORT = out.PORT;
+    return out;
+  };
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        setEnv({ ...placeholderDefaults(config.placeholders), ...parsed });
-      }
-    } catch {}
+    const sync = () => setEnv(readEnv());
+    sync();
+    window.addEventListener("sglang-env-change", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("sglang-env-change", sync);
+      window.removeEventListener("storage", sync);
+    };
   }, []);
   const saveEnv = (next) => {
-    setEnv(next);
-    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    for (const key of Object.keys(placeholderDefaults(config.placeholders))) {
+      const value = String(next[key] ?? "").trim();
+      if (value === env[key]) continue;
+      const store = SHARED_ENV_KEYS.includes(key) ? shared : own;
+      if (value) store[key] = value;
+      else delete store[key];
+    }
+    for (const key of Object.keys(shared)) if (!SHARED_ENV_KEYS.includes(key)) delete shared[key];
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(shared));
+      window.localStorage.setItem(pageEnvKey(), JSON.stringify(own));
+    } catch {}
+    window.dispatchEvent(new Event("sglang-env-change"));
   };
 
   // Base selection — live-linked to the Deployment panel via URL hash + custom event
@@ -2837,7 +2993,6 @@ export const Playground = ({ config }) => {
   };
   const [base, setBase] = useState(() => initialBaseFromHash());
   useEffect(() => {
-    const onHash = () => setBase(initialBaseFromHash());
     const onSelEvent = (e) => {
       const fallback = baseFallback();
       const incoming = (e && e.detail) || {};
@@ -2847,39 +3002,126 @@ export const Playground = ({ config }) => {
       }
       setBase(next);
     };
-    window.addEventListener("hashchange", onHash);
     window.addEventListener("sglang-deploy-sel", onSelEvent);
     return () => {
-      window.removeEventListener("hashchange", onHash);
       window.removeEventListener("sglang-deploy-sel", onSelEvent);
     };
   }, []);
 
+  // Rating state of the selected recipe, owned and broadcast by the Deployment card.
+  const [recipeRating, setRecipeRating] = useState(null);
+  useEffect(() => {
+    const onRating = (e) => setRecipeRating((e && e.detail) || null);
+    setRecipeRating(window.__sglangRecipeRating || null);
+    window.addEventListener("sglang-recipe-rating-updated", onRating);
+    return () => window.removeEventListener("sglang-recipe-rating-updated", onRating);
+  }, []);
+
   const [openSelectKey, setOpenSelectKey] = useState(null);
   const [openSelectActiveIdx, setOpenSelectActiveIdx] = useState(0);
-  const [openSelectAlignEnd, setOpenSelectAlignEnd] = useState(false);
+  const [openSelectAlignEnd, setOpenSelectAlignEnd] = useState(true);
   const [openSelectPlaceTop, setOpenSelectPlaceTop] = useState(false);
   const [openSelectMenuMaxH, setOpenSelectMenuMaxH] = useState(240);
   const selectWrapRefs = useRef({});
   const selectTriggerRefs = useRef({});
+  const rollIntentRef = useRef(null);
   const scrollBehavior = () =>
     typeof window !== "undefined" &&
     window.matchMedia &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches
       ? "instant"
       : "smooth";
+  const armRoll = (event, identity, trend) => {
+    rollIntentRef.current = !event || event.detail > 0 ? { identity, trend } : null;
+  };
+  const paintRoll = (el, identity, value) => {
+    if (!el) return;
+    const next = String(value);
+    const prev = el.dataset.value;
+    const intent = rollIntentRef.current;
+    const trend = intent && intent.identity === identity ? intent.trend : 0;
+    if (trend) rollIntentRef.current = null;
+    if (prev === next) return;
+    el.dataset.value = next;
+    const host = el.parentElement;
+    const stop = () => {
+      el.replaceChildren();
+      if (host) delete host.dataset.rolling;
+    };
+    if (prev === undefined || !/^\d+$/.test(prev) || !/^\d+$/.test(next) || !trend || scrollBehavior() === "instant") {
+      stop();
+      return;
+    }
+    const cell = (strip, slot, digit) => {
+      const node = [...strip.children].find((c) => c.dataset.slot === String(slot))
+        || strip.appendChild(document.createElement("span"));
+      node.dataset.slot = String(slot);
+      node.style.top = `${slot * 100}%`;
+      node.textContent = digit;
+    };
+    const place = (digit) => {
+      const strip = document.createElement("span");
+      strip.dataset.slot = "0";
+      cell(strip, 0, digit);
+      const wrap = document.createElement("span");
+      wrap.append(strip);
+      return wrap;
+    };
+    if (!el.childElementCount) el.append(...[...prev].map(place));
+    while (el.childElementCount < next.length) el.prepend(place(""));
+    if (host) host.dataset.rolling = "true";
+    el.getBoundingClientRect();
+    const digits = next.padStart(el.childElementCount, " ");
+    [...el.children].forEach((wrap, index) => {
+      const strip = wrap.firstElementChild;
+      const slot = Number(strip.dataset.slot);
+      const digit = digits[index].trim();
+      const shown = [...strip.children].find((c) => c.dataset.slot === String(slot));
+      if (shown && shown.textContent === digit) return;
+      cell(strip, slot + trend, digit);
+      strip.dataset.slot = String(slot + trend);
+    });
+    requestAnimationFrame(() => {
+      for (const { firstElementChild: strip } of el.children) {
+        strip.style.transform = `translateY(${Number(strip.dataset.slot) * -100}%)`;
+      }
+      Promise.allSettled(el.getAnimations({ subtree: true }).map((a) => a.finished)).then(() => {
+        if (!el.getAnimations({ subtree: true }).length) stop();
+      });
+    });
+  };
+  const commitRangeNumber = (event, currentValue, minVal, maxVal, commit) => {
+    const raw = event.currentTarget.value.trim();
+    const parsed = event.currentTarget.valueAsNumber;
+    if (raw === "" || !Number.isInteger(parsed)) {
+      event.currentTarget.value = String(currentValue);
+      return;
+    }
+    const clamped = Math.min(maxVal, Math.max(minVal, parsed));
+    event.currentTarget.value = String(clamped);
+    if (clamped !== Number(currentValue)) commit(clamped);
+  };
   useEffect(() => {
     setOpenSelectKey(null);
   }, [base]);
+  const closeSelect = () => {
+    const key = openSelectKey;
+    const menu = document.getElementById(`sg-pg-select-menu-${String(key).replace(/[^a-zA-Z0-9_-]/g, "-")}`);
+    closeWithExit(menu, () => setOpenSelectKey((cur) => (cur === key ? null : cur)));
+  };
   const syncSelectMenuLayout = (selectKey, optionCount) => {
     const trigger = selectTriggerRefs.current[selectKey];
     if (trigger && typeof window !== "undefined") {
       const rect = trigger.getBoundingClientRect();
       const estimatedWidth = Math.max(rect.width, 180);
-      setOpenSelectAlignEnd(rect.left + estimatedWidth > window.innerWidth - 16 && rect.right >= estimatedWidth);
+      setOpenSelectAlignEnd(rect.right >= estimatedWidth + 16);
       const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
       const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
-      const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
+      // Menus stop above the floating assistant bar while it is on screen.
+      const bar = document.querySelector('[data-assistant-bar]:not([data-sg-bar-hidden="true"]) .chat-assistant-floating-input > div > div');
+      const barRect = bar ? bar.getBoundingClientRect() : null;
+      const bottomSafe = barRect && barRect.height ? Math.min(window.innerHeight, barRect.top) : window.innerHeight;
+      const spaceBelow = Math.max(0, bottomSafe - rect.bottom - 12);
       const spaceAbove = Math.max(0, rect.top - topSafe);
       const estH = Math.min(240, Math.max(1, optionCount) * 32 + 10);
       const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
@@ -2895,17 +3137,23 @@ export const Playground = ({ config }) => {
     if (!openSelectKey) return;
     const onPointerDown = (e) => {
       const wrap = selectWrapRefs.current[openSelectKey];
-      if (wrap && !wrap.contains(e.target)) setOpenSelectKey(null);
+      if (wrap && !wrap.contains(e.target)) closeSelect();
     };
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
         const trigger = selectTriggerRefs.current[openSelectKey];
-        setOpenSelectKey(null);
+        closeSelect();
         if (trigger && typeof trigger.focus === "function") trigger.focus();
       }
     };
+    const openWidth = window.innerWidth;
     const onResize = () => {
+      // A rotation or fold moves the trigger, so the menu closes with it.
+      if (window.innerWidth !== openWidth) {
+        setOpenSelectKey(null);
+        return;
+      }
       const menuId = `sg-pg-select-menu-${String(openSelectKey).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
       const menu = document.getElementById(menuId);
       const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 4;
@@ -2963,7 +3211,31 @@ export const Playground = ({ config }) => {
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'submit' | null
   const modalTriggerRef = useRef(null);
   const activeDialogRef = useRef(null);
+  const [modalSwap, setModalSwap] = useState(false);
+  // Plays the CSS exit on `el`, then commits the state change that unmounts it.
+  const closeWithExit = (el, commit) => {
+    if (!el || !el.isConnected || scrollBehavior() === "instant") {
+      commit();
+      return;
+    }
+    if (el.dataset.closing) return;
+    const token = String(performance.now());
+    el.dataset.closing = token;
+    Promise.allSettled(el.getAnimations().map((a) => a.finished)).then(() => {
+      if (el.dataset.closing === token) commit();
+    });
+  };
+  const cancelExit = (el) => {
+    if (!el || !el.dataset.closing) return false;
+    delete el.dataset.closing;
+    return true;
+  };
+  const closeModal = () => {
+    closeWithExit(activeDialogRef.current, () => setModal((cur) => (cur === modal ? null : cur)));
+  };
   const openModal = (next, triggerEl) => {
+    if (modal === next && cancelExit(activeDialogRef.current)) return;
+    setModalSwap(modal !== null);
     if (modal === null) {
       modalTriggerRef.current = triggerEl
         || (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
@@ -2982,23 +3254,40 @@ export const Playground = ({ config }) => {
   }, [modal]);
 
   // Callback-ref: show on mount. .showModal() (not .show()) gives the top
-  // layer plus native ESC / focus-trap / scroll-lock.
+  // layer plus native ESC / focus-trap / scroll-lock. On coarse pointers, focus
+  // the dialog box itself so WebKit never draws a stray focus outline on Close
+  // and never raises the iOS keyboard automatically when opening Env.
+  const isCoarsePointer = () =>
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   const openDialog = (el) => {
     activeDialogRef.current = el;
     if (el && !el.open) {
+      el.setAttribute("autofocus", "");
       try { el.showModal(); } catch { /* already open or unsupported */ }
-      const firstField = el.querySelector("input.sg-command-input, input:not([type=\x27hidden\x27]), textarea");
-      if (firstField) firstField.focus({ preventScroll: true });
+      if (isCoarsePointer()) {
+        el.focus({ preventScroll: true });
+      } else {
+        const firstField = el.querySelector("input.sg-command-input, input:not([type=\x27hidden\x27]), textarea");
+        if (firstField) firstField.focus({ preventScroll: true });
+        else el.focus({ preventScroll: true });
+      }
     }
   };
 
+  const onDialogCancel = (e) => {
+    e.preventDefault();
+    closeModal();
+  };
+  const onDialogPointerDown = (e) => {
+    e.currentTarget.dataset.press = e.target === e.currentTarget ? "1" : "";
+  };
   // Click-outside-to-close: backdrop clicks hit the dialog element with
   // coordinates outside its rect.
   const onDialogClick = (e) => {
-    if (e.target !== e.currentTarget) return;
+    if (e.target !== e.currentTarget || !e.currentTarget.dataset.press) return;
     const r = e.currentTarget.getBoundingClientRect();
     const { clientX: x, clientY: y } = e;
-    if (x < r.left || x > r.right || y < r.top || y > r.bottom) setModal(null);
+    if (x < r.left || x > r.right || y < r.top || y > r.bottom) closeModal();
   };
 
   // ::backdrop can't be styled inline — inject one dim-overlay rule.
@@ -3037,24 +3326,18 @@ export const Playground = ({ config }) => {
     if (!hasRunMode) setRunMode(fallbackRunMode);
   }, [hasRunMode, fallbackRunMode]);
 
-  // Submit-verified-cell modal state, reset each time the modal opens.
+  // Submit-verified-cell modal state: persists across accidental close/reopen
+  // and resets only when the active proposed command changes.
   const [submitDraft, setSubmitDraft] = useState({
     sglangVersion: "", benchResult: "", notes: "",
   });
   const [submitAttest, setSubmitAttest] = useState({
     ranCommand: false, reachedReady: false, outputCorrect: false,
   });
-  useEffect(() => {
-    if (modal === "submit") {
-      setSubmitDraft({ sglangVersion: "", benchResult: "", notes: "" });
-      setSubmitAttest({ ranCommand: false, reachedReady: false, outputCorrect: false });
-    }
-  }, [modal]);
 
   // ==========================================================================
   // 10. Derived values
   // ==========================================================================
-  const s = makeStyles(isDark);
   const baseCell = withOverlay(findCell(config.cells, base), base);
   const modelName = resolveModelName(base);
 
@@ -3105,17 +3388,22 @@ export const Playground = ({ config }) => {
     : (attnDerived.dpAttn !== undefined ? attnDerived.dpAttn : null);
   const dpAttnOn = (effDpAttn === true)
     || (typeof effDpAttn === "number" && effDpAttn > 1);
-  // Runtime derivation attn_cp_size = tp/dp: with DP-Attention off, the only
-  // enable-able CP size is TP. With DP-Attention on, sizes are NOT gated —
-  // CP + DP-Attention is an allowed experiment covered by a warning hint
-  // (null also when TP is unknown or the cp knob opts out via `freeSize`).
+  const cpDpForbidCfg = (pgFeatures.attention || {}).interleaveCpRequiresDp1;
+  const interleaveCpRequiresDp1 = typeof cpDpForbidCfg === "function"
+    ? !!cpDpForbidCfg(base)
+    : !!cpDpForbidCfg;
+  // Runtime derivation attn_cp_size = tp/dp: models that allow interleave
+  // CP + DP-Attention (e.g. GLM-5.3) derive TP / DP per attention-DP group;
+  // models with `interleaveCpRequiresDp1` (e.g. DeepSeek-V4 on CUDA/HIP)
+  // leave DP > 1 ungated so the startup-assert warning hint covers it.
   const dpDegEff = (typeof effDpAttn === "number" && effDpAttn > 0)
     ? effDpAttn : 1;
   const cpKnobFreeSize = !!(attnKnobs.find((k) => k.id === "cp") || {}).freeSize;
   const cpSizeTarget =
-    (!cpKnobFreeSize && dpDegEff === 1
-     && typeof effTp === "number" && effTp > 0)
-      ? effTp : null;
+    (!cpKnobFreeSize
+     && (interleaveCpRequiresDp1 ? dpDegEff === 1 : dpDegEff >= 1)
+     && typeof effTp === "number" && effTp > 0 && effTp % dpDegEff === 0)
+      ? effTp / dpDegEff : null;
   const cpSizeStale = (v) => typeof v === "number" && v > 1
     && cpSizeTarget !== null && v !== cpSizeTarget;
   const effCp = (attnDelta.cp !== null && attnDelta.cp !== undefined)
@@ -3173,6 +3461,7 @@ export const Playground = ({ config }) => {
     playgroundCommand = renderCommandLines(baseCell, withRatio(pgFlags, pgRatios.eff), pgEnv, base, env, pdMode, activeRunMode);
     diffLines = computeDiff(baseCommand, playgroundCommand);
   }
+  const hasDiff = diffLines.some((d) => d.kind !== "unchanged");
   // Broadcast both configs for outside consumers (the mamba ratio calculator):
   // `baseFlags`/`baseEnv` = cell + Deploy overlays (what the Deploy command
   // shows); `flags`/`env` = that plus playground overrides. Keyed on content
@@ -3209,6 +3498,13 @@ export const Playground = ({ config }) => {
     && DIMENSIONS.some((d) => matchedCell.match[d] !== base[d]))
     ? matchedCell : null;
   const verifiedSibling = matchedStatus === "verified" ? matchedSiblingCell : null;
+  const showRecipeRating = !!(playgroundVerified && !verifiedSibling && baseCell
+    && recipeRating && recipeRating.recipeId && recipeRating.available);
+  const rating = showRecipeRating ? recipeRating.rating : null;
+  const ratingBusy = showRecipeRating && recipeRating.busy;
+  const castVote = (vote) => window.dispatchEvent(new CustomEvent("sglang-recipe-rating-vote", {
+    detail: { recipeId: recipeRating.recipeId, vote },
+  }));
   const pgSpecAlgoFlag = pgFlagsLatest.find(
     (f) => f.split(/[\s=]/)[0] === "--speculative-algorithm");
   // Off PD, the hint is a "you forgot to set it" warning and disappears once
@@ -3232,20 +3528,40 @@ export const Playground = ({ config }) => {
     ? (pgSpecAlgoFlag.split(/[\s=]/).filter(Boolean)[1] || "") : "";
   const pgSpecAlgoName = specAlgoLabels[pgSpecAlgoValue.toUpperCase()]
     || pgSpecAlgoValue || "MTP";
+  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
 
   // Interleave prefill-CP + DP-Attention hint on the EFFECTIVE command:
-  // deliberately allowed (combined support is planned upstream), but current
-  // releases assert attn_dp_size == 1 for the interleave layout at startup.
-  const pgCpDpHint =
+  // models with `interleaveCpRequiresDp1` (e.g. DeepSeek-V4 on CUDA/HIP)
+  // still assert attn_dp_size == 1 at startup; other models assign
+  // tp_size / attn_dp_size CP ranks per DP group and require divisibility.
+  const effectiveCpVal = parseIntFlag(pgFlagsLatest, "--attn-cp-size") || 1;
+  const effectiveDpVal = parseIntFlag(pgFlagsLatest, "--attn-dp-size") || (dpAttnOnIn(pgFlagsLatest) ? dpDegEff : 1);
+  const cpDpActive =
     cpEnabledIn(pgFlagsLatest)
     && (bakedCpStrategy(pgFlagsLatest) || "interleave") === "interleave"
     && dpAttnOnIn(pgFlagsLatest);
+  const pgCpDpHint = cpDpActive && (
+    interleaveCpRequiresDp1
+    || (typeof effTp === "number" && effTp > 0
+        && (effectiveDpVal * effectiveCpVal > effTp || effTp % (effectiveDpVal * effectiveCpVal) !== 0))
+  );
 
-  // Submission snippets: proposed cell + existing cell at the same match.
+  // Submission snippets: proposed cell + existing cell at the same match,
+  // preserving any calculator-computed ratio shown in the command above.
+  const proposedFlagsWithRatio = baseCell ? withRatio(pgFlagsLatest, pgRatios.eff) : [];
+  const existingFlagsWithRatio = baseCell ? withRatio(baseCell.flags, pgRatios.base) : [];
   const proposedCellSnippet = baseCell
-    ? serializeCell(base, pgEnvLatest, pgFlagsLatest) : "";
+    ? serializeCell(base, pgEnvLatest, proposedFlagsWithRatio) : "";
   const existingCellSnippet = baseCell
-    ? serializeCell(base, baseCell.env || [], baseCell.flags) : "";
+    ? serializeCell(base, baseCell.env || [], existingFlagsWithRatio) : "";
+  const submitResetRef = useRef("");
+  useEffect(() => {
+    if (submitResetRef.current && submitResetRef.current !== proposedCellSnippet) {
+      setSubmitDraft({ sglangVersion: "", benchResult: "", notes: "" });
+      setSubmitAttest({ ranCommand: false, reachedReady: false, outputCorrect: false });
+    }
+    submitResetRef.current = proposedCellSnippet;
+  }, [proposedCellSnippet]);
   const submitUrl = baseCell ? buildSubmitUrl(base, {
     cellSnippet: proposedCellSnippet,
     existingCell: existingCellSnippet,
@@ -3259,13 +3575,14 @@ export const Playground = ({ config }) => {
 
   // PD-Disagg router, if configured. When a PD role is active, cURL retargets
   // to the router port and a companion router block renders below the command.
-  const pdRouter = (baseCell && baseCell.pd && baseCell.router) || (pdMode !== "off"
+  const pdRouter = (baseCell && baseCell.pd && baseCell.router) || (pgPdRole
     && resolveRouter(config.playgroundFeatures
       && config.playgroundFeatures.pdDisagg, base)) || null;
   const curlPort = (pdRouter && pdRouter.port != null)
     ? pdRouter.port : PD_PORTS[pdMode]?.serve;
   const curlEnv = curlPort != null
-    ? { ...env, CURL_PORT: String(curlPort), CURL_DECODE_PORT: String(curlPort) }
+    ? { ...env, CURL_PORT: String(curlPort), CURL_DECODE_PORT: String(curlPort),
+        ASCEND_1214_PORT: String(curlPort) }
     : env;
   const curlTemplate = typeof config.curl === "function"
     ? config.curl({ ...base, pdMode }, baseCell) : config.curl;
@@ -3284,6 +3601,7 @@ export const Playground = ({ config }) => {
   const placeholderGroups = (() => {
     const out = { command: [], curl: [] };
     for (const [key, meta] of Object.entries(config.placeholders || {})) {
+      if (typeof meta.showWhen === "function" && !meta.showWhen(base)) continue;
       (out[meta.target] || (out[meta.target] = [])).push({ key, ...meta });
     }
     return out;
@@ -3291,7 +3609,7 @@ export const Playground = ({ config }) => {
 
   const handleSaveEnv = () => {
     saveEnv(envDraft);
-    setModal(null);
+    closeModal();
   };
   const writeClipboard = async (text) => {
     if (!text) return false;
@@ -3389,7 +3707,7 @@ export const Playground = ({ config }) => {
   const describeCurlFooter = (template, text, overriddenPort, hasRouter) => {
     const raw = String(template || "");
     const usesHost = /\{\{CURL_HOST\}\}/.test(raw);
-    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT)\}\}/);
+    const portVarMatch = raw.match(/\{\{(CURL_DECODE_PORT|CURL_PORT|ASCEND_1214_PORT)\}\}/);
     const portVar = portVarMatch ? portVarMatch[1] : null;
     if (usesHost && portVar && overriddenPort == null) {
       return { kind: "host-and-port", portVar };
@@ -3414,23 +3732,38 @@ export const Playground = ({ config }) => {
   // 11. Render helpers
   // ==========================================================================
   const renderUiIcon = (name, size) => {
-    const dimNum = size || 14;
-    const dim = String(dimNum);
-    const sw = name === "check"
-      ? (dimNum <= 13 ? "1.45" : "1.3")
-      : (dimNum <= 12 ? "1.35" : dimNum <= 13 ? "1.25" : "1.15");
+    const defaultSizes = { warning: 16, chevron: 13 };
+    const dim = size || defaultSizes[name] || 14;
+    const box = name === "up" || name === "down" ? 18 : 16;
     const svgProps = {
       width: dim,
       height: dim,
-      viewBox: "0 0 16 16",
+      viewBox: `0 0 ${box} ${box}`,
       fill: "none",
       stroke: "currentColor",
-      strokeWidth: sw,
+      // A 1.25px line at every size.
+      strokeWidth: Number(((1.25 * box) / dim).toFixed(3)),
       strokeLinecap: "round",
       strokeLinejoin: "round",
       style: { display: "block", flexShrink: 0 },
       "aria-hidden": "true",
     };
+    if (name === "up") {
+      return (
+        <svg {...svgProps}>
+          <path d="M5.25 8.244C5.25 7.764 5.423 7.3 5.736 6.937L10 2C10.854 2.427 11.25 3.428 10.92 4.324L9.75 7.5H14.152C15.465 7.5 16.421 8.743 16.085 10.012L14.894 14.512C14.662 15.389 13.868 16 12.961 16H7.25C6.145 16 5.25 15.105 5.25 14" />
+          <path d="M4.25 7.5H2.75C2.19772 7.5 1.75 7.94772 1.75 8.5V15C1.75 15.5523 2.19772 16 2.75 16H4.25C4.80228 16 5.25 15.5523 5.25 15V8.5C5.25 7.94772 4.80228 7.5 4.25 7.5Z" />
+        </svg>
+      );
+    }
+    if (name === "down") {
+      return (
+        <svg {...svgProps}>
+          <path d="M5.25 9.756C5.25 10.236 5.423 10.7 5.736 11.063L10 16C10.854 15.573 11.25 14.572 10.92 13.676L9.75 10.5H14.152C15.465 10.5 16.421 9.257 16.085 7.988L14.894 3.488C14.662 2.611 13.868 2 12.961 2H7.25C6.145 2 5.25 2.895 5.25 4" />
+          <path d="M4.25 2H2.75C2.19772 2 1.75 2.44772 1.75 3V9.5C1.75 10.0523 2.19772 10.5 2.75 10.5H4.25C4.80228 10.5 5.25 10.0523 5.25 9.5V3C5.25 2.44772 4.80228 2 4.25 2Z" />
+        </svg>
+      );
+    }
     if (name === "copy") {
       return (
         <svg {...svgProps}>
@@ -3499,17 +3832,15 @@ export const Playground = ({ config }) => {
     }
     if (name === "close") {
       return (
-        <svg {...svgProps} width="14" height="14" strokeWidth="1.25">
+        <svg {...svgProps}>
           <path d="M4.25 4.25 11.75 11.75" />
           <path d="M11.75 4.25 4.25 11.75" />
         </svg>
       );
     }
     if (name === "warning") {
-      const wNum = size || 16;
-      const wSize = String(wNum);
       return (
-        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
+        <svg {...svgProps}>
           <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
           <path d="M8 6.55v2.75" />
           <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
@@ -3517,10 +3848,8 @@ export const Playground = ({ config }) => {
       );
     }
     if (name === "chevron") {
-      const cNum = size || 13;
-      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+        <svg {...svgProps}>
           <path d="M4.5 6.25 8 9.75l3.5-3.5" />
         </svg>
       );
@@ -3615,7 +3944,7 @@ export const Playground = ({ config }) => {
     const clean = typeof text === "string" ? text.replace(/^⚠️?\s*/, "") : text;
     return (
       <div className="sg-pg-axis-alert" style={s.axisNote}>
-        <span style={{ ...s.mtpWarnIcon, marginTop: "1px" }} aria-hidden="true">{renderUiIcon("warning")}</span>
+        <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
         <div>{clean}</div>
       </div>
     );
@@ -3659,7 +3988,7 @@ export const Playground = ({ config }) => {
     const chooseItem = (item) => {
       if (!item || item.disabled) return;
       onPick(item.value);
-      setOpenSelectKey(null);
+      closeSelect();
       const trigger = selectTriggerRefs.current[selectKey];
       if (trigger && typeof trigger.focus === "function") trigger.focus();
     };
@@ -3676,7 +4005,7 @@ export const Playground = ({ config }) => {
           role="combobox"
           aria-haspopup="listbox"
           aria-expanded={isOpen}
-          aria-controls={menuId}
+          aria-controls={isOpen ? menuId : undefined}
           aria-labelledby={opts.labelId}
           aria-label={opts.labelId ? undefined : opts.ariaLabel}
           aria-activedescendant={isOpen && openSelectActiveIdx >= 0 ? `${menuId}-opt-${openSelectActiveIdx}` : undefined}
@@ -3684,7 +4013,7 @@ export const Playground = ({ config }) => {
           disabled={isDisabled}
           title={opts.disabled ? (opts.disabledReason || "Not available") : ""}
           onClick={() => {
-            if (isOpen) setOpenSelectKey(null);
+            if (isOpen) cancelExit(document.getElementById(menuId)) || closeSelect();
             else openMenu();
           }}
           onKeyDown={(e) => {
@@ -3779,12 +4108,14 @@ export const Playground = ({ config }) => {
             background: "transparent",
             border: "none",
             padding: 0,
-            color: isDark ? "#FDBA74" : "#C2410C",
+            color: "var(--sg-link)",
             cursor: "pointer",
             font: "inherit",
             fontWeight: 600,
             textDecoration: "underline",
-            textUnderlineOffset: "2px",
+            textUnderlineOffset: "0.34em",
+            textDecorationThickness: "1px",
+            textDecorationSkipInk: "none",
           }}
         >
           {m[1]}
@@ -3889,11 +4220,13 @@ export const Playground = ({ config }) => {
           const setValue = (next) => setDeltas((d) =>
             normalizeDeltas(
               updateAxisDeltas(d, axisId, next, constraintBase), derivedMap, base, axisId));
+          const axisValue = deltas[axisId] !== undefined ? deltas[axisId] : handler.initState(fc, base);
           const rendered = handler.render({
-            axisId, value: deltas[axisId], setValue,
+            axisId, value: axisValue, setValue,
             // constraintBase = 5 cell dims + cross-axis facts (dpAttnOn, pdMode).
             fc, base: constraintBase, s, h: helpers, renderChip, renderSelect, renderAxisNote,
             derived: derivedMap[axisId] || null,
+            renderUiIcon, armRoll, paintRoll, commitRangeNumber,
           });
           if (!rendered) continue;
           const group = exclusiveGroupsFor(axisId, constraintBase).find(
@@ -3901,7 +4234,7 @@ export const Playground = ({ config }) => {
           renderedAxes.push(group ? (
             <div key={axisId} className="sg-pg-axis-group">
               {rendered}
-              <div role="note" className="sg-pg-axis-note" style={{ fontSize: 11, opacity: 0.75 }}>
+              <div role="note" className="sg-pg-axis-note" style={{ fontSize: "var(--sg-text-xs)", opacity: 0.75 }}>
                 {group.note}
               </div>
             </div>
@@ -3923,10 +4256,10 @@ export const Playground = ({ config }) => {
           <div className="sg-cmd-head" style={s.commandHeader}>
             <div className="sg-cmd-head-left" style={s.headerLeft}>
               <div
-                style={s.badge(matchedStatus)}
+                className="sg-badge"
+                data-status={matchedStatus}
                 title={matchedStatus === "in-progress" ? "Final verification in progress" : undefined}
               >
-                <span style={s.badgeDot(matchedStatus)} />
                 <span>{VERIFY_LABEL[matchedStatus]}</span>
               </div>
               <div style={s.runModeWrap} role="tablist" aria-label="Output format">
@@ -3957,6 +4290,8 @@ export const Playground = ({ config }) => {
                       if (tabs && tabs[nextIndex]) tabs[nextIndex].focus();
                     }}
                     role="tab"
+                    id={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${mode}`}
+                    aria-controls={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
                     aria-selected={activeRunMode === mode}
                   >
                     <span>{mode === "docker" ? "Docker" : "Python"}</span>
@@ -3986,19 +4321,30 @@ export const Playground = ({ config }) => {
               </button>
             </div>
           </div>
-          <pre className="sg-cmd-pre" style={s.commandPre}>
+          <pre
+            className="sg-cmd-pre"
+            role="tabpanel"
+            id={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
+            aria-labelledby={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${activeRunMode}`}
+            style={s.commandPre}
+          >
             {baseCell ? (
               <span className="sg-cmd-diff-inner">
                 {diffLines.map((d, i) => (
                   <span
                     key={i}
-                    style={
-                      d.kind === "added" ? s.diffLineAdded :
+                    style={{
+                      ...(d.kind === "added" ? s.diffLineAdded :
                       d.kind === "removed" ? s.diffLineRemoved :
-                      s.diffLineUnchanged
-                    }
+                      hasDiff ? s.diffLineUnchanged : s.commandLine),
+                      ...(d.kind === "removed" ? { userSelect: "none", WebkitUserSelect: "none" } : {}),
+                    }}
                   >
-                    {d.kind === "added" ? "+ " : d.kind === "removed" ? "- " : "  "}
+                    {hasDiff && (
+                      <span style={{ userSelect: "none", WebkitUserSelect: "none" }} aria-hidden="true">
+                        {d.kind === "added" ? "+ " : d.kind === "removed" ? "- " : "  "}
+                      </span>
+                    )}
                     {d.line}{"\n"}
                   </span>
                 ))}
@@ -4006,23 +4352,64 @@ export const Playground = ({ config }) => {
             ) : "# No verified base cell at the current Deployment selection.\n# Pick a supported hardware/variant in the Deployment panel to populate the playground base."}
           </pre>
           {pgSpecHint && (
-            <div style={s.mtpWarn}>
+            <div className="sg-cmd-warn" style={s.mtpWarn}>
               <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
               <div>
                 {pgPdRole ? (
                   <>Speculative decoding ({pgSpecAlgoName}) is on. For a target concurrency of N, set <code>--max-running-requests &lt;N*2&gt;</code> on <strong>both</strong> the prefill and decode roles. That ceiling is server-wide and floor-divided by <code>attn_dp_size</code>, so size the decode graphs to the per-rank batch it leaves: <code>--cuda-graph-bs-decode</code> up to <code>N*2 / dp_size</code>.</>
                 ) : (
-                  <>Speculative decoding ({pgSpecAlgoName}) is on. SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
+                  <>Speculative decoding ({pgSpecAlgoName}) is on. SGLang {specDefaultMrr === 48 ? "resets" : "defaults"} <code>--max-running-requests</code> to <strong>{specDefaultMrr}</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
                 )}
               </div>
             </div>
           )}
           {pgCpDpHint && (
-            <div style={s.mtpWarn}>
+            <div className="sg-cmd-warn" style={s.mtpWarn}>
               <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
               <div>
-                Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream. Keep one of the two off until it lands.
+                {interleaveCpRequiresDp1 ? (
+                  <>Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream. Keep one of the two off until it lands.</>
+                ) : (
+                  <>Interleave prefill-CP with DP-Attention requires <code>tp_size</code> to be divisible by <code>attn_dp_size * attn_cp_size</code> (each attention-DP group owns <code>tp_size / attn_dp_size</code> CP ranks). Choose a CP size equal to <code>TP / DP</code> or lower DP-Attention.</>
+                )}
               </div>
+            </div>
+          )}
+          {showRecipeRating && (
+            <div style={s.commandFooter} className="sg-recipe-rating-bar" aria-busy={!rating || ratingBusy}>
+              <span>Did this recipe work for you?</span>
+              <div style={s.ratingGroup} role="group" aria-label="Recipe feedback">
+                <button
+                  type="button"
+                  className="sg-recipe-rating-btn"
+                  aria-disabled={ratingBusy}
+                  aria-pressed={rating ? rating.mine === "up" : false}
+                  aria-label={rating ? `This recipe worked (${rating.up})` : "This recipe worked"}
+                  onClick={() => castVote("up")}
+                  style={s.ratingButton("up", rating ? rating.mine === "up" : false, false)}
+                >
+                  {renderUiIcon("up", 14)}
+                  <span style={{ lineHeight: 1 }}>{rating ? rating.up : 0}</span>
+                </button>
+                <span style={s.ratingDivider} aria-hidden="true" />
+                <button
+                  type="button"
+                  className="sg-recipe-rating-btn"
+                  aria-disabled={ratingBusy}
+                  aria-pressed={rating ? rating.mine === "down" : false}
+                  aria-label={rating ? `This recipe did not work (${rating.down})` : "This recipe did not work"}
+                  onClick={() => castVote("down")}
+                  style={s.ratingButton("down", rating ? rating.mine === "down" : false, false)}
+                >
+                  {renderUiIcon("down", 14)}
+                  <span style={{ lineHeight: 1 }}>{rating ? rating.down : 0}</span>
+                </button>
+              </div>
+              {recipeRating.error && (
+                <span role="status" style={{ flexBasis: "100%", color: "var(--sg-err-ink)" }}>
+                  {recipeRating.error}
+                </span>
+              )}
             </div>
           )}
           {(verifiedSibling || (!playgroundVerified && baseCell)) && (
@@ -4031,7 +4418,7 @@ export const Playground = ({ config }) => {
                 <>
                   <span className="sg-pg-matched-hint" style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
                     <span>Matches verified recipe</span>
-                    <code style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: "11px" }}>
+                    <code style={{ fontFamily: "var(--sg-mono)", fontSize: "var(--sg-text-xs)" }}>
                       {verifiedSibling.match.strategy}
                     </code>
                   </span>
@@ -4088,14 +4475,14 @@ export const Playground = ({ config }) => {
       {pdRouter && routerText && (
         <div className="sg-pg-cmd-card" style={s.card}>
           <div style={s.title}>Router</div>
-          <div style={{ fontSize: 11, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 6px" }}>
+          <div style={{ fontSize: "var(--sg-text-xs)", color: "var(--sg-muted)", margin: "0 0 6px" }}>
             Run after both roles are up. Substitute <code>{"<prefill-host>"}</code> /{" "}
             <code>{"<decode-host>"}</code> with reachable hosts (both <code>127.0.0.1</code>{" "}
             on a same-host deployment). Client traffic (cURL) targets this router.
           </div>
           <div style={s.commandWrap}>
             <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-              <div style={{ fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#525252" }}>Port {pdRouter.port}</div>
+              <div style={{ fontSize: "var(--sg-text-xs)", fontWeight: 600, color: "var(--sg-muted)" }}>Port {pdRouter.port}</div>
               <button
                 type="button"
                 className="sg-command-action-btn"
@@ -4115,27 +4502,27 @@ export const Playground = ({ config }) => {
 
       {/* cURL modal — native <dialog> in top layer (escapes @container) */}
       {modal === "curl" && (
-        <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
+        <dialog ref={openDialog} tabIndex={-1} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
                 aria-labelledby="sg-pg-modal-curl-title"
-                onClose={() => setModal(null)} onClick={onDialogClick}>
+                onClose={() => setModal(null)} onCancel={onDialogCancel} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
           <div className="sg-modal-head" style={s.modalHeader}>
             <div>
               <div id="sg-pg-modal-curl-title" style={s.modalTitle}>cURL example</div>
               <div style={s.modalSubtitle}>{modelName || "(unresolved)"}</div>
             </div>
-            <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+            <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
               {renderUiIcon("close")}
             </button>
           </div>
           <div className="sg-modal-body">
           <div style={s.commandWrap}>
             <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-              <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+              <span style={{ fontFamily: "var(--sg-mono)", fontSize: "var(--sg-text-xs)", fontWeight: 600, color: "var(--sg-muted)" }}>
                 {curlEndpointLabel}
               </span>
               <button
                 type="button"
-                className="sg-command-action-btn"
+                className="sg-command-action-btn sg-curl-head-copy"
                 data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
                 data-copy-failed={curlCopied === "failed" ? "true" : undefined}
                 style={s.iconButton}
@@ -4147,7 +4534,7 @@ export const Playground = ({ config }) => {
             <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
           </div>
           {pdRouter && (
-            <p style={{ fontSize: 11, opacity: 0.85, marginTop: 8 }}>
+            <p style={{ fontSize: "var(--sg-text-xs)", opacity: 0.85, marginTop: 8 }}>
               <strong>PD disaggregation active.</strong>{" "}
               {curlFooterInfo.kind === "host-routed" ? (
                 <>This targets the router on <code>:{pdRouter.port}</code>. Client traffic must not hit the role servers directly.</>
@@ -4168,22 +4555,34 @@ export const Playground = ({ config }) => {
               {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
               {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
             </p>
-            <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
-              {renderUiIcon("env")}
-              <span>Open Env</span>
-            </button>
+            <div className="sg-curl-foot-actions">
+              <button
+                type="button"
+                className="sg-command-action-btn sg-curl-foot-copy"
+                data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                data-copy-failed={curlCopied === "failed" ? "true" : undefined}
+                style={s.iconButton}
+                onClick={copyCurl}
+              >
+                {renderCopyLabel(curlCopied)}
+              </button>
+              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
+                {renderUiIcon("env")}
+                <span>Open Env</span>
+              </button>
+            </div>
           </div>
         </dialog>
       )}
 
       {/* Env modal — native <dialog> in top layer */}
       {modal === "env" && (
-        <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
+        <dialog ref={openDialog} tabIndex={-1} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
                 aria-labelledby="sg-pg-modal-env-title"
-                onClose={() => setModal(null)} onClick={onDialogClick}>
+                onClose={() => setModal(null)} onCancel={onDialogCancel} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
           <div className="sg-modal-head" style={s.modalHeader}>
             <div id="sg-pg-modal-env-title" style={s.modalTitle}>Env / placeholder values</div>
-            <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+            <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
               {renderUiIcon("close")}
             </button>
           </div>
@@ -4202,7 +4601,7 @@ export const Playground = ({ config }) => {
                         id={`sg-pg-env-curl-${key}`}
                         className="sg-command-input"
                         style={s.formInput}
-                        autoFocus={fieldIndex === 0}
+                        autoFocus={!isCoarsePointer() && fieldIndex === 0}
                         value={envDraft[key] ?? ""}
                         onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                       />
@@ -4225,7 +4624,7 @@ export const Playground = ({ config }) => {
                         id={`sg-pg-env-cmd-${key}`}
                         className="sg-command-input"
                         style={s.formInput}
-                        autoFocus={placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                        autoFocus={!isCoarsePointer() && placeholderGroups.curl.length === 0 && fieldIndex === 0}
                         value={envDraft[key] ?? ""}
                         onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                       />
@@ -4237,10 +4636,10 @@ export const Playground = ({ config }) => {
           </div>
           <div className="sg-modal-foot" style={s.modalFooter}>
             <p style={s.modalFooterNote}>
-              Values persist in browser storage and are shared with the Deployment panel.
+              Shared with the Deployment panel. Host, port, and token also apply to other cookbook pages.
             </p>
             <div className="sg-modal-actions" style={s.modalActionGrid}>
-              <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
+              <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
               <button type="button" style={s.primaryBtn} onClick={handleSaveEnv}><span>Save</span></button>
             </div>
           </div>
@@ -4249,17 +4648,17 @@ export const Playground = ({ config }) => {
 
       {/* Submit-verified-cell modal — native <dialog> in top layer */}
       {modal === "submit" && (
-        <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
+        <dialog ref={openDialog} tabIndex={-1} className="sg-modal-box" data-swap={modalSwap ? "true" : undefined} style={s.dialog}
                 aria-labelledby="sg-pg-modal-submit-title"
-                onClose={() => setModal(null)} onClick={onDialogClick}>
+                onClose={() => setModal(null)} onCancel={onDialogCancel} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div id="sg-pg-modal-submit-title" style={s.modalTitle}>Submit verified cell</div>
-              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                 {renderUiIcon("close")}
               </button>
             </div>
             <div className="sg-modal-body">
-            <p style={{ fontSize: 12, opacity: 0.85, marginTop: 0, marginBottom: 12 }}>
+            <p style={{ fontSize: "var(--sg-text-sm)", opacity: 0.85, marginTop: 0, marginBottom: 12 }}>
               You've put together a combination that isn't in the verified
               catalog yet. After you've run the command end-to-end on the
               target hardware, this submits a pre-filled GitHub issue that a
@@ -4267,7 +4666,7 @@ export const Playground = ({ config }) => {
             </p>
 
             <div style={s.sectionHeading}>Combination</div>
-            <code style={{ fontFamily: "Menlo, monospace", fontSize: 12 }}>
+            <code style={{ fontFamily: "var(--sg-mono)", fontSize: "var(--sg-text-xs)" }}>
               {baseTokens.length > 0 ? baseTokens.join(" / ") : [base.hw, base.variant, base.quant, base.strategy, base.nodes].filter(Boolean).join(" / ")}
             </code>
             {/* Overrides summary — the diff vs base in flag form. */}
@@ -4282,11 +4681,11 @@ export const Playground = ({ config }) => {
                   </div>
                   <pre className="sg-cmd-pre" style={{
                     margin: 0, padding: "8px 10px",
-                    background: isDark ? "#181818" : "#f5f5f5",
-                    border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-                    borderRadius: 6,
-                    fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-                    fontSize: 12, lineHeight: 1.4,
+                    background: "var(--sg-well)",
+                    border: "1px solid var(--sg-line)",
+                    borderRadius: "var(--sg-radius-inner)",
+                    fontFamily: "var(--sg-mono)",
+                    fontSize: "var(--sg-text-sm)", lineHeight: "18px",
                     maxHeight: 160, overflowY: "auto",
                     whiteSpace: "pre-wrap",
                   }}>
@@ -4308,17 +4707,17 @@ export const Playground = ({ config }) => {
 
             <div style={{ ...s.sectionHeading, marginTop: 14 }}>Attestation (all required)</div>
             <div style={s.formField}>
-              <label className="sg-checkbox-row" style={{ fontSize: 12, lineHeight: 1.45 }}>
+              <label className="sg-checkbox-row" style={{ fontSize: "var(--sg-text-sm)", lineHeight: 1.45 }}>
                 <input type="checkbox" checked={submitAttest.ranCommand}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, ranCommand: e.target.checked })} />
                 <span>I ran this exact command on the listed hardware.</span>
               </label>
-              <label className="sg-checkbox-row" style={{ fontSize: 12, lineHeight: 1.45 }}>
+              <label className="sg-checkbox-row" style={{ fontSize: "var(--sg-text-sm)", lineHeight: 1.45 }}>
                 <input type="checkbox" checked={submitAttest.reachedReady}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, reachedReady: e.target.checked })} />
                 <span>The server reached READY and answered a cURL request successfully.</span>
               </label>
-              <label className="sg-checkbox-row" style={{ fontSize: 12, lineHeight: 1.45 }}>
+              <label className="sg-checkbox-row" style={{ fontSize: "var(--sg-text-sm)", lineHeight: 1.45 }}>
                 <input type="checkbox" checked={submitAttest.outputCorrect}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, outputCorrect: e.target.checked })} />
                 <span>Output looked correct on at least one prompt.</span>
@@ -4356,7 +4755,7 @@ export const Playground = ({ config }) => {
               onChange={(e) => setSubmitDraft({ ...submitDraft, notes: e.target.value })}
             />
 
-            <p style={{ fontSize: 11, lineHeight: 1.65, color: isDark ? "#a1a1a1" : "#525252", marginTop: 10, marginBottom: 0 }}>
+            <p style={{ fontSize: "var(--sg-text-xs)", lineHeight: 1.65, color: "var(--sg-muted)", marginTop: 10, marginBottom: 0 }}>
               This button opens a pre-filled GitHub issue using the{" "}
               <code>3-playground-verified-cell.yml</code> template. A
               maintainer with the listed hardware will review and convert it
@@ -4365,23 +4764,25 @@ export const Playground = ({ config }) => {
             </div>
 
             <div className="sg-modal-foot" style={s.modalFooter}>
-              {!submitReady && (
-                <p style={s.modalFooterNote}>
-                  Check all attestations and enter an SGLang version to enable submission.
-                </p>
-              )}
+              <p data-done={submitReady ? "true" : undefined} style={{ ...s.modalFooterNote, visibility: submitReady ? "hidden" : "visible" }}>
+                Check all attestations and enter an SGLang version to enable submission.
+              </p>
               <div className="sg-modal-actions" style={{ display: "inline-flex", gap: 8, marginLeft: "auto" }}>
-                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
+                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
                 <a
                   href={submitReady ? submitUrl : undefined}
                   aria-disabled={!submitReady ? "true" : undefined}
                   target="_blank" rel="noopener noreferrer"
-                  onClick={(e) => { if (!submitReady) e.preventDefault(); else setModal(null); }}
+                  onClick={(e) => { if (!submitReady) e.preventDefault(); else closeModal(); }}
                   style={{
                     ...s.primaryBtn,
                     textDecoration: "none",
                     display: "inline-flex", alignItems: "center", gap: "6px",
-                    opacity: submitReady ? 1 : 0.4,
+                    ...(submitReady ? {} : {
+                      background: "var(--sg-well)",
+                      borderColor: "var(--sg-ctrl-line)",
+                      color: "var(--sg-muted)",
+                    }),
                     cursor: submitReady ? "pointer" : "not-allowed",
                   }}
                 >
