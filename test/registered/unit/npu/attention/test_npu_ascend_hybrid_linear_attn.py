@@ -198,6 +198,7 @@ def _make_model_runner(mamba_map):
         runner_ids=SimpleNamespace(
             state_ids=lambda _sp: object(),
             request_ids=lambda: object(),
+            reads_are_translated=False,
         ),
     )
 

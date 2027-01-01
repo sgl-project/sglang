@@ -370,25 +370,6 @@ def resolve_seqlens(
     return resolved_seqlens
 
 
-def resolve_max_seqlen(
-    source: torch.Tensor | SingletonCache | None, cu_seqlens: torch.Tensor
-) -> int:
-    """Return the maximum segment length, caching only on ``SingletonCache``.
-
-    Raw tensors have no mutable instance dictionary, so caching on them would
-    raise ``AttributeError``. They use the same calculation without a cache.
-    """
-    if isinstance(source, SingletonCache):
-        cached = getattr(source, "_max_seqlen", None)
-        if cached is None:
-            seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
-            cached = int(seq_lens.max().item())
-            source._max_seqlen = cached
-        return cached
-    seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
-    return int(seq_lens.max().item())
-
-
 def resolve_precomputed_max_seqlen(
     cu_seqlens: torch.Tensor, max_seqlen: int | torch.Tensor | None
 ) -> int:
@@ -1395,8 +1376,8 @@ class VisionAMXAttention(nn.Module):
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
+            softmax_scale=softmax_scale,
             causal=False,
-            sm_scale=softmax_scale,
         )
 
         return output

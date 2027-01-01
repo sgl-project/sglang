@@ -321,10 +321,18 @@ class DFlashAttention(nn.Module):
                 {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
             )
         elif draft_cfg.attention_sink_bias:
-            # Per-head sink bias; each TP rank owns its slice of the
-            # all-heads checkpoint tensor.
+            from sglang.srt.speculative.draft_worker_common import (
+                resolve_draft_worker_attention_backend,
+            )
+
+            # XQA reads the TP-local sinks as floats; FlashAttention expects BF16.
+            fp32_sinks = (
+                _is_npu or resolve_draft_worker_attention_backend() == "trtllm_mha"
+            )
             self.attention_sink_bias = nn.Parameter(
-                torch.empty(self.num_heads, dtype=torch.float32 if _is_npu else None),
+                torch.empty(
+                    self.num_heads, dtype=torch.float32 if fp32_sinks else None
+                ),
                 requires_grad=False,
             )
             set_weight_attrs(
@@ -442,6 +450,7 @@ class DFlashAttention(nn.Module):
                     self.q_norm.variance_epsilon,
                     kv_out=kv_out,
                     q_out=q_out,
+                    use_pdl=True,
                 )
                 q = q_out
                 if kv_out is None:
@@ -1103,7 +1112,7 @@ class DFlashDecoderLayer(nn.Module):
             return self.post_feedforward_layernorm(hidden_states), residual, None
         if mlp_kernel is None:
             return hidden_states, residual, None
-        if self.mlp_conv.fused:
+        if muse_gfx95_like:
             return hidden_states, residual, (self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
