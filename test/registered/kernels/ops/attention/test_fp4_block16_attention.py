@@ -253,6 +253,28 @@ def test_decode_attention_fp4_block16_matches_full_dequant(q_heads, kv_heads, he
     torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2)
 
 
+def test_fp8k_fp4v_store_rounding_with_non_power_of_two_scale():
+    """Layer scaling must preserve rounding at E4M3 and E2M1 midpoints."""
+    from sglang.kernels.ops.kvcache.fp8k_fp4v import store_fp8k_fp4v
+    from sglang.test.quant_ref_utils import nvfp4_kv_quantize
+
+    scale = torch.tensor(3.7, device="cuda")
+    keys = torch.full((1, 1, 64), 0.05419921875, dtype=torch.float16, device="cuda")
+    values = torch.zeros_like(keys)
+    values[..., 0] = -0.216796875
+    values[..., 1] = 1.734375
+    values[..., 16] = 0.3251953125
+    slots = torch.zeros(1, dtype=torch.int32, device="cuda")
+    key_cache = torch.empty_like(keys, dtype=torch.uint8)
+    value_cache = key_cache.new_empty((1, 1, 36))
+    store_fp8k_fp4v(keys, values, slots, key_cache, value_cache, scale, scale)
+
+    expected_k = (keys.float() / scale).to(torch.float8_e4m3fn).view(torch.uint8)
+    codes, scales = nvfp4_kv_quantize(values.flatten(0, 1), scale)
+    expected_v = torch.cat((codes, scales), dim=-1).view_as(value_cache)
+    torch.testing.assert_close((key_cache, value_cache), (expected_k, expected_v))
+
+
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("kv_heads,ratio", [(2, 1), (2, 4), (1, 8)])
 def test_fp8k_fp4v_paged_decode(head_dim, kv_heads, ratio):

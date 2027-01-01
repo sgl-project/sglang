@@ -60,18 +60,19 @@ def _store_kernel(
     values = tl.load(Values + token * stride_vt + head * stride_vh + cols).to(
         tl.float32
     )
-    key_bytes = _e4m3_byte(keys / _layer_scale(KeyScale), SOFTWARE)
+    # Approximate division can move a midpoint across an E4M3 or E2M1 rounding boundary.
+    key_bytes = _e4m3_byte(tl.div_rn(keys, _layer_scale(KeyScale)), SOFTWARE)
     tl.store(KeyCache + row * DIM + cols, key_bytes)
 
     blocks = values.reshape(DIM // 16, 16)
     global_scale = _layer_scale(ValueScale)
-    scales = tl.max(tl.abs(blocks), 1) / (6.0 * global_scale)
+    scales = tl.div_rn(tl.max(tl.abs(blocks), 1), 6.0 * global_scale)
     scale_bytes = _e4m3_byte(scales, SOFTWARE)
     if SOFTWARE:
         factors = e4m3_from_byte(scale_bytes)
     else:
         factors = scale_bytes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    inv = tl.where(factors != 0, 1.0 / (factors * global_scale), 0.0)
+    inv = tl.where(factors != 0, tl.div_rn(1.0, factors * global_scale), 0.0)
     normalized = blocks * inv[:, None]
     codes = _fp4_e2m1_code_rne(normalized) | ((normalized < 0).to(tl.uint8) << 3)
     low, high = tl.split(codes.reshape(DIM // 2, 2))
