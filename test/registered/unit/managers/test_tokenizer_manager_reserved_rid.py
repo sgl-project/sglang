@@ -106,6 +106,40 @@ class TestHealthGenerateProbe(CustomTestCase):
         self.assertEqual(manager.finished, manager.minted)
         self.assertEqual(manager.server_status, ServerStatus.Up)
 
+    def test_probe_exception_is_logged_and_returns_503_immediately(self):
+        class _FailingProbeManager(_ProbeManager):
+            async def generate_request(self, obj, request):
+                self.admitted.append(obj.rid)
+                raise TypeError("Unexpected keyword argument 'max_tokens'")
+                yield {}  # pragma: no cover
+
+        manager = _FailingProbeManager()
+        enter_scope(
+            self,
+            get_context().override_server_args(
+                disaggregation_mode=DisaggregationMode.NULL.value
+            ),
+        )
+        prior = http_server.get_global_state()
+        http_server.set_global_state(SimpleNamespace(tokenizer_manager=manager))
+        try:
+            request = SimpleNamespace(url=SimpleNamespace(path="/health_generate"))
+            tic = time.monotonic()
+            with self.assertLogs(http_server.logger, level="ERROR") as logs:
+                response = asyncio.run(http_server.health_generate(request))
+            elapsed = time.monotonic() - tic
+        finally:
+            http_server._global_state = prior
+
+        self.assertEqual(response.status_code, 503)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(manager.admitted, manager.minted)
+        self.assertEqual(manager.finished, manager.minted)
+        self.assertEqual(manager.server_status, ServerStatus.UnHealthy)
+        self.assertTrue(
+            any("Unexpected keyword argument 'max_tokens'" in msg for msg in logs.output)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

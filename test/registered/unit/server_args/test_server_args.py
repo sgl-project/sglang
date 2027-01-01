@@ -573,6 +573,51 @@ class TestPrepareServerArgs(CustomTestCase):
                     resolution_result(args, "optimistic_prefill_attempts"), expected
                 )
 
+    def test_preferred_sampling_params_rejects_unknown_keys_at_startup(self):
+        for skip_tokenizer_init in (False, True):
+            with self.subTest(skip_tokenizer_init=skip_tokenizer_init):
+                args = ServerArgs(
+                    model_path="dummy",
+                    preferred_sampling_params='{"max_tokens": 256, "temperature": 0.7}',
+                    skip_tokenizer_init=skip_tokenizer_init,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid --preferred-sampling-params.*max_tokens"
+                ):
+                    handle_other_validations(args)
+
+    def test_preferred_sampling_params_rejects_non_object_json(self):
+        args = ServerArgs(
+            model_path="dummy",
+            preferred_sampling_params="[1, 2, 3]",
+        )
+        with self.assertRaisesRegex(
+            ValueError, "--preferred-sampling-params must be a JSON object"
+        ):
+            handle_other_validations(args)
+
+    def test_preferred_sampling_params_accepts_valid_and_schema_only_keys(self):
+        for raw, expected in (
+            (
+                '{"max_new_tokens": 256, "temperature": 0.7}',
+                {"max_new_tokens": 256, "temperature": 0.7},
+            ),
+            (
+                '{"use_remaining_context": true, "temperature": 0.5}',
+                {"use_remaining_context": True, "temperature": 0.5},
+            ),
+            ("{}", {}),
+        ):
+            with self.subTest(raw=raw):
+                args = ServerArgs(
+                    model_path="dummy",
+                    preferred_sampling_params=raw,
+                )
+                handle_other_validations(args)
+                self.assertEqual(
+                    resolution_result(args, "preferred_sampling_params"), expected
+                )
+
     def test_radix_eviction_policy_explicitness_is_preserved(self):
         omitted = prepare_server_args(["--model-path", "dummy"])
         separated = prepare_server_args(

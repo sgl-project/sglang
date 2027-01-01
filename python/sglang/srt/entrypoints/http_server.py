@@ -882,14 +882,43 @@ async def health_generate(request: Request) -> Response:
     # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
     tic = time.time()
     while time.time() < tic + HEALTH_CHECK_TIMEOUT:
-        await asyncio.sleep(1)
+        if not task.done():
+            await asyncio.wait({task}, timeout=1)
+        else:
+            await asyncio.sleep(1)
         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
-            task.cancel()
+            if task.done() and not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logger.warning(
+                        f"Health check task raised an exception: {exc}",
+                        exc_info=exc,
+                    )
+            else:
+                task.cancel()
             _global_state.tokenizer_manager.finish_health_check(rid)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
             return Response(status_code=200)
+        if task.done() and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error(
+                    f"Health check failed with exception: {exc}",
+                    exc_info=exc,
+                )
+                _global_state.tokenizer_manager.finish_health_check(rid)
+                _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+                return Response(status_code=503)
 
-    task.cancel()
+    if task.done() and not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                f"Health check failed with exception: {exc}",
+                exc_info=exc,
+            )
+    else:
+        task.cancel()
     tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
     last_receive_time = time.strftime(
         "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
