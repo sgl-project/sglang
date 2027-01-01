@@ -157,10 +157,10 @@ class RadixKey:
         return t if n == len(t) else t[:n]
 
     def __len__(self) -> int:
-        n = self._raw_len()
-        if self.is_bigram:
-            return n - 1 if n > 0 else 0
-        return n
+        n = len(self.token_ids)
+        if self.limit is not None and self.limit < n:
+            n = self.limit
+        return (n - 1 if n > 0 else 0) if self.is_bigram else n
 
     # TODO(Jialin): vectorize with numpy without PyLong boxing
     def __iter__(self) -> Iterator:
@@ -217,8 +217,30 @@ class RadixKey:
     def page_aligned(self, page_size: int) -> RadixKey:
         if page_size == 1:
             return self
-        aligned_len = len(self) // page_size * page_size
+        key_len = len(self)
+        aligned_len = (key_len // page_size) * page_size
+        if aligned_len == key_len and self.limit is None:
+            return self
         return self[:aligned_len]
+
+    def page_aligned_view(self, page_size: int) -> RadixKey:
+        """Page-aligned view via ``limit`` without copying ``token_ids``."""
+        if page_size == 1:
+            return self
+        key_len = len(self)
+        aligned_len = (key_len // page_size) * page_size
+        if aligned_len == key_len:
+            return self
+        raw_limit = aligned_len + int(self.is_bigram and aligned_len > 0)
+        return RadixKey(
+            self.token_ids,
+            self.extra_key,
+            self.is_bigram,
+            raw_limit,
+            self.cache_salt,
+            self.request_cache_salt,
+            self.media_identity,
+        )
 
     def maybe_to_bigram_view(
         self,
@@ -251,16 +273,37 @@ class RadixKey:
 
     def match_at(self, other: RadixKey, offset: int, page_size: int = 1) -> int:
         """Match without slicing while preserving bigram boundaries and limit semantics."""
-        self._check_compatible(other)
+        if self.extra_key != other.extra_key or self.cache_salt != other.cache_salt:
+            self._check_compatible(other)
         if self.is_bigram != other.is_bigram:
             raise ValueError("RadixKey operations require matching bigram modes")
-        if offset < 0 or offset > len(other):
-            raise IndexError(f"RadixKey offset out of range: {offset}")
         t0, t1 = self.token_ids, other.token_ids
         assert type(t0) is type(t1), (type(t0), type(t1))
-        n = min(self._raw_len(), other._raw_len() - offset)
+        len_t0, len_t1 = len(t0), len(t1)
+        raw0 = self.limit if self.limit is not None and self.limit < len_t0 else len_t0
+        raw1 = (
+            other.limit if other.limit is not None and other.limit < len_t1 else len_t1
+        )
+        len_self = (raw0 - 1 if raw0 > 0 else 0) if self.is_bigram else raw0
+        len_other = (raw1 - 1 if raw1 > 0 else 0) if self.is_bigram else raw1
+        if offset < 0 or offset > len_other:
+            raise IndexError(f"RadixKey offset out of range: {offset}")
+        n = raw0 if raw0 < raw1 - offset else raw1 - offset
         if self.media_identity.boundaries or other.media_identity.boundaries:
             n = self.media_identity.common_prefix(other.media_identity, offset, n)
+
+        # Fast-path full-node matches (internal hops) and immediate mismatches.
+        if n == 0 or t0[0] != t1[offset]:
+            return 0
+        if n == 1 or (
+            t0[n - 1] == t1[offset + n - 1]
+            and (t0 if n == len_t0 else t0[:n])
+            == (t1 if offset == 0 and n == len_t1 else t1[offset : offset + n])
+        ):
+            matched = min(n - int(self.is_bigram), len_self, len_other - offset)
+            return max(
+                0, (matched // page_size) * page_size if page_size > 1 else matched
+            )
 
         # Exponential search for the first diverging token: gallop in doubling
         # windows (one C-level slice compare each), then binary-search the window
@@ -283,10 +326,10 @@ class RadixKey:
             step *= 2
 
         if self.is_bigram:
-            matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))
+            matched = max(0, min(matched_tokens - 1, len_self, len_other - offset))
             return (matched // page_size) * page_size if page_size > 1 else matched
 
-        matched_tokens = min(matched_tokens, len(self), len(other) - offset)
+        matched_tokens = min(matched_tokens, len_self, len_other - offset)
         if page_size == 1:
             return matched_tokens
         return (matched_tokens // page_size) * page_size
@@ -502,7 +545,7 @@ class RadixCache(BasePrefixCache):
         if self.disable or len(key) == 0:
             return self._empty_match_result
 
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned_view(self.page_size)
 
         if len(key) == 0:
             return self._empty_match_result
@@ -519,7 +562,7 @@ class RadixCache(BasePrefixCache):
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if self.disable or len(key) == 0:
             return
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned_view(self.page_size)
         if len(key) == 0:
             return
         self._match_prefix_helper(self.root_node, key)
@@ -534,7 +577,7 @@ class RadixCache(BasePrefixCache):
         inserted_len = params.inserted_len
 
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned_view(self.page_size)
         if value is not None:
             value = value[: len(key)]
         else:
@@ -755,13 +798,14 @@ class RadixCache(BasePrefixCache):
         access_time = time.monotonic()
         node.last_access_time = access_time
 
-        child_key = key.child_key(self.page_size)
+        key_len, key_offset = len(key), 0
+        child_key = key.child_key_at(0, self.page_size)
 
         value = []
-        while len(key) > 0 and child_key in node.children.keys():
+        while key_offset < key_len and child_key in node.children:
             child = node.children[child_key]
             child.last_access_time = access_time
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
             if prefix_len < len(child.key):
                 new_node = self._split_node(child.key, child, prefix_len)
                 value.append(new_node.value)
@@ -770,10 +814,10 @@ class RadixCache(BasePrefixCache):
             else:
                 value.append(child.value)
                 node = child
-                key = key[prefix_len:]
+                key_offset += prefix_len
 
-                if len(key):
-                    child_key = key.child_key(self.page_size)
+                if key_offset < key_len:
+                    child_key = key.child_key_at(key_offset, self.page_size)
 
         return value, node
 
@@ -782,7 +826,7 @@ class RadixCache(BasePrefixCache):
         # New node inherits child's priority (represents shared prefix)
         new_node = TreeNode(priority=child.priority)
         new_node.hit_count = child.hit_count
-        new_node.children = {key[split_len:].child_key(self.page_size): child}
+        new_node.children = {key.child_key_at(split_len, self.page_size): child}
         new_node.parent = child.parent
         new_node.lock_ref = child.lock_ref
         new_node.key = child.key[:split_len]
@@ -820,19 +864,20 @@ class RadixCache(BasePrefixCache):
         node.last_access_time = access_time
         # Update priority along the path (take max to propagate higher priority)
         node.priority = max(node.priority, priority)
-        if len(key) == 0:
+        key_len = len(key)
+        if key_len == 0:
             return 0, node
 
-        child_key = key.child_key(self.page_size)
+        child_key = key.child_key_at(0, self.page_size)
 
         total_prefix_length = 0
-        while len(key) > 0 and child_key in node.children.keys():
+        while total_prefix_length < key_len and child_key in node.children:
             node = node.children[child_key]
             node.last_access_time = access_time
-            prefix_len = node.key.match(key, page_size=self.page_size)
+            prefix_len = node.key.match_at(
+                key, total_prefix_length, page_size=self.page_size
+            )
             total_prefix_length += prefix_len
-            key = key[prefix_len:]
-            value = value[prefix_len:]
 
             if prefix_len < len(node.key):
                 new_node = self._split_node(node.key, node, prefix_len)
@@ -843,18 +888,26 @@ class RadixCache(BasePrefixCache):
             # Nodes this request already inserted were counted back then.
             if total_prefix_length > inserted_len:
                 self._inc_hit_count(node)
-            if len(key):
-                child_key = key.child_key(self.page_size)
+            if total_prefix_length < key_len:
+                child_key = key.child_key_at(total_prefix_length, self.page_size)
 
-        if len(key):
+        if total_prefix_length < key_len:
+            tail_key = (
+                key
+                if total_prefix_length == 0 and key.limit is None
+                else key[total_prefix_length:]
+            )
+            tail_value = (
+                value if total_prefix_length == 0 else value[total_prefix_length:]
+            )
             new_node = TreeNode(priority=priority)
             new_node.parent = node
-            new_node.key = key
-            new_node.value = value.clone()
-            if total_prefix_length + len(key) > inserted_len:
+            new_node.key = tail_key
+            new_node.value = tail_value.clone()
+            if key_len > inserted_len:
                 self._inc_hit_count(new_node)
             node.children[child_key] = new_node
-            self.evictable_size_ += len(key)
+            self.evictable_size_ += len(tail_key)
             self._update_leaf_status(node)
             self._update_leaf_status(new_node)
             # Hash will be computed lazily during event emission
