@@ -510,7 +510,12 @@ def build_modelopt_fp8_transformer(
             "BF16 fallback patterns are enabled, but --base-transformer-dir was not provided."
         )
 
-    output_path = prepare_output_dir(source_dir, output_dir, overwrite=overwrite)
+    output_path = prepare_output_dir(
+        source_dir,
+        output_dir,
+        overwrite=overwrite,
+        additional_input_paths=(base_dir, backbone_ckpt_path),
+    )
 
     if is_ltx2_export:
         source_weight_map = {
