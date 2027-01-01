@@ -11,7 +11,10 @@ scans the vocabulary in the chain sampler. Here instead:
 2. ``merge_shard_topk``: softcap the ``world * W`` candidates as
    ``gathered_softcap_logits`` does, sort by (value desc, id asc) and keep the
    first ``max_top_k``;
-3. ``sparse_chain_speculative_sampling``: the accept rule and residual resample of
+3. with a top-p, ``keep_nucleus`` drops the support tokens outside the nucleus. The
+   top-p counts the mass of the whole vocabulary, so each rank also sends the
+   log-sum-exp of its shard (``shard_softcap_logsumexp``);
+4. ``sparse_chain_speculative_sampling``: the accept rule and residual resample of
    ``chain_speculative_sampling_triton`` with p the softmax over the row's kept
    top-k and q looked up in the selector's candidates.
 
@@ -47,24 +50,26 @@ def _pack_shard_topk_kernel(
     vals_row_stride,
     ids_row_stride,
     col_offset,
+    out_row_stride,
     W: tl.constexpr,
 ):
-    # out[row] = [float bits of the W values | W global ids], int32.
+    # out[row] = [float bits of the W values | W global ids | log-sum-exp], int32.
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, W)
     v = tl.load(vals_ptr + row * vals_row_stride + offs)
     i = tl.load(ids_ptr + row * ids_row_stride + offs).to(tl.int32) + col_offset
-    base = out_ptr + row * (2 * W)
+    base = out_ptr + row * out_row_stride
     tl.store(base + offs, v.to(tl.int32, bitcast=True))
     tl.store(base + W + offs, i)
 
 
 @triton.jit
 def _merge_support_kernel(
-    gathered_ptr,  # [world, rows, 2W] int32
+    gathered_ptr,  # [world, rows, row_stride] int32, row_stride >= 2W
     sup_vals_ptr,  # [rows, K_BLOCK] fp32, softcapped, sorted desc
     sup_ids_ptr,  # [rows, K_BLOCK] int32
     num_rows,
+    row_stride,
     softcap,
     W: tl.constexpr,
     WORLD: tl.constexpr,
@@ -76,7 +81,7 @@ def _merge_support_kernel(
     valid = offs < WORLD * W
     r = (offs // W).to(tl.int64)
     c = (offs % W).to(tl.int64)
-    base = gathered_ptr + (r * num_rows + row) * (2 * W)
+    base = gathered_ptr + (r * num_rows + row) * row_stride
     bits = tl.load(base + c, mask=valid, other=0)
     ids = tl.load(base + W + c, mask=valid, other=0)
     x = bits.to(tl.float32, bitcast=True)
@@ -100,6 +105,82 @@ def _merge_support_kernel(
     keep = offs < K_BLOCK
     tl.store(sup_vals_ptr + row * K_BLOCK + offs, out_vals, mask=keep)
     tl.store(sup_ids_ptr + row * K_BLOCK + offs, out_ids, mask=keep)
+
+
+@triton.jit
+def _shard_softcap_lse_kernel(
+    x_ptr,  # [rows, valid] fp32 raw logits
+    x_row_stride,
+    temps_ptr,  # [rows // slots, 1] fp32
+    temps_stride,
+    out_ptr,  # fp32, one every out_stride
+    out_stride,
+    valid,
+    softcap,
+    slots,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    temperature = tl.load(temps_ptr + (row // slots) * temps_stride).to(tl.float32)
+    offs = tl.arange(0, BLOCK)
+    top = float("-inf")
+    total = 0.0
+    for start in range(0, valid, BLOCK):
+        col = start + offs
+        x = tl.load(x_ptr + row * x_row_stride + col, mask=col < valid, other=0.0)
+        x = libdevice.tanh(x / softcap) * softcap / temperature
+        x = tl.where(col < valid, x, float("-inf"))
+        new_top = tl.maximum(top, tl.max(x, axis=0))
+        total = total * tl.exp(top - new_top) + tl.sum(tl.exp(x - new_top), axis=0)
+        top = new_top
+    tl.store(out_ptr + row * out_stride, top + tl.log(total))
+
+
+@triton.jit
+def _keep_nucleus_kernel(
+    sup_vals_ptr,  # [rows, K_BLOCK] fp32, sorted desc, updated in place
+    lse_ptr,  # [world, rows] fp32, one every lse_row_stride
+    lse_world_stride,
+    lse_row_stride,
+    temps_ptr,
+    temps_stride,
+    top_ks_ptr,
+    top_ps_ptr,
+    max_top_k,
+    slots,
+    WORLD: tl.constexpr,
+    WORLD_BLOCK: tl.constexpr,
+    K_BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req = row // slots
+    offs = tl.arange(0, K_BLOCK)
+    temperature = tl.load(temps_ptr + req * temps_stride).to(tl.float32)
+    top_p = tl.load(top_ps_ptr + req).to(tl.float32)
+    top_k = tl.load(top_ks_ptr + req).to(tl.int32)
+    kept = offs < tl.minimum(tl.maximum(top_k, 1), max_top_k)
+    vals = tl.load(sup_vals_ptr + row * K_BLOCK + offs)
+    z = tl.where(kept, vals / temperature, float("-inf"))
+    top = tl.max(z, axis=0)
+    e = tl.where(kept, tl.exp(z - top), 0.0)
+    kept_sum = tl.sum(e, axis=0)
+    w = tl.arange(0, WORLD_BLOCK).to(tl.int64)
+    lse = tl.load(
+        lse_ptr + w * lse_world_stride + row * lse_row_stride,
+        mask=w < WORLD,
+        other=float("-inf"),
+    )
+    # The probabilities and top_p, both times the sum over the vocabulary. The kept
+    # tokens are part of it, so rounding must not make it smaller than their sum.
+    whole = tl.maximum(tl.sum(tl.exp(lse - top), axis=0), kept_sum)
+    before = tl.cumsum(e, axis=0) - e
+    inside = kept & ((before < top_p * whole) | (offs == 0) | (top_p >= 1.0))
+    # Tokens as likely as the last one inside stay, as in FlashInfer's top-p.
+    last = tl.min(tl.where(inside, z, float("inf")), axis=0)
+    tl.store(
+        sup_vals_ptr + row * K_BLOCK + offs,
+        tl.where(kept & (z >= last), vals, float("-inf")),
+    )
 
 
 @triton.jit
@@ -236,16 +317,76 @@ def _sparse_chain_accept_kernel(
     tl.store(bonus_ptr + pid, final_token.to(tl.int64))
 
 
+def shard_softcap_logsumexp(
+    logits_shard: torch.Tensor,
+    *,
+    softcap: float,
+    temperatures: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Per row, the log-sum-exp of the shard's softcapped logits over the temperature,
+    into the fp32 view ``out``. ``temperatures`` has one entry per request, whose rows
+    are adjacent."""
+    rows, width = logits_shard.shape
+    temps = temperatures.reshape(-1, 1)
+    _shard_softcap_lse_kernel[(rows,)](
+        logits_shard,
+        logits_shard.stride(0),
+        temps,
+        temps.stride(0),
+        out,
+        out.stride(0),
+        width,
+        softcap,
+        rows // temps.shape[0],
+        BLOCK=1024,
+    )
+
+
+def keep_nucleus(
+    sup_vals: torch.Tensor,
+    *,
+    shard_lse: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    max_top_k: int,
+) -> None:
+    """Set the values of support tokens outside each row's top-p nucleus to -inf, in
+    place. ``shard_lse``: fp32 ``[world, rows]`` of ``shard_softcap_logsumexp``."""
+    rows, k_block = sup_vals.shape
+    world = shard_lse.shape[0]
+    temps = temperatures.reshape(-1, 1)
+    _keep_nucleus_kernel[(rows,)](
+        sup_vals,
+        shard_lse,
+        shard_lse.stride(0),
+        shard_lse.stride(1),
+        temps,
+        temps.stride(0),
+        top_ks.contiguous(),
+        top_ps.contiguous(),
+        max_top_k,
+        rows // temps.shape[0],
+        WORLD=world,
+        WORLD_BLOCK=max(2, triton.next_power_of_2(world)),
+        K_BLOCK=k_block,
+    )
+
+
 def pack_shard_topk(
-    logits_shard: torch.Tensor, *, max_top_k: int, col_offset: int
+    logits_shard: torch.Tensor, *, max_top_k: int, col_offset: int, extra: int = 0
 ) -> torch.Tensor:
-    """``[rows, 2W]`` int32 of the top ``shard_topk_width(max_top_k)`` raw logits of
-    a contiguous fp32 vocab shard: their float bits, then their global ids."""
+    """``[rows, 2W + extra]`` int32 of the top ``shard_topk_width(max_top_k)`` raw
+    logits of a contiguous fp32 vocab shard: their float bits, then their global ids.
+    The caller fills the ``extra`` columns."""
     assert logits_shard.dtype == torch.float32 and logits_shard.is_contiguous()
     rows = logits_shard.shape[0]
     w = shard_topk_width(max_top_k)
     vals, ids = radix_topk(logits_shard, w, sorted=False)
-    out = torch.empty((rows, 2 * w), dtype=torch.int32, device=logits_shard.device)
+    out = torch.empty(
+        (rows, 2 * w + extra), dtype=torch.int32, device=logits_shard.device
+    )
     _pack_shard_topk_kernel[(rows,)](
         vals,
         ids,
@@ -253,6 +394,7 @@ def pack_shard_topk(
         vals.stride(0),
         ids.stride(0),
         col_offset,
+        out.stride(0),
         W=w,
     )
     return out
@@ -262,13 +404,13 @@ def merge_shard_topk(
     gathered: torch.Tensor, *, world: int, softcap: float, max_top_k: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Top-``max_top_k`` support of the full softcapped rows from the rank-major
-    all-gather ``[world * rows, 2W]`` of ``pack_shard_topk``.
+    all-gather ``[world * rows, 2W + extra]`` of ``pack_shard_topk``.
 
     Returns ``(sup_vals [rows, K] fp32 sorted desc, sup_ids [rows, K] int32)``;
     columns ``>= max_top_k`` are padding.
     """
     rows = gathered.shape[0] // world
-    w = gathered.shape[1] // 2
+    w = shard_topk_width(max_top_k)
     k_block = max(16, triton.next_power_of_2(max_top_k))
     sup_vals = torch.empty((rows, k_block), dtype=torch.float32, device=gathered.device)
     sup_ids = torch.empty((rows, k_block), dtype=torch.int32, device=gathered.device)
@@ -277,6 +419,7 @@ def merge_shard_topk(
         sup_vals,
         sup_ids,
         rows,
+        gathered.shape[1],
         softcap,
         W=w,
         WORLD=world,

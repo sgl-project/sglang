@@ -1418,6 +1418,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 device=self.device,
                 block_size=int(self.block_size),
                 selector_top_k=self.selector.top_k,
+                shard_width=unwrap_lora_layer(
+                    self.target_worker.model_runner.model.lm_head
+                ).num_embeddings_per_partition,
                 tp_group=get_parallel().tp_group,
             )
 
@@ -4220,6 +4223,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 tp_group=get_parallel().tp_group,
                 logits_shard=logits,
                 max_top_k=draft_input.max_top_k,
+                sampling_info=info,
             )
             if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
                 target_predict = target_lp.deferred_argmax(logits).view(
