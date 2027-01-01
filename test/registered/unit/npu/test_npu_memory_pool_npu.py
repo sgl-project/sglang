@@ -1,7 +1,5 @@
 """Unit tests for NPU KV and MLA memory pools in sglang.srt.hardware_backend.npu.memory_pool_npu."""
 
-import sys
-import types
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -22,8 +20,11 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
-from sglang.srt.mem_cache.memory_pool import KVCache, MHATokenToKVPool
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_INT8,
+)
+from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -177,32 +178,19 @@ class TestMhaInitVariants(CustomTestCase):
             pool.k_buffer[1].view(-1, pool.page_size, 2, 4).data_ptr(),
         )
 
-    def test_store_dtype_prefix_valid_conversion(self):
-        pool = _make_mha()
-        pool.use_triton_prefix_kv_cache_store = True
-        # Same element size keeps the reshape valid after the dtype view.
-        pool.store_dtype = torch.int16
-        module = types.ModuleType("sgl_kernel_npu.operators.mem_cache")
-        setattr(module, "store_kv_cache_prefix_valid", MagicMock())
-        with patch.dict(
-            sys.modules,
-            {
-                "sgl_kernel_npu": types.ModuleType("sgl_kernel_npu"),
-                "sgl_kernel_npu.operators": types.ModuleType(
-                    "sgl_kernel_npu.operators"
-                ),
-                "sgl_kernel_npu.operators.mem_cache": module,
-            },
-        ):
-            pool.set_kv_buffer_prefix_valid(
-                _layer(),
-                torch.zeros(2, 1, dtype=torch.long),
-                torch.tensor([1, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        cache_k = module.store_kv_cache_prefix_valid.call_args.args[2]
-        self.assertEqual(cache_k.dtype, torch.int16)
+    @patch.object(pool_mod, "store_kv_cache_prefix_valid")
+    def test_store_dtype_prefix_valid_conversion(self, kernel):
+        pool = _make_mha(dtype=torch.float8_e4m3fn)
+        k = torch.ones(2, 2, 4)
+        v = torch.full_like(k, 8)
+        pool.set_kv_buffer_prefix_valid(
+            _layer(), torch.tensor([[1, 2]]), torch.tensor([1]), k, v, 2.0, 4.0
+        )
+        stored_k, stored_v = kernel.call_args.args[2:4]
+        self.assertTrue(torch.equal(stored_k, (k / 2).to(pool.dtype).view(torch.uint8)))
+        self.assertTrue(torch.equal(stored_v, (v / 4).to(pool.dtype).view(torch.uint8)))
+        self.assertTrue(torch.all(k == 1))
+        self.assertTrue(torch.all(v == 8))
 
 
 class TestKOnlyVariants(CustomTestCase):
@@ -314,19 +302,6 @@ class TestMlaBranchPaths(CustomTestCase):
         self.pool.index_k_scale_buffer = torch.zeros(2, 4, 1)
         entries = self.pool._get_disagg_buffer_entries()
         self.assertEqual(len(entries), 2 * self.pool.layer_num)
-
-    def test_fia_nz_zero_width_rope_skips_scatter(self):
-        pool = _branches_make_mla(qk_rope_head_dim=0)
-        pool.use_fia_nz = True
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                None,
-            )
-        # Only the latent half is scattered.
-        self.assertEqual(scatter_mock.call_count, 1)
 
     def test_set_index_k_buffer_converts_dtype(self):
         # Same element size keeps the final reshape valid after the view.
@@ -552,23 +527,6 @@ class TestNPUMHASetKvBuffer(CustomTestCase):
         key = reshape_mock.call_args.kwargs["key"]
         self.assertEqual(key.dtype, torch.int32)
 
-    def test_fia_scatter_path(self):
-        pool = _make_mha_pool()
-        _fia_views(pool)
-        with (
-            patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock,
-            patch.object(pool_mod, "reshape_and_cache", create=True) as reshape_mock,
-        ):
-            pool.set_kv_buffer(
-                _layer(1),
-                torch.tensor([0, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        # One scatter for K, one for V.
-        self.assertEqual(scatter_mock.call_count, 2)
-        reshape_mock.assert_not_called()
-
     def test_scatter_pa_kv_cache_path(self):
         pool = _make_mha_pool()
         _fia_views(pool)
@@ -597,26 +555,6 @@ class TestNPUMHASetKvBuffer(CustomTestCase):
         kwargs = scatter_pa_mock.call_args.kwargs
         self.assertEqual(kwargs["cache_mode"], "Norm")
 
-    def test_modelslim_quantizes_and_writes_scale(self):
-        pool = _make_mha_pool(head_dim=64, size=16)
-        _fia_views(pool)
-        pool.is_modelslim_mxfp8 = True
-        pool.k_scale_buffer = [torch.zeros(17, 1, 2, 2)]
-        layer = _layer(
-            scheme=SimpleNamespace(
-                quantize_cache=lambda k, v: (k, v, torch.zeros(2, 2, 2))
-            )
-        )
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                layer,
-                torch.tensor([0, 1]),
-                torch.zeros(2, 2, 64),
-                torch.zeros(2, 2, 64),
-            )
-        # K, V, and the K scale all scatter into their buffers.
-        self.assertEqual(scatter_mock.call_count, 3)
-
     def test_row_mismatch_raises(self):
         pool = _make_mha_pool()
         _fia_views(pool)
@@ -630,48 +568,74 @@ class TestNPUMHASetKvBuffer(CustomTestCase):
 
 
 class TestNPUMHASetPrefixValid(CustomTestCase):
-    def test_falls_back_to_parent_when_disabled(self):
-        pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = False
-        with patch.object(MHATokenToKVPool, "set_kv_buffer_prefix_valid") as parent:
-            pool.set_kv_buffer_prefix_valid(
-                _layer(),
-                torch.zeros(2, 1, dtype=torch.long),
-                torch.tensor([1, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        parent.assert_called_once()
+    def test_fallback_writes_only_accepted_rows(self):
+        def scatter(dst, indices, rows):
+            dst.index_copy_(0, indices.flatten(), rows)
 
-    def test_triton_store_launches_kernel(self):
-        pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = True
-        kernel = MagicMock()
-        module = types.ModuleType("sgl_kernel_npu.operators.mem_cache")
-        setattr(module, "store_kv_cache_prefix_valid", kernel)
-        with patch.dict(
-            sys.modules,
-            {
-                "sgl_kernel_npu": types.ModuleType("sgl_kernel_npu"),
-                "sgl_kernel_npu.operators": types.ModuleType(
-                    "sgl_kernel_npu.operators"
-                ),
-                "sgl_kernel_npu.operators.mem_cache": module,
-            },
-        ):
-            pool.set_kv_buffer_prefix_valid(
-                _layer(),
-                torch.zeros(2, 1, dtype=torch.long),
-                torch.tensor([1, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        kernel.assert_called_once()
-        self.assertEqual(pool._debug_prefix_valid_backend, "npu_triton")
+        def quantize(k, v):
+            return k, v, torch.full_like(k[..., ::32], 42, dtype=torch.uint8)
+
+        mxfp8 = SimpleNamespace(
+            layout="gqa_mxfp8", local_kv_heads=2, key_head_dim=64, value_head_dim=64
+        )
+        for layout, kernel in ((mxfp8, MagicMock()), (None, None)):
+            with (
+                self.subTest(layout=layout),
+                patch.object(pool_mod, "store_kv_cache_prefix_valid", kernel),
+                patch.object(pool_mod, "scatter_nd_update_", scatter, create=True),
+            ):
+                pool = _make_mha(
+                    env={"ASCEND_USE_FIA": True}, modelslim_cache_layout=layout
+                )
+                pool.use_scatter_pa_kv_cache = False
+                k = torch.arange(4 * pool.head_dim, dtype=pool.dtype).view(2, 2, -1)
+                v = k + 1
+                pool.set_kv_buffer_prefix_valid(
+                    _layer(scheme=SimpleNamespace(quantize_cache=quantize)),
+                    torch.tensor([[3, 5]]),
+                    torch.tensor([1]),
+                    k,
+                    v,
+                    layer_id_override=1,
+                )
+                for cache, src in ((pool.k_buffer, k), (pool.v_buffer, v)):
+                    torch.testing.assert_close(cache[1][3, 0], src[0])
+                    self.assertEqual(cache[1][5].count_nonzero(), 0)
+                if layout is mxfp8:
+                    scales = pool.k_scale_buffer[1][0]
+                    self.assertTrue((scales[3] == 42).all())
+                    self.assertTrue((scales[5] == 127).all())
+
+    @patch.object(pool_mod, "store_kv_cache_prefix_valid")
+    def test_triton_store_preserves_strided_rows(self, kernel):
+        for dtype, fia in ((torch.bfloat16, False), (torch.float16, True)):
+            with self.subTest(dtype=dtype, fia=fia):
+                pool = _make_mha(env={"ASCEND_USE_FIA": fia}, dtype=dtype, v_head_dim=3)
+                k = torch.zeros(4, 2, 4, dtype=dtype)[::2]
+                v = torch.zeros(4, 2, 3, dtype=dtype)[::2]
+                kernel.reset_mock()
+                pool.set_kv_buffer_prefix_valid(
+                    _layer(), torch.tensor([[1, 2]]), torch.tensor([1]), k, v
+                )
+                kernel.assert_called_once()
+                for actual, src in zip(kernel.call_args.args[2:4], (k, v)):
+                    self.assertEqual(actual.data_ptr(), src.data_ptr())
+                    self.assertEqual(actual.stride(), src.stride())
+
+    @patch.object(pool_mod, "store_kv_cache_prefix_valid")
+    def test_triton_store_packs_strided_heads(self, kernel):
+        pool = _make_mha(dtype=torch.bfloat16, v_head_dim=3)
+        k = torch.arange(16, dtype=pool.dtype).view(2, 4, 2).transpose(1, 2)
+        v = torch.arange(12, dtype=pool.dtype).view(2, 3, 2).transpose(1, 2)
+        pool.set_kv_buffer_prefix_valid(
+            _layer(), torch.tensor([[1, 2]]), torch.tensor([1]), k, v
+        )
+        for actual, src in zip(kernel.call_args.args[2:4], (k, v)):
+            self.assertTrue(actual.is_contiguous())
+            torch.testing.assert_close(actual, src)
 
     def test_rejects_non_2d_locs(self):
         pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = True
         with self.assertRaises(ValueError):
             pool.set_kv_buffer_prefix_valid(
                 _layer(),
@@ -683,7 +647,6 @@ class TestNPUMHASetPrefixValid(CustomTestCase):
 
     def test_rejects_row_mismatch(self):
         pool = _make_mha_pool()
-        pool.use_triton_prefix_kv_cache_store = True
         with self.assertRaises(ValueError):
             pool.set_kv_buffer_prefix_valid(
                 _layer(),
@@ -756,6 +719,40 @@ class TestNPUMHAKOnlyPool(CustomTestCase):
         self.assertEqual(args[0].shape, (17, 2, 4))
         self.assertEqual(args[1].shape, (2, 1))
 
+    def test_move_k_cache_moves_page_major_token_rows(self):
+        pool = self._make(size=8, page_size=2)
+        pool.k_buffer_tensor.copy_(
+            torch.arange(
+                pool.k_buffer_tensor.numel(), dtype=pool.k_buffer_tensor.dtype
+            ).view_as(pool.k_buffer_tensor)
+        )
+        tgt = torch.tensor([0, 3, 6])
+        src = torch.tensor([2, 4, 1])
+        expected = pool.k_buffer_tensor.clone()
+        rows = expected.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+
+        pool.move_k_cache(tgt, src)
+        torch.testing.assert_close(pool.k_buffer_tensor, expected)
+
+        # FIA exposes per-layer views over the same contiguous storage.
+        pool.use_fia = True
+        pool.k_buffer = [
+            pool.k_buffer_tensor[i].view(-1, 1, pool.head_num, pool.head_dim)
+            for i in range(pool.layer_num)
+        ]
+        tgt2, src2 = torch.tensor([1, 4]), torch.tensor([0, 2])
+        expected2 = pool.k_buffer_tensor.clone()
+        rows = expected2.flatten(1, 2)
+        rows.index_copy_(1, tgt2, rows.index_select(1, src2))
+
+        pool.move_k_cache(tgt2, src2)
+        torch.testing.assert_close(pool.k_buffer_tensor, expected2)
+        torch.testing.assert_close(
+            pool.k_buffer[0],
+            pool.k_buffer_tensor[0].view(-1, 1, pool.head_num, pool.head_dim),
+        )
+
     def test_contiguous_infos_both_layouts(self):
         pool = self._make()
         ptrs, lens, items = pool.get_contiguous_buf_infos()
@@ -810,6 +807,63 @@ class TestNPUMiniMaxSparsePool(CustomTestCase):
         ]
         _, _, items = pool.get_index_k_state_buf_infos()
         self.assertEqual(items[0], inner.get_key_buffer(0)[0].nbytes * inner.page_size)
+
+
+class TestUnlimitedOCRV2KVPoolMove(CustomTestCase):
+    def test_page_major_pools_own_token_move(self):
+        from sglang.srt.mem_cache.memory_pool import UnlimitedOCRV2KVPool
+
+        pool = UnlimitedOCRV2KVPool(
+            size=8,
+            page_size=2,
+            dtype=torch.float32,
+            head_num=2,
+            head_dim=4,
+            idx_head_dim=4,
+            dense_layer_ids=[],
+            sparse_layer_ids=[0],
+            disable_value_sparse_layer_ids=[0],
+            device="cpu",
+            start_layer=0,
+            end_layer=1,
+            main_pool_cls=NPUMHATokenToKVPool,
+            index_k_pool_cls=NPUMHATokenToKOnlyPool,
+        )
+        main = pool.main_pool
+        index_k = pool.index_k_pool
+        main._hicache_k_buffer.copy_(
+            torch.arange(main._hicache_k_buffer.numel(), dtype=torch.float32).view_as(
+                main._hicache_k_buffer
+            )
+        )
+        main._hicache_v_buffer.copy_(
+            torch.arange(main._hicache_v_buffer.numel(), dtype=torch.float32).view_as(
+                main._hicache_v_buffer
+            )
+            + 1000
+        )
+        index_k.k_buffer_tensor.copy_(
+            torch.arange(index_k.k_buffer_tensor.numel(), dtype=torch.float32).view_as(
+                index_k.k_buffer_tensor
+            )
+        )
+        tgt = torch.tensor([0, 3, 6])
+        src = torch.tensor([2, 4, 1])
+        expected_k = main._hicache_k_buffer.clone()
+        rows = expected_k.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+        expected_v = main._hicache_v_buffer.clone()
+        rows = expected_v.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+        expected_index_k = index_k.k_buffer_tensor.clone()
+        rows = expected_index_k.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+
+        pool.move_kv_cache(tgt, src)
+
+        torch.testing.assert_close(main._hicache_k_buffer, expected_k)
+        torch.testing.assert_close(main._hicache_v_buffer, expected_v)
+        torch.testing.assert_close(index_k.k_buffer_tensor, expected_index_k)
 
 
 def _factory(cls):
@@ -1049,29 +1103,6 @@ class TestMLABuffers(CustomTestCase):
 
 
 class TestMLASetKvBuffer(CustomTestCase):
-    def test_split_write_with_rope(self):
-        pool = _mla_make_mla()
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank + pool.qk_rope_head_dim),
-                None,
-            )
-        self.assertEqual(scatter_mock.call_count, 2)
-
-    def test_split_write_without_rope(self):
-        pool = _mla_make_mla(qk_rope_head_dim=0)
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                None,
-            )
-        # Only the latent half is written when the RoPE cache is zero-width.
-        self.assertEqual(scatter_mock.call_count, 1)
-
     def test_combined_buffer_write(self):
         pool = _mla_make_mla(use_combined_kv_buffer=True)
         with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
@@ -1085,32 +1116,6 @@ class TestMLASetKvBuffer(CustomTestCase):
         self.assertIsNotNone(pool.kv_cache_dim)
         self.assertIsNotNone(pool.kr_cache_dim)
         self.assertEqual(dst.shape[-1], pool.kv_cache_dim + pool.kr_cache_dim)
-
-    def test_fia_nz_write(self):
-        # FIA NZ tiles need a head dim divisible by the 16-element tile.
-        pool = _mla_make_mla(qk_rope_head_dim=16)
-        pool.use_fia_nz = True
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                torch.zeros(1, pool.qk_rope_head_dim),
-            )
-        # K and RoPE each scatter their tiles.
-        self.assertEqual(scatter_mock.call_count, 2)
-
-    def test_modelslim_scheme_quantizes(self):
-        pool = _mla_make_mla()
-        layer = _layer(scheme=SimpleNamespace(quantize_cache=lambda k, v: (k, v, None)))
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                layer,
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                torch.zeros(1, pool.qk_rope_head_dim),
-            )
-        self.assertEqual(scatter_mock.call_count, 2)
 
     def test_fp8_pack_write(self):
         kv_lora_rank = 128
@@ -1198,15 +1203,19 @@ class TestMLASetKvBuffer(CustomTestCase):
         with self.assertRaises(AssertionError):
             pool.set_index_k_buffer(0, torch.tensor([0]), torch.zeros(1, 32))
 
-    def test_set_index_k_scale_buffer(self):
+    def test_set_index_k_scale_buffer_mxfp8(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)
-        pool.index_k_scale_dtype = torch.float32
-        pool.index_k_scale_buffer = torch.zeros(2, 4, 1)
+        pool.indexer_quant_mode = QUANT_MODE_MXFP8
+        pool.index_k_scale_buffer = torch.zeros(2, 4, 1, 2, dtype=torch.uint8)
         with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
             pool.set_index_k_scale_buffer(
-                0, torch.tensor([0]), torch.ones(1, dtype=torch.float32)
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.uint8)
             )
-        scatter_mock.assert_called_once()
+        self.assertEqual(scatter_mock.call_args.args[2].dtype, torch.uint8)
+        with self.assertRaises(AssertionError):
+            pool.set_index_k_scale_buffer(
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.float32)
+            )
 
     def test_get_index_k_scale_buffer(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)

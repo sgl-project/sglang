@@ -114,7 +114,7 @@ sgl-eval run gsm8k \\
       ],
       transferBackends: [
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       router: {
         port: 30080,
@@ -132,7 +132,7 @@ sgl-eval run gsm8k \\
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",          label: "Auto" },

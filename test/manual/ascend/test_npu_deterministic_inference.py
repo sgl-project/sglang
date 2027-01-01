@@ -161,11 +161,7 @@ class TestNpuDeterministicInferenceOnPolicyTarget(
         _assert_bitwise_determinism(self, self.trials, "rl_on_policy_target=fsdp")
 
     def test_02_server_registered_the_target(self):
-        try:
-            info = get(self.base_url, "/server_info").json()
-        except RuntimeError:
-            # Older builds expose the same payload under /get_server_info.
-            info = get(self.base_url, "/get_server_info").json()
+        info = get(self.base_url, "/server_info").json()
         args = info.get("server_args", info)
         self.assertEqual(
             args.get("rl_on_policy_target"),

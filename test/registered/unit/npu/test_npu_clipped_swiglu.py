@@ -20,6 +20,7 @@ def _build_runner(
     kernel_cls,
     *,
     swiglu_limit=10.0,
+    activation="silu",
     use_tp_all_gather=False,
     is_deepep=False,
     is_ascend_ops=False,
@@ -27,7 +28,7 @@ def _build_runner(
     kernel = kernel_cls()
     cfg = SimpleNamespace(
         layer=SimpleNamespace(w2_kernel=kernel, w13_kernel=kernel),
-        activation="silu",
+        activation=activation,
         is_gated=True,
         swiglu_limit=swiglu_limit,
         gemm1_alpha=None,
@@ -84,6 +85,20 @@ class TestNPUClippedSwiGLURouting(unittest.TestCase):
         runner_fp8 = _build_runner(_NPUBlockFp8MoEKernel, swiglu_limit=7.0)
         self.assertIsInstance(runner_fp8.activation, NPUSwigluWithLimit)
         self.assertEqual(runner_fp8.activation.limit, 7.0)
+
+    def test_w4a4_clips_before_down_projection_quantization(self):
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUW4A4MXFP4MoEMethod,
+        )
+
+        def kernel():
+            return NPUW4A4MXFP4MoEMethod("w13", use_fused_gmm1=True)
+
+        runner = _build_runner(kernel, swiglu_limit=7.0)
+        self.assertIsInstance(runner.activation, NPUSwigluWithLimit)
+        self.assertEqual(runner.activation.limit, 7.0)
+        with self.assertRaisesRegex(NotImplementedError, "swiglu_limit"):
+            _build_runner(kernel, activation="situ", swiglu_limit=7.0)
 
     def test_ascend_runner_without_positive_swiglu_limit_keeps_default_path(self):
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (

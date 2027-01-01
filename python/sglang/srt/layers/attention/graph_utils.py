@@ -76,6 +76,8 @@ def attention_input_scope(
         "q_descale",
         "idx_q",
         "sdsa_index_q",
+        "mqa_index_q",
+        "mqa_index_weights",
         "mxfp8_norm_rope_positions",
         "mxfp8_norm_rope_temp_scale",
     ):
@@ -160,10 +162,21 @@ _PER_ROW_EXTRA_KWARGS = (
     "mxfp8_norm_rope_temp_scale",
     "sdsa_index_q",
     "sdsa_index_k",
+    "mqa_index_q",
+    "mqa_index_k",
+    "mqa_index_weights",
 )
 # The per-row inputs that follow K and V rather than the queries.
 _KEY_ROW_KWARGS = frozenset(
-    {"k_rope", "k_descale", "v_descale", "idx_k", "idx_v", "sdsa_index_k"}
+    {
+        "k_rope",
+        "k_descale",
+        "v_descale",
+        "idx_k",
+        "idx_v",
+        "sdsa_index_k",
+        "mqa_index_k",
+    }
 )
 
 
