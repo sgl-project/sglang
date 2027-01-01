@@ -39,6 +39,14 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.models.vlas.pi05_sm100_kernels import (
+    can_use_sm100_action_expert,
+    can_use_sm100_prefix_lm,
+    can_use_sm100_siglip,
+    run_sm100_prefix_lm,
+    run_sm100_siglip,
+    run_sm100_single_denoise_step,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -841,7 +849,10 @@ class PaliGemmaModelWithPiGemma(nn.Module):
     def get_image_features(
         self, pixel_values: torch.Tensor
     ) -> BaseModelOutputWithPooling:
-        vision_features = self.vision_tower(pixel_values)
+        if can_use_sm100_siglip(self.vision_tower, pixel_values):
+            vision_features = run_sm100_siglip(self.vision_tower, pixel_values)
+        else:
+            vision_features = self.vision_tower(pixel_values)
         image_features = self.multi_modal_projector(vision_features)
         return BaseModelOutputWithPooling(
             last_hidden_state=vision_features,
@@ -1427,15 +1438,26 @@ class Pi05CoreModel(nn.Module):
                 full_attention=prefix_full_attention,
             )
         self._prepare_prefix_language_layers_for_forward()
-        with set_forward_context(current_timestep=0, attn_metadata=None):
-            _, past_key_values = self.paligemma_with_expert.forward(
-                attention_mask=attention_mask,
-                position_ids=prefix_position_ids,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs, None],
-                use_cache=True,
-                prefix_kv_cache_only=True,
-            )
+        lm = self.paligemma_with_expert.paligemma.language_model
+        if can_use_sm100_prefix_lm(lm, prefix_embs):
+            with set_forward_context(current_timestep=0, attn_metadata=None):
+                past_key_values, packed_kv = run_sm100_prefix_lm(
+                    lm,
+                    prefix_embs,
+                    attention_mask,
+                    prefix_position_ids,
+                )
+            past_key_values._sm100_packed_kv = packed_kv
+        else:
+            with set_forward_context(current_timestep=0, attn_metadata=None):
+                _, past_key_values = self.paligemma_with_expert.forward(
+                    attention_mask=attention_mask,
+                    position_ids=prefix_position_ids,
+                    past_key_values=None,
+                    inputs_embeds=[prefix_embs, None],
+                    use_cache=True,
+                    prefix_kv_cache_only=True,
+                )
         self._offload_prefix_language_layers_after_prefix()
         result = (
             past_key_values,
@@ -1458,6 +1480,18 @@ class Pi05CoreModel(nn.Module):
         action_position_offset: int = 0,
         denoise_layout: tuple[torch.Tensor | None, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        if not isinstance(
+            past_key_values, VLARaggedPrefixCache
+        ) and can_use_sm100_action_expert(self, x_t):
+            return run_sm100_single_denoise_step(
+                self,
+                past_key_values,
+                prefix_pad_masks,
+                x_t,
+                timestep,
+                prefix_full_attention=prefix_full_attention,
+                action_position_offset=action_position_offset,
+            )
         suffix_embs, adarms_cond = self.embed_suffix(x_t, timestep)
         if denoise_layout is None:
             denoise_layout = self.prepare_denoise_layout(

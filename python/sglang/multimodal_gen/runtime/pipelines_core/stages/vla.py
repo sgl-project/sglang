@@ -11,11 +11,21 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.models.vlas.pi05_sm100_kernels import (
+    pi05_request_quality,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+
+
+def _vla_request_quality(batch: Req) -> str:
+    sp = getattr(batch, "sampling_params", None)
+    return getattr(sp, "quality", None) or "lossless"
+
+
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.vla.observation import (
     collate_vla_observation_batches,
@@ -207,10 +217,11 @@ class VLAPrefixEncodingStage(PipelineStage):
                 vla_state(batch)["observation_batch"] for batch in group_batches
             ]
             grouped_observation = collate_vla_observation_batches(observations)
-            prefix_context = self.policy_model.encode_prefix(
-                grouped_observation,
-                use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
-            )
+            with pi05_request_quality(_vla_request_quality(group_batches[0])):
+                prefix_context = self.policy_model.encode_prefix(
+                    grouped_observation,
+                    use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
+                )
             prefix_ms = (time.perf_counter() - prefix_start) * 1000
 
             for offset, (index, batch) in enumerate(group):
@@ -287,6 +298,8 @@ class VLAPrefixEncodingStage(PipelineStage):
                 bucket_prompt=_cuda_graph_enabled(batch),
             )
             cache_key = f"{conditioning_weights_epoch()}:{cache_key}"
+            if _vla_request_quality(batch) == "exact":
+                cache_key = f"{cache_key}:exact"
             cached_context = self.prefix_cache.get(cache_key)
         else:
             cache_key = None
@@ -337,11 +350,12 @@ class VLAPrefixEncodingStage(PipelineStage):
 
         # 3. run encoding
         cuda_graph_enabled = _cuda_graph_enabled(batch)
-        prefix_context = self.policy_model.encode_prefix(
-            observation,
-            use_cuda_graph=cuda_graph_enabled and not cache_enabled,
-            bucket_prompt=cuda_graph_enabled,
-        )
+        with pi05_request_quality(_vla_request_quality(batch)):
+            prefix_context = self.policy_model.encode_prefix(
+                observation,
+                use_cuda_graph=cuda_graph_enabled and not cache_enabled,
+                bucket_prompt=cuda_graph_enabled,
+            )
         if cache_key is not None:
             prefix_context.cache_key_digest = cache_key
 
@@ -421,14 +435,15 @@ class VLAActionDenoisingStage(PipelineStage):
                     use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
                 )
             else:
-                actions = self.policy_model.sample_actions(
-                    observation,
-                    prefix_context,
-                    noise=observation.noise,
-                    num_steps=group_batches[0].num_inference_steps,
-                    use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
-                    generator=None,
-                )
+                with pi05_request_quality(_vla_request_quality(group_batches[0])):
+                    actions = self.policy_model.sample_actions(
+                        observation,
+                        prefix_context,
+                        noise=observation.noise,
+                        num_steps=group_batches[0].num_inference_steps,
+                        use_cuda_graph=_cuda_graph_enabled(group_batches[0]),
+                        generator=None,
+                    )
             synchronize_vla_action_tensor(actions)
             actions_out = materialize_vla_action_batch(
                 actions,
@@ -557,15 +572,16 @@ class VLAActionDenoisingStage(PipelineStage):
             noise = observation.noise if observation is not None else None
             # Only guided requests pass the keyword, so other calls stay unchanged.
             rtc_kwargs = {} if guidance is None else {"rtc_guidance": guidance}
-            actions = self.policy_model.sample_actions(
-                observation,
-                prefix_context,
-                noise=noise,
-                num_steps=batch.num_inference_steps,
-                use_cuda_graph=_cuda_graph_enabled(batch),
-                generator=batch.generator,
-                **rtc_kwargs,
-            )
+            with pi05_request_quality(_vla_request_quality(batch)):
+                actions = self.policy_model.sample_actions(
+                    observation,
+                    prefix_context,
+                    noise=noise,
+                    num_steps=batch.num_inference_steps,
+                    use_cuda_graph=_cuda_graph_enabled(batch),
+                    generator=batch.generator,
+                    **rtc_kwargs,
+                )
             synchronize_vla_action_tensor(actions)
         else:
             actions = None
