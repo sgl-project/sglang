@@ -8,8 +8,9 @@ def spatial_affine():
         pytest.skip("requires an NVIDIA GPU")
     from sglang.kernels.arch import current_arch
 
-    if not current_arch().is_sm(10, 0):
-        pytest.skip("requires SM100")
+    arch = current_arch()
+    if not (arch.is_sm(10, 0) or arch.is_sm(10, 3)):
+        pytest.skip("requires SM100 or SM103")
     from sglang.kernels.ops.diffusion.modulate.k6_spatial_affine_triton import (
         spatial_affine_,
     )

@@ -224,6 +224,14 @@ class DeepSeekRecipeOutputParser:
                 tokens_past_reach += 1
             start -= 1
             text = decode(token_ids[start:], skip_special_tokens=False)
+        if stop not in text:
+            return token_ids
+        # The search window can start in the middle of a UTF-8 character.
+        # Decode from a character boundary before re-encoding the retained text.
+        boundary = self._char_boundary(token_ids, start)
+        if boundary != start:
+            start = boundary
+            text = decode(token_ids[start:], skip_special_tokens=False)
         cut = text.find(stop)
         if cut == -1:
             return token_ids
@@ -301,6 +309,7 @@ def parse_output_text(
     *,
     parse_tool_calls: bool,
     thinking: Optional[bool] = None,
+    callable_names: Optional[frozenset[str]] = None,
 ) -> RecipeOutputDelta:
     """`text` parsed as a whole output; the markers it spells count as the tokens
     the model would have sampled. With `thinking` None, text that opens with
@@ -316,5 +325,6 @@ def parse_output_text(
         deepseek_recipe,
         thinking_stage=deepseek_recipe.parse_start(thinking=thinking),
         parse_tool_calls=parse_tool_calls,
+        callable_names=callable_names,
     )
     return parser.finish(output_ids, {"type": "stop"})
