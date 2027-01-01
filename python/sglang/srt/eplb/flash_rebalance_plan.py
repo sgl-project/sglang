@@ -30,26 +30,47 @@ def _partition(sources, destinations):
 def build_rebalance_plan(old, new, rank, capacity, ppn):
     """Choose a single source per logical expert per new rank. Also stage local moves."""
     world = len(old) // capacity
+    # Only experts held before or needed after can touch this rank. Keep all
+    # their owners and remote requests so both peers partition identically.
+    local = slice(rank * capacity, (rank + 1) * capacity)
+    relevant = set(old[local])
+    relevant.update(new[local])
     owners = defaultdict(dict)
     for idx, expert in enumerate(old):
-        owners[expert].setdefault(idx // capacity, idx % capacity)
+        if expert in relevant:
+            owners[expert].setdefault(idx // capacity, idx % capacity)
     needs = defaultdict(lambda: defaultdict(list))
     for idx, expert in enumerate(new):
-        if old[idx] != expert:
-            needs[expert][idx // capacity].append(idx % capacity)
+        if old[idx] == expert or expert not in relevant:
+            continue
+        target = idx // capacity
+        # A copy local to another rank never participates in source selection.
+        if target == rank or target not in owners[expert]:
+            needs[expert][target].append(idx % capacity)
 
-    edges = defaultdict(list)
+    sends = defaultdict(list)
+    receives = defaultdict(list)
     # Prefer local replicas, then other ranks on the destination node.
     # A remote expert is sent once per destination rank even when several
     # slots on that rank need it. Both ends walk logical IDs in order.
     for expert in sorted(needs):
         dest = needs[expert]
+        if len(owners[expert]) == 1:
+            src = next(iter(owners[expert]))
+            if src == rank:
+                for peer in dest:
+                    sends[peer].append(owners[expert][src])
+            if rank in dest:
+                receives[src].append(dest[rank])
+            continue
+
         by_node, requests = defaultdict(list), defaultdict(list)
         for r in owners[expert]:
             by_node[r // ppn].append(r)
         for r in dest:
             if r in owners[expert]:
-                edges[r, r].append((expert, owners[expert][r], dest[r]))
+                sends[r].append(owners[expert][r])
+                receives[r].append(dest[r])
             elif r // ppn in by_node:
                 requests[r // ppn].append(r)
             else:
@@ -60,17 +81,20 @@ def build_rebalance_plan(old, new, rank, capacity, ppn):
         for node, to in requests.items():
             sources = list(owners[expert]) if node == -1 else by_node[node]
             for src, dst in _partition(sources, to):
-                edges[src, dst].append((expert, owners[expert][src], dest[dst]))
+                if src == rank:
+                    sends[dst].append(owners[expert][rank])
+                if dst == rank:
+                    receives[src].append(dest[rank])
 
     send_counts, recv_counts, src, incoming, dst = [], [], [], [], []
     start = 0
     for p in range(world):
-        sends, receives = edges[rank, p], edges[p, rank]
-        send_counts.append(len(sends))
-        recv_counts.append(len(receives))
-        for _, slot, _ in sends:
-            src.append(slot)
-        for _, _, slots in receives:
+        send_slots = sends.get(p, ())
+        recv_slots = receives.get(p, ())
+        send_counts.append(len(send_slots))
+        recv_counts.append(len(recv_slots))
+        src.extend(send_slots)
+        for slots in recv_slots:
             for slot in slots:
                 incoming.append(start)
                 dst.append(slot)
