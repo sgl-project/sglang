@@ -64,7 +64,10 @@ from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     PatchEmbed,
     TimestepEmbedder,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    request_allows,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
@@ -525,7 +528,11 @@ class _HeliosGELUMLP(MLP):
         FUSED_LINEAR_GELU.mark(self, "fc_in")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
+        if (
+            FUSED_LINEAR_GELU.is_enabled(self)
+            and request_allows("high")
+            and can_use_linear_gelu(self.fc_in, x)
+        ):
             x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
             x, _ = self.fc_out(x)
             return x
@@ -651,6 +658,7 @@ class HeliosTransformerBlock(nn.Module):
             _is_cuda
             and inplace_residual
             and HELIOS_GATED_RESIDUAL.is_enabled(self)
+            and request_allows("high")
             and can_use_helios_block_triton(hidden_states, lengths)
             and not torch.compiler.is_compiling()
         )
@@ -1272,6 +1280,7 @@ class HeliosTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 and HELIOS_GATED_RESIDUAL.is_enabled(b)
                 for b in self.blocks
             )
+            and request_allows("high")
             and can_use_helios_block_triton(hidden_states, modulation_lengths)
         )
         pre_norm1_hidden: torch.Tensor | None = None

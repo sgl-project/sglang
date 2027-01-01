@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +19,7 @@ from sglang.kernels.ops.diffusion.norm.helios_block_triton import (
     helios_two_span_gate_residual_,
     helios_two_span_layernorm_scale_shift,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits import helios
 
 CUDA_AVAILABLE = torch.cuda.is_available()
@@ -245,9 +247,16 @@ def test_helios_gelu_mlp_quality_gating():
     assert torch.equal(mlp(x), expected)
 
     FUSED_LINEAR_GELU.mount(mlp)
-    with patch.object(
-        helios, "fused_linear_gelu_tanh", wraps=helios.fused_linear_gelu_tanh
-    ) as fused:
+    batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="lossless"))
+    with set_forward_context(0, None, forward_batch=batch):
+        assert torch.equal(mlp(x), expected)
+    batch.sampling_params.quality = "high"
+    with (
+        set_forward_context(0, None, forward_batch=batch),
+        patch.object(
+            helios, "fused_linear_gelu_tanh", wraps=helios.fused_linear_gelu_tanh
+        ) as fused,
+    ):
         actual = mlp(x)
     fused.assert_called_once()
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)

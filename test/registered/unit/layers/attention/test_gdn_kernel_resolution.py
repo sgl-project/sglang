@@ -61,18 +61,20 @@ def cuda(capability):
     )
 
 
-def not_cuda(*, is_npu=False):
+def not_cuda(*, is_npu=False, is_gfx1250=False):
     return LinearAttnPlatformFacts(
         is_cuda=False,
         is_npu=is_npu,
         device_capability=None,
         cuda_version=None,
         flashinfer_gdn_prefill_available=lambda: False,
+        is_gfx1250=is_gfx1250,
     )
 
 
 SM90, SM100, SM120 = cuda((9, 0)), cuda((10, 0)), cuda((12, 0))
 HIP, NPU = not_cuda(), not_cuda(is_npu=True)
+GFX1250 = not_cuda(is_gfx1250=True)
 
 
 def launch(**flags):
@@ -153,6 +155,7 @@ GDN_TABLE = (
         (B.FLASHINFER, B.TRITON, B.FLASHINFER),
     ),
     ({"verify_backend": "aiter"}, HIP, (B.TRITON, B.TRITON, B.AITER)),
+    ({"verify_backend": "aiter"}, GFX1250, (B.TRITON, B.TRITON, B.TRITON)),
     ({"backend": "intel_xpu"}, HIP, (B.INTEL_XPU, B.INTEL_XPU, B.INTEL_XPU)),
     ({"verify_backend": "intel_xpu"}, HIP, (B.TRITON, B.TRITON, B.INTEL_XPU)),
 )
