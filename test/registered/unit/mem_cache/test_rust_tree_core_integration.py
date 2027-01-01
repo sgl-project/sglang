@@ -212,6 +212,7 @@ def test_capped_match_hands_the_binding_a_view_and_leaves_its_ids_resizable(
     matched = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=3)))
     assert keys == [(memoryview, True, [1, 2, 3])]
     assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
+    assert core.match_full_device_prefix(RadixKey(token_ids, limit=3))[0] == 3
     # The scheduler extends a request's ids in place, which raises BufferError while a view is held.
     token_ids.extend(array("q", [6, 7]))
 
@@ -249,19 +250,6 @@ def test_capped_insert_without_a_value_stores_its_token_ids():
     matched = core.match_prefix(MatchPrefixParams(key=_key([7, 8, 9, 10])))
     assert matched.device_prefix_len == 3
     assert _path_indices(core, matched.last_device_node).tolist() == [7, 8, 9]
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-def test_match_holds_no_export_of_the_callers_array_once_it_returns(backend):
-    core = _tree_core(backend, page_size=2)
-    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
-    token_ids = array("q", [1, 2, 3, 4, 5])
-
-    matched = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids)))
-    pinned = core.match_full_device_prefix(RadixKey(token_ids))
-
-    assert matched.device_prefix_len == pinned[0] == 4
-    token_ids.append(6)
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
