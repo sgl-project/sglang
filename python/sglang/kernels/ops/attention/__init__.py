@@ -561,6 +561,14 @@ for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
         )
 del _fn, _backend, _target
 
+# Checks for gfx950 before compiling.
+register_op(
+    "attention.fast_topk_transform_ragged_fused",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsa.sampled_topk_hip:dsa_sampled_topk_transform_ragged_fused",
+)
+
 # Muse Spark on Hopper: NVRTC verify (8-token chain / tree) and extend / mixed attention with fused
 # QK-norm, RoPE, FP8 KV write and norm gate (sm_90a).
 for _mod, _fn in (

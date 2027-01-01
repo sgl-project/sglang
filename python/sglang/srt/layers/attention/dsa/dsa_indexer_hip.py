@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.dsa import (
     aiter_paged_mqa_logits_verify,
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, print_info_once
@@ -885,6 +886,54 @@ def ragged_mqa_logits(
     kv, scale = kv_fp8
     # clean_logits=False: the top-k transform masks invalid positions via ks/ke
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
+
+
+def sampled_topk_min_keys(metadata, forward_batch) -> int:
+    """The keys of this prefill's shortest row, which sampled_ragged_topk gates on;
+    0 when it cannot run."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+
+    if not (
+        _is_gfx95
+        and envs.SGLANG_DSA_FUSE_TOPK.get()
+        and isinstance(metadata, DSAIndexerMetadata)
+        and metadata.topk_transform_method == TopkTransformMethod.RAGGED
+        and metadata.topk_backend.is_sgl_kernel()
+        and not metadata.force_unfused_topk
+        # those modes promise the same selected set on every run
+        and envs.SGLANG_TOPK_V2_MODE.get() != 2
+        and not is_batch_invariant_mode_enabled()
+        # the gate reads this batch's lengths, so a graph must not bake it in
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return 0
+    return min(
+        seq_len - extend_len + 1
+        for seq_len, extend_len in zip(
+            forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
+        )
+    )
+
+
+def sampled_ragged_topk(
+    logits: torch.Tensor,
+    topk: int,
+    *,
+    min_keys: int,
+    lengths: torch.Tensor,
+    offsets: torch.Tensor,
+    row_starts: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """The ragged top-k of many long rows, or None where top-k v2 is as fast."""
+    from sglang.kernels.ops.attention.dsa import sampled_topk_hip
+
+    if not sampled_topk_hip.can_use_sampled_topk(logits, topk, min_keys):
+        return None
+    return sampled_topk_hip.dsa_sampled_topk_transform_ragged_fused(
+        logits, lengths, offsets, topk, row_starts=row_starts
+    )
 
 
 def warmup_flydsl_prefill_logits(

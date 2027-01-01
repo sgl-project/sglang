@@ -2642,6 +2642,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             max_rows = dsa_indexer_hip.filter_topk_max_rows(
                 int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
             )
+        sampled_min_keys = 0
+        if _is_gfx95_supported and global_topk_offset is not None and not filter_topk:
+            sampled_min_keys = dsa_indexer_hip.sampled_topk_min_keys(
+                metadata, forward_batch
+            )
         start = row_lo
         while start < row_hi:
             end = min(start + max_rows, row_hi)
@@ -2719,6 +2724,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 del logits_chunk
                 start = end
                 continue
+
+            if sampled_min_keys:
+                sampled = dsa_indexer_hip.sampled_ragged_topk(
+                    logits_chunk,
+                    self.index_topk,
+                    min_keys=sampled_min_keys,
+                    lengths=lengths_chunk,
+                    offsets=global_topk_offset[start:end],
+                    row_starts=ks[start:end],
+                )
+                if sampled is not None:
+                    dst[start - dst_base : end - dst_base] = sampled
+                    del logits_chunk
+                    start = end
+                    continue
 
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
             if global_topk_offset is not None:
