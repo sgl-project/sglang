@@ -188,9 +188,10 @@ def _layerwise_transfer_work_bytes(
 
     Pageable bytes count ``pageable_cost_multiplier`` times on discrete GPUs
     because the CUDA driver stages them through an internal pinned buffer.
-    On a shared host/device pool, mapped bytes move at memory speed while the
-    page cache holds the request cycle (multiplier 0) and pay disk-read cost
-    (``DISK_MISS_COST_MULTIPLIER``) once the cycle overflows the cache.
+    On a shared host/device pool, direct-read (O_DIRECT) mapped bytes always
+    pay disk-read cost (``DISK_MISS_COST_MULTIPLIER``), while cache-backed
+    mapped bytes move at memory speed on a page-cache hit (multiplier 0) and
+    pay ``DISK_MISS_COST_MULTIPLIER`` once the cycle overflows the cache.
     """
     policies = _resolve_layerwise_policies(managers, residency_policies)
     resolved_uses = _resolve_layerwise_uses(
@@ -213,18 +214,33 @@ def _layerwise_transfer_work_bytes(
             )
         )
         pinned = set(pinned_indices)
-        mapped = manager.mapped_layer_bytes() if shared_memory_pool else {}
+        cache_backed = (
+            manager.cache_backed_mapped_layer_bytes() if shared_memory_pool else {}
+        )
+        direct_read = (
+            manager.direct_read_mapped_layer_bytes() if shared_memory_pool else {}
+        )
         for layer_idx, weight_bytes in manager.layer_weight_bytes().items():
             observed_uses = manager_uses[layer_idx]
             uses = observed_uses if layer_idx in streamed else min(1, observed_uses)
-            mapped_bytes = mapped.get(layer_idx, 0) if shared_memory_pool else 0
+            cache_backed_bytes = (
+                cache_backed.get(layer_idx, 0) if shared_memory_pool else 0
+            )
+            direct_read_bytes = (
+                direct_read.get(layer_idx, 0) if shared_memory_pool else 0
+            )
+            mapped_bytes = cache_backed_bytes + direct_read_bytes
             unmapped_bytes = max(0, weight_bytes - mapped_bytes)
             if layer_idx in pinned:
                 pinned_total += uses * unmapped_bytes
             else:
                 pageable_total += uses * unmapped_bytes
-            if mapped_bytes and mapped_stream_cost_multiplier:
-                mapped_total += uses * mapped_stream_cost_multiplier * mapped_bytes
+            if direct_read_bytes:
+                mapped_total += uses * DISK_MISS_COST_MULTIPLIER * direct_read_bytes
+            if cache_backed_bytes and mapped_stream_cost_multiplier:
+                mapped_total += (
+                    uses * mapped_stream_cost_multiplier * cache_backed_bytes
+                )
     return (
         pinned_total
         + round(effective_pageable_multiplier * pageable_total)
@@ -240,11 +256,11 @@ def _layerwise_streamed_mapped_bytes(
     layer_uses: tuple[tuple[int, ...], ...] | None = None,
     repeated: bool = True,
 ) -> int:
-    """Mapped bytes of streamed layers re-read across steps on a shared pool.
+    """Cache-backed mapped bytes of streamed layers re-read across steps.
 
-    Single-use layers (uses <= 1 or ``repeated=False``) are excluded: losing
-    their pages costs one bounded sequential read per request rather than
-    thrashing every denoise step.
+    Single-use layers (uses <= 1 or ``repeated=False``) and direct-read
+    (O_DIRECT) mapped layers are excluded: single-use layers pay one bounded
+    sequential read per request, and direct-read layers bypass the page cache.
     """
     policies = _resolve_layerwise_policies(managers, residency_policies)
     resolved_uses = (
@@ -258,7 +274,7 @@ def _layerwise_streamed_mapped_bytes(
     for group, (manager, resident_count, policy) in enumerate(
         zip(managers, resident_layers, policies)
     ):
-        mapped = manager.mapped_layer_bytes()
+        mapped = manager.cache_backed_mapped_layer_bytes()
         if not mapped:
             continue
         for layer_idx in compute_streamed_layers(
@@ -275,8 +291,10 @@ def _layerwise_streamed_mapped_bytes(
     return total
 
 
-def layerwise_mapped_bytes(modules: Mapping[str, object]) -> int:
-    """Mapped bytes of all enabled layerwise managers."""
+def _sum_enabled_manager_bytes(
+    modules: Mapping[str, object],
+    getter: Callable[[object], Mapping[int, int]],
+) -> int:
     seen: set[int] = set()
     total = 0
     for module in modules.values():
@@ -286,28 +304,96 @@ def layerwise_mapped_bytes(modules: Mapping[str, object]) -> int:
             if id(manager) in seen or not manager.enabled:
                 continue
             seen.add(id(manager))
-            total += sum(manager.mapped_layer_bytes().values())
+            total += sum(getter(manager).values())
     return total
 
 
-def layerwise_streamed_mapped_bytes(modules: Mapping[str, object]) -> int:
-    """Mapped bytes streamed on every step across enabled layerwise managers."""
+def layerwise_cache_backed_mapped_bytes(modules: Mapping[str, object]) -> int:
+    """Cache-backed mapped bytes across all enabled layerwise managers."""
+    return _sum_enabled_manager_bytes(
+        modules, lambda manager: manager.cache_backed_mapped_layer_bytes()
+    )
+
+
+def layerwise_direct_read_mapped_bytes(modules: Mapping[str, object]) -> int:
+    """Direct-read (O_DIRECT) mapped bytes across all enabled layerwise managers."""
+    return _sum_enabled_manager_bytes(
+        modules, lambda manager: manager.direct_read_mapped_layer_bytes()
+    )
+
+
+def layerwise_streamed_cache_bytes_by_component(
+    modules: Mapping[str, object],
+    *,
+    layerwise_layer_uses: Mapping[str, Mapping[str, tuple[int, ...]]] | None = None,
+) -> dict[str, int]:
+    """Per-component desirable page-cache working set for repeated streamed layers.
+
+    Uses measured ``layerwise_layer_uses`` when present for a component, and
+    falls back to ``is_dit_component_name(name)`` only when measurements are
+    absent. Direct-read (O_DIRECT) mapped layers are excluded.
+    """
     seen: set[int] = set()
-    total = 0
-    for name, module in modules.items():
+    working_set: dict[str, int] = {}
+    for name in sorted(modules):
+        module = modules[name]
         if not isinstance(module, LayerwiseOffloadableModuleMixin):
             continue
+        managers = []
         for manager in module.layerwise_offload_managers:
             if id(manager) in seen or not manager.enabled:
                 continue
             seen.add(id(manager))
-            total += _layerwise_streamed_mapped_bytes(
-                managers=[manager],
-                resident_layers=(manager.resident_layers,),
-                residency_policies=(manager.residency_policy,),
-                repeated=is_dit_component_name(name),
-            )
-    return total
+            managers.append(manager)
+        if not managers:
+            continue
+        component_layer_uses = (
+            layerwise_layer_uses.get(name) if layerwise_layer_uses is not None else None
+        )
+        repeated = is_dit_component_name(name)
+        resolved_uses = _layer_uses_for_managers(
+            managers=managers,
+            uses_by_layer_name=component_layer_uses,
+            fallback_uses=2 if repeated else 0,
+        )
+        cache_bytes = _layerwise_streamed_mapped_bytes(
+            managers=managers,
+            resident_layers=tuple(manager.resident_layers for manager in managers),
+            residency_policies=tuple(manager.residency_policy for manager in managers),
+            layer_uses=resolved_uses,
+            repeated=repeated,
+        )
+        if cache_bytes > 0:
+            working_set[name] = cache_bytes
+    return working_set
+
+
+def shared_pool_reserve_streamed_cache(
+    *,
+    physical_budget_bytes: int,
+    desirable_cache_bytes_by_component: Mapping[str, int],
+    reserved_device_headroom_bytes: int = 0,
+) -> tuple[int, dict[str, int]]:
+    """Split a shared pool between physical device budget and cache reservations.
+
+    Reserves a component's repeated streamed working set only when it fits in
+    the room above ``reserved_device_headroom_bytes``. An oversized working set
+    that cannot stay cached is left unreserved so disk-backed streaming remains
+    feasible, and every component's release credit is capped at its reservation.
+    """
+    physical_budget = max(0, int(physical_budget_bytes))
+    cache_room = max(0, physical_budget - max(0, int(reserved_device_headroom_bytes)))
+    reserved: dict[str, int] = {}
+    remaining = cache_room
+    for name, need in sorted(
+        desirable_cache_bytes_by_component.items(),
+        key=lambda item: (item[1], item[0]),
+    ):
+        need = max(0, int(need))
+        if need > 0 and need <= remaining:
+            reserved[name] = need
+            remaining -= need
+    return physical_budget - sum(reserved.values()), reserved
 
 
 def shared_pool_device_budget_bytes(
@@ -315,9 +401,20 @@ def shared_pool_device_budget_bytes(
     available_host_bytes: int,
     reserved_device_bytes: int,
     streamed_mapped_bytes: int = 0,
+    reserved_device_headroom_bytes: int = 0,
 ) -> int:
-    """Spendable budget on a shared host/device pool, reserving streamed cache."""
-    return max(0, available_host_bytes + reserved_device_bytes - streamed_mapped_bytes)
+    """Spendable device budget on a shared host/device pool.
+
+    Reserves ``streamed_mapped_bytes`` only when that working set fits above
+    ``reserved_device_headroom_bytes`` so uncacheable mappings never clamp the
+    recovery budget to zero.
+    """
+    physical_budget = max(0, available_host_bytes + reserved_device_bytes)
+    cache_room = max(0, physical_budget - max(0, reserved_device_headroom_bytes))
+    reserved_cache = (
+        streamed_mapped_bytes if 0 < streamed_mapped_bytes <= cache_room else 0
+    )
+    return physical_budget - reserved_cache
 
 
 def shared_pool_mapped_stream_cost_multiplier(
@@ -330,7 +427,11 @@ def shared_pool_mapped_stream_cost_multiplier(
     """Return ``(multiplier, cache_capacity_bytes, device_growth_bytes)``."""
     device_growth = max(0, estimated_peak_bytes - allocated_device_bytes)
     cache_capacity = available_host_bytes - device_growth
-    multiplier = DISK_MISS_COST_MULTIPLIER if mapped_total_bytes > cache_capacity else 0
+    multiplier = (
+        DISK_MISS_COST_MULTIPLIER
+        if mapped_total_bytes > 0 and mapped_total_bytes > cache_capacity
+        else 0
+    )
     return multiplier, cache_capacity, device_growth
 
 
@@ -909,6 +1010,12 @@ class _EstimatedLayerwiseManager:
     def mapped_layer_bytes(self) -> dict[int, int]:
         return {}
 
+    def cache_backed_mapped_layer_bytes(self) -> dict[int, int]:
+        return {}
+
+    def direct_read_mapped_layer_bytes(self) -> dict[int, int]:
+        return {}
+
     def pinned_host_weight_bytes(self) -> int:
         return 0
 
@@ -1143,6 +1250,21 @@ def _unconfigured_layerwise_targets(
                     shared_memory_pool=shared_memory_pool,
                     mapped_stream_cost_multiplier=mapped_stream_cost_multiplier,
                 )
+                # Unconfigured layerwise targets build anonymous host stores in
+                # the same pool on shared-memory systems. Pinned bytes are added
+                # across GPU phases by the planner; charge the remaining
+                # pageable store bytes here so demoting a resident module cannot
+                # claim fake physical pool savings.
+                active_pageable_host_delta = (
+                    max(0, managed_weight_bytes - pinned_bytes)
+                    if shared_memory_pool
+                    else 0
+                )
+                inactive_pageable_host_delta = (
+                    max(0, managed_weight_bytes - pinned_bytes)
+                    if shared_memory_pool and current_resident
+                    else 0
+                )
                 targets.append(
                     ResidencyTarget(
                         component_name=component_name,
@@ -1171,20 +1293,26 @@ def _unconfigured_layerwise_targets(
                         host_pin_scratch_bytes=pinned_bytes,
                         host_materialize_scratch_bytes=host_materialize_scratch,
                         device_transition_delta_bytes=(
-                            unmanaged_weight_bytes - current_inactive_bytes
+                            unmanaged_weight_bytes
+                            - current_inactive_bytes
+                            + inactive_pageable_host_delta
                         ),
                         active_device_delta_bytes=(
                             unmanaged_weight_bytes
                             + active_managed_bytes
                             - full_weight_bytes
+                            + active_pageable_host_delta
                         ),
                         present_device_delta_bytes=(
                             unmanaged_weight_bytes
                             + active_managed_bytes
                             - full_weight_bytes
+                            + active_pageable_host_delta
                         ),
                         inactive_device_delta_bytes=(
-                            unmanaged_weight_bytes - current_inactive_bytes
+                            unmanaged_weight_bytes
+                            - current_inactive_bytes
+                            + inactive_pageable_host_delta
                         ),
                         target_device_weight_bytes=(
                             unmanaged_weight_bytes + resident_bytes
@@ -1239,6 +1367,7 @@ def collect_residency_targets(
     h2d_bandwidth: H2DBandwidth = DEFAULT_H2D_BANDWIDTH,
     shared_memory_pool: bool = False,
     mapped_stream_cost_multiplier: int = 0,
+    reserved_cache_bytes_by_component: Mapping[str, int] | None = None,
 ) -> list[ResidencyTarget]:
     """Build bounded target-state frontiers for auto-managed components.
 
@@ -1404,6 +1533,11 @@ def collect_residency_targets(
             component_transfer_work = (
                 round(pageable_cost_multiplier * weight_bytes) if component_used else 0
             )
+            # Moving a resident module to pageable CPU leaves its anonymous
+            # weights in the same physical pool on unified-memory devices.
+            retained_host_bytes = (
+                weight_bytes if shared_memory_pool and current_resident else 0
+            )
             candidates.extend(
                 [
                     ResidencyTarget(
@@ -1418,14 +1552,20 @@ def collect_residency_targets(
                             weight_bytes if current_resident else 0
                         ),
                         device_transition_delta_bytes=(
-                            -weight_bytes if current_resident else 0
+                            (-weight_bytes + retained_host_bytes)
+                            if current_resident
+                            else 0
                         ),
                         active_device_delta_bytes=0,
                         inactive_device_delta_bytes=(
-                            -weight_bytes if current_resident else 0
+                            (-weight_bytes + retained_host_bytes)
+                            if current_resident
+                            else 0
                         ),
                         present_device_delta_bytes=(
-                            -weight_bytes if current_resident else 0
+                            (-weight_bytes + retained_host_bytes)
+                            if current_resident
+                            else 0
                         ),
                         current_placement=not current_resident,
                     ),
@@ -1508,19 +1648,23 @@ def collect_residency_targets(
         current_pinned_bytes = sum(
             manager.pinned_host_weight_bytes() for manager in managers
         )
-        # Page cache the measured layout commits for its streamed layers on a
-        # shared pool; credited when a permanent placement stops streaming them.
-        current_cache_bytes = (
-            0
-            if current_permanent or not shared_memory_pool
-            else _layerwise_streamed_mapped_bytes(
+        # Page cache actually reserved in the worker budget for this component's
+        # streamed cache-backed layers on a shared pool; credited when a
+        # permanent placement stops streaming them.
+        if current_permanent or not shared_memory_pool:
+            current_cache_bytes = 0
+        elif reserved_cache_bytes_by_component is not None:
+            current_cache_bytes = max(
+                0, int(reserved_cache_bytes_by_component.get(name, 0))
+            )
+        else:
+            current_cache_bytes = _layerwise_streamed_mapped_bytes(
                 managers=managers,
                 resident_layers=current_resident_layers,
                 residency_policies=current_residency_policies,
                 layer_uses=layer_uses,
                 repeated=is_dit_component_name(name),
             )
-        )
         layerwise_maximum_transfer_work = _layerwise_transfer_work_bytes(
             managers=managers,
             resident_layers=tuple(0 for _ in managers),
@@ -1576,7 +1720,9 @@ def collect_residency_targets(
                     pinned_host_delta_bytes=-current_pinned_bytes,
                     host_unpin_scratch_bytes=unpin_scratch,
                     device_transition_delta_bytes=(
-                        -full_weight_bytes if current_permanent else 0
+                        (-full_weight_bytes + offload_pool_delta)
+                        if current_permanent
+                        else offload_pool_delta
                     ),
                     active_device_delta_bytes=(
                         managed_weight_bytes

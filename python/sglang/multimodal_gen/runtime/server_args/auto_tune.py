@@ -33,6 +33,9 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     dit_parameter_count,
 )
 from sglang.multimodal_gen.runtime.loader.weights.overlay import resolve_model_overlay
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    physical_host_memory_available_bytes,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
@@ -1823,10 +1826,19 @@ class ServerArgsAutoTuner:
 
         # Multi-GPU defaults are limited by the least-free selected GPU. A CUDA
         # context created here would stay on every GPU for the server's life.
-        return min(
+        available_gb = min(
             current_platform.get_available_gpu_memory_without_context(device_id)
             for device_id in self._local_device_ids()
         )
+        if current_platform.device_shares_host_memory():
+            # Integrated GPUs read host psutil.virtual_memory().available, which
+            # ignores container cgroup caps; bound startup sizing and fallback
+            # placement by the cgroup-aware host reading.
+            available_gb = min(
+                available_gb,
+                physical_host_memory_available_bytes() / BYTES_PER_GB,
+            )
+        return available_gb
 
     def _get_min_device_capacity_gb(self) -> float | None:
         if current_platform.is_cpu():

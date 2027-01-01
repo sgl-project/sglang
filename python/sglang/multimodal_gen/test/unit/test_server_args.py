@@ -2570,16 +2570,24 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ),
         ):
             # 19.3 GiB Z-Image-Turbo needs 31.3 GiB on a shared pool (12 GiB floor).
-            shared_fits = self._zimage_turbo(
-                memory_gb=128,
-                available_memory_gb=64,
-                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
-            )
-            shared_tight = self._zimage_turbo(
-                memory_gb=32,
-                available_memory_gb=28,
-                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
-            )
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=64 * 1024**3,
+            ):
+                shared_fits = self._zimage_turbo(
+                    memory_gb=128,
+                    available_memory_gb=64,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
+            with patch(
+                "sglang.multimodal_gen.runtime.server_args.auto_tune.physical_host_memory_available_bytes",
+                return_value=28 * 1024**3,
+            ):
+                shared_tight = self._zimage_turbo(
+                    memory_gb=32,
+                    available_memory_gb=28,
+                    checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                )
         self.assertEqual(shared_fits.residency_mode("text_encoder"), RESIDENT)
         self.assertEqual(shared_tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 

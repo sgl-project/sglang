@@ -104,6 +104,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.orchestrat
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
     plan_auto_residency,
+    vram_reserve_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
@@ -130,15 +131,18 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
     collect_residency_targets,
     component_current_device_weight_bytes,
     component_runtime_weight_bytes,
+    layerwise_cache_backed_mapped_bytes,
+    layerwise_direct_read_mapped_bytes,
     layerwise_host_pin_capacity_bytes,
-    layerwise_mapped_bytes,
     layerwise_pinned_host_bytes,
-    layerwise_streamed_mapped_bytes,
+    layerwise_streamed_cache_bytes_by_component,
     shared_pool_device_budget_bytes,
     shared_pool_mapped_stream_cost_multiplier,
+    shared_pool_reserve_streamed_cache,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     DEFAULT_H2D_BANDWIDTH,
+    DISK_MISS_COST_MULTIPLIER,
     GIB_BYTES,
     PLACEMENT_STATUS_SKIPPED,
     PLACEMENT_STATUS_VALIDATED,
@@ -2279,17 +2283,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 remaining_gpu_mem_gb -= usage_gb
         return can_stay_resident
 
-    def _auto_residency_budget_bytes(self, *, streamed_mapped_bytes: int = 0) -> int:
+    def _auto_residency_budget_bytes(self) -> int:
         # Free VRAM plus this process's reserved allocator pool excludes memory
         # held by unrelated processes while preserving reusable local capacity.
         reserved_bytes = int(torch.get_device_module().memory_reserved())
         if current_platform.device_shares_host_memory():
-            # Shared pool: MemFree omits reclaimable page cache; reserve the
-            # cache holding layers streamed on every step.
+            # Shared pool: MemFree omits reclaimable page cache; physical
+            # available host memory plus reusable allocator segments is the
+            # total physical pool before optional streamed-cache reservations.
             budget_bytes = shared_pool_device_budget_bytes(
                 available_host_bytes=physical_host_memory_available_bytes(),
                 reserved_device_bytes=reserved_bytes,
-                streamed_mapped_bytes=streamed_mapped_bytes,
             )
         else:
             free_bytes, _ = torch.get_device_module().mem_get_info()
@@ -2384,19 +2388,21 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         latency_upper_bound_ns_by_component: dict[str, int] | None = None,
         h2d_bandwidth: H2DBandwidth | None = None,
         estimated_peak_bytes: int | None = None,
+        reserved_cache_bytes_by_component: Mapping[str, int] | None = None,
     ) -> list[ResidencyTarget]:
         assert self.pipeline is not None
         modules = self._auto_residency_modules()
         shared_memory_pool = current_platform.device_shares_host_memory()
         mapped_stream_cost_multiplier = 0
         if shared_memory_pool:
-            mapped_total = layerwise_mapped_bytes(modules)
+            cache_backed_total = layerwise_cache_backed_mapped_bytes(modules)
+            direct_read_total = layerwise_direct_read_mapped_bytes(modules)
             (
                 mapped_stream_cost_multiplier,
                 cache_capacity,
                 device_growth,
             ) = shared_pool_mapped_stream_cost_multiplier(
-                mapped_total_bytes=mapped_total,
+                mapped_total_bytes=cache_backed_total,
                 available_host_bytes=physical_host_memory_available_bytes(),
                 estimated_peak_bytes=estimated_peak_bytes or 0,
                 allocated_device_bytes=int(
@@ -2404,14 +2410,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 ),
             )
             logger.info(
-                "Shared pool: layerwise components map %.1f GiB, the page cache "
-                "can hold %.1f GiB (%.1f GiB available, %.1f GiB of device growth "
-                "ahead); mapped streaming is priced at %dx.",
-                mapped_total / GIB_BYTES,
+                "Shared pool: layerwise components map %.1f GiB cache-backed "
+                "and %.1f GiB O_DIRECT; the page cache can hold %.1f GiB "
+                "(%.1f GiB available, %.1f GiB of device growth ahead); "
+                "cache-backed streaming is priced at %dx (O_DIRECT at %dx).",
+                cache_backed_total / GIB_BYTES,
+                direct_read_total / GIB_BYTES,
                 cache_capacity / GIB_BYTES,
                 (cache_capacity + device_growth) / GIB_BYTES,
                 device_growth / GIB_BYTES,
                 mapped_stream_cost_multiplier,
+                DISK_MISS_COST_MULTIPLIER,
             )
         return collect_residency_targets(
             modules=modules,
@@ -2445,6 +2454,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             h2d_bandwidth=self._resolve_h2d_bandwidth(h2d_bandwidth),
             shared_memory_pool=shared_memory_pool,
             mapped_stream_cost_multiplier=mapped_stream_cost_multiplier,
+            reserved_cache_bytes_by_component=reserved_cache_bytes_by_component,
         )
 
     def _warn_incomplete_phase_peaks(
@@ -2736,6 +2746,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         include_candidates: bool = True,
         h2d_bandwidth: H2DBandwidth | None = None,
         peak_weight_bytes_by_component: Mapping[str, int] | None = None,
+        minimum_device_need_bytes: int = 0,
     ) -> RankResidencyReport:
         skip_reason = None
         if self.pipeline is None:
@@ -2831,13 +2842,32 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._auto_residency_reference_probe_duration_ns = probe_duration_ns
         bandwidth = self._resolve_h2d_bandwidth(h2d_bandwidth)
         shared_memory_pool = current_platform.device_shares_host_memory()
-        budget_bytes = (
-            self._auto_residency_budget_bytes(
-                streamed_mapped_bytes=layerwise_streamed_mapped_bytes(modules)
+        physical_budget_bytes = self._auto_residency_budget_bytes()
+        effective_peak_bytes = max(estimated_peak_bytes or 0, minimum_device_need_bytes)
+        reserved_cache_bytes_by_component: dict[str, int] | None = None
+        if shared_memory_pool:
+            desirable_cache_by_component = layerwise_streamed_cache_bytes_by_component(
+                modules,
+                layerwise_layer_uses=layerwise_layer_uses,
             )
-            if shared_memory_pool
-            else self._auto_residency_budget_bytes()
-        )
+            reserve_headroom = (
+                effective_peak_bytes
+                + vram_reserve_bytes(
+                    physical_budget_bytes,
+                    target_workload_measured=not warmup_oom and bool(target_records),
+                )
+                if estimated_peak_bytes is not None or minimum_device_need_bytes > 0
+                else 0
+            )
+            budget_bytes, reserved_cache_bytes_by_component = (
+                shared_pool_reserve_streamed_cache(
+                    physical_budget_bytes=physical_budget_bytes,
+                    desirable_cache_bytes_by_component=desirable_cache_by_component,
+                    reserved_device_headroom_bytes=reserve_headroom,
+                )
+            )
+        else:
+            budget_bytes = physical_budget_bytes
         pin_budget = self.server_args.host_pin_budget()
         host_transition_headroom_bytes = (
             self._host_transition_headroom_bytes() if include_candidates else 0
@@ -2857,7 +2887,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             candidate_started = time.perf_counter()
             candidates = self._collect_auto_residency_targets(
                 workload,
-                estimated_peak_bytes=estimated_peak_bytes,
+                estimated_peak_bytes=effective_peak_bytes,
+                reserved_cache_bytes_by_component=reserved_cache_bytes_by_component,
                 used_components=(
                     measured_used_components if has_component_use_measurement else None
                 ),
@@ -3168,6 +3199,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 peak_weight_bytes_by_component=(
                     governor.calibrated_component_weights or None
                 ),
+                minimum_device_need_bytes=measured_need_bytes,
             )
             constrained_phases = (
                 matching_stage_phases(
