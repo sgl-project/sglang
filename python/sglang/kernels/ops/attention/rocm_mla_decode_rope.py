@@ -183,9 +183,11 @@ def _fwd_grouped_kernel_stage1_rope(
             if (cur_batch == 0 and cur_head == 0) and split_kv_id < NUM_KV_SPLITS - 1:
                 tl.device_assert(False, "Only last split should compute k_pe")
 
+            # Callers may pass int32 kv_indices; slot * stride overflows int32
+            # once slot >= 2^31 / stride (2M tokens at 8 heads x 128 dim).
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + cur_batch_seq_len - 1
-            )
+            ).to(tl.int64)
             offs_buf_k_pe_last_token = kv_loc * stride_buf_kbs + offs_qk_r
             offs_buf_k_pe_rot_last_token = kv_loc * stride_buf_kbs + offs_qk_rot_r
             k_pe_last_token = tl.load(K_Buffer + offs_buf_k_pe_last_token)
@@ -204,11 +206,13 @@ def _fwd_grouped_kernel_stage1_rope(
     if split_kv_end > split_kv_start:
         for start_n in range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
+            # Callers may pass int32 kv_indices; slot * stride overflows int32
+            # once slot >= 2^31 / stride (2M tokens at 8 heads x 128 dim).
             kv_loc = tl.load(
                 kv_indices + cur_batch_kv_start_idx + offs_n,
                 mask=offs_n < split_kv_end,
                 other=0,
-            )
+            ).to(tl.int64)
 
             offs_buf_kv = kv_loc[None, :] * stride_buf_kbs + offs_c[:, None]
             offs_buf_k_pe = kv_loc[None, :] * stride_buf_kbs + offs_qk_r[:, None]
