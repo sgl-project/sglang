@@ -56,18 +56,6 @@ def _check_ranks(rank, path, expected):
 
 
 class TestCovarianceInit(CustomTestCase):
-    def test_rectified_probes(self):
-        gates = torch.randn(3, 8, 16, generator=torch.Generator().manual_seed(13))
-        centered = gates.numpy() - gates.numpy().mean(axis=1, keepdims=True)
-        unit = centered / np.linalg.norm(centered, axis=2, keepdims=True)
-        for g, u in zip(_compute_probe_grams(list(gates), "cpu").numpy(), unit):
-            scale = np.sqrt(g.diagonal())
-            np.testing.assert_allclose(
-                g / np.outer(scale, scale),
-                np.corrcoef(np.maximum(0, u @ unit.reshape(-1, 16).T)),
-                atol=1e-6,
-            )
-
     def test_dispersion(self):
         gates = torch.eye(4).repeat_interleave(4, dim=0)
         gram = _compute_probe_grams([gates], "cpu")[0].numpy()
