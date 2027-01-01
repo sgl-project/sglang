@@ -31,7 +31,7 @@ from sglang.test.test_utils import CustomTestCase
 
 # the store is a plain row move, but the two-pool layout it pins is gfx95-only, so
 # run it where the feature lives rather than on the default mi300 runner
-register_amd_ci(est_time=15, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 DEVICE = torch.device("cuda")
 
@@ -139,6 +139,7 @@ class TestUnifiedFp8BackendPrefill(CustomTestCase):
             pf_chunk_start=_ints([0] * tokens),
             pf_cu_q=_ints(CU_Q),
             pf_final_pos=_ints([max(POSITIONS)] * tokens),
+            pf_indices={},
         )
         core_meta = SimpleNamespace(
             unified=unified_meta,

@@ -1,7 +1,9 @@
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.qwen3_5 import (
     Qwen3_5MoeConfig,
     Qwen3_5MoeTextConfig,
     Qwen3_5MoeVisionConfig,
+    configure_qwen3_5_draft,
 )
 
 
@@ -21,3 +23,8 @@ class InternS2PreviewConfig(Qwen3_5MoeConfig):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+
+
+register_draft_model_config(
+    "InternS2PreviewForConditionalGeneration", configure_qwen3_5_draft
+)

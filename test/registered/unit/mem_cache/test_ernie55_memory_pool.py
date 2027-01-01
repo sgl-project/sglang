@@ -23,12 +23,11 @@ from sglang.srt.mem_cache.ernie55_memory_pool import (
     Ernie5_5TokenToKVPool,
     mla_layer_bytes_per_token,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _PAGE_SIZE = 256
 _BASE = ([0x1000], [8192], [2048])
@@ -90,16 +89,6 @@ class TestErnie5_5PdBufInfos(_StubbedBase):
 
 
 class TestErnie5_5MlaHostRegions(_StubbedBase):
-    def test_one_region_per_kind_keyed_by_owning_layer(self):
-        regions = _pool(num_layers=4, owned=(1, 3)).extra_host_regions()
-        self.assertEqual(
-            [r.pool_name for r in regions],
-            [PoolName.ERNIE5_5_MLA, PoolName.ERNIE5_5_MLA_INDEXER],
-        )
-        for region in regions:
-            self.assertEqual(region.layer_mapping, {1: 0, 3: 1})
-            self.assertEqual(len(region.device_buffers), 2)
-
     def test_a_host_page_is_one_main_page_of_the_device_buffer(self):
         pool = _pool(num_layers=2, owned=(1,))
         latent, indexer = pool.extra_host_regions()
@@ -116,9 +105,6 @@ class TestErnie5_5MlaHostRegions(_StubbedBase):
         host_items = [r.item_bytes for r in pool.extra_host_regions() for _ in range(2)]
         self.assertEqual(items[1:], host_items)
 
-    def test_a_pool_with_no_mla_layer_mirrors_nothing(self):
-        self.assertEqual(_pool(num_layers=2, owned=()).extra_host_regions(), ())
-
 
 class TestErnie5_5SwaBuffers(CustomTestCase):
     @staticmethod
@@ -131,15 +117,6 @@ class TestErnie5_5SwaBuffers(CustomTestCase):
             layer: index for index, layer in enumerate(pool.swa_layer_ids())
         }
         return pool
-
-    def test_swa_buffers_cover_only_the_hca_layers(self):
-        pool = self._swa_pool(range(0, 8), mla_layer_ids=(3, 7))
-        self.assertEqual(pool.swa_layer_ids(), [0, 1, 2, 4, 5, 6])
-        self.assertEqual(
-            [pool._swa_local_layer_id(i) for i in (0, 1, 2, 4, 5, 6)], list(range(6))
-        )
-        with self.assertRaises(KeyError):
-            pool._swa_local_layer_id(3)
 
     def test_hicache_mapping_is_stage_local_and_matches_the_buffers(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (

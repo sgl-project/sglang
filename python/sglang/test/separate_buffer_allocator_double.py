@@ -29,7 +29,6 @@ from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 _SEPARATE_BUFFER_METHODS = {
     "window_pool_names": SWATokenToKVPoolAllocator.window_pool_names,
     "target_window_pool": BaseTokenToKVPoolAllocator.target_window_pool,
-    "admit_preallocation": BaseTokenToKVPoolAllocator.admit_preallocation,
     "prealloc_ceiling_fits": BaseTokenToKVPoolAllocator.prealloc_ceiling_fits,
     "prealloc_fits": BaseTokenToKVPoolAllocator.prealloc_fits,
     "reclaim_for_prealloc": SWATokenToKVPoolAllocator.reclaim_for_prealloc,
@@ -46,6 +45,9 @@ def bind_separate_buffer_capacity(allocator) -> None:
         allocator.storage = None
     # Its sides own their buffers: nothing is shared with the owner.
     allocator.pools_share_memory = False
+    # A static pool has no request sub-pools: a request row takes no units.
+    if isinstance(getattr(allocator, "request_allocators", None), MagicMock):
+        allocator.request_allocators = {}
     for name, impl in _SEPARATE_BUFFER_METHODS.items():
         setattr(
             allocator,

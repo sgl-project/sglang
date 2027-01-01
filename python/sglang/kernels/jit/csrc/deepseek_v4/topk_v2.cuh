@@ -9,6 +9,7 @@
  * DarkSharpness never took a detailed look at these 2 implementation, but his claude code did.
  * So we add credit to the reference implementations.
  */
+#include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -29,11 +30,11 @@
 #include <climits>
 #include <cstdint>
 #include <iterator>
+#include <utility>
 
 #ifdef USE_ROCM
 #include <mutex>
 #include <type_traits>
-#include <utility>
 #endif
 
 namespace sglang {
@@ -41,6 +42,8 @@ namespace sglang {
 inline namespace SGL_TOPK_MODE_NAMESPACE {
 
 namespace impl = device::topk;
+using impl::score_t;
+using impl::score_to_float;
 using impl::TopKProblem;
 
 enum class TopKMode {
@@ -80,6 +83,14 @@ static_assert(kMinWavesPerSimd > 0, "kBlockSize must cover at least one wave per
 #define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kOccupancy)
 #endif
 
+// SGL_TOPK_TRIGGER_AT_ENTRY: the last paged kernel releases PDL dependents at entry (topk_transform_paged_v2).
+template <bool kPDL>
+SGL_DEVICE void topk_entry_trigger() {
+#ifdef SGL_TOPK_TRIGGER_AT_ENTRY
+  device::PDLTriggerSecondary<kPDL>();
+#endif
+}
+
 /// Metadata tensor rows (each 8 B / 2 int32). Row 0 is the global plan result;
 /// rows 1..N are the (batch_id, seq_len) of items routed to the cluster pool.
 struct alignas(8) GlobalMetadata {
@@ -111,7 +122,7 @@ struct PageTransform {
 };
 
 struct TopKPagedParams {
-  const float* __restrict__ scores;
+  const score_t* __restrict__ scores;
   const int32_t* __restrict__ seq_lens;
   const int32_t* __restrict__ page_table;
   int32_t* __restrict__ page_indices;
@@ -121,7 +132,7 @@ struct TopKPagedParams {
   int64_t page_table_stride;
   uint32_t topk;
   uint32_t page_bits;
-  uint32_t static_cluster_floor;  // only used in small batch variant
+  uint32_t static_cluster_floor;  // small-batch row cutoff and persistent-pool launch gate
   uint32_t batch_size;
   int64_t out_stride;
   const int32_t* __restrict__ token_seq_lens;
@@ -171,7 +182,7 @@ struct TopKPagedParams {
 };
 
 struct TopKRaggedParams {
-  float* __restrict__ scores;  // NOTE: may write
+  score_t* __restrict__ scores;  // NOTE: may write
   const int32_t* __restrict__ seq_lens;
   const int32_t* __restrict__ row_starts;
   const int32_t* __restrict__ out_offsets;
@@ -281,7 +292,7 @@ using RaggedSmem = impl::MaxSmem<Register2::Smem, Register4::Smem, Streaming::Sm
  */
 template <bool kPDL>
 SGL_DEVICE void ragged_window_topk(
-    float* score,
+    score_t* score,
     const uint32_t row_start,
     const uint32_t seq_len,
     const uint32_t topk,
@@ -296,7 +307,7 @@ SGL_DEVICE void ragged_window_topk(
     device::PDLWaitPrimary<kPDL>();
     static_assert(kVecSize <= kBlockSize, "not enough threads ");
     if (const auto tx = threadIdx.x; tx < rem) {
-      score[row_start - rem + tx] = impl::padding_value();
+      score[row_start - rem + tx] = static_cast<score_t>(impl::padding_value());
     }
   }
   using device::topk::broadcast;
@@ -370,7 +381,7 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
 }
 
 struct TopKRaggedKpoolParams {
-  float* __restrict__ scores;
+  score_t* __restrict__ scores;
   const int32_t* __restrict__ pool_lens;
   const int32_t* __restrict__ row_starts;
   const int32_t* __restrict__ token_seq_lens;
@@ -404,7 +415,7 @@ struct TopKRaggedKpoolParams {
 // Writes `score` in place: the <= 3 columns ahead of an unaligned window are masked, as in topk_ragged_kernel.
 template <bool kPDL, TopKMode kMode>
 SGL_DEVICE void ragged_select_transform(
-    float* score,
+    score_t* score,
     const uint32_t row_start,
     const uint32_t seq_len,
     const uint32_t topk,
@@ -451,7 +462,7 @@ TOPK_KERNEL void topk_ragged_kpool_kernel(const __grid_constant__ TopKRaggedKpoo
 /// position l on rank `dcp_rank` is global position `l * dcp_size + dcp_rank`.
 /// With `page_bits` b > 0, pages of 2^b tokens interleave across ranks instead.
 struct TopKCandidatesParams {
-  float* __restrict__ scores;  // NOTE: may write, as for the ragged layout
+  score_t* __restrict__ scores;  // NOTE: may write, as for the ragged layout
   const int32_t* __restrict__ seq_lens;
   const int32_t* __restrict__ row_starts;  // null => every window starts at 0
   int32_t* __restrict__ candidates;        // [rows, topk, 2]
@@ -491,8 +502,8 @@ candidates_one_block(const TopKCandidatesParams& params, const uint32_t bx, Ragg
   const auto out = reinterpret_cast<int2*>(params.candidates) + bx * static_cast<int64_t>(topk);
   const auto score = params.scores + bx * params.score_stride;
   const auto emit = [&](uint32_t tx, int32_t idx) {
-    out[tx] =
-        idx >= 0 ? make_int2(__float_as_int(score[row_start + idx]), params.global_position(idx)) : make_int2(0, -1);
+    out[tx] = idx >= 0 ? make_int2(__float_as_int(score_to_float(score[row_start + idx])), params.global_position(idx))
+                       : make_int2(0, -1);
   };
 
   if (seq_len <= topk) {
@@ -529,7 +540,7 @@ TOPK_KERNEL void topk_candidates_kernel(const __grid_constant__ TopKCandidatesPa
  */
 struct TopKPackedParams {
   // NOTE: may write. The head of the window is masked in place, see the kernel.
-  float* __restrict__ scores;
+  score_t* __restrict__ scores;
   const int32_t* __restrict__ seq_lens;      // per-row window length
   const int32_t* __restrict__ row_starts;    // per-row score column offset
   const int32_t* __restrict__ row_to_batch;  // per-row page-table row; null => identity
@@ -583,6 +594,7 @@ TOPK_KERNEL void topk_packed_kernel(const __grid_constant__ TopKPackedParams par
 template <bool kPDL, int kLevel, TopKMode kMode>
 TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params) {
   device::enable_smem_spilling();
+  topk_entry_trigger<kPDL>();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   constexpr bool kHandleCluster = (kLevel == 3);
   // Only the cluster path consumes the cluster kernel's output, so only it waits
@@ -663,6 +675,8 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
 constexpr uint32_t kNumPersistentClusters = SGL_TOPK_V2_MAX_C8_OCC2;
 constexpr uint32_t kMaxCluster16BatchSize = SGL_TOPK_V2_MAX_C16_OCC1;
 constexpr uint32_t kClusterMaxBatch = 512;
+/// The plan never routes a row of this many columns or fewer to the persistent pool.
+constexpr uint32_t kPoolMinSeqLen = 32768;
 #define CLUSTER_TOPK_KERNEL TOPK_KERNEL __cluster_dims__(1, kClusterSize, 1)
 
 // Inlined on Blackwell, where calling the cold path puts per-item state on the stack; on Hopper
@@ -673,6 +687,7 @@ constexpr bool kPoolInlineCold = SGL_ARCH_BLACKWELL_OR_GREATER;
 template <bool kPDL, uint32_t kClusterSize>
 CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
   device::enable_smem_spilling();
+  // No topk_entry_trigger: topk_main_kernel<3>'s non-pool rows read the scores without a PDL wait of their own.
   using Cluster = impl::TopKCluster<kClusterSize>;
   __shared__ impl::MaxSmem<typename Cluster::Smem> smem;
   const auto bx = blockIdx.x;
@@ -697,12 +712,15 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
 
 template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
 CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
-  device::enable_smem_spilling();
+  topk_entry_trigger<kPDL>();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   const auto bx = blockIdx.x;
   const auto by = blockIdx.y;
   auto problem = params.problem(bx);
-  __shared__ int32_t s_topk_indices[kMaxTopK];
+  // The kMaxTopK buffer is dynamic smem: shared memory over 48 KB per block must be dynamic (CUDA Programming Guide);
+  // enable_smem_spilling() is omitted, because the PTX ISA forbids it in kernels that use dynamic smem.
+  extern __shared__ __align__(16) int32_t s_topk_dyn[];
+  int32_t* const s_topk_indices = s_topk_dyn;
   using Cluster = impl::TopKCluster<kClusterSize>;
   __shared__ impl::MaxSmem<Register4::Smem, Streaming::Smem, typename Cluster::Smem> smem;
 
@@ -763,10 +781,12 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
 template <bool kPDL, uint32_t kClusterSize>
 CLUSTER_TOPK_KERNEL void
 topk_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams params, const uint32_t cluster_floor) {
-  device::enable_smem_spilling();
+  // The kMaxTopK buffer is dynamic smem: shared memory over 48 KB per block must be dynamic (CUDA Programming Guide);
+  // enable_smem_spilling() is omitted, because the PTX ISA forbids it in kernels that use dynamic smem.
+  extern __shared__ __align__(16) int32_t s_topk_dyn[];
+  int32_t* const s_topk_indices = s_topk_dyn;
   using Cluster = impl::TopKCluster<kClusterSize>;
   __shared__ impl::MaxSmem<RaggedSmem, typename Cluster::Smem> smem;
-  __shared__ int32_t s_topk_indices[kMaxTopK];
 
   const auto bx = blockIdx.x;
   const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
@@ -790,7 +810,7 @@ topk_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams para
   const auto out = reinterpret_cast<int2*>(params.candidates) + bx * static_cast<int64_t>(topk);
   for_each_item(topk, [&](uint32_t tx, uint32_t) {
     if (const auto idx = s_topk_indices[tx]; idx >= 0) {
-      out[tx] = make_candidate(score[idx], idx, params.dcp_size, params.dcp_rank);
+      out[tx] = make_candidate(score_to_float(score[idx]), idx, params.dcp_size, params.dcp_rank);
     }
   });
 }
@@ -806,91 +826,180 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   // bounds how many long items go to the persistent pool. The pool runs N items in
   // ceil(N / kNumPersistentClusters) waves; the longer the seq the more waves pay
   // off (streaming a single block over a long item is very slow), so cap_j is the
-  // measured cluster-vs-streaming crossover (B200, occ2) and GROWS with T -- a flat
-  // cap = pool size only fits the shortest (~98K, one-wave) bucket. (Plan is tunable.)
+  // measured cluster-vs-streaming crossover and GROWS with T. (Plan is tunable.)
+  constexpr uint32_t kNotCandidate = UINT32_MAX;
   struct Pair {
     uint32_t threshold;
     uint32_t max_batch_size;
+    uint32_t max_wave_batch_size = kNotCandidate;
   };
-  constexpr Pair kCandidates[] = {
 #if SGL_ARCH_BLACKWELL_OR_GREATER
-      // Tuned on B300 with the exact paths. The pool runs its items in waves of
-      // kNumPersistentClusters and Streaming runs every row in one wave, so the pool
-      // only pays off for few, long rows.
+  constexpr uint32_t N = kNumPersistentClusters;
+  constexpr bool kWavePolicy = N > 0;
+  constexpr Pair kCandidates[] = {
+      // Tuned on B300 (second column) and B200 (third) with the exact paths. The third-column
+      // caps are in pool waves of N clusters: one wave, just past one, 1.5 and 2 waves, then 4.
+      // The kReg4MaxSeqLen row is never chosen; it counts the rows that stream.
+      {kReg4MaxSeqLen, kNotCandidate, kNotCandidate},
+      {kPoolMinSeqLen, kNotCandidate, N - 1},
+      {49152, kNotCandidate, N + 1},
+      {65535, kNotCandidate, (3 * N - 3) / 2},
+      {90112, kNotCandidate, 2 * N - 2},
       {122880, 48},
-      {163840, 66},
-      {229376, 99},
+      {163840, 66, 2 * N},
+      {229376, 99, 4 * N - 4},
+  };
 #else  // tuned on H200
+  constexpr bool kWavePolicy = false;
+  constexpr Pair kCandidates[] = {
       {65536, 30},
       {98304, 45},
       {131072, 60},
       {196608, 80},
       {262144, 112},
       {393216, 128},
-#endif
   };
+#endif
   constexpr uint32_t kNumCandidates = std::size(kCandidates);
+  // The window starts at 64 rows: measured on B200, B300 (33 clusters) and GB300 (36).
+  constexpr uint32_t kWaveMinBatch = 64;
+  constexpr uint32_t kWaveMaxBatch = 4 * kNumPersistentClusters - 4;
+  // Rows before kFirstDefault only feed the wave policy.
+  constexpr uint32_t kFirstDefault = [](const auto& candidates) {
+    uint32_t j = 0;
+    while (candidates[j].max_batch_size == kNotCandidate)
+      ++j;
+    return j;
+  }(kCandidates);
+  static_assert(!kWavePolicy || kCandidates[0].threshold == kReg4MaxSeqLen);
 
   __shared__ uint32_t s_counts[kNumCandidates];
   __shared__ uint32_t s_threshold;
   __shared__ uint32_t s_count;
 
   const auto tx = threadIdx.x;
-  if (tx < kNumCandidates) s_counts[tx] = 0;
-  if (tx == 0) s_count = 0;
-  __syncthreads();
 
   if (static_cluster_threshold >= 0) {
-    if (tx == 0) s_threshold = static_cluster_threshold;
+    if (tx == 0) {
+      s_threshold = static_cluster_threshold;
+      s_count = UINT32_MAX;
+    }
   } else {
+    const bool use_wave = kWavePolicy && batch_size >= kWaveMinBatch && batch_size <= kWaveMaxBatch;
+    const uint32_t first = use_wave ? 0 : kFirstDefault;
+    if (tx < kNumCandidates) s_counts[tx] = 0;
+    __syncthreads();
     for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
       const uint32_t seq_len = seq_lens[i];
       uint32_t count = 0;
 #pragma unroll
       for (uint32_t j = 0; j < kNumCandidates; ++j) {
-        count += (seq_len > kCandidates[j].threshold ? 1 : 0);
+        count += (j >= first && seq_len > kCandidates[j].threshold ? 1 : 0);
       }
-      if (count > 0) atomicAdd(&s_counts[count - 1], 1);
+      if (count > 0) atomicAdd(&s_counts[first + count - 1], 1);
     }
     __syncthreads();
     if (tx == 0) {
-      uint32_t accum = 0;
 #if SGL_ARCH_BLACKWELL_OR_GREATER
       // More long rows than even the largest candidate admits: nothing goes to the pool.
       uint32_t chosen = UINT32_MAX;
 #else
       uint32_t chosen = kCandidates[kNumCandidates - 1].threshold;
 #endif
+      uint32_t accum = 0, chosen_count = 0, wave_chosen = UINT32_MAX, wave_admitted = 0;
+      bool fits = true, wave_fits = use_wave;
 #pragma unroll
       for (uint32_t i = 0; i < kNumCandidates; ++i) {
         const auto j = kNumCandidates - 1 - i;
+        if (j < first) break;
+        const auto& c = kCandidates[j];
         accum += s_counts[j];  // # items with seq_len > kCandidates[j].threshold
-        if (accum > kCandidates[j].max_batch_size) break;
-        chosen = kCandidates[j].threshold;
+        fits = fits && accum <= c.max_batch_size;
+        wave_fits = wave_fits && accum <= c.max_wave_batch_size;
+        if (j == kNumCandidates - 1) chosen_count = accum;  // rows past the Hopper fallback threshold
+        if (fits && c.max_batch_size != kNotCandidate) {
+          chosen = c.threshold;
+          chosen_count = accum;
+        }
+        if (wave_fits && c.max_wave_batch_size != kNotCandidate) {
+          wave_chosen = c.threshold;
+          wave_admitted = accum;
+        }
+      }
+      // Measured on B200: pooling the medium rows only the wave column admits is a loss while
+      // any row wider than kReg4MaxSeqLen still streams (accum counts them all). At the default
+      // thresholds its caps only admit more long rows, a win whatever streams beside them; the
+      // smaller threshold keeps a default admission its walk passed over.
+      if (use_wave && (wave_chosen >= kCandidates[kFirstDefault].threshold || wave_admitted == accum) &&
+          wave_chosen < chosen) {
+        chosen = wave_chosen;
+        chosen_count = wave_admitted;
       }
       s_threshold = chosen;
+      // No row past the chosen threshold: an empty pool, without the scans.
+      s_count = chosen == UINT32_MAX || chosen_count == 0 ? 0 : UINT32_MAX;
     }
   }
   __syncthreads();
 
-  constexpr uint32_t kClusterFloor = 32768;  // a very loose lower bound on threshold
-  const auto cluster_threshold = max(s_threshold, kClusterFloor);
+  const auto cluster_threshold = max(s_threshold, kPoolMinSeqLen);
+  auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
+  if (s_count == 0) {
+    if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = 0};
+    return;
+  }
 
-  // Compact items with seq_len > threshold into metadata[1..N]: their batch ids
-  // are the work list the persistent cluster pool fetches.
-  for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
-    const uint32_t seq_len = seq_lens[i];
-    assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
-    if (seq_len > cluster_threshold) {
-      const auto pos = atomicAdd(&s_count, 1);
-      metadata[1 + pos] = {i, seq_len};
+  // Compact items with seq_len > threshold into metadata[1..N], in batch order within the long and
+  // the medium rows: the order decides which cluster runs which row, and so which rows share SMs,
+  // so it comes from ballots and scans of the warp counts, not from a shared counter.
+  static_assert(kClusterMaxBatch <= kBlockSize && kBlockSize == device::kWarpThreads * device::kWarpThreads);
+  __shared__ uint32_t s_warp_offset[device::kWarpThreads];
+  __shared__ uint32_t s_warp_offset_long[device::kWarpThreads];
+  __shared__ uint32_t s_count_long;
+  const uint32_t lane = tx % device::kWarpThreads, warp = tx / device::kWarpThreads;
+  const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
+  assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
+  const bool pooled = seq_len > cluster_threshold;
+  // Rows the default table admits, beside the medium rows only the wave column adds.
+  const bool is_long = pooled && seq_len > kCandidates[kFirstDefault].threshold;
+  const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled && !is_long);
+  const uint32_t ballot_long = __ballot_sync(device::warp::kFullMask, is_long);
+  if (lane == 0) {
+    s_warp_offset[warp] = __popc(ballot);
+    s_warp_offset_long[warp] = __popc(ballot_long);
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const uint32_t count = s_warp_offset[lane], count_long = s_warp_offset_long[lane];
+    // One scan for both: a warp count is at most 32, so either sum fits in 16 bits.
+    const uint32_t inclusive_both = device::warp::inclusive_sum(count | count_long << 16, lane);
+    const uint32_t inclusive = inclusive_both & 0xffffu, inclusive_long = inclusive_both >> 16;
+    s_warp_offset[lane] = inclusive - count;
+    s_warp_offset_long[lane] = inclusive_long - count_long;
+    if (lane == device::kWarpThreads - 1) {
+      s_count = inclusive + inclusive_long;
+      s_count_long = inclusive_long;
     }
   }
   __syncthreads();
-  if (tx == 0) {
-    auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
-    *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
+  if (pooled) {
+    const uint32_t below = (1u << lane) - 1;
+    const uint32_t rank = s_warp_offset[warp] + __popc(ballot & below);
+    const uint32_t rank_long = s_warp_offset_long[warp] + __popc(ballot_long & below);
+    const uint32_t num_items = s_count, num_long = s_count_long;
+    uint32_t pos = rank + rank_long;
+    if (kNumPersistentClusters > 0 && num_items > kNumPersistentClusters) {
+      // Cluster c runs items num_items-1-c, num_items-1-c-kNumPersistentClusters, ..., so items
+      // [first_light, kNumPersistentClusters) run on the clusters with one item fewer. The long rows
+      // take the last of them, the lowest such clusters; the medium rows fill the extra wave.
+      const uint32_t first_light = (num_items - 1) % kNumPersistentClusters + 1;
+      const uint32_t light_tail = kNumPersistentClusters - min(num_long, kNumPersistentClusters);
+      const uint32_t first_long = min(max(first_light, light_tail), num_items - num_long);
+      pos = is_long ? first_long + rank_long : rank + (rank < first_long ? 0 : num_long);
+    }
+    metadata[1 + pos] = {tx, seq_len};
   }
+  if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
 }
 
 /**
@@ -910,9 +1019,10 @@ CLUSTER_TOPK_KERNEL void topk_paged_candidates_cluster_kernel(const __grid_const
   const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
   const auto topk = params.topk;
   const auto out = reinterpret_cast<int2*>(params.candidates) + bx * static_cast<int64_t>(topk);
-  const float* score = params.scores + bx * params.score_stride;
+  const score_t* score = params.scores + bx * params.score_stride;
   const auto emit = [&](uint32_t tx, int32_t idx) {
-    out[tx] = idx >= 0 ? make_int2(__float_as_int(score[idx]), params.global_position(idx)) : make_int2(0, -1);
+    out[tx] = idx >= 0 ? make_int2(__float_as_int(score_to_float(score[idx])), params.global_position(idx))
+                       : make_int2(0, -1);
   };
   auto problem = TopKProblem{.in = score, .out = s_topk_indices, .topk = topk, .seq_len = seq_len};
   // randomly elect one worker rank to avoid workload imbalance
@@ -956,10 +1066,16 @@ CLUSTER_TOPK_KERNEL void topk_paged_candidates_cluster_kernel(const __grid_const
 
 #endif  // SUPPORT_CLUSTER
 
-#ifdef USE_ROCM
-// Split path (ROCm): no clusters/DSMEM on CDNA, so a row spans blocks over two launches with the
-// kernel boundary as the barrier: hist accumulates chunk histograms in global memory, select appends
-// candidates, and the last block resolves ties and re-zeroes the row (so the scratch is single-stream).
+#if defined(USE_ROCM) || !SUPPORT_CLUSTER || (SGL_TOPK_V2_MAX_C8_OCC2 == 0 && SGL_TOPK_V2_MAX_C16_OCC1 == 0)
+#define SGL_TOPK_ENABLE_SPLIT 1
+#else
+#define SGL_TOPK_ENABLE_SPLIT 0
+#endif
+
+#if SGL_TOPK_ENABLE_SPLIT
+// Split path (ROCm & non-cluster CUDA such as SM80/SM89/SM120): no clusters/DSMEM, so a row spans blocks over two
+// launches with the kernel boundary as the barrier: hist accumulates chunk histograms in global memory, select appends
+// candidates, and the last block resolves ties.
 
 constexpr uint32_t kSplitMax = 32;  ///< most blocks one row may take
 constexpr uint32_t kSplitMin = 4;   ///< fewest that pays for the second launch
@@ -985,7 +1101,7 @@ struct alignas(128) SplitCounters {
 };
 
 struct SplitWorkspace {
-  uint32_t* __restrict__ hist;        ///< [rows][kHistSize], accumulated, left zeroed
+  uint32_t* __restrict__ hist;        ///< [rows][kHistSize], accumulated across chunks
   SplitCounters* __restrict__ ctr;    ///< [rows]
   impl::TieValue* __restrict__ ties;  ///< [rows][kMaxNumTie]
   uint32_t split;
@@ -1229,7 +1345,9 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
   TopKSplit::select_chunk(problem, chunk, row_hist, ctr, ties, split_smem);
   if (!TopKSplit::arrive_last(ctr, ws.split, split_smem)) return;
 
+#ifdef USE_ROCM
   TopKSplit::clear_row(row_hist);
+#endif
   TopKSplit::finish_ties(problem, ties, split_smem);
   if constexpr (kNeedStaging) {
     // problem.out is already the destination, and paged_transform reads every
@@ -1239,6 +1357,7 @@ TOPK_KERNEL void topk_split_select(const __grid_constant__ TopKPagedParams param
   }
 }
 
+#ifdef USE_ROCM
 /// Per-device scratch for the split path, sized for the worst case and never
 /// freed: HIP graphs bake the address into their kernel arguments. The gate
 /// bounds it by the CU count, not the batch -- about 2 MB on a 256-CU part.
@@ -1310,7 +1429,26 @@ inline auto split_plan(uint32_t batch_size, uint32_t max_seq_len, DLDevice devic
   ws.floor = floor;
   return {split, ws};
 }
-#endif  // USE_ROCM
+#else
+// Separate storage for overlapping launches, including graphs captured on the same stream.
+inline auto cuda_split_workspace(uint32_t rows, DLDevice device) {
+  const size_t hist_bytes = rows * TopKSplit::kHistSize * sizeof(uint32_t);
+  const size_t ctr_bytes = rows * sizeof(SplitCounters);
+  const size_t tie_bytes = rows * TopKSplit::kMaxNumTie * sizeof(impl::TieValue);
+  auto buffer = host::ffi::alloc_workspace_tensor(hist_bytes + ctr_bytes + tie_bytes, device);
+  auto* p = static_cast<char*>(buffer.data_ptr());
+  CHECK_CUDA(cudaMemsetAsync(p, 0, hist_bytes, host::LaunchKernel::resolve_device(device)));
+  SplitWorkspace ws{
+      .hist = reinterpret_cast<uint32_t*>(p),
+      .ctr = reinterpret_cast<SplitCounters*>(p + hist_bytes),
+      .ties = reinterpret_cast<impl::TieValue*>(p + hist_bytes + ctr_bytes),
+      .split = std::clamp<uint32_t>(kSplitBlocks / rows, kSplitMin, kSplitMax),
+      .floor = split_floor(rows),
+  };
+  return std::make_pair(std::move(buffer), ws);
+}
+#endif
+#endif  // SGL_TOPK_ENABLE_SPLIT
 
 template <bool kUsePDL>
 struct TopKKernel {
@@ -1353,10 +1491,16 @@ struct TopKKernel {
   }
 
   static uint32_t get_static_cluster_floor(uint32_t batch_size) {
-    // NOTE: 15 is exactly 0.5 wave which saturate all cluster-8 SMs on Hopper/Blackwell
     if constexpr (SGL_ARCH_BLACKWELL_OR_GREATER) {
-      return batch_size <= 15 ? 24576 : 30720;
+#if SUPPORT_CLUSTER
+      // Past the small-batch kernel this gates the persistent pool, which the plan gives no shorter row.
+      if (batch_size > std::max(kNumPersistentClusters, kMaxCluster16BatchSize)) return kPoolMinSeqLen;
+#endif
+      // Measured on B200, 1-33 rows, all top-k modes: a row one block streams is bound by its SM,
+      // so the cluster wins from kReg4MaxSeqLen + 1 columns (24K: ~4.5-6 us vs ~7.5 us).
+      return kReg4MaxSeqLen;
     } else if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {
+      // NOTE: 15 is exactly 0.5 wave which saturate all cluster-8 SMs on Hopper
       return batch_size <= 15 ? 32768 : 65536;
     } else {
       return UINT_MAX;
@@ -1368,7 +1512,12 @@ struct TopKKernel {
     using namespace host;
     const auto batch_size = params.batch_size;
 #if SUPPORT_CLUSTER
-    const bool use_cluster = (max_seq_len > params.static_cluster_floor) && (batch_size <= kClusterMaxBatch);
+    // B200/B300, top-k 512, at most two of 33 C8 clusters free: C8 is up to 1.14x Streaming at 16385-20480
+    // columns. Once wider scores launch C8, splitting 18432-column rows is 0.77-0.89x Streaming.
+    const bool fills_c8 = params.topk <= 512 && batch_size + 2 >= kNumPersistentClusters;
+    const uint32_t launch_floor =
+        fills_c8 ? std::max(params.static_cluster_floor, 20480u) : params.static_cluster_floor;
+    const bool use_cluster = (max_seq_len > launch_floor) && (batch_size <= kClusterMaxBatch);
     if (use_cluster) {
       if constexpr (kMaxCluster16BatchSize > 0) {
         if (batch_size <= kMaxCluster16BatchSize) {
@@ -1378,8 +1527,13 @@ struct TopKKernel {
           const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
           runtime::init_per_device(device, [kernel_ptr] {
             CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+            CHECK_CUDA(
+                ::cudaFuncSetAttribute(
+                    kernel_ptr,
+                    ::cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(kMaxTopK * sizeof(int32_t))));
           });
-          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device)
+          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
               .launch(kernel, params);
         }
@@ -1388,9 +1542,18 @@ struct TopKKernel {
       if constexpr (kNumPersistentClusters > 0) {
         if (batch_size <= kNumPersistentClusters) {
           constexpr uint32_t kClusterSize = 8;
-          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device)
+          const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
+          const auto kernel8_ptr = reinterpret_cast<const void*>(kernel8);
+          runtime::init_per_device(device, [kernel8_ptr] {
+            CHECK_CUDA(
+                ::cudaFuncSetAttribute(
+                    kernel8_ptr,
+                    ::cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(kMaxTopK * sizeof(int32_t))));
+          });
+          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>, params);
+              .launch(kernel8, params);
         } else {
           // TODO(perf): one C8 launch could also run two TopKCluster<4> halves per cluster when the
           // pool has many items (a per-call width bit from the plan). Measured (B300): C4 is
@@ -1410,12 +1573,19 @@ struct TopKKernel {
         }
       }
     }
-#elif defined(USE_ROCM)
-    // Split dispatch. One block per row leaves a long row latency bound on one
-    // CU however idle the rest is; split_plan decides where a second launch pays.
+#endif
+#if SGL_TOPK_ENABLE_SPLIT
+    // Split long rows across idle SMs/CUs when the extra launch pays off.
     // PDL stays off: the hist -> select kernel boundary is the barrier.
     if constexpr (kMode != TopKMode::KPOOL) {
+#ifdef USE_ROCM
       if (const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device); split >= kSplitMin) {
+#else
+      if (batch_size > 0 && max_seq_len > split_floor(batch_size) &&
+          batch_size <= runtime::get_sm_count(device.device_id) / kSplitMin) {
+        const auto [buffer, split_ws] = cuda_split_workspace(batch_size, device);
+        const auto split = split_ws.split;
+#endif
         LaunchKernel({batch_size, split}, kBlockSize, device)
             .config({.use_pdl = false})
             .launch(topk_split_hist, params, split_ws);
@@ -1459,7 +1629,7 @@ struct TopKKernel {
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
-        .with_dtype<float>()
+        .with_dtype<score_t>()
         .with_device(device_)
         .verify(scores);
     // Mode 2: the cluster paths' tie keys hold a 20-bit row index.
@@ -1516,7 +1686,7 @@ struct TopKKernel {
     const auto device = device_.unwrap();
 
     const auto params = TopKPagedParams{
-        .scores = static_cast<const float*>(scores.data_ptr()),
+        .scores = static_cast<const score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .page_table = page_table_ptr,
         .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),
@@ -1526,7 +1696,6 @@ struct TopKKernel {
         .page_table_stride = page_table_stride,
         .topk = topk,
         .page_bits = page_bits,
-        // only used in small batch variant
         .static_cluster_floor = get_static_cluster_floor(batch_size),
         // used for persistent cluster kernel and main kernel
         .batch_size = batch_size,
@@ -1593,7 +1762,7 @@ struct TopKKernel {
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
-        .with_dtype<float>()
+        .with_dtype<score_t>()
         .with_device(device_)
         .ensure_alignment(16)
         .verify(scores);
@@ -1648,7 +1817,7 @@ struct TopKKernel {
 
     const auto batch_size = static_cast<uint32_t>(B.unwrap());
     const auto params = TopKPagedParams{
-        .scores = static_cast<const float*>(scores.data_ptr()),
+        .scores = static_cast<const score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(pool_lens.data_ptr()),
         .page_table = page_table_ptr,
         .page_indices = static_cast<int32_t*>(out.data_ptr()),
@@ -1698,7 +1867,7 @@ struct TopKKernel {
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
-        .with_dtype<float>()
+        .with_dtype<score_t>()
         .with_device(device_)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
@@ -1727,7 +1896,7 @@ struct TopKKernel {
     RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
 
     const auto params = TopKRaggedParams{
-        .scores = static_cast<float*>(scores.data_ptr()),
+        .scores = static_cast<score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .row_starts = row_starts_ptr,
         .out_offsets = static_cast<const int32_t*>(out_offsets.data_ptr()),
@@ -1770,7 +1939,7 @@ struct TopKKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<float>().with_device(device_).ensure_alignment(16).verify(
+    TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<score_t>().with_device(device_).ensure_alignment(16).verify(
         scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(pool_lens);
     TensorMatcher({B, C}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(out);
@@ -1803,7 +1972,7 @@ struct TopKKernel {
     RuntimeCheck(topk > 0 && topk <= kMaxTopK, "pool-level topk must be in (0, 2048]");
 
     const auto params = TopKRaggedKpoolParams{
-        .scores = static_cast<float*>(scores.data_ptr()),
+        .scores = static_cast<score_t*>(scores.data_ptr()),
         .pool_lens = static_cast<const int32_t*>(pool_lens.data_ptr()),
         .row_starts = optional_rows(row_starts),
         .token_seq_lens = optional_rows(token_seq_lens),
@@ -1888,7 +2057,7 @@ struct TopKKernel {
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
-        .with_dtype<float>()
+        .with_dtype<score_t>()
         .with_device(device_)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
@@ -1921,7 +2090,7 @@ struct TopKKernel {
     }
 
     const auto params = TopKCandidatesParams{
-        .scores = static_cast<float*>(scores.data_ptr()),
+        .scores = static_cast<score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .row_starts = row_starts_ptr,
         .candidates = static_cast<int32_t*>(candidates.data_ptr()),
@@ -1976,7 +2145,7 @@ struct TopKKernel {
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
-        .with_dtype<float>()
+        .with_dtype<score_t>()
         .with_device(device_)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
@@ -2003,7 +2172,7 @@ struct TopKKernel {
         dcp_size >= 1 && dcp_rank >= 0 && dcp_rank < dcp_size, "invalid dcp_size/dcp_rank: ", dcp_size, ", ", dcp_rank);
 
     const auto params = TopKCandidatesParams{
-        .scores = static_cast<float*>(scores.data_ptr()),
+        .scores = static_cast<score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .row_starts = row_starts_ptr,
         .candidates = static_cast<int32_t*>(candidates.data_ptr()),
@@ -2019,9 +2188,18 @@ struct TopKKernel {
       RuntimeCheck(cluster_floor >= 0 && cluster_floor <= UINT32_MAX, "invalid cluster_floor");
       const auto floor = static_cast<uint32_t>(cluster_floor);
       const auto launch = [&]<uint32_t kClusterSize>() {
-        LaunchKernel({rows, kClusterSize}, kBlockSize, device_.unwrap())
+        const auto kernel = topk_candidates_cluster_kernel<kUsePDL, kClusterSize>;
+        const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
+        runtime::init_per_device(device_.unwrap(), [kernel_ptr] {
+          CHECK_CUDA(
+              ::cudaFuncSetAttribute(
+                  kernel_ptr,
+                  ::cudaFuncAttributeMaxDynamicSharedMemorySize,
+                  static_cast<int>(kMaxTopK * sizeof(int32_t))));
+        });
+        LaunchKernel({rows, kClusterSize}, kBlockSize, device_.unwrap(), kMaxTopK * sizeof(int32_t))
             .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-            .launch(topk_candidates_cluster_kernel<kUsePDL, kClusterSize>, params, floor);
+            .launch(kernel, params, floor);
       };
       switch (cluster_size) {
         case 2:
@@ -2071,7 +2249,7 @@ struct TopKKernel {
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
-        .with_dtype<float>()
+        .with_dtype<score_t>()
         .with_device(device_)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
@@ -2111,7 +2289,7 @@ struct TopKKernel {
     RuntimeCheck(topk > 0 && topk <= kMaxTopK, "topk must be in (0, 2048]");
 
     const auto params = TopKPackedParams{
-        .scores = static_cast<float*>(scores.data_ptr()),
+        .scores = static_cast<score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .row_starts = static_cast<const int32_t*>(row_starts.data_ptr()),
         .row_to_batch = row_to_batch_ptr,
