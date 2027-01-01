@@ -4,7 +4,14 @@ import sgl_kernel  # noqa: F401
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+    fused_conv_window_scatter_with_mask,
+    fused_mamba_state_scatter_with_mask,
+    scatter_mamba_states_after_mtp_verify,
+)
 from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+from sglang.srt.layers.amx_utils import _init_amx_conv_state
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import precision
@@ -144,6 +151,22 @@ def _run_build_tree_kernel(
         retrieve_next_token,
         retrieve_next_sibling,
     )
+
+
+def _ref_state_scatter_with_mask(
+    dst, src, dst_indices_raw, step_indices_raw, src_indices_raw=None
+):
+    """Advanced-indexing reference: commit one step per request, skipping the
+    padded requests, which carry a negative step or a negative slot. A request
+    reads the scratch row src_indices_raw names, else the row at its position."""
+    valid = (step_indices_raw >= 0) & (dst_indices_raw >= 0)
+    if not valid.any():
+        return
+    requests = valid.nonzero(as_tuple=True)[0]
+    rows = requests if src_indices_raw is None else src_indices_raw[requests].long()
+    dst[:, dst_indices_raw[requests].long()] = src[
+        :, rows, step_indices_raw[requests].long()
+    ]
 
 
 def _ref_verify_tree_greedy(
@@ -1497,6 +1520,162 @@ class TestBuildDraftDecodeMetadata(CustomTestCase):
         for num_steps in [1, 2, 3]:
             with self.subTest(num_steps=num_steps):
                 self._run_and_check(seq_lens, 4, num_steps, pool_len=64, num_reqs=6)
+
+
+class TestMambaStateScatterWithMask(CustomTestCase):
+    def setUp(self):
+        torch.manual_seed(1234)
+
+    def _run_and_check(self, dst, src, dst_indices, step_indices, src_indices=None):
+        # dst is written in place, so a strided destination keeps its strides
+        dst_ref = dst.clone()
+        _ref_state_scatter_with_mask(
+            dst_ref, src, dst_indices, step_indices, src_indices
+        )
+
+        torch.ops.sgl_kernel.mamba_state_scatter_with_mask_cpu(
+            dst, src, dst_indices, step_indices, src_indices
+        )
+        torch.testing.assert_close(dst, dst_ref, atol=0, rtol=0)
+
+    def test_ssm_state_scatter(self):
+        # dense per-step SSM states: [layers, cache, HV, K, V]
+        layers, cache_size, requests, steps = 2, 6, 3, 4
+        HV, K, V = 4, 8, 8
+        dst = torch.randn(layers, cache_size, HV, K, V, dtype=torch.float32)
+        src = torch.randn(layers, requests, steps, HV, K, V, dtype=torch.float32)
+        dst_indices = torch.tensor([4, 0, 2], dtype=torch.int32)
+        step_indices = torch.tensor([3, 0, 2], dtype=torch.int32)
+
+        self._run_and_check(dst, src, dst_indices, step_indices)
+
+    def test_skips_negative_steps_and_slots(self):
+        # padded requests carry -1 and must leave the cache untouched. Requests
+        # 1 and 2 are padded on one index each, so only 0 and 3 commit.
+        layers, cache_size, requests, steps = 2, 5, 4, 3
+        dst = torch.randn(layers, cache_size, 4, 4, dtype=torch.bfloat16)
+        src = torch.randn(layers, requests, steps, 4, 4, dtype=torch.bfloat16)
+        dst_indices = torch.tensor([1, 3, -1, 0], dtype=torch.int32)
+        step_indices = torch.tensor([2, -1, 1, 0], dtype=torch.int32)
+
+        self._run_and_check(dst, src, dst_indices, step_indices)
+
+    def test_index_dtypes_and_strides(self):
+        # request i reads the scratch row src_indices[i]; the index tensors may be
+        # int32 or int64, and slices of larger tensors
+        layers, cache_size, scratch_rows, steps = 2, 6, 4, 3
+        src = torch.randn(layers, scratch_rows, steps, 4, 8, dtype=torch.bfloat16)
+        for index_dtype in (torch.int32, torch.int64):
+            with self.subTest(index_dtype=index_dtype):
+                dst = torch.randn(layers, cache_size, 4, 8, dtype=torch.bfloat16)
+                dst_indices = torch.tensor([5, 9, 0, 9, 3, 9], dtype=index_dtype)[::2]
+                step_indices = torch.tensor([2, 9, -1, 9, 0, 9], dtype=index_dtype)[::2]
+                src_indices = torch.tensor([3, 9, 2, 9, 1, 9], dtype=index_dtype)[::2]
+                self.assertFalse(dst_indices.is_contiguous())
+
+                self._run_and_check(dst, src, dst_indices, step_indices, src_indices)
+
+    def test_python_entry_points(self):
+        layers, cache_size, scratch_rows, steps = 2, 5, 4, 3
+        dim, win = 16, 3
+        dst_indices = torch.tensor([3, -1, 0], dtype=torch.int64)
+        step_indices = torch.tensor([2, 0, 1], dtype=torch.int64)
+        src_indices = torch.tensor([1, 0, 3], dtype=torch.int32)
+
+        for scatter in (
+            fused_mamba_state_scatter_with_mask,
+            fused_conv_window_scatter_with_mask,
+        ):
+            for rows in (None, src_indices):
+                with self.subTest(scatter=scatter.__name__, src_rows=rows is not None):
+                    # conv_states as the AMX pool lays them out: dim-contiguous
+                    dst = torch.randn(
+                        layers, cache_size, win, dim, dtype=torch.bfloat16
+                    ).transpose(2, 3)
+                    src = torch.randn(
+                        layers, scratch_rows, steps, dim, win, dtype=torch.bfloat16
+                    )
+                    dst_ref = dst.clone()
+                    _ref_state_scatter_with_mask(
+                        dst_ref, src, dst_indices, step_indices, rows
+                    )
+
+                    scatter(dst, src, dst_indices, step_indices, rows)
+                    torch.testing.assert_close(dst, dst_ref, atol=0, rtol=0)
+
+    def test_scatter_after_mtp_verify(self):
+        # what the server calls after a verify: commit the accepted step, then
+        # snapshot the tracked step. Each SSM entry spans more than one block.
+        layers, cache_size, requests, steps = 2, 6, 3, 4
+        dim, win = 48, 3
+        accept = (torch.tensor([4, 0, 2]), torch.tensor([3, 0, 2]))
+        track = (torch.tensor([1, 3, 5]), torch.tensor([1, -1, 0]))
+
+        for amx_layout in (False, True):
+            with self.subTest(amx_layout=amx_layout):
+                conv = [torch.zeros(layers, cache_size, dim, win, dtype=torch.bfloat16)]
+                if amx_layout:
+                    conv = _init_amx_conv_state(conv)
+                conv[0].copy_(torch.randn(layers, cache_size, dim, win))
+                state = MambaPool.SpeculativeState(
+                    conv=conv,
+                    temporal=torch.randn(layers, cache_size, 3, 80, 80),
+                    intermediate_ssm=torch.randn(layers, requests, steps, 3, 80, 80),
+                    intermediate_conv_window=[
+                        torch.randn(
+                            layers, requests, steps, dim, win, dtype=torch.bfloat16
+                        )
+                    ],
+                )
+                conv_ref, ssm_ref = conv[0].clone(), state.temporal.clone()
+                for indices in (accept, track):
+                    _ref_state_scatter_with_mask(
+                        conv_ref, state.intermediate_conv_window[0], *indices
+                    )
+                    _ref_state_scatter_with_mask(
+                        ssm_ref, state.intermediate_ssm, *indices
+                    )
+
+                scatter_mamba_states_after_mtp_verify(state, *accept, *track)
+                torch.testing.assert_close(conv[0], conv_ref, atol=0, rtol=0)
+                torch.testing.assert_close(state.temporal, ssm_ref, atol=0, rtol=0)
+
+    def test_empty_input_is_a_no_op(self):
+        for requests, entry in ((0, (4, 8)), (2, (4, 0)), (2, (2, 4, 0))):
+            with self.subTest(requests=requests, entry=entry):
+                dst = torch.randn(2, 3, *entry)
+                src = torch.randn(2, 2, 4, *entry)
+                indices = torch.zeros(requests, dtype=torch.int32)
+                self._run_and_check(dst, src, indices, indices)
+
+    def test_rejects_strided_entries_that_are_not_2d(self):
+        dst = torch.randn(2, 3, 4, 8, 8).transpose(3, 4)
+        src = torch.randn(2, 2, 4, 4, 8, 8)
+        indices = torch.zeros(1, dtype=torch.int32)
+        with self.assertRaisesRegex(RuntimeError, "expect contiguous entries"):
+            torch.ops.sgl_kernel.mamba_state_scatter_with_mask_cpu(
+                dst, src, indices, indices, None
+            )
+
+    def test_out_of_range_indices_are_skipped(self):
+        # the torch reference raises on these, so the kernel is checked directly
+        layers, cache_size, requests, steps = 2, 3, 4, 2
+        dst = torch.randn(layers, cache_size, 4, dtype=torch.float32)
+        src = torch.randn(layers, requests, steps, 4, dtype=torch.float32)
+        dst_indices = torch.tensor([cache_size, 0, 1, 2], dtype=torch.int32)
+        step_indices = torch.tensor([0, steps, 1, 0], dtype=torch.int32)
+        src_indices = torch.tensor([0, 1, 2, requests], dtype=torch.int32)
+
+        out = dst.clone()
+        torch.ops.sgl_kernel.mamba_state_scatter_with_mask_cpu(
+            out, src, dst_indices, step_indices, src_indices
+        )
+        # only request 2 is in range
+        torch.testing.assert_close(out[:, 1], src[:, 2, 1], atol=0, rtol=0)
+        for untouched in (0, 2):
+            torch.testing.assert_close(
+                out[:, untouched], dst[:, untouched], atol=0, rtol=0
+            )
 
 
 if __name__ == "__main__":
