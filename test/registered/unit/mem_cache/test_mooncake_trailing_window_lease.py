@@ -46,6 +46,7 @@ def _component_keys(page_keys, transfer):
 def _make_store(binding, kv_pages):
     store = MooncakeStore.__new__(MooncakeStore)
     store.store = binding
+    store.use_probe_key = True
     store.config_prefix = None
     store.enable_storage_metrics = False
     store.mem_pool_host = SimpleNamespace(kv_buffer=object())

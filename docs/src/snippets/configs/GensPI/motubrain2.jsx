@@ -1,7 +1,6 @@
 export const config = {
   modelName: "Motubrain 2.0",
   supportedHardware: ["b200", "h200", "h100"],
-  groupHardware: false,
   runModes: () => ["python"],
   showPlaygroundLink: false,
   github: { cookbookModel: "GensPI/Motubrain2.0-Distill" },
@@ -179,6 +178,9 @@ export const config = {
       autoTopology: () => ({ tp_size: 1, ulysses_degree: 1, ring_degree: 1 }),
       validateTopology: (s, t) => {
         const errors = [];
+        if (!config.supportedHardware.includes(s.hw)) {
+          errors.push("Select a supported GPU for Motubrain 2.0.");
+        }
         if (
           Number(s.nodes) !== 1 ||
           Number(s.gpus_per_node) !== 1 ||

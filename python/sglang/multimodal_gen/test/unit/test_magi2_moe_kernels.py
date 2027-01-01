@@ -96,6 +96,15 @@ def _router(num_heads=HEADS, num_experts=EXPERTS, head_dim=HEAD_DIM):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestMagi2FusedRouter(unittest.TestCase):
+    def test_ranked_gemm_without_nvidia_cuda(self):
+        from sglang.kernels.ops.diffusion import magi2_moe_ranked_supported
+
+        with mock.patch.object(torch.version, "cuda", None):
+            self.assertEqual(
+                magi2_moe_ranked_supported(torch.device("cuda"), HEAD_DIM, INTER),
+                torch.version.hip is not None,
+            )
+
     def test_matches_the_torch_router(self):
         router = _router().cuda()
         tokens = torch.randn(1029, HEADS, HEAD_DIM, device="cuda").bfloat16()

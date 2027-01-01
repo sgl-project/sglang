@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.managers.overlap_utils import RelayPayload
+from sglang.srt.runtime_context import get_schedule
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 
 if TYPE_CHECKING:
@@ -22,11 +23,11 @@ def build_dflash_disagg_draft_input(
         bonus_tokens=last_tokens_tensor,
         new_seq_lens=batch.seq_lens,
     )
-    if batch.enable_overlap:
-        spec_info.future_indices = batch.req_pool_indices
-        future_map.publish(spec_info.future_indices, batch.seq_lens)
-        future_map.stash(
-            spec_info.future_indices,
-            RelayPayload(bonus_tokens=last_tokens_tensor),
-        )
+    if get_schedule().launches_before_result:
+        future_map.publish(batch.req_pool_indices, batch.seq_lens)
+    future_map.stash(
+        batch.req_pool_indices,
+        RelayPayload(bonus_tokens=last_tokens_tensor),
+        indices_cpu=batch.req_pool_indices_cpu,
+    )
     return spec_info
