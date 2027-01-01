@@ -9,10 +9,11 @@ fmha kernel intact. SM90+ only (TMA bulk store) — gate via ``covered()``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -48,7 +49,7 @@ def can_use_set_mla_kv_concat_q(nope_bytes: int, rope_bytes: int) -> bool:
     filling whole int4 warp rounds and rope dim exactly one int warp round
     for the concat side — 1024/128 bytes i.e. 512/64 bf16 satisfies both).
     """
-    if torch.cuda.get_device_capability()[0] < 9:
+    if not current_arch().is_sm_at_least(9):
         return False
     if nope_bytes % 4 != 0 or rope_bytes % 4 != 0:
         return False
@@ -166,8 +167,10 @@ def set_mla_kv_concat_q(
 
 
 @cache_once
-def set_mla_kv_concat_q_fp8_module(use_pdl: bool) -> Module:
-    args = make_cpp_args(use_pdl)
+def set_mla_kv_concat_q_fp8_module(
+    use_pdl: bool, mrope: bool, trigger_first: bool
+) -> Module:
+    args = make_cpp_args(use_pdl, mrope, trigger_first)
     return load_jit(
         "set_mla_kv_concat_q_fp8",
         *args,
@@ -182,10 +185,10 @@ def set_mla_kv_concat_q_fp8_module(use_pdl: bool) -> Module:
 def can_use_set_mla_kv_concat_q_fp8() -> bool:
     """SM90+ (TMA bulk store) and the module compiles. Row widths are fixed
     at 512/64 (the MLA absorb layout) inside the kernel."""
-    if torch.cuda.get_device_capability()[0] < 9:
+    if not current_arch().is_sm_at_least(9):
         return False
     try:
-        set_mla_kv_concat_q_fp8_module(is_arch_support_pdl())
+        set_mla_kv_concat_q_fp8_module(is_arch_support_pdl(), False, False)
         return True
     except Exception:  # pragma: no cover - compile-time only
         return False
@@ -233,6 +236,18 @@ def covered_fp8(
     )
 
 
+def _mrope_axis_bits(rotary_emb) -> int:
+    """Bits 2 j .. 2 j + 1: the axis (0 t, 1 h, 2 w) whose position rotates pair j, as
+    the Triton MRoPE selects it; as a signed int64 for the kernel argument."""
+    bits = getattr(rotary_emb, "_fp8_concat_axis_bits", None)
+    if bits is not None:
+        return bits
+    bits = sum(axis << (2 * j) for j, axis in enumerate(rotary_emb.axis_map.tolist()))
+    bits -= (bits >> 63) << 64
+    rotary_emb._fp8_concat_axis_bits = bits
+    return bits
+
+
 def set_mla_kv_concat_q_fp8(
     kv_buffer: torch.Tensor,
     loc: torch.Tensor,
@@ -243,6 +258,11 @@ def set_mla_kv_concat_q_fp8(
     num_warps: int = 0,
     dcp_world_size: int = 1,
     dcp_rank: int = 0,
+    *,
+    mrope: Optional[tuple] = None,
+    skip_loc: int = -1,
+    q_out: Optional[torch.Tensor] = None,
+    trigger_first: bool = False,
 ) -> torch.Tensor:
     """Quantize bf16 [k_nope | k_rope] rows to fp8-e4m3 and scatter them into
     ``kv_buffer`` at ``loc``, and return the fp8 concatenated query
@@ -253,6 +273,12 @@ def set_mla_kv_concat_q_fp8(
     dcp_world_size`` and only the owner rank (``loc % dcp_world_size ==
     dcp_rank``) writes its KV row (query conversion still runs for every
     token). world=1/rank=0 is the non-DCP identity.
+
+    ``mrope = (rotary_emb, positions)`` first rotates both RoPE parts by the MRoPE
+    ``rotary_emb`` (adjacent pairs, not neox; ``positions`` [3, n_loc]) bit for bit
+    as its Triton kernel does. Rows with ``loc == skip_loc`` are not written.
+    ``trigger_first`` lets the next kernel launch at once (PDL), for a dependent whose
+    prologue reads nothing this kernel writes.
 
     Shapes (leading singleton dims on the k sources are flattened away):
         kv_buffer:    [num_pages, 576] fp8_e4m3/uint8 (or [num_pages, 1, 576])
@@ -267,15 +293,26 @@ def set_mla_kv_concat_q_fp8(
     src_rope = cache_k_rope.view(n_loc, -1) if cache_k_rope.dim() != 2 else cache_k_rope
     buf = kv_buffer.view(kv_buffer.shape[0], -1) if kv_buffer.dim() != 2 else kv_buffer
 
-    q_out = torch.empty(
-        (q_nope.shape[0], q_nope.shape[1], 576),
-        dtype=torch.float8_e4m3fn,
-        device=q_nope.device,
-    )
+    if q_out is None:
+        q_out = torch.empty(
+            (q_nope.shape[0], q_nope.shape[1], 576),
+            dtype=torch.float8_e4m3fn,
+            device=q_nope.device,
+        )
     if num_warps <= 0:
         num_warps = _pick_num_warps(n_loc + q_nope.shape[0] * q_nope.shape[1])
+    cos_sin = positions = None
+    axis_bits = 0
+    if mrope is not None:
+        rotary_emb, positions = mrope
+        positions = positions.long()
+        rotary_emb._match_cos_sin_cache_dtype(q_rope)
+        cos_sin = rotary_emb.cos_sin_cache
+        axis_bits = _mrope_axis_bits(rotary_emb)
 
-    module = set_mla_kv_concat_q_fp8_module(is_arch_support_pdl())
+    module = set_mla_kv_concat_q_fp8_module(
+        is_arch_support_pdl(), mrope is not None, trigger_first
+    )
     module.set_mla_kv_concat_q_fp8(
         buf,
         loc,
@@ -287,5 +324,9 @@ def set_mla_kv_concat_q_fp8(
         num_warps,
         dcp_world_size,
         dcp_rank,
+        skip_loc,
+        cos_sin,
+        positions,
+        axis_bits,
     )
     return q_out

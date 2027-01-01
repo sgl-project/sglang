@@ -1,42 +1,36 @@
-"""MXFP8 producers against ``flashinfer.mxfp8_quantize`` of the bf16 tensor the
-unfused kernel stores: payload and the swizzled E8M0 scale buffer, padding
-included, byte for byte."""
+"""The swizzled MXFP8 quantizer against ``flashinfer.mxfp8_quantize``: payload and
+the swizzled E8M0 scale buffer, padding included, byte for byte."""
 
 import sys
 
 import pytest
 import torch
 
-from sglang.kernels.ops.diffusion import indexed_scale_shift_bf16_
-from sglang.kernels.ops.quantization import mxfp8_swizzled_triton
-from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
+    _MAX_K_V8,
+)
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
+    _jit_module as _mxfp8_jit_module,
+)
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
+    can_use_mxfp8_quantize_swizzled,
+)
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
+    is_supported_arch as _is_mxfp8_jit_supported_arch,
+)
+from sglang.kernels.ops.quantization.mxfp8_quantize_swizzled import (
+    mxfp8_quantize_swizzled as mxfp8_quantize_swizzled_jit,
+)
 from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     can_use_mxfp8_swizzled,
-    can_use_silu_mul_mxfp8,
-    indexed_scale_shift_mxfp8_,
     mxfp8_quantize_swizzled,
-    silu_mul_mxfp8,
-    swiglu_oai_mxfp8,
-    swiglu_oai_mxfp8_deepgemm,
-)
-from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
-    swiglu_no_interleaved_with_alpha_and_limit,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.mxfp8 import assert_matches_flashinfer_mxfp8
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 ROWS, HIDDEN = 333, 5376  # rows and scale columns both need padding
-
-
-def _assert_matches_flashinfer(
-    got: tuple[torch.Tensor, torch.Tensor], bf16: torch.Tensor
-) -> None:
-    import flashinfer
-
-    q, s = flashinfer.mxfp8_quantize(bf16.contiguous(), True)
-    assert torch.equal(got[0].view(torch.uint8), q.view(torch.uint8))
-    assert torch.equal(got[1].view(torch.uint8), s.view(torch.uint8))
 
 
 def test_quantize_swizzled_is_byte_exact() -> None:
@@ -44,106 +38,67 @@ def test_quantize_swizzled_is_byte_exact() -> None:
     x = (torch.randn((ROWS, HIDDEN), device="cuda", generator=g) * 3).to(torch.bfloat16)
     x[0, :32] = 0  # an all-zero block takes the minimum exponent
     assert can_use_mxfp8_swizzled(x)
-    _assert_matches_flashinfer(mxfp8_quantize_swizzled(x), x)
-
-
-def test_silu_mul_mxfp8_is_byte_exact(monkeypatch: pytest.MonkeyPatch) -> None:
-    g = torch.Generator(device="cuda").manual_seed(2)
-    x = (torch.randn((ROWS, 2 * HIDDEN), device="cuda", generator=g) * 2).to(
-        torch.bfloat16
-    )
-    assert can_use_silu_mul_mxfp8(x)
-    ref = torch.nn.functional.silu(x[:, :HIDDEN]) * x[:, HIDDEN:]
-    _poison_scale_alloc(monkeypatch)
-    _assert_matches_flashinfer(silu_mul_mxfp8(x), ref)
-
-
-def _poison_scale_alloc(monkeypatch: pytest.MonkeyPatch) -> None:
-    alloc = mxfp8_swizzled_triton._alloc
-
-    def poisoned(*args, **kwargs):
-        q, s = alloc(*args, **kwargs)
-        return q, s.fill_(0xFF)
-
-    monkeypatch.setattr(mxfp8_swizzled_triton, "_alloc", poisoned)
-
-
-@pytest.mark.parametrize("rows", [1, 7, 128, 333])
-@pytest.mark.parametrize("n", [768, 1056])
-@pytest.mark.parametrize("scale", [1e-3, 1.0, 30.0])
-def test_swiglu_oai_mxfp8_matches_eager_chain(
-    rows: int, n: int, scale: float, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    g = torch.Generator(device="cuda").manual_seed(rows * 31 + n)
-    x = (torch.randn((rows, 2 * n + 64), device="cuda", generator=g) * scale).to(
-        torch.bfloat16
-    )[:, : 2 * n]
-    ref = swiglu_no_interleaved_with_alpha_and_limit(x, 1.702, 7.0)
-    _poison_scale_alloc(monkeypatch)
-    _assert_matches_flashinfer(swiglu_oai_mxfp8(x, 1.702, 7.0), ref)
-
-
-def test_swiglu_oai_mxfp8_cuda_graph_replay() -> None:
-    rows, n = 40, 768
-    x = torch.randn((rows, 2 * n), device="cuda").to(torch.bfloat16)
-    swiglu_oai_mxfp8(x, 1.702, 7.0)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        got = swiglu_oai_mxfp8(x, 1.702, 7.0)
-    for scale in [0.0, 1e-4, 1.0, 100.0]:
-        x.copy_(torch.randn_like(x, dtype=torch.float32) * scale)
-        snapshot = x.clone()
-        graph.replay()
-        assert torch.equal(x, snapshot)
-        ref = swiglu_no_interleaved_with_alpha_and_limit(x, 1.702, 7.0)
-        _assert_matches_flashinfer(got, ref)
-
-
-@pytest.mark.parametrize("rows", [1, 7, 128, 333, 2050])
-@pytest.mark.parametrize("n", [768, 1536])
-@pytest.mark.parametrize("scale", [0.0, 1e-3, 1.0, 30.0])
-def test_swiglu_oai_mxfp8_deepgemm_matches_eager_chain(
-    rows: int, n: int, scale: float
-) -> None:
-    g = torch.Generator(device="cuda").manual_seed(rows * 31 + n)
-    x = (torch.randn((rows, 2 * n + 64), device="cuda", generator=g) * scale).to(
-        torch.bfloat16
-    )[:, : 2 * n]
-    ref_q, ref_s = sglang_per_token_group_quant_fp8(
-        swiglu_no_interleaved_with_alpha_and_limit(x, 1.702, 7.0).contiguous(),
-        32,
-        column_major_scales=True,
-        scale_tma_aligned=True,
-        scale_ue8m0=True,
-    )
-    q, s = swiglu_oai_mxfp8_deepgemm(x, 1.702, 7.0)
-    assert s.shape == ref_s.shape and s.stride() == ref_s.stride()
-    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
-    assert torch.equal(s, ref_s)
-
-
-@pytest.mark.parametrize("keep_bf16", [True, False])
-def test_indexed_scale_shift_mxfp8_is_byte_exact(keep_bf16: bool) -> None:
-    g = torch.Generator(device="cuda").manual_seed(3)
-    x = torch.randn((ROWS, HIDDEN), device="cuda", generator=g).to(torch.bfloat16)
-    shift = torch.randn((3, HIDDEN), device="cuda", generator=g).to(torch.bfloat16)
-    scale = torch.randn((3, HIDDEN), device="cuda", generator=g).to(torch.bfloat16)
-    indices = torch.randint(0, 3, (ROWS,), device="cuda", generator=g)
-    ref = indexed_scale_shift_bf16_(x.clone(), shift, scale, indices)
-    kept, q, s = indexed_scale_shift_mxfp8_(
-        x, shift, scale, indices, keep_bf16=keep_bf16
-    )
-    _assert_matches_flashinfer((q, s), ref)
-    assert (kept is x and torch.equal(x, ref)) if keep_bf16 else kept is None
+    assert_matches_flashinfer_mxfp8(mxfp8_quantize_swizzled(x), x)
 
 
 def test_predicates_reject_unsupported_input() -> None:
     assert not can_use_mxfp8_swizzled(
         torch.randn(4, 64, device="cuda", dtype=torch.float16)
     )
-    assert not can_use_silu_mul_mxfp8(
-        torch.randn(4, 96, device="cuda", dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("m,k", [(1, 128), (129, 6144), (512, 2048)])
+def test_jit_mxfp8_quantize_swizzled_parity_and_padding(m: int, k: int) -> None:
+    if not torch.cuda.is_available() or not _is_mxfp8_jit_supported_arch():
+        pytest.skip("Requires SM100/SM103")
+    from flashinfer import mxfp8_quantize as flashinfer_ref
+
+    torch.manual_seed(247 + m)
+    x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    assert can_use_mxfp8_quantize_swizzled(x, True, 32)
+    out = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda")
+    scales = torch.full(
+        (((m + 127) // 128) * 128 * (k // 32),), 0xA5, dtype=torch.uint8, device="cuda"
     )
+    _mxfp8_jit_module().run(x, out, scales)
+    q_ref, s_ref = flashinfer_ref(x, True, backend="cuda")
+    assert torch.equal(out.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(scales, s_ref.view(torch.uint8).reshape(-1))
+
+
+def test_jit_mxfp8_quantize_swizzled_edge_values_and_bounds() -> None:
+    if not torch.cuda.is_available() or not _is_mxfp8_jit_supported_arch():
+        pytest.skip("Requires SM100/SM103")
+    from flashinfer import mxfp8_quantize as flashinfer_ref
+
+    x = torch.zeros((4, 1024), device="cuda", dtype=torch.bfloat16)
+    x[0, 32:64] = torch.tensor(2**-130, dtype=torch.bfloat16)
+    x[0, 64:96], x[0, 96:128], x[0, 128:160], x[1, :] = (
+        float("inf"),
+        -float("inf"),
+        float("nan"),
+        448.0,
+    )
+    q_got, s_got = mxfp8_quantize_swizzled_jit(x)
+    q_cuda, s_cuda = flashinfer_ref(x, True, backend="cuda")
+    finite = torch.isfinite(x)
+    assert torch.equal(s_got, s_cuda.view(torch.uint8).reshape(-1))
+    assert torch.equal(
+        q_got.view(torch.uint8)[finite], q_cuda.view(torch.uint8)[finite]
+    )
+    assert (q_got.view(torch.uint8)[~finite] == 0x7F).all()
+
+    x_wide = torch.empty((1, _MAX_K_V8 + 128), device="cuda", dtype=torch.bfloat16)
+    assert not can_use_mxfp8_quantize_swizzled(x_wide, True, 32)
+    with pytest.raises(ValueError):
+        mxfp8_quantize_swizzled_jit(x_wide)
+    out_s = torch.empty((1, 128), device="cuda", dtype=torch.float8_e4m3fn)
+    with pytest.raises(RuntimeError):
+        _mxfp8_jit_module().run(
+            x[:1, :128].contiguous(),
+            out_s,
+            torch.empty((100,), device="cuda", dtype=torch.uint8),
+        )
 
 
 if __name__ == "__main__":

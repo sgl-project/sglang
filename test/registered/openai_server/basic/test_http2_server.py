@@ -27,7 +27,7 @@ try:
 except ImportError:
     _HAS_GRANIAN = False
 
-register_cuda_ci(est_time=150, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=121, stage="extra-a", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(_HAS_GRANIAN, "granian not installed (pip install sglang[http2])")
@@ -56,7 +56,7 @@ class TestHTTP2Server(CustomTestCase):
         self.assertEqual(resp.status_code, 200)
 
     def test_get_model_info(self):
-        resp = requests.get(f"{self.base_url}/get_model_info")
+        resp = requests.get(f"{self.base_url}/model_info")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("model_path", resp.json())
 

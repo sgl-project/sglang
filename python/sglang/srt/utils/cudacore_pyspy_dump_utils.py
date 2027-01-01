@@ -15,10 +15,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import platform
 import subprocess
+import sys
 import time
 from errno import ENXIO
 from pathlib import Path
@@ -27,6 +29,24 @@ from typing import List
 import psutil
 
 logger = logging.getLogger(__name__)
+
+# Yama's prctl option and "any process" value, from <linux/prctl.h>.
+_PR_SET_PTRACER = 0x59616D61
+_PR_SET_PTRACER_ANY = ctypes.c_ulong(-1)
+
+
+def allow_pyspy_attach() -> None:
+    """Let any same-user process ptrace this one under Yama ptrace_scope=1."""
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_PTRACER, _PR_SET_PTRACER_ANY, 0, 0, 0) != 0:
+            logger.debug(
+                "prctl(PR_SET_PTRACER_ANY) failed: %s", os.strerror(ctypes.get_errno())
+            )
+    except (OSError, AttributeError) as e:
+        logger.debug("prctl(PR_SET_PTRACER_ANY) unavailable: %s", e)
 
 
 def _resolve_cuda_coredump_pipe_path(proc: psutil.Process) -> Path:
@@ -80,14 +100,21 @@ def pyspy_dump_schedulers(scheduler_only=False):
     for pid in pids:
         for attempt, native_flag in enumerate(["--native", ""]):
             try:
-                cmd = f"py-spy dump {native_flag} --pid {pid}".strip()
+                args = [
+                    "py-spy",
+                    "dump",
+                    *([native_flag] if native_flag else []),
+                    "--pid",
+                    str(pid),
+                ]
+                cmd = " ".join(args)
                 result = subprocess.run(
-                    cmd, shell=True, capture_output=True, text=True, check=True
+                    args, capture_output=True, text=True, check=True
                 )
                 logger.error(f"Pyspy dump for PID {pid} ({cmd}):\n{result.stdout}")
                 break
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Pyspy failed ({cmd}). Error: {e.stderr}")
+            except (subprocess.CalledProcessError, OSError) as e:
+                logger.error(f"Pyspy failed ({cmd}). Error: {getattr(e, 'stderr', e)}")
                 if attempt == 1:
                     logger.error(f"All pyspy dump attempts failed for PID {pid}.")
 

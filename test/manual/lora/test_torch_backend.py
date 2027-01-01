@@ -3,7 +3,8 @@ import unittest
 import torch
 
 from sglang.srt.lora.backend.torch_backend import TorchNativeLoRABackend
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.lora_utils import reference_sgmv_expand, reference_sgmv_shrink
 from sglang.test.test_utils import CustomTestCase
 
@@ -32,7 +33,7 @@ class TestTorchNativeLoRABackend(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.backend = TorchNativeLoRABackend(max_loras_per_batch=2, device=cls.device)
+        cls.backend = TorchNativeLoRABackend(max_device_loras=2, device=cls.device)
         cls.backend.prepare_lora_batch(
             forward_batch=cls.forward_batch,
             weight_indices=cls.weight_indices,

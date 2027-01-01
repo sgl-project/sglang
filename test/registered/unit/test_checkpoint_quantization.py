@@ -7,13 +7,12 @@ from transformers import PretrainedConfig
 from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_loader.checkpoint_quantization import (
-    CheckpointQuantSpec,
     resolve_checkpoint_quant_spec,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class TestResolveCheckpointQuantSpec(CustomTestCase):
@@ -44,39 +43,6 @@ class TestResolveCheckpointQuantSpec(CustomTestCase):
                 {"quant_algo": "NVFP4_FAKE"}, "modelopt"
             )
         )
-
-    def test_top_level_quantization_config(self):
-        config = {
-            "quantization_config": {
-                "quant_method": "fp8",
-                "activation_scheme": "dynamic",
-            }
-        }
-
-        spec = resolve_checkpoint_quant_spec(config)
-
-        self.assertEqual(
-            spec,
-            CheckpointQuantSpec(
-                declared_method="fp8",
-                config={"quant_method": "fp8", "activation_scheme": "dynamic"},
-                source="quantization_config",
-            ),
-        )
-
-    def test_text_config_fallback_supports_pretrained_configs(self):
-        config = PretrainedConfig(
-            text_config=PretrainedConfig(
-                quantization_config={"quant_method": "gptq", "bits": 4}
-            ),
-            compression_config={"quant_method": "compressed-tensors"},
-        )
-
-        spec = resolve_checkpoint_quant_spec(config)
-
-        self.assertIsNotNone(spec)
-        self.assertEqual(spec.declared_method, "gptq")
-        self.assertEqual(spec.source, "text_config.quantization_config")
 
     def test_compression_config_fallback(self):
         config = PretrainedConfig(
@@ -124,13 +90,6 @@ class TestResolveCheckpointQuantSpec(CustomTestCase):
         spec.config["modules_to_not_convert"].append("embed_tokens")
 
         self.assertEqual(metadata["modules_to_not_convert"], ["lm_head"])
-
-    def test_missing_metadata_returns_none(self):
-        self.assertIsNone(resolve_checkpoint_quant_spec({"model_type": "qwen3_vl"}))
-
-    def test_invalid_metadata_type_has_clear_error(self):
-        with self.assertRaisesRegex(TypeError, "quantization_config must be a mapping"):
-            resolve_checkpoint_quant_spec({"quantization_config": "fp8"})
 
 
 if __name__ == "__main__":

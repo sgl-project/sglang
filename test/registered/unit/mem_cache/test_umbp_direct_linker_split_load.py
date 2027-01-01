@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.hybrid_cache import linker_key_identity
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     DevicePoolEntry,
     DevicePoolGroup,
@@ -139,17 +140,16 @@ def factory(monkeypatch):
         lambda: SimpleNamespace(record=lambda: None, synchronize=lambda: None),
     )
     monkeypatch.setattr(
-        module,
+        linker_key_identity,
         "get_memory",
-        lambda: SimpleNamespace(hicache_storage_backend_extra_config=None),
+        lambda: SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
     )
     monkeypatch.setattr(
-        module, "get_model", lambda: SimpleNamespace(model_path="split-test")
+        linker_key_identity, "get_model", lambda: SimpleNamespace(model_path="split-test")
     )
     monkeypatch.setattr(
         module, "get_disagg", lambda: SimpleNamespace(disaggregation_mode="null")
     )
-    monkeypatch.setattr(module, "_parse_storage_extra_config", lambda value: {})
     monkeypatch.setenv("UMBP_LOAD_SPLIT_MIN_PAGES", "1")
     monkeypatch.setenv("UMBP_LOAD_SPLIT_STAGING_MIB", "1")
     monkeypatch.setenv("UMBP_LAYER_GROUP", "2")
@@ -168,7 +168,7 @@ def factory(monkeypatch):
             module,
             "get_parallel",
             lambda: SimpleNamespace(
-                tp_size=world, pp_size=1, attn_cp_size=1, enable_dp_attention=False
+                tp_size=world, pp_size=1, attn_cp_size=1, attn_dp_size=1
             ),
         )
         monkeypatch.setenv("UMBP_LOAD_SPLIT", str(int(enabled)))
@@ -518,7 +518,7 @@ def test_any_replicated_pool_group_is_admitted(monkeypatch, hip):
         module,
         "get_parallel",
         lambda: SimpleNamespace(
-            attn_cp_size=1, enable_dp_attention=False, pp_size=1, tp_size=1
+            attn_cp_size=1, attn_dp_size=1, pp_size=1, tp_size=1
         ),
     )
     monkeypatch.setattr(
@@ -552,7 +552,7 @@ def test_invalid_split_geometry_is_rejected_at_initialization(factory):
     "field,value",
     [
         ("attn_cp_size", 2),
-        ("enable_dp_attention", True),
+        ("attn_dp_size", 2),
         ("pp_size", 2),
         ("disaggregation_mode", "decode"),
     ],
@@ -561,7 +561,7 @@ def test_unsupported_topology_is_rejected_before_group_creation(
     monkeypatch, field, value
 ):
     config = SimpleNamespace(
-        attn_cp_size=1, enable_dp_attention=False, pp_size=1, disaggregation_mode="null"
+        attn_cp_size=1, attn_dp_size=1, pp_size=1, disaggregation_mode="null"
     )
     setattr(config, field, value)
     monkeypatch.setattr(module, "get_parallel", lambda: config)

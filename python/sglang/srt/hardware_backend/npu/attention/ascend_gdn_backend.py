@@ -1,27 +1,33 @@
 from typing import Optional, Tuple, Union
 
 import torch
-from sgl_kernel_npu.fla.fused_gdn_gating import (
-    fused_gdn_gating_kernel_without_sigmoid,
-    fused_gdn_gating_npu,
+from sgl_kernel_npu.operators.attention.gdn import (
+    chunk_gated_delta_rule,
+    fused_gdn_gating,
+    fused_gdn_gating_without_sigmoid,
+    recurrent_gated_delta_rule,
 )
-from sgl_kernel_npu.fla.l2norm import l2norm_fwd
-from sgl_kernel_npu.fla.utils import prepare_chunk_indices
+from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indices
+from sgl_kernel_npu.operators.mamba import causal_conv1d
+from sgl_kernel_npu.operators.norm import l2norm_fwd
 
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
+from sglang.srt.layers.attention.linear.utils import bound_linear_attn_backends
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import MambaPool
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 
-fused_gdn_gating = fused_gdn_gating_npu
-
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
+    # Prefill kernels consume device offsets and never read logical_num_tokens.
+    needs_logical_num_tokens = False
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.conv_states_shape = torch.Size(
@@ -33,19 +39,37 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 model_runner.req_to_token_pool.mamba_pool.mamba_cache.conv[0].shape[-2],
             )
         )
-        backends = model_runner.linear_attn_backends
-        decode_backend = backends.decode
-        prefill_backend = backends.prefill
-        self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        backends = bound_linear_attn_backends()
+        self.kernel_dispatcher = GDNKernelDispatcher(
+            backends.decode, backends.prefill, backends.verify
+        )
 
-    def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
-        if self.forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
-            self.forward_metadata.conv_states_mask_indices = (
-                forward_batch.mamba_track_indices[mamba_track_mask_indices]
-            )
+    def _prepare_mamba_track_metadata(
+        self, forward_batch: ForwardBatch, *, use_host_metadata: bool = False
+    ):
+        metadata = self.forward_metadata
+        if not metadata.has_mamba_track_mask:
+            return
+
+        device_mask = forward_batch.mamba_track_mask
+        track_rows = None
+        if use_host_metadata:
+            # Prefill metadata already selects these rows for the convolution inputs.
+            track_rows = metadata.mamba_track_mask_indices
+            if track_rows is None:
+                mask = forward_batch.mamba_prefill_track_mask_cpu
+                if (
+                    mask is not None
+                    and len(mask) == device_mask.numel()
+                    and forward_batch.tbo_parent_token_range is None
+                ):
+                    rows = [position for position, track in enumerate(mask) if track]
+                    track_rows = self._track_indices_to_device(rows)
+
+        if track_rows is None:
+            track_rows = device_mask.nonzero(as_tuple=True)[0]
+        track_slots = forward_batch.mamba_track_indices
+        metadata.conv_states_mask_indices = track_slots.index_select(0, track_rows)
 
     def prepare_gdn_inputs(
         self,
@@ -101,7 +125,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch.forward_mode,
             forward_batch.spec_info,
         )
-        self._prepare_mamba_track_metadata(forward_batch)
+        self._prepare_mamba_track_metadata(forward_batch, use_host_metadata=True)
         self.graph_mode = False
 
     def _get_conv_weights_t(self, layer: RadixLinearAttention) -> torch.Tensor:
@@ -120,14 +144,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ):
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
         assert isinstance(mixed_qkv, torch.Tensor)
-        mixed_qkv = torch.ops.npu.causal_conv1d(
+        mixed_qkv = causal_conv1d(
             mixed_qkv,
             self._get_conv_weights_t(layer),
             conv_states=conv_states,
@@ -162,7 +186,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             query_start_loc=query_start_loc,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices
         )
         return core_attn_out
@@ -183,11 +207,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
 
         query_start_loc = forward_metadata.query_start_loc
         cache_indices = forward_metadata.mamba_cache_indices
-        retrieve_next_token = forward_metadata.retrieve_next_token
-        retrieve_next_sibling = forward_metadata.retrieve_next_sibling
-        retrieve_parent_token = forward_metadata.retrieve_parent_token
 
-        mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
+        mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
         if is_target_verify:
@@ -222,7 +243,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 dtype=torch.int32,
                 device=mixed_qkv.device,
             )
-            mixed_qkv = torch.ops.npu.causal_conv1d(
+            mixed_qkv = causal_conv1d(
                 mixed_qkv,
                 self._get_conv_weights_t(layer),
                 conv_states=conv_states,
@@ -244,7 +265,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             conv_states_for_prefill = conv_states[
                 :, -(kernel_size - 1) :, :
             ].contiguous()
-            mixed_qkv = torch.ops.npu.causal_conv1d(
+            mixed_qkv = causal_conv1d(
                 mixed_qkv,
                 self._get_conv_weights_t(layer),
                 conv_states=conv_states_for_prefill,
@@ -258,9 +279,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
             conv_states[:, -(kernel_size - 1) :, :] = conv_states_for_prefill
         if is_target_verify:
-            g, beta = fused_gdn_gating_kernel_without_sigmoid(
-                layer.A_log, a, b, layer.dt_bias
-            )
+            g, beta = fused_gdn_gating_without_sigmoid(layer.A_log, a, b, layer.dt_bias)
             beta = beta.unsqueeze(0)
             num_heads, head_k_dim = layer.num_q_heads, layer.head_q_dim
             num_value_heads, head_v_dim = layer.num_v_heads, layer.head_v_dim
@@ -355,7 +374,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
         )  # [NT, NH, DV, Dk]
 
-        core_attn_out, last_recurrent_state = torch.ops.npu.chunk_gated_delta_rule(
+        core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
             q,
             k,
             v,
@@ -405,7 +424,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             actual_seq_lengths = self.actual_seq_lengths
             ssm_state_indices = self.ssm_state_indices
 
-        attn_core_out = torch.ops.npu.recurrent_gated_delta_rule(
+        attn_core_out = recurrent_gated_delta_rule(
             mix_qkv,
             recurrent_state,
             beta=beta,

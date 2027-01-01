@@ -18,11 +18,13 @@
 
 #include <sgl_kernel/tensor.h>
 
+#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/speculative/sampling.cuh>
 
 #include <flashinfer/sampling.cuh>
+#include <tvm/ffi/optional.h>
 
 #include <numeric>
 
@@ -41,7 +43,7 @@ void tree_speculative_sampling_target_only(
     tvm::ffi::TensorView uniform_samples,
     tvm::ffi::TensorView uniform_samples_for_final_sampling,
     tvm::ffi::TensorView target_probs,
-    tvm::ffi::TensorView draft_probs,
+    tvm::ffi::Optional<tvm::ffi::TensorView> draft_probs,
     double threshold_single,
     double threshold_acc) {
   using namespace host;
@@ -65,11 +67,15 @@ void tree_speculative_sampling_target_only(
       .verify(predicts);
   TensorMatcher({batch_size, draft_tokens}).with_dtype<float>().with_device(device).verify(uniform_samples);
   TensorMatcher({batch_size}).with_dtype<float>().with_device(device).verify(uniform_samples_for_final_sampling);
-  TensorMatcher({batch_size, draft_tokens, vocab_size})
-      .with_dtype<float>()
-      .with_device(device)
-      .verify(target_probs)
-      .verify(draft_probs);
+  TensorMatcher({batch_size, draft_tokens, vocab_size}).with_dtype<float>().with_device(device).verify(target_probs);
+  float* draft_probs_ptr = nullptr;
+  if (draft_probs.has_value()) {
+    TensorMatcher({batch_size, draft_tokens, vocab_size})
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(draft_probs.value());
+    draft_probs_ptr = static_cast<float*>(draft_probs.value().data_ptr());
+  }
   CHECK_HOST(draft_tokens.unwrap() > 0 && spec_tokens.unwrap() > 0 && vocab_size.unwrap() > 0);
   CHECK_HOST(std::gcd(int64_t{4}, vocab_size.unwrap()) == VecSize);
   CHECK_HOST(threshold_single >= 0 && threshold_single <= 1);
@@ -78,7 +84,7 @@ void tree_speculative_sampling_target_only(
 
   constexpr uint32_t block_threads = 1024;
   constexpr size_t smem_size = sizeof(SamplingTempStorage<block_threads, SCAN_ALGO, REDUCE_ALGO>);
-  auto kernel = speculative_sampling::TreeSpeculativeSamplingTargetOnly<
+  constexpr auto kernel = speculative_sampling::TreeSpeculativeSamplingTargetOnly<
       block_threads,
       SCAN_ALGO,
       REDUCE_ALGO,
@@ -87,7 +93,7 @@ void tree_speculative_sampling_target_only(
       float,
       int32_t,
       int64_t>;
-  CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  runtime::set_max_dynamic_smem_per_device<kernel>(device.unwrap().device_id, smem_size);
   LaunchKernel(static_cast<uint32_t>(batch_size.unwrap()), block_threads, device.unwrap(), smem_size)(
       kernel,
       static_cast<int32_t*>(predicts.data_ptr()),
@@ -100,7 +106,7 @@ void tree_speculative_sampling_target_only(
       static_cast<float*>(uniform_samples.data_ptr()),
       static_cast<float*>(uniform_samples_for_final_sampling.data_ptr()),
       static_cast<float*>(target_probs.data_ptr()),
-      static_cast<float*>(draft_probs.data_ptr()),
+      draft_probs_ptr,
       static_cast<uint32_t>(batch_size.unwrap()),
       static_cast<uint32_t>(spec_tokens.unwrap()),
       static_cast<uint32_t>(draft_tokens.unwrap()),

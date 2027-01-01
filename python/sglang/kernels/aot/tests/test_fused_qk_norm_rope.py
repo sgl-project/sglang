@@ -1,28 +1,19 @@
 import pytest
+import sgl_kernel
 import torch
-from sgl_kernel import fused_qk_norm_rope as sgl_fused_qk_norm_rope
 
+from sglang.kernels.ops.attention.fused_qknorm_rope import (
+    fused_qk_norm_rope as jit_fused_qk_norm_rope,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.server_args import (
     ServerArgs,
     set_global_server_args_for_scheduler,
 )
-from sglang.srt.utils import (
-    cpu_has_amx_support,
-    is_cpu,
-    is_cuda,
-    is_hip,
-    is_npu,
-    is_xpu,
-)
+from sglang.srt.utils import is_cuda
 
 _is_cuda = is_cuda()
-_is_hip = is_hip()
-_is_cpu = is_cpu()
-_is_cpu_amx_available = cpu_has_amx_support()
-_is_npu = is_npu()
-_is_xpu = is_xpu()
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -66,7 +57,6 @@ def torch_ref_rms_norm_rope(
         Combined tensor with Q and K parts normalized and RoPE applied
     """
     # Get input shape information
-    num_tokens = qkv.shape[0]
     hidden_size = qkv.shape[1]
 
     # Calculate dimensions for Q, K, V segments
@@ -91,7 +81,6 @@ def torch_ref_rms_norm_rope(
         base=10000,
         is_neox_style=is_neox,
         rope_scaling=None,
-        dual_chunk_attention_config=None,
         partial_rotary_factor=partial_rotary_factor,
     )
     rotary_emb = rotary_emb.to(qkv.device)
@@ -137,7 +126,7 @@ dtypes = [torch.bfloat16]
 partial_rotary_factor_list = [1.0, 0.5]
 
 
-@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.skipif(not _is_cuda, reason="requires CUDA or SAIL")
 @pytest.mark.parametrize("head_dim", head_dims)
 @pytest.mark.parametrize("num_heads_group", num_heads_groups)
 @pytest.mark.parametrize("num_tokens", num_tokens_list)
@@ -189,7 +178,10 @@ def test_fused_qk_norm_rope(
 
     factor, low, high, attention_factor = 1.0, 0, 0, 1.0
     # Run the custom fusedQKNormRope operation
-    sgl_fused_qk_norm_rope(
+    fused_qk_norm_rope = getattr(
+        sgl_kernel, "fused_qk_norm_rope", jit_fused_qk_norm_rope
+    )
+    fused_qk_norm_rope(
         qkv,
         num_heads_q,
         num_heads_k,

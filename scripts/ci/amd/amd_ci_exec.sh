@@ -1,12 +1,19 @@
 #!/bin/bash
 set -euo pipefail
+# Container the CI steps run in. Spur jobs that share a node give each job its
+# own; everywhere else it stays ci_sglang.
+CI_CONTAINER_NAME="${CI_CONTAINER_NAME:-ci_sglang}"
 
 # Detect GPU family from hostname (e.g., linux-mi35x-gpu-1-xxxxx-runner-zzzzz)
 HOSTNAME_VALUE=$(hostname)
 GPU_FAMILY=""
 
 # Host names look like: linux-mi35x-gpu-1-xxxxx-runner-zzzzz
-if [[ "${HOSTNAME_VALUE}" =~ ^linux-(mi[0-9]+[a-z]*)-gpu-[0-9]+ ]]; then
+# Non-ARC runners have no such hostname and set AMD_CI_GPU_ARCH instead.
+if [[ -n "${AMD_CI_GPU_ARCH:-}" ]]; then
+  GPU_FAMILY="${AMD_CI_GPU_ARCH}"
+  echo "Using GPU family from AMD_CI_GPU_ARCH: ${GPU_FAMILY}"
+elif [[ "${HOSTNAME_VALUE}" =~ ^linux-(mi[0-9]+[a-z]*)-gpu-[0-9]+ ]]; then
   GPU_FAMILY="${BASH_REMATCH[1]}"
   echo "Detected GPU family from hostname: ${GPU_FAMILY}"
 else
@@ -27,6 +34,25 @@ declare -A ENV_MAP=(
 # Conditionally add GPU_ARCHS only for mi35x
 if [[ "${GPU_FAMILY}" == "mi35x" ]]; then
   ENV_MAP[GPU_ARCHS]="gfx950"
+fi
+
+# The download-sgl-router action puts the binary in the workspace, which the
+# container mounts at /sglang-checkout.
+if [[ -n "${SGLANG_TEST_PD_ROUTER_BINARY:-}" && -n "${GITHUB_WORKSPACE:-}" ]]; then
+  router="/sglang-checkout${SGLANG_TEST_PD_ROUTER_BINARY#"${GITHUB_WORKSPACE}"}"
+  # A router built on the runner can require a newer glibc than the ROCm
+  # container ships. Keep testing the checkout, including any router changes.
+  if ! probe=$(docker exec "$CI_CONTAINER_NAME" "$router" --version 2>&1); then
+    echo "$probe" >&2
+    if [[ "$probe" != *GLIBC_*"not found"* ]]; then
+      exit 1
+    fi
+    echo "Rebuilding sgl-router against the CI container's glibc"
+    router_dir=$(docker exec "$CI_CONTAINER_NAME" mktemp -d /tmp/sgl-router.XXXXXXXX)
+    router="$router_dir/sgl-router"
+    docker exec "$CI_CONTAINER_NAME" bash /sglang-checkout/sgl-router/scripts/build.sh "$router"
+  fi
+  ENV_MAP[SGLANG_TEST_PD_ROUTER_BINARY]="$router"
 fi
 
 # Parse -w/--workdir and -e ENV=VAL
@@ -65,7 +91,7 @@ done
 if docker exec \
   -w "$WORKDIR" \
   "${ENV_ARGS[@]}" \
-  ci_sglang "$@"; then
+  "$CI_CONTAINER_NAME" "$@"; then
   exit 0
 else
   FIRST_EXIT_CODE=$?
@@ -90,4 +116,4 @@ docker exec \
   -w "$WORKDIR" \
   "${ENV_ARGS[@]}" \
   -e HF_HUB_OFFLINE=1 \
-  ci_sglang "$@"
+  "$CI_CONTAINER_NAME" "$@"

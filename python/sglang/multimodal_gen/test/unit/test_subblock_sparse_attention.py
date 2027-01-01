@@ -2,7 +2,7 @@
 """SubBlock block-sparse attention backend.
 
 The schedule and adapter tests are pure CPU. The numerical tests need either
-an SM90 GPU with SGLang's CuTe-DSL dependencies, an SM100 GPU with
+an SM90 GPU with SGLang's CuTe-DSL dependencies, an SM100/SM103 GPU with
 FlashInfer's ``bsa_attn_blk64_fwd``, or an SM120 GPU with FlashInfer's
 ``bsa_attn_sm120_blk64_fwd`` and are skipped otherwise.
 
@@ -20,9 +20,13 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.metadata import (
+    _cached_block_sizes,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.router import (
+    BUDGET_GRANULARITY,
     SubBlockRouter,
-    _snap_up_to_8,
+    _snap_up,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
     SubBlockSparseAttentionImpl,
@@ -47,12 +51,12 @@ def _subblock_kernel_available() -> bool:
             )
 
             _load_sm90_block_sparse_attention()
-        elif capability == (10, 0):
+        elif capability in ((10, 0), (10, 3)):
             from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
                 load_bsa_attn_blk64_fwd,
             )
 
-            load_bsa_attn_blk64_fwd()
+            load_bsa_attn_blk64_fwd(require_sm103=capability == (10, 3))
         elif capability == (12, 0):
             from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
                 load_bsa_attn_sm120_blk64_fwd,
@@ -68,7 +72,7 @@ def _subblock_kernel_available() -> bool:
 
 requires_subblock_kernel = unittest.skipUnless(
     _subblock_kernel_available(),
-    "needs an SM90, SM100, or SM120 SubBlock attention kernel",
+    "needs an SM90, SM100, SM103, or SM120 SubBlock attention kernel",
 )
 
 
@@ -200,12 +204,12 @@ class TestBudgetGranularity(unittest.TestCase):
     def test_snaps_up_to_the_billed_count(self):
         for topk, expected in ((148, 152), (118, 120), (1, 8), (0, 8)):
             with self.subTest(topk=topk):
-                self.assertEqual(_snap_up_to_8(topk, 590), expected)
+                self.assertEqual(_snap_up(topk, 590, BUDGET_GRANULARITY), expected)
 
     def test_never_exceeds_the_blocks_that_exist(self):
         """The cap wins over the granularity: 590 blocks means at most 590."""
-        self.assertEqual(_snap_up_to_8(586, 590), 590)
-        self.assertEqual(_snap_up_to_8(3, 5), 5)
+        self.assertEqual(_snap_up(586, 590, BUDGET_GRANULARITY), 590)
+        self.assertEqual(_snap_up(3, 5, BUDGET_GRANULARITY), 5)
 
 
 class TestRouterGeometry(unittest.TestCase):
@@ -223,6 +227,46 @@ class TestRouterGeometry(unittest.TestCase):
     def test_rejects_non_divisible_block_geometry(self):
         with self.assertRaisesRegex(ValueError, "divisible"):
             SubBlockRouter(n_q=4, n_k=8, block_size_k=100)
+
+
+class TestSubBlockMetadataCache(unittest.TestCase):
+    def test_cache_hit_on_cpu_skips_cuda_stream_sync(self):
+        device = torch.device("cpu")
+        expected = torch.tensor([64, 64, 2], dtype=torch.int32, device=device)
+        _cached_block_sizes.cache_clear()
+        self.addCleanup(_cached_block_sizes.cache_clear)
+        first = _cached_block_sizes(130, device)
+        second = _cached_block_sizes(130, device)
+        self.assertIs(first, second)
+        torch.testing.assert_close(second, expected, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA streams")
+    def test_cache_hit_waits_for_producer(self):
+        device = torch.device("cuda", torch.cuda.current_device())
+        producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+        expected = torch.tensor([64, 64, 2], dtype=torch.int32, device=device)
+        sizes = torch.full_like(expected, -1)
+        torch.cuda.synchronize()
+
+        def delayed_block_sizes(*_):
+            torch.cuda._sleep(100_000_000)
+            return sizes.copy_(expected)
+
+        _cached_block_sizes.cache_clear()
+        self.addCleanup(_cached_block_sizes.cache_clear)
+        self.addCleanup(torch.cuda.synchronize)
+        with patch.object(
+            SubBlockRouter, "block_sizes", side_effect=delayed_block_sizes
+        ) as build:
+            with torch.cuda.stream(producer):
+                first = _cached_block_sizes(130, device)
+            with torch.cuda.stream(consumer):
+                second = _cached_block_sizes(130, device)
+                observed = second.clone()
+            consumer.synchronize()
+            self.assertIs(first, second)
+            build.assert_called_once_with(130, device)
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
 
 
 class TestSubBlockSparseBackend(unittest.TestCase):
@@ -368,9 +412,23 @@ class TestSubBlockNumerics(unittest.TestCase):
         device = torch.device("cuda")
         seq_len = self.seq_len + 37
         q, k, v = _structured_qkv(seq_len, device)
+        is_sm10x = torch.cuda.get_device_capability()[0] == 10
+        if is_sm10x:
+            # Expose reads beyond V regardless of allocator reuse.
+            v = torch.nn.functional.pad(
+                v, (0, 0, 0, 0, 0, -seq_len % 64), value=torch.nan
+            )[:, :seq_len]
         impl = self._impl(sparsity=1e-6)
         with _patch_step(20):
             out = impl.forward(q, k, v, None)
+            if is_sm10x:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = impl.forward(q, k, v, None)
+                graph.replay()
+                self.assertTrue(
+                    torch.equal(replayed.view(torch.int16), out.view(torch.int16))
+                )
         ref = _dense_reference(q, k, v, HEAD_DIM**-0.5)
         self.assertGreater(_cosine(out, ref), 0.999)
 
@@ -536,8 +594,8 @@ class TestSubBlockNumerics(unittest.TestCase):
         self._assert_kernel_backed_mixed_query_mask()
 
     def test_sm100_kernel_backed_mixed_query_mask(self):
-        if torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("requires the SM100 SubBlock kernel")
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            self.skipTest("requires the SM100/SM103 SubBlock kernel")
         self._assert_kernel_backed_mixed_query_mask()
 
     def test_sm120_kernel_backed_mixed_query_mask(self):
