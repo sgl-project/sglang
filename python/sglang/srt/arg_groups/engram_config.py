@@ -47,6 +47,7 @@ class EngramPoolConfig:
     contribute: bool = True
     timeout_seconds: int = 1800
     executor: str = "mte"
+    offload_scales: bool = False
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramPoolConfig":
@@ -59,6 +60,12 @@ class EngramPoolConfig:
         config = cls(**raw)
         if config.executor not in ("mte", "aicpu"):
             raise ValueError("--engram-config: pool.executor must be 'mte' or 'aicpu'")
+        if config.offload_scales and (
+            config.executor != "mte" or config.world_size or not config.contribute
+        ):
+            raise ValueError(
+                "--engram-config: pool.offload_scales requires a node-local MTE pool"
+            )
         if config.world_size < 0 or config.timeout_seconds <= 0:
             raise ValueError(
                 "--engram-config: pool world_size must be nonnegative and timeout_seconds positive"
