@@ -164,11 +164,19 @@ class TestExternalCorpusPreparation(CustomTestCase):
                 task = asyncio.create_task(manager.add_external_corpus(request))
                 try:
                     progressed = await _encoding_in_progress(task)
+                    manager.tokenizer.backend_tokenizer.enable_padding(
+                        length=8, pad_id=0, pad_token="[UNK]"
+                    )
+                    manager.tokenizer.backend_tokenizer.enable_truncation(max_length=1)
                 finally:
                     _PausedTokenizer.resume.set()
                 result = await task
             self.assertTrue(progressed)
             self.assertTrue(result.success, result.message)
+            self.assertEqual(manager.tokenizer.backend_tokenizer.padding["length"], 8)
+            self.assertEqual(
+                manager.tokenizer.backend_tokenizer.truncation["max_length"], 1
+            )
             self.assertEqual(
                 manager.sent[0].token_chunks, [[1, 2], [SEPARATOR_TOKEN, 3, 4]]
             )
@@ -189,6 +197,37 @@ class TestExternalCorpusPreparation(CustomTestCase):
             path.write_text('"alpha beta"\n\n"gamma delta"\n', encoding="utf-8")
             result = asyncio.run(run(AddExternalCorpusReqInput(file_path=str(path))))
             self.assertNotIn("truncated", result.message)
+
+    def test_upload_uses_replacement_tokenizer(self):
+        """Replacing the live tokenizer must replace the corpus token mapping."""
+
+        async def run():
+            manager = _CorpusManager()
+            _PausedTokenizer.resume.set()
+            with get_context().override_server_args(speculative_algorithm="NGRAM"):
+                first = await manager.add_external_corpus(
+                    AddExternalCorpusReqInput(documents=["alpha beta"])
+                )
+                backend = Tokenizer(
+                    models.WordLevel(
+                        {"[UNK]": 0, "other": 1, "extra": 2, "alpha": 3, "beta": 4},
+                        unk_token="[UNK]",
+                    )
+                )
+                backend.pre_tokenizer = pre_tokenizers.Whitespace()
+                manager.tokenizer = PreTrainedTokenizerFast(
+                    tokenizer_object=backend, unk_token="[UNK]"
+                )
+                second = await manager.add_external_corpus(
+                    AddExternalCorpusReqInput(documents=["alpha beta"])
+                )
+            self.assertTrue(first.success, first.message)
+            self.assertTrue(second.success, second.message)
+            self.assertEqual(
+                [obj.token_chunks for obj in manager.sent], [[[1, 2]], [[3, 4]]]
+            )
+
+        asyncio.run(run())
 
     def test_cancelled_uploads_do_not_dispatch_or_keep_encoding(self):
         """Cancelling active and queued uploads never dispatches a corpus and

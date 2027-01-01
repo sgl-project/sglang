@@ -12,6 +12,24 @@ SEPARATOR_TOKEN = -(2**31)
 DEFAULT_CHUNK_SIZE = 4096
 
 
+# TokenizerManager initializes vocabulary once; each worker owns a snapshot.
+# Replacing the source invalidates the snapshot.
+class _CorpusTokenizer(threading.local):
+    def __init__(self):
+        self._source = None
+        self._tokenizer = None
+
+    def get(self, source):
+        if self._source is not source:
+            tokenizer = copy.deepcopy(source)
+            self._source = source
+            self._tokenizer = tokenizer
+        return self._tokenizer
+
+
+_CORPUS_TOKENIZER = _CorpusTokenizer()
+
+
 def iter_external_corpus_chunks(
     path: str, tokenizer, max_tokens: int, chunk_size: int = DEFAULT_CHUNK_SIZE
 ) -> Iterator[list[int]]:
@@ -78,8 +96,7 @@ def prepare_external_corpus(
     if cancelled.is_set():
         return [], False
 
-    # Fast tokenizers carry mutable padding/truncation settings.
-    tokenizer = copy.deepcopy(tokenizer)
+    tokenizer = _CORPUS_TOKENIZER.get(tokenizer)
     chunks = []
     if file_path is not None:
         with closing(
