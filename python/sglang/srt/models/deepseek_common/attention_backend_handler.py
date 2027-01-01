@@ -304,5 +304,7 @@ AttentionBackendRegistry.register("cutedsl_mla", handle_attention_trtllm_mla)
 AttentionBackendRegistry.register("aiter", handle_attention_aiter)
 AttentionBackendRegistry.register("dsa", handle_attention_dsa)
 AttentionBackendRegistry.register("triton", handle_attention_triton)
+# Torch native reads compressed KV from the cache even on the first prefill.
+AttentionBackendRegistry.register("torch_native", _dispatch_mla_subtype)
 AttentionBackendRegistry.register("intel_xpu", handle_attention_intel_xpu)
 AttentionBackendRegistry.register("mlu", handle_attention_mlu)
