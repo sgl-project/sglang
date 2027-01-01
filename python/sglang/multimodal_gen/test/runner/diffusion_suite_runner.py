@@ -20,6 +20,7 @@ import tabulate
 import torch
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.test.partitioning import PartitionItem, assign_partition
 from sglang.multimodal_gen.test.runner.pytest_runner import (
@@ -30,6 +31,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     BASELINE_CONFIG,
     DiffusionTestCase,
 )
+from sglang.multimodal_gen.test.test_utils import is_in_ci
 
 # TODO: remove duplicated code
 if current_platform.is_npu():
@@ -55,6 +57,7 @@ else:
         DEFAULT_EST_TIME_SECONDS,
         DEFAULT_STANDALONE_EST_TIME_SECONDS,
         FILE_SUITES,
+        FOUR_GPU_B200_CASES,
         ONE_GPU_B200_CASES,
         ONE_GPU_CASES,
         PARAMETRIZED_CASE_GROUPS,
@@ -444,11 +447,24 @@ def _resolve_suite_files(
 def _run_b200_servers(test_file: str) -> int:
     """Run two independent pytest sessions inside the existing four-GPU job."""
     devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
-    case_ids = [case.id for case in ONE_GPU_B200_CASES]
+    skip_disabled = is_in_ci() and not get_bool_env_var("SGLANG_GEN_GT")
+    expected_results = {
+        case.id: "skip" if skip_disabled and case.disabled else "pass"
+        for case in ONE_GPU_B200_CASES
+    }
+    case_ids = list(expected_results)
     if len(case_ids) < 2 or any(
         case.server_args.num_gpus != 1 for case in ONE_GPU_B200_CASES
     ):
         return run_pytest([test_file])[0]
+
+    # The four-rank cases need the whole runner before the single-GPU split.
+    if any(Path(c.server_args.model_path).exists() for c in FOUR_GPU_B200_CASES):
+        code, _, _ = run_pytest([f"{test_file}::TestDiffusionServerFourGpuB200"])
+        if code:
+            return code
+    else:
+        print("Skipping four-GPU B200 cases: no checkpoint mounted", flush=True)
 
     # reverse one lane so the two H3 cases at the tail load at opposite ends
     groups = (case_ids[1::2], list(reversed(case_ids[::2])))
@@ -479,8 +495,16 @@ def _run_b200_servers(test_file: str) -> int:
             )
             if code:
                 return code
-            if incomplete := [case for case in group if results.get(case) != "pass"]:
-                print(f"B200 GPU {device} missing a passing result for {incomplete}")
+            unexpected = {}
+            for case_id in group:
+                expected = expected_results[case_id]
+                actual = results.get(case_id)
+                if actual != expected:
+                    unexpected[case_id] = (expected, actual)
+            if unexpected:
+                print(
+                    f"B200 GPU {device} unexpected results (expected, got): {unexpected}"
+                )
                 return 1
             return 0
 

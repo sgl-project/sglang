@@ -65,6 +65,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.h
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
+from sglang.multimodal_gen.runtime.utils.torch_compile import (
+    resolve_torch_compile_mode,
+)
 
 logger = init_logger(__name__)
 
@@ -353,9 +356,10 @@ class Hunyuan3D2Pipeline(ComposedPipelineBase):
     ) -> None:
         if not server_args.enable_torch_compile:
             return
-        compile_mode = (
-            os.environ.get("SGLANG_TORCH_COMPILE_MODE")
-            or config.dit_config.torch_compile_mode
+        compile_mode = resolve_torch_compile_mode(
+            "SGLANG_TORCH_COMPILE_MODE",
+            config=config.dit_config,
+            default="max-autotune-no-cudagraphs",
         )
         logger.info(
             "Compiling %s with mode: %s",

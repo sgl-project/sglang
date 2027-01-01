@@ -14,9 +14,11 @@ import torch
 import torch.nn.functional as F
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
     silu_and_mul_block_quant_two_group,
+    silu_and_mul_quant_320,
 )
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     act_and_mul_triton,
@@ -538,12 +540,14 @@ def _prepare_fused_moe_run(
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
     w2_block_shape: Optional[List[int]] = None,
+    has_zp: Optional[bool] = None,
     paged_expert_info: Optional[torch.Tensor] = None,
 ):
     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
 
     Shared by ``fused_experts_impl`` and ``pre_permute_standard_to_triton`` so
-    both paths compute alignment from the same source.
+    both paths compute alignment from the same source. ``has_zp``: whether
+    either GEMM's weights have zero points (None: unknown).
     """
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
@@ -572,6 +576,8 @@ def _prepare_fused_moe_run(
         block_shape=block_shape,
         per_channel_quant=per_channel_quant,
         return_down_config=True,
+        has_zp=has_zp,
+        device_index=hidden_states.device.index,
     )
     # Copy config to avoid mutating the lru_cached dict returned by
     # get_moe_configs; we pop USE_TMA below.
@@ -850,6 +856,18 @@ def _fused_moe_kernel_sequence(
         and N == 1024
         and 8192 <= num_tokens * topk <= 294912
     )
+    fuse_320 = (
+        N == 640
+        and _is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and gemm1_limit is None
+        and not filter_expert
+        and not down_moe_use_tma
+        and down_block_shape is not None
+        and tuple(down_block_shape) == (128, 128)
+        and w2.shape == (513, 4096, 320)
+        and current_arch().is_sm(10, 3)
+    )
     use_native_fused_fp8_tail = (
         not is_batch_invariant_mode_enabled()
         and not fuse_swiglu_interleaved
@@ -865,7 +883,7 @@ def _fused_moe_kernel_sequence(
         and a2_scale is None
         and swiglu_limit is None
         and hooks is None
-        and 128 < N // 2 < 256
+        and (128 < N // 2 < 256 or fuse_320)
         and (N // 2) % 16 == 0
     )
     if not fuse_swiglu_interleaved:
@@ -941,6 +959,10 @@ def _fused_moe_kernel_sequence(
                 swiglu_limit=swiglu_limit,
                 round_to_bf16=True,
                 rows_per_cta=4,
+            )
+        elif use_native_fused_fp8_tail and fuse_320:
+            intermediate_cache2, a2_scale = silu_and_mul_quant_320(
+                intermediate_cache1.view(-1, N)
             )
         elif use_native_fused_fp8_tail:
             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
@@ -1369,6 +1391,7 @@ def fused_experts_impl(
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
         w2_block_shape=w2_block_shape,
+        has_zp=w1_zp is not None or w2_zp is not None,
         paged_expert_info=paged_expert_info,
     )
 

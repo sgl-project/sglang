@@ -44,3 +44,15 @@ register_op(
 register_op(
     "embeddings.weighted_position_embedding", KernelBackend.TRITON, spec.CUDA_ONLY
 )
+register_op(
+    "embeddings.nvfp4_embedding_lookup",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="nvfp4_embedding",
+)
+register_op(
+    "embeddings.nvfp4_embedding_gather_pinned",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="nvfp4_embedding",
+)

@@ -22,6 +22,7 @@ pub struct MessagesStream {
     id: String,
     lines: LineBuffer,
     started: bool,
+    sent_prompt_usage: bool,
     terminal: bool,
     open: Option<(Kind, usize)>,
     /// Text or thinking that arrived while a tool call was open; emitted
@@ -40,6 +41,7 @@ impl MessagesStream {
             id: new_id("msg"),
             lines: LineBuffer::default(),
             started: false,
+            sent_prompt_usage: false,
             terminal: false,
             open: None,
             held: Vec::new(),
@@ -102,11 +104,19 @@ impl MessagesStream {
         }
     }
 
+    fn has_prompt_usage(&self) -> bool {
+        self.usage
+            .as_ref()
+            .and_then(|u| u["prompt_tokens"].as_u64())
+            .is_some_and(|n| n > 0)
+    }
+
     fn ensure_started(&mut self, out: &mut Vec<u8>) {
         if self.started {
             return;
         }
         self.started = true;
+        self.sent_prompt_usage = self.has_prompt_usage();
         let mut usage = usage_from_chat(self.usage.as_ref());
         usage["output_tokens"] = json!(0);
         let data = json!({
@@ -262,13 +272,20 @@ impl MessagesStream {
             &self.echo,
         );
         let usage = usage_from_chat(self.usage.as_ref());
+        // Engines without continuous usage emit usage only in the trailing
+        // choices=[] chunk, after message_start; report prompt usage once.
+        let delta_usage = if !self.sent_prompt_usage && self.has_prompt_usage() {
+            usage
+        } else {
+            json!({"output_tokens": usage["output_tokens"]})
+        };
         write_event(
             out,
             "message_delta",
             &json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": reason, "stop_sequence": sequence},
-                "usage": {"output_tokens": usage["output_tokens"]},
+                "usage": delta_usage,
             }),
         );
         write_event(out, "message_stop", &json!({"type": "message_stop"}));
@@ -537,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_only_at_the_end_still_starts_the_message() {
+    fn usage_only_at_the_end_backfills_prompt_and_cache_in_message_delta() {
         let evs = run(&[
             chunk(json!({"content": "OK"}), Some("stop"), false),
             format!(
@@ -546,8 +563,11 @@ mod tests {
             ),
         ]);
         assert_eq!(evs[0].0, "message_start");
+        assert_eq!(evs[0].1["message"]["usage"]["input_tokens"], 0);
         let md = &evs.iter().find(|(e, _)| e == "message_delta").unwrap().1;
-        assert_eq!(md["usage"], json!({"output_tokens": 1}));
+        assert_eq!(md["usage"]["input_tokens"], 4);
+        assert_eq!(md["usage"]["cache_read_input_tokens"], 6);
+        assert_eq!(md["usage"]["output_tokens"], 1);
     }
 
     /// The partial JSON each `tool_use` block received, in block order.
