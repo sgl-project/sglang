@@ -1,4 +1,4 @@
-"""Quark PTPC-FP8 Muse Spark on ROCm: checkpoint contract and attention projection loaders (CPU).
+"""Quark PTPC-FP8 Muse Spark on ROCm: checkpoint contract and attention projection loaders (CPU tensors).
 
 The serialized export (amd/Muse-Spark-Open-816B-A42B-Quark-PTPC-FP8) stores FP8
 e4m3 attention and expert weights with one fp32 scale per output row. These cases
@@ -25,12 +25,12 @@ from sglang.srt.rocm_muse_spark.quark_ptpc_fp8 import (
 )
 from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.muse_spark_fp8_moe import FP8, quantize_rows
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 PACKED_MODULES = {
     "qkv_proj": ["q_proj", "k_proj", "v_proj"],
