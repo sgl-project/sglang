@@ -35,6 +35,7 @@ Families the router emits. The dashboard graphs all of them except the
 | `sgl_router_stale_requests_total` | Counter | Stale-request cancellations |
 | `sgl_router_decode_affinity_total` | Counter | PD decode-affinity outcomes |
 | `sgl_router_sticky_total` | Counter | Sticky-session selection outcomes |
+| `sgl_router_cache_aware_decisions_total` | Counter | Final Cache-Aware routing decisions by `model_id` and `decision` (`cache_hit`, `cache_miss`, `affinity_load`, `cache_worker_queued`, `all_queued`, `idle_spill`) |
 | `sgl_router_kv_events_total` | Counter | KV-cache events the pump consumed, by `event` and storage `medium` |
 | `sgl_router_kv_event_blocks_total` | Counter | Block hashes those events carried, by `event` and `medium` |
 | `sgl_router_kv_tree_blocks` | Gauge | Blocks the tree attributes to a `worker_url` / `dp_rank`, by storage `tier` |
