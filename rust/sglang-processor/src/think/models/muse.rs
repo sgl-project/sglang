@@ -1,13 +1,16 @@
-//! Muse Glimmer emits the first recipient after a prompt ending in <|start|>assistant.
+//! Muse Glimmer emits the first recipient after a prompt ending in `<|start|>assistant`.
 //! Later headers begin after a message terminator. A quoted header in a body is text.
 
 use crate::beam_format::{find_earliest_literal, longest_literal_prefix_hold};
 use crate::think::ReasoningOptions;
 
+pub(super) const THINK_OPEN: &str = " to=self<|message|>";
+pub(super) const THINK_END: &str = "<|eom|>";
+
 const START: &str = "<|start|>assistant";
 const END: &[&str] = &["<|eom|>", "<|eot|>"];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Channel {
     Header,
     Reasoning,
@@ -15,7 +18,8 @@ enum Channel {
     Raw,
 }
 
-pub(super) struct Muse {
+#[derive(Debug, Clone)]
+pub(crate) struct MuseDetector {
     channel: Channel,
     buffer: String,
     prefix: usize,
@@ -23,8 +27,8 @@ pub(super) struct Muse {
     held_reasoning: Option<String>,
 }
 
-impl Muse {
-    pub(super) fn new(options: &ReasoningOptions) -> Self {
+impl MuseDetector {
+    pub(crate) fn new(options: &ReasoningOptions) -> Self {
         let mut parser = Self {
             channel: Channel::Header,
             buffer: String::new(),
@@ -44,7 +48,19 @@ impl Muse {
         parser
     }
 
-    pub(super) fn consume(&mut self, text: &str, flush: bool) -> (String, String) {
+    pub(crate) fn parse(&mut self, text: &str) -> (String, String) {
+        self.consume(text, true)
+    }
+
+    pub(crate) fn push(&mut self, text: &str) -> (String, String) {
+        self.consume(text, false)
+    }
+
+    pub(crate) fn finish(&mut self) -> (String, String) {
+        self.consume("", true)
+    }
+
+    fn consume(&mut self, text: &str, flush: bool) -> (String, String) {
         self.buffer.push_str(text);
         let mut rest = self.buffer.as_str();
         let mut reasoning = String::new();
@@ -156,25 +172,26 @@ fn read_header(text: &str) -> Option<(Channel, usize)> {
     Some((Channel::Raw, 0))
 }
 
-#[test]
-fn continuation_separates_reasoning_blocks_without_echoing_the_prompt() {
-    use super::{ReasoningStreamSplitter, split_reasoning};
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let options = ReasoningOptions {
-        previous_content: Some(" to=self<|message|>R1".into()),
-        ..Default::default()
-    };
-    let first = " more<|eom|>";
-    let next =
-        "<|start|>assistant to=self<|message|>R2<|eom|><|start|>assistant to=user<|message|>A";
-    let mut parser = ReasoningStreamSplitter::new(Some("muse"), options.clone());
-    assert_eq!(
-        parser.split::<u32>(first, &[]),
-        (" more".into(), String::new())
-    );
-    assert_eq!(parser.split::<u32>(next, &[]), ("\nR2".into(), "A".into()));
-    assert_eq!(
-        split_reasoning::<u32>(Some("muse"), &options, &format!("{first}{next}"), &[]),
-        (" more\nR2".into(), "A".into())
-    );
+    #[test]
+    fn continuation_separates_reasoning_blocks_without_echoing_the_prompt() {
+        let options = ReasoningOptions {
+            previous_content: Some(" to=self<|message|>R1".into()),
+            ..Default::default()
+        };
+        let first = " more<|eom|>";
+        let next =
+            "<|start|>assistant to=self<|message|>R2<|eom|><|start|>assistant to=user<|message|>A";
+        let mut parser = MuseDetector::new(&options);
+        assert_eq!(parser.push(first), (" more".into(), String::new()));
+        assert_eq!(parser.push(next), ("\nR2".into(), "A".into()));
+        assert_eq!(parser.finish(), (String::new(), String::new()));
+        assert_eq!(
+            MuseDetector::new(&options).parse(&format!("{first}{next}")),
+            (" more\nR2".into(), "A".into())
+        );
+    }
 }

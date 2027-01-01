@@ -20,7 +20,9 @@ use sglang_processor::dynamo_protocols::types::{
     CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
     FinishReason as OpenAIFinishReason,
 };
-use sglang_processor::{ReasoningOptions, ToolCallOptions, dynamo_tool_choice};
+use sglang_processor::{
+    ReasoningOptions, ToolCallOptions, dynamo_tool_choice, validate_reasoning_parser,
+};
 use tonic::{Code, Status};
 
 use super::core::{CoreError, ReceivedAs};
@@ -700,6 +702,8 @@ impl Anthropic<'_> {
         .normalize(1, 1)
         .map_err(|error| AnthropicFailure::invalid(error.to_string()))?;
         let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
+        validate_reasoning_parser(reasoning_parser.as_deref())
+            .map_err(|error| AnthropicFailure::invalid(error.to_string()))?;
         let native = GenerateRequest {
             rid: Rid::new(),
             chat_prompt: Some(Box::new(rendered)),
@@ -1530,6 +1534,35 @@ mod tests {
                     false
                 ),
             );
+        }
+
+        // Unsupported `--reasoning-parser` rejects pre-submission without touching intake.
+        let bad_args = ServerArgs {
+            reasoning_parser: Some("not-a-parser".into()),
+            ..Default::default()
+        };
+        let (bad_core, bad_rx) = intake_core_handle(&bad_args);
+        let bad_fmt = crate::api_server::http::openai::test_utils::chatml_formatter();
+        let bad_anthropic = Anthropic {
+            core: &bad_core,
+            chat_formatter: Some(&bad_fmt),
+            server_args: &bad_args,
+        };
+        for stream in [false, true] {
+            let body = serde_json::json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
+            let err = bad_anthropic
+                .submit(request(body), stream)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "stream={stream}");
+            assert!(
+                err.message.contains("Unsupported reasoning parser")
+                    && err.message.contains("not-a-parser"),
+                "stream={stream}: {}",
+                err.message
+            );
+            assert!(bad_rx.is_empty(), "stream={stream} touched scheduler");
         }
     }
 

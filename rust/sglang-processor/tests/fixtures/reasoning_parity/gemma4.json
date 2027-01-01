@@ -1,0 +1,213 @@
+{
+  "parser": "gemma4",
+  "inputs": [
+    {"chunks": ["<|chan", "nel>thou", "ght\nplan<chan", "nel|>ans"]},
+    {"chunks": ["Check result.<chan", "nel|>Done."]},
+    {"chunks": ["Let me check the booking status and"]},
+    {"chunks": ["<|channel>call:foo<channel|>ans"]},
+    {"chunks": ["plain <|channel>thought\nplan<channel|>ans"]},
+    {"chunks": ["<|channel>thought\nonly"], "force_nonempty_content": true}
+  ],
+  "cases": [
+    {
+      "input": 0,
+      "force": true,
+      "stream": true,
+      "steps": [["", ""], ["", ""], ["plan", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": true,
+      "steps": [["", ""], ["", ""], ["plan", ""], ["", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 0,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["", ""], ["", ""], ["plan", "ans"], ["", ""]],
+      "unary": ["plan", "ans"]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": true,
+      "steps": [["Check result.", ""], ["", "Done."], ["", ""]],
+      "unary": ["Check result.", "Done."]
+    },
+    {
+      "input": 1,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["Check result.", "Done."], ["", ""]],
+      "unary": ["Check result.", "Done."]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Check result.<chan"], ["", "nel|>Done."], ["", ""]],
+      "unary": ["", "Check result.<channel|>Done."]
+    },
+    {
+      "input": 1,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Check result.<chan"], ["", "nel|>Done."], ["", ""]],
+      "unary": ["", "Check result.<channel|>Done."]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": true,
+      "steps": [["Let me check the booking status and", ""], ["", ""]],
+      "unary": ["Let me check the booking status and", ""]
+    },
+    {
+      "input": 2,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["Let me check the booking status and", ""]],
+      "unary": ["Let me check the booking status and", ""]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Let me check the booking status and"], ["", ""]],
+      "unary": ["", "Let me check the booking status and"]
+    },
+    {
+      "input": 2,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Let me check the booking status and"], ["", ""]],
+      "unary": ["", "Let me check the booking status and"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": true,
+      "steps": [["<|channel>call:foo", "ans"], ["", ""]],
+      "unary": ["<|channel>call:foo", "ans"]
+    },
+    {
+      "input": 3,
+      "force": true,
+      "stream": false,
+      "steps": [["<|channel>call:foo", "ans"], ["", ""]],
+      "unary": ["<|channel>call:foo", "ans"]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": true,
+      "steps": [["", "<|channel>call:foo<channel|>ans"], ["", ""]],
+      "unary": ["<|channel>call:foo", "ans"]
+    },
+    {
+      "input": 3,
+      "force": false,
+      "stream": false,
+      "steps": [["", "<|channel>call:foo<channel|>ans"], ["", ""]],
+      "unary": ["<|channel>call:foo", "ans"]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": true,
+      "steps": [["plain plan", "ans"], ["", ""]],
+      "unary": ["plain <|channel>thought\nplan", "ans"]
+    },
+    {
+      "input": 4,
+      "force": true,
+      "stream": false,
+      "steps": [["plain plan", "ans"], ["", ""]],
+      "unary": ["plain <|channel>thought\nplan", "ans"]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": true,
+      "steps": [["plain plan", "ans"], ["", ""]],
+      "unary": ["plain <|channel>thought\nplan", "ans"]
+    },
+    {
+      "input": 4,
+      "force": false,
+      "stream": false,
+      "steps": [["plain plan", "ans"], ["", ""]],
+      "unary": ["plain <|channel>thought\nplan", "ans"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "steps": [["only", ""], ["", ""]],
+      "unary": ["only", ""]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["only", ""], ["", "only"]],
+      "unary": ["", "only"]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "steps": [["", ""], ["only", ""]],
+      "unary": ["only", ""]
+    },
+    {
+      "input": 5,
+      "force": true,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "only"]],
+      "unary": ["", "only"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "steps": [["only", ""], ["", ""]],
+      "unary": ["only", ""]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": true,
+      "nonempty": true,
+      "steps": [["only", ""], ["", "only"]],
+      "unary": ["", "only"]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "steps": [["", ""], ["only", ""]],
+      "unary": ["only", ""]
+    },
+    {
+      "input": 5,
+      "force": false,
+      "stream": false,
+      "nonempty": true,
+      "steps": [["", ""], ["", "only"]],
+      "unary": ["", "only"]
+    }
+  ]
+}

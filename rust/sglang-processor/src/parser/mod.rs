@@ -26,7 +26,7 @@ mod reasoning;
 mod tools;
 
 pub use self::reasoning::{
-    GEMMA4_REASONING_START, ReasoningStreamSplitter, is_gemma4_reasoning_parser, split_reasoning,
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, split_reasoning, validate_reasoning_parser,
 };
 pub use self::tools::{
     ToolCallOptions, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
@@ -146,14 +146,21 @@ impl ChatResponseProcessor {
         E: Serialize + DeserializeOwned + From<ProcessorError> + Send + 'static,
     {
         let count = self.choice_count;
+        if let Err(error) = validate_reasoning_parser(self.reasoning_parser.as_deref()) {
+            return Box::pin(stream::iter([Err(E::from(error))]));
+        }
         let reasoning = self.tool_options.reasoning_parser(
             self.reasoning_parser.as_deref(),
             self.tool_parser.as_deref(),
             self.reasoning_options.force_reasoning,
         );
-        let mut splitters: Vec<_> = (0..count)
+        let mut splitters: Vec<_> = match (0..count)
             .map(|_| ReasoningStreamSplitter::new(reasoning, self.reasoning_options.clone()))
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(splitters) => splitters,
+            Err(error) => return Box::pin(stream::iter([Err(E::from(error))])),
+        };
         let mut prompt_tokens = 0u32;
         let mut completion_tokens = 0u64;
         let mut role_emitted = vec![false; count];
@@ -822,5 +829,36 @@ mod tests {
                 ..
             }) if calls.iter().any(|call| call.name.as_deref() == Some("get_weather"))
         )));
+    }
+
+    #[test]
+    fn process_stream_rejects_unsupported_reasoning_parser_unconditionally() {
+        for (label, chat) in [
+            ("zero_choices", processor(None, Some("not-a-parser"), 0)),
+            (
+                "guided_required",
+                ChatResponseProcessor::new(
+                    Some("llama3".into()),
+                    Some("not-a-parser".into()),
+                    None,
+                    Some(ChatCompletionToolChoiceOption::Required),
+                    false,
+                    true,
+                    1,
+                ),
+            ),
+        ] {
+            let events: Vec<Result<ChatEvent, ProcessorError>> = futures::executor::block_on(
+                chat.process_stream(stream::iter(Vec::new())).collect(),
+            );
+            assert_eq!(events.len(), 1, "{label}: {events:?}");
+            let Err(ProcessorError::InvalidRequest(msg)) = &events[0] else {
+                panic!("{label}: expected InvalidRequest, got {:?}", events[0]);
+            };
+            assert!(
+                msg.contains("Unsupported reasoning parser") && msg.contains("not-a-parser"),
+                "{label}: {msg}"
+            );
+        }
     }
 }

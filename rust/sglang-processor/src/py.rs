@@ -485,6 +485,10 @@ pub(crate) fn py_strip(text: &str) -> &str {
     text.trim_matches(py_space)
 }
 
+pub(crate) fn py_lstrip(text: &str) -> &str {
+    text.trim_start_matches(py_space)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

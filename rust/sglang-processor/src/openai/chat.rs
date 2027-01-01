@@ -24,7 +24,10 @@ use super::wire::{
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
-use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
+use crate::think::{
+    ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, openai_think_config,
+    request_thinking_config,
+};
 
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
@@ -210,7 +213,7 @@ impl ChatModel {
                 .any(|name| model_type.eq_ignore_ascii_case(name))
         }) || self.is_kimi_k3()
             || reasoning_parser.is_some_and(|name| {
-                ["kimi_k3", "beam", "qwen4", "muse"]
+                ["kimi_k3", "beam", "qwen4", "muse", "xing4_0", "inkling"]
                     .iter()
                     .any(|parser| name.eq_ignore_ascii_case(parser))
             })
@@ -233,7 +236,20 @@ impl ChatModel {
         kwargs: &Map<String, Value>,
     ) -> Option<bool> {
         let name = reasoning_parser?;
-        let default = match think_config(name) {
+        // `serving_chat.py::_get_reasoning_from_request`: `iquest_q1` runs
+        // `IQuestQ1ReasoningDetector.thinking_enabled` before reading `reasoning_config`.
+        if name.eq_ignore_ascii_case("iquest_q1") {
+            let thinking = kwargs.get("thinking").filter(|v| !v.is_null());
+            let enable_thinking = kwargs.get("enable_thinking").filter(|v| !v.is_null());
+            return Some(match (thinking, enable_thinking) {
+                (None, None) => true,
+                _ => {
+                    thinking.is_some_and(crate::py::py_truthy)
+                        || enable_thinking.is_some_and(crate::py::py_truthy)
+                }
+            });
+        }
+        let default = match request_thinking_config(name) {
             Some(config) => config.reasoning_default(),
             // `DeepSeekV4Detector.reasoning_default`, which Python reads when recipe parses.
             None if self.recipe_parses_output(Some(name), None) == Ok(true) => {
@@ -491,7 +507,7 @@ pub fn lower_chat_value(
     let deepseek = deepseek::parsing(model, settings, original, tools.is_some())?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
-            Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
+            Some(openai_think_config(name).ok_or(Unsupported("reasoning_parser"))?)
         }
         _ => None,
     };
@@ -1553,23 +1569,98 @@ mod tests {
             ..ChatModel::default()
         };
         assert_eq!(k3.thinking(Some("kimi_k3"), &Map::new()), Some(true));
-        assert_eq!(k3.thinking(Some("deepseek-r1"), &Map::new()), None);
-        assert_eq!(k3.thinking(None, &Map::new()), None);
+        for excluded in [
+            None,
+            Some("gemma4"),
+            Some("qwen4"),
+            Some("minimax-m3"),
+            Some("not-a-parser"),
+        ] {
+            assert_eq!(k3.thinking(excluded, &Map::new()), None, "{excluded:?}");
+        }
         #[cfg(feature = "render")]
         {
             let body = json!({"messages": [], "reasoning_effort": "none"});
-            let defaults = HashMap::new();
             assert_eq!(
-                k3.request_thinking(Some("kimi_k3"), &body, &defaults),
+                k3.request_thinking(Some("kimi_k3"), &body, &HashMap::new()),
                 Some(false)
             );
         }
 
-        // An undetected template falls back to the parser's `reasoning_default`.
+        // An undetected template falls back to the parser's `reasoning_default`;
+        // `iquest_q1` runs `IQuestQ1ReasoningDetector.thinking_enabled` even over a template toggle.
         let custom = ChatModel::default();
-        assert_eq!(custom.thinking(Some("qwen3"), &Map::new()), Some(true));
-        let off = Map::from_iter([("enable_thinking".to_owned(), Value::Bool(false))]);
-        assert_eq!(custom.thinking(Some("qwen3"), &off), Some(false));
+        let off = Map::from_iter([("enable_thinking".into(), Value::Bool(false))]);
+        let think_off = Map::from_iter([("thinking".into(), Value::Bool(false))]);
+        let mixed = Map::from_iter([
+            ("thinking".into(), Value::Bool(true)),
+            ("enable_thinking".into(), Value::Bool(false)),
+        ]);
+        let nulls = Map::from_iter([
+            ("thinking".into(), Value::Null),
+            ("enable_thinking".into(), Value::Null),
+        ]);
+        let falsy = Map::from_iter([
+            ("thinking".into(), json!(0)),
+            ("enable_thinking".into(), json!("")),
+        ]);
+        let truthy_num = Map::from_iter([
+            ("thinking".into(), json!(1)),
+            ("enable_thinking".into(), Value::Bool(false)),
+        ]);
+        for (parser, kwargs, expected) in [
+            ("qwen3", &Map::new(), Some(true)),
+            ("kimi_k2", &Map::new(), Some(true)),
+            ("nemotron_3", &Map::new(), Some(true)),
+            ("deepseek-r1", &Map::new(), Some(true)),
+            ("kimi", &Map::new(), Some(true)),
+            ("deepseek-v3", &Map::new(), Some(false)),
+            ("flint", &Map::new(), Some(false)),
+            ("qwen3", &off, Some(false)),
+            ("nemotron_3", &off, Some(false)),
+            ("kimi_k2", &think_off, Some(false)),
+            ("iquest_q1", &Map::new(), Some(true)),
+            ("iquest_q1", &nulls, Some(true)),
+            ("iquest_q1", &off, Some(false)),
+            ("iquest_q1", &think_off, Some(false)),
+            ("iquest_q1", &mixed, Some(true)),
+            ("iquest_q1", &falsy, Some(false)),
+            ("iquest_q1", &truthy_num, Some(true)),
+        ] {
+            assert_eq!(custom.thinking(Some(parser), kwargs), expected, "{parser}");
+        }
+        // `/generate` lowering remains gated on `openai_think_config`, declining other parsers.
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        for parser in ["kimi_k2", "nemotron_3", "deepseek-r1", "iquest_q1"] {
+            let settings = OpenAiSettings {
+                reasoning_parser: Some(parser.into()),
+                ..OpenAiSettings::default()
+            };
+            let err = lower_chat_value(
+                &body,
+                &OpenAiHeaders::default(),
+                &settings,
+                &custom,
+                |_| Some(vec![1]),
+                None,
+            )
+            .err()
+            .map(|reason| reason.0);
+            assert_eq!(err, Some("reasoning_parser"), "{parser}");
+        }
+        let off_toggle = ChatModel {
+            reasoning_toggle: Some(ReasoningToggle {
+                toggle_param: "enable_thinking".into(),
+                default_enabled: false,
+            }),
+            ..ChatModel::default()
+        };
+        assert_eq!(
+            off_toggle.thinking(Some("iquest_q1"), &Map::new()),
+            Some(true)
+        );
+        assert_eq!(off_toggle.thinking(Some("iquest_q1"), &mixed), Some(true));
+        assert_eq!(off_toggle.thinking(Some("iquest_q1"), &off), Some(false));
         let dsv4 = ChatModel {
             chat_encoding_spec: Some("dsv4".into()),
             ..ChatModel::default()

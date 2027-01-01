@@ -18,27 +18,31 @@ fn fixtures_match_sglang() {
         let parser = fixture["parser"].as_str().unwrap();
         for case in fixture["cases"].as_array().unwrap() {
             let input = case["input"].as_u64().unwrap() as usize;
-            let chunks: Vec<&str> = fixture["inputs"][input]["chunks"]
+            let input_case = &fixture["inputs"][input];
+            let chunks: Vec<&str> = input_case["chunks"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|c| c.as_str().unwrap())
                 .collect();
+            let previous_content = input_case["previous_content"].as_str().map(str::to_owned);
             let options = |stream_reasoning| ReasoningOptions {
                 force_reasoning: Some(case["force"] == true),
                 stream_reasoning,
+                previous_content: previous_content.clone(),
                 force_nonempty_content: case["nonempty"] == true,
-                ..Default::default()
             };
             let mut streaming =
-                ReasoningStreamSplitter::new(Some(parser), options(case["stream"] == true));
+                ReasoningStreamSplitter::new(Some(parser), options(case["stream"] == true))
+                    .unwrap();
             let mut steps: Vec<_> = chunks
                 .iter()
                 .map(|c| streaming.split::<u32>(c, &[]))
                 .collect();
             steps.push(streaming.finish());
             let unary =
-                split_reasoning::<u32>(Some(parser), &options(false), &chunks.concat(), &[]);
+                split_reasoning::<u32>(Some(parser), &options(false), &chunks.concat(), &[])
+                    .unwrap();
             let got = json!({"steps": steps, "unary": unary});
             let want = json!({"steps": case["steps"], "unary": case["unary"]});
             assert_eq!(got, want, "{parser} {case}");
@@ -78,7 +82,7 @@ fn glm_starts_in_the_serving_templates_reasoning_state() {
             }),
             ..Default::default()
         };
-        let mut splitter = ReasoningStreamSplitter::new(Some("glm45"), options.clone());
+        let mut splitter = ReasoningStreamSplitter::new(Some("glm45"), options.clone()).unwrap();
         let chunks: Vec<_> = case["chunks"]
             .as_array()
             .unwrap()
@@ -91,7 +95,7 @@ fn glm_starts_in_the_serving_templates_reasoning_state() {
             .collect();
         steps.push(splitter.finish());
         assert_eq!(json!(steps), case["steps"], "{request}");
-        let unary = split_reasoning::<u32>(Some("glm45"), &options, &chunks.concat(), &[]);
+        let unary = split_reasoning::<u32>(Some("glm45"), &options, &chunks.concat(), &[]).unwrap();
         assert_eq!(json!(unary), case["unary"], "{request}");
         let streamed_reasoning: String = steps.iter().map(|(r, _)| r.as_str()).collect();
         let streamed_content: String = steps.iter().map(|(_, c)| c.as_str()).collect();
