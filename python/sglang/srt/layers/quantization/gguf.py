@@ -422,6 +422,10 @@ def _fused_moe_gguf(
 
     def sum_expert_outputs(out: torch.Tensor):
         if _is_cuda:
+            if topk_ids.shape[1] == 8 and out_hidden_states.is_contiguous():
+                return apply_gguf_moe_weights(
+                    out, topk_weights, topk_ids, reduced=out_hidden_states
+                )
             apply_gguf_moe_weights(out, topk_weights, topk_ids)
         elif native_musa:
             _musa_apply_gguf_moe_weights(out, topk_weights, topk_ids)
@@ -479,7 +483,6 @@ def _fused_moe_gguf(
             1,
             num_tokens * top_k,
         )
-        # TODO(FlamingoPg): maybe we can use moe_sum_reduce here?
         sum_expert_outputs(out)
     elif qweight_type2 in MMVQ_QUANT_TYPES and qweight_type in MMVQ_QUANT_TYPES:
         num_tokens, _ = x.shape

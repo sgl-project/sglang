@@ -79,9 +79,11 @@ transfer of finished chunks as under the `early` policy, except under pipeline
 parallelism, where the transfer starts once prefill finishes. Decode behaves as
 under `prefill_complete`.
 
-These policies require Mooncake (RDMA or `mooncake_tcp`) or NIXL, the
-Python bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
-prefill may use pipeline parallelism with Mooncake. Attention TP, attention DP, and decode context
+These policies require Mooncake (RDMA or `mooncake_tcp`) or NIXL, an attention
+CP size of one, and a decode pipeline size of one. Use the Python bootstrap
+registry for `just_in_time`. Both the Python and Rust (`SGLANG_RUST_SERVER=1`)
+bootstrap registries support `prefill_complete` and `prefill_start`.
+Prefill may use pipeline parallelism with Mooncake. Attention TP, attention DP, and decode context
 parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
 least prefill attention TP. `just_in_time` additionally requires a prefill attention TP
 size of one. Prefill automatically
