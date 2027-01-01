@@ -7,7 +7,7 @@
 export const config = {
   modelName: "Muse Glimmer 1.5",
 
-  supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark"],
+  supportedHardware: ["b200", "h200", "h100", "rtx5090", "rtxpro6000", "dgx-spark"],
 
   hardware: [
     // Blackwell-generation consumer/workstation cards, not in the shared HARDWARE_CATALOG.
@@ -106,6 +106,7 @@ export const config = {
   dockerImages: {
     b200:        "lmsysorg/sglang:dev-muse-glimmer-15",
     h200:        "lmsysorg/sglang:dev-muse-glimmer-15",
+    h100:        "lmsysorg/sglang:dev-muse-glimmer-15",
     rtx5090:     "lmsysorg/sglang:dev-muse-glimmer-15",
     rtxpro6000:  "lmsysorg/sglang:dev-muse-glimmer-15",
     // GB10 needs the aarch64 manifest under this tag.
@@ -439,6 +440,36 @@ export const config = {
     {
       match: { hw: "h200", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
       verificationStatus: "verified",
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--reasoning-parser muse",
+        "--tool-call-parser muse",
+        "--speculative-algorithm DFLASH",
+        "--speculative-draft-model-path {{DRAFT_PATH}}",
+        "--mem-fraction-static 0.85",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    {
+      match: { hw: "h100", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
+      verificationStatus: "unverified",
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--reasoning-parser muse",
+        "--tool-call-parser muse",
+        "--mem-fraction-static 0.85",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    {
+      match: { hw: "h100", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
+      verificationStatus: "unverified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
