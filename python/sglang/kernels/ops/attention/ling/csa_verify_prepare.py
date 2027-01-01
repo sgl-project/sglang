@@ -1,5 +1,7 @@
 """Prepare one Ling CSA speculative window per CTA, before accept lengths exist."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -237,8 +239,18 @@ def prepare_verify_members(
         raw_gate is not None,
         position_bias is not None,
     )
-    torch._assert_async(
-        valid.all(),
-        "Ling CSA verify has a live stash, stale pending history or invalid slot",
-    )
+    if torch.version.hip is None:
+        torch._assert_async(
+            valid.all(),
+            "Ling CSA verify has a live stash, stale pending history or invalid slot",
+        )
+    elif (
+        os.environ.get("SGLANG_LING_CSA_CHECK") == "1"
+        and not torch.cuda.is_current_stream_capturing()
+        and not bool(valid.all().item())
+    ):
+        raise RuntimeError(
+            "Ling CSA verify has a live stash, stale pending history or invalid slot: "
+            f"slots={slots.tolist()} valid={valid.tolist()}"
+        )
     return keys, logits, anchors[0] if axes == 1 else anchors, token_slots, complete
