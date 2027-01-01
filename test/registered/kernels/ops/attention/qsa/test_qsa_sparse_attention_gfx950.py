@@ -1,6 +1,7 @@
 """The gfx950 Gluon QSA decode kernel matches the reference, and batch-invariant mode
 gives a row the same bits in any batch. The backend sends it only operands it supports."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 
@@ -95,9 +96,13 @@ def _backend_decode(q, k, v, selection, enabled):
 @unittest.skipUnless(_ON_GFX950, "gfx950 GPU required")
 class TestQSASparseAttentionGfx950(CustomTestCase):
     def test_decode_rows_match_reference(self):
-        for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
-            with self.subTest(kv_dtype=kv_dtype):
-                q, k, v, selection = _inputs(rows=8, seed=0, kv_dtype=kv_dtype)
+        # 8 rows split over four-wave workgroups, 96 rows over two-wave ones. 128
+        # rows need no split and no merge launch.
+        for rows, kv_dtype in itertools.product(
+            (8, 96, 128), (torch.float8_e4m3fn, torch.bfloat16)
+        ):
+            with self.subTest(rows=rows, kv_dtype=kv_dtype):
+                q, k, v, selection = _inputs(rows, seed=0, kv_dtype=kv_dtype)
                 out = _launch(q, k, v, selection)
                 slots = _slots(*selection)
                 ref = qsa_sparse_attention_reference(q, k, v, slots, _DIM**-0.5)
