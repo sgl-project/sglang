@@ -1500,11 +1500,11 @@ class TestExactChunkFill(CustomTestCase):
                     tree_cache=cache,
                     token_to_kv_pool_allocator=allocator,
                     running_batch=SimpleNamespace(reqs=[]),
-                    new_token_ratio=1.0,
+                    estimator=DecodeTokenEstimator.fixed(1.0),
                     rem_input_tokens=1024,
                     rem_chunk_tokens=prompt * count,
                 )
-                self.assertEqual(adder.exact_chunk_fill, exact)
+                self.assertEqual(adder.cuts.exact_fill, exact)
                 reqs = [request(f"r{i}") for i in range(count)]
                 results = [
                     adder.add_one_req(
@@ -1525,7 +1525,8 @@ class TestExactChunkFill(CustomTestCase):
                     # 15 - 8 = 7 tokens left, cut down to the 4-token page.
                     self.assertIs(adder.new_chunked_req, reqs[1])
                     self.assertEqual(reqs[1].extend_end, page)
-                    self.assertEqual(results[2], AddReqResult.OTHER)
+                    self.assertFalse(results[2].admitted)
+                    self.assertEqual(results[2].scan_verdict, AddReqResult.OTHER)
 
 
 if __name__ == "__main__":
