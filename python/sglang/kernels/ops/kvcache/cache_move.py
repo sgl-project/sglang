@@ -184,12 +184,17 @@ def _store_cache_fp8_kernel(
     k_stride_h,
     v_stride_t,
     v_stride_h,
-    k_cache_stride,
-    v_cache_stride,
+    k_cache_stride_p,
+    k_cache_stride_h,
+    k_cache_stride_s,
+    v_cache_stride_p,
+    v_cache_stride_h,
+    v_cache_stride_s,
     size_limit,
     HEADS: tl.constexpr,
     DK: tl.constexpr,
     DV: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
     K_IS_SCALED: tl.constexpr,
     V_IS_SCALED: tl.constexpr,
     K_SCALE_IS_TENSOR: tl.constexpr,
@@ -211,23 +216,27 @@ def _store_cache_fp8_kernel(
         v_scale = tl.load(v_scale)
 
     # No clamp before the casts: Triton's e4m3 cast saturates on CUDA, as eager's.
-    h = (tl.program_id(1) * HEADS + tl.arange(0, HEADS))[:, None]
+    h = (tl.program_id(1) * HEADS + tl.arange(0, HEADS)).to(tl.int64)[:, None]
+    if PAGE_SIZE > 1:
+        page = loc // PAGE_SIZE
+        off = loc % PAGE_SIZE
+        k_base = page * k_cache_stride_p + h * k_cache_stride_h + off * k_cache_stride_s
+        v_base = page * v_cache_stride_p + h * v_cache_stride_h + off * v_cache_stride_s
+    else:
+        k_base = loc * k_cache_stride_p + h * k_cache_stride_h
+        v_base = loc * v_cache_stride_p + h * v_cache_stride_h
+
     dk = tl.arange(0, DK)[None, :]
     k = tl.load(k_ptr + t * k_stride_t + h * k_stride_h + dk)
     if K_IS_SCALED:
         k = _div_kv_scale(k, k_scale, K_SCALE_IS_TENSOR, k_ptr.dtype.element_ty)
-    tl.store(
-        k_cache_ptr + loc * k_cache_stride + h * DK + dk,
-        k.to(k_cache_ptr.dtype.element_ty),
-    )
+    tl.store(k_cache_ptr + k_base + dk, k.to(k_cache_ptr.dtype.element_ty))
+
     dv = tl.arange(0, DV)[None, :]
     v = tl.load(v_ptr + t * v_stride_t + h * v_stride_h + dv)
     if V_IS_SCALED:
         v = _div_kv_scale(v, v_scale, V_SCALE_IS_TENSOR, v_ptr.dtype.element_ty)
-    tl.store(
-        v_cache_ptr + loc * v_cache_stride + h * DV + dv,
-        v.to(v_cache_ptr.dtype.element_ty),
-    )
+    tl.store(v_cache_ptr + v_base + dv, v.to(v_cache_ptr.dtype.element_ty))
 
 
 # A custom op, so torch.compile sees K/V cache writes: traced as a raw Triton
@@ -245,35 +254,70 @@ def store_cache_fp8(
     k_scale_host: float = 1.0,
     v_scale_host: float = 1.0,
     size_limit: int = 0,
+    page_size: int = 0,
 ) -> None:
     """``store_cache`` for an e4m3 cache fed BF16/FP16 K/V: divide by the scale,
     cast and scatter in one launch, byte-identical to the eager
     ``x.div_(scale).to(float8_e4m3fn)`` followed by ``store_cache``.
 
     Coverage: CUDA SM89+ (Triton has no FP8 conversion below), e4m3 only (an
-    eager e5m2 cast overflows to inf, this one saturates), token-major slot rows,
-    power-of-two head dims. ``set_kv_buffer_prefix_valid_tiled_fp8`` is the
-    variant for a padded [batch, block] slot table; it has no padding slot,
-    bounds check, strided source or asymmetric K/V width.
+    eager e5m2 cast overflows to inf, this one saturates), 2-D/3-D NHD slot
+    rows or 4-D HND pages with unit last-dim stride, power-of-two head dims.
+    ``set_kv_buffer_prefix_valid_tiled_fp8`` is the variant for a padded
+    [batch, block] slot table; it has no padding slot, bounds check, strided
+    source or asymmetric K/V width.
 
     Args:
         k (torch.Tensor): Keys [tokens, heads, DK], contiguous in the last dim.
         v (torch.Tensor): Values [tokens, heads, DV], contiguous in the last dim.
-        k_cache (torch.Tensor): Key cache rows [slots, ...], one byte an element.
-        v_cache (torch.Tensor): Value cache rows [slots, ...].
-        indices (torch.Tensor): Slot of each token, contiguous. Slot 0 is the
-            reserved padding slot: writes to it are skipped.
+        k_cache (torch.Tensor): Key cache [slots, ...] (NHD) or
+            [pages, heads, page_size, DK] (HND), one byte an element.
+        v_cache (torch.Tensor): Value cache [slots, ...] (NHD) or
+            [pages, heads, page_size, DV] (HND).
+        indices (torch.Tensor): Slot of each token (contiguous copy taken if
+            not). Slot 0 is the reserved padding slot: writes to it are skipped.
         k_scale (torch.Tensor): 0-dim CUDA key scale; ``k_scale_host`` when None.
         v_scale (torch.Tensor): 0-dim CUDA value scale; ``v_scale_host`` when None.
         k_scale_host (float): Host key scale, 1.0 for no scale.
         v_scale_host (float): Host value scale, 1.0 for no scale.
-        size_limit (int): Valid slot bound, the cache row count when 0. A slot
-            outside [0, size_limit) fails a device assert.
+        size_limit (int): Valid slot bound, the cache slot capacity when 0. A
+            slot outside [0, size_limit) fails a device assert.
+        page_size (int): Tokens per HND page (inferred from ``k_cache.shape[2]``
+            when 0); must be 0 or 1 for NHD caches.
     """
     n, h, dk = k.shape
     dv = v.shape[-1]
-    if n == 0:
+    if n == 0 or h == 0:
         return
+    if k_cache.ndim not in (2, 3, 4) or v_cache.ndim != k_cache.ndim:
+        raise ValueError("K and V caches must have the same rank of 2, 3 or 4")
+    if k_cache.dtype != v_cache.dtype:
+        raise ValueError("K and V caches must have the same dtype")
+    if k_cache.dtype == torch.float8_e5m2:
+        raise ValueError("store_cache_fp8 supports e4m3 only, not float8_e5m2")
+    if k_cache.stride(-1) != 1 or v_cache.stride(-1) != 1:
+        raise ValueError("K and V caches must be contiguous in the last dimension")
+    if k_cache.ndim == 4:
+        page = k_cache.shape[2] if page_size == 0 else page_size
+        if page <= 0 or page != k_cache.shape[2] or page != v_cache.shape[2]:
+            raise ValueError("page_size must match both HND cache page sizes")
+        k_stride_p, k_stride_h_c, k_stride_s, _ = k_cache.stride()
+        v_stride_p, v_stride_h_c, v_stride_s, _ = v_cache.stride()
+        default_size_limit = k_cache.shape[0] * page
+    else:
+        if page_size not in (0, 1):
+            raise ValueError("NHD caches require page_size of 0 or 1")
+        page = 1
+        k_stride_p = k_cache.stride(0)
+        k_stride_h_c = k_cache.stride(1) if k_cache.ndim == 3 else dk
+        k_stride_s = 0
+        v_stride_p = v_cache.stride(0)
+        v_stride_h_c = v_cache.stride(1) if v_cache.ndim == 3 else dv
+        v_stride_s = 0
+        default_size_limit = k_cache.shape[0]
+
+    if not indices.is_contiguous():
+        indices = indices.contiguous()
     # The largest power of two that divides the head count, in blocks of at most
     # 1024 elements: larger ones slow down small decode batches (few programs, each
     # with more to do), smaller ones long prefills (launch overhead).
@@ -294,12 +338,17 @@ def store_cache_fp8(
         k.stride(1),
         v.stride(0),
         v.stride(1),
-        k_cache.stride(0),
-        v_cache.stride(0),
-        size_limit or k_cache.shape[0],
+        k_stride_p,
+        k_stride_h_c,
+        k_stride_s,
+        v_stride_p,
+        v_stride_h_c,
+        v_stride_s,
+        size_limit or default_size_limit,
         HEADS=heads,
         DK=dk,
         DV=dv,
+        PAGE_SIZE=page,
         K_IS_SCALED=k_scale is not None or k_scale_host != 1.0,
         V_IS_SCALED=v_scale is not None or v_scale_host != 1.0,
         K_SCALE_IS_TENSOR=k_scale is not None,

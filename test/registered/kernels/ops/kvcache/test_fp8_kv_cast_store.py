@@ -39,17 +39,20 @@ def _scale(kind, value, src_dtype):
     return torch.tensor(value, device=DEVICE, dtype=src_dtype)
 
 
-def _eager_rows(x, scale, loc, cache_dtype, slots):
+def _eager_rows(x, scale, loc, cache_dtype, slots, kv_cache_layout="nhd", page_size=1):
     rows = torch.full((slots, *x.shape[1:]), 0x55, dtype=torch.uint8, device=DEVICE)
     x = x.clone()
     if scale is not None:
         x.div_(scale)
     keep = loc != 0
     rows[loc[keep].long()] = x[keep].to(cache_dtype).view(torch.uint8)
+    if kv_cache_layout == "hnd":
+        return rows.view(-1, page_size, *x.shape[1:]).transpose(1, 2)
     return rows
 
 
 def _assert_same(got, ref, what):
+    assert got.shape == ref.shape, (what, got.shape, ref.shape)
     diff = (got != ref).nonzero()
     assert diff.numel() == 0, (
         f"{what}: {diff.shape[0]} bytes differ, first at {diff[0].tolist()}: "
@@ -57,12 +60,25 @@ def _assert_same(got, ref, what):
     )
 
 
-def _check_store(k, v, k_scale, v_scale, loc, *, fused, cache_dtype=E4M3, size=256):
+def _check_store(
+    k,
+    v,
+    k_scale,
+    v_scale,
+    loc,
+    *,
+    fused,
+    cache_dtype=E4M3,
+    size=256,
+    kv_cache_layout="nhd",
+    page_size=1,
+):
     """Store through a pool, check every byte of the layer (and that the other
     layer is untouched) against the eager reference, and which path ran."""
     pool = MHATokenToKVPool(
         size=size,
-        page_size=1,
+        page_size=page_size,
+        kv_cache_layout=kv_cache_layout,
         head_num=k.shape[1],
         head_dim=k.shape[2],
         v_head_dim=v.shape[2],
@@ -73,9 +89,9 @@ def _check_store(k, v, k_scale, v_scale, loc, *, fused, cache_dtype=E4M3, size=2
     )
     for buf in (*pool.k_buffer, *pool.v_buffer):
         buf.fill_(0x55)
-    slots = pool.k_buffer[LAYER].shape[0]
-    k_ref = _eager_rows(k, k_scale, loc, cache_dtype, slots)
-    v_ref = _eager_rows(v, v_scale, loc, cache_dtype, slots)
+    slots = size + page_size
+    k_ref = _eager_rows(k, k_scale, loc, cache_dtype, slots, kv_cache_layout, page_size)
+    v_ref = _eager_rows(v, v_scale, loc, cache_dtype, slots, kv_cache_layout, page_size)
     with mock.patch.object(
         memory_pool, "store_cache_fp8", wraps=memory_pool.store_cache_fp8
     ) as store:
@@ -135,6 +151,32 @@ def test_cast_store_asymmetric_head_dims():
     loc = torch.arange(1, 66, device=DEVICE)
     scale = _scale("cuda0d", 0.37, torch.bfloat16)
     _check_store(k, v, scale, scale, loc, fused=True)
+
+
+@pytest.mark.parametrize(
+    "page_size,src_dtype,scale_kind,loc_dtype",
+    [
+        (16, torch.bfloat16, "cuda0d", torch.int32),
+        (1, torch.float16, "none", torch.int64),
+    ],
+)
+def test_hnd_cast_store_matches_eager(page_size, src_dtype, scale_kind, loc_dtype):
+    torch.manual_seed(6)
+    size = 64
+    slots = [0, 3, 15, 16, 31, 32, size + page_size - 1]
+    loc = torch.tensor(slots, device=DEVICE, dtype=loc_dtype)
+    k, v = (_randn(loc.numel(), 6, d, src_dtype) for d in (128, 64))
+    _check_store(
+        k,
+        v,
+        _scale(scale_kind, 0.37, src_dtype),
+        _scale(scale_kind, 0.21, src_dtype),
+        loc,
+        fused=True,
+        size=size,
+        kv_cache_layout="hnd",
+        page_size=page_size,
+    )
 
 
 def test_cast_store_source_rows_past_int32():

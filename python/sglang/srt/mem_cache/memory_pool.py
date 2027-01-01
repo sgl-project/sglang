@@ -3568,6 +3568,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                         k_scale_host=k_store_scale[1],
                         v_scale_host=v_store_scale[1],
                         size_limit=self.size + self.page_size,
+                        page_size=self.page_size if self.use_hnd else 1,
                     )
                     return
             if k_scale is not None:
@@ -3636,7 +3637,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         cache_v: torch.Tensor,
         dcp_kv_mask,
     ) -> bool:
-        """fp8 pool fed bf16/fp16 K/V on the plain NHD slot layout: the cast can
+        """fp8 pool fed bf16/fp16 K/V on NHD or HND layouts: the cast can
         run inside the scatter (store_cache_fp8) instead of two aten casts."""
         return (
             _is_cuda
@@ -3647,8 +3648,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             and cache_k.dtype in (torch.bfloat16, torch.float16)
             and cache_v.dtype == cache_k.dtype
             and dcp_kv_mask is None
-            and not self.use_hnd
-            and self.kv_cache_layout != "vectorized_5d"
+            and self.kv_cache_layout in ("nhd", "hnd")
             and cache_k.dim() == 3
             and cache_v.dim() == 3
             and cache_k.stride(-1) == 1
