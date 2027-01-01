@@ -238,7 +238,7 @@ jobs:
           SGLANG_BUILD_RUST_EXTS: none
         run: uv pip install --system -e "python[dev,diffusion]" --index-strategy unsafe-best-match --prerelease allow
 
-      - name: Run diffusion CPU tests
+      - name: "Run test: diffusion CPU"
         env:
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"

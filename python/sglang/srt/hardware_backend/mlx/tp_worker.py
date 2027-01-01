@@ -110,10 +110,6 @@ class MlxTpModelWorker(TpModelWorker):
             gpu_id=self.gpu_id,
             nccl_port=self.nccl_port,
             server_args=self.server_args,
-            is_draft_worker=self.is_draft_worker,
-            req_to_token_pool=self.req_to_token_pool,
-            token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-            memory_pool_config=self.memory_pool_config,
             mlx_pool_size=self._mlx_runner.pool_size,
         )
 
@@ -121,6 +117,10 @@ class MlxTpModelWorker(TpModelWorker):
         # rid -> req.retraction_count when its MLX state was created.
         self._req_retraction_count: dict[str, int] = {}
         self._mlx_pool_initialized = False
+
+    def alloc_memory_pool(self, *args, **kwargs):
+        """MLX pre-allocates its stub pools during __init__; only assert capacity."""
+        self.assert_memory_pool_capacity()
 
     def get_pad_input_ids_func(self):
         """Override since the stub ModelRunner has no real model."""

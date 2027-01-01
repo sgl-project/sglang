@@ -63,6 +63,7 @@ class TestPDSplitKVPool(CustomTestCase):
                 qk_rope_head_dim=64,
             )
             configurator.kv_cache_dtype = torch.bfloat16
+            configurator.kv_cache_dtype_str = "bf16"
             configurator.device = "cpu"
             configurator.server_args = SimpleNamespace(indexer_kv_cache_dtype=None)
             configurator.spec_algorithm = SimpleNamespace(is_dspark=lambda: False)
@@ -73,15 +74,15 @@ class TestPDSplitKVPool(CustomTestCase):
                     return_value=(None, 1),
                 ),
                 patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator.get_parallel",
+                    "sglang.srt.mem_cache.kv_cache_configurator.configurator.get_parallel",
                     return_value=SimpleNamespace(attn_dcp_size=1),
                 ),
                 patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator.get_schedule",
+                    "sglang.srt.mem_cache.kv_cache_configurator.configurator.get_schedule",
                     return_value=SimpleNamespace(page_size=64),
                 ),
                 patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator.get_exec",
+                    "sglang.srt.mem_cache.kv_cache_configurator.configurator.get_exec",
                     return_value=SimpleNamespace(
                         features=SimpleNamespace(enable_memory_saver=False)
                     ),
@@ -95,7 +96,7 @@ class TestPDSplitKVPool(CustomTestCase):
                     return_value=False,
                 ),
                 patch(
-                    "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                    "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers.should_elide_dsa_index_k",
                     return_value=eligible,
                 ),
             ):

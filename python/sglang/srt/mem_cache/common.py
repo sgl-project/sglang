@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_memory, get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -65,8 +65,11 @@ class RetractionBackup(NamedTuple):
     draft_cpu_tensors: tuple[Any, ...] = ()
 
 
-def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
-    return (kv_indices[::page_size] // page_size).cpu().numpy()
+def kv_to_page_indices(
+    kv_indices: torch.Tensor, page_size: int, *, on_device: bool = False
+) -> np.ndarray | torch.Tensor:
+    pages = kv_indices[::page_size] // page_size
+    return pages if on_device else pages.cpu().numpy()
 
 
 def suffix_page_indices(
@@ -75,14 +78,18 @@ def suffix_page_indices(
     prefix_len: int,
     seq_len: int,
     page_size: int,
-) -> np.ndarray:
+    *,
+    on_device: bool = False,
+) -> np.ndarray | torch.Tensor:
     """Pages of a request's tokens [prefix_len, seq_len).
 
     PD prefill and decode both call this with the same page-aligned prefix
     (decode_prefix_len), so their lists pair up page by page even though their
     rows point at different physical pages.
     """
-    return kv_to_page_indices(req_to_token[req_pool_idx, prefix_len:seq_len], page_size)
+    return kv_to_page_indices(
+        req_to_token[req_pool_idx, prefix_len:seq_len], page_size, on_device=on_device
+    )
 
 
 def kv_to_page_num(num_kv_indices: int, page_size: int):
@@ -206,11 +213,10 @@ def prefill_load_tokens(
     staged. Ranking counts a storage hit only once it is staged; the load counts
     it from confirmation, and a revoked or failed prefetch drops its span, so
     the next reading charges the full work."""
-    uncached = max(0, seqlen - matched)
+    cached = matched
     if storage_span is not None:
-        start, end = storage_span
-        uncached -= max(0, min(end, seqlen) - max(start, matched))
-    return uncached
+        cached = max(cached, storage_span[1])
+    return max(0, seqlen - cached)
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
@@ -377,6 +383,35 @@ def retraction_needs_rebootstrap(
     return isinstance(pool, DeepSeekV4TokenToKVPool) or (
         isinstance(pool, NPUMLATokenToKVPool) and pool.pd_host_pool is not None
     )
+
+
+def decode_retraction_max_tokens(req_to_token_pool, kv_cache) -> int:
+    return ceil_align(
+        min(req_to_token_pool.row_width - 1, kv_cache.size), kv_cache.page_size
+    )
+
+
+def register_cpu_retraction_draft_pools(
+    *, allocator, draft_runners, exclude_pools: tuple[object, ...] = ()
+) -> None:
+    disagg = get_disagg()
+    # Only PD decode with cpu_tensor backup copies KV to CPU; a rebootstrap
+    # pool recomputes it instead.
+    if not (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_retraction_backup == "cpu_tensor"
+        and not get_memory().enable_unified_memory
+        and not retraction_needs_rebootstrap(allocator)
+    ):
+        return
+    excluded = {id(pool) for pool in exclude_pools}
+    draft_pools = tuple(
+        runner.token_to_kv_pool
+        for runner in draft_runners
+        if runner.owns_kv_pool and id(runner.token_to_kv_pool) not in excluded
+    )
+    if draft_pools:
+        allocator.register_cpu_retraction_draft_pools(draft_pools)
 
 
 def decode_retraction_strategy(

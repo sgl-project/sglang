@@ -211,7 +211,7 @@ class WeightTransport(ABC):
         resident before load_model (e.g. mapped from a co-resident daemon).
 
         Return an exact byte count (such as VMM allocation bytes), or None to
-        let SnapshotLoader estimate it from the manifest's mapped storages.
+        let WeightSnapshotLoader estimate it from the manifest's mapped storages.
         Ignored when ``zero_copy`` is False.
         """
         return None
