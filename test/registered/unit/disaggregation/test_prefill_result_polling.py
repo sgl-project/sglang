@@ -1000,6 +1000,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.disaggregation_mode = DisaggregationMode.PREFILL
         self.transfer_backend = TransferBackend.MOONCAKE
         self.enable_staging = False
+        self.enable_lmcache = False
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
         # The wait event each send saw on its sender when it was issued.
         self.send_wait_events = []
@@ -1024,6 +1025,35 @@ class _Request(SimpleNamespace):
 
 
 class TestCachedPrefixEarlySend(CustomTestCase):
+    def test_prefix_send_waits_for_overlap_or_lmcache_on_scheduler_device(self):
+        for overlap, lmcache in itertools.product((False, True), repeat=2):
+            scheduler = _EarlySendScheduler()
+            scheduler.enable_lmcache = lmcache
+            scheduler.device_module = Mock()
+            scheduler.forward_stream = object()
+            req = _Request(
+                prefix_len=128,
+                host_hit_length=0,
+                start_send_idx=0,
+                pending_bootstrap=False,
+                pp_linker_verdict_pending=False,
+                disagg_kv_sender=SimpleNamespace(),
+            )
+            with (
+                self.subTest(overlap=overlap, lmcache=lmcache),
+                published_topology(disable_overlap_schedule=not overlap),
+                envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+            ):
+                scheduler.maybe_send_cached_prefix(req)
+                scheduler.send_kv.assert_called_once_with(req, end_idx=128)
+                (event,) = scheduler.send_wait_events
+                if overlap or lmcache:
+                    self.assertIs(event, scheduler.device_module.Event.return_value)
+                    event.record.assert_called_once_with(scheduler.forward_stream)
+                else:
+                    self.assertIsNone(event)
+                    scheduler.device_module.Event.assert_not_called()
+
     def test_batch_that_starts_a_hicache_load_back_does_not_early_send(self):
         """A request can match pages whose HiCache load-back was submitted in the same
         build; early-sending them would read KV the H2D has not written yet (#44070)."""

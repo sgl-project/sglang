@@ -1,3 +1,4 @@
+import atexit
 import importlib.util
 import sys
 from types import ModuleType, SimpleNamespace
@@ -8,11 +9,14 @@ import torch
 
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
+    CacheRequestOutcome,
     IncLockRefResult,
     InsertResult,
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
@@ -59,8 +63,29 @@ def cache_class():
     return module.LMCacheUnifiedRadixCache
 
 
+def _make_cache(cache_class):
+    cache = cache_class(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            page_size=1,
+            tree_slots=SLOTS[:1],
+            tree_core_backend="python",
+        ),
+        model_config=SimpleNamespace(model_path="model"),
+        tp_size=1,
+        tp_rank=0,
+        lmcache_config_file=None,
+        forward_stream=None,
+    )
+    # The fake connector has no service to shut down at process exit.
+    atexit.unregister(cache.shutdown)
+    return cache
+
+
 def _cache_and_request(cache_class, *, swa_enabled, swa_cursor=0):
-    cache = cache_class.__new__(cache_class)
+    cache = _make_cache(cache_class)
     cache.is_swa_enabled = swa_enabled
     cache._index_slots(SLOTS)
     cache.components = {FIRST_WINDOW: SimpleNamespace(window_sub_pool=FIRST)}
@@ -179,6 +204,60 @@ def test_mamba_publication_snapshots_component_cursors(cache_class, swa_enabled)
     assert req.lock.receipt.node_id == 42
     assert flow.prefix_published
     assert flow.mamba_value is None
+
+
+def test_prefill_session_finishes_only_after_the_last_store(cache_class):
+    cache = _make_cache(cache_class)
+    first = SimpleNamespace(request_id="prefill")
+    last = SimpleNamespace(request_id="prefill")
+    cache._pending_stores = [
+        SimpleNamespace(operation=first, node_id=10, lock_params="first"),
+        SimpleNamespace(operation=last, node_id=20, lock_params="last"),
+    ]
+    cache._pending_store_counts = {"prefill": 2}
+    cache.dec_lock_ref = mock.Mock()
+    cache.lmcache_connector.ready_prefix_count.side_effect = [0, 1, 0, 1]
+
+    # PD transfer can finish while external stores still read the same KV.
+    cache._request_session_finish("prefill")
+    cache.lmcache_connector.finish_request.assert_not_called()
+    cache.check_hicache_events()
+    cache.dec_lock_ref.assert_called_once_with(10, "first")
+    cache.lmcache_connector.finish_request.assert_not_called()
+    assert cache.has_pending_cache_operations()
+
+    cache.check_hicache_events()
+    cache.dec_lock_ref.assert_any_call(20, "last")
+    cache.lmcache_connector.finish_request.assert_called_once_with("prefill")
+    assert not cache.has_pending_cache_operations()
+    assert not cache._pending_store_counts
+
+
+def test_prefill_abort_defers_retrieve_cleanup_until_completion(cache_class):
+    cache = _make_cache(cache_class)
+    handle = CacheRequestHandle("prefill", 0)
+    flow = SimpleNamespace(
+        load=SimpleNamespace(),
+        load_completed=False,
+        mamba_value=None,
+        cancelled=False,
+        retire_requested=False,
+    )
+    cache._external_flows[handle.rid] = flow
+    cache.prefetch_loaded_tokens_by_reqid[handle] = 8
+    cache.prefetch_loaded_storage_start_by_reqid[handle] = 0
+    cache.lmcache_connector.ready_prefix_count.side_effect = [0, 0, 1, 0]
+    cache._finish_failed_load = mock.Mock()
+
+    cache.finish(handle, CacheRequestOutcome.ABORT)
+    assert flow.cancelled and flow.retire_requested
+    assert handle not in cache.prefetch_loaded_tokens_by_reqid
+    cache._finish_failed_load.assert_not_called()
+    cache.check_hicache_events()
+    cache._finish_failed_load.assert_not_called()
+    cache.check_hicache_events()
+    cache._finish_failed_load.assert_called_once_with(flow)
+    assert flow.load_completed
 
 
 if __name__ == "__main__":

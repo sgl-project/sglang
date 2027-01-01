@@ -2604,8 +2604,9 @@ class SchedulerDisaggregationPrefillMixin:
         # be writing these prefix pages on forward_stream: the transfer worker
         # waits on an event recorded behind it. (Under PP this runs inside
         # forward_stream_ctx, so the send's own index copy already follows
-        # every earlier forward.)
-        if get_schedule().launches_before_result:
+        # every earlier forward.) LMCache orders asynchronous retrieves on
+        # forward_stream even when overlap scheduling is disabled.
+        if get_schedule().launches_before_result or self.enable_lmcache:
             ev = self.device_module.Event()
             ev.record(self.forward_stream)
             req.disagg_kv_sender._next_send_wait_event = ev
