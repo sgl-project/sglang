@@ -14,12 +14,15 @@
 # limitations under the License.
 """BailingHybrid model configuration"""
 
+import copy
 import enum
 from typing import Union
 
+from msgspec import convert
 from transformers.configuration_utils import PretrainedConfig
-from transformers.utils import logging
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
+from sglang.srt.configs.ling import prepare_ling_rope_scaling
 from sglang.srt.configs.mamba_utils import (
     KimiLinearCacheParams,
     KimiLinearStateShape,
@@ -29,7 +32,17 @@ from sglang.srt.configs.mamba_utils import (
 from sglang.srt.configs.qwen3_vl import Qwen3VLMoeVisionConfig
 from sglang.srt.runtime_context import get_parallel
 
-logger = logging.get_logger(__name__)
+YARN_SCALING_KEYS = (
+    "factor",
+    "original_max_position_embeddings",
+    "beta_fast",
+    "beta_slow",
+    "mscale",
+    "mscale_all_dim",
+    "attn_factor",
+    "extrapolation_factor",
+    "truncate",
+)
 
 
 def is_bailing_multi_gate_enabled(config: PretrainedConfig) -> bool:
@@ -47,6 +60,7 @@ class HybridLayerType(enum.Enum):
 
 class BailingHybridConfig(PretrainedConfig):
     model_type = "bailing_hybrid"
+    ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
     keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(
@@ -168,6 +182,19 @@ class BailingHybridConfig(PretrainedConfig):
             **kwargs,
         )
 
+    def update(self, config_dict):
+        # Partial nested VL overrides must retain the checkpoint's RoPE defaults.
+        if getattr(self, "index_compress_ratio", 1) > 1 and "mrope_section" in (
+            self.rope_parameters or {}
+        ):
+            for key in ("rope_scaling", "rope_parameters"):
+                if isinstance(config_dict.get(key), dict):
+                    config_dict = {
+                        **config_dict,
+                        key: {**self.rope_parameters, **config_dict[key]},
+                    }
+        super().update(config_dict)
+
     @property
     def layers_block_type(self):
         if self.for_nextn_model:
@@ -236,19 +263,65 @@ class BailingHybridConfig(PretrainedConfig):
         return Mamba2CacheParams(shape=shape, layers=self.linear_layer_ids)
 
 
+def _resolve_vl_token_id(value, text_config, legacy_name: str, default: int) -> int:
+    if value is not None:
+        return value
+    legacy_value = getattr(text_config, legacy_name, None)
+    return default if legacy_value is None else legacy_value
+
+
+def _reconcile_vl_rope(text, wrapper, sections, *, require_explicit):
+    rope = text.rope_parameters
+    if not isinstance(rope, dict) or wrapper.get("language_model_only"):
+        raise ValueError("CSA VL requires a multimodal RoPE configuration")
+    if sections is None:
+        sections = rope.get("mrope_section")
+    kind = rope.get("rope_type", rope.get("type", "default"))
+    modes = {
+        source.get(key)
+        for source in (wrapper, vars(text))
+        for key in ("rope_type", "position_embedding_type")
+    } - {None}
+    if kind not in ("default", "yarn", "deepseek_yarn"):
+        modes.add(kind)
+    if "video_rope" in rope:
+        modes.add("video_rope" if convert(rope["video_rope"], bool) else "mrope")
+    if not modes and not require_explicit:
+        modes.add("video_rope")
+    if modes != {"video_rope"}:
+        raise ValueError("CSA VL requires VideoRoPE for MLA queries and keys")
+    axes = convert(sections, tuple[int, int, int])
+    valid_width = 2 * sum(axes) == text.qk_rope_head_dim
+    if min(axes) < 0 or not valid_width or axes[1] != axes[2]:
+        raise ValueError(f"Invalid VL mrope_section: {sections!r}")
+    if kind in ("yarn", "deepseek_yarn") and (
+        getattr(text, "full_attention_type", "mla") != "mla"
+        or not 0 < convert(rope.get("factor"), float) < float("inf")
+    ):
+        raise ValueError("YaRN requires MLA VideoRoPE with a scaling factor")
+    text.rope_parameters = prepare_ling_rope_scaling(
+        dict(rope, mrope_section=sections, video_rope=True)
+    )
+    return sections
+
+
 class BailingMoeV3VLConfig(PretrainedConfig):
     model_type = "bailing_moe_v3_vl"
+    attribute_map = {"llm_config": "text_config"}
+    ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
 
     def __init__(
         self,
         text_config=None,
         vision_config=None,
-        image_token_id=157157,
-        video_token_id=156909,
-        vision_start_token_id=157158,
+        image_token_id=None,
+        video_token_id=None,
+        vision_start_token_id=None,
         vision_end_token_id=157159,
         tie_word_embeddings=False,
         mrope_section=None,
+        video_start_token_id=None,
+        video_end_token_id=157161,
         **kwargs,
     ):
         if isinstance(vision_config, dict):
@@ -260,6 +333,9 @@ class BailingMoeV3VLConfig(PretrainedConfig):
         elif vision_config is None:
             vision_config = Qwen3VLMoeVisionConfig(deepstack_visual_indexes=[])
 
+        llm_config = kwargs.pop("llm_config", None)
+        if text_config is None:
+            text_config = llm_config
         if isinstance(text_config, dict):
             text_config = BailingHybridConfig(**text_config)
         elif text_config is None:
@@ -267,26 +343,92 @@ class BailingMoeV3VLConfig(PretrainedConfig):
 
         self.vision_config = vision_config
         self.text_config = text_config
-        self.image_token_id = image_token_id
-        self.video_token_id = video_token_id
-        self.vision_start_token_id = vision_start_token_id
+        # Resolve once so the processor and mRoPE read the same token ids.
+        self.image_token_id = _resolve_vl_token_id(
+            image_token_id, text_config, "image_patch_token", 157157
+        )
+        self.video_token_id = _resolve_vl_token_id(
+            video_token_id, text_config, "video_patch_token", 156909
+        )
+        self.vision_start_token_id = _resolve_vl_token_id(
+            vision_start_token_id, text_config, "image_start_token", 157158
+        )
+        self.video_start_token_id = _resolve_vl_token_id(
+            video_start_token_id, text_config, "video_start_token", 157160
+        )
         self.vision_end_token_id = vision_end_token_id
+        self.video_end_token_id = video_end_token_id
 
         if mrope_section is None:
-            mrope_section = text_config.rope_parameters.get(
-                "mrope_section", [8, 12, 12]
+            mrope_section = getattr(text_config, "mrope_section", None)
+        if getattr(text_config, "index_compress_ratio", 1) > 1:
+            mrope_section = _reconcile_vl_rope(
+                text_config, kwargs, mrope_section, require_explicit=False
             )
+        else:
+            rope = text_config.rope_parameters
+            if mrope_section is None:
+                mrope_section = rope.get("mrope_section", [8, 12, 12])
+            rope.setdefault("rope_type", "default")
+            rope.update(mrope_section=mrope_section, video_rope=True)
         self.mrope_section = mrope_section
-        text_config.rope_parameters.update(
-            rope_type="default",
-            mrope_section=mrope_section,
-            video_rope=True,
-        )
 
         if self.text_config.architectures is None:
             self.text_config.architectures = ["BailingMoeV3ForCausalLM"]
 
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+
+    def normalize_rope_after_override(self, overrides):
+        text = self.text_config
+        if not isinstance(text, PretrainedConfig):
+            raise ValueError("VL text_config must be a config object")
+        if getattr(text, "index_compress_ratio", 1) > 1:
+            nested = overrides.get("text_config", overrides.get("llm_config", {}))
+            rope = text.rope_parameters
+            if rope.get("rope_type") not in ("yarn", "deepseek_yarn") and any(
+                "rope_type" in (source.get(key) or {})
+                for source in (overrides, nested)
+                for key in ("rope_parameters", "rope_scaling")
+            ):
+                for key in YARN_SCALING_KEYS:
+                    rope.pop(key, None)
+            sections = overrides.get("mrope_section", nested.get("mrope_section"))
+            self.mrope_section = text.mrope_section = _reconcile_vl_rope(
+                text, overrides, sections, require_explicit=True
+            )
+
+    def get_nextn_config(self):
+        config = copy.deepcopy(self.text_config)
+        config.architectures = ["BailingMoeForCausalLMNextN"]
+        config.num_nextn_predict_layers = max(
+            1, int(getattr(config, "num_nextn_predict_layers", 0) or 0)
+        )
+        config.for_nextn_model = True
+        config.is_vl_nextn = True
+        quantization_config = getattr(self, "quantization_config", None)
+        if quantization_config is not None:
+            config.quantization_config = copy.deepcopy(quantization_config)
+            config.quantization_config.setdefault("modules_to_not_convert", []).append(
+                f"model.layers.{config.num_hidden_layers}.eh_proj"
+            )
+        return config
+
+    @property
+    def max_position_embeddings(self):
+        return self.text_config.max_position_embeddings
+
+    @max_position_embeddings.setter
+    def max_position_embeddings(self, value):
+        self.text_config.max_position_embeddings = value
+
+    @property
+    def rope_parameters(self):
+        return self.text_config.rope_parameters
+
+    @rope_parameters.setter
+    def rope_parameters(self, value):
+        if value is not None:
+            self.text_config.rope_parameters.update(value)
 
     @property
     def rope_scaling(self):
@@ -303,3 +445,31 @@ class BailingMoeV3VLConfig(PretrainedConfig):
             self.text_config.rope_parameters.update(value)
         else:
             PretrainedConfig.rope_scaling.fset(self, value)
+
+
+def _configure_bailing_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "BailingMoeForCausalLMNextN"
+    if isinstance(model_config.hf_config, BailingHybridConfig):
+        # The NextN draft builds one full-attention layer; set the layout
+        # before anything sizes it.
+        model_config.hf_config.for_nextn_model = True
+
+
+def _configure_bailing_vl_draft(model_config) -> None:
+    model_config.hf_config = model_config.hf_text_config = (
+        model_config.hf_config.get_nextn_config()
+    )
+
+
+for _arch in (
+    "BailingMoeForCausalLM",
+    "BailingMoeV2ForCausalLM",
+    "BailingMoeV2_5ForCausalLM",
+    "BailingMoeV3ForCausalLM",
+    "BailingMoeForCausalLMNextN",
+):
+    register_draft_model_config(_arch, _configure_bailing_draft)
+
+register_draft_model_config(
+    "BailingMoeV3VLForConditionalGeneration", _configure_bailing_vl_draft
+)

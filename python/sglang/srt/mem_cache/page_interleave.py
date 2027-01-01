@@ -176,7 +176,7 @@ def get_kv_shard_group_info(
     return group.rank_in_group, group.world_size
 
 
-def _page_shard_row_bytes(kvc: KVCacheConfigurator) -> int:
+def page_shard_row_bytes(kvc: KVCacheConfigurator) -> int:
     model_config = kvc.model_config
     kv_size = torch._utils._element_size(kvc.kv_cache_dtype)
     if kvc.use_mla_backend:
@@ -186,7 +186,7 @@ def _page_shard_row_bytes(kvc: KVCacheConfigurator) -> int:
         )
 
         if is_deepseek_dsa(model_config.hf_config):
-            from sglang.srt.mem_cache.kv_cache_configurator import (
+            from sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers import (
                 calculate_mla_kv_cache_dim,
             )
 
@@ -257,12 +257,13 @@ def compute_page_shard_scratch_bytes(
     spec = make_page_shard_spec(kvc)
     if spec is None:
         return 0
-    scratch_bytes = 2 * spec.scratch_rows * _page_shard_row_bytes(kvc)
+    scratch_bytes = 2 * spec.scratch_rows * kvc.page_shard_scratch_row_bytes()
     if include_mtp:
         if (
             kvc.is_draft_worker
             or kvc.spec_algorithm != SpeculativeAlgorithm.EAGLE
-            or (kvc.spec_aux_config.eagle_draft_num_layers or 0) <= 0
+            or len(kvc.draft_runners) != 1
+            or int(kvc.draft_runners[0].layer_info.num_effective_layers) <= 0
             or get_spec().enable_multi_layer_eagle
         ):
             raise ValueError(

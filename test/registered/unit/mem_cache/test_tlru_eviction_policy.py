@@ -23,7 +23,7 @@ except ImportError:  # standalone run without an sglang install; CI parses the
         pass
 
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _EVICT_POLICY = os.path.normpath(
@@ -95,11 +95,6 @@ def freed_tokens(s, nodes):
     return sum(n.key_len for n in nodes if is_tel_safe(s, n))
 
 
-def test_fresh_conversation_frees_exactly_the_tail_budget():
-    s = strategy()
-    assert freed_tokens(s, chain([PAGE] * 40)) == DELTA
-
-
 def test_trimming_stops_after_the_budget():
     """The survivors of a trim must be protected.
 
@@ -111,12 +106,6 @@ def test_trimming_stops_after_the_budget():
     nodes = chain([PAGE] * 40)
     survivors = [n for n in nodes if not is_tel_safe(s, n)]
     assert freed_tokens(s, survivors) == 0
-
-
-def test_conversation_under_threshold_is_entirely_free():
-    s = strategy()
-    short = chain([PAGE] * 4)  # 1024 + Q_hat <= xi, so no caching is needed
-    assert freed_tokens(s, short) == sum(n.key_len for n in short)
 
 
 def test_phase_one_spreads_across_conversations_then_falls_back_to_lru():

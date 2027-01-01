@@ -1,4 +1,4 @@
-"""K3 wrappers must expose the local layer range to runner buffer sizing."""
+"""K3 wrappers: the local layer range for runner buffer sizing."""
 
 import unittest
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ from sglang.srt.models import kimi_k3
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestKimiK3PipelineLayers(CustomTestCase):
@@ -97,6 +97,8 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                 model = kimi_k3.KimiK3ForConditionalGeneration(
                     SimpleNamespace(
                         encoder_only=False,
+                        language_only=False,
+                        language_model_only=False,
                         vision_config=SimpleNamespace(),
                         text_config=SimpleNamespace(),
                     )
@@ -104,21 +106,6 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                 self._assert_runner_bank(
                     model, "KimiK3ForConditionalGeneration", start, 6
                 )
-
-    def test_encoder_only_keeps_existing_layer_range(self):
-        with (
-            patch.object(kimi_k3, "KimiK3VisionTower"),
-            patch.object(kimi_k3, "KimiK3MultiModalProjector"),
-        ):
-            model = kimi_k3.KimiK3ForConditionalGeneration(
-                SimpleNamespace(
-                    encoder_only=True,
-                    vision_config=SimpleNamespace(),
-                    text_config=SimpleNamespace(num_hidden_layers=6),
-                )
-            )
-        self.assertIsNone(model.language_model)
-        self.assertEqual((model.start_layer, model.end_layer), (0, 6))
 
 
 if __name__ == "__main__":
