@@ -38,7 +38,7 @@ from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
     DSV4PoolConfigurator,
 )
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -254,8 +254,7 @@ class Ernie5_5PoolConfigurator(DSV4PoolConfigurator):
         self._num_mla_layers = sum(i in stage for i in kvc.model_config.mla_layer_ids)
         # The MTP draft is one MLA layer, priced here instead of by inflation.
         self._draft_kv_priced_exactly = (
-            get_spec().speculative_algorithm is not None
-            and not kvc.spec_algorithm.is_dspark()
+            bool(kvc.draft_runners) and not kvc.spec_algorithm.is_dspark()
         )
         super().__init__(kvc)
 

@@ -88,7 +88,7 @@ env:
   SKIP_PR_TEST_HEALTH_CHECK: ${{ inputs.skip_pr_test_health_check }}
 
 concurrency:
-  group: ascend-nightly-e2e-singlenode-${{ github.workflow_ref }}-${{ inputs.ref || github.ref }}-${{ inputs.test_suite }}
+  group: ascend-nightly-e2e-singlenode-${{ github.workflow_ref }}-${{ inputs.ref || github.ref }}-${{ inputs.test_suite }}-${{ inputs.image }}
   cancel-in-progress: true
 
 jobs:

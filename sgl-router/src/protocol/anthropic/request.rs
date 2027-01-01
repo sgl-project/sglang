@@ -233,9 +233,9 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
     let budget = field("budget_tokens");
     let display = field("display");
     if let Some(d) = display {
-        if !matches!(d.as_str(), Some("summarized" | "omitted")) {
+        if !matches!(d.as_str(), Some("summarized" | "omitted" | "updates")) {
             return Err(format!(
-                "thinking.display: expected summarized or omitted, got {d}"
+                "thinking.display: expected summarized, omitted or updates, got {d}"
             ));
         }
     }
@@ -1185,6 +1185,14 @@ mod tests {
         };
         assert_eq!(
             with(json!({"type": "adaptive", "display": "omitted"})),
+            Ok(json!(true))
+        );
+        assert_eq!(
+            with(json!({"type": "adaptive", "display": "updates"})),
+            Ok(json!(true))
+        );
+        assert_eq!(
+            with(json!({"type": "enabled", "budget_tokens": 2048, "display": "updates"})),
             Ok(json!(true))
         );
         assert_eq!(with(json!({"type": "enabled"})), Ok(json!(true)));

@@ -262,7 +262,8 @@ def compute_page_shard_scratch_bytes(
         if (
             kvc.is_draft_worker
             or kvc.spec_algorithm != SpeculativeAlgorithm.EAGLE
-            or (kvc.spec_aux_config.eagle_draft_num_layers or 0) <= 0
+            or len(kvc.draft_runners) != 1
+            or int(kvc.draft_runners[0].layer_info.num_effective_layers) <= 0
             or get_spec().enable_multi_layer_eagle
         ):
             raise ValueError(

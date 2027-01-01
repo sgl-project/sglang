@@ -14,6 +14,7 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 )
 from sglang.srt.speculative import eagle_draft_extend_cuda_graph_runner as mod
 from sglang.srt.speculative import eagle_megakernel
+from sglang.srt.speculative.eagle_draft_extend import DraftExtendHost
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
@@ -42,12 +43,14 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                 get_logits_buffer=lambda vocab, rows: torch.zeros(rows, vocab)
             ),
         )
-        worker = SimpleNamespace(
+        worker = DraftExtendHost(
             draft_runner=model_runner,
             draft_runtime=eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME,
             draft_extend_attn_backend=attn_backend,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
+            hot_token_id=None,
             seed_dsa_topk_from_draft_extend=False,
+            dsa_seed_topk_width=None,
             vocab_shard_draft=vocab_shard_draft,
             topk=1,
         )
