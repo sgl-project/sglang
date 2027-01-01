@@ -1,11 +1,14 @@
 import unittest
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from sglang.srt.entrypoints.http_server import app
 from sglang.srt.utils.auth import AUTH_LEVELS, _iter_leaf_routes, undeclared_routes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # Declared routes neither imported app has: the dumper's (registered under
 # DUMPER_SERVER_PORT=reuse), the metrics mount (added at launch) and the Rust
@@ -32,6 +35,7 @@ SERVED_BY_DIFFUSION = {
     "/v1/actions/generations",
     "/v1/actions/metadata",
     "/v1/actions/realtime",
+    "/v1/actions/sessions/{session_id:path}",
     "/v1/images/edits",
     "/v1/images/generations",
     "/v1/images/{image_id}/content",
@@ -75,6 +79,23 @@ class TestAuthLevels(CustomTestCase):
 
     def test_api_key_middleware_is_outermost_on_the_module_level_app(self):
         self.assertEqual(app.user_middleware[0].cls.__name__, "_ApiKeyASGIMiddleware")
+
+
+class TestUnhandledError(CustomTestCase):
+    def test_unhandled_error_announces_the_close(self):
+        """uvicorn closes the socket after an unhandled exception. When the 500 did
+        not say so, a pooling proxy reused the socket and another client's request
+        failed."""
+        served = FastAPI(exception_handlers=app.exception_handlers)
+
+        @served.get("/unhandled")
+        async def unhandled():
+            raise AttributeError("unhandled")
+
+        client = TestClient(served, raise_server_exceptions=False)
+        response = client.get("/unhandled")
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.headers.get("connection"), "close")
 
 
 if __name__ == "__main__":

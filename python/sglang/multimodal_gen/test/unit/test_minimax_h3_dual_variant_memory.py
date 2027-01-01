@@ -11,7 +11,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
     PikaH3FlexPipelineConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
@@ -29,7 +29,7 @@ DUAL = "fl2va+ref2va"
 
 @pytest.fixture
 def make_server(monkeypatch, tmp_path):
-    def make(memory_gib, *, config=None, model_variant=DUAL, **kwargs):
+    def make(memory_gib, *, config=None, model_variant=DUAL, num_gpus=2, **kwargs):
         platform = SimulatedCUDA(memory_gib)
         for module in (args_module, auto_tune_module, h3_config):
             monkeypatch.setattr(module, "current_platform", platform)
@@ -37,7 +37,7 @@ def make_server(monkeypatch, tmp_path):
             model_path=str(tmp_path / "not-a-model-no-weights"),
             pipeline_config=MiniMaxH3PipelineConfig() if config is None else config,
             model_variant=model_variant,
-            num_gpus=2,
+            num_gpus=num_gpus,
             log_level="error",
             output_path=str(tmp_path / "outputs"),
             input_save_path=str(tmp_path / "inputs"),
@@ -122,3 +122,46 @@ def test_other_modes_and_single_partition_releases_are_not_planned(make_server):
     assert RESIDENT not in placement(make_server(80, performance_mode="memory"))
     with pytest.raises(ValueError, match="FastH3 ships one"):
         make_server(80, config=FastH3PipelineConfig())
+
+
+def test_speed_mode_counts_extra_dit_and_routes_overflow_through_dual_policy(
+    make_server, monkeypatch
+):
+    """fl2va+ref2va checkpoint sizing only sees FL2VA; speed admission must still
+    count transformer_2 so AdaLN savings never bypass maybe_plan_extra_dit_residency."""
+    gib = 1024**3
+    fl2va_only_sizes = {
+        "transformer": (int(61.73 * gib) // 2, int(61.73 * gib)),
+        "text_encoder": (int(48.0 * gib) // 2, int(48.0 * gib)),
+        "video_vae": (int(9.8 * gib) // 4, int(9.8 * gib)),
+    }
+    monkeypatch.setattr(
+        auto_tune_module,
+        "checkpoint_component_sizes",
+        lambda *_a, **_kw: fl2va_only_sizes,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology",
+        lambda *_a, **_kw: True,
+    )
+    # 4x80 GiB H100 Ulysses4: FL2VA alone fits under AdaLN discount (~69.6 GiB),
+    # but adding transformer_2 needs ~101.5 GiB -> must fall back to auto extra-DiT policy.
+    monkeypatch.setattr(auto_tune_module, "_device_capacity_gb", lambda *_a: 80.0)
+    with pytest.raises(ValueError, match="cannot keep even one of them"):
+        make_server(
+            78.5,
+            performance_mode="speed",
+            num_gpus=4,
+            ulysses_degree=4,
+        )
+
+    # 1x140 GiB H200: both DiTs still exceed 140 GiB, so speed delegates to auto's
+    # whole-DiT component-offload policy.
+    monkeypatch.setattr(auto_tune_module, "_device_capacity_gb", lambda *_a: 140.0)
+    h200 = make_server(140.0, performance_mode="speed", num_gpus=1)
+    assert placement(h200) == [COMPONENT_OFFLOAD, COMPONENT_OFFLOAD]
+
+    # 1x288 GiB B300: both DiTs genuinely fit with headroom -> stay resident.
+    monkeypatch.setattr(auto_tune_module, "_device_capacity_gb", lambda *_a: 288.0)
+    b300 = make_server(285.0, performance_mode="speed", num_gpus=1)
+    assert placement(b300) == [RESIDENT, RESIDENT]

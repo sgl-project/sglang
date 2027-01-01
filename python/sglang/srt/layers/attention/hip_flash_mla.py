@@ -5,7 +5,7 @@ import torch
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _HIP_BACKENDS = ("tilelang", "triton", "aiter_sparse")
 
@@ -49,6 +49,12 @@ def _uniform_indptr(num_tokens: int, width: int, device: str) -> torch.Tensor:
     return indptr
 
 
+def hip_kv_layout_interleaved() -> bool:
+    """Whether the HIP DeepSeek-V4 caches use the token-interleaved V4.1 layouts
+    (SGLANG_DSV4_KV_LAYOUT=v41_new), which only the opus attention reads."""
+    return is_hip() and envs.SGLANG_DSV4_KV_LAYOUT.get().lower() == "v41_new"
+
+
 def aiter_sparse_decode_fwd(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -60,11 +66,39 @@ def aiter_sparse_decode_fwd(
     inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     topk_length: Optional[torch.Tensor] = None,
     extra_topk_length: Optional[torch.Tensor] = None,
+    csr_cache: Optional[dict] = None,
+    q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     **_,
 ):
     """aiter's gfx950 gluon sparse decode kernel (pa_decode_sparse) behind the
     flash_mla_with_kvcache shapes. Only -1 entries are skipped, so callers fold
-    topk_length into the index lists; inv_rope folds the model's inverse RoPE into the output."""
+    topk_length into the index lists; inv_rope folds the model's inverse RoPE into the output.
+    q_rope_freqs (interleaved layouts only): q is unroped and gets its RoPE in the q quant."""
+    if hip_kv_layout_interleaved():
+        from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
+            opus_v41_sparse_attention,
+        )
+
+        b, s, h, d = q.shape
+        out = opus_v41_sparse_attention(
+            q.reshape(b * s, h, d),
+            k_cache,
+            indices,
+            topk_length,
+            attn_sink,
+            softmax_scale,
+            extra_k_cache=extra_k_cache,
+            extra_indices=extra_indices_in_kvcache,
+            extra_topk_length=(
+                extra_topk_length if extra_k_cache is not None else None
+            ),
+            csr_cache=csr_cache,
+            q_rope_freqs=q_rope_freqs,
+        )
+        if inv_rope is not None:
+            _apply_inverse_rope(out, inv_rope)
+        return out.view(b, s, h, d), None
+    assert q_rope_freqs is None, "only the interleaved route ropes q in its quant"
     if k_cache.shape[-1] in (
         KVLayout.V41.bytes_per_token,
         KVLayout.V41_FP4.bytes_per_token,
@@ -169,11 +203,14 @@ def _apply_inverse_rope(
 
 def resolve_hip_flashmla_backend(backend: Optional[str] = None) -> str:
     """The HIP decode attention kernel name; "auto" (the default) is aiter's
-    gluon sparse kernel on gfx950 and the tilelang partial + combine elsewhere."""
+    gluon sparse kernel on gfx950, the Triton kernel on gfx1250 (TileLang cannot
+    build a gemm for it) and the tilelang partial + combine elsewhere."""
     if backend is None:
         backend = envs.SGLANG_HACK_FLASHMLA_BACKEND.get()
     if backend == "auto":
-        return "aiter_sparse" if is_gfx95_supported() else "tilelang"
+        if is_gfx95_supported():
+            return "aiter_sparse"
+        return "triton" if is_gfx1250_supported() else "tilelang"
     if backend == "aiter_sparse" and not is_gfx95_supported():
         raise ValueError(
             "SGLANG_HACK_FLASHMLA_BACKEND=aiter_sparse needs gfx950 (aiter's gluon sparse "

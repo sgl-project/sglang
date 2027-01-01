@@ -24,7 +24,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
 from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 KV_LORA_RANK = 4
 ROPE_DIM = 2
@@ -72,7 +72,6 @@ def _runner(dcp_active):
     runner.max_seq_len = None
     runner.backend = SimpleNamespace()
     runner.prefill_backend_name = Backend.BREAKABLE
-    runner.has_mha_companion_layers = False
     runner._is_full_backend = False
     runner._capture_chunked_prefix = False
     runner.use_captured_attn_metadata = False

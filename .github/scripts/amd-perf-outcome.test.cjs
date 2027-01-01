@@ -53,5 +53,5 @@ test('every tolerated nightly performance step reports its pre-tolerance outcome
       checked++;
     }
   }
-  assert.equal(checked, 12);
+  assert.equal(checked, 11);
 });

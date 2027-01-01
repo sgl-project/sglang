@@ -18,6 +18,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -405,9 +406,11 @@ class ParallelLMHeadWithLoRA(BaseLayerWithLoRA):
 
     def forward(self, hidden_states: torch.Tensor):
         def base_fn():
-            return F.linear(
-                hidden_states, self.weight, bias=getattr(self.base_layer, "bias", None)
-            )
+            bias = getattr(self.base_layer, "bias", None)
+            quant_method = getattr(self.base_layer, "quant_method", None)
+            if should_apply_lm_head_quant_method(self.base_layer, quant_method):
+                return quant_method.apply(self.base_layer, hidden_states, bias)
+            return F.linear(hidden_states, self.weight, bias=bias)
 
         if self.lora_active:
             return self.lora_backend.forward_with_base(
@@ -1006,6 +1009,34 @@ class ReplicatedLinearWithLoRA(BaseLayerWithLoRA):
         return B
 
 
+class CompressorLinearWithLoRA(BaseLayerWithLoRA):
+    """Replicated DSV4.1 projections return a tensor, with no bias tuple."""
+
+    def set_lora_info(self, A_buffer, B_buffer):
+        self.lora_a, self.lora_b = A_buffer, B_buffer
+        self.set_lora = True
+
+    def forward(self, x):
+        if not self.lora_active:
+            return self.base_layer(x)
+        return self.lora_backend.forward_with_base(
+            self,
+            x,
+            lambda: self.base_layer(x),
+            self.lora_a,
+            self.lora_b,
+            None,
+            self.base_layer.output_offsets,
+            delta_dtype=torch.float32 if self.base_layer.fp32 else None,
+        )
+
+    def slice_lora_a_weights(self, A):
+        return A
+
+    def slice_lora_b_weights(self, B):
+        return B
+
+
 class FusedMoEWithLoRA(BaseLayerWithLoRA):
     """
     Wrapper around FusedMoE that integrates LoRA into the MoE computation.
@@ -1106,9 +1137,20 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 is_shared_outer=experts_shared_outer_loras,
                 physical_rank=max_lora_rank,
             )
+            derived = self._moe_lora_runner.derived_base_weights
+            if derived is not None:
+                self._derived_weight_cache_error = (
+                    "Online weight updates are not supported while the MoE LoRA "
+                    f"runner holds {derived} derived from the base weights; "
+                    "restart to change the base weights."
+                )
             # Keep dispatch, combine, and distributed reduction in the base layer.
             self._base_run_moe_core = base_layer.run_moe_core
-            base_layer.run_moe_core = self._run_moe_core_with_lora
+            base_layer.run_moe_core = (
+                self._run_moe_core_base_only
+                if max_lora_rank is None
+                else self._run_moe_core_with_lora
+            )
             return
 
         if runner_backend.is_experimental_sgl_trtllm():
@@ -1140,6 +1182,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             from sglang.srt.layers.quantization.modelopt_quant import (
                 ModelOptNvFp4FusedMoEMethod,
             )
+            from sglang.srt.lora.lora_moe_runner_marlin import (
+                check_lora_fits_marlin_width,
+            )
 
             assert isinstance(
                 base_layer.quant_method,
@@ -1149,6 +1194,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 f"get_marlin_quant_info, got {type(base_layer.quant_method).__name__}"
             )
             self._quant_info = base_layer.quant_method.get_marlin_quant_info(base_layer)
+            check_lora_fits_marlin_width(
+                self._quant_info,
+                intermediate_size=self.intermediate_size_per_partition,
+                is_gated=base_layer.moe_runner_config.is_gated,
+            )
         elif runner_backend.is_triton():
             assert base_layer.quant_method is not None, "Quant method must be set"
             self._quant_info = base_layer.quant_method.get_triton_quant_info(base_layer)
@@ -1157,6 +1207,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             self._quant_info = base_layer.quant_method.get_moe_quant_info(
                 base_layer, runner_backend
             )
+
+    def reserve_lora_stage_slab(self, **kwargs) -> None:
+        """MoeLoraRunner.reserve_stage_slab; other runners keep no stage slab."""
+        if self._lora_runner_backend.is_lora():
+            self._moe_lora_runner.reserve_stage_slab(**kwargs)
 
     def set_lora_info(
         self,
@@ -1243,9 +1298,21 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         # run lora moe_runner
         return self._forward_with_lora(hidden_states, topk_output, lora_info, **kwargs)
 
+    def _run_moe_core_base_only(self, dispatch_output):
+        batch_info = self.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL)
+        return self._moe_lora_runner.run_base_only(
+            dispatch_output,
+            is_prefill=batch_info is not None and batch_info.is_prefill,
+            use_cuda_graph=batch_info is not None and batch_info.use_graph_workspace,
+        )
+
     def _run_moe_core_with_lora(self, dispatch_output):
         batch_info = self.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL)
         if batch_info is None:
+            if dispatch_output.hidden_states.shape[0] == 0:
+                return self._moe_lora_runner.run_base_only(
+                    dispatch_output, is_prefill=False, use_cuda_graph=False
+                )
             return self._base_run_moe_core(dispatch_output=dispatch_output)
         from sglang.srt.lora.moe.runner import MoeLoraBatch
 
@@ -1257,7 +1324,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 down_lora_a=self.down_lora_a_weights,
                 down_lora_b=self.down_lora_b_weights,
                 token_lora_mapping=batch_info.token_slots[: batch_info.num_tokens],
-                use_cuda_graph=batch_info.use_cuda_graph,
+                use_cuda_graph=batch_info.use_graph_workspace,
                 is_prefill=batch_info.is_prefill,
             ),
         )
@@ -1341,15 +1408,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         if target_module != "down_proj_moe":
             return A
         if isinstance(A, dict):
-            return {
-                eid: self._slice_moe_a(w, tp_rank, target_module)
-                for eid, w in A.items()
-            }
-        return self._slice_moe_a(A, tp_rank, target_module)
+            return {eid: self._slice_moe_a(w, tp_rank) for eid, w in A.items()}
+        return self._slice_moe_a(A, tp_rank)
 
-    def _slice_moe_a(
-        self, A: torch.Tensor, tp_rank: int, target_module: str
-    ) -> torch.Tensor:
+    def _slice_moe_a(self, A: torch.Tensor, tp_rank: int) -> torch.Tensor:
         shard_size = self.intermediate_size_per_partition
         start = tp_rank * shard_size
         end = start + shard_size
@@ -1434,6 +1496,8 @@ def get_lora_layer(
             experts_shared_outer_loras=experts_shared_outer_loras,
             max_lora_rank=max_lora_rank,
         )
+    if getattr(layer, "is_dsv41_compressor_linear", False):
+        return CompressorLinearWithLoRA(layer, lora_backend)
     # Inkling QKVR needs custom LoRA-B slicing despite being a merged linear.
     if getattr(layer, "is_inkling_qkvr", False):
         return InklingQKVRLinearWithLoRA(layer, lora_backend)
