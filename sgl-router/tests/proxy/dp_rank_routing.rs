@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::json;
-use sgl_router::config::{Config, DpRankPolicy, PolicyKind, StickyConfig, StickyFallbackKind};
+use sgl_router::config::{
+    AffinityConfig, Config, DpRankPolicy, PolicyKind, StickyConfig, StickyFallbackKind,
+};
 use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use sgl_router::policies::factory::build_registry;
 use sgl_router::policies_reorg::factory::build_resolver;
@@ -75,11 +77,24 @@ fn context(
     tree: Arc<HashTree>,
     load: Arc<EngineReportedLoadTable>,
 ) -> AppContext {
+    let urls: Vec<_> = workers
+        .iter()
+        .map(|&(worker, mode, dp_ranks)| (worker.url.as_str(), mode, dp_ranks))
+        .collect();
+    context_for_urls(cfg, &urls, tree, load)
+}
+
+fn context_for_urls(
+    cfg: Config,
+    workers: &[(&str, WorkerMode, u32)],
+    tree: Arc<HashTree>,
+    load: Arc<EngineReportedLoadTable>,
+) -> AppContext {
     let registry = Arc::new(WorkerRegistry::default());
-    for &(worker, mode, dp_ranks) in workers {
+    for &(url, mode, dp_ranks) in workers {
         let spec = WorkerSpec {
-            id: WorkerId(worker.url.clone()),
-            url: worker.url.clone(),
+            id: WorkerId(url.to_owned()),
+            url: url.to_owned(),
             mode,
             model_ids: vec![ModelId(MODEL.into())],
             bootstrap_port: (mode == WorkerMode::Prefill).then_some(8998),
@@ -89,10 +104,13 @@ fn context(
         let profile = EngineProfile {
             protocol: WireProtocol::default(),
             dp_ranks,
-            openai: None,
+            openai: crate::common::chat_worker_profile().openai,
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_url_policy: None,
+            modality_support: Default::default(),
+            server_info_missing: false,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }
@@ -301,6 +319,12 @@ async fn a_failed_decode_frees_its_slot() {
     );
 }
 
+fn assert_two_rounds(ranks: &[String]) {
+    let start = ranks[0].parse::<usize>().unwrap();
+    let expected: Vec<_> = (0..8).map(|i| ((start + i) % 4).to_string()).collect();
+    assert_eq!(ranks, expected);
+}
+
 #[tokio::test]
 async fn round_robin_gives_decode_ranks_turns() {
     let (prefill, decode) = (
@@ -318,7 +342,7 @@ async fn round_robin_gives_decode_ranks_turns() {
     for _ in 0..8 {
         ranks.push(send(&app, &decode, &[(KEY, "conv-pd")]).await.unwrap());
     }
-    assert_eq!(ranks, ["0", "1", "2", "3", "0", "1", "2", "3"]);
+    assert_two_rounds(&ranks);
 }
 
 /// `--decode-dp-rank-policy` ranks decode on its own: the prefill rank still
@@ -345,6 +369,7 @@ async fn decode_dp_rank_policy_is_separate_from_the_prefill_policy() {
             num_tokens,
             max_total_num_tokens: 1_000,
             native_cache: None,
+            telemetry: None,
         };
         load.set(&decode.url, rank, stat, Instant::now());
     }
@@ -367,7 +392,7 @@ async fn decode_dp_rank_policy_is_separate_from_the_prefill_policy() {
         };
         prefill_ranks.push(prefill_rank);
     }
-    assert_eq!(prefill_ranks, ["0", "1", "2", "3", "0", "1", "2", "3"]);
+    assert_two_rounds(&prefill_ranks);
     // Decode never lands on the heaviest rank; round robin would have.
     assert!(!decode_ranks.contains(&"2".to_string()), "{decode_ranks:?}");
 }
@@ -393,6 +418,7 @@ async fn least_tokens_sends_decode_to_the_rank_expected_to_hold_the_fewest_kv_to
             num_tokens,
             max_total_num_tokens: 1_000,
             native_cache: None,
+            telemetry: None,
         };
         load.set(&decode.url, rank, stat, Instant::now());
     };
@@ -439,6 +465,7 @@ async fn least_tokens_charges_in_flight_requests_to_their_rank() {
             num_tokens,
             max_total_num_tokens: 1_000,
             native_cache: None,
+            telemetry: None,
         };
         load.set(&decode.url, rank, stat, Instant::now());
     }
@@ -591,5 +618,110 @@ async fn embedding_like_endpoints_leave_the_rank_to_the_engine() {
         assert!(response.status().is_success());
         assert_eq!(worker.captured.lock().unwrap().headers.get(RANK), None);
         assert!(worker.captured_json().await.get("routed_dp_rank").is_none());
+    }
+}
+
+/// Under `--policy cache_aware --dp-aware` (both reorg and legacy), `x-session-id`
+/// must not hash-pin DP ranks; a simultaneous cold burst spreads 1-per-rank across
+/// all 8 DP ranks, while a cached prefix still attracts warm requests.
+#[tokio::test]
+async fn cache_aware_cold_burst_ignores_session_id_and_preserves_warm_prefix_affinity() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use std::sync::Mutex;
+
+    for bucket_routing in [false, true] {
+        let ranks_seen: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&ranks_seen);
+        let mock = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    if let Some(rank) = headers
+                        .get(RANK)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u32>().ok())
+                    {
+                        seen.lock().unwrap().push(rank);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    axum::Json(json!({"choices": []}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let mut cfg = config();
+        cfg.model.dp_aware = true;
+        cfg.model.policy = PolicyKind::CacheAware;
+        cfg.model.affinity = Some(AffinityConfig {
+            cache_affinity_min_matched_tokens: Some(0),
+            ..Default::default()
+        });
+        cfg.model.disable_input_ids_forwarding = true;
+
+        let url = format!("http://{addr}");
+        let tree = Arc::new(HashTree::new());
+        let tokenizers = TokenizerRegistry::load_from_config(&cfg).unwrap();
+        let mut ctx = context_for_urls(
+            cfg,
+            &[(url.as_str(), WorkerMode::Plain, 8)],
+            Arc::clone(&tree),
+            EngineReportedLoadTable::new(),
+        );
+        if bucket_routing {
+            ctx = reorg(ctx);
+        }
+        let app = build_router(Arc::new(ctx));
+
+        let statuses = futures::future::join_all((0..8).map(|_| {
+            let app = app.clone();
+            async move {
+                let request = Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("x-session-id", "colliding-session")
+                    .body(Body::from(body().to_string()))
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        }))
+        .await;
+        assert!(statuses.iter().all(StatusCode::is_success));
+        let mut cold_ranks = std::mem::take(&mut *ranks_seen.lock().unwrap());
+        cold_ranks.sort_unstable();
+        assert_eq!(
+            cold_ranks,
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            "bucket_routing={bucket_routing}"
+        );
+
+        let tokens = request_tokens_for(&tokenizers, &ModelId(MODEL.into()), &body()).unwrap();
+        let hashes = compute_block_hashes(&tokens.ids, 1);
+        tree.insert(&KvWorkerId::new(url, 5), None, &hashes);
+        for _ in 0..3 {
+            let request = Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-session-id", "colliding-session")
+                .body(Body::from(body().to_string()))
+                .unwrap();
+            assert!(app
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+                .is_success());
+        }
+        assert_eq!(
+            *ranks_seen.lock().unwrap(),
+            [5, 5, 5],
+            "bucket_routing={bucket_routing}"
+        );
+        server.abort();
     }
 }

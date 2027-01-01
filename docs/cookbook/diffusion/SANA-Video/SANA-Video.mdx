@@ -4,11 +4,12 @@ description: Generate videos with native SANA-Video 2B and SANA-Video 2.0 5B pip
 metatags:
     description: "Run Efficient-Large-Model/SANA-Video_2B_480p_diffusers text-to-video generation with SGLang Diffusion."
 modalities: [video]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["480p", "2B lightweight"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "text-to-video", "480p", "2B lightweight"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>480p</span><span>2B lightweight</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SANA/sana-video.jsx';

@@ -32,6 +32,9 @@ def create_target_worker(
     )
 
     if use_mlx():
+        from sglang.srt.kv_canary.gate import refuse_mlx_if_canary_enabled
+
+        refuse_mlx_if_canary_enabled()
         from sglang.srt.hardware_backend.mlx.tp_worker import MlxTpModelWorker
 
         return MlxTpModelWorker(**worker_kwargs)

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocation import alloc_req_slots
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -22,21 +23,8 @@ def _storage(req_pool):
     return StaticKVStorage(req_pool, SimpleNamespace(state=None, storage=None))
 
 
-def _request(req_pool_idx=None, *, reused=False):
-    return SimpleNamespace(
-        kv=SimpleNamespace(
-            req_pool_idx=req_pool_idx,
-            kv_committed_len=1 if reused else 0,
-            kv_allocated_len=1 if reused else 0,
-            holds_kv=reused,
-        ),
-    )
-
-
-def _mark_reused(req):
-    req.kv.kv_committed_len = 1
-    req.kv.kv_allocated_len = 1
-    req.kv.holds_kv = True
+def _request():
+    return SimpleNamespace(kv=ReqKvInfo())
 
 
 def _c4_pool(rows: int, width: int, ring_size: int):
@@ -112,7 +100,7 @@ class TestUnifiedC4StateLifecycle(unittest.TestCase):
         # Chunked continuation reuses the same slot -- clearing it here would
         # wipe the state captured by the previous chunk.
         hook.reset_mock()
-        _mark_reused(reused)
+        reused.kv.set_row_len(1)
         self.assertEqual(
             alloc_req_slots(_storage(req_pool), None, [reused], None), [reused_idx]
         )
@@ -139,7 +127,7 @@ class TestUnifiedC4StateLifecycle(unittest.TestCase):
         hook.assert_called_once_with([first_idx])
 
         hook.reset_mock()
-        _mark_reused(first)
+        first.kv.set_row_len(1)
         second = _request()
         indices = req_pool.alloc([first, second])
         self.assertEqual(indices[0], first_idx)

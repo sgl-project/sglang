@@ -47,7 +47,7 @@ The following table summarizes quantization method support across NVIDIA and AMD
       <td>Yes</td>
       <td>Yes</td>
       <td>Yes (950PR/DT Series)</td>
-      <td>On GPU: requires CDNA3/CDNA4 with MXFP support (uses Aiter). On Ascend NPU (950PR/DT Series): W4A4 MXFP4 for Qwen3 dense and MoE LLMs (MXFP4 weights + activations) — dense models support online dual-level MXFP4; offline <code>W4A4_MXFP4</code> dense and MoE checkpoints (single-level) are auto-detected via <code>modelslim</code>. On Intel GPUs (XPU): W4A16 MoE experts on Xe2/BMG via <code>sgl-kernel-xpu</code>, enabled automatically with <code>--device xpu</code> (see <a href="../hardware-platforms/xpu">Intel GPUs (XPU)</a>)</td>
+      <td>On GPU: requires CDNA3/CDNA4 with MXFP support (uses Aiter). On Ascend NPU (950PR/DT Series): W4A4 MXFP4 for Qwen3 dense and MoE LLMs (MXFP4 weights + activations) — dense models support online dual-level MXFP4; offline <code>W4A4_MXFP4</code> dense and MoE checkpoints (single-level) are auto-detected via <code>modelslim</code>. On Intel GPUs (XPU): W4A16 MoE experts on Xe2/BMG via <code>sgl-kernel-xpu</code>, enabled automatically with <code>{"--device xpu"}</code> (see <a href="../hardware-platforms/xpu">Intel GPUs (XPU)</a>)</td>
     </tr>
     <tr>
       <td><code>mxfp8</code></td>
@@ -337,7 +337,7 @@ there's no need to add `--quantization` argument when starting the engine. The q
 downloaded Hugging Face or msModelSlim config. For example, DeepSeek V3/R1 models are already in FP8, so do not add redundant parameters.**
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4 \
     --port 30000 --host 0.0.0.0
 ```
@@ -345,7 +345,7 @@ python3 -m sglang.launch_server \
 Take note, if your model is **per-channel quantized (INT8 or FP8) with per-token dynamic quantization activation**, you can opt to include `--quantization w8a8_int8` or `--quantization w8a8_fp8` to invoke the corresponding CUTLASS int8_kernel or fp8_kernel in sgl-kernel. This action will ignore the Hugging Face config's quantization settings. For instance, with `neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8-dynamic`, if you execute with `--quantization w8a8_fp8`, the system will use the `W8A8Fp8Config` from SGLang to invoke the sgl-kernel, rather than the `CompressedTensorsConfig` for vLLM kernels.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8-dynamic \
     --quantization w8a8_fp8 \
     --port 30000 --host 0.0.0.0
@@ -586,7 +586,7 @@ tokenizer.save_pretrained(SAVE_DIR)
 Then, you can directly use the quantized model with `SGLang`, by using the following command:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $PWD/Meta-Llama-3-8B-Instruct-FP8-Dynamic \
     --port 30000 --host 0.0.0.0
 ```
@@ -618,7 +618,7 @@ If a model is already quantized (e.g., from Hugging Face), you can load it direc
 * **FP8 Models:**
     Use `--quantization modelopt_fp8`.
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path nvidia/Llama-3.1-8B-Instruct-FP8 \
         --quantization modelopt_fp8 \
         --port 30000
@@ -627,7 +627,7 @@ If a model is already quantized (e.g., from Hugging Face), you can load it direc
 * **FP4 Models:**
     Use `--quantization modelopt_fp4`.
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path nvidia/Llama-3.3-70B-Instruct-NVFP4 \
         --quantization modelopt_fp4 \
         --port 30000
@@ -730,7 +730,7 @@ After quantization and export, you can deploy the model with SGLang:
 
 ```bash Command
 # Deploy the exported quantized model
-python -m sglang.launch_server \
+sglang serve \
     --model-path ./quantized_tinyllama_fp8 \
     --quantization modelopt \
     --port 30000 --host 0.0.0.0
@@ -835,20 +835,20 @@ MindStudio-ModelSlim (msModelSlim) is a model offline quantization compression t
     Download the original floating-point weights of the large model. Taking Qwen3-32B as an example, you can go to [Qwen3-32B](https://huggingface.co/Qwen/Qwen3-32B) to obtain the original model weights. Then install other dependencies (related to the model, refer to the huggingface model card).
     > Note: You can find pre-quantized validated models on [modelscope/Eco-Tech](https://modelscope.cn/models/Eco-Tech).
 
-    _Traditional quantification methods require the preparation of calibration data files (```.jsonl``` formats) for calibration in the quantification process._
+    _Traditional quantization methods require the preparation of calibration data files (`.jsonl` formats) for calibration in the quantization process._
     ```bash Command
     Qwen3-32B/      # floating-point model downloaded from official HF (or modelscope) repo
     msmodelslim/    # msmodelslim repo
-      |----- lab_calib # calibration date folder (put your dataset here in ```.jsonl``` format or use pre-prepared ones)
+      |----- lab_calib # calibration data folder (put your dataset here in .jsonl format or use pre-prepared ones)
           |----- some file (such as laos_calib.jsonl)
       |----- lab_practice # best practice folder with configs for quantization
           |----- model folder (such as qwen3_5_moe folder) # folder with quantization configs
               |----- quant_config (such as qwen3_5_moe_w8a8.yaml) # quantization config
-      |----- another folders
+      |----- other folders
     output_folder/   # generated by below command
       |----- quant_model_weights-00001-of-0001.safetensors # quantized weights
-      |----- quant_model_description.json # file with description of the quantization methods for each layer (```W4A4_DYNAMIC```, etc.)
-      |----- another files (such as config.json, tokenizer.json, etc.)
+      |----- quant_model_description.json # file with description of the quantization methods for each layer (W4A4_DYNAMIC, etc.)
+      |----- other files (such as config.json, tokenizer.json, etc.)
     ```
     Run quantization using one-click quantization (recommended):
     ```bash Command
@@ -863,43 +863,52 @@ MindStudio-ModelSlim (msModelSlim) is a model offline quantization compression t
 
 - **Usage Example**
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
     --model-path $PWD/Qwen3-32B-w8a8 \
     --port 30000 --host 0.0.0.0
     ```
 
 - **Available Quantization Methods**:
-    - [x]  ```W4A4_DYNAMIC``` linear with online quantization of activations
-    - [x]  ```W8A8``` linear with offline quantization of activations
-    - [x]  ```W8A8_DYNAMIC``` linear with online quantization of activations
-    - [x]  ```W4A4_DYNAMIC``` MOE with online quantization of activations
-    - [x]  ```W4A4_MXFP4``` MOE with dynamic MXFP4 activation quantization
-    - [x]  ```W4A8_DYNAMIC``` MOE with online quantization of activations
-    - [x]  ```W4A8_MXFP``` MOE with dynamic MXFP8 activation quantization
-    - [x]  ```W8A8_DYNAMIC``` MOE with online quantization of activations
-    - [ ]  ```W4A8``` linear TBD
-    - [ ]  ```W4A16``` linear TBD
-    - [ ]  ```W48A16``` linear TBD
-    - [ ]  ```W4A16``` MoE in progress
-    - [ ]  ```W8A16``` MoE in progress
-    - [ ]  ```KV Cache``` in progress
-    - [ ]  ```Attention``` in progress
+    - [x] `W4A4_DYNAMIC` linear with online quantization of activations
+    - [x] `W8A8` linear with offline quantization of activations
+    - [x] `W8A8_DYNAMIC` linear with online quantization of activations
+    - [x] `W4A4_DYNAMIC` MOE with online quantization of activations
+    - [x] `W4A4_MXFP4` MOE with dynamic MXFP4 activation quantization
+    - [x] `W4A8_DYNAMIC` MOE with online quantization of activations
+    - [x] `W4A8_MXFP` MOE with dynamic MXFP8 activation quantization
+    - [x] `W8A8_DYNAMIC` MOE with online quantization of activations
+    - [ ] `W4A8` linear TBD
+    - [ ] `W4A16` linear TBD
+    - [ ] `W8A16` linear TBD
+    - [ ] `W4A16` MoE in progress
+    - [ ] `W8A16` MoE in progress
+    - [ ] `KV Cache` in progress
+    - [ ] `Attention` in progress
 
 
-For more detailed examples of quantization of models, as well as information about their support, see the [examples](https://gitcode.com/Ascend/msmodelslim/blob/master/example/README.md) section in ModelSLim repo.
+For more detailed examples of quantization of models, as well as information about their support, see the [examples](https://gitcode.com/Ascend/msmodelslim/blob/master/example/README.md) section in the msModelSlim repo.
 
 ## Online Quantization
 
 To enable online quantization, you can simply specify `--quantization` in the command line. For example, you can launch the server with the following command to enable `FP8` quantization for model `meta-llama/Meta-Llama-3.1-8B-Instruct`:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --quantization fp8 \
     --port 30000 --host 0.0.0.0
 ```
 
 Our team is working on supporting more online quantization methods. SGLang will soon support methods including but not limited to `["awq", "gptq", "marlin", "gptq_marlin", "awq_marlin", "bitsandbytes", "gguf"]`.
+
+### VLM vision encoder FP8 quantization
+
+When `--quantization fp8` is used with a BF16/FP16 VLM checkpoint, SGLang also applies online FP8 quantization to supported vision encoders (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6, GLM-4V / GLM-4.5V / GLM-5 / GLM-OCR, MiniMax-M3-VL, Hunyuan-V4-VL, Kimi-K2.5, and MiMo-V2):
+
+- **Quantized vs. unquantized layers:** Parallel linear layers (`QKVParallelLinear`, `ColumnParallelLinear`, `RowParallelLinear`, and `ReplicatedLinear`) wired into the vision encoder's attention, MLP, and patch-merger blocks run in FP8 (`W8A8` with per-channel weights and dynamic per-token activations on native-FP8 GPUs, or `W8A16` weight-only via Marlin on GPUs without native FP8 compute such as SM80/A100). Patch-embedding convolutions, positional embeddings, normalization layers, and model-specific unquantized submodules (such as Kimi-K2.5's TP=1 `MLP2` / `mm_projector` and Hunyuan-V4-VL's patch-merger) stay in source precision.
+- **Tensor-parallel & backend alignment guard:** Under online FP8, vision linear shards whose local `K` or `N` dimension is not a multiple of 16 (or does not satisfy channelwise Marlin's `(K % 128 == 0 and N % 64 == 0)` or `(K % 64 == 0 and N % 128 == 0)` tile constraints when Marlin is selected) automatically remain in source precision instead of falling onto slow or unsupported kernels (for example, `intermediate_size = 4304` sharded across `tp >= 2` or repacked for Marlin). On native-FP8 GPUs, all eligible vision linear layers run in FP8 at `tp = 1` or when `--mm-enable-dp-encoder` is enabled.
+- **Pre-quantized FP8 checkpoints:** `Qwen3-VL`, `Qwen3.5`, `Qwen3.6`, `MiniMax-M3-VL`, `Hunyuan-V4-VL`, `Kimi-K2.5`, and `MiMo-V2` preserve source vision precision on serialized FP8 checkpoints. Vision encoders that forward serialized FP8 (`Qwen2-VL`, `Qwen2.5-VL`, and `GLM-4V` / `GLM-5` / `GLM-OCR`) honor checkpoint `ignored_layers`, `modules_to_not_convert`, and `ignore` entries (including wildcard `.*` suffixes and Hugging Face `attn.qkv` to `attn.qkv_proj` name mapping).
+- **Keeping the vision encoder in BF16/FP16:** Set `SGLANG_FP8_IGNORED_LAYERS=visual` (or `SGLANG_FP8_IGNORED_LAYERS=vision_tower` for models that mount their vision encoder under `vision_tower`) to keep the vision encoder in source precision under `--quantization fp8`.
 
 ### `nvfp4_online` online quantization method
 
@@ -917,7 +926,7 @@ Only `--moe-runner-backend flashinfer_trtllm` and `--moe-runner-backend flashinf
 FlashInfer TRTLLM MoE backends disable shared-expert fusion, so online quantization applies to routed MoE experts while shared experts stay in the checkpoint precision. Both online modes honor `SGLANG_FP4_IGNORED_LAYERS`; for FP8 source checkpoints, listed experts remain FP8 instead of being converted to NVFP4.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
     --tp-size 2 \
     --ep-size 2 \
@@ -980,7 +989,7 @@ sglang serve --model-path Qwen/Qwen3-30B-A3B-Instruct-2507-FP8 \
 
 SGLang supports quantization methods based on the advanced algorithm [auto-round](https://github.com/intel/auto-round) in [Intel® Neural Compressor](https://github.com/intel/neural-compressor). You can simply specify `--quantization auto-round-int8` to use this feature. It will quantize the model on the fly to target format. More online quantization methods are on the way.
 
-##### Available Quantization Methods
+#### Available Quantization Methods
 
 | Quantization Method | Schemes | Validated Hardware Environment |
 |:--------------------|:--------|:-------------------------------|
