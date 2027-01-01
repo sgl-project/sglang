@@ -17,6 +17,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class TestAiterMlaVerifyKernel(CustomTestCase):
     def _persistent(self, num_heads, num_draft_tokens, gfx950=False, **backends):
         runner = MagicMock(device=torch.device("cpu"), kv_cache_dtype=torch.bfloat16)
+        runner.token_to_kv_pool = SimpleNamespace(mla_seg_page_layout=False)
         runner.decode_attention_backend_str = backends.get("decode", "aiter")
         runner.prefill_attention_backend_str = backends.get("prefill", "aiter")
         runner.model_config = SimpleNamespace(
