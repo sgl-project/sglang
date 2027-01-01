@@ -108,7 +108,11 @@ class GSM8KEval(Eval):
         results = common.map_with_progress(
             fn, list(range(len(self._lines))), num_threads=self._num_threads
         )
-        return common.aggregate_results(results, default_stats=("mean", "std"))
+        result = common.aggregate_results(results, default_stats=("mean", "std"))
+        metrics = dict(result.metrics or {})
+        metrics["num_examples"] = len(self._lines)
+        result.metrics = metrics
+        return result
 
 
 class MixedPrefixGSM8KEval(GSM8KEval):
