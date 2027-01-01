@@ -68,12 +68,10 @@ from sglang.srt.models.glm4_moe import Glm4MoeMLP
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_stream
 from sglang.srt.utils import is_cuda, is_hip, is_npu
-from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_use_aiter = use_aiter()
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import (
@@ -351,7 +349,7 @@ class MiniCPM5Moe(nn.Module):
                 scale = self.routed_scaling_factor
         elif (
             not _is_cuda
-            and not _use_aiter
+            and not _is_hip
             and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
         ):
             routed_output.mul_(self.routed_scaling_factor)

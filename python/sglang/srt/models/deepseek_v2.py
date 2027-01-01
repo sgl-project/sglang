@@ -1528,7 +1528,10 @@ class DeepseekV2MoE(nn.Module):
         if (
             not _is_cuda
             and not _is_musa
-            and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+            # Without AITER, the ROCm runner applies the scale, as on CUDA.
+            and not (
+                _is_hip and (self.routed_scaling_factor_fused_in_topk or not _use_aiter)
+            )
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -1757,7 +1760,10 @@ class DeepseekV2MoE(nn.Module):
             and not _is_musa
             and not _is_xpu
             and not _is_mlu
-            and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+            # Without AITER, the ROCm runner applies the scale, as on CUDA.
+            and not (
+                _is_hip and (self.routed_scaling_factor_fused_in_topk or not _use_aiter)
+            )
         ):
             final_hidden_states *= self.routed_scaling_factor
 
