@@ -46,6 +46,29 @@ mark_step_done() {
 # Functions
 # ---------------------------------------------------------------------------
 
+bootstrap_uv() {
+    # A stale uv only knows the managed Python builds released before it.
+    python3 -m pip install --upgrade pip uv
+    # Put that uv ahead of any older copy on PATH (runner image, standalone installer).
+    UV_BIN_DIR="$(dirname "$(python3 -c 'import uv; print(uv.find_uv_bin())')")"
+    export PATH="${UV_BIN_DIR}:${PATH}"
+    if [ -n "${GITHUB_PATH:-}" ]; then
+        mkdir -p "$(dirname "$GITHUB_PATH")" 2>/dev/null || true
+        echo "$UV_BIN_DIR" >> "$GITHUB_PATH" || true
+    fi
+    uv --version
+
+    # Managed builds ship Python.h, which Triton's runtime launcher compiles against.
+    # The download comes from github.com, which some pools reach slowly enough to time
+    # out this step, so keep the installed build unless it predates os.memfd_create
+    # (python-build-standalone before 20260718). --upgrade repoints uv's minor-version
+    # link at the latest patch; a kept venv follows it.
+    CI_PYTHON_BIN="$(uv python find "$CI_PYTHON_VER" --system --python-preference only-managed 2>/dev/null || true)"
+    if [ -z "$CI_PYTHON_BIN" ] || ! "$CI_PYTHON_BIN" -c 'import os; os.memfd_create' 2>/dev/null; then
+        uv python install --upgrade "$CI_PYTHON_VER" --python-preference only-managed
+    fi
+}
+
 configure_environment() {
     # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
     # the sglang wheel index. Only CUDA 13 lanes exist; PyTorch 2.15 publishes
@@ -71,29 +94,14 @@ configure_environment() {
     USE_VENV="${USE_VENV:-0}"
     echo "USE_VENV=${USE_VENV}"
 
-    # A stale uv only knows the managed Python builds released before it.
-    python3 -m pip install --upgrade pip uv
-    # Put that uv ahead of any older copy on PATH (runner image, standalone installer).
-    UV_BIN_DIR="$(dirname "$(python3 -c 'import uv; print(uv.find_uv_bin())')")"
-    export PATH="${UV_BIN_DIR}:${PATH}"
-    if [ -n "${GITHUB_PATH:-}" ]; then
-        mkdir -p "$(dirname "$GITHUB_PATH")" 2>/dev/null || true
-        echo "$UV_BIN_DIR" >> "$GITHUB_PATH" || true
-    fi
-    uv --version
-
     # Every job installs into a uv-managed venv, whatever Python the runner image ships.
     # Keep in sync with the python-version matrix in _pr-test-rust-ext-build.yml.
     CI_PYTHON_VER="3.12"
 
-    # Managed builds ship Python.h, which Triton's runtime launcher compiles against.
-    # The download comes from github.com, which some pools reach slowly enough to time
-    # out this step, so keep the installed build unless it predates os.memfd_create
-    # (python-build-standalone before 20260718). --upgrade repoints uv's minor-version
-    # link at the latest patch; a kept venv follows it.
-    CI_PYTHON_BIN="$(uv python find "$CI_PYTHON_VER" --system --python-preference only-managed 2>/dev/null || true)"
-    if [ -z "$CI_PYTHON_BIN" ] || ! "$CI_PYTHON_BIN" -c 'import os; os.memfd_create' 2>/dev/null; then
-        uv python install --upgrade "$CI_PYTHON_VER" --python-preference only-managed
+    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ] && ephemeral_image_matches; then
+        REUSE_IMAGE=1
+    else
+        bootstrap_uv
     fi
 
     UV_VENV_COMPLETE_MARKER=""
@@ -501,15 +509,19 @@ release_cargo_cache_lock() {
     fi
 }
 
-setup_pip_toolchain() {
-    # The bootstrap upgrade hit system pip; this upgrades the venv's own.
-    python3 -m pip install --upgrade pip
-
+configure_uv_pip() {
     export UV_LINK_MODE=copy
     PIP_CMD="uv pip"
     PIP_INSTALL_SUFFIX="--index-strategy unsafe-best-match"
     PIP_UNINSTALL_CMD="uv pip uninstall"
     PIP_UNINSTALL_SUFFIX=""
+}
+
+setup_pip_toolchain() {
+    # The bootstrap upgrade hit system pip; this upgrades the venv's own.
+    python3 -m pip install --upgrade pip
+
+    configure_uv_pip
 
     # Remove both the legacy source distribution and the SGLang wheel before
     # resolving the pyproject pin. They own the same deep_ep module files, so
@@ -710,7 +722,7 @@ require_prebuilt_rust_exts() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
-install_sglang() {
+install_checkout() {
     EXTRAS="dev,runai,tracing"
     if [ -n "$OPTIONAL_DEPS" ]; then
         EXTRAS="dev,runai,tracing,${OPTIONAL_DEPS}"
@@ -728,7 +740,11 @@ install_sglang() {
     # The extra index keeps the cu134 torch build in scope for pip, which
     # ignores the pyproject's [tool.uv.sources] entry for torch.
     UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
-        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}" "$@"
+}
+
+install_sglang() {
+    install_checkout
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.
@@ -1055,11 +1071,11 @@ install_msa() {
         touch "${msa_dir}/.complete"
     fi
     $PIP_CMD install --no-deps -e "$msa_dir" $PIP_INSTALL_SUFFIX
-    if [ -f "${msa_dir}/integrations/sglang/pyproject.toml" ]; then
-        $PIP_CMD install --no-deps -e "${msa_dir}/integrations/sglang" $PIP_INSTALL_SUFFIX
-    fi
     flock --unlock 8
     exec 8>&-
+    # MSA no longer ships an SGLang plugin. Blackwell runners keep their venv across
+    # jobs, so remove the one an older MSA_COMMIT installed.
+    $PIP_UNINSTALL_CMD sglang-msa-mono $PIP_UNINSTALL_SUFFIX || true
     python3 -c "import inference, msa_v1; print(f'MSA {inference.__file__}')"
 
     mark_step_done "${FUNCNAME[0]}"
@@ -1190,8 +1206,20 @@ main() {
     if [ "${SGLANG_CI_ROOTLESS:-0}" = "1" ]; then
         python3 "${SCRIPT_DIR}/rootless_runtime_contract.py" environment
     fi
-    configure_environment "$@"
+    if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ]; then
+        source "${SCRIPT_DIR}/ci_install_ephemeral.sh"
+    fi
+    REUSE_IMAGE=0
     detect_host
+    configure_environment "$@"
+    if [ "$REUSE_IMAGE" = 1 ]; then
+        require_prebuilt_rust_exts
+        if [ "${SGLANG_BUILD_RUST_EXTS:-}" = none ]; then
+            install_ephemeral_checkout
+            touch "$UV_VENV_COMPLETE_MARKER"
+            return
+        fi
+    fi
     if [ "${SGLANG_CI_ROOTLESS:-0}" != "1" ]; then
         kill_existing_processes
         cleanup_stale_shm

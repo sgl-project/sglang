@@ -9,6 +9,7 @@ the staged file, so it suits direct-GPU loading only.
 """
 
 import ctypes
+import errno
 import functools
 import json
 import mmap
@@ -154,6 +155,26 @@ def open_for_read(path: str, use_direct_io: bool) -> tuple[int, bool]:
                 exc.errno,
             )
     return os.open(path, os.O_RDONLY), False
+
+
+def pread_into(
+    fd: int, view: memoryview, offset: int, min_bytes: int, *, is_direct: bool
+) -> int:
+    """Retry short reads, leaving any unsupported O_DIRECT tail to the caller."""
+    got = 0
+    while got < min_bytes:
+        try:
+            n = os.preadv(fd, [view[got:]], offset + got)
+        except OSError as exc:
+            if not is_direct or exc.errno != errno.EINVAL:
+                raise
+            break
+        if n <= 0:
+            raise OSError(f"short read at byte {offset + got}: got {got} < {min_bytes}")
+        got += n
+        if is_direct and got % DIRECT_IO_ALIGN:
+            break
+    return got
 
 
 class ShardReader:

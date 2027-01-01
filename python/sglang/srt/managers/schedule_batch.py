@@ -105,6 +105,7 @@ if TYPE_CHECKING:
 
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.kv_canary.prefix import PrefixStep
     from sglang.srt.layers.engram_staging import StagedRows
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
@@ -446,6 +447,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The requests this batch was launched with; the in-flight counts are kept
     # over these.
     launched_reqs: Optional[Tuple[Req, ...]] = None
+    prefix_step: PrefixStep | None = None
 
     # The last decode step's rows of this running batch, which the next decode
     # step of the same requests in the same slots reuses. Only ever replaced,
@@ -1106,7 +1108,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self._prepare_prefill_tracking()
         self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init, cow_rows=cow_rows
+            reqs,
+            previous=self.pending_state_init,
+            cow_rows=cow_rows,
+            pool=self.req_to_token_pool,
+            allocator=self.token_to_kv_pool_allocator,
         )
 
         if self.model_config.is_encoder_decoder:
@@ -1455,12 +1461,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
-        if self.spec_info:
-            self.spec_info.filter_batch(
-                new_indices=keep_indices_device,
-                new_indices_cpu=keep_indices,
-            )
-
     def sort_longest_kv_first(self) -> None:
         """Reorder the rows longest KV first. The stable sort keeps equal
         lengths in their order, so every rank gets the same rows."""
@@ -1533,9 +1533,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
         self.is_prefill_only = self.is_prefill_only and other.is_prefill_only
 
-        if self.spec_info:
-            self.spec_info.merge_batch(other.spec_info)
-
     def copy(self):
         # Only contain fields that will be used by process_batch_result.
         # Shallow-copy the reqs list as a defensive snapshot. filter_batch and
@@ -1546,6 +1543,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             reqs=self.reqs[:],
             dllm_config=self.dllm_config,
             launched_reqs=self.launched_reqs,
+            prefix_step=self.prefix_step,
             chunked_req=self.chunked_req,
             pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,
