@@ -183,7 +183,7 @@ class TestPublicationRoles(CustomTestCase):
         )
 
     def test_a_rank_without_a_transfer_engine_publishes_no_transfer_engine_info(self):
-        """Only a rank whose weights a transfer engine registered has a session to name; its layout still publishes."""
+        """Only a rank whose weights a transfer engine registered has transport info to name; its layout still publishes."""
         server, url = _start_bootstrap_server()
         self.addCleanup(server.close)
         _publish("target", None, server.port, with_transfer_engine=False)
@@ -202,6 +202,41 @@ class TestPublicationRoles(CustomTestCase):
                 "weight_locations": None,
                 "transfer_engine_info": None,
             },
+        )
+
+    def test_a_malformed_rank_info_put_does_not_corrupt_an_existing_record(self):
+        """Rejected PUTs must not overwrite a valid record or break subsequent GET views."""
+        server, url = _start_bootstrap_server()
+        self.addCleanup(server.close)
+        _publish("target", "target-session", server.port)
+
+        for bad_rank_info in (
+            {"parallelism_config": {}, "weight_locations": None},
+            {
+                "parallelism_config": {},
+                "weight_locations": None,
+                "transfer_engine_info": {},
+            },
+            "not-a-dict",
+        ):
+            resp = requests.put(
+                f"{url}/register_rank_info",
+                json={"role": "target", "tp_rank": 0, "rank_info": bad_rank_info},
+                timeout=5,
+            )
+            self.assertEqual(resp.status_code, 400)
+
+        self.assertEqual(
+            requests.get(
+                f"{url}/get_transfer_engine_info", params={"rank": 0}
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            requests.get(f"{url}/get_rank_info", params={"rank": 0}).json()[
+                "transfer_engine_info"
+            ]["session_id"],
+            "target-session",
         )
 
     def test_a_nixl_runner_publishes_its_agent_after_registering_its_weights(self):

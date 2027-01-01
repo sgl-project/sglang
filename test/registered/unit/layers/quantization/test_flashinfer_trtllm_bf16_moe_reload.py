@@ -178,7 +178,7 @@ def _make_updater(model):
         get_model_runner=lambda: SimpleNamespace(
             server_args=get_server_args(),
             load_config=LoadConfig(load_format="auto"),
-            remote_instance_weight_transporter=SimpleNamespace(weight_info=None),
+            remote_instance_weight_transporter=SimpleNamespace(weight_locations=None),
         ),
     )
 

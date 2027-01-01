@@ -98,7 +98,7 @@ class RemoteInstanceWeightTransporter:
         """Publishes this runner's rank info under `role` (``target``, or the draft role `weight_update_runners()`
         names): its parallelism config, which the P2P weight-update client needs to map training-side parameters
         onto this rank's shards, and, once its weights are registered with a transfer engine, their locations and the
-        session to reach them."""
+        transport info to reach them."""
         transfer_engine_info = None
         if (
             (
@@ -134,7 +134,6 @@ class RemoteInstanceWeightTransporter:
         )
 
     def _register_weights_for_peer_writes(self) -> dict:
-        """Registers the weights with this runner's transport; returns what a peer needs to reach them."""
         if self.nixl_agent is not None:
             self._nixl_registration = register_weight_memory_nixl(
                 self.model, self.nixl_agent, self.gpu_id
@@ -166,7 +165,6 @@ class RemoteInstanceWeightTransporter:
         return NetworkAddress(bootstrap_host, bootstrap_port).to_url()
 
     def _put_rank_info(self, role: str, rank_info: dict) -> None:
-        """Register this rank's info with the EngineInfoBootstrapServer, which runs on node_rank==0."""
         import requests as http_requests
 
         url = f"{self._bootstrap_url()}/register_rank_info"
