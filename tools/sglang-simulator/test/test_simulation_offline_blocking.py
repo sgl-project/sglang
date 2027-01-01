@@ -2,7 +2,7 @@ import json
 
 import pytest
 from test_simulation_sglang_serving import (
-    SIM_CONFIGS,
+    REPLAY_CONFIG,
     SGLangServingRunner,
     assert_decode_metrics,
 )
@@ -24,63 +24,66 @@ RELATIVE_TOLERANCES = {
 }
 
 
-def _relative_error(actual, expected):
-    return abs(actual - expected) / abs(expected)
-
-
-def _run_mode(mode, tmp_path):
+def _run_mode(mode, tmp_path, config_path):
     case_dir = tmp_path / mode
     case_dir.mkdir()
-    runner = SGLangServingRunner(SIM_CONFIGS["aisimulate_sol"], case_dir, mode=mode)
+    runner = SGLangServingRunner(config_path, case_dir, mode=mode)
     try:
         metrics = runner.benchmark(
-            case_dir / "benchmark.json", request_rate=REQUEST_RATE, seed=SEED
+            case_dir / "benchmark.json",
+            workload="random",
+            request_rate=REQUEST_RATE,
+            seed=SEED,
         )
+        arrivals = []
+        if mode == "offline":
+            with (runner.output_dir / "request.jsonl").open() as requests:
+                arrivals = sorted(
+                    req["created_time"] for req in map(json.loads, requests)
+                )
+            trace_metrics = runner.benchmark(
+                case_dir / "benchmark-trace.json", workload="timestamp_trace"
+            )
+            assert_decode_metrics(trace_metrics)
+            with (runner.output_dir / "request.jsonl").open() as requests:
+                trace_arrivals = sorted(
+                    req["created_time"] for req in map(json.loads, requests)
+                )
+            assert trace_arrivals == pytest.approx([0, 0.075, 0.250])
     finally:
         runner.shutdown()
-
-    requests = [
-        json.loads(line)
-        for line in (runner.output_dir / "request.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-    ]
-    requests.sort(key=lambda request: request["created_time"])
-    return metrics, requests
+    return metrics, arrivals
 
 
 def test_request_rate_offline_matches_blocking(tmp_path):
-    offline_metrics, offline_requests = _run_mode("offline", tmp_path)
-    blocking_metrics, blocking_requests = _run_mode("blocking", tmp_path)
+    # Give both clocks the same batch latencies. Requests should overlap, with
+    # enough time per token to measure scheduling independently of HTTP overhead.
+    table_path = tmp_path / "replay-table.json"
+    table_path.write_text(json.dumps({"[[4096, 0]]": 0.25, "[[1, 4096]]": 0.012}))
+    config = json.loads(REPLAY_CONFIG.read_text())
+    config["predictor"]["database_path"] = str(table_path)
+    config_path = tmp_path / "sim-config.json"
+    config_path.write_text(json.dumps(config))
+
+    offline_metrics, offline_arrivals = _run_mode("offline", tmp_path, config_path)
+    blocking_metrics, _ = _run_mode("blocking", tmp_path, config_path)
 
     for metrics in (offline_metrics, blocking_metrics):
-        assert_decode_metrics(metrics)
+        assert_decode_metrics(metrics, total_output_tokens=3 * 32)
 
-    assert len(offline_requests) == len(blocking_requests) == 3
-
-    offline_arrivals = [request["created_time"] for request in offline_requests]
-    blocking_arrivals = [request["created_time"] for request in blocking_requests]
+    assert len(offline_arrivals) == 3
     assert offline_arrivals[1] > 0.5
-    assert blocking_arrivals[1] > 0.5
-    assert offline_arrivals == pytest.approx(blocking_arrivals, abs=ARRIVAL_TOLERANCE_S)
+    assert offline_metrics["max_concurrent_requests"] == 2
+    # The native client paces the same seeded workload on the wall clock.
+    assert blocking_metrics["duration"] >= offline_arrivals[-1] - ARRIVAL_TOLERANCE_S
     assert (
-        offline_metrics["max_concurrent_requests"]
-        == blocking_metrics["max_concurrent_requests"]
-        == 1
+        offline_metrics["total_input"]
+        == blocking_metrics["total_input_tokens"]
+        == 3 * 4096
     )
-
-    for key in ("completed", "total_input", "total_output"):
-        assert offline_metrics[key] == blocking_metrics[key]
-
     for key, tolerance in RELATIVE_TOLERANCES.items():
-        error = _relative_error(offline_metrics[key], blocking_metrics[key])
-        assert error <= tolerance, (
-            key,
-            offline_metrics[key],
-            blocking_metrics[key],
-            error,
-            tolerance,
-        )
+        expected = pytest.approx(blocking_metrics[key], rel=tolerance)
+        assert offline_metrics[key] == expected, key
 
 
 @pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
@@ -133,11 +136,18 @@ def test_offline_idle_host_work_is_counted_once(
 
     class Scheduler:
         server_args = SimpleNamespace(disaggregation_mode="null")
+        sim_draft_distribution = SimpleNamespace(enabled=False)
         disagg_decode_prealloc_queue = None
         disagg_decode_transfer_queue = None
 
         def __init__(self):
             pass
+
+        def _create_generation_req(self, *args, **kwargs):
+            raise AssertionError("The idle clock test does not submit requests")
+
+        def init_req_max_new_tokens(self, req):
+            raise AssertionError("The idle clock test does not initialize requests")
 
         def _prefetch_kvcache(self):
             pass

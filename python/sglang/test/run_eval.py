@@ -9,6 +9,7 @@ import os
 import statistics
 import time
 import warnings
+from types import SimpleNamespace
 
 from sglang.test.sgl_eval_utils import (
     SGL_EVAL_BENCHMARKS,
@@ -24,6 +25,19 @@ from sglang.test.simple_eval_common import (
     make_report,
     set_ulimit,
 )
+
+
+def gsm8k_completion_args(base_url, model, *, num_examples=200, num_threads=128):
+    """Shared settings for the legacy 512-token GSM8K completion checks."""
+    return SimpleNamespace(
+        base_url=base_url,
+        model=model,
+        eval_name="gsm8k",
+        api="completion",
+        max_tokens=512,
+        num_examples=num_examples,
+        num_threads=num_threads,
+    )
 
 
 def run_eval_once(args, base_url: str, eval_obj: Eval) -> dict:

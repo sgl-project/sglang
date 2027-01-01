@@ -4,7 +4,6 @@ export const config = {
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
   ],
-  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {
@@ -247,10 +246,10 @@ export const config = {
         verified: requested,
         flags: [
           `--model-path ${model}`,
-          `--num-gpus ${Number(s.gpus_per_node)}`,
-          `--tp-size ${topology.tp_size}`,
-          `--ulysses-degree ${topology.ulysses_degree}`,
-          `--ring-degree ${topology.ring_degree}`,
+          ...(Number(s.gpus_per_node) > 1 ? [`--num-gpus ${Number(s.gpus_per_node)}`] : []),
+          ...(topology.tp_size > 1 ? [`--tp-size ${topology.tp_size}`] : []),
+          ...(topology.ulysses_degree > 1 ? [`--ulysses-degree ${topology.ulysses_degree}`] : []),
+          ...(topology.ring_degree > 1 ? [`--ring-degree ${topology.ring_degree}`] : []),
           "--performance-mode speed",
           `--attention-backend ${attention === "sage_attn_3" ? platformAttention : attention}`,
           ...(attention === "sage_attn_3" ? ["--component-attention-backends transformer=sage_attn_3"] : []),

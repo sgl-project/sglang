@@ -68,7 +68,7 @@ def _get_trtllm_workspace_buffer(device: torch.device) -> torch.Tensor:
 _trtllm_semaphore_rows: int = 0
 
 
-def _trtllm_query_row_capacity(model_runner: ModelRunner) -> int:
+def _trtllm_query_row_capacity() -> int:
     """Bound query rows across prefill chunks and speculative decode batches.
 
     The DSv4 hook rejects the backend when chunked prefill is disabled, so the
@@ -152,7 +152,7 @@ class DeepseekV4TrtllmAttnBackend(DeepseekV4AttnBackend):
         topk=0,
         speculative_num_steps=0,
     ):
-        _reserve_trtllm_query_rows(_trtllm_query_row_capacity(model_runner))
+        _reserve_trtllm_query_rows(_trtllm_query_row_capacity())
         super().__init__(
             model_runner,
             skip_prefill=skip_prefill,
@@ -226,10 +226,7 @@ class DeepseekV4TrtllmAttnBackend(DeepseekV4AttnBackend):
         )
 
     def _get_trtllm_bmm_scales(self, layer: RadixAttention) -> Tuple[float, float]:
-        """Return host scales; KV uses the store path's fixed unit scale.
-
-        Tensor scales corrupt split-KV reduction on FlashInfer < 0.6.13.
-        """
+        """Return host scales; KV uses the store path's fixed unit scale."""
 
         assert layer.k_scale_float is None or layer.k_scale_float == 1.0, (
             "--dsv4-attn-backend trtllm stores KV with a "

@@ -23,6 +23,9 @@ if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 1
         allow_module_level=True,
     )
 
+from sglang.kernels.ops.attention.fla.chunk import (  # noqa: E402
+    chunk_gated_delta_rule,
+)
 from sglang.kernels.ops.attention.fla.fused_recurrent import (  # noqa: E402
     fused_recurrent_gated_delta_rule,
 )
@@ -281,6 +284,289 @@ def test_gdn_chunk_cutedsl_pool_mode_matches_dense(state_dtype: torch.dtype):
     untouched = torch.ones(num_slots, dtype=torch.bool, device="cuda")
     untouched[slots.long()] = False
     assert torch.equal(pool[untouched], pool_before[untouched])
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_intermediate_states_match_fla(state_dtype: torch.dtype):
+    """Per-chunk entering states h match Triton FLA for extra_buffer radix tracking."""
+    torch.manual_seed(17)
+    seq_lens = torch.tensor([100, 150, 75], dtype=torch.int32)
+    num_seqs = len(seq_lens)
+    cu_seqlens = torch.zeros(num_seqs + 1, device="cuda", dtype=torch.int32)
+    cu_seqlens[1:] = seq_lens.to(device="cuda").cumsum(0)
+    total_tokens = int(cu_seqlens[-1].item())
+
+    num_k_heads = 4
+    num_v_heads = 8
+    head_k_dim = 128
+    head_v_dim = 128
+    dtype = torch.bfloat16
+
+    q = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    k = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    v = torch.randn(
+        1, total_tokens, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+    )
+    g = (
+        -torch.rand(1, total_tokens, num_v_heads, device="cuda", dtype=torch.float32)
+        * 0.1
+    )
+    beta = torch.sigmoid(
+        torch.randn(1, total_tokens, num_v_heads, device="cuda", dtype=torch.float32)
+    )
+    pool = (
+        torch.randn(
+            16, num_v_heads, head_v_dim, head_k_dim, device="cuda", dtype=state_dtype
+        )
+        * 0.05
+    )
+    slots = torch.tensor([3, 7, 11], device="cuda", dtype=torch.int32)
+
+    chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, total_tokens)
+    total_chunks = int(chunk_offsets[-1].item())
+
+    _, _, ref_h = chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool.clone(),
+        initial_state_indices=slots,
+        cu_seqlens=cu_seqlens.to(torch.int64),
+        head_first=False,
+        use_qk_l2norm_in_kernel=False,
+    )
+    _, _, actual_h = chunk_gated_delta_rule_cutedsl(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool.clone(),
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        initial_state_indices=slots,
+        return_intermediate_states=True,
+    )
+    torch.cuda.synchronize()
+
+    assert actual_h.shape[0] == 1
+    assert actual_h.shape[1] >= total_chunks
+    assert actual_h.shape[2:] == (num_v_heads, head_v_dim, head_k_dim)
+    h_err = (actual_h[:, :total_chunks].float() - ref_h[:, :total_chunks].float()).abs()
+    assert h_err.mean().item() < 1e-3, f"h mean err too large: {h_err.mean().item()}"
+    assert h_err.max().item() < 2e-2, f"h max err too large: {h_err.max().item()}"
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_intermediate_states_match_recurrent(
+    state_dtype: torch.dtype,
+):
+    """Edge cases for ``return_intermediate_states``: sequence lengths of 1, an
+    exact chunk multiple and one token past it. Row ``chunk_offsets[i] + c`` must
+    be sequence ``i``'s exact state after its first ``64 * c`` tokens (checked
+    against the token-by-token recurrent kernel), row ``chunk_offsets[i]`` is the
+    initial state itself, and requesting the states changes neither the output
+    nor the state pool."""
+    torch.manual_seed(7)
+    num_seqs = 5
+    chunk_size = 64
+    seq_lens = torch.tensor([1, 64, 65, 200, 129], dtype=torch.int32)
+    cu_seqlens = torch.zeros(num_seqs + 1, device="cuda", dtype=torch.int32)
+    cu_seqlens[1:] = seq_lens.to(device="cuda").cumsum(0)
+    total_tokens = int(cu_seqlens[-1].item())
+
+    num_k_heads = 4
+    num_v_heads = 8
+    head_k_dim = 128
+    head_v_dim = 128
+    dtype = torch.bfloat16
+
+    q = torch.randn(
+        1, total_tokens, num_k_heads, head_k_dim, device="cuda", dtype=dtype
+    )
+    k = torch.randn_like(q)
+    v = torch.randn(
+        1, total_tokens, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+    )
+    q = F.normalize(q.float(), p=2, dim=-1).to(dtype)
+    k = F.normalize(k.float(), p=2, dim=-1).to(dtype)
+    a = torch.randn(1, total_tokens, num_v_heads, device="cuda", dtype=dtype)
+    b = torch.randn(1, total_tokens, num_v_heads, device="cuda", dtype=dtype)
+    A = torch.empty(num_v_heads, device="cuda", dtype=torch.float32).uniform_(0, 16)
+    A_log = torch.log(A)
+    dt = torch.exp(
+        torch.rand(num_v_heads, device="cuda", dtype=torch.float32)
+        * (math.log(0.1) - math.log(0.001))
+        + math.log(0.001)
+    )
+    dt = torch.clamp(dt, min=1e-4)
+    dt_bias = dt + torch.log(-torch.expm1(-dt))
+    g = -A_log.exp().view(1, 1, num_v_heads) * F.softplus(
+        a.float() + dt_bias.view(1, 1, num_v_heads)
+    )
+    beta = torch.sigmoid(b.float())
+
+    num_slots = 16
+    pool = (
+        torch.randn(
+            num_slots,
+            num_v_heads,
+            head_v_dim,
+            head_k_dim,
+            device="cuda",
+            dtype=state_dtype,
+        )
+        * 0.05
+    )
+    slots = torch.randperm(num_slots, device="cuda")[:num_seqs].to(torch.int32)
+    h0 = pool[slots.long()].clone()
+
+    chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, total_tokens)
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        initial_state_indices=slots,
+    )
+    pool_plain = pool.clone()
+    o_plain, _ = chunk_gated_delta_rule_cutedsl(initial_state=pool_plain, **kwargs)
+    o, ht, h = chunk_gated_delta_rule_cutedsl(
+        initial_state=pool, return_intermediate_states=True, **kwargs
+    )
+    torch.cuda.synchronize()
+
+    assert ht is pool
+    assert torch.equal(o, o_plain)
+    assert torch.equal(pool, pool_plain)
+    assert h.shape[0] == 1
+    h = h[0]
+    assert h.dtype == dtype
+    assert h.shape[1:] == (num_v_heads, head_v_dim, head_k_dim)
+
+    # Reference: the state after the first 64 * c tokens of each sequence,
+    # from the token-by-token recurrent kernel on the truncated prefixes.
+    ref_rows, ref_seq, ref_lens = [], [], []
+    offsets = chunk_offsets.tolist()
+    for i, n in enumerate(seq_lens.tolist()):
+        for c in range((n + chunk_size - 1) // chunk_size):
+            ref_rows.append(offsets[i] + c)
+            ref_seq.append(i)
+            ref_lens.append(c * chunk_size)
+    starts = cu_seqlens[:-1].tolist()
+    token_idx = torch.cat(
+        [
+            torch.arange(starts[i], starts[i] + n, device="cuda")
+            for i, n in zip(ref_seq, ref_lens)
+        ]
+    )
+    ref_cu = torch.zeros(len(ref_lens) + 1, device="cuda", dtype=torch.int64)
+    ref_cu[1:] = torch.tensor(ref_lens, device="cuda").cumsum(0)
+    _, ref_h = fused_recurrent_gated_delta_rule(
+        q=q[:, token_idx],
+        k=k[:, token_idx],
+        v=v[:, token_idx],
+        g=g[:, token_idx],
+        beta=beta[:, token_idx],
+        initial_state=h0[ref_seq].to(torch.float32),
+        output_final_state=True,
+        cu_seqlens=ref_cu,
+        use_qk_l2norm_in_kernel=False,
+    )
+
+    actual_h = h[ref_rows].float()
+    h_error = (actual_h - ref_h.to(dtype).float()).abs()
+    assert h_error.max().item() < 2e-2
+    assert h_error.mean().item() < 6e-4
+    # Row chunk_offsets[i] is the initial state itself.
+    first_rows = torch.tensor(offsets[:-1], device="cuda")
+    assert torch.equal(h[first_rows], h0.to(dtype))
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_correlated_long_sequence_stable(state_dtype: torch.dtype):
+    """Correlated keys with slow decay and high beta must stay finite and
+    match the recurrent reference across many chunks."""
+    torch.manual_seed(7)
+    seq_len = 4096
+    num_k_heads, num_v_heads = 4, 8
+    head_k_dim, head_v_dim = 128, 128
+    dtype = torch.bfloat16
+
+    base_k = torch.randn(1, 1, num_k_heads, head_k_dim, device="cuda")
+    k = F.normalize(
+        base_k + 0.15 * torch.randn(1, seq_len, num_k_heads, head_k_dim, device="cuda"),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    q = F.normalize(
+        torch.randn(1, seq_len, num_k_heads, head_k_dim, device="cuda"),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    v = (
+        torch.randn(1, seq_len, num_v_heads, head_v_dim, device="cuda", dtype=dtype)
+        * 0.5
+    )
+    g = -torch.rand(1, seq_len, num_v_heads, device="cuda", dtype=torch.float32) * 0.04
+    beta = 0.85 + 0.12 * torch.rand(
+        1, seq_len, num_v_heads, device="cuda", dtype=torch.float32
+    )
+    h0 = torch.zeros(
+        1, num_v_heads, head_v_dim, head_k_dim, device="cuda", dtype=state_dtype
+    )
+    cu_seqlens = torch.tensor([0, seq_len], device="cuda", dtype=torch.int32)
+    chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, seq_len)
+
+    ref_o, ref_state = fused_recurrent_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0.to(torch.float32),
+        output_final_state=True,
+        cu_seqlens=cu_seqlens.to(torch.int64),
+        use_qk_l2norm_in_kernel=False,
+    )
+    actual_o, actual_state = chunk_gated_delta_rule_cutedsl(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0.clone(),
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(actual_o).all()
+    assert torch.isfinite(actual_state).all()
+    o_error = (actual_o.float() - ref_o.float()).abs()
+    state_error = (
+        actual_state.float() - ref_state.to(actual_state.dtype).float()
+    ).abs()
+    assert o_error.max().item() < 2e-3
+    assert o_error.mean().item() < 1e-4
+    assert state_error.max().item() < 2e-2
+    assert state_error.mean().item() < 1.2e-3
 
 
 if __name__ == "__main__":

@@ -19,8 +19,6 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl import (
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl_vision import (
     Qwen2_5VLVisionTransformer,
-    _vision_position_ids,
-    _vision_window_index,
 )
 from sglang.multimodal_gen.runtime.pipelines.longcat_image import LongCatImagePipeline
 from sglang.srt.distributed.utils import get_group_rank_size
@@ -194,22 +192,6 @@ def test_generate_pads_finished_rows_until_the_batch_stops():
     )
 
     assert generated.tolist() == [[1, 5, 0], [2, 4, 6]]
-
-
-def test_native_vision_indices_preserve_merged_token_groups():
-    grid_thw = torch.tensor([[1, 4, 4], [2, 2, 4]])
-    position_ids = _vision_position_ids(grid_thw, spatial_merge_size=2)
-    window_index, cu_window_seqlens = _vision_window_index(
-        grid_thw,
-        spatial_merge_size=2,
-        window_size=8,
-        patch_size=2,
-    )
-
-    assert position_ids.shape == (32, 2)
-    assert sorted(window_index.tolist()) == list(range(8))
-    assert cu_window_seqlens[0].item() == 0
-    assert cu_window_seqlens[-1].item() == 32
 
 
 def test_native_vision_keeps_rotary_trigonometry_in_fp32():

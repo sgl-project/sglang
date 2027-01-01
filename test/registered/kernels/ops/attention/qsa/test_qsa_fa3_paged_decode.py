@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.mem_cache_utils import routed
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
@@ -38,9 +39,10 @@ def _fresh_resolver():
 
 def _make_backend(k_pool, v_pool, req_to_token, graph_rows=0):
     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
-    layer_kv = SimpleNamespace(key=lambda: k_pool, value=lambda: v_pool)
-    backend.token_to_kv_pool = SimpleNamespace(
-        layer_router=SimpleNamespace(read=lambda layer_id: layer_kv)
+    backend.token_to_kv_pool = routed(
+        SimpleNamespace(
+            get_key_buffer=lambda _: k_pool, get_value_buffer=lambda _: v_pool
+        )
     )
     backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
     backend.qsa_profile = None
@@ -161,7 +163,9 @@ def _run(backend, q, indices, seq_lens, row_req, is_cuda_graph=False):
 
 
 def _check(out, ref):
-    torch.testing.assert_close(out.float(), ref, atol=2e-3, rtol=2e-2)
+    # FA3 rounds the softmax weights to bf16 before P @ V; measured on H200, that
+    # costs up to ~2.6e-3 on outputs near zero, so atol keeps a 2x margin.
+    torch.testing.assert_close(out.float(), ref, atol=5e-3, rtol=2e-2)
 
 
 @pytest.mark.parametrize(
@@ -178,7 +182,8 @@ def test_fa3_paged_matches_reference(layout, contexts):
         indices, seq_lens, row_req = _draft_decode_rows(contexts, seed=3)
     else:
         indices, seq_lens, row_req = _decode_rows(contexts, 1, seed=3)
-    q = torch.randn(indices.shape[0], Q_HEADS, HEAD_DIM, device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(4)
+    q = torch.randn(indices.shape[0], Q_HEADS, HEAD_DIM, generator=gen, device="cuda")
     q = (q * 4).bfloat16()  # sharp softmax, so a dropped key shows
     backend = _make_backend(k_pool, v_pool, req_to_token)
     out = _run(backend, q, indices, seq_lens, row_req)
