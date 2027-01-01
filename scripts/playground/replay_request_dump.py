@@ -13,55 +13,16 @@ import json
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
 from datetime import datetime
 
 import requests
 
 from sglang.benchmark.utils import set_ulimit
-from sglang.srt.utils.serialization import safe_pickle_load
-
-
-def normalize_mm_data_item(item):
-    if isinstance(item, dict) and "url" in item:
-        return item["url"]
-    return item
-
-
-def normalize_mm_data(data):
-    if data is None:
-        return None
-    if isinstance(data, list):
-        return [
-            (
-                [normalize_mm_data_item(item) for item in sublist]
-                if isinstance(sublist, list)
-                else normalize_mm_data_item(sublist)
-            )
-            for sublist in data
-        ]
-    return normalize_mm_data_item(data)
-
-
-def normalize_request_data(json_data):
-    """Normalize multimodal fields in request data for replay compatibility."""
-    for field in ["image_data", "video_data", "audio_data"]:
-        if field in json_data and json_data[field] is not None:
-            json_data[field] = normalize_mm_data(json_data[field])
-    return json_data
+from sglang.srt.observability.request_dump import generate_body, load_request_dump
 
 
 def read_records(files):
-    records = []
-    for f in files:
-        with open(f, "rb") as fh:
-            tmp = safe_pickle_load(fh)
-        if isinstance(tmp, dict) and "requests" in tmp:
-            records.extend(tmp["requests"])
-        else:
-            records.extend(tmp)
-
-    return records
+    return [record for f in files for record in load_request_dump(f)]
 
 
 def run_one_request_internal(record):
@@ -73,11 +34,11 @@ def run_one_request_internal(record):
     else:
         recorded_completion_tokens = ""
 
-    json_data = normalize_request_data(asdict(req))
-    stream = json_data["stream"]
+    json_data = generate_body(req)
+    stream = json_data.get("stream", False)
 
     if args.ignore_eos:
-        json_data["sampling_params"]["ignore_eos"] = True
+        json_data.setdefault("sampling_params", {})["ignore_eos"] = True
         if recorded_completion_tokens:
             json_data["sampling_params"]["max_new_tokens"] = recorded_completion_tokens
 
@@ -86,6 +47,8 @@ def run_one_request_internal(record):
         json=json_data,
         stream=stream,
     )
+    if not response.ok:
+        raise RuntimeError(f"{idx=}, {response.status_code}: {response.text}")
 
     if stream:
         for chunk in response.iter_lines(decode_unicode=False):
@@ -145,13 +108,22 @@ if __name__ == "__main__":
         "--input-file", type=str, default=None, help="Single pickle file to process"
     )
     parser.add_argument("--file-number", type=int, default=1)
-    parser.add_argument("--req-number", type=int, default=1000000)
+    parser.add_argument(
+        "--req-number",
+        type=int,
+        default=1000000,
+        help="Maximum requests to select after --req-start",
+    )
     parser.add_argument("--req-start", type=int, default=0)
     parser.add_argument("--parallel", type=int, default=512)
-    parser.add_argument("--idx", type=int, default=None)
+    parser.add_argument(
+        "--idx", type=int, help="Replay only this index within the selected requests"
+    )
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--speed", type=float, default=1)
     args = parser.parse_args()
+    if args.req_number < 0:
+        parser.error("--req-number must be non-negative")
 
     set_ulimit()
 
@@ -171,8 +143,9 @@ if __name__ == "__main__":
     records = read_records(files)
     # Sort by the receive time, before filtering
     records.sort(key=lambda x: x[-2])
-    records = records[args.req_start :]
-    if args.idx:
+    del records[: args.req_start]
+    del records[args.req_number :]
+    if args.idx is not None:
         records = [records[args.idx]]
         print(f"testing {args.idx=}")
         print(f"{records[0]}")

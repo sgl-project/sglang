@@ -8,16 +8,23 @@ from torch import nn
 
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
+    can_defer_qwen21_gated_residual,
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
+    can_use_qwen21_gated_resnorm,
+    can_use_xpu_layernorm_modulate,
     fused_complex_rope,
     fused_layernorm_modulate,
+    fused_packed_silu_mul_bitexact,
     fused_silu_mul_bitexact,
+    is_plain_layer_norm,
     qknorm_complex_rope_cuda,
     qknorm_complex_rope_pack_,
+    qwen21_gated_resnorm_output_only_raw,
+    qwen21_gated_resnorm_raw,
     residual_gate_add,
-    rmsnorm_preserve_reduction,
     tensors_equal,
+    xpu_layernorm_modulate,
 )
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
     qknorm_complex_rope_kv,
@@ -25,6 +32,8 @@ from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_triton import (
     qknorm_complex_rope,
 )
+from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     get_current_replay_token,
 )
@@ -35,8 +44,12 @@ from sglang.multimodal_gen.runtime.distributed import (
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
+    row_parallel_deferred,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_parallel_rank,
+    get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
 from sglang.multimodal_gen.runtime.layers.linear import (
@@ -45,12 +58,17 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import rope_positions
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    get_forward_context_or_none,
+    request_allows_lossless,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -65,10 +83,40 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 
 _is_cuda = current_platform.is_cuda()
+_is_xpu = current_platform.is_xpu()
+
+fused_inplace_qknorm_rope = None
+if _is_xpu:
+    try:
+        from sgl_kernel import fused_inplace_qknorm_rope
+    except ImportError:  # an sgl-kernel-xpu wheel without the op keeps the eager chain
+        pass
+_is_npu = current_platform.is_npu()
 
 logger = init_logger(__name__)
+
+# Optional wheel operators; a wheel that predates them fails this import and
+# the affected site then runs its eager chain.
+_npu_silu_mul = None
+_npu_rmsnorm_cast_before_weight = None
+if _is_npu:
+    try:
+        from sgl_kernel_npu.operators.diffusion import (
+            rmsnorm_cast_before_weight as _npu_rmsnorm_cast_before_weight,
+        )
+        from sgl_kernel_npu.operators.diffusion import silu_mul as _npu_silu_mul
+    except (ImportError, RuntimeError):
+        logger.warning_once(
+            "sgl_kernel_npu lacks a diffusion operator (silu_mul or "
+            "rmsnorm_cast_before_weight); the affected Qwen-Image 2.1 site "
+            "falls back to its eager chain."
+        )
+
 _ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 complex RoPE")
 _SILU_MUL_FUSION = BitExactFusionGate("Qwen-Image 2.1 SiLU-mul")
+_XPU_MODULATION_FUSION = BitExactFusionGate(
+    "Qwen-Image 2.1 XPU LayerNorm modulation", per_signature=True
+)
 _QK_ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 Q/K RMSNorm + complex RoPE")
 _KV_ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 K RMSNorm + RoPE + KV packing")
 _QK_ROPE_CUDA_FUSION = BitExactFusionGate(
@@ -83,8 +131,14 @@ _KV_PROJECT_INTO_FUSION = BitExactFusionGate(
 _QKV_PACK_FUSION = BitExactFusionGate(
     "Qwen-Image 2.1 packed Q/K/V projection written into the packed QKV buffer"
 )
-_QK_NORM_FUSION = BitExactFusionGate("Qwen-Image 2.1 Q/K RMSNorm")
 _MODULATION_FUSION = BitExactFusionGate("Qwen-Image 2.1 LayerNorm modulation")
+_GATED_RESNORM_FUSION = BitExactFusionGate(
+    "Qwen-Image 2.1 gated residual + LayerNorm modulation"
+)
+_GATED_RESNORM_OUTPUT_FUSION = BitExactFusionGate(
+    "Qwen-Image 2.1 output gated residual + LayerNorm modulation"
+)
+_QK_NORM_NPU_FUSION = BitExactFusionGate("Qwen-Image 2.1 Q/K RMSNorm on NPU")
 
 
 def build_layout(image_slots, image_shapes, axes_dims, device):
@@ -154,16 +208,6 @@ def apply_rope(x, rope):
     return _eager_rope(x, rope)
 
 
-def apply_qk_norm(x, norm):
-    if _is_cuda and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16):
-        return _QK_NORM_FUSION.run(
-            lambda: rmsnorm_preserve_reduction(x, norm.weight, norm.variance_epsilon),
-            lambda: norm(x),
-            logger=logger,
-        )
-    return norm(x)
-
-
 def apply_qk_norm_rope(x, norm, rope):
     if (
         _is_cuda
@@ -190,7 +234,69 @@ def apply_qk_norm_rope(x, norm, rope):
             lambda: apply_rope(norm(x), rope),
             logger=logger,
         )
+    if (
+        _is_npu
+        and _npu_rmsnorm_cast_before_weight is not None
+        and x.is_npu
+        and x.dtype in (torch.float16, torch.bfloat16)
+    ):
+        return _QK_NORM_NPU_FUSION.run(
+            lambda: apply_rope(
+                _npu_rmsnorm_cast_before_weight(x, norm.weight, norm.variance_epsilon),
+                rope,
+            ),
+            lambda: apply_rope(norm(x), rope),
+            logger=logger,
+        )
     return apply_rope(norm(x), rope)
+
+
+def apply_qk_norm_rope_xpu(q, k, norm_q, norm_k, rope):
+    """Q/K RMSNorm + complex RoPE in one sgl-kernel-xpu launch, in place on ``q``/``k``.
+
+    The kernel rounds once in fp32 where the eager chain rounds after every op, so only
+    requests at the ``lossless`` quality level or above take it. Returns ``(q, k)``, or
+    ``None`` (inputs untouched) when the installed wheel has no such op, the operands are
+    not ones the kernel takes, or the request asks for the eager numerics.
+    """
+    if not (
+        fused_inplace_qknorm_rope is not None
+        and q.device.type == "xpu"
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and k.dtype == q.dtype
+        and q.dim() == 4
+        and k.dim() == 4
+        and q.shape[:2] == k.shape[:2]
+        and q.shape[-1] == k.shape[-1]
+        and q.shape[-1] in (64, 128, 256)
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and rope.dtype == torch.complex64
+        and rope.shape == (q.shape[1], q.shape[-1] // 2)
+        and norm_q.variance_epsilon == norm_k.variance_epsilon
+        and norm_q.weight.dtype == q.dtype
+        and norm_k.weight.dtype == q.dtype
+        and request_allows_lossless()
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    logger.info_once("Qwen-Image 2.1 XPU Q/K RMSNorm + RoPE fusion active")
+    batch, seq_len, _, head_dim = q.shape
+    # the complex table [S, D/2] as the kernel's [cos | sin] fp32 cache
+    cos_sin_cache = torch.view_as_real(rope).transpose(1, 2).reshape(seq_len, head_dim)
+    fused_inplace_qknorm_rope(
+        q=q,
+        k=k,
+        q_weight=norm_q.weight,
+        k_weight=norm_k.weight,
+        cos_sin_cache=cos_sin_cache,
+        positions=rope_positions(0, seq_len, batch, q.device),
+        is_neox=False,
+        eps=norm_q.variance_epsilon,
+        head_dim=head_dim,
+        rope_dim=head_dim,
+    )
+    return q, k
 
 
 def can_project_into(layer, x):
@@ -257,6 +363,14 @@ def cat_outputs(outputs, dim=0):
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=dim)
 
 
+def projected_residual_gate_add(layer, hidden, residual, gate):
+    """``residual_gate_add(residual, layer(hidden), gate)``. On a two-rank TP
+    group the row-parallel ``layer``'s all-reduce is folded into the gate
+    kernel, which reads both ranks' partial sums."""
+    update = row_parallel_deferred(layer, hidden, residual)
+    return residual_gate_add(residual, update, gate)
+
+
 def apply_modulation(x, norm, scale):
     if x.is_cuda and can_use_fused_layernorm_modulate(x.dtype, x.shape[-1]):
         return _MODULATION_FUSION.run(
@@ -264,7 +378,61 @@ def apply_modulation(x, norm, scale):
             lambda: norm(x) * (1 + scale),
             logger=logger,
         )
+    elif x.is_xpu and can_use_xpu_layernorm_modulate(x.dtype, x.shape[-1]):
+        sig = (x.device, x.dtype, x.shape, x.stride(), scale.stride(), norm.eps)
+        if torch.compiler.is_compiling() or (
+            not _XPU_MODULATION_FUSION.is_verified(sig)
+            and torch.xpu.is_current_stream_capturing()
+        ):
+            return norm(x) * (1 + scale)
+        return _XPU_MODULATION_FUSION.run(
+            lambda: xpu_layernorm_modulate(x, scale.squeeze(1), None, norm.eps),
+            lambda: norm(x) * (1 + scale),
+            sig=sig,
+            logger=logger,
+        )
     return norm(x) * (1 + scale)
+
+
+def apply_gated_resnorm(residual, update, gate, norm, scale):
+    if (
+        _is_cuda
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and can_use_qwen21_gated_resnorm(residual, update, gate, scale)
+        and _GATED_RESNORM_FUSION.can_attempt_once()
+    ):
+
+        def _reference():
+            updated = residual_gate_add(residual, update, gate)
+            return apply_modulation(updated, norm, scale), updated
+
+        return _GATED_RESNORM_FUSION.run(
+            lambda: qwen21_gated_resnorm_raw(residual, update, gate, scale, norm.eps),
+            _reference,
+            equal=tensors_equal,
+            logger=logger,
+        )
+    updated = residual_gate_add(residual, update, gate)
+    return apply_modulation(updated, norm, scale), updated
+
+
+def apply_gated_resnorm_output_only(residual, update, gate, norm, scale):
+    if (
+        _is_cuda
+        and is_plain_layer_norm(norm, residual.shape[-1])
+        and can_use_qwen21_gated_resnorm(residual, update, gate, scale)
+        and _GATED_RESNORM_OUTPUT_FUSION.can_attempt_once()
+    ):
+        return _GATED_RESNORM_OUTPUT_FUSION.run(
+            lambda: qwen21_gated_resnorm_output_only_raw(
+                residual, update, gate, scale, norm.eps
+            ),
+            lambda: apply_modulation(
+                residual_gate_add(residual, update, gate), norm, scale
+            ),
+            logger=logger,
+        )
+    return apply_modulation(residual_gate_add(residual, update, gate), norm, scale)
 
 
 class QwenImage21ZeroCenterRMSNorm(nn.Module):
@@ -356,14 +524,32 @@ class QwenImage21FeedForward(nn.Module):
         )
 
     def pack_gate_up_weights(self):
-        """Share one [2F, C] INT8 weight and [2F, 1] scale storage between gate_layer
-        and proj so the comfy_kitchen path projects both with one GEMM.
+        """Share gate/up storage for SM120 BF16 or comfy_kitchen INT8 projections.
 
-        As with ``pack_qkv_weights``, parameters keep their names and shapes and
-        no reference to the shared storage is kept. Layers that are not plain
-        comfy_kitchen INT8 projections are left alone.
+        Parameter names and shapes stay intact. Views are re-derived from the
+        parameters so offload can release the storage, as with packed QKV.
         """
         gate, up = self.gate_layer, self.proj
+        if (
+            all(
+                type(layer) is ColumnParallelLinear
+                and isinstance(layer.quant_method, UnquantizedLinearMethod)
+                and layer.bias is None
+                and not layer.gather_output
+                and layer.tp_size == 1
+                and layer.weight.is_cuda
+                and layer.weight.dtype is torch.bfloat16
+                and layer.weight.shape == (12288, 4096)
+                and layer.weight.is_contiguous()
+                for layer in (gate, up)
+            )
+            and _is_cuda
+            and torch.cuda.get_device_capability(gate.weight.device) == (12, 0)
+        ):
+            if _stacked_rows(gate.weight, up.weight) is None:
+                weight = torch.cat([gate.weight.data, up.weight.data], dim=0)
+                gate.weight.data, up.weight.data = weight.chunk(2, dim=0)
+            return
         if self.packed_gate_up() is not None:
             return
         if not (
@@ -413,7 +599,25 @@ class QwenImage21FeedForward(nn.Module):
         self.pack_gate_up_weights()
         return module
 
-    def forward(self, x):
+    def forward(self, x, use_packed_bf16=False, project_out=True):
+        # project_out=False returns ``out``'s input; the comfy_kitchen MLP never
+        # runs then, since it needs a TP group of one.
+        # GEMM width can change rounding. Only use the measured target lengths;
+        # exact/lossless and conditioning prefixes keep separate projections.
+        if (
+            use_packed_bf16
+            and not torch.compiler.is_compiling()
+            and x.dim() == 3
+            and x.shape[0] == 1
+            and x.shape[1] in (1024, 4096)
+            and can_project_into(self.gate_layer, x)
+            and can_project_into(self.proj, x)
+            and x.device == self.gate_layer.weight.device == self.proj.weight.device
+        ):
+            weight = _stacked_rows(self.gate_layer.weight, self.proj.weight)
+            if weight is not None:
+                hidden = fused_packed_silu_mul_bitexact(nn.functional.linear(x, weight))
+                return self.out(hidden)[0] if project_out else hidden
         # Storage-identity checks cannot be traced; a compiled graph keeps the
         # separate projections.
         packed = None if torch.compiler.is_compiling() else self.packed_gate_up()
@@ -428,9 +632,20 @@ class QwenImage21FeedForward(nn.Module):
                 lambda: nn.functional.silu(gate) * value,
                 logger=logger,
             )
+        elif (
+            _is_npu
+            and _npu_silu_mul is not None
+            and gate.is_npu
+            and gate.dtype is torch.bfloat16
+        ):
+            hidden = _SILU_MUL_FUSION.run(
+                lambda: _npu_silu_mul(gate, value),
+                lambda: nn.functional.silu(gate) * value,
+                logger=logger,
+            )
         else:
             hidden = nn.functional.silu(gate) * value
-        return self.out(hidden)[0]
+        return self.out(hidden)[0] if project_out else hidden
 
 
 class QwenImage21Attention(nn.Module):
@@ -470,7 +685,10 @@ class QwenImage21Attention(nn.Module):
             self.heads, self.head_dim, supported_attention_backends=backends
         )
         self.target_attn = USPAttention(
-            self.heads, self.head_dim, supported_attention_backends=backends
+            self.heads,
+            self.head_dim,
+            supported_attention_backends=backends,
+            global_num_heads=ac.num_attention_heads,
         )
 
     def pack_qkv_weights(self):
@@ -564,6 +782,9 @@ class QwenImage21Attention(nn.Module):
 
     def qkv(self, x, rope):
         q, k, v = self.project_qkv(x)
+        fused = apply_qk_norm_rope_xpu(q, k, self.norm_q, self.norm_k, rope)
+        if fused is not None:
+            return *fused, v
         return (
             apply_qk_norm_rope(q, self.norm_q, rope),
             apply_qk_norm_rope(k, self.norm_k, rope),
@@ -768,7 +989,13 @@ class QwenImage21Attention(nn.Module):
                     rows = kp.shape[1]
                     cache.update(qkv=qkv, key=k_out[:, :rows], value=v_out[:, :rows])
                 return self.attend_target(*cuda_packed, prefix_pad), prefix_output
-        q = apply_qk_norm_rope(q, self.norm_q, rope)
+        # The XPU helper only takes XPU tensors and mutates q and k in place; the CUDA K
+        # fusion below only takes CUDA tensors, so at most one of them applies to k.
+        xpu_qk = apply_qk_norm_rope_xpu(q, k, self.norm_q, self.norm_k, rope)
+        if xpu_qk is None:
+            q = apply_qk_norm_rope(q, self.norm_q, rope)
+        else:
+            q, k = xpu_qk
         packed = None
         if (
             get_sp_world_size() == 1
@@ -795,7 +1022,8 @@ class QwenImage21Attention(nn.Module):
         if packed is not None:
             out = self.attend_target(q, *packed, prefix_pad)
         else:
-            k = apply_qk_norm_rope(k, self.norm_k, rope)
+            if xpu_qk is None:
+                k = apply_qk_norm_rope(k, self.norm_k, rope)
             if prefix_pad is None:
                 out = self.target_attn.forward_with_replicated_kv_prefix(
                     q, kp, vp, k, v
@@ -806,7 +1034,66 @@ class QwenImage21Attention(nn.Module):
                 )
         return out, prefix_output
 
-    def forward(self, x, ropes, prefixes, layouts, caches, prefix_pad):
+    def _can_overlap_target_projections(self, x):
+        if (
+            not _is_cuda
+            or get_sp_world_size() != 2
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or get_ulysses_parallel_world_size() != 2
+            or get_tp_world_size() != 1
+        ):
+            return False
+
+        # Leave the head-group pipeline and peer transports in control when enabled.
+        if (
+            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS != 0
+            or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+            or envs.SGLANG_DIFFUSION_IPC_A2A
+            or envs.SGLANG_DIFFUSION_IPC_A2A_MULTI is not False
+        ):
+            return False
+
+        return (
+            not self.target_attn.skip_sequence_parallel
+            and self.target_attn.sp_attention_mode == "ulysses"
+            and self.heads % 2 == 0
+            and x.is_cuda
+            and torch.cuda.get_device_capability(x.device) == (12, 0)
+            and all(
+                can_project_into(layer, x)
+                for layer in (self.to_q, self.to_k, self.to_v)
+            )
+        )
+
+    def forward(
+        self, x, ropes, prefixes, layouts, caches, prefix_pad, project_out=True
+    ):
+        if (
+            x.shape[0] == 1
+            and len(layouts) == 1
+            and prefix_pad is None
+            and caches[0]
+            and self._can_overlap_target_projections(x)
+        ):
+            cache = caches[0]
+            shape = (self.heads, self.head_dim)
+            q = self.to_q(x)[0].unflatten(-1, shape)
+
+            def project_k():
+                k = self.to_k(x)[0].unflatten(-1, shape)
+                return apply_qk_norm_rope(k, self.norm_k, ropes[0])
+
+            out = self.target_attn.forward_ulysses_kv_prefix(
+                apply_qk_norm_rope(q, self.norm_q, ropes[0]),
+                cache["key"],
+                cache["value"],
+                project_k,
+                lambda: self.to_v(x)[0].unflatten(-1, shape),
+                get_forward_context().attn_metadata,
+            ).flatten(2)
+            return (self.to_out[0](out)[0] if project_out else out), [None]
+
         # batch target projections while retaining each sample's unpadded prefix
         packed = self._project_qkv_packed(x, layouts, caches)
         qkv = None
@@ -837,7 +1124,10 @@ class QwenImage21Attention(nn.Module):
             )
             outputs.append(out)
             prefix_outputs.append(prefix_out)
-        return self.to_out[0](cat_outputs(outputs).flatten(2))[0], prefix_outputs
+        hidden = cat_outputs(outputs).flatten(2)
+        if not project_out:
+            return hidden, prefix_outputs
+        return self.to_out[0](hidden)[0], prefix_outputs
 
 
 class QwenImage21TransformerBlock(nn.Module):
@@ -865,6 +1155,8 @@ class QwenImage21TransformerBlock(nn.Module):
         ropes,
         caches,
         prefix_pad,
+        use_packed_bf16_mlp=False,
+        defer_output_residual=False,
     ):
         # Cache-DiT's UnifiedBlocks forwards the same args to every layer.
         # Slice here so prefix KV stays per-layer after that wrap.
@@ -878,27 +1170,64 @@ class QwenImage21TransformerBlock(nn.Module):
             else None
             for state, cache in zip(prefix_states, caches, strict=True)
         ]
+        # two-rank TP: the block's row-parallel outputs skip their all-reduce
+        peer_partials = (
+            _is_cuda and get_tp_world_size() == 2 and not torch.compiler.is_compiling()
+        )
+        if isinstance(hidden_states, tuple):
+            normed_hidden, hidden_states = apply_gated_resnorm(
+                *hidden_states, self.img_norm1, scale1
+            )
+        else:
+            normed_hidden = apply_modulation(hidden_states, self.img_norm1, scale1)
         attention, prefix_attentions = self.attn(
-            apply_modulation(hidden_states, self.img_norm1, scale1),
+            normed_hidden,
             ropes,
             prefixes,
             layouts,
             caches,
             prefix_pad,
+            project_out=not peer_partials,
         )
-        hidden_states = residual_gate_add(hidden_states, attention, gate1)
-        hidden_states = residual_gate_add(
-            hidden_states,
-            self.img_mlp(apply_modulation(hidden_states, self.img_norm2, scale2)),
-            gate2,
-        )
+        if peer_partials:
+            hidden_states = projected_residual_gate_add(
+                self.attn.to_out[0], attention, hidden_states, gate1
+            )
+            hidden_states = projected_residual_gate_add(
+                self.img_mlp.out,
+                self.img_mlp(
+                    apply_modulation(hidden_states, self.img_norm2, scale2),
+                    use_packed_bf16=use_packed_bf16_mlp,
+                    project_out=False,
+                ),
+                hidden_states,
+                gate2,
+            )
+        else:
+            normed_mlp, hidden_states = apply_gated_resnorm(
+                hidden_states, attention, gate1, self.img_norm2, scale2
+            )
+            mlp_out = self.img_mlp(
+                normed_mlp,
+                use_packed_bf16=use_packed_bf16_mlp,
+            )
+            if (
+                defer_output_residual
+                and can_defer_qwen21_gated_residual(hidden_states, mlp_out, gate2)
+                and _GATED_RESNORM_FUSION.can_attempt_once()
+            ):
+                hidden_states = (hidden_states, mlp_out, gate2)
+            else:
+                hidden_states = residual_gate_add(hidden_states, mlp_out, gate2)
         for state, attention in zip(prefix_states, prefix_attentions, strict=True):
             if attention is not None:
                 _, pg1, ps2, pg2 = prefix_modulation
-                prefix = residual_gate_add(state["hidden_states"], attention, pg1)
+                normed_prefix, prefix = apply_gated_resnorm(
+                    state["hidden_states"], attention, pg1, self.img_norm2, ps2
+                )
                 state["hidden_states"] = residual_gate_add(
                     prefix,
-                    self.img_mlp(apply_modulation(prefix, self.img_norm2, ps2)),
+                    self.img_mlp(normed_prefix),
                     pg2,
                 )
         return hidden_states
@@ -911,9 +1240,10 @@ class QwenImage21OutputNorm(nn.Module):
         self.norm = nn.LayerNorm(dim, eps=eps, elementwise_affine=False)
 
     def forward(self, x, temb):
-        return apply_modulation(
-            x, self.norm, self.linear(nn.functional.silu(temb))[:, None]
-        )
+        scale = self.linear(nn.functional.silu(temb))[:, None]
+        if isinstance(x, tuple):
+            return apply_gated_resnorm_output_only(*x, self.norm, scale)
+        return apply_modulation(x, self.norm, scale)
 
 
 _FUSED_GATE_UP = ".img_mlp.gate_up"
@@ -960,6 +1290,12 @@ def _split_fused_gate_up_lora(adapter, *, ffn_dim):
 
 
 class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
+    # PrefixPad reads the row count only at eager attention breaks.
+    _bcg_host_inputs = ("prefix_pad",)
+    # The padder owns one immutable pack per request, CFG branch and bucket.
+    # All graph segments read it without writing to it. Only repeated replays
+    # of the same pack into the same graph can omit the input copy.
+    _bcg_readonly_inputs = ("prefix_kv",)
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
         AttentionBackendEnum.SAGE_ATTN,
@@ -981,6 +1317,25 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         "norm_out.",
         "proj_out.",
     )
+
+    @staticmethod
+    def _bcg_owns_input(tensor: torch.Tensor) -> bool:
+        # Direct callers may pass arbitrary aliases as prefix_kv. Only the
+        # current branch's private pack has the immutable-after-prefill contract.
+        context = get_forward_context_or_none()
+        batch = context.forward_batch if context else None
+        if not getattr(batch, "extra", None):
+            return False
+        branch = (
+            "qwen21_negative"
+            if getattr(batch, "is_cfg_negative", False)
+            else "qwen21_positive"
+        )
+        caches = batch.extra.get(branch, {}).get("prefix_caches")
+        if not caches or len(caches) != 1 or not caches[0]:
+            return False
+        packed = caches[0][0].get("bcg_prefix")
+        return packed is not None and packed[1] is tensor
 
     def __init__(self, config, hf_config, quant_config=None, **kwargs):
         super().__init__(config, hf_config=hf_config, **kwargs)
@@ -1023,6 +1378,26 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
             adapter, ffn_dim=self.config.hidden_size * self.config.mlp_ratio
         )
 
+    @staticmethod
+    def _can_defer_block_boundary(blocks, norm_out) -> bool:
+        if (
+            not _is_cuda
+            or get_tp_world_size() == 2
+            or torch.compiler.is_compiling()
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or type(norm_out) is not QwenImage21OutputNorm
+            or norm_out._forward_pre_hooks
+            or norm_out._forward_hooks
+        ):
+            return False
+        return all(
+            type(block) is QwenImage21TransformerBlock
+            and not block._forward_pre_hooks
+            and not block._forward_hooks
+            for block in blocks
+        )
+
     def prepare_modulation(self, temb):
         # All blocks share these gates. Preserve the native tanh and its dtype,
         # but compute it once per timestep instead of once per block.
@@ -1041,10 +1416,14 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         prefix_pad=None,
         **kwargs,
     ):
+        forward_batch = get_forward_context().forward_batch
+        use_packed_bf16_mlp = forward_batch is not None and quality_allows(
+            forward_batch.sampling_params.quality, "high"
+        )
         if isinstance(encoder_hidden_states, list):
             encoder_hidden_states = encoder_hidden_states[0]
         if prefix_kv is not None:
-            # BCG stacks every layer's padded prefix K/V so a replay copies one input
+            # The per-layer views alias the BCG input and must stay read-only.
             prefix_caches = [
                 [
                     {"key": key, "value": value}
@@ -1091,17 +1470,35 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
         # Same extras for every block so Cache-DiT's UnifiedBlocks wrap is valid.
         # Each block slices prefix_caches by _layer_id. Visit once per layer for
         # layerwise offload.
+        defer_boundary = self._can_defer_block_boundary(
+            self.transformer_blocks, self.norm_out
+        )
         for block in self.transformer_blocks:
-            images = block(
-                images,
-                modulation,
-                prefix_states,
-                prefix_modulation,
-                layouts,
-                ropes,
-                prefix_caches,
-                prefix_pad,
-            )
+            if defer_boundary:
+                images = block(
+                    images,
+                    modulation,
+                    prefix_states,
+                    prefix_modulation,
+                    layouts,
+                    ropes,
+                    prefix_caches,
+                    prefix_pad,
+                    use_packed_bf16_mlp=use_packed_bf16_mlp,
+                    defer_output_residual=True,
+                )
+            else:
+                images = block(
+                    images,
+                    modulation,
+                    prefix_states,
+                    prefix_modulation,
+                    layouts,
+                    ropes,
+                    prefix_caches,
+                    prefix_pad,
+                    use_packed_bf16_mlp=use_packed_bf16_mlp,
+                )
         output = self.proj_out(self.norm_out(images, temb))
         if sp > 1:
             output = sequence_model_parallel_all_gather(output, dim=1)

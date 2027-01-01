@@ -6,7 +6,7 @@ import pytest
 from sglang.srt.layers.attention import vision
 from sglang.test.ci.ci_register import register_xpu_ci
 
-register_xpu_ci(est_time=300, suite="stage-a-test-1-gpu-xpu")
+register_xpu_ci(est_time=300, suite="extra-test-1-gpu-xpu")
 
 
 @pytest.mark.parametrize(
@@ -49,6 +49,53 @@ def test_xpu_backend_selection_priority(
     backend = vision.VisionAttention._determine_attention_backend(None, passed_backend)
 
     assert backend == expected
+
+
+@pytest.mark.parametrize(
+    ("head_dims", "head_size", "expected"),
+    [
+        (vision._XPU_VISION_ATTN_HEAD_DIMS_XE2, 64, "xpu_attn"),
+        (vision._XPU_VISION_ATTN_HEAD_DIMS_XE2, 80, "xpu_attn"),
+        (vision._XPU_VISION_ATTN_HEAD_DIMS_XE2, 88, "sdpa"),  # Llama-4 vision
+        (vision._XPU_VISION_ATTN_HEAD_DIMS_XE3P, 128, "xpu_attn"),
+        (vision._XPU_VISION_ATTN_HEAD_DIMS_XE3P, 80, "sdpa"),  # Xe2-only dim
+        (vision._XPU_VISION_ATTN_HEAD_DIMS_XE3P, 256, "sdpa"),  # Xe2-only dim
+        (vision._XPU_VISION_ATTN_HEAD_DIMS_XE3P, 88, "sdpa"),
+    ],
+)
+def test_xpu_backend_falls_back_to_sdpa_for_unsupported_head_dim(
+    monkeypatch, head_dims, head_size, expected
+):
+    monkeypatch.setattr(
+        vision, "get_mm", lambda: SimpleNamespace(mm_attention_backend=None)
+    )
+    monkeypatch.setattr(vision, "_xpu_vision_attn_head_dims", lambda: head_dims)
+
+    backend = vision.VisionAttention._determine_attention_backend(
+        None, None, head_size=head_size
+    )
+
+    assert backend == expected
+
+
+@pytest.mark.parametrize(
+    ("is_xe2", "is_xe3", "expected"),
+    [
+        (True, False, vision._XPU_VISION_ATTN_HEAD_DIMS_XE2),
+        (False, True, vision._XPU_VISION_ATTN_HEAD_DIMS_XE3P),
+        (False, False, frozenset({64, 72, 96, 128})),  # unknown arch
+    ],
+)
+def test_xpu_vision_attn_head_dims_follow_arch(monkeypatch, is_xe2, is_xe3, expected):
+    import sgl_kernel.utils
+
+    monkeypatch.setattr(sgl_kernel.utils, "is_xe2_arch", lambda: is_xe2)
+    monkeypatch.setattr(sgl_kernel.utils, "is_xe3_arch", lambda: is_xe3)
+    vision._xpu_vision_attn_head_dims.cache_clear()
+    try:
+        assert vision._xpu_vision_attn_head_dims() == expected
+    finally:
+        vision._xpu_vision_attn_head_dims.cache_clear()
 
 
 if __name__ == "__main__":

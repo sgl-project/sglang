@@ -16,6 +16,7 @@ from sglang.srt.arg_groups.arg_utils import (
     Arg,
 )
 from sglang.srt.arg_groups.argparse_actions import LoRAPathAction
+from sglang.srt.arg_groups.choices import LORA_BACKEND_CHOICES
 from sglang.srt.lora.lora_registry import LoRARef
 
 SUPPORTED_LORA_TARGET_MODULES = [
@@ -27,7 +28,13 @@ SUPPORTED_LORA_TARGET_MODULES = [
     "kv_a_proj_with_mqa",
     "q_b_proj",
     "kv_b_proj",
+    "wq_a",
+    "wkv",
+    "compressor.wkv",
+    "compressor.wgate",
     "wq_b",
+    "wo_a",
+    "wo_b",
     "wk",
     "weights_proj",
     "gate_proj",
@@ -74,6 +81,7 @@ class Lora(msgspec.Struct):
             choices=SUPPORTED_LORA_TARGET_MODULES + [LORA_TARGET_ALL_MODULES],
         ),
     ] = None
+    dsv41_lora_can_fuse_wqa_wkv: A[bool, Arg(no_cli=True, resolvable=True)] = False
     lora_paths: A[
         Optional[Union[dict[str, str], List[dict[str, str]], List[str], List[LoRARef]]],
         Arg(
@@ -82,18 +90,18 @@ class Lora(msgspec.Struct):
             action_kwargs={"type": str, "nargs": "*"},
         ),
     ] = None
-    max_loaded_loras: A[
+    max_host_loras: A[
         Optional[int],
-        "If specified, it limits the maximum number of LoRA adapters loaded in CPU memory at a time. The value must be greater than or equal to `--max-loras-per-batch`.",
+        "Maximum number of LoRA adapters held in host (CPU) memory at a time; beyond it, the least recently used unpinned adapter is unloaded when another is loaded. Must be >= `--max-device-loras`. Unset means no limit.",
     ] = None
-    max_loras_per_batch: A[
+    max_device_loras: A[
         int,
-        "GPU pool capacity in distinct adapter IDs, including None for base-model requests. With pipeline parallelism, shared across all in-flight microbatches.",
+        "GPU LoRA pool size in adapter slots, including the slot for base-model requests: a batch holds at most this many distinct adapters, and pinned adapters keep their slots. Must be <= `--max-host-loras`. With pipeline parallelism, shared across all in-flight microbatches.",
     ] = 8
-    lora_eviction_policy: A[
+    device_lora_eviction_policy: A[
         str,
         Arg(
-            help="LoRA adapter eviction policy when memory pool is full. 'lru': Least Recently Used (default, better cache efficiency). 'fifo': First-In-First-Out.",
+            help="Eviction policy of the GPU LoRA pool when it is full. 'lru': Least Recently Used (default, better cache efficiency). 'fifo': First-In-First-Out. The host tier (`--max-host-loras`) is always LRU.",
             choices=["lru", "fifo"],
         ),
     ] = "lru"
@@ -101,7 +109,7 @@ class Lora(msgspec.Struct):
         str,
         Arg(
             help="Choose the kernel backend for multi-LoRA serving.",
-            choices=["triton", "csgmv", "ascend", "torch_native", "triton_v2"],
+            choices=LORA_BACKEND_CHOICES,
         ),
     ] = "csgmv"
     max_lora_chunk_size: A[
@@ -114,7 +122,7 @@ class Lora(msgspec.Struct):
     experts_shared_outer_loras: A[
         Optional[bool],
         Arg(
-            help="Force shared outer LoRA mode for MoE models. When set, w1/w3 lora_A and w2 lora_B are shared across experts (expert_dim=1). Use --no-experts-shared-outer-loras to force disable. By default this is auto-detected from adapter weights.",
+            help="Require shared MoE outer factors (expert_dim=1 for w1/w3 lora_A and w2 lora_B). Use --no-experts-shared-outer-loras to require per-expert factors. By default, infer the layout from preloaded adapters or fall back to per-expert factors. Hot-loaded adapters must match the selected layout.",
             action=argparse.BooleanOptionalAction,
         ),
     ] = None
