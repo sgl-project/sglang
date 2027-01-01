@@ -904,8 +904,15 @@ The [1080p path](#optional-1080p-refinement) used FlexAttention in the refiner. 
 
 **Single GPU** (GPTQ INT4, 126 frames at 25 fps, D2, S7). The 1080p runs used Sol-Attn2 with `min_seq_len=16384` on Base.
 
-- RTX 5090 took 760.02 s with Sol v1 and 616.26 s with Sol-Attn2 at 720p (29.65 GiB peak). Two-stage 1080p took 572.65 s (31.15 GiB).
-- RTX PRO 6000 Blackwell completed both Sol-Attn2 runs, peaking at 89.22 GiB for 720p and 70.22 GiB for 1080p.
+<table>
+  <thead><tr><th>GPU</th><th>Sol v1 720p</th><th>Sol-Attn2 720p</th><th>Sol-Attn2 + Refiner 1080p</th><th>Peak VRAM at 1080p</th></tr></thead>
+  <tbody>
+    <tr><td>RTX 5090</td><td>760 s</td><td>616 s</td><td>573 s</td><td>31.15 GiB</td></tr>
+    <tr><td>RTX PRO 6000 Blackwell</td><td>528 s</td><td>557 s</td><td>692 s</td><td>70.22 GiB</td></tr>
+  </tbody>
+</table>
+
+The RTX PRO 6000 runs kept 338.94 GiB of weights resident in host RAM.
 
 <a id="multi-node-scaling-2-x-8-mi355x" />
 
