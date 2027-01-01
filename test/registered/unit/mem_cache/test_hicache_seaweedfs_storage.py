@@ -396,6 +396,40 @@ class TestSeaweedFSStore(CustomTestCase):
         self.assertEqual(result.kv_hit_pages, NUM_PAGES - 1)
         self.assertEqual(result.extra_pool_hit_pages[PoolName.MAMBA], NUM_PAGES - 1)
 
+    def test_v2_exists_intersects_sparse_trailing_pools(self):
+        store, _, _, keys, transfers = self._v2_store()
+        store.batch_set_v2(transfers)
+        # Keep MAMBA at 1-based pages {1, 3} and SWA at {1, 2}.
+        for missing_idx in (1, 3):
+            store._s3.delete_object(
+                Bucket=self.bucket, Key=store._object_key(f"{keys[missing_idx]}.mamba")
+            )
+        for swa_idx in (0, 1):
+            store._s3.put_object(
+                Bucket=self.bucket,
+                Key=store._object_key(
+                    store._component_key(keys[swa_idx], PoolName.SWA)
+                ),
+                Body=b"swa",
+            )
+        mamba = PoolTransfer(
+            name=PoolName.MAMBA,
+            keys=keys[:1],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        swa = PoolTransfer(
+            name=PoolName.SWA,
+            keys=keys[:1],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        result = store.batch_exists_v2(keys, [mamba, swa])
+        self.assertEqual(result.kv_hit_pages, 1)
+        self.assertEqual(result.restorable_prefix_pages, [1])
+        self.assertEqual(
+            result.extra_pool_hit_pages,
+            {PoolName.KV: NUM_PAGES, PoolName.MAMBA: 3, PoolName.SWA: 2},
+        )
+
     def test_v2_exists_without_kv_prefix_is_empty(self):
         store, _, _, keys, _ = self._v2_store()
         side = PoolTransfer(name=PoolName.MAMBA, keys=keys)
