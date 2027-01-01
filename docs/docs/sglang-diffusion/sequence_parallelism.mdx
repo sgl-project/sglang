@@ -8,28 +8,41 @@ metatags:
 Sequence parallelism splits long image or video latent sequences across GPUs. In SGLang Diffusion, the public controls are:
 
 - `--sp-degree`: total sequence parallel degree
-- `--ulysses-degree`: Ulysses parallel degree
-- `--ring-degree`: ring parallel degree
-- `--kv-gather-degree`: K/V-gather parallel degree, an alternative to Ulysses and ring
+- `--ulysses-degree`: inner Ulysses parallel degree (head-sharded all-to-all)
+- `--ring-degree`: outer ring parallel degree (P2P K/V rotation)
+- `--kv-gather-degree`: outer K/V-gather parallel degree (one K/V all-gather)
 
-The degrees must satisfy:
+The degrees satisfy:
 
 ```text
-sp_degree = ulysses_degree * ring_degree
+sp_degree = ulysses_degree * ring_degree * kv_gather_degree
 ```
 
-or `sp_degree = kv_gather_degree` for K/V gather.
+with at most one of `--ring-degree > 1` and `--kv-gather-degree > 1` (they
+occupy the same outer sequence-sharding slot and are mutually exclusive).
+`--ulysses-degree` composes with either `--ring-degree` (2D Ulysses × Ring) or
+`--kv-gather-degree` (2D Ulysses × K/V-Gather).
 
-Ulysses uses all-to-all to redistribute sequence shards over attention heads.
-K/V gather keeps queries sequence-sharded and all-gathers keys and values, then
-computes each rank's local output directly. It supports non-causal attention
-only and does not compose with `--ulysses-degree` or `--ring-degree` yet.
-Varlen calls through the legacy `UlyssesAttention` adapter and video sparse
-attention are not supported. When no degree is set explicitly, `--sp-degree 2`
-picks K/V gather, and larger SP degrees pick Ulysses unless the DiT's head
-count does not divide by the SP degree, in which case they pick K/V gather;
-under that automatic choice, attention calls K/V gather cannot take fall back to the Ulysses
-exchange, while an explicit `--kv-gather-degree` fails instead.
+Ulysses uses all-to-all to redistribute sequence shards over attention heads,
+supporting GQA KV-head replication when `local_kv_heads` does not divide
+`ulysses_degree` and generic MHA head padding when an explicit Ulysses degree
+does not divide `local_q_heads`.
+K/V gather keeps queries sequence-sharded inside the outer group and
+all-gathers keys and values, then computes each rank's local output directly.
+It supports non-causal attention only; varlen calls (`seq_lens`) and video
+sparse attention are not supported.
+
+When no SP sub-degree is set explicitly:
+
+- `--sp-degree 2` defaults to 1D `kv_gather_degree=2` (its measured-win zone;
+  layers or DiTs that cannot take K/V gather fall back to 2-rank Ulysses).
+- Higher SP degrees select Ulysses when TP-local query heads divide `sp_degree`.
+- When TP-local query heads do not divide `sp_degree`, the launcher factors
+  `u = gcd(local_q_heads, sp_degree)`: if `u > 1`, it selects **2D
+  `ulysses_degree=u, kv_gather_degree=sp_degree // u`** (for example, 30 heads
+  on 4 GPUs → `U=2 × K=2`, on 8 GPUs → `U=2 × K=4`; 20 heads on 8 GPUs →
+  `U=4 × K=2`), cutting K/V-gather traffic by `u`×; if `u == 1`, it selects 1D
+  `kv_gather_degree=sp_degree`.
 
 Use SP when sequence length or video shape makes the DiT forward pass the bottleneck and the model supports sequence sharding. For latency-oriented multi-GPU Qwen/Wan deployments, also compare against CFG parallelism and FSDP; SP is not automatically the best multi-GPU setting for every model.
 
@@ -54,14 +67,14 @@ Use SP when sequence length or video shape makes the DiT forward pass the bottle
     <tr>
       <td style={{padding: "9px 12px"}}><code>{"--ulysses-degree"}</code></td>
       <td style={{padding: "9px 12px"}}>All-to-all before and after attention</td>
-      <td style={{padding: "9px 12px"}}>Full sequence with a shard of the attention heads during attention</td>
-      <td style={{padding: "9px 12px"}}>Attention head divisibility must match the Ulysses degree</td>
+      <td style={{padding: "9px 12px"}}>This outer rank's sequence segment (<code>S / outer_degree</code>, or the full sequence when <code>ring_degree = kv_gather_degree = 1</code>) with a shard of the attention heads</td>
+      <td style={{padding: "9px 12px"}}>GQA KV heads replicate automatically when <code>local_q_heads % ulysses_degree == 0</code>; MHA layers zero-pad heads for non-divisible explicit degrees</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}><code>{"--kv-gather-degree"}</code></td>
-      <td style={{padding: "9px 12px"}}>All-gather K and V; Q and output remain sequence-sharded</td>
-      <td style={{padding: "9px 12px"}}>Replicates full K and V within the SP group</td>
-      <td style={{padding: "9px 12px"}}>Non-causal attention; no Ulysses or ring degree; no legacy varlen or video sparse attention</td>
+      <td style={{padding: "9px 12px"}}>All-gather K and V across the outer group; Q and output stay sequence-sharded</td>
+      <td style={{padding: "9px 12px"}}>Replicates full K and V (for each rank's local head shard) within the outer group</td>
+      <td style={{padding: "9px 12px"}}>Non-causal attention; composes with <code>{"--ulysses-degree"}</code>, mutually exclusive with <code>{"--ring-degree"}</code>; no varlen or video sparse attention</td>
     </tr>
   </tbody>
 </table>
@@ -106,6 +119,27 @@ sglang serve \
   --kv-gather-degree 4 \
   --port 8898
 ```
+
+### 2D Ulysses × K/V-Gather Sequence Parallelism
+
+Combine an inner Ulysses all-to-all across contiguous ranks with an outer K/V
+all-gather across strided ranks (`sp_degree = ulysses_degree * kv_gather_degree`).
+Each outer K/V gather moves only `1 / ulysses_degree` of the attention heads,
+which cuts K/V-gather traffic by `ulysses_degree`× compared to 1D K/V gather:
+
+```bash
+sglang serve \
+  --model-path Qwen/Qwen-Image \
+  --num-gpus 8 \
+  --ulysses-degree 4 \
+  --kv-gather-degree 2 \
+  --port 8898
+```
+
+When no SP sub-degree is passed on a model whose TP-local query heads do not
+divide `sp_degree`, the launcher selects this 2D split automatically using
+`ulysses_degree = gcd(local_q_heads, sp_degree)` and
+`kv_gather_degree = sp_degree // ulysses_degree` whenever the gcd exceeds 1.
 
 ### Tensor Plus Sequence Parallelism
 
@@ -243,7 +277,12 @@ sglang serve \
     <tr>
       <td style={{padding: "9px 12px"}}><code>{"--ring-degree N"}</code></td>
       <td style={{padding: "9px 12px"}}>Ring-based sequence splitting over long sequences</td>
-      <td style={{padding: "9px 12px"}}>Keep <code>{"--sp-degree"}</code> equal to <code>ulysses_degree * ring_degree</code>.</td>
+      <td style={{padding: "9px 12px"}}>Keep <code>{"--sp-degree"}</code> equal to <code>ulysses_degree * ring_degree</code>; mutually exclusive with <code>{"--kv-gather-degree > 1"}</code>.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}><code>{"--kv-gather-degree N"}</code></td>
+      <td style={{padding: "9px 12px"}}>1D or 2D outer K/V-gather sequence splitting</td>
+      <td style={{padding: "9px 12px"}}>Keep <code>{"--sp-degree"}</code> equal to <code>ulysses_degree * kv_gather_degree</code>; mutually exclusive with <code>{"--ring-degree > 1"}</code>.</td>
     </tr>
   </tbody>
 </table>

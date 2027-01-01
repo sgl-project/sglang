@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.gemm.sm120_pdl_gemv import MAX_M as _SM120_PDL_GEMV_MAX_ROWS
 from sglang.kernels.ops.gemm.sm120_pdl_gemv import sm120_pdl_gemv, use_sm120_pdl_gemv
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -236,7 +237,8 @@ _sm12x_bf16_gemv = None
 _use_sm12x_bf16_gemv = None
 _b12x_bf16_gemv = None
 # One request's rows while a Qwen model is served on SM120 (0 otherwise): the
-# SM120 single-request kernels (PDL GEMV, NVFP4 MoE) take up to this many rows.
+# SM120 NVFP4 MoE, routed BF16 MoE and QSA decode kernels, and the PDL GEMV on wide
+# inputs, take up to this many rows.
 _sm120_qwen_request_rows = 0
 _splitk_tactic = None
 _run_splitk_dense = None
@@ -645,6 +647,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     if (
         backend.is_auto()
         and get_platform().is_sm120
+        and get_platform().device_sm == 120
         and not get_exec().deterministic.enable_deterministic_inference
         and any(arch.startswith("Qwen") for arch in model_architectures)
     ):
@@ -931,9 +934,13 @@ def _sm120_pdl_gemv_eligible(
         return False
     if rows is None:
         rows = x.numel() // x.shape[-1]
+    # RTX 5090: with 4096 inputs, 12 and 16 rows take 1.02-1.08x the generic path's time.
+    max_rows = (
+        _SM120_PDL_GEMV_MAX_ROWS if x.shape[-1] <= 2048 else _sm120_qwen_request_rows
+    )
     # MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
     return (
-        rows <= _sm120_qwen_request_rows
+        rows <= max_rows
         and not getattr(layer, "is_moe_router", False)
         and not torch.compiler.is_compiling()
         and not is_batch_invariant_mode_enabled()

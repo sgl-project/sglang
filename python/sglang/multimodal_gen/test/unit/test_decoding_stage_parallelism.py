@@ -161,10 +161,22 @@ class TestDecodingStageParallelism(unittest.TestCase):
                 StageParallelismType.REPLICATED,
             )
 
+    @staticmethod
+    def _configure_ltx2_refinement_stage(stage, *, use_parallel_decode: bool) -> None:
+        stage.transformer = None
+        stage.pipeline = None
+        stage._fsdp_shard_width_cache = None
+        stage.server_args = SimpleNamespace(
+            enable_cfg_parallel=True,
+            sp_degree=1,
+            hsdp_shard_dim=1,
+            should_use_fsdp_for_component=lambda _: False,
+        )
+        stage.vae = SimpleNamespace(use_parallel_decode=use_parallel_decode)
+
     def test_ltx2_refinement_broadcasts_when_decode_uses_all_ranks(self):
         stage = object.__new__(LTX2RefinementStage)
-        stage.server_args = SimpleNamespace(enable_cfg_parallel=True)
-        stage.vae = SimpleNamespace(use_parallel_decode=True)
+        self._configure_ltx2_refinement_stage(stage, use_parallel_decode=True)
 
         with (
             patch(
@@ -183,8 +195,7 @@ class TestDecodingStageParallelism(unittest.TestCase):
 
     def test_ltx2_refinement_stays_main_rank_only_without_parallel_decode(self):
         stage = object.__new__(LTX2RefinementStage)
-        stage.server_args = SimpleNamespace(enable_cfg_parallel=True)
-        stage.vae = SimpleNamespace(use_parallel_decode=False)
+        self._configure_ltx2_refinement_stage(stage, use_parallel_decode=False)
 
         with (
             patch(

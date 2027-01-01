@@ -172,12 +172,9 @@ export const config = {
           ? "inclusionAI/Ming-Image-0.2-Design-Layer"
           : "inclusionAI/Ming-Image-0.1-Design";
       const flags = [`--model-path ${model}`];
-      if (world > 1)
-        flags.push(
-          `--num-gpus ${world}`,
-          `--tp-size ${topology.tp_size}`,
-          `--ulysses-degree ${topology.ulysses_degree}`,
-        );
+      if (world > 1) flags.push(`--num-gpus ${world}`);
+      if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
+      if (topology.ulysses_degree > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
       if (topology.ring_degree > 1)
         flags.push(`--ring-degree ${topology.ring_degree}`);
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
