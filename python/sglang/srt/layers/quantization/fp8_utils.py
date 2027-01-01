@@ -2780,8 +2780,9 @@ def triton_w8a8_block_fp8_linear(
         input_2d = input.view(-1, input.shape[-1])
         output_dtype = input_2d.dtype
         output_shape = [*input.shape[:-1], weight.shape[0]]
-        if act_scale_ue8m0:
+        if act_scale_ue8m0 and not _is_gfx1250_supported:
             # Power-of-two scales in fp32 storage, as ue8m0 checkpoints quantize.
+            # gfx1250 has no ue8m0 group-quant kernel and keeps plain fp32 scales.
             q_input, x_scale = sglang_per_token_group_quant_fp8(
                 input_2d, block_size[1], scale_ue8m0=True
             )
@@ -2820,6 +2821,13 @@ def triton_w8a8_block_fp8_linear(
             device=q_input.device,
         )
         and platform.device_capability == (8, 9)
+        and weight_scale.dtype == torch.float32
+        and weight_scale.is_contiguous()
+        and weight_scale.shape
+        == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
+        and x_scale.dtype == torch.float32
+        and x_scale.is_contiguous()
+        and x_scale.shape == (q_input.shape[0], weight.shape[1] // 128)
     ):
         output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
     else:
