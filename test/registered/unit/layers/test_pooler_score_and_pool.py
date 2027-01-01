@@ -1,7 +1,9 @@
-"""Unit tests for score_and_pool in sglang.srt.layers.pooler.
+"""Pooler score_and_pool packing and L2-normalized embedding contracts.
 
 All tests run on CPU — no GPU required.  MIS delimiter positions are passed
 via forward_batch.multi_item_delimiter_indices (pre-computed by the caller).
+Half-precision embeddings must match float32 L2 normalization cast back to
+the model dtype, including the ragged list-of-tensors path.
 """
 
 import unittest
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from sglang.srt.layers.pooler import (
     Pooler,
@@ -19,7 +22,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _make_forward_batch(
@@ -28,6 +31,7 @@ def _make_forward_batch(
     token_indices_to_pool=None,
     return_pooled_hidden_states=False,
     is_prefill_only=True,
+    dimensions=None,
 ):
     """Build a minimal ForwardBatch stub for pooler unit tests."""
     return SimpleNamespace(
@@ -35,10 +39,15 @@ def _make_forward_batch(
         extend_seq_lens_cpu=extend_seq_lens,
         multi_item_delimiter_indices=multi_item_delimiter_indices,
         token_indices_to_pool=token_indices_to_pool,
-        dimensions=None,
+        dimensions=dimensions,
         return_pooled_hidden_states=return_pooled_hidden_states,
         is_prefill_only=is_prefill_only,
     )
+
+
+def _fp32_normalized_reference(x: torch.Tensor) -> torch.Tensor:
+    """L2-normalize in float32, then cast back to the input dtype."""
+    return F.normalize(x.float(), p=2, dim=-1).to(x.dtype)
 
 
 class TestScoreAndPool(CustomTestCase):
@@ -157,6 +166,91 @@ class TestDisableNormalizeEmbedding(CustomTestCase):
         # Un-normalized rows keep the raw hidden-state norms.
         expected = self.hidden[torch.tensor([1, 3])]
         torch.testing.assert_close(pooled, expected)
+
+
+class TestPoolerEmbeddingNormalize(CustomTestCase):
+    """Normalized embeddings match float32 L2 normalize cast back to dtype."""
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
+
+    def _last_token_batch(self, batch, dim, dtype, dimensions=None):
+        hidden = torch.randn(batch, dim).to(dtype)
+        fb = _make_forward_batch(
+            extend_seq_lens=[1] * batch,
+            dimensions=dimensions,
+        )
+        return hidden, fb
+
+    def _assert_matches_fp32_reference(self, actual, source):
+        expected = _fp32_normalized_reference(source)
+        self.assertEqual(actual.dtype, source.dtype)
+        self.assertTrue(torch.equal(actual, expected))
+        actual_norms = actual.float().norm(dim=-1)
+        expected_norms = expected.float().norm(dim=-1)
+        torch.testing.assert_close(actual_norms, expected_norms, rtol=0, atol=0)
+
+    def test_half_precision_high_dim_matches_fp32_reference(self):
+        # Native bf16/fp16 normalize accumulates the L2 reduction in the model
+        # dtype, so high-dim rows miss the float32-normalized reference.
+        for dtype in (torch.bfloat16, torch.float16):
+            for dim in (1024, 4096):
+                with self.subTest(dtype=dtype, dim=dim):
+                    hidden, fb = self._last_token_batch(32, dim, dtype)
+                    out = self.pooler(hidden, fb).embeddings
+                    self._assert_matches_fp32_reference(out, hidden)
+
+    def test_half_precision_list_branch_matches_fp32_reference(self):
+        # Ragged matryoshka dims take Pooler's list-of-tensors normalize path.
+        dimensions = [1024, 512, 4096]
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                hidden, fb = self._last_token_batch(
+                    len(dimensions), 4096, dtype, dimensions=dimensions
+                )
+                out = self.pooler(hidden, fb).embeddings
+                self.assertIsInstance(out, list)
+                for actual, row, dim in zip(out, hidden, dimensions):
+                    self._assert_matches_fp32_reference(actual, row[:dim])
+
+    def test_float32_normalize_unchanged(self):
+        hidden, fb = self._last_token_batch(16, 1024, torch.float32)
+        out = self.pooler(hidden, fb).embeddings
+        expected = F.normalize(hidden, p=2, dim=-1)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertTrue(torch.equal(out, expected))
+
+        dimensions = [1024, 256]
+        hidden, fb = self._last_token_batch(
+            2, 1024, torch.float32, dimensions=dimensions
+        )
+        out = self.pooler(hidden, fb).embeddings
+        self.assertIsInstance(out, list)
+        for actual, row, dim in zip(out, hidden, dimensions):
+            expected = F.normalize(row[:dim], p=2, dim=-1)
+            self.assertTrue(torch.equal(actual, expected))
+
+    def test_zero_vector_normalize_is_finite(self):
+        # F.normalize's default eps=1e-12 underflows in float16, which yields
+        # NaNs unless the reduction runs in float32.
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            with self.subTest(dtype=dtype):
+                hidden = torch.zeros(4, 1024, dtype=dtype)
+                fb = _make_forward_batch(extend_seq_lens=[1, 1, 1, 1])
+                out = self.pooler(hidden, fb).embeddings
+                self.assertTrue(torch.isfinite(out).all())
+                self.assertTrue(torch.equal(out, torch.zeros_like(out)))
+
+                dimensions = [1024, 512, 256, 128]
+                fb = _make_forward_batch(
+                    extend_seq_lens=[1, 1, 1, 1], dimensions=dimensions
+                )
+                out = self.pooler(hidden, fb).embeddings
+                self.assertIsInstance(out, list)
+                for actual, dim in zip(out, dimensions):
+                    self.assertTrue(torch.isfinite(actual).all())
+                    self.assertTrue(torch.equal(actual, torch.zeros(dim, dtype=dtype)))
 
 
 if __name__ == "__main__":
