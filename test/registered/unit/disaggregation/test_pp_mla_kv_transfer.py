@@ -186,6 +186,37 @@ class TestDcpRelayoutKeepsPpSpan(CustomTestCase):
                 )
 
 
+class TestDcpRelayoutWithDraftEntry(CustomTestCase):
+    """With speculative decoding under DCP, decode's draft entry holds every
+    rank's rows, so it is dcp_size times longer than prefill's."""
+
+    def test_longer_draft_entry_is_accepted(self):
+        dcp_size, page_size = 2, 16
+        start, num = _pp_layer_split(NUM_LAYERS, 4)[1]
+        manager = _StubKVManager(pp_size=4, prefill_start_layer=start, n_src=num + 1)
+        manager.kv_args.num_draft_entries = 1
+        manager.kv_args.page_size = page_size
+        manager.requires_dcp_relayout = lambda size, rank: True
+        manager.prepare_dcp_token_item_lens = (
+            CommonKVManager.prepare_dcp_token_item_lens.__get__(manager)
+        )
+        manager._build_transfer_dst_indices = (
+            NixlKVManager._build_transfer_dst_indices.__get__(manager)
+        )
+        layout = msgspec.structs.replace(
+            _peer(n_dst=NUM_LAYERS + 1),
+            dcp_size=dcp_size,
+            kv_item_lens=[ITEM_LEN] * NUM_LAYERS + [ITEM_LEN * dcp_size],
+            kv_mem_kinds=["VRAM"] * (NUM_LAYERS + 1),
+        )
+        peer = NixlKVManager._prepare_payload_xfer(manager, _StubPeer(layout))
+        self.assertEqual(
+            peer.dcp_dst_region_indices,
+            list(range(start, start + num)) + [NUM_LAYERS],
+        )
+        self.assertEqual(peer.dcp_token_item_lens, [ITEM_LEN // page_size] * (num + 1))
+
+
 class TestMatchedPpWithDraftRegions(CustomTestCase):
     """Derived property: bootstrap admits a peer at our pp or at 1, so under
     matched pp a decode-side draft buffer makes n_src != n_dst and reaches the

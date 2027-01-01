@@ -1264,7 +1264,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         return prepared_segments or None
 
     def _build_transfer_dst_indices(
-        self, *, layout: NixlPeerLayout, n_src: int, n_dst: int
+        self,
+        *,
+        layout: NixlPeerLayout,
+        n_src: int,
+        n_dst: int,
+        check_item_lens: bool = True,
     ) -> List[int]:
         """Map source entries to destination entries for this transfer.
 
@@ -1308,7 +1313,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         src_item_lens = list(self.kv_args.kv_item_lens)
         dst_item_lens = [layout.kv_item_lens[j] for j in indices]
-        if any(
+        if check_item_lens and any(
             not is_elided_entry(src_len, dst_item_lens, i)
             and src_len != dst_item_lens[i]
             for i, src_len in enumerate(src_item_lens)
@@ -1390,8 +1395,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
             # DCP re-splits by context only; the layer mapping is the same as without it.
+            # Cell sizes are checked by prepare_dcp_token_item_lens below, which
+            # knows decode's draft rows can be dcp_size times longer.
             dst_indices = self._build_transfer_dst_indices(
-                layout=layout, n_src=n_src, n_dst=n_dst
+                layout=layout, n_src=n_src, n_dst=n_dst, check_item_lens=False
             )
             dst_kv_mem_kinds = [layout.kv_mem_kinds[j] for j in dst_indices]
             dst_kv_item_lens = [layout.kv_item_lens[j] for j in dst_indices]
