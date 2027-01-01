@@ -99,17 +99,27 @@ class ReceiveFeatureBudget:
         *,
         requires_mm_token_modalities: bool,
     ) -> MultimodalInputs:
-        # The items from_processor_output reconstructs at receive time.
-        items = [
-            item
-            for item in processor_output.mm_items
-            if item.is_valid()
-            and item.has_cuda_ipc_proxy()
-            and not item.can_defer_cuda_ipc_feature_reconstruction()
-        ]
-        proxies = [proxy for item in items for proxy in _iter_item_proxies(item)]
-        nbytes = sum(proxy.data_nbytes for proxy in proxies)
+        # classify GPU proxies in one pass: receive-time copies vs deferred VMM pool imports
+        items = []
+        proxies = []
+        deferred_vmm_proxies = []
+        nbytes = 0
+        for item in processor_output.mm_items:
+            if not (item.is_valid() and item.has_cuda_ipc_proxy()):
+                continue
+            if item.can_defer_cuda_ipc_feature_reconstruction():
+                if isinstance(item.feature, CudaVmmTensorTransportProxy):
+                    deferred_vmm_proxies.append(item.feature)
+                continue
+            items.append(item)
+            for proxy in _iter_item_proxies(item):
+                proxies.append(proxy)
+                nbytes += proxy.data_nbytes
         try:
+            # import backing VMM pools under receive-time error consensus while
+            # keeping the feature copy deferred to the assigned encoder rank
+            for proxy in deferred_vmm_proxies:
+                proxy.ensure_pool_imported(self._device_index)
             if proxies and self.live_gpu_bytes + nbytes > self._gpu_budget_bytes:
                 self._check_host_room(nbytes)
                 self._stage_on_host(items)

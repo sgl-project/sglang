@@ -16,6 +16,9 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.ring_swa import RingRegionAllocator
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -401,7 +404,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             tree_cache=cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=None,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=16 * page_size,
             rem_chunk_tokens=page_size,
         )
@@ -701,7 +704,7 @@ class TestRunningDecodeReservation(CustomTestCase):
                     tree_cache=cache,
                     token_to_kv_pool_allocator=allocator,
                     running_batch=SimpleNamespace(reqs=[running]),
-                    new_token_ratio=0.1,
+                    estimator=DecodeTokenEstimator.fixed(0.1),
                     rem_input_tokens=8192,
                     rem_chunk_tokens=8192,
                 )
@@ -735,7 +738,7 @@ class TestRunningDecodeReservation(CustomTestCase):
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 running_batch=SimpleNamespace(reqs=running),
-                new_token_ratio=1.0,
+                estimator=DecodeTokenEstimator.fixed(1.0),
                 rem_input_tokens=1024,
                 rem_chunk_tokens=16,
             )
@@ -828,7 +831,7 @@ class TestRunningDecodeReservation(CustomTestCase):
                 # The last forward's token is pending: `step` tokens are out,
                 # and the allocation leads the processed length by `lag`.
                 budget = ChainPrefillBudget(cache.token_to_kv_pool_allocator, cache)
-                budget.reserve_running_windows(
+                budget.reserve_running_requests(
                     [req], max_new_tokens=[new_tokens - step]
                 )
                 commitments.append(dict(budget.window_offsets))
@@ -944,7 +947,7 @@ def _dllm_admission(allocator, cache, *, block_size):
         tree_cache=cache,
         token_to_kv_pool_allocator=allocator,
         running_batch=None,
-        new_token_ratio=1.0,
+        estimator=DecodeTokenEstimator.fixed(1.0),
         rem_input_tokens=2 * block_size,
         rem_chunk_tokens=None,
         block_tokens=block_quota(config, input_tokens=2 * block_size),
@@ -1035,7 +1038,7 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
             tree_cache=cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=None,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=2048,
             rem_chunk_tokens=None,
             block_tokens=2048,
@@ -1075,7 +1078,7 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
             tree_cache=cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=None,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=4096,
             rem_chunk_tokens=None,
             block_tokens=4096,
