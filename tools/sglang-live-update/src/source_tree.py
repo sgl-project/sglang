@@ -33,7 +33,9 @@ class SourceTree(Protocol):
         ...
 
     def verify_changes(
-        self, changes: Mapping[str, FileChange], *, pinned: bool = False
+        self,
+        changes: Mapping[str, FileChange],
+        pinned: bool = False,
     ) -> None:
         """Check a staged or pinned edit against its active source.
 
@@ -99,12 +101,18 @@ def import_bindings(
             yield a.asname or a.name.partition(".")[0], a.name, None
 
 
+_DOCSTRING_NODES = (
+    ast.Module,
+    ast.ClassDef,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+)
+
+
 def strip_docstrings(tree: ast.AST) -> None:
     for node in ast.walk(tree):
         if (
-            isinstance(
-                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-            )
+            isinstance(node, _DOCSTRING_NODES)
             and ast.get_docstring(node, clean=False) is not None
         ):
             del node.body[0]

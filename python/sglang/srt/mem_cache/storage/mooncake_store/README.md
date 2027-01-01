@@ -65,6 +65,19 @@ until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
 
+### Grouping layer reads
+
+In `--unified-cache-external-linker-config`, `linker_load_layer_group` accepts
+a fixed width (default `8`) or a nonempty list of positive integers for
+layer-wise loads. The same schedule applies to memory and SSD reads. Smaller
+early groups can unblock the forward pass sooner. Larger later groups can
+reduce repeated file reads. Measure both layer waits and throughput on your
+workload.
+
+For example, `"linker_load_layer_group":[4,8,12]` on a 36-layer PP stage reads
+groups of 4, 8, 12 and 12 layers. Each stage repeats the last width as needed
+and clips the final group.
+
 ### Staged loads
 
 Each load reads every page object's layers as separate ranges, one transfer per
