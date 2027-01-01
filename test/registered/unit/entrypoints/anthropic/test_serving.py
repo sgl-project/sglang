@@ -970,9 +970,7 @@ class TestAnthropicServing(unittest.TestCase):
             (messages.response_format, messages.reasoning_effort),
         )
 
-    def test_assistant_thinking_history_is_rewrapped_for_chat_template(self):
-        """Past-turn thinking blocks get re-emitted via wrap_reasoning_history."""
-        serving = self._serving()
+    def _assistant_with_thinking_history(self, serving):
         request = self._anthropic_request(
             stream=False,
             messages=[
@@ -990,7 +988,12 @@ class TestAnthropicServing(unittest.TestCase):
         chat_request = serving._convert_to_chat_completion_request(request)
         # ``ChatCompletionRequest.messages`` is a list of Pydantic
         # ChatCompletionMessage*Param instances; access via attributes.
-        assistant_msg = next(m for m in chat_request.messages if m.role == "assistant")
+        return next(m for m in chat_request.messages if m.role == "assistant")
+
+    def test_assistant_thinking_history_is_rewrapped_for_chat_template(self):
+        """Past-turn thinking blocks get re-emitted via wrap_reasoning_history."""
+        serving = self._serving()
+        assistant_msg = self._assistant_with_thinking_history(serving)
         content = assistant_msg.content
         # Reasoning history sits in front; the thinking block itself is dropped
         # from the prompt so its text is not duplicated.
@@ -1023,22 +1026,7 @@ class TestAnthropicServing(unittest.TestCase):
                 raise AssertionError("must not rewrap for a native-history encoder")
 
         serving = AnthropicServing(_NativeOpenAI())
-        request = self._anthropic_request(
-            stream=False,
-            messages=[
-                {"role": "user", "content": "hi"},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "thinking": "ponder"},
-                        {"type": "text", "text": "hello"},
-                    ],
-                },
-                {"role": "user", "content": "again"},
-            ],
-        )
-        chat_request = serving._convert_to_chat_completion_request(request)
-        assistant_msg = next(m for m in chat_request.messages if m.role == "assistant")
+        assistant_msg = self._assistant_with_thinking_history(serving)
         self.assertEqual(assistant_msg.reasoning_content, "ponder")
         self.assertEqual(assistant_msg.content, "hello")
 
@@ -1715,6 +1703,39 @@ class TestAnthropicServing(unittest.TestCase):
         )
         self.assertEqual(anthropic_response.stop_reason, "stop_sequence")
         self.assertEqual(anthropic_response.stop_sequence, "STOP")
+
+    def test_ergo_stop_excludes_ignored_reasoning_prefix(self):
+        """A stop straddling a hidden prefix must not trim the first answer character."""
+        from sglang.srt.entrypoints.openai.serving_ergo import ErgoOutputParser
+
+        protocol = SimpleNamespace(
+            open_id=7,
+            close_id=8,
+            reasoning_open_id=1,
+            reasoning_close_id=2,
+            function_open_id=3,
+            function_close_id=4,
+        )
+        pieces = {5: "a", 6: "bab"}
+        tok = SimpleNamespace(
+            control_protocol=protocol,
+            eos_token_id=8,
+            decode=lambda ids: "".join(pieces.get(i, "") for i in ids),
+        )
+        for separate, expected in ((True, ("a", "b")), (False, ("", "ab"))):
+            with self.subTest(separate=separate):
+                parser = ErgoOutputParser(
+                    tok,
+                    starts_in_reasoning=True,
+                    parse_tool_calls=False,
+                    ignore_stop_in_reasoning=True,
+                    separate_reasoning=separate,
+                    stop=["ab"],
+                )
+                out = parser.finish(
+                    [5, 2, 6], finish_reason={"type": "stop", "matched": "ab"}
+                )
+                self.assertEqual((out.reasoning, out.content), expected)
 
     def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
         from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter

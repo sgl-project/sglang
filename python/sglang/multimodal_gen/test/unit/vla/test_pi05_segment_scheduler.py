@@ -6,13 +6,13 @@ from types import SimpleNamespace
 import pytest
 from prometheus_client import CollectorRegistry
 
-import sglang.multimodal_gen.runtime.managers.pi05_segment_scheduler as module
+import sglang.multimodal_gen.runtime.managers.scheduler_components.pi05_segment_scheduler as module
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
-from sglang.multimodal_gen.runtime.managers.pi05_segment_scheduler import (
-    Pi05SegmentSchedulerMixin,
-)
 from sglang.multimodal_gen.runtime.managers.scheduler import (
     Scheduler as ProductionScheduler,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.pi05_segment_scheduler import (
+    Pi05SegmentSchedulerMixin,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (

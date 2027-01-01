@@ -70,7 +70,7 @@ sgl-eval run gsm8k \\
   ],
 
   dockerImages: {
-    b300: "lmsysorg/sglang-nightly:dev-cu13",
+    b300: "lmsysorg/sglang-nightly:dev",
     b200: "lmsysorg/sglang-nightly:dev",
     h200: "lmsysorg/sglang-nightly:dev",
     h20:  "lmsysorg/sglang-nightly:dev",

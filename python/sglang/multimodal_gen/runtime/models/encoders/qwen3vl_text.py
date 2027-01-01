@@ -515,6 +515,12 @@ class Qwen3VLTextModel(Qwen3LLMModel):
             last_hidden_state=last_hidden_state, hidden_states=hidden_states
         )
 
+    def checkpoint_parameter_name(self, name: str, params: Mapping) -> str | None:
+        """The parameter of ``params`` a checkpoint tensor fills whole, or None
+        when it is a shard of one."""
+        target, shard_id = srt_text_param_name(params, name)
+        return target if shard_id is None and target in params else None
+
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], params: Mapping | None = None
     ) -> set[str]:
@@ -543,6 +549,8 @@ def srt_text_param_name(params: dict, name: str) -> tuple[str, object]:
     A fused srt projection holds q/k/v or gate/up as shards of one parameter;
     a quantized one holds a diffusion layer per checkpoint projection.
     """
+    if name in params:
+        return name, None
     for checkpoint_part, fused_part, shard_id in _STACKED_PARAMS:
         if checkpoint_part in name:
             fused = name.replace(checkpoint_part, fused_part)
@@ -550,8 +558,6 @@ def srt_text_param_name(params: dict, name: str) -> tuple[str, object]:
                 return fused, shard_id
             inner = name.replace(checkpoint_part, fused_part + checkpoint_part[1:])
             return inner, None
-    if name in params:
-        return name, None
     # a quantized row projection: `o_proj.weight` -> `o_proj.o_proj.weight`
     module, _, leaf = name.rpartition(".")
     projection = module.rpartition(".")[2]

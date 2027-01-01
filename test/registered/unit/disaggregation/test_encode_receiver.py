@@ -1,15 +1,19 @@
 """Unit tests for the encode-disaggregation receiver."""
 
+import asyncio
 import copy
 import gc
 import threading
 import time
 import unittest
+from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import msgspec
 import torch
+import zmq
+import zmq.asyncio
 
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
@@ -44,6 +48,10 @@ class TestWaitingRequestTimeout(CustomTestCase):
         receiver.tp_group = SimpleNamespace(cpu_group=None)
         receiver._drain_scheduler_embeddings = Mock()
         receiver.create_req = Mock()
+        retire_unadmitted = Mock()
+        receiver.scheduler = SimpleNamespace(
+            request_retirer=SimpleNamespace(retire_unadmitted=retire_unadmitted)
+        )
         waiting_req = SimpleNamespace(
             rid="r",
             recv_req=SimpleNamespace(rid="r"),
@@ -60,10 +68,10 @@ class TestWaitingRequestTimeout(CustomTestCase):
         receiver.waiting_list = [waiting_req]
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests([], None)
+            new_recv_reqs = receiver._process_waiting_requests([], None)
 
         self.assertEqual(new_recv_reqs, [waiting_req.recv_req])
-        self.assertEqual(abort_reqs, [])
+        retire_unadmitted.assert_not_called()
         waiting_req.release_resources.assert_not_called()
 
     def test_an_abort_in_the_completion_tick_stops_the_waiting_request(self):
@@ -77,12 +85,15 @@ class TestWaitingRequestTimeout(CustomTestCase):
         abort = AbortReq(rid="r")
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests(
-                [abort], None
-            )
+            new_recv_reqs = receiver._process_waiting_requests([abort], None)
 
         self.assertEqual(new_recv_reqs, [abort])
-        self.assertEqual(abort_reqs, [(waiting_req.recv_req, "Aborted by user", 400)])
+        self.assertEqual(len(receiver.aborted), 1)
+        self.assertIs(receiver.aborted[0].recv_req, waiting_req.recv_req)
+        self.assertEqual(receiver.aborted[0].finished_reason.message, "Aborted by user")
+        self.assertEqual(
+            receiver.aborted[0].finished_reason.status_code, HTTPStatus.BAD_REQUEST
+        )
         self.assertEqual(receiver.waiting_list, [])
         self.assertEqual(receiver.waiting_by_rid, {})
 
@@ -90,15 +101,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
         """A request and its AbortReq read in one batch: the request starts
         waiting, then the AbortReq after it must abort it before it receives its
         embeddings in the same tick and trails the AbortReq into the scheduler."""
-        receiver = _abort_test_receiver()
-        receiver.waiting_list = []
-        receiver.waiting_by_rid = {}
-        receiver.mm_processor = None
-        receiver.model_type = None
-        receiver.hostname = "localhost"
-        receiver.scheduler_recv_socket = None
-        receiver.scheduler_context = None
-        receiver.scheduler_embedding_port = 0
+        receiver = _empty_abort_receiver()
         recv_req = Mock(
             spec=TokenizedGenerateReqInput,
             rid="r",
@@ -116,13 +119,18 @@ class TestWaitingRequestTimeout(CustomTestCase):
         abort = AbortReq(rid="r")
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests(
+            new_recv_reqs = receiver._process_waiting_requests(
                 [recv_req, abort], waiting_cls
             )
 
         self.assertEqual(len(started), 1)
         self.assertEqual(new_recv_reqs, [abort])
-        self.assertEqual(abort_reqs, [(recv_req, "Aborted by user", 400)])
+        self.assertEqual(len(receiver.aborted), 1)
+        self.assertIs(receiver.aborted[0].recv_req, recv_req)
+        self.assertEqual(receiver.aborted[0].finished_reason.message, "Aborted by user")
+        self.assertEqual(
+            receiver.aborted[0].finished_reason.status_code, HTTPStatus.BAD_REQUEST
+        )
         self.assertEqual(receiver.waiting_list, [])
         self.assertEqual(receiver.waiting_by_rid, {})
 
@@ -130,15 +138,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
         """With [abort_all, new_request] in one poll, the new request must keep
         waiting for its embeddings; the forwarded AbortReq reaching the
         scheduler must not abort it a second time."""
-        receiver = _abort_test_receiver()
-        receiver.waiting_list = []
-        receiver.waiting_by_rid = {}
-        receiver.mm_processor = None
-        receiver.model_type = None
-        receiver.hostname = "localhost"
-        receiver.scheduler_recv_socket = None
-        receiver.scheduler_context = None
-        receiver.scheduler_embedding_port = 0
+        receiver = _empty_abort_receiver()
         recv_req = Mock(
             spec=TokenizedGenerateReqInput,
             rid="new",
@@ -156,7 +156,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
         abort = AbortReq(abort_all=True)
 
         with patch("torch.distributed.all_reduce"):
-            new_recv_reqs, abort_reqs = receiver._process_waiting_requests(
+            new_recv_reqs = receiver._process_waiting_requests(
                 [abort, recv_req], waiting_cls
             )
         scheduler = SimpleNamespace(
@@ -168,7 +168,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
             Scheduler.abort_request(scheduler, req)
 
         self.assertEqual(new_recv_reqs, [abort])
-        self.assertEqual(abort_reqs, [])
+        self.assertEqual(receiver.aborted, [])
         self.assertEqual(len(receiver.waiting_list), 1)
         self.assertEqual(
             receiver.waiting_list[0].status, WaitingMMRequestStatus.PENDING
@@ -181,7 +181,32 @@ def _abort_test_receiver():
     receiver.tp_size = 1
     receiver.tp_group = SimpleNamespace(cpu_group=None)
     receiver._drain_scheduler_embeddings = Mock()
-    receiver.create_req = lambda recv_req: recv_req
+    receiver.aborted = []
+
+    def create_req(recv_req):
+        req = SimpleNamespace(
+            recv_req=recv_req, return_logprob=False, finished_reason=None
+        )
+        req.finish_outside_step = lambda reason: setattr(req, "finished_reason", reason)
+        return req
+
+    receiver.create_req = create_req
+    receiver.scheduler = SimpleNamespace(
+        request_retirer=SimpleNamespace(retire_unadmitted=receiver.aborted.append)
+    )
+    return receiver
+
+
+def _empty_abort_receiver():
+    receiver = _abort_test_receiver()
+    receiver.waiting_list = []
+    receiver.waiting_by_rid = {}
+    receiver.mm_processor = None
+    receiver.model_type = None
+    receiver.hostname = "localhost"
+    receiver.scheduler_recv_socket = None
+    receiver.scheduler_context = None
+    receiver.scheduler_embedding_port = 0
     return receiver
 
 
@@ -215,24 +240,6 @@ def _completing_waiting_req(recv_req):
     return waiting_req
 
 
-class TestRDMAViewDtype(CustomTestCase):
-    def test_view_uses_the_encoder_dtype_over_the_model_dtype(self):
-        part = EmbeddingData(
-            req_id="rid",
-            num_parts=1,
-            part_idx=0,
-            grid_dim=torch.tensor([[1, 2, 2]]),
-            modality=Modality.IMAGE,
-            embedding_shape=[4, 8],
-            dtype=torch.bfloat16,
-        )
-        request = WaitingRDMARequest.__new__(WaitingRDMARequest)
-        request.dtype = torch.float16
-        request.recv_embedding_data = MultiModalEmbeddingData.from_embedding_data(part)
-
-        self.assertEqual(request._view_dtype(), torch.bfloat16)
-
-
 class _DummyMMProcessor:
     """Minimal processor returning a MultimodalProcessorOutput with views into embeddings."""
 
@@ -259,6 +266,181 @@ class _DummyMMProcessor:
             input_ids=list(range(img_emb.shape[0])),
             mm_items=items,
         )
+
+
+class TestEmbeddingFrames(CustomTestCase):
+    @staticmethod
+    def frames(rid, index, count, value):
+        embedding = torch.full((2, 4), float(value))
+        part = EmbeddingData(
+            f"{rid}_local_part_{index}",
+            count,
+            index,
+            torch.tensor([[1, 1, 2]]),
+            Modality.IMAGE,
+            embedding,
+        )
+        return [part.encode_metadata(), embedding.numpy()]
+
+    @staticmethod
+    def waiting_request(rid, ctx, request_cls, **kwargs):
+        req = SimpleNamespace(
+            rid=rid,
+            num_items_assigned={Modality.IMAGE: [1, 1]},
+            input_text="",
+            input_ids=[],
+            token_indices_to_pool=None,
+            mm_routing_labels=None,
+            mm_inputs=None,
+        )
+        return request_cls(
+            rid=rid,
+            recv_req=req,
+            mm_processor=_DummyMMProcessor(),
+            encoder_urls=["http://encoder0", "http://encoder1"],
+            model_type=None,
+            host_name="localhost",
+            receive_count=1,
+            zmq_context=ctx,
+            embedding_port=1,
+            **kwargs,
+        )
+
+    def test_shared_socket_routes_once_and_preserves_part_order(self):
+        # the client rid itself may contain the suffix used for part routing
+        rid = "image_local_part_7"
+        with (
+            zmq.Context() as ctx,
+            ctx.socket(zmq.PULL) as pull,
+            ctx.socket(zmq.PUSH) as push,
+        ):
+            pull.bind("inproc://embedding")
+            push.connect("inproc://embedding")
+            good = self.waiting_request(rid, ctx, WaitingZmqRequest)
+            bad = self.waiting_request("bad", ctx, WaitingZmqRequest)
+            receiver = SimpleNamespace(
+                scheduler_recv_socket=pull, waiting_by_rid={rid: good, "bad": bad}
+            )
+            push.send_multipart(self.frames(rid, 1, 2, 1))
+            # a broken result must fail only its owner, even between two good parts
+            push.send_multipart([*self.frames("bad", 0, 2, 9), b"extra"])
+            push.send_multipart(self.frames(rid, 0, 2, 0))
+            with patch.object(
+                EmbeddingData, "decode_metadata", wraps=EmbeddingData.decode_metadata
+            ) as decode:
+                MMReceiverHTTP._drain_scheduler_embeddings(receiver)
+            self.assertEqual(bad.status, WaitingMMRequestStatus.FAIL)
+            self.assertIsNone(bad.recv_req.mm_inputs)
+            self.assertEqual(good.status, WaitingMMRequestStatus.SUCCESS)
+            self.assertEqual(decode.call_count, 3)
+            torch.testing.assert_close(
+                good.recv_req.mm_inputs.mm_items[0].precomputed_embeddings,
+                torch.cat([torch.zeros(2, 4), torch.ones(2, 4)]),
+            )
+
+    def test_mooncake_ack_matches_reserved_part(self):
+        # two differently sized parts share a single landing buffer
+        tensors = [torch.ones(2, 4), torch.full((3, 4), 2.0)]
+
+        async def post(url, *, json):
+            index = json["part_idx"]
+            tensor = tensors[index]
+            if url.endswith("/scheduler_receive_meta_data"):
+                return SimpleNamespace(
+                    status=200,
+                    json=AsyncMock(
+                        return_value={
+                            **json,
+                            "embedding_len": tensor.shape[0],
+                            "embedding_dim": tensor.shape[1],
+                            "embedding_size": tensor.nbytes,
+                        }
+                    ),
+                )
+            self.assertTrue(url.endswith("/send"))
+            buffer = waiting.embeddings_buffer
+            offset = json["buffer_address"] - buffer.data_ptr()
+            buffer[offset : offset + tensor.nbytes].view(tensor.dtype).copy_(
+                tensor.flatten()
+            )
+            return SimpleNamespace(status=200)
+
+        for case, tensor, count, extra in (
+            ("same bytes, transposed shape", tensors[1].T, 2, []),
+            ("wrong byte count", tensors[1].half(), 2, []),
+            ("wrong part count", tensors[1], 3, []),
+            ("extra frame", tensors[1], 2, [b"extra"]),
+            ("valid", tensors[1], 2, []),
+        ):
+            with self.subTest(case=case), zmq.Context() as ctx:
+                pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=256)
+                waiting = self.waiting_request(
+                    "r",
+                    ctx,
+                    WaitingRDMARequest,
+                    embedding_pool=pool,
+                    embeddings_engine=SimpleNamespace(session_id="test"),
+                    device_type="cpu",
+                    dtype=torch.float32,
+                )
+                with patch("aiohttp.ClientSession.post", AsyncMock(side_effect=post)):
+                    asyncio.run(waiting._pull_meta_and_receive_embedding())
+
+                # the first arrival must match its own reservation before assembly
+                second = EmbeddingData(
+                    "r_local_part_1",
+                    count,
+                    1,
+                    torch.tensor([[1, 1, 3]]),
+                    Modality.IMAGE,
+                    tensor,
+                )
+                waiting.consume_parts([second.encode_metadata(), *extra])
+                if case == "valid":
+                    self.assertEqual(waiting.status, WaitingMMRequestStatus.PENDING)
+                    first, _ = self.frames("r", 0, 2, 1)
+                    waiting.consume_parts([first])
+                    self.assertEqual(waiting.status, WaitingMMRequestStatus.SUCCESS)
+                    torch.testing.assert_close(
+                        waiting.recv_req.mm_inputs.mm_items[0].precomputed_embeddings,
+                        torch.cat(tensors),
+                    )
+                    waiting.release_resources()
+                else:
+                    self.assertEqual(waiting.status, WaitingMMRequestStatus.FAIL)
+                    self.assertIsNone(waiting.recv_req.mm_inputs)
+                # a rejected acknowledgement must leave the entire slot reusable
+                self.assertIsNotNone(pool.try_alloc(pool.size_bytes))
+
+    def test_tokenizer_requires_one_matching_payload(self):
+        async def receive(frames):
+            with (
+                zmq.asyncio.Context() as ctx,
+                ctx.socket(zmq.PULL) as pull,
+                ctx.socket(zmq.PUSH) as push,
+            ):
+                pull.bind("inproc://embedding")
+                push.connect("inproc://embedding")
+                await push.send_multipart(frames)
+                return await asyncio.wait_for(
+                    MMReceiverHTTP._recv_mm_data(
+                        SimpleNamespace(model_type=None),
+                        "r",
+                        pull,
+                        _DummyMMProcessor(),
+                        "",
+                    ),
+                    timeout=5,
+                )
+
+        header, data = self.frames("r", 0, 1, 2)
+        result = asyncio.run(receive([header, data]))
+        torch.testing.assert_close(
+            result.mm_items[0].precomputed_embeddings, torch.full((2, 4), 2.0)
+        )
+        for frames in ([header], [header, data, b"extra"], [header, data[:1]]):
+            with self.subTest(frame_count=len(frames)):
+                self.assertIsNone(asyncio.run(receive(frames)))
 
 
 def _make_rdma_waiting_req(
@@ -307,6 +489,15 @@ def _make_rdma_waiting_req(
     return req, addr, slot_id
 
 
+def _take_mm_inputs(req):
+    # The scheduler drops the processor output before prefill runs.
+    inputs = MultimodalInputs.from_processor_output(
+        req.recv_req.mm_inputs, requires_mm_token_modalities=False
+    )
+    req.recv_req.mm_inputs = None
+    return inputs
+
+
 class TestEmbeddingPoolSlotLifetime(CustomTestCase):
     def test_rdma_slot_survives_from_processor_output_until_release_features(self):
         pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
@@ -316,12 +507,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         self.assertEqual(req1.status, WaitingMMRequestStatus.SUCCESS)
         self.assertIn(slot1, pool._inflight)
 
-        # Standard scheduler path converts MultimodalProcessorOutput -> MultimodalInputs
-        # and drops the original wrapper before Prefill runs.
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
         gc.collect()
 
@@ -463,10 +649,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=5, num_items=2)
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
 
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
         gc.collect()
 
@@ -495,10 +678,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         req1, addr1, slot1 = _make_rdma_waiting_req(pool, fill_val=13)
         rid = req1.rid
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
         gc.collect()
 
@@ -552,10 +732,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
             pool, fill_val=4, num_tokens=64, hidden_size=128
         )
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
 
         fake_ev = _FakeEvent()
@@ -663,10 +840,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=8)
         rid = req1.rid
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
 
         # Simulate a non-CPU device tensor while running 0-GPU CPU test.

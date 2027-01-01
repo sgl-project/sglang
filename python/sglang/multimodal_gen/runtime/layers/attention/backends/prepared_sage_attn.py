@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.multimodal_gen.runtime.distributed import sage_ulysses
-from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
+from sglang.multimodal_gen.runtime.distributed.device_communicators import sage_ulysses
+from sglang.multimodal_gen.runtime.layers.attention.parallel.sage_ulysses_route import (
     resolve_prepared_sage_route,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -139,6 +139,9 @@ def prepared_dense_sage_attention_forward(
         used_sequence=cu_seqlens_host[1],
         attention=attention,
         transport=transport,
+        backend=impl.prepared_backend,
     )
-    logger.info_once("MiniMax H3 prepared dense Sage active: input a2a=nccl")
+    logger.info_once(
+        f"MiniMax H3 prepared dense Sage active: prepared_backend={impl.prepared_backend}"
+    )
     return output

@@ -43,6 +43,14 @@ description: "Configure SGLang diffusion behavior with environment variables."
 | --- | --- | --- |
 | `SGLANG_USE_ROCM_VAE` | false | Use AITer GroupNorm in VAE for improved performance on ROCm |
 | `SGLANG_USE_ROCM_CUDNN_BENCHMARK` | false | Enable MIOpen auto-tuning for VAE conv layers on ROCm |
+| `SGLANG_USE_ROCM_VAE_CONV2D` | false | Replace the VAE's `CausalConv3d` with a temporal-unfolded batched Conv2D |
+| `SGLANG_USE_ROCM_VAE_CONV2D_BF16` | false | Use BF16 compute for the Conv2D replacement; implies `SGLANG_USE_ROCM_VAE_CONV2D` |
+| `SGLANG_ROCM_VAE_NATIVE_CONV3D` | false | With the Conv2D replacement, keep the original Conv3d weight so the VAE runs one native `conv3d` instead of the temporal unfold. Only validated on Wan2.2 T2V 832x480 decode on MI355X |
+| `SGLANG_USE_ROCM_AITER_TGEMM` | false | Route unquantized BF16/FP16 linears through aiter `tgemm`, which picks the backend per (M, N, K) from aiter's tuned GEMM tables |
+| `SGLANG_ROCM_MHA_V4` | false | Use the aiter MHA v4 kernel for BF16 head-dim-128 dense attention (validated on Wan2.2 A14B). Takes effect only with the `aiter` attention backend, `SGLANG_USE_AITER=1` on a gfx950-class GPU, and an aiter build that ships a race-free `mha_v4`; non-causal calls with equal query and KV head counts that do not need the LSE. Output differs from the default fmha v3 path at BF16 rounding, and a 40-step Wan2.2 run has not matched the default path |
+| `SGLANG_DIFFUSION_AITER_FP8_ATTN` | false | Quantize eligible DiT attention to FP8 and run the aiter FMHA FP8 kernel. Takes effect only with the `aiter` attention backend and `SGLANG_USE_AITER=1` on a gfx950-class GPU, for layers with q/k/v head dim 128 and equal query and KV head counts (for example Wan2.2 self- and cross-attention) |
+| `SGLANG_USE_ROCM_FLYDSL` | false | Fused (residual +) norm + scale/shift through FlyDSL for Wan. gfx950 only, needs FlyDSL installed and a supported hidden size, and applies only to `quality="high"` requests; see [Fused kernels](/docs/sglang-diffusion/fused_kernels) |
+| `SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT` | false | FP32-compute Triton LayerNorm + scale/shift on ROCm. Applies to LayerNorm (not RMSNorm) on contiguous BF16/FP16 inputs with batch size 1, hidden size up to 8192, and per-channel or scalar modulation; other calls run the default norm. Output differs from the default norm at BF16 rounding, and a 40-step Wan2.2 run has not matched the default path |
 
 ### Quantization
 
@@ -50,8 +58,6 @@ description: "Configure SGLang diffusion behavior with environment variables."
 | --- | --- | --- |
 | `SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND` | not set | Optional FlashInfer FP4 GEMM backend override for diffusion NVFP4. When unset, SGLang uses `flashinfer_trtllm` (`auto` on SM120 GPUs). |
 | `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM` | false | Experimental opt-in for fused W8A8 FP8 GEMM in diffusion weight-only FP8 linears. When disabled, FP8 weights are dequantized to the compute dtype before matmul. Enabling this dynamically quantizes activations to FP8 and may change output quality. |
-| `SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION` | false | Enable Ascend MXFP8 FA for supported non-causal self-attention layers. Applies to online `MXFP8Config` and offline ModelSlim `W8A8_MXFP8` checkpoints. Unsupported calls continue to use the regular attention path. |
-| `SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE` | 4 | Maximum number of attention heads processed by each Ascend MXFP8 FA call. Smaller chunks may improve performance for large workloads but add kernel launches; the optimal value depends on the model and input shape. Set to 0 to disable head splitting. |
 
 ## Caching Acceleration
 

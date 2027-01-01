@@ -15,6 +15,7 @@ from sglang.srt.multimodal.transport.cuda_vmm import (
     _CudaVmmPackedTensorLayout,
     _CudaVmmPackedTransportOwner,
 )
+from sglang.srt.multimodal.transport.paired_shm_cache import CachedShmFeatureRef
 from sglang.srt.utils.media_wire import (
     MediaDecoder,
     MediaEncoder,
@@ -52,6 +53,18 @@ class LocalEncoder(MediaEncoder):
     def pack_record(self, obj):
         if _is_shm_pointer_mm_data(obj):
             return ["shm", self.pack(_encode_shm_pointer_mm_data(obj))]
+        if type(obj) is CachedShmFeatureRef:
+            return [
+                "shm_cache",
+                obj.sender_id,
+                obj.cache_key,
+                obj.shm_name,
+                list(obj.shape),
+                str(obj.dtype),
+                obj.precomputed_hash,
+                obj.entry_seq,
+                obj.min_live_seq,
+            ]
         if type(obj) is CudaVmmPackedTensorTransportProxy:
             owner = obj._packed_owner
             if id(owner) not in self._memo:
@@ -87,6 +100,27 @@ class LocalDecoder(MediaDecoder):
     def unpack_special(self, tag, args):
         if tag == "shm":
             return _decode_shm_pointer_mm_data(self.unpack(args[0]))
+        if tag == "shm_cache":
+            (
+                sender_id,
+                cache_key,
+                shm_name,
+                shape,
+                dtype_name,
+                precomputed_hash,
+                entry_seq,
+                min_live_seq,
+            ) = args
+            return CachedShmFeatureRef(
+                sender_id=sender_id,
+                cache_key=cache_key,
+                shm_name=shm_name,
+                shape=shape,
+                dtype=_dtypes[dtype_name],
+                precomputed_hash=precomputed_hash,
+                entry_seq=entry_seq,
+                min_live_seq=min_live_seq,
+            )
         if tag == "packed":
             owner, layout = args
             return CudaVmmPackedTensorTransportProxy(
