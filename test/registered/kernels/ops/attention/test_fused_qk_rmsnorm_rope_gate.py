@@ -5,12 +5,14 @@ import torch
 from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
     fused_qk_gemma_rmsnorm_rope_gate,
 )
+from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=6, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=8, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 def gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -137,6 +139,57 @@ class TestFusedQKRMSNormRoPEGate(CustomTestCase):
             gate_out.float(), packed[..., self.head_dim :].float(), atol=0, rtol=0
         )
 
+    def test_gate_view_without_the_copy(self):
+        """copy_gate=False returns the gate heads as a strided view of q_gate (here
+        a split of a qkv projection, as in the model) instead of a copy; q and k are
+        the same either way, and the output gate reads the view as it reads the copy.
+        """
+        q_size = self.num_q_heads * 2 * self.head_dim
+        kv_size = self.num_kv_heads * self.head_dim
+        qkv = torch.randn(
+            self.tokens, q_size + 2 * kv_size, device="cuda", dtype=torch.bfloat16
+        )
+        q_gate, k, _ = qkv.split([q_size, kv_size, kv_size], dim=-1)
+        positions = torch.arange(self.tokens, device="cuda", dtype=torch.int64)
+        args = (
+            q_gate,
+            k,
+            self.q_weight,
+            self.k_weight,
+            self.cos_sin_cache,
+            positions,
+            self.eps,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.rotary_dim,
+        )
+        q_copy, k_copy, gate_copy = fused_qk_gemma_rmsnorm_rope_gate(*args)
+        q_view, k_view, gate_view = fused_qk_gemma_rmsnorm_rope_gate(
+            *args, copy_gate=False
+        )
+
+        self.assertTrue(torch.equal(q_view, q_copy))
+        self.assertTrue(torch.equal(k_view, k_copy))
+        self.assertEqual(gate_view.shape, gate_copy.shape)
+        self.assertEqual(
+            gate_view.data_ptr(),
+            q_gate.data_ptr() + self.head_dim * q_gate.element_size(),
+        )
+        self.assertTrue(torch.equal(gate_view, gate_copy))
+
+        attn = torch.randn(
+            self.tokens,
+            self.num_q_heads * self.head_dim,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        want = fused_sigmoid_mul(
+            attn.clone(), gate_copy.view(self.tokens, -1), inplace=True
+        )
+        got = fused_sigmoid_mul(attn.clone(), gate_view, inplace=True)
+        self.assertTrue(torch.equal(got, want))
+
     def test_mrope_matches_the_rotary_module(self):
         """With t == h == w every layout agrees, so only distinct rows catch a wrong
         axis. Interleaved [11, 11, 10] is what Qwen3.6-35B-A3B ships, and [24, 20, 20]
@@ -189,6 +242,46 @@ class TestFusedQKRMSNormRoPEGate(CustomTestCase):
             with self.subTest(mrope_positions=positions.dim() == 2):
                 with self.assertRaises(AssertionError):
                     self.call(positions, mrope_axis_map=axis_map_passed)
+
+    def test_tokens_past_int32_offset(self):
+        """Past 2**31 elements of the packed QKV projection, the last tokens must
+        match the same tokens run alone."""
+        num_q_heads, num_kv_heads, head_dim = 16, 4, 256
+        q_gate_dim = 2 * num_q_heads * head_dim
+        kv_dim = num_kv_heads * head_dim
+        width = q_gate_dim + 2 * kv_dim
+        tokens = 2**31 // width + 2
+        # qkv and cos_sin_cache in, then q, k and gate out.
+        required = tokens * (width + self.rotary_dim + q_gate_dim + kv_dim) * 2
+        if torch.cuda.mem_get_info()[0] < required + (1 << 30):
+            self.skipTest("Requires about 9 GiB of free GPU memory")
+        qkv = torch.randn(tokens, width, device="cuda", dtype=torch.bfloat16)
+        q_weight = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+        k_weight = torch.randn(head_dim, device="cuda", dtype=torch.bfloat16)
+        cos_sin_cache = torch.randn(
+            tokens, self.rotary_dim, device="cuda", dtype=torch.bfloat16
+        )
+        positions = torch.arange(tokens, device="cuda", dtype=torch.int64)
+
+        def run(rows):
+            return fused_qk_gemma_rmsnorm_rope_gate(
+                qkv[rows, :q_gate_dim],
+                qkv[rows, q_gate_dim : q_gate_dim + kv_dim],
+                q_weight,
+                k_weight,
+                cos_sin_cache,
+                positions[rows],
+                self.eps,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                self.rotary_dim,
+                has_gate=True,
+            )
+
+        n = 4096
+        for out, tail in zip(run(slice(None)), run(slice(-n, None))):
+            torch.testing.assert_close(out[-n:], tail, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

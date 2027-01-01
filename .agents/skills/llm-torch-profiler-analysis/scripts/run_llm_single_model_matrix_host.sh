@@ -4,10 +4,11 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
+  SGLANG_CONTAINER=sglang_dev SGLANG_REPO_DIR=/path/to/sglang \
   run_llm_single_model_matrix_host.sh \
     --model-id gpt_oss_20b \
     --model openai/gpt-oss-20b \
-    --root /data/bbuf/validate/unified_llm_profiler_skill/runs/20260423_h100_large_model_matrix \
+    --root /path/to/runs/model_matrix \
     --gpus 2,3,4,5 \
     --sglang-port 30098 \
     --vllm-formal-port 31098 \
@@ -17,7 +18,7 @@ Usage:
     --trt-mapping-prefill-port 32198 \
     --trt-mapping-decode-port 32199
 
-This script is intended to run on the H100 host. It:
+This script runs on a GPU host. It:
 1. captures SGLang live profiling and writes `analysis_sglang.txt`
 2. captures vLLM formal + eager mapping traces and writes `analysis_vllm.txt`
 3. captures TensorRT-LLM formal + graph-off mapping traces and writes `analysis_trtllm.txt`
@@ -28,7 +29,8 @@ Default profiler workloads are stage-separated:
   decode:  input 1, output 2048
 
 Environment:
-  Export `HF_TOKEN` and `HUGGINGFACE_HUB_TOKEN` before running.
+  Required: `HF_TOKEN` (or `HUGGINGFACE_HUB_TOKEN`), `SGLANG_CONTAINER`, `SGLANG_REPO_DIR`.
+  Optional: `TRT_OVERRIDE_ROOT` (defaults to `<root>/overrides/trtllm`).
 EOF
 }
 
@@ -54,10 +56,10 @@ PREFILL_OUTPUT_LEN=1
 DECODE_INPUT_LEN=1
 DECODE_OUTPUT_LEN=2048
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TRT_IMAGE="nvcr.io/nvidia/tensorrt-llm/release:latest"
-TRT_OVERRIDE_ROOT="/data/bbuf/validate/unified_llm_profiler_skill/overrides/trtllm"
-TRT_OVERRIDE_SOURCE="$TRT_OVERRIDE_ROOT/py_executor.original.py"
-TRT_OVERRIDE_PATH="$TRT_OVERRIDE_ROOT/py_executor_with_stack.py"
+SGLANG_CONTAINER="${SGLANG_CONTAINER:-}"
+SGLANG_REPO_DIR="${SGLANG_REPO_DIR:-}"
+TRT_IMAGE="${TRT_IMAGE:-nvcr.io/nvidia/tensorrt-llm/release:latest}"
+TRT_OVERRIDE_ROOT="${TRT_OVERRIDE_ROOT:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -95,6 +97,11 @@ if [[ -z "${HF_TOKEN:-}" && -z "${HUGGINGFACE_HUB_TOKEN:-}" ]]; then
   echo "Set HF_TOKEN or HUGGINGFACE_HUB_TOKEN before running." >&2
   exit 2
 fi
+if [[ -z "$SGLANG_CONTAINER" || -z "$SGLANG_REPO_DIR" ]]; then
+  echo "Set SGLANG_CONTAINER and SGLANG_REPO_DIR before running." >&2
+  usage >&2
+  exit 2
+fi
 if [[ -z "${HF_TOKEN:-}" ]]; then
   HF_TOKEN="$HUGGINGFACE_HUB_TOKEN"
 fi
@@ -129,6 +136,9 @@ if (( TP_SIZE < 1 || TP_SIZE > GPU_COUNT )); then
 fi
 
 MODEL_ROOT="$ROOT/$MODEL_ID"
+TRT_OVERRIDE_ROOT="${TRT_OVERRIDE_ROOT:-$ROOT/overrides/trtllm}"
+TRT_OVERRIDE_SOURCE="$TRT_OVERRIDE_ROOT/py_executor.original.py"
+TRT_OVERRIDE_PATH="$TRT_OVERRIDE_ROOT/py_executor_with_stack.py"
 SGLANG_ANALYSIS="$MODEL_ROOT/analysis_sglang.txt"
 VLLM_FORMAL_DIR="$MODEL_ROOT/vllm_formal"
 VLLM_MAPPING_DIR="$MODEL_ROOT/vllm_mapping"
@@ -137,17 +147,17 @@ TRT_FORMAL_DIR="$MODEL_ROOT/trtllm_formal"
 TRT_MAPPING_DIR="$MODEL_ROOT/trtllm_mapping"
 TRT_ANALYSIS="$MODEL_ROOT/analysis_trtllm.txt"
 
-docker exec sglang_bbuf bash -lc "mkdir -p '$MODEL_ROOT'"
+docker exec "$SGLANG_CONTAINER" bash -lc "mkdir -p '$MODEL_ROOT'"
 
 if [[ ! -s "$TRT_OVERRIDE_SOURCE" ]]; then
   echo "[bootstrap] TensorRT-LLM py_executor source snapshot"
-  docker exec sglang_bbuf bash -lc "mkdir -p '$TRT_OVERRIDE_ROOT'"
+  docker exec "$SGLANG_CONTAINER" bash -lc "mkdir -p '$TRT_OVERRIDE_ROOT'"
   docker run --rm --entrypoint cat "$TRT_IMAGE" \
     /usr/local/lib/python3.12/dist-packages/tensorrt_llm/_torch/pyexecutor/py_executor.py \
-    | docker exec -i sglang_bbuf bash -lc "cat > '$TRT_OVERRIDE_SOURCE'"
+    | docker exec -i "$SGLANG_CONTAINER" bash -lc "cat > '$TRT_OVERRIDE_SOURCE'"
 fi
 echo "[bootstrap] TensorRT-LLM py_executor override with with_stack=True and rank0-only trace export"
-docker exec sglang_bbuf bash -lc "cd '$SCRIPT_DIR' && python3 make_trtllm_py_executor_override.py --source '$TRT_OVERRIDE_SOURCE' --output '$TRT_OVERRIDE_PATH'"
+docker exec "$SGLANG_CONTAINER" bash -lc "cd '$SCRIPT_DIR' && python3 make_trtllm_py_executor_override.py --source '$TRT_OVERRIDE_SOURCE' --output '$TRT_OVERRIDE_PATH'"
 
 sglang_args=(
   --model "$MODEL"
@@ -207,7 +217,7 @@ HF_TOKEN="$HF_TOKEN" HUGGINGFACE_HUB_TOKEN="$HUGGINGFACE_HUB_TOKEN" \
   --enforce-eager
 
 echo "[4/6] vLLM mapping-formal analysis"
-docker exec sglang_bbuf bash -lc "cd '$SCRIPT_DIR' && python3 analyze_llm_torch_profile.py --framework vllm --mapping-input '$VLLM_MAPPING_DIR' --formal-input '$VLLM_FORMAL_DIR' > '$VLLM_ANALYSIS'"
+docker exec "$SGLANG_CONTAINER" bash -lc "cd '$SCRIPT_DIR' && python3 analyze_llm_torch_profile.py --framework vllm --mapping-input '$VLLM_MAPPING_DIR' --formal-input '$VLLM_FORMAL_DIR' > '$VLLM_ANALYSIS'"
 
 echo "[5/6] TensorRT-LLM formal + mapping captures"
 HF_TOKEN="$HF_TOKEN" HUGGINGFACE_HUB_TOKEN="$HUGGINGFACE_HUB_TOKEN" \
@@ -266,7 +276,7 @@ HF_TOKEN="$HF_TOKEN" HUGGINGFACE_HUB_TOKEN="$HUGGINGFACE_HUB_TOKEN" \
   --trust-remote-code
 
 echo "[6/6] TensorRT-LLM mapping-formal analysis"
-docker exec sglang_bbuf bash -lc "cd '$SCRIPT_DIR' && python3 analyze_llm_torch_profile.py --framework trtllm --mapping-input '$TRT_MAPPING_DIR' --formal-input '$TRT_FORMAL_DIR' > '$TRT_ANALYSIS'"
+docker exec "$SGLANG_CONTAINER" bash -lc "cd '$SCRIPT_DIR' && python3 analyze_llm_torch_profile.py --framework trtllm --mapping-input '$TRT_MAPPING_DIR' --formal-input '$TRT_FORMAL_DIR' > '$TRT_ANALYSIS'"
 
 echo "MODEL_ROOT=$MODEL_ROOT"
 echo "ANALYSIS_SGLANG=$SGLANG_ANALYSIS"

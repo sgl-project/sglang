@@ -14,11 +14,15 @@ usage() {
 Usage: build_sgl_deepep.sh <python-version> <cuda-version> <deepep-source> [architecture]
 
   python-version:     3.11, 3.12, or 3.13
-  cuda-version:       13.0
+  cuda-version:       13.4
   deepep-source:      DeepEP checkout containing the sgl_deep_ep package
   architecture:       x86_64 or aarch64 (defaults to the current machine)
 
 Set SGL_DEEP_EP_VERSION to override the checked-in package version.
+Set TORCH_VERSION to override the PyTorch version the wheel is built against
+(default: 2.15.0). The wheel requires
+exactly that torch version.
+
 EOF
 }
 
@@ -45,8 +49,9 @@ case "${PYTHON_VERSION}" in
 esac
 
 case "${CUDA_VERSION}" in
-    13.0)
-        CUDA_TAG=cu130
+    13.4)
+        CUDA_TAG=cu134
+        DEFAULT_TORCH_VERSION=2.15.0
         ;;
     *)
         echo "Unsupported CUDA version: ${CUDA_VERSION}" >&2
@@ -78,6 +83,7 @@ if ! command -v docker >/dev/null; then
     exit 1
 fi
 
+TORCH_VERSION="${TORCH_VERSION:-${DEFAULT_TORCH_VERSION}}"
 PYTHON_TAG="cp${PYTHON_VERSION//.}-cp${PYTHON_VERSION//.}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -91,6 +97,7 @@ mkdir -p "${DIST_DIR}" "${PYPI_DIST_DIR}"
 echo "----------------------------------------"
 echo "Python:            ${PYTHON_VERSION} (${PYTHON_TAG})"
 echo "CUDA:              ${CUDA_VERSION} (${CUDA_TAG})"
+echo "PyTorch:           ${TORCH_VERSION}"
 echo "Architecture:      ${ARCHITECTURE}"
 echo "Base image:        ${BASE_IMAGE}:cuda${CUDA_VERSION}"
 echo "DeepEP source:     ${DEEPEP_SOURCE}"
@@ -104,7 +111,7 @@ docker build \
     --build-arg CUDA_TAG="${CUDA_TAG}" \
     --build-arg PYTHON_TAG="${PYTHON_TAG}" \
     --build-arg ARCHITECTURE="${ARCHITECTURE}" \
-    --build-arg TORCH_VERSION="${TORCH_VERSION:-2.14.1}" \
+    --build-arg TORCH_VERSION="${TORCH_VERSION}" \
     --tag "${IMAGE_TAG}" \
     --network=host \
     "${REPOSITORY_ROOT}/docker"
@@ -156,32 +163,28 @@ auditwheel repair \
     --exclude libnvToolsExt.so.1 \
     "${raw_wheels[0]}"
 
-if [[ "${CUDA_TAG}" == cu130 ]]; then
-    tagged_wheels=(/output/dist/sgl_deep_ep-*+cu130-*.whl)
-    if [[ ${#tagged_wheels[@]} -ne 1 ]]; then
-        echo "Expected exactly one CUDA 13 wheel, found ${#tagged_wheels[@]}" >&2
-        exit 1
-    fi
-    unpack_root="$(mktemp -d -t sgl-deep-ep-pypi.XXXXXX)"
-    python -m wheel unpack "${tagged_wheels[0]}" --dest "${unpack_root}"
-    unpacked="$(find "${unpack_root}" -mindepth 1 -maxdepth 1 -type d | head -1)"
-    dist_info="$(find "${unpacked}" -maxdepth 1 -type d -name "*.dist-info" | head -1)"
-    metadata="${dist_info}/METADATA"
-    original_version="$(sed -n "s/^Version:[[:space:]]*//p" "${metadata}" | head -1)"
-    public_version="${original_version%+cu130}"
-    if [[ "${original_version}" == "${public_version}" ]]; then
-        echo "CUDA 13 wheel metadata lacks the +cu130 local version" >&2
-        exit 1
-    fi
-    sed -i "s/^Version:.*/Version: ${public_version}/" "${metadata}"
-    old_dist_info="$(basename "${dist_info}")"
-    new_dist_info="${old_dist_info/${original_version}/${public_version}}"
-    mv "${dist_info}" "$(dirname "${dist_info}")/${new_dist_info}"
-    python -m wheel pack "${unpacked}" --dest-dir /output/dist-pypi
+tagged_wheels=(/output/dist/sgl_deep_ep-*+${CUDA_TAG}-*.whl)
+if [[ ${#tagged_wheels[@]} -ne 1 ]]; then
+    echo "Expected exactly one ${CUDA_TAG} wheel, found ${#tagged_wheels[@]}" >&2
+    exit 1
 fi
+unpack_root="$(mktemp -d -t sgl-deep-ep-pypi.XXXXXX)"
+python -m wheel unpack "${tagged_wheels[0]}" --dest "${unpack_root}"
+unpacked="$(find "${unpack_root}" -mindepth 1 -maxdepth 1 -type d | head -1)"
+dist_info="$(find "${unpacked}" -maxdepth 1 -type d -name "*.dist-info" | head -1)"
+metadata="${dist_info}/METADATA"
+original_version="$(sed -n "s/^Version:[[:space:]]*//p" "${metadata}" | head -1)"
+public_version="${original_version%+${CUDA_TAG}}"
+if [[ "${original_version}" == "${public_version}" ]]; then
+    echo "The ${CUDA_TAG} wheel metadata lacks the +${CUDA_TAG} local version" >&2
+    exit 1
+fi
+sed -i "s/^Version:.*/Version: ${public_version}/" "${metadata}"
+old_dist_info="$(basename "${dist_info}")"
+new_dist_info="${old_dist_info/${original_version}/${public_version}}"
+mv "${dist_info}" "$(dirname "${dist_info}")/${new_dist_info}"
+python -m wheel pack "${unpacked}" --dest-dir /output/dist-pypi
 
 ls -lh /output/dist/*.whl
-if [[ "${CUDA_TAG}" == cu130 ]]; then
-    ls -lh /output/dist-pypi/*.whl
-fi
+ls -lh /output/dist-pypi/*.whl
 '

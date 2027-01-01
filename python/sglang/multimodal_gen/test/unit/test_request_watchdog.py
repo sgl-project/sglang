@@ -20,17 +20,19 @@ from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints import http_server
-from sglang.multimodal_gen.runtime.managers import request_watchdog
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components import request_watchdog
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     ExecutionReporter,
     RequestWatchdog,
     parse_request_time_limits,
     request_time_limit,
     request_watchdog_endpoint,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 
 LIMITS = {"t2va": 20.0, "fl2va": 30.0, "ref2va": 120.0}
 
@@ -202,7 +204,7 @@ def test_queued_time_does_not_count() -> None:
 _DUMPER = """
 import sys, time
 from types import SimpleNamespace
-from sglang.multimodal_gen.runtime.managers.request_watchdog import install_stack_dump_handler
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import install_stack_dump_handler
 
 def stuck_in_step():
     print("ready", flush=True)
@@ -246,10 +248,8 @@ def test_trip_turns_health_unhealthy_and_dumps_worker_stacks(monkeypatch) -> Non
         http_server.health(SimpleNamespace(app=SimpleNamespace(state=state)))
     )
     assert response.status_code == 503
-    assert json.loads(response.body) == {
-        "status": "unhealthy",
-        "error": "request r7 exceeded 2 s",
-    }
+    assert client.failure_reason == "request r7 exceeded 2 s"
+    assert json.loads(response.body) == {"status": "unhealthy"}
 
 
 def test_watchdog_trips_from_reported_executions(tmp_path, monkeypatch) -> None:

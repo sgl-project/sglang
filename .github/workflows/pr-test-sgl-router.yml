@@ -27,6 +27,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
 
 jobs:
@@ -49,7 +52,7 @@ jobs:
               - 'rust/Cargo.toml'
               - 'rust/sglang-processor/**'
               - 'rust/sglang-api-types/**'
-              - 'rust/sglang-runtime-v1-types/**'
+              - 'python/sglang/srt/multimodal/media_networks.json'
               - 'proto/**'
               - '.github/workflows/pr-test-sgl-router.yml'
               - '.github/workflows/_pr-test-sgl-router-build.yml'
@@ -79,8 +82,8 @@ jobs:
     with:
       runs_on: ubuntu-22.04
 
-  # The HF_TOKEN download in a job of its own, so the jobs below that run PR code hold
-  # no secret.
+  # Keep tokenizer downloads in a separate job; HF_TOKEN is omitted on pull_request_target
+  # so approved PR scripts run without secrets.
   sgl-router-tokenizers:
     name: fetch tokenizers
     needs: sgl-router-gate
@@ -95,7 +98,10 @@ jobs:
           # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
           # commit first and the checkout keeps no credentials (persist-credentials: false).
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
-          sparse-checkout: sgl-router/tests/fixtures/tokenizer_parity
+          sparse-checkout: |
+            sgl-router/tests/fixtures/tokenizer_parity
+            rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+            rust/sglang-processor/tests/fixtures/parity
 
       - name: Fetch the parity matrix tokenizers
         env:
@@ -105,6 +111,7 @@ jobs:
           for model in $(jq -r .model_id sgl-router/tests/fixtures/tokenizer_parity/*/*.json | sort -u); do
             pipx run --spec huggingface_hub hf download "$model" tokenizer.json
           done
+          rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -123,6 +130,7 @@ jobs:
       # compile Rust extensions. Off on PR events: the sccache action hands every
       # later step a token that writes main's cache.
       RUSTC_WRAPPER: ${{ github.event_name != 'pull_request_target' && 'sccache' || '' }}
+      SGLANG_TEST_REQUIRE_TOKENIZERS: "1"
       SCCACHE_GHA_ENABLED: ${{ github.event_name != 'pull_request_target' }}
     steps:
       - uses: actions/checkout@v4

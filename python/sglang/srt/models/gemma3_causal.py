@@ -41,6 +41,11 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    can_run_geglu_fp4_quant_fusion,
+    gelu_tanh_and_mul_fp4_quant,
+    maybe_enable_geglu_fp4_quant_fusion,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb, get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -54,6 +59,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu
 
@@ -103,13 +109,17 @@ class Gemma3MLP(nn.Module):
             )
         self.act_fn = GeluAndMul()
         self.prefix = prefix
+        maybe_enable_geglu_fp4_quant_fusion(self)
 
     def forward(
         self, x: torch.Tensor, output_tensor: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
         """``output_tensor``: optional caller-owned storage for down_proj's result."""
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if can_run_geglu_fp4_quant_fusion(self, gate_up):
+            x = gelu_tanh_and_mul_fp4_quant(self, gate_up)
+        else:
+            x = self.act_fn(gate_up)
         # pass output_tensor only when given: LoRA-wrapped layers do not take it
         kwargs = {} if output_tensor is None else {"output_tensor": output_tensor}
         x, _ = self.down_proj(x, **kwargs)
@@ -811,15 +821,7 @@ class Gemma3ForCausalLM(PreTrainedModel):
         return loaded_params
 
     def set_eagle3_layers_to_capture(self, layer_ids: Optional[List[int]] = None):
-        if layer_ids is None:
-            self.capture_aux_hidden_states = True
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-        else:
-            self.capture_aux_hidden_states = True
-            # we plus 1 here because in sglang, for the ith layer, it takes the output
-            # of the (i-1)th layer as aux hidden state
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
     def _shard_weight(
         self, weight: torch.Tensor, *, draft_embedding=None

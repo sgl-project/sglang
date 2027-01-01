@@ -13,7 +13,7 @@ whole remaining budget and is capped here by what window ``i`` actually used.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set
 
 import torch
 
@@ -33,11 +33,12 @@ from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import (
     req_state,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_KEEP
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalDataItem
-    from sglang.srt.managers.schedule_batch import Req
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
     def __init__(self, *, encode: Callable[[List[MultimodalDataItem]], torch.Tensor]):
         self._encode = encode
         self._by_key: Dict[bytes, torch.Tensor] = {}
-        self._owned: Dict[str, List[bytes]] = {}
+        self._owned: Dict[str, Set[bytes]] = {}
         self._bytes = 0
         self._stream: Optional[torch.cuda.Stream] = None
 
@@ -107,6 +108,9 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
             return None
         return emb
 
+    def holds_for(self, rid: Optional[str], item_key: Optional[bytes]) -> bool:
+        return item_key in self._owned.get(rid, ())
+
     def encode_ahead(
         self,
         *,
@@ -121,6 +125,12 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
         Features stay on the item: a retract or a recompute fallback still has
         them, and a miss here costs only time.
         """
+        if is_npu():
+            # Ascend faults in the cross-stream event handshake this prefetch is
+            # built on ("suspect remote error", 507057) and takes the scheduler
+            # down with it. The fallback below already encodes at prefill, and on
+            # a single chip encoding ahead would only compete for the same cores.
+            return
         items = [
             it
             for it in items
@@ -154,14 +164,14 @@ class EarlyEmbeddings(PrefetchedEmbeddingFunc):
                 "[Unlimited-OCR v2] early vision encode failed; encoding at prefill"
             )
             return
-        owned = []
+        owned = set()
         for it, emb in zip(items, embs):
             if emb.shape[0] != _token_count(it):
                 continue
             emb.record_stream(forward_stream)
             self._by_key[it.cache_key] = emb
             self._bytes += emb.numel() * emb.element_size()
-            owned.append(it.cache_key)
+            owned.add(it.cache_key)
         self._owned[rid] = owned
 
     def release(self, rid: str) -> None:
@@ -222,8 +232,6 @@ class DocPrefetch:
         st.released = True
         if after in self._finished:
             _apply_budget(req, self._finished.pop(after))
-            return False
-        if not envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.get():
             return False
         move([req], self._parked)
         mm = req.multimodal_inputs
