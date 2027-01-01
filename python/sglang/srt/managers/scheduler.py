@@ -439,6 +439,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
     lender_hbm_segment_size,
 )
+from sglang.srt.mem_cache.storage_prefetch import take_unprefetched_in_window
 from sglang.srt.mem_cache.tree_cache_builder import (
     agree_on_stage_request_capacity,
     build_tree_cache,
@@ -5027,6 +5028,21 @@ class Scheduler(
         ):
             self._retry_storage_prefetch(req, storage_hit_end)
 
+    def _storage_prefetch_window(self) -> Optional[int]:
+        # A PD prefill server looks up on arrival: bootstrap takes the wait.
+        if self.disaggregation_mode != DisaggregationMode.NULL:
+            return None
+        return self.tree_cache.storage_prefetch_window()
+
+    def _prefetch_queue_head(self) -> None:
+        """Look L3 up for requests close to admission; a prefix loaded earlier is
+        evicted from host memory before a long queue reaches it."""
+        window = self._storage_prefetch_window()
+        if window is None:
+            return
+        for req in take_unprefetched_in_window(self.waiting_queue, window):
+            self._prefetch_kvcache(req)
+
     def _retry_storage_prefetch(
         self, req: Req, storage_hit_end: Optional[int] = None
     ) -> None:
@@ -5121,7 +5137,8 @@ class Scheduler(
                 return
             if self._abort_on_queued_limit(req):
                 return
-            self._prefetch_kvcache(req)
+            if self._storage_prefetch_window() is None:
+                self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
             elif not self.uocr_runtime.enqueue(
@@ -5563,6 +5580,8 @@ class Scheduler(
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
+                if self.disaggregation_mode == DisaggregationMode.NULL:
+                    self._prefetch_queue_head()
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
@@ -6381,6 +6400,15 @@ class Scheduler(
         )
 
     def _prefetch_ready(self, req: Req) -> bool:
+        if (
+            req.storage_prefetch_last_match_len is None
+            and self._storage_prefetch_window() is not None
+        ):
+            # The scan is past the window; one lookup at a time still makes progress
+            # when the policy admits in another order than the queue's.
+            if self.tree_cache.ongoing_prefetch:
+                return False
+            self._prefetch_kvcache(req)
         prefetch_done = self.tree_cache.check_prefetch_progress(
             req.cache_request_handle
         )

@@ -923,6 +923,23 @@ class UnifiedRadixCache(BasePrefixCache):
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
 
+    def storage_prefetch_window(self) -> Optional[int]:
+        if (
+            not self.enable_storage
+            or self.linker is not None
+            or self.host_memory_mode != "cache"
+            or self.pp_size > 1
+        ):
+            return None
+        # Write-through keeps a host copy of every device row, so only the rest of
+        # the host pool can hold prefetched prefixes. The half is arbitrary: it
+        # leaves room for backups of the running requests.
+        spare = (
+            self.cache_controller.mem_pool_host.logical_size
+            - self.token_to_kv_pool_allocator.size_full
+        )
+        return max(0, spare // 2)
+
     def probes_external_store(self) -> bool:
         # PD decode has no linker load-back path; prefetch mode looks up on enqueue.
         return (
