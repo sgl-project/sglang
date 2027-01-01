@@ -1358,3 +1358,92 @@ test("Qwen-Image 2.1 multi-GPU consumer autoTopology shards weights with TP2", (
     assert.equal(resolve(qwen21, { hw, gpus_per_node: 1, placement: "offload" }).verified, true);
   }
 });
+
+test("layerwise background copy is wired only onto discrete NVIDIA/AMD pageable-offload recipes", () => {
+  const magi = get("SandAI/MAGI-2.mdx");
+  const magiPreview = get("SandAI/MAGI-2-preview.mdx");
+  const h3 = get("/MiniMax/MiniMax-H3.mdx");
+  const wan22 = get("/Wan/Wan2.2.mdx");
+
+  // MAGI-2 Base: --pin-cpu-memory false RTX prefetch, 1x H200 BF16, and RTX 5090 offload emit it;
+  // resident configs, verified H200 configs, and Ascend 950 never do.
+  for (const overrides of [
+    { hw: "rtx5090", gpus_per_node: 1, checkpoint: "gptq_int4", profile: "rtx_prefetch" },
+    { hw: "rtxpro6000", gpus_per_node: 1, checkpoint: "gptq_int4", profile: "rtx_prefetch" },
+    { hw: "rtx5090", gpus_per_node: 1, checkpoint: "nvfp4_prequant", profile: "nvfp4_w4a4" },
+    { hw: "h200", gpus_per_node: 1, checkpoint: "official", profile: "dense" },
+  ]) {
+    const res = resolve(magi, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  for (const overrides of [
+    { hw: "mi355x", gpus_per_node: 8, checkpoint: "official", profile: "dense" },
+    { hw: "b300", gpus_per_node: 4, checkpoint: "official", profile: "fp8_dense" },
+    { hw: "h200", gpus_per_node: 4, checkpoint: "official", profile: "dense" },
+    { hw: "ascend950", gpus_per_node: 8, checkpoint: "official", profile: "mxfp8" },
+  ]) {
+    const res = resolve(magi, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(!res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+
+  // MAGI-2 Preview: 2x H200 offload emits it; 4x/8x H200 resident do not.
+  assert.ok(resolve(magiPreview, { hw: "h200", gpus_per_node: 2 }).flags.includes("--layerwise-background-copy"));
+  assert.ok(!resolve(magiPreview, { hw: "h200", gpus_per_node: 4 }).flags.includes("--layerwise-background-copy"));
+  assert.ok(!resolve(magiPreview, { hw: "h200", gpus_per_node: 8 }).flags.includes("--layerwise-background-copy"));
+
+  // MiniMax-H3: unverified multi-GPU discrete NVIDIA/AMD offload emits it;
+  // resident, FSDP, verified 1x/2x consumer recipes, DGX Spark, Arc B70, and Xeon never do.
+  const h3Placement = h3.overlayDims.find((d) => d.id === "placement");
+  const h3Flags = (overrides) => {
+    const s = selection(h3, overrides);
+    const opt = h3Placement.options.find((o) => o.id === s.placement);
+    const extra = typeof opt.flags === "function" ? opt.flags(s) : (opt.flags || []);
+    return [...resolve(h3, overrides).flags, ...extra];
+  };
+  for (const overrides of [
+    { hw: "rtx4090", gpus_per_node: 4, placement: "auto" },
+    { hw: "rtx5090", gpus_per_node: 4, placement: "auto" },
+    { hw: "mi355x", gpus_per_node: 4, placement: "offload" },
+  ]) {
+    assert.ok(h3Flags(overrides).includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  for (const overrides of [
+    { hw: "b200", gpus_per_node: 8, placement: "resident" },
+    { hw: "mi355x", gpus_per_node: 8, placement: "resident" },
+    { hw: "dgx-spark", gpus_per_node: 1, placement: "offload" },
+    { hw: "b70", gpus_per_node: 4, placement: "offload" },
+    { hw: "rtx5090", gpus_per_node: 1, placement: "offload" },
+    { hw: "rtx5090", gpus_per_node: 2, placement: "offload" },
+    { hw: "xeon", nodes: 1, gpus_per_node: 0, placement: "auto" },
+  ]) {
+    assert.ok(!h3Flags(overrides).includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+
+  // Wan2.2: discrete NVIDIA and AMD offload recipes emit it;
+  // resident recipes, DGX Spark (even under offload), Ascend, and Xeon never do.
+  for (const overrides of [
+    { hw: "rtx5090", gpus_per_node: 1, variant: "t2v-14b", placement: "auto" },
+    { hw: "rtx4090", gpus_per_node: 4, variant: "t2v-14b", placement: "auto" },
+    { hw: "rtxpro6000", gpus_per_node: 1, variant: "t2v-14b", placement: "offload" },
+    { hw: "mi355x", gpus_per_node: 4, variant: "t2v-14b", placement: "auto" },
+    { hw: "h200", gpus_per_node: 4, variant: "t2v-14b", placement: "offload" },
+  ]) {
+    const res = resolve(wan22, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+  for (const overrides of [
+    { hw: "b200", gpus_per_node: 4, variant: "t2v-14b", placement: "auto" },
+    { hw: "mi355x", gpus_per_node: 4, variant: "t2v-14b", placement: "resident" },
+    { hw: "dgx-spark", gpus_per_node: 1, variant: "t2v-14b", placement: "auto" },
+    { hw: "dgx-spark", gpus_per_node: 1, variant: "t2v-14b", placement: "offload" },
+    { hw: "a3", gpus_per_node: 8, variant: "t2v-14b", placement: "auto" },
+    { hw: "xeon", gpus_per_node: 1, variant: "t2v-14b", placement: "auto" },
+  ]) {
+    const res = resolve(wan22, overrides);
+    assert.deepEqual(res.builder.errors, []);
+    assert.ok(!res.flags.includes("--layerwise-background-copy"), JSON.stringify(overrides));
+  }
+});

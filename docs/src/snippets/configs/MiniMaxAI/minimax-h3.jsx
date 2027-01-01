@@ -124,12 +124,16 @@ function multiGpuOffloadFlags(s) {
   // When the TP-sharded DiT (with auto online AdaLN: 37.53 / TP + 2.3 GiB)
   // fits cleanly on GPU with activation headroom, keep the DiT out of layerwise
   // offload and stream only text_encoder + fp16-pinned video_vae=36.
+  // Multi-GPU TP shards become anonymous CPU tensors that stay pageable if they
+  // overflow the per-worker pin budget, so enable background copy on discrete
+  // NVIDIA/AMD GPUs (no-op when every streamed layer fits in pinned memory).
   const shardedDitGb = 37.53 / tp + 2.3;
   if (shardedDitGb <= vram - 8) {
     return [
       "--performance-mode memory",
       "--layerwise-offload-components text_encoder,vae",
       "--layerwise-resident-layers video_vae=36",
+      "--layerwise-background-copy",
     ];
   }
   // Otherwise stream DiT layers too, keeping video_vae=36 armed for fast decode
@@ -138,6 +142,7 @@ function multiGpuOffloadFlags(s) {
     "--performance-mode memory",
     "--layerwise-offload-components dit,text_encoder,vae",
     "--layerwise-resident-layers video_vae=36",
+    "--layerwise-background-copy",
   ];
   let residentLayers = 0;
   if (vram >= 24 && tp >= 2) residentLayers = 10;

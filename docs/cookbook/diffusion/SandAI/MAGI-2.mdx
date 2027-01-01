@@ -732,7 +732,7 @@ For BF16 or Hopper FP8, replace the entire `--component-residency` option with t
 --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1
 ```
 
-Always validate the first two denoising steps, final VAE decode, and a second consecutive request — a two-step probe alone does not capture decode or inter-request peaks.
+Always validate the first two denoising steps, final VAE decode, and a second consecutive request — a two-step probe alone does not capture decode or inter-request peaks. On discrete NVIDIA and AMD GPUs, pass `--layerwise-background-copy` when `--pin-cpu-memory false` is set or the startup log reports layers `copied into pageable host memory` (it overlaps pageable H2D copies with compute with identical outputs, and is a no-op when all streamed layers fit in pinned host memory; omit it on Ascend NPUs and unified-memory GPUs/APUs).
 
 ## 5. Send a request
 

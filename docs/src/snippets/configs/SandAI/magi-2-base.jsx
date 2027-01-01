@@ -728,6 +728,17 @@ export const config = (() => {
             env.push("SGLANG_MAGI2_SM90_EP_DIRECT=1", "SGLANG_MAGI2_SM90_EP_OVERLAP=0");
           }
         }
+        // Overlap pageable host-to-device transfers on discrete GPU recipes where
+        // pinning is disabled (--pin-cpu-memory false) or streamed weights exceed
+        // typical host pin budgets (1x H200 full-stack BF16, RTX 5090 offload).
+        const pageableBackgroundCopy =
+          !ascend &&
+          (singlePrefetch ||
+            (s.hw === "h200" && n === 1 && s.profile === "dense") ||
+            (offload && s.hw === "rtx5090"));
+        if (pageableBackgroundCopy) {
+          flags.push("--layerwise-background-copy");
+        }
 
         flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
 
