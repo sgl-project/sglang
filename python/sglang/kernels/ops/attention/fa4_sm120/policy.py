@@ -10,6 +10,37 @@ LOW_HD_DECODE_SHORT_VISIBLE_K = 512
 LOW_HD_DECODE_MAX_SPLITS = 8
 LOW_HD_DECODE_SHORT_MIN_TILES_PER_CTA = 2
 LOW_HD_DECODE_LONG_MIN_TILES_PER_CTA = 8
+LOW_HD_VERIFY_MAX_SEQLEN_Q = 32
+LOW_HD_VERIFY_MAX_TILE_M = 64
+
+
+def low_hd_verify_target_ctas(num_sms: int) -> int:
+    return (2 * num_sms + 2) // 3
+
+
+def low_hd_verify_split_batch_limit(
+    *, num_sms: int, num_q_heads: int, num_kv_heads: int, query_len: int
+) -> int:
+    packed_rows = query_len * (num_q_heads // num_kv_heads)
+    blocks_per_head = (
+        packed_rows + LOW_HD_VERIFY_MAX_TILE_M - 1
+    ) // LOW_HD_VERIFY_MAX_TILE_M
+    return low_hd_verify_target_ctas(num_sms) // (2 * num_kv_heads * blocks_per_head)
+
+
+def is_low_hd_small_paged_query(
+    *,
+    head_dim: int,
+    head_dim_v: int,
+    paged_kv: bool,
+    seqlen_q: int | None,
+) -> bool:
+    return (
+        paged_kv
+        and seqlen_q is not None
+        and 1 <= seqlen_q <= LOW_HD_VERIFY_MAX_SEQLEN_Q
+        and (head_dim, head_dim_v) in LOW_HD_DECODE_SHAPES
+    )
 
 
 def visible_decode_seqlen_k(
@@ -38,16 +69,25 @@ def low_hd_paged_decode_tile_m(
     num_sms: Optional[int] = None,
     total_mblocks: Optional[int] = None,
 ) -> Optional[int]:
-    """Return the qualified low-HD decode M tile, or ``None`` for fallback."""
     if (
-        not paged_kv
-        or seqlen_q != 1
+        not is_low_hd_small_paged_query(
+            head_dim=head_dim,
+            head_dim_v=head_dim_v,
+            paged_kv=paged_kv,
+            seqlen_q=seqlen_q,
+        )
         or visible_seqlen_k is None
         or visible_seqlen_k <= LOW_HD_DECODE_MIN_VISIBLE_K
-        or (head_dim, head_dim_v) not in LOW_HD_DECODE_SHAPES
     ):
         return None
     qhead_ratio = 1 if qhead_per_kvhead is None else qhead_per_kvhead
+    if seqlen_q > 1:
+        packed_q_rows = seqlen_q * qhead_ratio
+        if packed_q_rows <= 16:
+            return 16
+        if packed_q_rows <= 32:
+            return 32
+        return None
     if (
         (head_dim, head_dim_v) == (64, 64)
         and qhead_ratio >= 8
@@ -81,10 +121,16 @@ def is_low_hd_paged_decode_tile(
     tile_n: int,
 ) -> bool:
     """Return whether a selected tile belongs to the qualified low-HD path."""
-    return (
-        paged_kv
-        and seqlen_q == 1
-        and (head_dim, head_dim_v) in LOW_HD_DECODE_SHAPES
-        and tile_m in (16, 32)
-        and tile_n == LOW_HD_DECODE_TILE_N
-    )
+    if (
+        not is_low_hd_small_paged_query(
+            head_dim=head_dim,
+            head_dim_v=head_dim_v,
+            paged_kv=paged_kv,
+            seqlen_q=seqlen_q,
+        )
+        or tile_n != LOW_HD_DECODE_TILE_N
+    ):
+        return False
+    if seqlen_q == 1:
+        return tile_m in (16, 32)
+    return tile_m in (16, 32, LOW_HD_VERIFY_MAX_TILE_M)

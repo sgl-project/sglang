@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     LOW_HD_DECODE_MAX_SPLITS,
     LOW_HD_DECODE_SHAPES,
     is_low_hd_paged_decode_tile,
+    low_hd_verify_target_ctas,
     visible_decode_seqlen_k,
 )
 from sglang.kernels.ops.attention.flash_attn.cute import fa_logging
@@ -364,6 +365,23 @@ def _select_low_hd_decode_num_splits(
         )
     return _normalize_num_splits(
         min(wave_split_budget, kv_grain_splits),
+        num_n_blocks,
+    )
+
+
+def _select_low_hd_verify_num_splits(
+    *,
+    total_mblocks: int,
+    num_n_blocks: int,
+    num_sms: int,
+) -> int:
+    if num_n_blocks <= 4 or total_mblocks <= 0:
+        return 1
+    wave_splits = low_hd_verify_target_ctas(num_sms) // total_mblocks
+    if wave_splits <= 1:
+        return 1
+    return _normalize_num_splits(
+        min(LOW_HD_DECODE_MAX_SPLITS, wave_splits, num_n_blocks // 2),
         num_n_blocks,
     )
 
@@ -706,13 +724,19 @@ class Sm120ForwardPolicy:
                 tile_m=tile_m,
                 tile_n=tile_n,
             )
-            if is_low_hd_paged_decode and tile_m == 16:
+            if is_low_hd_paged_decode and tile_m == 16 and max_seqlen_q == 1:
                 num_splits = _select_low_hd_decode_num_splits(
                     max_head_dim=max(head_dim, head_dim_v),
                     packed_q_rows=packed_q_rows,
                     total_mblocks=total_mblocks,
                     num_n_blocks=num_n_blocks,
                     hardware=_get_decode_hardware(device),
+                )
+            elif is_low_hd_paged_decode and max_seqlen_q > 1:
+                num_splits = _select_low_hd_verify_num_splits(
+                    total_mblocks=total_mblocks,
+                    num_n_blocks=num_n_blocks,
+                    num_sms=num_sms,
                 )
             elif is_hd256_paged_decode:
                 if fake_mode:

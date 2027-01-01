@@ -39,6 +39,7 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
         isinstance(gate_up.quant_method, ModelOptFp4LinearMethod)
         and gate_up.quant_method.quant_mode == "w4a4"
         and isinstance(down.quant_method, ModelOptFp4LinearMethod)
+        and down.quant_method.quant_mode == "w4a4"
     ):
         # The fused producer does not apply AWQ's per-input-channel scale.
         if down.quant_method.quant_config.is_awq:
@@ -70,6 +71,7 @@ def can_run_silu_fp4_quant_fusion(
         mlp._enable_silu_fp4_quant_fusion
         and not isinstance(gate_up, tuple)
         and gate_up.dim() == 2
+        and gate_up.shape[0] > 0
         and not get_forward().sp_active  # the SP g-bar matmul needs a tensor
         and not hasattr(mlp.down_proj, "base_layer")  # LoRA reads the activation
         # Must follow the LoRA check: the wrapper has no params_dtype.

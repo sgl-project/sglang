@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.fa4_sm120.paged_kv import Sm120PagedKVManager
 from sglang.kernels.ops.attention.fa4_sm120.policy import (
     LOW_HD_DECODE_SHAPES,
     LOW_HD_DECODE_TILE_N,
+    is_low_hd_small_paged_query,
     low_hd_paged_decode_tile_m,
     visible_decode_seqlen_k,
 )
@@ -539,6 +540,12 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             and total_q_rows == seqlen_q * num_head_kv * qhead_per_kvhead
             and (is_causal or is_local)
             and not is_short_compact_q
+            and not is_low_hd_small_paged_query(
+                head_dim=head_dim,
+                head_dim_v=head_dim_v,
+                paged_kv=paged_kv,
+                seqlen_q=seqlen_q,
+            )
         )
         candidates = fallback_candidates
         if can_select_qualified_tile:
@@ -2880,6 +2887,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                 smem_thr_copy_q,
                 smem_thr_copy_k,
             )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         pipeline_k.consumer_release(k_state)
         k_state.advance()
 
@@ -3064,6 +3073,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             sV[None, None, v_state.index],
             smem_thr_copy_v,
         )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         pipeline_v.consumer_release(v_state)
         v_state.advance()
         return v_state, p_state
@@ -4353,6 +4364,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.smem_thr_copy_Q,
             smem_copy_params.smem_thr_copy_K,
         )
+        # Only TMA-loaded stages need the proxy fence; with cp.async paged K/V
+        # every consumer thread arrives itself.
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_k.consumer_release(consumer_state)
 
         if const_expr(self.has_bias):
@@ -4399,6 +4415,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.sV[None, None, consumer_state.index],
             smem_copy_params.smem_thr_copy_V,
         )
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_v.consumer_release(consumer_state)
         consumer_state.advance()
         return consumer_state
