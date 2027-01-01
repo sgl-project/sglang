@@ -215,6 +215,8 @@ def test_mmsinglestreamblock_split_linear_and_exact_gate(monkeypatch):
         exact = block(*args)
         assert FUSED_LINEAR_GELU.mount(block)
         assert HUNYUAN_QKNORM.mount(block) == (torch.version.cuda is not None)
+        with block.linear2.register_forward_hook(lambda *args: None):
+            assert not block._can_use_split_linear_path(x)
         assert block._can_use_split_linear_path(x)
         fused = block(*args)
         diff = (fused.float() - exact.float()).norm()

@@ -22,14 +22,19 @@ void all_reduce_mhc_post_combine_norm(
     TensorView norm_weight,
     float eps,
     TensorView normalized) {
-  using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/false>;
   using Pro = Load;
   using Epi = MHCPost<kHiddenSize, /*kNorm=*/true, /*kQuant=*/false>;
   CallShape shape;
   const auto pro = Pro::make_params(shape, partial, kHiddenSize);
   const auto epi =
       Epi::make_params(shape, out, mhc_out, residual, post, comb, pre, norm_weight, eps, normalized, {}, {});
-  Launcher::template launch<EMPTY_FLAG, Pro, Epi>(comm, shape, pro, epi);
+  if (shape.get_num_tokens() > 32) {
+    using Launcher2 = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/true>;
+    Launcher2::template launch<EMPTY_FLAG, Pro, Epi>(comm, shape, pro, epi);
+  } else {
+    using Launcher1 = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, /*kTwoShot=*/false>;
+    Launcher1::template launch_multicast_if_available<EMPTY_FLAG, Pro, Epi>(comm, shape, pro, epi);
+  }
 }
 
 // MoE post: the partial is the MoE finalize (+ `shared_output` when given).

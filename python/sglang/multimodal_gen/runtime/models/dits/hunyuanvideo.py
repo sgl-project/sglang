@@ -806,7 +806,11 @@ class MMSingleStreamBlock(nn.Module):
             return False
         l1, l2 = self.linear1, self.linear2
         if (
-            not isinstance(l2, RowParallelLinear)
+            l1._forward_pre_hooks
+            or l1._forward_hooks
+            or l2._forward_pre_hooks
+            or l2._forward_hooks
+            or not isinstance(l2, RowParallelLinear)
             or type(l2.quant_method) is not UnquantizedLinearMethod
             or l2.skip_bias_add
             or not l2.input_is_parallel

@@ -168,6 +168,15 @@ class Watermark(_Message):
     session_id: str
 
 
+class AuxData(msgspec.Struct, frozen=True):
+    """One metadata buffer row a prefill rank sends a decode rank over TCP."""
+
+    room: int
+    buffer_index: int
+    aux_index: int
+    data: bytes
+
+
 # ======== versioned wire bodies ========
 # A decode rank is named by its REGISTER address; a message to a decode rank
 # needs no name at all, since the receiver is the decode rank itself.
