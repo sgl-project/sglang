@@ -569,5 +569,121 @@ class TestPrepareEncoderInfoExtendOutOfPlace(unittest.TestCase):
         _assert_snapshot_not_mutated(self, snapshot)
 
 
+class _BeamTestRunner(types.SimpleNamespace):
+    __hash__ = object.__hash__
+
+
+class TestForwardBatchBeamTailLoRAIds(unittest.TestCase):
+    """Decode batches carrying a beam tail must align lora_ids with batch_size
+    so LoRA batch preparation covers the appended member rows."""
+
+    def _build_decode_forward(self, reqs, seq_lens, num_rows):
+        from sglang.srt.beam_search.batch_tail import append_beam_tail
+
+        batch = ScheduleBatch(
+            reqs=reqs,
+            device="cpu",
+            model_config=types.SimpleNamespace(
+                is_encoder_decoder=False, is_matryoshka=False
+            ),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            forward_mode=ForwardMode.DECODE,
+            input_ids=torch.zeros(num_rows, dtype=torch.int64),
+            req_pool_indices=torch.arange(len(reqs), dtype=torch.int64),
+            req_pool_indices_cpu=torch.arange(len(reqs), dtype=torch.int64),
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+            orig_seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
+            out_cache_loc=torch.arange(num_rows, dtype=torch.int64),
+        )
+        append_beam_tail(batch)
+
+        runner = _BeamTestRunner(
+            device="cpu",
+            is_draft_worker=False,
+            beam_trie_compact_enabled=False,
+            model_config=types.SimpleNamespace(
+                is_encoder_decoder=False,
+                is_matryoshka=False,
+                requires_mm_token_modalities=False,
+                model_is_mrope=False,
+                beam_trie_config=None,
+                attention_arch=None,
+            ),
+            prefill_aware_swa=False,
+            runner_ids=MagicMock(),
+            decode_attention_backend_str="torch_native",
+            prefill_attention_backend_str="torch_native",
+            ngram_embedding_manager=types.SimpleNamespace(enabled=False),
+            lora_manager=None,
+            attn_backend=MagicMock(),
+            attn_tp_sequence_sharded=lambda _: False,
+            req_to_token_pool=types.SimpleNamespace(
+                req_to_token=torch.zeros((16, 16), dtype=torch.int32)
+            ),
+            sliding_window_size=None,
+            kv_cache_dtype=torch.float32,
+            model=torch.nn.Sequential(),
+        )
+        with get_context().override_server_args(device="cpu"):
+            return ForwardBatch.init_new(
+                batch,
+                runner,
+                capture_hidden_mode=CaptureHiddenMode.NULL,
+                return_hidden_states_before_norm=False,
+            )
+
+    def _make_beam_req(self, rid: str, beam_width: int, member_start: int) -> Req:
+        from sglang.srt.beam_search.beam_group import BeamGroup
+
+        group = BeamGroup(
+            beam_width=beam_width, max_new_tokens=4, device="cpu", device_history=False
+        )
+        group.prompt_len = 5
+        group.num_generated = 1
+        group.member_rows_cpu = torch.arange(
+            member_start, member_start + beam_width - 1, dtype=torch.int64
+        )
+        group.member_rows = group.member_rows_cpu
+        req = Req(rid, "", array("q", range(5)), SamplingParams(max_new_tokens=4))
+        req.beam_group = group
+        req.lora_id = None
+        return req
+
+    def test_beam_tail_pads_lora_ids_for_chunked_sgmv_permutation(self):
+        from sglang.srt.lora.backend.chunked_backend import ChunkedSgmvLoRABackend
+
+        beam_req = self._make_beam_req("beam0", beam_width=8, member_start=1)
+        fb = self._build_decode_forward([beam_req], seq_lens=[6], num_rows=8)
+
+        self.assertEqual(fb.batch_size, 8)
+        self.assertEqual(fb.lora_ids, [None] * 8)
+        perm, weights_reordered = ChunkedSgmvLoRABackend._get_permutation(
+            seq_weight_indices=[0] * len(fb.lora_ids), forward_batch=fb
+        )
+        self.assertEqual(perm.tolist(), list(range(8)))
+        self.assertEqual(weights_reordered.tolist(), [0] * 8)
+
+    def test_mixed_lora_and_beam_batch_keeps_adapter_on_non_beam_row_only(self):
+        from sglang.srt.lora.backend.chunked_backend import ChunkedSgmvLoRABackend
+
+        lora_req = Req("lora0", "", array("q", range(5)), SamplingParams())
+        lora_req.lora_id = "adapter-a"
+        beam_req = self._make_beam_req("beam0", beam_width=4, member_start=2)
+
+        fb = self._build_decode_forward(
+            [lora_req, beam_req], seq_lens=[6, 6], num_rows=5
+        )
+
+        self.assertEqual(fb.batch_size, 5)
+        self.assertEqual(fb.lora_ids, ["adapter-a", None, None, None, None])
+        weight_indices = [1 if uid == "adapter-a" else 0 for uid in fb.lora_ids]
+        perm, weights_reordered = ChunkedSgmvLoRABackend._get_permutation(
+            seq_weight_indices=weight_indices, forward_batch=fb
+        )
+        self.assertEqual(perm.tolist(), [1, 2, 3, 4, 0])
+        self.assertEqual(weights_reordered.tolist(), [0, 0, 0, 0, 1])
+
+
 if __name__ == "__main__":
     unittest.main()
