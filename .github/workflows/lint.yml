@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -56,6 +60,7 @@ jobs:
         with:
           workspaces: rust
           shared-key: "rust-workspace-lint"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The export-cookbook-commands pre-commit hook runs node.
       - name: Set up Node
