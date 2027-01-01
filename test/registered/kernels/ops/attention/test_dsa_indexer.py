@@ -986,7 +986,7 @@ class TestDSAIndexer(CustomTestCase):
         def mock_quant(x, *args, **kwargs):
             # Return FP8 tensor and scale
             return x.to(torch.float8_e4m3fn), torch.ones(
-                x.shape[0], dtype=torch.float32, device=x.device
+                x.shape[0], x.shape[1], 1, dtype=torch.float32, device=x.device
             )
 
         mock_act_quant.side_effect = mock_quant
@@ -1079,7 +1079,7 @@ class TestDSAIndexer(CustomTestCase):
 
         def mock_quant(x, *args, **kwargs):
             return x.to(torch.float8_e4m3fn), torch.ones(
-                x.shape[0], dtype=torch.float32, device=x.device
+                x.shape[0], x.shape[1], 1, dtype=torch.float32, device=x.device
             )
 
         mock_act_quant.side_effect = mock_quant
