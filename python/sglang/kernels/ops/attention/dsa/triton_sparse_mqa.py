@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.utils import is_gfx95_supported
+
 FP8_ROW_BYTES = 528
 LOG2E = 1.4426950408889634
 LOGE2 = 0.6931471805599453
@@ -713,6 +715,24 @@ def _run_sparse_mqa(
     max_logits = torch.empty((s_q, h_q), dtype=torch.float32, device=q.device)
     lse = torch.empty((s_q, h_q), dtype=torch.float32, device=q.device)
     if s_q == 0:
+        return out, max_logits, lse
+
+    # One CTA per row: with a row for every CU it beats the kernels below.
+    if (
+        not is_fp8
+        and num_splits is None
+        and h_q in (16, 32)
+        and indices.shape[2] == 2048
+        and s_q >= _num_sms(q.device.index)
+        and is_gfx95_supported()
+    ):
+        from sglang.kernels.ops.attention.dsa.sparse_mqa_prefill_gfx950 import (
+            sparse_mqa_prefill_gfx950,
+        )
+
+        sparse_mqa_prefill_gfx950(
+            q, kv, indices, topk_length, sm_scale, out, max_logits, lse
+        )
         return out, max_logits, lse
 
     block_h = _block_h_for(h_q)
