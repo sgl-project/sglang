@@ -141,6 +141,8 @@ def _convert_conv3d_weights_to_channels_last_3d(
             try:
                 m.weight.data = m.weight.data.to(memory_format=torch.channels_last_3d)
                 num_converted += 1
+            except torch.OutOfMemoryError:
+                raise
             except Exception:
                 # Best-effort; skip unsupported cases.
                 continue
@@ -193,8 +195,7 @@ def _should_use_channels_last_3d(
 
 
 def _channels_last_3d_overridden() -> bool:
-    override = os.getenv(VAE_CHANNELS_LAST_3D_ENV)
-    return override is not None and override.strip().lower() != "auto"
+    return envs.SGLANG_DIFFUSION_VAE_CHANNELS_LAST_3D.strip().lower() != "auto"
 
 
 def _channels_last_3d_prefix(server_args: ServerArgs | None) -> str:
@@ -530,7 +531,10 @@ def _auto_mmap_vae(
         (WanT2V480PConfig, "vae", "AutoencoderKLWan"),
     ):
         return False
-    return torch.cuda.get_device_name(device) == "NVIDIA B200"
+    return torch.version.hip is None and torch.cuda.get_device_capability(device) in (
+        (10, 0),
+        (10, 3),
+    )
 
 
 def _assign_direct_gpu_vae_state(

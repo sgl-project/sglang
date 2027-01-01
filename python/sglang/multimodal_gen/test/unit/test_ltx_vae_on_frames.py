@@ -273,7 +273,7 @@ def test_memory_bank_retains_decoded_frames(enable_memory_bank):
         setup.forward(request, None)
     else:
         with pytest.raises(AttributeError):
-            request.enable_memory_bank
+            _ = request.enable_memory_bank
     server_args = SimpleNamespace(
         enable_torch_compile=False, pipeline_config=PipelineConfig()
     )

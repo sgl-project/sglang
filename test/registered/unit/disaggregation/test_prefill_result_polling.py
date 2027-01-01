@@ -214,7 +214,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_hicache_storage = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            move_bootstrapped=lambda dst: []
+            move_bootstrapped=lambda dst: [], readiness_pacer=None
         )
         self.ngram_embedding_manager = SimpleNamespace(
             prepare_for_forward=lambda batch, chunked_req: batch
@@ -1520,6 +1520,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.arrivals = dict(arrivals)
         self.chunk_tokens = chunk_tokens
         self.read_done_fastpath = read_done_fastpath
+        self._canary_managers = ()
         # Iterations the engine is paused in, so that they launch nothing.
         self.paused = paused
         # Rid -> iteration its bootstrap completes in; the others arrive bootstrapped.
@@ -1615,6 +1616,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             move_bootstrapped=lambda dst, polls=None: [],
             finalize_bootstrap=self.finalize_bootstrap,
             kv_manager=self.kv_manager,
+            readiness_pacer=None,
         )
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
