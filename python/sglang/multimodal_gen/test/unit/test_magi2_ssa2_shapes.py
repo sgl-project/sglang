@@ -63,6 +63,19 @@ class TestMagi2SSA2Shapes(unittest.TestCase):
                 count += 1
         self.assertEqual((count, len(unique)), (960, 560))
 
+    def test_reference_video_partition(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
+            _ssa2_partition,
+        )
+
+        # Two video references add 144,064 valid rows. The last eight
+        # generated rows are dense even though more visual rows follow.
+        for valid in (346_503, 490_567):
+            partition = _ssa2_partition(
+                [95, 52, 70], valid=valid, sparsity=0.75, device=torch.device("cuda")
+            )
+            self.assertEqual(partition, (345_792, 1351, 3640))
+
     @unittest.skipUnless(
         os.getenv("MAGI2_SSA2_FULL_MATRIX") == "1",
         "Set MAGI2_SSA2_FULL_MATRIX=1 to allocate full video tensors",
