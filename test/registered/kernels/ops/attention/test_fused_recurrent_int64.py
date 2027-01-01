@@ -2,6 +2,8 @@
 across the 2^31-element boundary on wide strided packed-QKV views and large
 non-varlen batches."""
 
+import gc
+
 import pytest
 import torch
 
@@ -20,6 +22,8 @@ register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd"
 def _require_vram(need_bytes: int) -> None:
     if not torch.cuda.is_available():
         pytest.skip("GPU required")
+    gc.collect()
+    torch.cuda.empty_cache()
     free_bytes, _ = torch.cuda.mem_get_info()
     if free_bytes < need_bytes:
         pytest.skip(f"Requires >= {need_bytes / 1e9:.1f} GB free VRAM")
@@ -240,3 +244,9 @@ def test_gdn_update_fwd_nonvarlen_int64_offsets():
     )
     torch.testing.assert_close(o[cross_b:], o_ref, atol=0, rtol=0)
     torch.testing.assert_close(state, state_ref, atol=0, rtol=0)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))

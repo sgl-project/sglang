@@ -1077,7 +1077,7 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
         if CACHE_INTERMEDIATE_STATES:
             if cache_idx >= 0:
                 # Compute cache pointer for this step
-                step_offset = step_idx * HV * K * V
+                step_offset = tl.cast(step_idx, tl.int64) * HV * K * V
                 cache_ptr = (
                     intermediate_states_buffer
                     + cache_idx * cache_steps * HV * K * V
