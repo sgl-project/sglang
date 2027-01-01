@@ -2153,7 +2153,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
             remap_weight_name_to_dpsk_hf_format=lambda name, **kw: name,
             pp_group=NS(is_first_rank=True, is_last_rank=True),
             post_load_weights=Mock(),
-            _prewarm_mhc_kernels=Mock(),
+            _finish_layer_load=Mock(),
         )
         weights = []
         for projection, shape in (
@@ -2456,7 +2456,7 @@ class TestSailMixedMegaMoELoading(_SailExpertLoading):
             quantization="mxfp4",
             dtype=torch.bfloat16,
             is_draft_model=False,
-            hf_config=NS(architectures=["Qwen3MoeForCausalLM"]),
+            hf_config=NS(model_type="qwen3_moe", architectures=["Qwen3MoeForCausalLM"]),
         )
         with patch.object(loader, "_compute_structural_signature", return_value="same"):
             with override_platform(is_sail=False):
