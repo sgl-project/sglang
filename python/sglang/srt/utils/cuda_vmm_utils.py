@@ -10,11 +10,13 @@ import time
 from functools import cache
 from typing import Any, List, Optional
 
+import msgspec
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils.device import tensor_from_pointer as tensor_from_pointer
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +29,12 @@ except ImportError:
     _drv = None
 
 if _drv is None:
+    _MINIMUM_GRANULARITY = 0
     _RECOMMENDED_GRANULARITY = 1
 else:
+    _MINIMUM_GRANULARITY = (
+        _drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    )
     _RECOMMENDED_GRANULARITY = (
         _drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
     )
@@ -67,22 +73,6 @@ def check_drv(result_tuple, label):
     if err != drv.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"{label}: {err}")
     return result_tuple[1] if len(result_tuple) > 1 else None
-
-
-def tensor_from_pointer(
-    pointer: int,
-    nbytes: int,
-    *,
-    shape=None,
-    dtype: torch.dtype = torch.uint8,
-    device_id: int,
-) -> torch.Tensor:
-    """Use non-owning storage; the caller controls the underlying pages' lifetime."""
-    device = torch.device("cuda", device_id)
-    storage = torch._C._construct_storage_from_data_pointer(pointer, device, nbytes)
-    if shape is None:
-        shape = (nbytes,)
-    return torch.empty(0, dtype=dtype, device=device).set_(storage, 0, shape)
 
 
 def is_vmm_pointer(ptr: int) -> bool:
@@ -149,38 +139,159 @@ def compute_graph_capture_bases(graph_inputs: List[tuple]):
     return bases_info, input_chunk_indices, input_offsets
 
 
-def make_rw_access_desc(device_id: int):
-    """A read-write, device-local ``CUmemAccessDesc`` for ``device_id``."""
+def adjacent_runs(bases: List[tuple]) -> List[List[int]]:
+    """Group ``(base_ptr, alloc_size)`` allocations into runs adjacent in VA.
+
+    Returns lists of indices into ``bases``, each in address order.
+    """
+    runs: List[List[int]] = []
+    end = None
+    for idx in sorted(range(len(bases)), key=lambda i: int(bases[i][0])):
+        base, size = int(bases[idx][0]), int(bases[idx][1])
+        if base != end:
+            runs.append([])
+        runs[-1].append(idx)
+        end = base + size
+    return runs
+
+
+def make_access_desc(device_id: int, *, read_only: bool = False):
+    """Build a device-local CUDA access descriptor with the requested permissions."""
     drv = _get_cuda_driver()
     desc = drv.CUmemAccessDesc()
     desc.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
     desc.location.id = device_id
-    desc.flags = drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    desc.flags = (
+        drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
+        if read_only
+        else drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    )
     return desc
+
+
+def make_rw_access_desc(device_id: int):
+    """Build a read-write access descriptor for ``device_id``."""
+    return make_access_desc(device_id)
+
+
+def _cuda_visible_device_entry(logical_index: int) -> Optional[str]:
+    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not cuda_visible_devices:
+        return None
+    entries = [e.strip() for e in cuda_visible_devices.split(",") if e.strip()]
+    return entries[logical_index]
+
+
+def _resolve_nvml_handle_by_uuid(uuid_str: str, logical_index: int):
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByUUID(uuid_str)
+        if uuid_str.startswith("MIG-") and hasattr(
+            pynvml, "nvmlDeviceGetDeviceHandleFromMigDeviceHandle"
+        ):
+            handle = pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
+        return handle
+    except Exception:
+        pass
+
+    # Abbreviated UUID prefixes (e.g. "GPU-1234") are accepted by CUDA but not NVML.
+    if torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(logical_index)
+            props_uuid = getattr(props, "uuid", None)
+            if props_uuid is not None:
+                full_uuid = str(props_uuid)
+                if not full_uuid.startswith(("GPU-", "MIG-")):
+                    full_uuid = f"GPU-{full_uuid}"
+                handle = pynvml.nvmlDeviceGetHandleByUUID(full_uuid)
+                if full_uuid.startswith("MIG-") and hasattr(
+                    pynvml, "nvmlDeviceGetDeviceHandleFromMigDeviceHandle"
+                ):
+                    handle = pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
+                return handle
+        except Exception:
+            pass
+
+    matches = []
+    for idx in range(pynvml.nvmlDeviceGetCount()):
+        handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+        dev_uuid = pynvml.nvmlDeviceGetUUID(handle)
+        if isinstance(dev_uuid, bytes):
+            dev_uuid = dev_uuid.decode("ascii")
+        if dev_uuid.startswith(uuid_str):
+            matches.append(handle)
+    if len(matches) == 1:
+        return matches[0]
+    raise ValueError(
+        f"Cannot resolve CUDA_VISIBLE_DEVICES entry {uuid_str!r} "
+        f"(logical_index={logical_index}) to a unique NVML device"
+    )
+
+
+def _logical_device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if torch.cuda.is_available() else 0
+
+
+def _nvml_handle_for_device(device: torch.device):
+    logical_index = _logical_device_index(device)
+    entry = _cuda_visible_device_entry(logical_index)
+    if entry is None:
+        return pynvml.nvmlDeviceGetHandleByIndex(logical_index)
+    try:
+        return pynvml.nvmlDeviceGetHandleByIndex(int(entry))
+    except ValueError:
+        return _resolve_nvml_handle_by_uuid(entry, logical_index)
+
+
+def resolve_physical_device_index(device: torch.device) -> int:
+    """Resolve a logical CUDA device to its physical GPU index, handling integer
+    indices and GPU-/MIG- UUIDs in CUDA_VISIBLE_DEVICES."""
+    logical_index = _logical_device_index(device)
+    entry = _cuda_visible_device_entry(logical_index)
+    if entry is None:
+        return logical_index
+    try:
+        return int(entry)
+    except ValueError:
+        pass
+    if pynvml is not None:
+        pynvml.nvmlInit()
+        try:
+            handle = _resolve_nvml_handle_by_uuid(entry, logical_index)
+            return int(pynvml.nvmlDeviceGetIndex(handle))
+        finally:
+            pynvml.nvmlShutdown()
+    getter = getattr(torch.cuda, "_get_nvml_device_index", None)
+    if getter is not None:
+        return int(getter(logical_index))
+    raise ValueError(
+        f"Cannot resolve non-integer CUDA_VISIBLE_DEVICES entry {entry!r} "
+        "without pynvml"
+    )
 
 
 def _gpu_fabric_clique(device: torch.device):
     """Return this GPU's NVLink fabric clique, or ``None`` if not joined."""
     if pynvml is None:
         return None
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
-    if cuda_visible_devices:
-        device_ids = list(map(int, cuda_visible_devices.split(",")))
-    else:
-        device_ids = list(range(torch.cuda.device_count()))
-    handle = pynvml.nvmlDeviceGetHandleByIndex(device_ids[device.index])
-    if (
-        _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
-        and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
-    ):
-        fabric = _NVML_GPU_FABRIC_INFO_V3_TYPE()
-        fabric.version = _NVML_GPU_FABRIC_INFO_V3_VERSION
-        pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(fabric))
-        clique_id = fabric.cliqueId
-    else:
-        fabric = pynvml.c_nvmlGpuFabricInfo_t()
-        pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(fabric))
-        clique_id = fabric.partitionId
+    pynvml.nvmlInit()
+    try:
+        handle = _nvml_handle_for_device(device)
+        if (
+            _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
+            and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
+        ):
+            fabric = _NVML_GPU_FABRIC_INFO_V3_TYPE()
+            fabric.version = _NVML_GPU_FABRIC_INFO_V3_VERSION
+            pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(fabric))
+            clique_id = fabric.cliqueId
+        else:
+            fabric = pynvml.c_nvmlGpuFabricInfo_t()
+            pynvml.nvmlDeviceGetGpuFabricInfo(handle, ctypes.byref(fabric))
+            clique_id = fabric.partitionId
+    finally:
+        pynvml.nvmlShutdown()
     if fabric.state != _NVML_GPU_FABRIC_STATE_COMPLETED:
         return None
     return (bytes(fabric.clusterUuid), int(clique_id))
@@ -188,14 +299,8 @@ def _gpu_fabric_clique(device: torch.device):
 
 def is_gpu_fabric_ready(device: torch.device) -> bool:
     """Whether one CUDA GPU has completed NVLink fabric initialization."""
-    if pynvml is None:
-        return False
     try:
-        pynvml.nvmlInit()
-        try:
-            return _gpu_fabric_clique(device) is not None
-        finally:
-            pynvml.nvmlShutdown()
+        return _gpu_fabric_clique(device) is not None
     except Exception as error:
         logger.warning("GPU fabric readiness query failed: %r", error)
         return False
@@ -523,11 +628,13 @@ class VmmReservation:
         *,
         alignment: int = 0,
         requested_address: int = 0,
+        read_only: bool = False,
     ) -> None:
         drv = _get_cuda_driver()
         self.size = int(size)
         self._prop = prop
-        self._access_descs = [make_rw_access_desc(int(device_id))]
+        # read_only: a reader of memory that another process owns.
+        self._access_descs = [make_access_desc(int(device_id), read_only=read_only)]
         self.base = int(
             check_drv(
                 drv.cuMemAddressReserve(
@@ -641,6 +748,34 @@ class VmmReservation:
             raise
 
         self._mappings.append((address, size, None))
+
+    def unmap_range(self, offset: int, size: int) -> None:
+        """Unmap and release every mapping contained in ``[offset, offset + size)``."""
+        if self._closed:
+            raise RuntimeError("VmmReservation.unmap_range after close")
+        offset, size = int(offset), int(size)
+        if offset < 0 or size <= 0 or offset + size > self.size:
+            raise ValueError(
+                f"unmap range [{offset}, {offset + size}) is outside reservation "
+                f"[0, {self.size})"
+            )
+        start, end = self.base + offset, self.base + offset + size
+        drv = _get_cuda_driver()
+        kept = []
+        for address, map_size, handle in self._mappings:
+            map_end = address + map_size
+            if map_end <= start or address >= end:
+                kept.append((address, map_size, handle))
+                continue
+            if address < start or map_end > end:
+                raise ValueError(
+                    f"mapping [{address - self.base}, {map_end - self.base}) "
+                    f"partially overlaps unmap range [{offset}, {offset + size})"
+                )
+            check_drv(drv.cuMemUnmap(address, map_size), "cuMemUnmap(range)")
+            if handle is not None:
+                check_drv(drv.cuMemRelease(handle), "cuMemRelease(range)")
+        self._mappings = kept
 
     def close(self, *, release_handles: bool = True) -> None:
         """Unmap allocations, optionally release retained handles, and free VA."""
@@ -951,6 +1086,84 @@ def import_peer_handle(fabric_handle, fd, *, use_fabric: bool, peer_rank: int):
             pass
 
 
+def _map_imported_handle(
+    handle,
+    size: int,
+    device_id: int,
+    read_only: bool = False,
+    check_granularity: bool = False,
+) -> int:
+    drv = _get_cuda_driver()
+    va = None
+    mapped = False
+    handle_released = False
+    int_size = None
+    try:
+        int_size = int(size)
+        int_device = int(device_id)
+        prop = check_drv(
+            drv.cuMemGetAllocationPropertiesFromHandle(handle),
+            "cuMemGetAllocationPropertiesFromHandle",
+        )
+        if check_granularity:
+            min_granularity = get_allocation_granularity(prop, _MINIMUM_GRANULARITY)
+            if int_size <= 0 or int_size % min_granularity:
+                raise ValueError(
+                    f"import size {int_size} is not a positive multiple of {min_granularity}"
+                )
+            rec_granularity = get_allocation_granularity(prop)
+            alignment = (
+                rec_granularity if int_size % rec_granularity == 0 else min_granularity
+            )
+        else:
+            alignment = get_allocation_granularity(prop)
+        va = int(
+            check_drv(
+                drv.cuMemAddressReserve(int_size, int(alignment), 0, 0),
+                "cuMemAddressReserve(import)",
+            )
+        )
+        check_drv(drv.cuMemMap(va, int_size, 0, handle, 0), "cuMemMap(import)")
+        mapped = True
+        access = make_rw_access_desc(int_device)
+        if read_only:
+            access.flags = drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READ
+        check_drv(
+            drv.cuMemSetAccess(va, int_size, [access], 1), "cuMemSetAccess(import)"
+        )
+        # The mapping keeps the physical allocation alive; the import handle is not needed.
+        check_drv(drv.cuMemRelease(handle), "cuMemRelease(import)")
+        handle_released = True
+    except BaseException as error:
+        cleanup_errors = []
+        still_mapped = mapped
+        if mapped:
+            try:
+                check_drv(drv.cuMemUnmap(va, int_size), "cuMemUnmap(import rollback)")
+                still_mapped = False
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if va is not None and not still_mapped:
+            try:
+                check_drv(
+                    drv.cuMemAddressFree(va, int_size),
+                    "cuMemAddressFree(import rollback)",
+                )
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if not handle_released:
+            try:
+                check_drv(drv.cuMemRelease(handle), "cuMemRelease(import rollback)")
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if cleanup_errors:
+            error.add_note(
+                f"{len(cleanup_errors)} CUDA VMM import rollback operation(s) also failed"
+            )
+        raise
+    return va
+
+
 def import_and_map_alloc(
     fabric_handle,
     fd,
@@ -961,23 +1174,16 @@ def import_and_map_alloc(
     peer_rank: int,
 ) -> int:
     """Import a peer allocation, map it at a freshly reserved VA, return the VA."""
-    drv = _get_cuda_driver()
     imp_h = import_peer_handle(
         fabric_handle, fd, use_fabric=use_fabric, peer_rank=peer_rank
     )
-    prop = check_drv(
-        drv.cuMemGetAllocationPropertiesFromHandle(imp_h),
-        "cuMemGetAllocationPropertiesFromHandle",
+    return _map_imported_handle(
+        imp_h,
+        alloc_size,
+        device_id,
+        read_only=False,
+        check_granularity=False,
     )
-    gran = get_allocation_granularity(prop)
-    va = check_drv(
-        drv.cuMemAddressReserve(alloc_size, int(gran), 0, 0), "cuMemAddressReserve"
-    )
-    check_drv(drv.cuMemMap(int(va), alloc_size, 0, imp_h, 0), "cuMemMap")
-    access = make_rw_access_desc(device_id)
-    check_drv(drv.cuMemSetAccess(int(va), alloc_size, [access], 1), "cuMemSetAccess")
-    check_drv(drv.cuMemRelease(imp_h), "cuMemRelease(peer)")
-    return int(va)
 
 
 def map_chunk_into_span(
@@ -1006,6 +1212,215 @@ def map_chunk_into_span(
         "cuMemSetAccess(span)",
     )
     check_drv(drv.cuMemRelease(imp_h), "cuMemRelease(span)")
+
+
+def get_gpu_fabric_clique(device_id: int):
+    """``(cluster_uuid, clique_id)`` of a GPU's NVLink fabric, or ``None`` when
+    NVML is missing or the GPU has not joined a clique."""
+    if pynvml is None:
+        return None
+    try:
+        pynvml.nvmlInit()
+        try:
+            return _gpu_fabric_clique(torch.device("cuda", int(device_id)))
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception as error:
+        logger.warning("GPU fabric clique query failed: %r", error)
+        return None
+
+
+def export_fabric_handle(handle) -> bytes:
+    """Export a FABRIC-exportable allocation handle as its 64 opaque bytes."""
+    drv = _get_cuda_driver()
+    fabric = check_drv(
+        drv.cuMemExportToShareableHandle(
+            handle, drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0
+        ),
+        "cuMemExportToShareableHandle(FABRIC)",
+    )
+    return bytes(fabric.data)
+
+
+def map_fabric_import(
+    fabric_handle: bytes,
+    size: int,
+    device_id: int,
+    read_only: bool = True,
+) -> int:
+    """Import a peer FABRIC allocation of ``size`` bytes and map it at a fresh VA.
+
+    Every step is rolled back on failure, so an exception leaves nothing mapped.
+    Undo with :func:`unmap_fabric_import`.
+    """
+    drv = _get_cuda_driver()
+    handle = check_drv(
+        drv.cuMemImportFromShareableHandle(
+            bytes(fabric_handle),
+            drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
+        ),
+        "cuMemImportFromShareableHandle(FABRIC)",
+    )
+    return _map_imported_handle(
+        handle,
+        size,
+        device_id,
+        read_only=read_only,
+        check_granularity=True,
+    )
+
+
+def unmap_fabric_import(va: int, size: int) -> None:
+    """Undo :func:`map_fabric_import`. The caller must have drained every access."""
+    drv = _get_cuda_driver()
+    check_drv(drv.cuMemUnmap(int(va), int(size)), "cuMemUnmap(import)")
+    check_drv(drv.cuMemAddressFree(int(va), int(size)), "cuMemAddressFree(import)")
+
+
+class HostNumaAllocation(msgspec.Struct, frozen=True):
+    """Pinned host memory of one NUMA node, e.g. Grace memory a GPU reaches over C2C (EGM)."""
+
+    handle: Any  # CUmemGenericAllocationHandle; export it like a device allocation
+    size: int  # a multiple of granularity
+    numa_id: int
+    granularity: int
+    address: int = 0  # mapped VA in this process; 0 when not mapped
+    devices: tuple[int, ...] = ()  # GPUs with read-write access to address
+
+
+def get_device_host_numa_id(device_id: int) -> int:
+    """The host NUMA node a GPU is attached to, or -1 when the driver cannot tell."""
+    drv = _get_cuda_driver()
+    check_drv(drv.cuInit(0), "cuInit")
+    device = check_drv(drv.cuDeviceGet(int(device_id)), "cuDeviceGet")
+    err, numa_id = drv.cuDeviceGetAttribute(
+        drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device
+    )
+    return int(numa_id) if err == drv.CUresult.CUDA_SUCCESS else -1
+
+
+def make_host_numa_allocation_prop(numa_id: int, fabric: bool = True):
+    """A pinned allocation on host NUMA node ``numa_id``, FABRIC-exportable when ``fabric``."""
+    drv = _get_cuda_driver()
+    handle_types = drv.CUmemAllocationHandleType
+    prop = drv.CUmemAllocationProp()
+    prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+    prop.location.id = int(numa_id)
+    prop.requestedHandleTypes = (
+        handle_types.CU_MEM_HANDLE_TYPE_FABRIC
+        if fabric
+        else handle_types.CU_MEM_HANDLE_TYPE_NONE
+    )
+    return prop
+
+
+def create_host_numa_allocation(
+    nbytes: int, numa_id: int, devices=(), fabric: bool = True
+) -> HostNumaAllocation:
+    """Allocate ``nbytes``, rounded up to the granularity, on host NUMA node ``numa_id``.
+
+    With ``devices`` the allocation is also mapped here, read-write for those GPUs;
+    the owner needs that only to fill or inspect the bytes, not to export them. The
+    driver accepts a node only when this process sees a GPU attached to it. Every
+    step is rolled back on failure. Undo with :func:`release_host_numa_allocation`
+    once no lease on it is outstanding.
+    """
+    drv = _get_cuda_driver()
+    prop = make_host_numa_allocation_prop(numa_id, fabric=fabric)
+    minimum = drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    granularity = max(
+        get_allocation_granularity(prop), get_allocation_granularity(prop, minimum)
+    )
+    size = align_up(nbytes, granularity)
+    if size <= 0:
+        raise ValueError("nbytes must be positive")
+    devices = tuple(int(d) for d in devices)
+    handle = check_drv(drv.cuMemCreate(size, prop, 0), "cuMemCreate(HOST_NUMA)")
+    va = None
+    mapped = False
+    try:
+        if devices:
+            va = int(
+                check_drv(
+                    drv.cuMemAddressReserve(size, granularity, 0, 0),
+                    "cuMemAddressReserve(HOST_NUMA)",
+                )
+            )
+            check_drv(drv.cuMemMap(va, size, 0, handle, 0), "cuMemMap(HOST_NUMA)")
+            mapped = True
+            access = [make_rw_access_desc(d) for d in devices]
+            check_drv(
+                drv.cuMemSetAccess(va, size, access, len(access)),
+                "cuMemSetAccess(HOST_NUMA)",
+            )
+    except BaseException as error:
+        unmapped = not mapped
+        if mapped:
+            unmap_res = drv.cuMemUnmap(va, size)
+            unmap_err = unmap_res[0] if isinstance(unmap_res, tuple) else unmap_res
+            if unmap_err == drv.CUresult.CUDA_SUCCESS:
+                unmapped = True
+            else:
+                error.add_note(
+                    f"cuMemUnmap(HOST_NUMA rollback) also failed: {unmap_err}"
+                )
+        if va is not None and unmapped:
+            free_res = drv.cuMemAddressFree(va, size)
+            free_err = free_res[0] if isinstance(free_res, tuple) else free_res
+            if free_err != drv.CUresult.CUDA_SUCCESS:
+                error.add_note(
+                    f"cuMemAddressFree(HOST_NUMA rollback) also failed: {free_err}"
+                )
+        rel_res = drv.cuMemRelease(handle)
+        rel_err = rel_res[0] if isinstance(rel_res, tuple) else rel_res
+        if rel_err != drv.CUresult.CUDA_SUCCESS:
+            error.add_note(f"cuMemRelease(HOST_NUMA rollback) also failed: {rel_err}")
+        raise
+    return HostNumaAllocation(
+        handle=handle,
+        size=size,
+        numa_id=int(numa_id),
+        granularity=granularity,
+        address=va or 0,
+        devices=devices,
+    )
+
+
+def release_host_numa_allocation(allocation: HostNumaAllocation) -> None:
+    """Undo :func:`create_host_numa_allocation`; no access or lease may remain."""
+    drv = _get_cuda_driver()
+    first_error: Optional[BaseException] = None
+    if allocation.address:
+        unmapped = False
+        try:
+            check_drv(
+                drv.cuMemUnmap(allocation.address, allocation.size),
+                "cuMemUnmap(HOST_NUMA)",
+            )
+            unmapped = True
+        except BaseException as error:
+            first_error = error
+        if unmapped:
+            try:
+                check_drv(
+                    drv.cuMemAddressFree(allocation.address, allocation.size),
+                    "cuMemAddressFree(HOST_NUMA)",
+                )
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+                else:
+                    first_error.add_note(str(error))
+    try:
+        check_drv(drv.cuMemRelease(allocation.handle), "cuMemRelease(HOST_NUMA)")
+    except BaseException as error:
+        if first_error is None:
+            first_error = error
+        else:
+            first_error.add_note(str(error))
+    if first_error is not None:
+        raise first_error
 
 
 class VmmGraphInputManager:
@@ -1175,11 +1590,13 @@ class VmmGraphInputManager:
                     [len(peer_bases) for peer_bases in all_base_payload],
                 )
 
-            # Import + map peer allocations. Individual base mappings are kept for
-            # single-chunk inputs; span mappings reserve a contiguous VA range and
-            # map each chunk at its original relative offset.
+            # Import + map peer allocations. A captured tensor can cross
+            # expandable-segment allocation boundaries, so a peer's allocations
+            # are mapped in runs that keep its layout: one reserved range per
+            # run of adjacent allocations, each at its original relative
+            # offset. An input's chunks are adjacent, so they share a run and
+            # the input needs no mapping of its own.
             peer_base_va = {}  # (rank, base_idx) -> local VA
-            peer_span_va = {}  # (rank, chunk_indices...) -> (local VA, peer base)
             new_mappings = []
 
             try:
@@ -1190,18 +1607,38 @@ class VmmGraphInputManager:
                         continue
 
                     peer_bases = all_base_payload[peer_rank]
-                    for idx, (_, fb, alloc_size) in enumerate(peer_bases):
-                        fd = None if use_fabric else posix_peer_fds[(peer_rank, idx)]
-                        va = import_and_map_alloc(
-                            fb,
-                            fd,
-                            alloc_size,
-                            device_id,
-                            use_fabric=use_fabric,
-                            peer_rank=peer_rank,
+                    for run in adjacent_runs(
+                        [(base_ptr, size) for base_ptr, _, size in peer_bases]
+                    ):
+                        first_base = int(peer_bases[run[0]][0])
+                        last_base, _, last_size = peer_bases[run[-1]]
+                        run_size = int(last_base) + int(last_size) - first_base
+                        run_va = int(
+                            check_drv(
+                                drv.cuMemAddressReserve(run_size, 0, 0, 0),
+                                "cuMemAddressReserve(run)",
+                            )
                         )
-                        peer_base_va[(peer_rank, idx)] = va
-                        new_mappings.append((va, alloc_size, [(0, alloc_size)]))
+                        mapped_chunks = []
+                        new_mappings.append((run_va, run_size, mapped_chunks))
+                        for idx in run:
+                            base_ptr, fb, alloc_size = peer_bases[idx]
+                            rel = int(base_ptr) - first_base
+                            fd = (
+                                None if use_fabric else posix_peer_fds[(peer_rank, idx)]
+                            )
+                            map_chunk_into_span(
+                                fb,
+                                fd,
+                                run_va,
+                                rel,
+                                int(alloc_size),
+                                device_id,
+                                use_fabric=use_fabric,
+                                peer_rank=peer_rank,
+                            )
+                            mapped_chunks.append((rel, int(alloc_size)))
+                            peer_base_va[(peer_rank, idx)] = run_va + rel
 
                 # Build per-input peer VA lists and register.
                 peer_ptrs = []
@@ -1209,53 +1646,17 @@ class VmmGraphInputManager:
                     ptrs_j = []
                     for rank in range(self.world_size):
                         chunks = all_input_chunks[rank][j]
-                        off = all_input_offsets[rank][j]
-                        if len(chunks) == 1:
-                            ptrs_j.append(peer_base_va[(rank, chunks[0])] + off)
-                            continue
-
-                        span_key = (rank, *chunks)
-                        if span_key not in peer_span_va:
-                            peer_bases = all_base_payload[rank]
-                            first_base = peer_bases[chunks[0]][0]
-                            last_base, _, last_size = peer_bases[chunks[-1]]
-                            span_size = (
-                                int(last_base) + int(last_size) - int(first_base)
-                            )
-                            if rank == self.rank:
-                                span_va = int(first_base)
-                            else:
-                                span_va = check_drv(
-                                    drv.cuMemAddressReserve(span_size, 0, 0, 0),
-                                    "cuMemAddressReserve(span)",
+                        peer_bases = all_base_payload[rank]
+                        first_va = peer_base_va[(rank, chunks[0])]
+                        first_base = int(peer_bases[chunks[0]][0])
+                        for idx in chunks[1:]:
+                            rel = int(peer_bases[idx][0]) - first_base
+                            if peer_base_va[(rank, idx)] - first_va != rel:
+                                raise RuntimeError(
+                                    f"graph input {j} of rank {rank} crosses "
+                                    "allocations that are not adjacent"
                                 )
-                                mapped_chunks = []
-                                for chunk_idx in chunks:
-                                    base_ptr, fb, alloc_size = peer_bases[chunk_idx]
-                                    rel = int(base_ptr) - int(first_base)
-                                    fd = (
-                                        None
-                                        if use_fabric
-                                        else posix_peer_fds[(rank, chunk_idx)]
-                                    )
-                                    map_chunk_into_span(
-                                        fb,
-                                        fd,
-                                        span_va,
-                                        rel,
-                                        int(alloc_size),
-                                        device_id,
-                                        use_fabric=use_fabric,
-                                        peer_rank=rank,
-                                    )
-                                    mapped_chunks.append((rel, int(alloc_size)))
-                                new_mappings.append(
-                                    (int(span_va), span_size, mapped_chunks)
-                                )
-                            peer_span_va[span_key] = (int(span_va), int(first_base))
-
-                        span_va, _ = peer_span_va[span_key]
-                        ptrs_j.append(span_va + off)
+                        ptrs_j.append(first_va + all_input_offsets[rank][j])
                     peer_ptrs.append(ptrs_j)
 
                 self.obj.register_peer_mapped_inputs(peer_ptrs)

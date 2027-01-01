@@ -12,8 +12,6 @@ Usage::
 
 from __future__ import annotations
 
-import atexit
-import logging
 import multiprocessing
 import os
 from multiprocessing.context import SpawnProcess
@@ -22,7 +20,6 @@ from typing import List
 import torch
 import torch.distributed as dist
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.jit.benchmark.utils import multigpu_bench_main
 from sglang.kernels.jit.utils import cache_once, get_ci_test_range
@@ -36,8 +33,8 @@ from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_nccl_group_once, init_world_group_once
 
 register_cuda_ci(
     est_time=120,
@@ -98,37 +95,9 @@ def _precompile_kernels(num_gpus: List[int]) -> None:
 
 
 @cache_once
-def _init_cpu_group() -> dist.ProcessGroup:
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)),
-        local_rank=local_rank,
-        backend="nccl",
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    return coord.cpu_group
-
-
-@cache_once
-def _init_gpu_group() -> dist.ProcessGroup:
-    _init_cpu_group()
-    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
-    gpu_group = dist.new_group(backend="nccl", device_id=device)
-    assert isinstance(gpu_group, dist.ProcessGroup)
-    atexit.register(lambda: dist.destroy_process_group(gpu_group))
-    return gpu_group
-
-
-@cache_once
 def _init_fused_comm() -> CustomAllReduceV2:
     """Push-mode workspace sized for the fused-QKNorm bench."""
-    cpu_group = _init_cpu_group()
+    cpu_group = init_world_group_once().cpu_group
     world_size = dist.get_world_size(cpu_group)
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     q_dim, k_dim = Q_K_DIMS[0]
@@ -154,7 +123,7 @@ def _init_fused_comm() -> CustomAllReduceV2:
 @cache_once
 def _init_baseline_comm() -> CustomAllReduceV2:
     """Default (pull-mode) workspace for the serial baseline."""
-    cpu_group = _init_cpu_group()
+    cpu_group = init_world_group_once().cpu_group
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     comm = CustomAllReduceV2(cpu_group, device)
     if comm.disabled:
@@ -190,10 +159,10 @@ def _rmsnorm_baseline(
 
 @marker.parametrize("q_dim,k_dim", Q_K_DIMS)
 @marker.parametrize("batch_size", BATCH_SIZES)
-@marker.benchmark("provider", PROVIDERS)
+@marker.benchmark("provider", PROVIDERS, gate=["fused"])
 def benchmark(q_dim: int, k_dim: int, batch_size: int, provider: str):
-    cpu_group = _init_cpu_group()
-    gpu_group = _init_gpu_group()
+    cpu_group = init_world_group_once().cpu_group
+    gpu_group = init_nccl_group_once(destroy_on_exit=True)
     world_size = dist.get_world_size(cpu_group)
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     local_q_dim = q_dim // world_size

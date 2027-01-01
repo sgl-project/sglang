@@ -7,7 +7,7 @@ on:
   workflow_call:
     inputs:
       tag_prefixes:
-        description: 'JSON array of tag prefixes to clean up (e.g. ["nightly-dev", "nightly-dev-cu13"])'
+        description: 'JSON array of tag prefixes to clean up (e.g. ["nightly-dev"])'
         required: true
         type: string
       keep_count:
@@ -19,11 +19,11 @@ on:
         description: "Docker Hub repo to clean up (e.g. lmsysorg/sglang-staging for testing)"
         required: false
         type: string
-        default: "lmsysorg/sglang"
+        default: "lmsysorg/sglang-nightly"
   workflow_dispatch:
     inputs:
       tag_prefixes:
-        description: 'JSON array of tag prefixes to clean up (e.g. ["nightly-dev", "nightly-dev-cu13"])'
+        description: 'JSON array of tag prefixes to clean up (e.g. ["nightly-dev"])'
         required: true
         type: string
       keep_count:
@@ -35,7 +35,7 @@ on:
         description: "Docker Hub repo to clean up (e.g. lmsysorg/sglang-staging for testing)"
         required: false
         type: string
-        default: "lmsysorg/sglang"
+        default: "lmsysorg/sglang-nightly"
 
 jobs:
   cleanup:

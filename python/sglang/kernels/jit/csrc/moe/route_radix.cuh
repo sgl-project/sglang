@@ -58,9 +58,81 @@ SGL_DEVICE uint32_t block_exclusive_sum(uint32_t cnt, uint32_t lane_id, uint32_t
   const uint32_t inc = device::warp::inclusive_sum(cnt, lane_id);
   if (lane_id == 31) smem_warp_sum[warp_id] = inc;
   __syncthreads();
-  // TODO: replace `__reduce_add_sync` with `warp::reduce_sum`
+  // Direct SM80+ full-warp integer reduction; avoids relying on SGL_CUDA_ARCH macro injection.
   const auto base = __reduce_add_sync(0xFFFFFFFF, lane_id < warp_id ? smem_warp_sum[lane_id] : 0u);
   return base + inc - cnt;
+}
+
+// Single-group biased sigmoid top-kTopK, one warp per token: the AOT-gate numerics
+// of moe_fused_gate's Triton router (sigmoid = rcp.rn(1 + ex2.approx.ftz(x * -log2 e)),
+// the lowest expert id wins ties). Lane k < kTopK gets the k-th selection; every lane
+// gets the selected weights' sum, accumulated in selection order.
+template <uint32_t kNumExperts, uint32_t kTopK, typename TScore>
+SGL_DEVICE void
+sigmoid_bias_topk(const TScore* row, const float* bias, const uint32_t lane, float& my_w, int32_t& my_i, float& sum) {
+  using namespace device;
+  constexpr uint32_t kPerLane = kNumExperts / kWarpThreads;
+  static_assert(kTopK <= kWarpThreads && kNumExperts % kWarpThreads == 0);
+  // All loads first: __frcp_rn lowers to a call, which loads are not hoisted over.
+  float s[kPerLane];
+  float b[kPerLane];
+#pragma unroll
+  for (uint32_t j = 0; j < kPerLane; ++j) {
+    s[j] = static_cast<float>(row[j * kWarpThreads + lane]);
+    b[j] = bias[j * kWarpThreads + lane];
+  }
+  float act[kPerLane];
+  // 0 marks a taken expert and is below every real key.
+  uint32_t key[kPerLane];
+#pragma unroll
+  for (uint32_t j = 0; j < kPerLane; ++j) {
+    act[j] = __frcp_rn(__fadd_rn(1.0f, activation::ptx::ex2_approx_ftz(__fmul_rn(s[j], -math::log2e))));
+    key[j] = biased_to_key(nan_floor(__fadd_rn(act[j], b[j])));
+  }
+
+  sum = 0.0f;
+  my_w = 0.0f;
+  my_i = 0;
+#pragma unroll
+  for (uint32_t k = 0; k < kTopK; ++k) {
+    uint32_t m = key[0];
+#pragma unroll
+    for (uint32_t j = 1; j < kPerLane; ++j)
+      m = max(m, key[j]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t gm;
+    asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(gm) : "r"(m));
+#else
+    const uint32_t gm = warp::reduce_max(m);
+#endif
+    uint32_t cand = 0xffffffffu;
+#pragma unroll
+    for (int j = kPerLane - 1; j >= 0; --j) {
+      if (key[j] == gm) cand = j * kWarpThreads + lane;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t be;
+    asm volatile("redux.sync.min.u32 %0, %1, 0xffffffff;" : "=r"(be) : "r"(cand));
+#else
+    const uint32_t be = warp::reduce_min(cand);
+#endif
+    const uint32_t owner = be % kWarpThreads;
+    const uint32_t slot = be / kWarpThreads;
+    float mine = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kPerLane; ++j) {
+      if (lane == owner && j == slot) {
+        mine = act[j];
+        key[j] = 0;
+      }
+    }
+    const float w = warp::broadcast(mine, owner);
+    sum = __fadd_rn(sum, w);
+    if (lane == k) {
+      my_w = w;
+      my_i = static_cast<int32_t>(be);
+    }
+  }
 }
 
 }  // namespace moe::radix
@@ -599,22 +671,26 @@ struct RouteRadixKernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
+    // Each thread loads 4 scores (8 B bf16 / 16 B fp32) and 4 bias values (16 B).
+    constexpr auto kVecSize = LargeRouterRadixTrait::kVecSize;
+    const auto score_bytes = is_type<fp32_t>(scores.dtype()) ? sizeof(fp32_t) : sizeof(bf16_t);
     auto score_dtype = SymbolicDType{};
-    TensorMatcher({M_, N_})
+    TensorMatcher({M_, N_})  //
         .with_dtype<bf16_t, fp32_t>(score_dtype)
         .with_device(device)
         .with_strides({-1, 1})
+        .ensure_alignment(kVecSize * score_bytes)
         .verify(scores);
-    TensorMatcher({N_}).with_dtype<fp32_t>().with_device(device).verify(bias);
+    TensorMatcher({N_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .ensure_alignment(kVecSize * sizeof(fp32_t))
+        .verify(bias);
     TensorMatcher({M_, K_}).with_dtype<fp32_t>().with_device(device).verify(out_w);
     TensorMatcher({M_, K_}).with_dtype<int32_t>().with_device(device).verify(out_i);
 
-    RuntimeCheck(
-        N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == kTopK_,
-        "route_radix is specialized for N=896, K=16");
-    // Vectorized row loads (8B for bf16, 16B for fp32) need aligned row
-    // starts; stride % 4 elements covers both (4 x 2B = 8B / 4 x 4B = 16B).
-    RuntimeCheck(scores.stride(0) % 4 == 0, "route_radix: scores row stride must be a multiple of 4");
+    CHECK_HOST(N_.unwrap() == kNumExperts_ && K_.unwrap() == kTopK_ && topk == kTopK_)
+        << "route_radix is specialized for N=896, K=16";
 
     const auto M = static_cast<uint32_t>(M_.unwrap());
     if (M == 0) return;
@@ -645,8 +721,14 @@ struct RouteRadixKernel {
   }
 };
 
-template <bool kUsePDL>
+// One module per tuned (block_size, cast_vec, cast_first); the JSON config table
+// and its fallback live in kernels/ops/moe/moe_front.py.
+template <bool kUsePDL, uint32_t kBlockSize, uint32_t kCastVec, bool kCastFirst>
 struct FusedFrontEpilogueKernel {
+  static_assert(kBlockSize == 224 || kBlockSize == 448, "fused_front_epilogue: block_size must be 224 or 448");
+  // cast_vec * 4 bytes per thread must stay inside the 32B vector-load limit.
+  static_assert(kCastVec == 2 || kCastVec == 4 || kCastVec == 8, "fused_front_epilogue: cast_vec must be 2, 4 or 8");
+
   static void
   run(const tvm::ffi::TensorView merged,  // [M, E + latent] fp32, row-dense
       const tvm::ffi::TensorView bias,    // [E] fp32
@@ -656,10 +738,7 @@ struct FusedFrontEpilogueKernel {
       int64_t topk,
       double routed_scaling_factor,
       bool renormalize,
-      bool apply_scale,
-      int64_t block_size,
-      int64_t cast_vec,
-      bool cast_first) {
+      bool apply_scale) {
     using namespace host;
 
     auto M_ = SymbolicSize{"num_tokens"};
@@ -670,25 +749,41 @@ struct FusedFrontEpilogueKernel {
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
 
-    TensorMatcher({M_, W_}).with_dtype<fp32_t>().with_device(device).with_strides({-1, 1}).verify(merged);
-    TensorMatcher({E_}).with_dtype<fp32_t>().with_device(device).verify(bias);
-    TensorMatcher({M_, K_}).with_dtype<fp32_t>().with_device(device).verify(out_w);
-    TensorMatcher({M_, K_}).with_dtype<int32_t>().with_device(device).verify(out_i);
-    TensorMatcher({M_, L_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(routed);
+    // Per thread: kFGTNumExperts / kBlockSize logits and bias values, then kCastVec latent
+    // values (fp32 in, bf16 out); the latent slice starts 896 * 4 B = 112 * 32 B in.
+    constexpr int64_t kExpertBytes = kFGTNumExperts / kBlockSize * sizeof(fp32_t);
+    constexpr int64_t kCastBytes = kCastVec * sizeof(fp32_t);
+    TensorMatcher({M_, W_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .with_strides({-1, 1})
+        .ensure_alignment(std::max(kExpertBytes, kCastBytes))
+        .verify(merged);
+    TensorMatcher({E_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .ensure_alignment(kExpertBytes)
+        .verify(bias);
+    TensorMatcher({M_, K_})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(out_w);
+    TensorMatcher({M_, K_})  //
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(out_i);
+    TensorMatcher({M_, L_})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .with_strides({-1, 1})
+        .ensure_alignment(kCastVec * sizeof(bf16_t))
+        .verify(routed);
 
     const auto M = static_cast<int>(M_.unwrap());
     const auto latent = static_cast<int>(L_.unwrap());
-    RuntimeCheck(
-        E_.unwrap() == kFGTNumExperts && K_.unwrap() == kFGTTopK && topk == kFGTTopK,
-        "fused_front_epilogue is specialized for E=896, topk=16");
-    RuntimeCheck(
-        static_cast<int>(W_.unwrap()) == static_cast<int>(kFGTNumExperts) + latent,
-        "fused_front_epilogue: merged width must be num_experts + latent");
-    // 16B vectorized reads of the fp32 rows and 8B writes of the bf16 rows.
-    RuntimeCheck(latent % 4 == 0, "fused_front_epilogue: latent must be a multiple of 4");
-    RuntimeCheck(
-        merged.stride(0) % 4 == 0 && routed.stride(0) % 4 == 0,
-        "fused_front_epilogue: row strides must be a multiple of 4");
+    CHECK_HOST(E_.unwrap() == kFGTNumExperts && K_.unwrap() == kFGTTopK && topk == kFGTTopK);
+    CHECK_HOST(static_cast<int>(W_.unwrap()) == static_cast<int>(kFGTNumExperts) + latent);
+    CHECK_HOST(latent % 4 == 0 && latent % kCastVec == 0) << latent;
     if (M == 0) return;
 
     auto params = MoEFrontParams{};
@@ -707,41 +802,8 @@ struct FusedFrontEpilogueKernel {
     params.latent = latent;
     params.routed_stride = static_cast<long long>(routed.stride(0));
 
-    // Tunables come from the JSON config table; see kernels/ops/moe/moe_front.py.
-    // cast_vec * 4 bytes per thread must stay inside the 32B vector-load limit.
-    RuntimeCheck(cast_vec == 2 || cast_vec == 4 || cast_vec == 8, "fused_front_epilogue: cast_vec must be 2, 4 or 8");
-    RuntimeCheck(latent % cast_vec == 0, "fused_front_epilogue: cast_vec must divide latent");
-
-#define SGL_FRONT_LAUNCH(BS, CV, CF) \
-  LaunchKernel(M, BS, device.unwrap()).enable_pdl(kUsePDL)(fused_front_epilogue_kernel<kUsePDL, BS, CV, CF>, params)
-#define SGL_FRONT_DISPATCH_CV(BS, CF) \
-  do {                                \
-    if (cast_vec == 2) {              \
-      SGL_FRONT_LAUNCH(BS, 2, CF);    \
-    } else if (cast_vec == 4) {       \
-      SGL_FRONT_LAUNCH(BS, 4, CF);    \
-    } else {                          \
-      SGL_FRONT_LAUNCH(BS, 8, CF);    \
-    }                                 \
-  } while (0)
-#define SGL_FRONT_DISPATCH_BS(CF)     \
-  do {                                \
-    if (block_size == 448) {          \
-      SGL_FRONT_DISPATCH_CV(448, CF); \
-    } else {                          \
-      SGL_FRONT_DISPATCH_CV(224, CF); \
-    }                                 \
-  } while (0)
-
-    RuntimeCheck(block_size == 224 || block_size == 448, "fused_front_epilogue: block_size must be 224 or 448");
-    if (cast_first) {
-      SGL_FRONT_DISPATCH_BS(true);
-    } else {
-      SGL_FRONT_DISPATCH_BS(false);
-    }
-#undef SGL_FRONT_DISPATCH_BS
-#undef SGL_FRONT_DISPATCH_CV
-#undef SGL_FRONT_LAUNCH
+    LaunchKernel(M, kBlockSize, device.unwrap())
+        .enable_pdl(kUsePDL)(fused_front_epilogue_kernel<kUsePDL, kBlockSize, kCastVec, kCastFirst>, params);
   }
 };
 

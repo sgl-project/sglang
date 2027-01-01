@@ -21,6 +21,12 @@ from typing import Any, Callable, Dict, Optional, Protocol, Sequence, Tuple
 import torch
 
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.looped_layers import (
+    BoundLoop,
+    LoopedLayerList,
+    LoopWindowBuilder,
+    with_loop_windows,
+)
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -38,6 +44,8 @@ def make_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    kv_source_layers: Optional[Sequence[int]] = None,
+    loop: BoundLoop | LoopWindowBuilder | None = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make a list of layers with the given layer function.
 
@@ -50,6 +58,10 @@ def make_layers(
     for its own declarations. A model whose layers declare stages must give
     it to run under pipeline parallelism. ``final_read`` is the stack's
     terminal read when it is not a plain final norm (see layer_stack).
+
+    Pass a BoundLoop for explicit execution over the full stack or a
+    LoopWindowBuilder for indexed execution on this rank's local windows.
+    Ranks without a local window keep a plain module list.
     """
     # circular imports
     from sglang.srt.distributed import get_pp_indices
@@ -60,12 +72,16 @@ def make_layers(
     from sglang.srt.layers.offloader import get_offloader
     from sglang.srt.layers.utils import PPMissingLayer
 
+    if isinstance(loop, BoundLoop) and pp_size and pp_size > 1:
+        raise NotImplementedError("Native loop plans require a single pipeline stage")
+
     assert not pp_size or num_hidden_layers >= pp_size
     start_layer, end_layer = (
         get_pp_indices(
             num_hidden_layers,
             pp_rank,
             pp_size,
+            kv_source_layers=kv_source_layers,
         )
         if pp_rank is not None and pp_size is not None
         else (0, num_hidden_layers)
@@ -100,6 +116,16 @@ def make_layers(
                 for _ in range(end_layer, num_hidden_layers)
             ]
         )
+    if isinstance(loop, BoundLoop):
+        modules = LoopedLayerList(modules, (loop,))
+    elif loop is not None:
+        modules = with_loop_windows(
+            modules,
+            loop,
+            num_hidden_layers=num_hidden_layers,
+            start_layer=start_layer,
+            end_layer=end_layer,
+        )
     if pp_rank is None or pp_size is None:
         return modules
     return modules, start_layer, end_layer
@@ -113,12 +139,24 @@ def make_pp_layers(
     offloader_kwargs: Optional[Dict[str, Any]] = None,
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
+    kv_source_layers: Optional[Sequence[int]] = None,
+    loop: BoundLoop | LoopWindowBuilder | None = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 
     Layers outside ``[start_layer, end_layer)`` are ``PPMissingLayer`` stand-ins.
     ``stage_facts`` is the model's shared declaration function (see make_layers).
+    With ``--training-free-loop`` set, the stack runs its loop windows.
     """
+    from sglang.srt.layers.utils.training_free_loop import configured_stack_loop
+
+    configured = configured_stack_loop()
+    if configured is not None:
+        if loop is not None:
+            raise ValueError(
+                "An explicit loop cannot be combined with training-free windows"
+            )
+        loop = configured
     parallel = get_parallel()
     return make_layers(
         num_hidden_layers,
@@ -130,6 +168,8 @@ def make_pp_layers(
         offloader_kwargs=offloader_kwargs,
         final_read=final_read,
         stage_facts=stage_facts,
+        kv_source_layers=kv_source_layers,
+        loop=loop,
     )
 
 

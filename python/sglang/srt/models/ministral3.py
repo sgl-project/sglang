@@ -5,7 +5,6 @@ from transformers import PretrainedConfig
 
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.llama import (
     LlamaAttention,
@@ -60,13 +59,6 @@ class Ministral3Attention(LlamaAttention):
         )
         # Ministral3 specific: llama 4 style scaling beta
         self.llama_4_scaling_beta = config.rope_parameters.get("llama_4_scaling_beta")
-
-        # sliding window
-        self.sliding_window = getattr(config, "sliding_window", None)
-        if self.sliding_window is not None:
-            # Update RadixAttention with sliding window if needed
-            # currently RadixAttention in sglang handles this mostly via logic in forward/flashinfer
-            pass
 
     def forward(
         self,
@@ -137,27 +129,7 @@ class Ministral3DecoderLayer(LlamaDecoderLayer):
 
 
 class Ministral3Model(LlamaModel):
-    def __init__(
-        self,
-        config: PretrainedConfig,
-        quant_config: Optional[QuantizationConfig] = None,
-        prefix: str = "",
-    ) -> None:
-        # Override layer creation to use Ministral3Attention
-        super().__init__(config=config, quant_config=quant_config, prefix=prefix)
-
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: Ministral3DecoderLayer(
-                config=config,
-                quant_config=quant_config,
-                layer_id=idx,
-                start_layer=self.start_layer,
-                prefix=prefix,
-            ),
-            prefix="model.layers",
-            stage_facts=lambda idx: Ministral3DecoderLayer.stage_facts(config, idx),
-        )
+    decoder_layer_cls = Ministral3DecoderLayer
 
 
 class Ministral3ForCausalLM(LlamaForCausalLM):

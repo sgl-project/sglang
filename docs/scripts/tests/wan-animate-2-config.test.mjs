@@ -41,8 +41,14 @@ test("all 233 legacy selections preserve flags, environment and verification", (
           if (hw === "rtx4090" && (preset !== "single" || placement !== "memory" || encoder !== "auto")) continue;
           const s = { hw, gpus_per_node, cfg, tp_size, ulysses_degree, placement, encoder, topology_mode: "manual" };
           const result = resolve(s);
-          const expectedFlags = ["--model-path {{MODEL_NAME}}", "--port {{PORT}}", `--num-gpus ${gpus_per_node}`,
-            ...flags, ...placementFlags[placement], ...(encoder === "offload" ? ["--text-encoder-cpu-offload"] : [])];
+          const expectedFlags = [
+            "--model-path {{MODEL_NAME}}",
+            "--port {{PORT}}",
+            ...(gpus_per_node > 1 ? [`--num-gpus ${gpus_per_node}`] : []),
+            ...flags,
+            ...placementFlags[placement],
+            ...(encoder === "offload" ? ["--text-encoder-cpu-offload"] : []),
+          ];
           const expectedEnv = hw === "rtx4090" ? ["PYTORCH_ALLOC_CONF=expandable_segments:True"]
             : placement === "cfg-regression" ? ["SGLANG_DIFFUSION_VAE_CHANNELS_LAST_3D=1"] : [];
           const isVerified = encoder === "auto" && (
@@ -92,7 +98,7 @@ test("H3 builder uses scoped settings and preserves the default HTTP workload", 
 
 test("recommended recipes have accurate verification and consumer memory settings", () => {
   const recipes = config.commandBuilder.resource.verifiedRecipes;
-  assert.equal(recipes.filter((r) => !r.unverified && r.weights !== "distilled").length, 7);
+  assert.equal(recipes.filter((r) => !r.unverified && r.weights !== "distilled").length, 8);
   assert.equal(recipes.filter((r) => r.weights === "distilled").length, 9);
   for (const hw of config.supportedHardware) {
     assert.equal(recipes.filter((r) => r.hw === hw && r.default).length, 1);
