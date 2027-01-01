@@ -17,6 +17,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 
 import asyncio
+import base64
 import io
 import json
 import unittest
@@ -25,6 +26,7 @@ from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import soundfile as sf
+from openai.types.realtime import InputAudioBufferAppendEvent
 
 from sglang.srt.entrypoints.openai.protocol import (
     TranscriptionRequest,
@@ -470,7 +472,7 @@ class TestRealtimeTranscriptionSessionUpdates(CustomTestCase):
     def setUp(self):
         reset_context()
         self.addCleanup(reset_context)
-        self.server_args = ServerArgs(model_path="dummy")
+        self.server_args = ServerArgs(model_path="dummy", asr_max_buffer_seconds=1)
         publish(self.server_args, role="tokenizer")
 
     def _update(self, connection, transcription):
@@ -489,6 +491,34 @@ class TestRealtimeTranscriptionSessionUpdates(CustomTestCase):
         response = json.loads(connection.websocket.send_text.call_args.args[0])
         self.assertEqual(response["type"], "session.updated")
         return response["session"]["audio"]["input"]["transcription"]
+
+    def test_audio_limit_is_independent_of_frame_boundaries(self):
+        """PCM at the duration limit must fit regardless of frame boundaries."""
+        manager = _MockChunkTokenizerManager([[{"text": "ok"}]] * 2)
+        connection = RealtimeConnection(
+            websocket=Mock(send_text=AsyncMock(), close=AsyncMock()),
+            tokenizer_manager=manager,
+            adapter=Qwen3ASRAdapter(),
+        )
+        self._update(connection, {})
+
+        async def replay(frame_sizes: tuple[int, ...]) -> None:
+            for samples in frame_sizes:
+                event = InputAudioBufferAppendEvent(
+                    type="input_audio_buffer.append",
+                    audio=base64.b64encode(bytes(samples * 2)).decode(),
+                )
+                self.assertFalse(await connection._on_input_audio_buffer_append(event))
+            await connection._on_input_audio_buffer_commit()
+
+        loop = get_or_create_event_loop()
+        loop.run_until_complete(replay((8192, 8192, 7616)))
+        loop.run_until_complete(replay((1,)))
+        lengths = [
+            sf.info(io.BytesIO(request.audio_data)).frames
+            for request in manager.requests
+        ]
+        self.assertEqual(lengths, [16000, 1])
 
     def test_partial_updates_preserve_omitted_transcription_fields(self):
         """Updating one setting or sending an empty block erased other settings."""

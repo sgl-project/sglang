@@ -149,6 +149,7 @@ class _AudioState:
     chunk_size_bytes: int
     state: StreamingASRState
     pcm_buffer: bytearray = field(default_factory=bytearray)
+    pending_pcm: bytes = b""  # Source-rate PCM shorter than one resampling period.
     last_inference_offset: int = 0
 
 
@@ -371,7 +372,9 @@ class RealtimeConnection:
             # Changing the rate mid-item would leave already-buffered PCM
             # at the old rate mixed with new audio at the new rate, so
             # require the client to commit or clear before switching.
-            if new_rate != self.config.input_sample_rate and self.audio.pcm_buffer:
+            if new_rate != self.config.input_sample_rate and (
+                self.audio.pcm_buffer or self.audio.pending_pcm
+            ):
                 await self._send_error(
                     "invalid_state",
                     "Cannot change audio.input.format.rate while audio is "
@@ -447,7 +450,7 @@ class RealtimeConnection:
             return False
 
         # Estimate post-resample size before resampling so oversized frames fail early.
-        src_samples = len(data) // _SAMPLE_WIDTH
+        src_samples = (len(self.audio.pending_pcm) + len(data)) // _SAMPLE_WIDTH
         target_samples = math.ceil(
             src_samples * self.model_sample_rate / self.config.input_sample_rate
         )
@@ -466,13 +469,18 @@ class RealtimeConnection:
             return True
 
         if self.config.input_sample_rate != self.model_sample_rate:
-            data = await asyncio.to_thread(
-                _resample_to_target_rate,
-                data,
-                self.config.input_sample_rate,
-                self.model_sample_rate,
-            )
-        self.audio.pcm_buffer.extend(data)
+            # Resampling rounds up per call. Keep incomplete input periods until
+            # the next append so only the final tail can round up.
+            rate = self.config.input_sample_rate
+            period = rate // math.gcd(rate, self.model_sample_rate)
+            data = self.audio.pending_pcm + data
+            boundary = len(data) - (src_samples % period) * _SAMPLE_WIDTH
+            self.audio.pending_pcm = data[boundary:]
+            if not boundary:
+                return False
+            await self._append_resampled_pcm(data[:boundary])
+        else:
+            self.audio.pcm_buffer.extend(data)
 
         new_audio_bytes = len(self.audio.pcm_buffer) - self.audio.last_inference_offset
         if new_audio_bytes >= self.audio.chunk_size_bytes:
@@ -482,10 +490,22 @@ class RealtimeConnection:
                 return True
         return False
 
+    async def _append_resampled_pcm(self, data: bytes) -> None:
+        pcm = await asyncio.to_thread(
+            _resample_to_target_rate,
+            data,
+            self.config.input_sample_rate,
+            self.model_sample_rate,
+        )
+        self.audio.pcm_buffer.extend(pcm)
+
     async def _on_input_audio_buffer_commit(self) -> None:
         if not self.config.configured:
             await self._send_error("invalid_state", "Send session.update before commit")
             return
+        if self.audio.pending_pcm:
+            await self._append_resampled_pcm(self.audio.pending_pcm)
+            self.audio.pending_pcm = b""
         if not self.audio.pcm_buffer and not self.audio.state.full_transcript:
             await self._send_error(
                 "invalid_state", "Cannot commit an empty audio buffer"
@@ -662,6 +682,7 @@ class RealtimeConnection:
     def _reset_inference_state(self) -> None:
         """Missing any of these resets leaks state across items."""
         self.audio.state = StreamingASRState(**self.adapter.chunked_streaming_config)
+        self.audio.pending_pcm = b""
         self.audio.pcm_buffer.clear()  # in-place; reuses the buffer's allocation
         self.item.emitted_deltas.clear()
         self.audio.last_inference_offset = 0
