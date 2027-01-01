@@ -1035,7 +1035,8 @@ class TestFeatureIdentity(CustomTestCase):
         for causal, kwargs, share in (
             (True, {}, True),
             (False, {}, False),
-            (True, {"session_id": "s"}, False),
+            # A session_id labels the conversation; the prompt still spells it out.
+            (True, {"session_id": "s"}, True),
             (True, {"input_embeds": []}, False),
             (True, {"positional_embed_overrides": object()}, False),
         ):
