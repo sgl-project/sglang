@@ -132,14 +132,16 @@ def sample_random_requests(
             )
     else:
         # Sample token ids from random integers. This can cause some NaN issues.
-        offsets = np.random.randint(0, tokenizer.vocab_size, size=num_prompts)
+        vocab_size = tokenizer.vocab_size
+        offsets = np.random.randint(0, vocab_size, size=num_prompts)
         input_requests = []
-        for i in range(num_prompts):
-            # Use int() to convert numpy.int64 to native Python int for JSON serialization
-            input_content = [
-                int((offsets[i] + i + j) % tokenizer.vocab_size)
-                for j in range(input_lens[i])
-            ]
+        for i, offset in enumerate(offsets):
+            start = (int(offset) + i) % vocab_size
+            stop = start + input_lens[i]
+            if stop <= vocab_size:
+                input_content = list(range(start, stop))
+            else:
+                input_content = (np.arange(start, stop) % vocab_size).tolist()
             if return_text:
                 input_content = tokenizer.decode(input_content)
             input_requests.append(
