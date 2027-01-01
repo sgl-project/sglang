@@ -575,11 +575,10 @@ def decode(input_token_ids, batch, model_runner):
 
 def _set_sampling_launch_state(batch: ScheduleBatch, model_runner):
     """As the scheduler does at each launch."""
-    batch.sampling_info.set_launch_state(
+    batch.sampling_info = model_runner.sampling_params_pool.gather(
         batch.reqs,
-        model_runner.sampling_params_pool.gather(
-            batch.req_pool_indices, batch.req_pool_indices_cpu
-        ),
+        batch.req_pool_indices,
+        batch.req_pool_indices_cpu,
         num_prefill_rows=batch.num_prefill_rows(),
     )
 

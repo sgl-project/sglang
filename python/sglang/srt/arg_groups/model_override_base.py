@@ -273,6 +273,45 @@ def ep_offset_joiner_of(cfg: Any) -> bool:
     )
 
 
+def local_worker_gpu_ids(cfg: Any) -> list[int]:
+    """Sorted local GPU IDs the launcher places a worker on (empty under Ray)."""
+    if cfg.use_ray:
+        return []
+    from sglang.srt.runtime_context import attn_dp_enabled_of
+    from sglang.srt.utils.device import (
+        local_worker_gpu_id,
+        local_worker_rank_ranges,
+    )
+
+    pp_rank_range, tp_rank_range, pp_per_node, tp_per_node = local_worker_rank_ranges(
+        nnodes=cfg.nnodes,
+        node_rank=cfg.node_rank,
+        pp_size=cfg.pp_size,
+        tp_size=cfg.tp_size,
+    )
+    if ep_offset_joiner_of(cfg):
+        # Offset joiners enumerate their full local TP span.
+        tp_rank_range, tp_per_node = range(cfg.tp_size), cfg.tp_size
+    num_dp_groups = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
+    dp_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
+    return sorted(
+        {
+            local_worker_gpu_id(
+                cfg.base_gpu_id,
+                cfg.gpu_id_step,
+                tp_per_node,
+                tp_rank,
+                pp_rank,
+                pp_per_node,
+                dp_gpu_offset=dp_rank * dp_stride,
+            )
+            for dp_rank in range(num_dp_groups)
+            for pp_rank in pp_rank_range
+            for tp_rank in tp_rank_range
+        }
+    )
+
+
 def startup_weight_load_overlap_of(cfg: Any) -> bool:
     """Whether weight loading overlaps startup."""
     return cfg.startup_weight_load_mode == "overlap"

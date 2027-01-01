@@ -32,6 +32,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -123,6 +124,8 @@ _PRIMS_TS_SWA_MAX_BATCH_SIZE = 64
 # At 4+ KV heads/rank, FlashInfer auto-splits oversubscribe bs=1 short KV
 # (8.04 vs 7.42 us at kv=2048); keep bs=1 on trtllm-gen.
 _PRIMS_TS_TARGET_MULTI_KV_HEAD_MIN_HEADS = 4
+# TRT-LLM GenMHA decode rejects GQA groups above 128 query heads per KV head.
+_TRTLLM_GEN_MAX_GQA_GROUP = 128
 # TARGET_VERIFY graphs of a draft with bidirectional sliding-window layers: one
 # decode call while no KV in the batch is longer than the window, else one call
 # per block position.
@@ -328,6 +331,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _expands_every_encoder_only_verify: bool = True
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
 
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        if sub_pool == IdSpaceKind.SLIDING_WINDOW:
+            return PhysicalRows.table(
+                meta.swa_page_table, self.page_size, meta.swa_out_cache_loc
+            )
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        return PhysicalRows.table(meta.page_table, self.page_size)
+
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.
         if fm == ForwardMode.EXTEND:
@@ -498,10 +513,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         ]
         # True iff ENCODER_ONLY (bidirectional) layers need the expanded
         # TARGET_VERIFY metadata (TRTLLMMHAMetadata.encoder_*). GenMHA with
-        # FP8/BF16 output folds the verify window into the GQA group instead.
-        self.expand_encoder_only_verify = (
-            self.is_xqa_impl or self.uses_trtllm_gen_native_fp4
-        ) and bool(encoder_only_windows)
+        # FP8/BF16 output folds the verify window into the GQA group unless
+        # the folded per-TP-rank Q/KV ratio exceeds GenMHA's 128-head limit.
+        self.expand_encoder_only_verify = self._should_expand_encoder_only_verify(
+            model_runner.model
+        )
         # A bidirectional sliding-window layer verifies a block with one decode
         # call per position (_decode_bidirectional_window_verify) once a KV
         # outgrows its window, except on native FP4 output.
@@ -976,6 +992,26 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if self._encoder_only_reads_swa:
             return metadata.swa_page_table
         return metadata.page_table
+
+    def _should_expand_encoder_only_verify(self, model: torch.nn.Module) -> bool:
+        encoder_modules = [
+            module
+            for module in model.modules()
+            if getattr(module, "attn_type", None) == AttentionType.ENCODER_ONLY
+        ]
+        if not encoder_modules:
+            return False
+        if self.is_xqa_impl or self.uses_trtllm_gen_native_fp4:
+            return True
+
+        # Use the widest adaptive tier and the local head counts from forward_extend.
+        max_verify_window = max_speculative_num_draft_tokens() or 1
+        return any(
+            (module.tp_q_head_num // module.tp_k_head_num) * max_verify_window
+            > _TRTLLM_GEN_MAX_GQA_GROUP
+            for module in encoder_modules
+            if isinstance(module, RadixAttention)
+        )
 
     def _alloc_swa_page_table(
         self, max_bs: int, max_num_pages: int

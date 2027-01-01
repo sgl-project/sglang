@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 
@@ -8,6 +9,8 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <cstdint>
+#include <cuda_fp8.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -123,6 +126,143 @@ __global__ void fused_fp8_qkv_kv_cache_kernel(const __grid_constant__ FusedQkvPa
   PDLTriggerSecondary<kUsePDL>();
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+struct FusedQkvFlatParams {
+  const void* __restrict__ q;
+  const void* __restrict__ k;
+  const void* __restrict__ v;
+  void* __restrict__ q_out;
+  void* __restrict__ k_cache;
+  void* __restrict__ v_cache;
+  const void* __restrict__ cache_loc;
+  const float* __restrict__ k_scale;
+  const float* __restrict__ v_scale;
+  int64_t q_stride;
+  int64_t k_stride;
+  int64_t v_stride;
+  int64_t k_cache_stride;
+  int64_t v_cache_stride;
+  int64_t reserved_skip_index;
+  device::math::fast_mod_div_u32_t page_size_div{1u};
+  device::math::fast_mod_div_u32_t head_dim_vec_div{1u};
+  device::math::fast_mod_div_u32_t total_vecs_div{1u};
+  uint32_t head_dim;
+  uint32_t num_tokens;
+  uint32_t q_vecs;
+  uint32_t kv_vecs;
+  uint32_t total_vecs_per_token;
+};
+
+// Load 16 bf16/fp16 elements via a single 256-bit LDG.E.256 (4 x uint64_t), quantize via
+// hardware packed FP8 conversion, and store 16 fp8 bytes via a single 128-bit STG.E.128.
+template <typename T, bool kUnitScale>
+SGL_DEVICE void cvt16_fp8_store_v256(
+    const void* __restrict__ src, void* __restrict__ dst, int64_t src_vi, int64_t dst_vi, float inv_scale) {
+  using namespace device;
+  AlignedVector<uint64_t, 4> in_raw;
+  in_raw.load(assume_global(src), src_vi);
+  AlignedVector<uint64_t, 2> out_raw;
+  auto* out_u16 = reinterpret_cast<uint16_t*>(&out_raw);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint64_t w = in_raw[i];
+    const uint32_t lo32 = static_cast<uint32_t>(w);
+    const uint32_t hi32 = static_cast<uint32_t>(w >> 32);
+    if constexpr (std::is_same_v<T, bf16_t>) {
+      if constexpr (kUnitScale) {
+        __nv_bfloat162_raw r0, r1;
+        __builtin_memcpy(&r0, &lo32, 4);
+        __builtin_memcpy(&r1, &hi32, 4);
+        out_u16[2 * i] = __nv_cvt_bfloat16raw2_to_fp8x2(r0, __NV_SATFINITE, __NV_E4M3);
+        out_u16[2 * i + 1] = __nv_cvt_bfloat16raw2_to_fp8x2(r1, __NV_SATFINITE, __NV_E4M3);
+      } else {
+        const float a0 = __uint_as_float(lo32 << 16) * inv_scale;
+        const float a1 = __uint_as_float(lo32 & 0xFFFF0000u) * inv_scale;
+        const float b0 = __uint_as_float(hi32 << 16) * inv_scale;
+        const float b1 = __uint_as_float(hi32 & 0xFFFF0000u) * inv_scale;
+        out_u16[2 * i] = __nv_cvt_float2_to_fp8x2(make_float2(a0, a1), __NV_SATFINITE, __NV_E4M3);
+        out_u16[2 * i + 1] = __nv_cvt_float2_to_fp8x2(make_float2(b0, b1), __NV_SATFINITE, __NV_E4M3);
+      }
+    } else {
+      if constexpr (kUnitScale) {
+        __half2_raw h0, h1;
+        __builtin_memcpy(&h0, &lo32, 4);
+        __builtin_memcpy(&h1, &hi32, 4);
+        out_u16[2 * i] = __nv_cvt_halfraw2_to_fp8x2(h0, __NV_SATFINITE, __NV_E4M3);
+        out_u16[2 * i + 1] = __nv_cvt_halfraw2_to_fp8x2(h1, __NV_SATFINITE, __NV_E4M3);
+      } else {
+        __half2 h0, h1;
+        __builtin_memcpy(&h0, &lo32, 4);
+        __builtin_memcpy(&h1, &hi32, 4);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        out_u16[2 * i] =
+            __nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv_scale, f0.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+        out_u16[2 * i + 1] =
+            __nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv_scale, f1.y * inv_scale), __NV_SATFINITE, __NV_E4M3);
+      }
+    }
+  }
+  out_raw.store(assume_global(dst), dst_vi);
+}
+
+// Blackwell unified flat 1D kernel: maps every 16-element vector across Q, K, and V
+// to its own thread so Q/K/V execute concurrently with zero idle threads and full SM
+// utilization at both small decode batches and large prefill batches.
+template <typename T, typename IdxT, bool kUsePDL, bool kQuantizeQ, bool kNHD>
+__global__ void __launch_bounds__(256)
+    fused_fp8_qkv_kv_cache_flat_v256_kernel(const __grid_constant__ FusedQkvFlatParams params) {
+  using namespace device;
+  const uint32_t total_work = params.num_tokens * params.total_vecs_per_token;
+  const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= total_work) return;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  const uint32_t token = gid / params.total_vecs_div;
+  const uint32_t v_in_tok = gid - token * params.total_vecs_per_token;
+
+  if constexpr (kQuantizeQ) {
+    if (v_in_tok < params.q_vecs) {
+      const auto* q_row = static_cast<const T*>(params.q) + static_cast<int64_t>(token) * params.q_stride;
+      auto* q_dst = static_cast<fp8_e4m3_t*>(params.q_out) +
+                    static_cast<int64_t>(token) * (static_cast<int64_t>(params.q_vecs) * 16);
+      cvt16_fp8_store_v256<T, true>(q_row, q_dst, v_in_tok, v_in_tok, 1.0f);
+      PDLTriggerSecondary<kUsePDL>();
+      return;
+    }
+  }
+
+  const uint32_t kv_local = kQuantizeQ ? (v_in_tok - params.q_vecs) : v_in_tok;
+  const bool is_v = (kv_local >= params.kv_vecs);
+  const uint32_t vi = is_v ? (kv_local - params.kv_vecs) : kv_local;
+
+  const int64_t slot = static_cast<int64_t>(__ldg(static_cast<const IdxT*>(params.cache_loc) + token));
+  if (slot != params.reserved_skip_index) {
+    const float inv_scale = 1.0f / __ldg(is_v ? params.v_scale : params.k_scale);
+    const auto* src = static_cast<const T*>(is_v ? params.v : params.k) +
+                      static_cast<int64_t>(token) * (is_v ? params.v_stride : params.k_stride);
+    auto* cache_base = static_cast<fp8_e4m3_t*>(is_v ? params.v_cache : params.k_cache);
+    const int64_t cache_stride = is_v ? params.v_cache_stride : params.k_cache_stride;
+    if constexpr (kNHD) {
+      cvt16_fp8_store_v256<T, false>(src, cache_base + slot * cache_stride, vi, vi, inv_scale);
+    } else {
+      const uint32_t uslot = static_cast<uint32_t>(slot);
+      const uint32_t ps = static_cast<uint32_t>(params.page_size_div);
+      const uint32_t page = uslot / params.page_size_div;
+      const uint32_t off = uslot - page * ps;
+      const uint32_t head = vi / params.head_dim_vec_div;
+      const uint32_t v_in_head = vi - head * static_cast<uint32_t>(params.head_dim_vec_div);
+      const int64_t dst_row = static_cast<int64_t>(page) * ps * cache_stride +
+                              static_cast<int64_t>(head) * ps * params.head_dim +
+                              static_cast<int64_t>(off) * params.head_dim;
+      cvt16_fp8_store_v256<T, false>(src, cache_base + dst_row, vi, v_in_head, inv_scale);
+    }
+  }
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
+
 template <typename T, bool kUsePDL>
 struct FusedFp8QkvKvCache {
   static constexpr int kVecWide = device::kMaxVecBytes / sizeof(T);
@@ -213,11 +353,77 @@ struct FusedFp8QkvKvCache {
       ok = ok && k_cache_stride % vec == 0 && v_cache_stride % vec == 0 && aligned(k_cache.data_ptr(), out_bytes) &&
            aligned(v_cache.data_ptr(), out_bytes);
       if (quantize_q) {
-        ok = ok && q_dim % vec == 0 && q_stride % vec == 0 && aligned(q_ptr, in_bytes);
+        ok = ok && q_dim % vec == 0 && q_stride % vec == 0 && aligned(q_ptr, in_bytes) && aligned(q_out_ptr, out_bytes);
       }
       return ok;
     };
     const int vec_n = fits(kVecWide) ? kVecWide : (fits(kVec128) ? kVec128 : 1);
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+    if (vec_n == kVecWide && sizeof(T) == 2 && head_dim >= 16 && head_dim % 16 == 0) {
+      const uint32_t q_vecs = quantize_q ? (q_dim / 16u) : 0u;
+      const uint32_t kv_vecs = kv_dim / 16u;
+      const uint32_t total_vecs = q_vecs + 2u * kv_vecs;
+      const uint64_t total_work = static_cast<uint64_t>(num_tokens) * total_vecs;
+      const bool slot_fits_u31 = (page_size == 1) || (S.unwrap() < (1LL << 31));
+      if (total_vecs > 0 && total_work < (1ULL << 31) && slot_fits_u31) {
+        auto flat_params = FusedQkvFlatParams{
+            .q = q_ptr,
+            .k = k.data_ptr(),
+            .v = v.data_ptr(),
+            .q_out = q_out_ptr,
+            .k_cache = k_cache.data_ptr(),
+            .v_cache = v_cache.data_ptr(),
+            .cache_loc = cache_loc.data_ptr(),
+            .k_scale = static_cast<const float*>(k_scale.data_ptr()),
+            .v_scale = static_cast<const float*>(v_scale.data_ptr()),
+            .q_stride = q_stride,
+            .k_stride = k_stride,
+            .v_stride = v_stride,
+            .k_cache_stride = k_cache_stride,
+            .v_cache_stride = v_cache_stride,
+            .reserved_skip_index = reserved_skip_index,
+            .total_vecs_div = device::math::fast_mod_div_u32_t(total_vecs),
+            .head_dim = static_cast<uint32_t>(head_dim),
+            .num_tokens = num_tokens,
+            .q_vecs = q_vecs,
+            .kv_vecs = kv_vecs,
+            .total_vecs_per_token = total_vecs,
+        };
+        if (page_size > 1) {
+          flat_params.page_size_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(page_size));
+          flat_params.head_dim_vec_div = device::math::fast_mod_div_u32_t(static_cast<uint32_t>(head_dim / 16));
+        }
+        constexpr uint32_t kFlatBlockSize = 256u;
+        const uint32_t blocks = static_cast<uint32_t>(div_ceil(total_work, static_cast<uint64_t>(kFlatBlockSize)));
+        auto launch_flat = [&]<typename IdxT, bool kQuantizeQ>() {
+          if (page_size == 1) {
+            LaunchKernel(blocks, kFlatBlockSize, device.unwrap())
+                .enable_pdl(kUsePDL)(
+                    fused_fp8_qkv_kv_cache_flat_v256_kernel<T, IdxT, kUsePDL, kQuantizeQ, true>, flat_params);
+          } else {
+            LaunchKernel(blocks, kFlatBlockSize, device.unwrap())
+                .enable_pdl(kUsePDL)(
+                    fused_fp8_qkv_kv_cache_flat_v256_kernel<T, IdxT, kUsePDL, kQuantizeQ, false>, flat_params);
+          }
+        };
+        if (quantize_q) {
+          if (idx_dtype.is_type<int32_t>()) {
+            launch_flat.template operator()<int32_t, true>();
+          } else {
+            launch_flat.template operator()<int64_t, true>();
+          }
+        } else {
+          if (idx_dtype.is_type<int32_t>()) {
+            launch_flat.template operator()<int32_t, false>();
+          } else {
+            launch_flat.template operator()<int64_t, false>();
+          }
+        }
+        return;
+      }
+    }
+#endif
 
     const auto params = FusedQkvParams{
         .q = q_ptr,

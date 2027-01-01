@@ -109,8 +109,10 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
         self.embed_tokens = None
         self.candidate_selector = None
         self.block_size = config.block_size
-        # Skips DFlashDraftModel.__init__, so set what the decode graph reads.
+        # Skips DFlashDraftModel.__init__, so set what the decode graph and
+        # post_load_weights read.
         self.input_embeds_hidden_size = config.hidden_size
+        self.corrector = None
         self.num_context_features = len(config.dflash_config["target_layer_ids"])
         norm = GemmaRMSNorm if config.use_gemma_norm else RMSNorm
         with layer_stack():
@@ -274,10 +276,21 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             vs.append(v.view(-1, attn.num_kv_heads, attn.head_dim))
         return ks, vs
 
-    def load_weights(self, weights):
+    def _drop_ctx_kv_snapshots(self) -> None:
+        """The next context KV write rebuilds both copies of the projection weights.
+        Copying here would be too early: a weight-update session reaches
+        post_load_weights before the MXFP8 scales are re-swizzled."""
         self._mxfp8_ctx_kv_cache = False
-        # The fused write bundle snapshots stacked weights and k-norm multipliers.
         self._fused_kv_write_cache = None
+
+    def post_load_weights(self) -> None:
+        super().post_load_weights()
+        self._drop_ctx_kv_snapshots()
+
+    _refresh_after_direct_weight_update = _drop_ctx_kv_snapshots
+
+    def load_weights(self, weights):
+        self._drop_ctx_kv_snapshots()
         params = dict(self.named_parameters())
         loaded = set()
         loaded_shards = {}
