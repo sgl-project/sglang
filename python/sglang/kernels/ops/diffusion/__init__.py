@@ -56,6 +56,13 @@ _EXPORTS: dict[str, str] = {
     "can_use_flux2_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "can_use_qwen21_gated_resnorm": "norm.flux2_gated_resnorm_jit",
     "flux2_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
+    "can_use_sd3_hopper_kernels": "norm.sd3_hopper_jit",
+    "sd3_dual_gated_res_layernorm_mod": "norm.sd3_hopper_jit",
+    "sd3_gated_res_add": "norm.sd3_hopper_jit",
+    "sd3_gated_res_layernorm_mod": "norm.sd3_hopper_jit",
+    "sd3_layernorm_dual_mod": "norm.sd3_hopper_jit",
+    "sd3_layernorm_mod": "norm.sd3_hopper_jit",
+    "sd3_qkv_rmsnorm_cat": "norm.sd3_hopper_jit",
     "qwen21_gated_resnorm_output_only_raw": "norm.flux2_gated_resnorm_jit",
     "qwen21_gated_resnorm_raw": "norm.flux2_gated_resnorm_jit",
     "can_defer_moss_gated_residual": "norm.moss_image_fusions_jit",
@@ -780,6 +787,19 @@ for _symbol in (
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register("try_flux2_token_cat_nvfp4", KernelBackend.JIT, op="flux2_token_cat_nvfp4")
+for _symbol in (
+    "sd3_layernorm_mod",
+    "sd3_layernorm_dual_mod",
+    "sd3_gated_res_layernorm_mod",
+    "sd3_dual_gated_res_layernorm_mod",
+    "sd3_gated_res_add",
+    "sd3_qkv_rmsnorm_cat",
+):
+    _register(
+        _symbol,
+        KernelBackend.JIT,
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
 
 
 def __getattr__(name: str) -> Any:
