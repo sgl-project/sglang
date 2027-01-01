@@ -9,11 +9,43 @@ from diffusers.models.autoencoders.vae import (
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 from torch import nn
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.vaes.ltx_audio import LTXAudioVAEConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+if current_platform.is_cuda():
+    try:
+        from sglang.kernels.ops.diffusion import (
+            can_use_pixel_norm_silu_2d,
+            pixel_norm_silu_2d,
+        )
+    except ImportError:  # pragma: no cover
+        can_use_pixel_norm_silu_2d = None
+        pixel_norm_silu_2d = None
+else:
+    can_use_pixel_norm_silu_2d = None
+    pixel_norm_silu_2d = None
+
+logger = init_logger(__name__)
+
+# Bit-exact by construction; the gate only catches a platform whose aten
+# dispatch differs from the one the kernel replays.
+_NORM_SILU_FUSION = BitExactFusionGate(
+    "LTX audio VAE pixel norm + SiLU", per_signature=True
+)
 
 LATENT_DOWNSAMPLE_FACTOR = 4
+
+
+def _audio_norm_chain_dtype(x: torch.Tensor) -> Optional[torch.dtype]:
+    """Dtype the conv reads ``silu(norm(x))`` in when the norm chain runs in fp32."""
+    if torch.is_autocast_enabled(x.device.type):
+        dtype = torch.get_autocast_dtype(x.device.type)
+        return dtype if dtype in (torch.bfloat16, torch.float16) else None
+    return torch.float32 if x.dtype == torch.float32 else None
 
 
 class LTX2AudioCausalConv2d(nn.Module):
@@ -64,7 +96,66 @@ class LTX2AudioCausalConv2d(nn.Module):
             bias=bias,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _norm_silu_pad(self, x: torch.Tensor, norm: "LTX2AudioPixelNorm"):
+        """``silu(norm(x))`` written straight into this conv's padded input.
+
+        Bit-identical to eager ``F.pad(F.silu(norm(x)), padding)`` rounded to
+        the dtype the conv reads (the conv's autocast cast). ``None`` when the
+        fused kernel does not apply.
+        """
+        if (
+            pixel_norm_silu_2d is None
+            or type(norm) is not LTX2AudioPixelNorm
+            or norm.dim != 1
+            or type(self.conv) is not nn.Conv2d
+            or not x.is_cuda
+            or x.dim() != 4
+            or not x.is_contiguous()
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        out_dtype = _audio_norm_chain_dtype(x)
+        sig = (x.dtype, x.shape, out_dtype)
+        if out_dtype is None or not _NORM_SILU_FUSION.can_attempt(sig):
+            return None
+        pad_left, pad_right, pad_top, pad_bottom = self.padding
+        out = torch.zeros(
+            (
+                x.shape[0],
+                x.shape[1],
+                x.shape[2] + pad_top + pad_bottom,
+                x.shape[3] + pad_left + pad_right,
+            ),
+            dtype=out_dtype,
+            device=x.device,
+        )
+        if not can_use_pixel_norm_silu_2d(x, float(norm.eps), out):
+            return None
+        try:
+            pixel_norm_silu_2d(
+                x, float(norm.eps), out, pad_top=pad_top, pad_left=pad_left
+            )
+        except Exception as exc:
+            _NORM_SILU_FUSION.on_exception(exc, logger=logger)
+            return None
+        if not _NORM_SILU_FUSION.is_verified(sig):
+            reference = F.pad(F.silu(norm(x)), self.padding).to(out_dtype)
+            accepted = _NORM_SILU_FUSION.accept_or_fallback(
+                out, reference, sig=sig, logger=logger
+            )
+            if accepted is not out:
+                return None
+        return out
+
+    def forward(
+        self, x: torch.Tensor, norm: Optional["LTX2AudioPixelNorm"] = None
+    ) -> torch.Tensor:
+        """``norm``: the conv input is ``silu(norm(x))``."""
+        if norm is not None:
+            padded = self._norm_silu_pad(x, norm)
+            if padded is not None:
+                return self.conv(padded)
+            x = F.silu(norm(x))
         x = F.pad(x, self.padding)
         return self.conv(x)
 
@@ -229,17 +320,32 @@ class LTX2AudioResnetBlock(nn.Module):
     def forward(
         self, x: torch.Tensor, temb: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        h = self.norm1(x)
-        h = self.non_linearity(h)
-        h = self.conv1(h)
+        # Without timestep conditioning each causal conv reads ``silu(norm(x))``
+        # directly, so the conv can take the pair as a fused prologue.
+        norm_in_conv = (
+            temb is None
+            and type(self.non_linearity) is nn.SiLU
+            and (self.dropout.p == 0.0 or not self.training)
+            and type(self.conv1) is LTX2AudioCausalConv2d
+            and type(self.conv2) is LTX2AudioCausalConv2d
+        )
+        if norm_in_conv:
+            h = self.conv1(x, norm=self.norm1)
+        else:
+            h = self.norm1(x)
+            h = self.non_linearity(h)
+            h = self.conv1(h)
 
         if temb is not None:
             h = h + self.temb_proj(self.non_linearity(temb))[:, :, None, None]
 
-        h = self.norm2(h)
-        h = self.non_linearity(h)
-        h = self.dropout(h)
-        h = self.conv2(h)
+        if norm_in_conv:
+            h = self.conv2(h, norm=self.norm2)
+        else:
+            h = self.norm2(h)
+            h = self.non_linearity(h)
+            h = self.dropout(h)
+            h = self.conv2(h)
 
         if self.in_channels != self.out_channels:
             x = (
@@ -526,9 +632,14 @@ class LTX2AudioEncoder(nn.Module):
         hidden_states = self.mid.attn_1(hidden_states)
         hidden_states = self.mid.block_2(hidden_states, temb=None)
 
-        hidden_states = self.norm_out(hidden_states)
-        hidden_states = self.non_linearity(hidden_states)
-        hidden_states = self.conv_out(hidden_states)
+        if type(self.norm_out) is LTX2AudioPixelNorm and type(self.conv_out) is (
+            LTX2AudioCausalConv2d
+        ):
+            hidden_states = self.conv_out(hidden_states, norm=self.norm_out)
+        else:
+            hidden_states = self.norm_out(hidden_states)
+            hidden_states = self.non_linearity(hidden_states)
+            hidden_states = self.conv_out(hidden_states)
 
         return hidden_states
 
@@ -724,9 +835,14 @@ class LTX2AudioDecoder(nn.Module):
         if self.give_pre_end:
             return hidden_features
 
-        hidden = self.norm_out(hidden_features)
-        hidden = self.non_linearity(hidden)
-        decoded_output = self.conv_out(hidden)
+        if type(self.norm_out) is LTX2AudioPixelNorm and type(self.conv_out) is (
+            LTX2AudioCausalConv2d
+        ):
+            decoded_output = self.conv_out(hidden_features, norm=self.norm_out)
+        else:
+            hidden = self.norm_out(hidden_features)
+            hidden = self.non_linearity(hidden)
+            decoded_output = self.conv_out(hidden)
         decoded_output = torch.tanh(decoded_output) if self.tanh_out else decoded_output
 
         _, _, current_time, current_freq = decoded_output.shape
