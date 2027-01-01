@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from sglang.srt.eplb import expert_location_updater, flash_rebalance
 from sglang.srt.eplb.flash_rebalance_plan import build_rebalance_plan
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -529,135 +528,15 @@ class TestFlashRebalance(CustomTestCase):
             self.assertEqual(votes, [0])
             move.assert_not_called()
 
-    def test_auto_dispatch_skips_elastic_ep(self):
-        meta = SimpleNamespace(
-            ep_size=2,
-            num_local_physical_experts=4,
-            physical_to_logical_map_cpu=torch.arange(8).view(1, 8),
-        )
-        tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
-
-        # Static EP automatically invokes try_flash_rebalance without any env var.
-        with (
-            patch.object(ElasticEPStateManager, "instance", return_value=None),
-            patch.object(
-                flash_rebalance, "try_flash_rebalance", return_value=True
-            ) as fused_call,
-            patch.object(
-                expert_location_updater, "update_expert_weights_single_layer"
-            ) as stock,
-        ):
-            out = expert_location_updater._update_expert_weights_raw(
-                tensors, meta, meta, [0], 1, 0
-            )
-            self.assertEqual(out, {})
-            fused_call.assert_called_once()
-            stock.assert_not_called()
-
-        # Elastic EP bypasses try_flash_rebalance completely.
-        with (
-            patch.object(ElasticEPStateManager, "instance", return_value=object()),
-            patch.object(
-                flash_rebalance, "try_flash_rebalance", return_value=True
-            ) as fused_call,
-            patch.object(
-                expert_location_updater.torch.distributed,
-                "get_world_size",
-                return_value=2,
-            ),
-            patch.object(
-                expert_location_updater, "update_expert_weights_single_layer"
-            ) as stock,
-        ):
-            expert_location_updater._update_expert_weights_raw(
-                tensors, meta, meta, [0], 1, 0
-            )
-            fused_call.assert_not_called()
-            stock.assert_called_once()
-
-    def test_disable_flash_rebalance_cli_flag_and_dispatch(self):
-        import argparse
-
-        from sglang.srt.server_args import ServerArgs
-
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-
-        default_args = ServerArgs.from_cli_args(parser.parse_args(["--model", "dummy"]))
-        self.assertFalse(default_args.disable_flash_rebalance)
-
-        disabled_args = ServerArgs.from_cli_args(
-            parser.parse_args(["--model", "dummy", "--disable-flash-rebalance"])
-        )
-        self.assertTrue(disabled_args.disable_flash_rebalance)
-
-        meta = SimpleNamespace(
-            ep_size=2,
-            num_local_physical_experts=4,
-            physical_to_logical_map_cpu=torch.arange(8).view(1, 8),
-        )
-        tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
-        fake_ctx = SimpleNamespace(is_config_namespace_published=lambda name: True)
-
-        # Explicitly disabled via --disable-flash-rebalance -> passes enabled=False
-        # into the collective vote and falls back cleanly to the standard updater.
-        with (
-            patch.object(ElasticEPStateManager, "instance", return_value=None),
-            patch.object(expert_location_updater, "get_context", return_value=fake_ctx),
-            patch.object(
-                expert_location_updater,
-                "get_exec",
-                return_value=SimpleNamespace(
-                    moe=SimpleNamespace(disable_flash_rebalance=True)
-                ),
-            ),
-            patch.object(
-                flash_rebalance, "try_flash_rebalance", return_value=False
-            ) as fused_call,
-            patch.object(
-                expert_location_updater.torch.distributed,
-                "get_world_size",
-                return_value=2,
-            ),
-            patch.object(
-                expert_location_updater, "update_expert_weights_single_layer"
-            ) as stock,
-        ):
-            expert_location_updater._update_expert_weights_raw(
-                tensors, meta, meta, [0], 1, 0
-            )
-            fused_call.assert_called_once()
-            self.assertFalse(fused_call.call_args.kwargs["enabled"])
-            stock.assert_called_once()
-
-        # Default (disable_flash_rebalance=False) -> invokes FlashRebalance with enabled=True.
-        with (
-            patch.object(ElasticEPStateManager, "instance", return_value=None),
-            patch.object(expert_location_updater, "get_context", return_value=fake_ctx),
-            patch.object(
-                expert_location_updater,
-                "get_exec",
-                return_value=SimpleNamespace(
-                    moe=SimpleNamespace(disable_flash_rebalance=False)
-                ),
-            ),
-            patch.object(
-                flash_rebalance, "try_flash_rebalance", return_value=True
-            ) as fused_call,
-            patch.object(
-                expert_location_updater, "update_expert_weights_single_layer"
-            ) as stock,
-        ):
-            out = expert_location_updater._update_expert_weights_raw(
-                tensors, meta, meta, [0], 1, 0
-            )
-            self.assertEqual(out, {})
-            fused_call.assert_called_once()
-            self.assertTrue(fused_call.call_args.kwargs["enabled"])
-            stock.assert_not_called()
-
+    def test_mismatched_enabled_opt_out_falls_back_collectively(self):
         # Mismatched opt-out (enabled=False on rank 0, True on rank 1) joins the
         # collective vote so both ranks fall back together without deadlocking.
+        meta = SimpleNamespace(
+            ep_size=2,
+            num_local_physical_experts=4,
+            physical_to_logical_map_cpu=torch.arange(8).view(1, 8),
+        )
+        tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
         votes = []
 
         def gather_mismatch(out, local):

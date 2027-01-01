@@ -75,6 +75,20 @@ class Parallel(msgspec.Struct):
         int,
         "The async batch depth of pipeline parallelism.",
     ] = 0
+    pp_transport_backend: A[
+        str,
+        Arg(
+            help="How a pipeline stage sends its hidden states to the next. "
+            "'auto' is currently 'nccl'. 'copy_engine' uses copy engines on a PD "
+            "prefill server on NVIDIA CUDA with attention TP size 1 when every "
+            "pipeline rank reaches the others over NVLink, and NCCL otherwise. It "
+            "takes a staging buffer the size of the largest prefill chunk's stage "
+            "message on every rank, before the KV cache is sized, so the KV cache is "
+            "slightly smaller. It can raise prefill throughput on long prompts and "
+            "lower it on short ones, so measure it on your workload.",
+            choices=["auto", "nccl", "copy_engine"],
+        ),
+    ] = "auto"
     dp_size: A[
         int,
         Arg(
@@ -282,9 +296,9 @@ class Parallel(msgspec.Struct):
     dense_dwdp_size: A[
         Optional[int],
         "DWDP group size for the dense weights (attention projections, shared "
-        "experts): each rank keeps 1/N and gathers a layer over NVLink before it "
-        "runs. Kimi-K3 PD prefill with attention DP only; must divide the "
-        "attention-DP size.",
+        "experts): each rank keeps 1/N and gathers a layer via NVLink (CUDA) or "
+        "CANN VMM (Ascend NPU) before it runs. Kimi-K3 PD prefill with attention "
+        "DP only; must divide the attention-DP size.",
     ] = None
     enable_layernorm_sp: A[
         bool,
@@ -484,6 +498,7 @@ class Parallel(msgspec.Struct):
     moe_dp_group = Derived(doc="The MoE data-parallel group.")
     moe_tp_group = Derived(doc="The MoE tensor-parallel group.")
     attn_tp_group = Derived(doc="The attention tensor-parallel group.")
+    dp_lane_group = Derived(doc="The attention DP lane group, or None when disabled.")
     attn_cp_group = Derived(doc="The attention context-parallel group.")
     shared_experts_tp_group = Derived(doc=("The shared-expert tensor-parallel group."))
     dcp_group = Derived(doc="The decode context-parallel group.")

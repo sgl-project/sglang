@@ -30,6 +30,7 @@ from typing import Optional
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.linear_attn_model_registry import (
     LinearAttnModelSpec,
     register_linear_attn_model,
@@ -38,6 +39,11 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateShape,
     mamba2_state_dtype,
+)
+from sglang.srt.configs.mistral_large_5 import (
+    MISTRAL_LARGE_5_ARCH,
+    MISTRAL_LARGE_5_MTP_ARCH,
+    is_mistral_large_5_text_config,
 )
 
 # The checkpoint's text-config model_type.
@@ -68,6 +74,9 @@ _REQUIRED_VALUES = (
 
 
 def check_supported_text_config(text_config: PretrainedConfig) -> None:
+    if is_mistral_large_5_text_config(text_config):
+        # Built and checked by configs/mistral_large_5.py from params.json.
+        return
     settings = text_config.to_dict()
     unsupported = {
         name: settings.get(name)
@@ -87,7 +96,9 @@ def check_supported_text_config(text_config: PretrainedConfig) -> None:
 
 
 def is_nemotron_shortcut_text_config(config: PretrainedConfig) -> bool:
-    return config.model_type == TEXT_MODEL_TYPE
+    return config.model_type == TEXT_MODEL_TYPE or is_mistral_large_5_text_config(
+        config
+    )
 
 
 def gdp_value_dim(config: PretrainedConfig) -> int:
@@ -166,13 +177,56 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     if (hf_config.architectures or [None])[0] == MTP_ARCH:
         return None
     text_config = hf_config.get_text_config()
-    if is_nemotron_shortcut_text_config(text_config):
+    if text_config.model_type == TEXT_MODEL_TYPE:
         return text_config.index_head_dim
     return None
 
 
+# The SDSA indexer's key formats, `sdsa_indexer_dtype` in the text config.
+SDSA_INDEXER_DTYPES = ("bf16", "nvfp4")
+
+
+def resolve_sdsa_indexer_dtype(
+    text_config: PretrainedConfig, k_proj_quantized: bool
+) -> str:
+    """Resolve the text config's `sdsa_indexer_dtype` in place. "auto" (the
+    default) gives NVFP4 index keys when the checkpoint quantizes the indexer's
+    k_proj, and BF16 if not. The model resolves it when it builds its indexers,
+    before the KV pool is sized."""
+    dtype = text_config.to_dict().get("sdsa_indexer_dtype", "auto")
+    if dtype == "auto":
+        dtype = "nvfp4" if k_proj_quantized else "bf16"
+    if dtype not in SDSA_INDEXER_DTYPES:
+        raise ValueError(
+            f"sdsa_indexer_dtype must be auto or one of {SDSA_INDEXER_DTYPES}, "
+            f"got {dtype!r}"
+        )
+    text_config.sdsa_indexer_dtype = dtype
+    return dtype
+
+
+def sdsa_index_dtype(hf_config: PretrainedConfig) -> str:
+    """The SDSA index keys' format: one of SDSA_INDEXER_DTYPES."""
+    dtype = hf_config.get_text_config().sdsa_indexer_dtype
+    if dtype not in SDSA_INDEXER_DTYPES:
+        raise RuntimeError(
+            f"sdsa_indexer_dtype is resolved when the model is built, got {dtype!r}"
+        )
+    return dtype
+
+
+def uses_sparse_mqa(hf_config: PretrainedConfig) -> bool:
+    return isinstance(hf_config, PretrainedConfig) and is_mistral_large_5_text_config(
+        hf_config.get_text_config()
+    )
+
+
 def _is_nemotron_shortcut_config(config: PretrainedConfig) -> bool:
-    return is_nemotron_shortcut_text_config(config.get_text_config())
+    return config.get_text_config().model_type == TEXT_MODEL_TYPE
+
+
+def _is_mistral_large_5_config(config: PretrainedConfig) -> bool:
+    return is_mistral_large_5_text_config(config.get_text_config())
 
 
 def _nemotron_shortcut_layout(config: PretrainedConfig) -> NemotronShortcutLayout:
@@ -198,4 +252,23 @@ register_linear_attn_model(
             "sglang.srt.layers.attention.sdsa_backend.create_sdsa_backend"
         ),
     )
+)
+register_linear_attn_model(
+    LinearAttnModelSpec(
+        config_class=PretrainedConfig,
+        config_predicate=_is_mistral_large_5_config,
+        config_view=_nemotron_shortcut_layout,
+        backend_class_name=(
+            "sglang.srt.layers.attention.linear.gdp_backend.GDPAttnBackend"
+        ),
+        arch_names=[MISTRAL_LARGE_5_ARCH, MISTRAL_LARGE_5_MTP_ARCH],
+        uses_mamba_radix_cache=True,
+        support_mamba_cache=True,
+        support_mamba_cache_extra_buffer=True,
+    )
+)
+
+# Deep-copy: the target's ModelConfig may share this hf_config object.
+register_draft_model_arch(
+    "Nemotron4ForConditionalGeneration", MTP_ARCH, deepcopy_config=True
 )

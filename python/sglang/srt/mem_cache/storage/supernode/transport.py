@@ -15,6 +15,7 @@ import fcntl
 import importlib
 import inspect
 import json
+import logging
 import os
 import socket
 import socketserver
@@ -34,7 +35,10 @@ import msgspec
 import torch
 import zmq
 
+from sglang.srt.mem_cache.unified_cache.linker_config import peer_transport_backend
 from sglang.srt.mem_cache.utils import hash_str_to_int64
+
+logger = logging.getLogger(__name__)
 
 # Arbitrary bounds for peer control RPC framing and liveness.
 MAX_CONTROL_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -119,16 +123,21 @@ class _ControlHandler(socketserver.StreamRequestHandler):
 
     def handle(self):
         try:
-            response = self.server.dispatch(_read_json_line(self.rfile))
-        except (KeyError, TypeError, ValueError):
+            message = _read_json_line(self.rfile)
+            response = self.server.dispatch(message)
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.debug("Peer control request refused: %s", exc)
             response = {"error": "Peer control request refused"}
         except (OSError, EOFError):
             return
+
         try:
             _write_json_line(self.wfile, response)
-        except OSError:
-            # A remote Pin with an unknown outcome will send Unpin.
-            return
+        except (OSError, ValueError):
+            # A rejected duplicate Pin must not release the original lease.
+            on_reply_failed = self.server.on_reply_failed
+            if on_reply_failed is not None and "error" not in response:
+                on_reply_failed(message)
 
 
 class _TlsTcpServer(socketserver.TCPServer):
@@ -147,7 +156,13 @@ class _TlsTcpServer(socketserver.TCPServer):
 class ControlService:
     """Authenticated control server for exchanging peer allocation descriptors."""
 
-    def __init__(self, endpoint: str, handler, tls_config: dict | None = None):
+    def __init__(
+        self,
+        endpoint: str,
+        handler,
+        tls_config: dict | None = None,
+        on_reply_failed=None,
+    ):
         self.socket_path: Path | None = None
         self.socket_lock = None
         self.client_tls = (
@@ -181,6 +196,7 @@ class ControlService:
             self.server = _TlsTcpServer(_tcp_address(endpoint), _ControlHandler)
             self.server.tls = _tls_context(tls_config, server=True)
         self.server.dispatch = handler
+        self.server.on_reply_failed = on_reply_failed
         self.thread = threading.Thread(
             target=self.server.serve_forever, name="peer-control", daemon=True
         )
@@ -430,14 +446,19 @@ class NVLinkTransport(PeerTransport):
         )
 
         driver = _get_cuda_driver()
-        shared = driver.CUmemFabricHandle()
-        shared.data = data
-        alloc_handle = check_drv(
-            driver.cuMemImportFromShareableHandle(
-                shared, driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-            ),
-            "import FABRIC allocation",
-        )
+        fabric_type = driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        try:
+            alloc_handle = check_drv(
+                driver.cuMemImportFromShareableHandle(data, fabric_type),
+                "import FABRIC allocation",
+            )
+        except TypeError:
+            shared = driver.CUmemFabricHandle()
+            shared.data = data
+            alloc_handle = check_drv(
+                driver.cuMemImportFromShareableHandle(shared, fabric_type),
+                "import FABRIC allocation",
+            )
         with ExitStack() as rollback:
             rollback.callback(
                 lambda: check_drv(
@@ -503,15 +524,18 @@ def create_peer_transport(device: int, config: dict[str, Any]) -> PeerTransport:
     """Construct the configured :class:`PeerTransport`.
 
     ``config["transport"]`` may be:
-    - ``"ipc"`` / ``"nvlink_ipc"`` (default): CUDA IPC via :class:`NVLinkTransport`.
-    - ``"fabric"`` / ``"nvlink_fabric"``: CUDA VMM FABRIC via :class:`NVLinkTransport`.
+    - ``"nvlink_ipc"`` (default, alias ``"ipc"``): CUDA IPC via :class:`NVLinkTransport`.
+    - ``"nvlink_fabric"`` (alias ``"fabric"``): CUDA VMM FABRIC via :class:`NVLinkTransport`.
     - ``"dynamic"`` or a dict ``{"backend": "dynamic", "module_path": ...,
       "class_name": ..., "config": {...}}``: loads a custom :class:`PeerTransport`
       subclass (e.g. AMD HIP/xGMI or RDMA).
     """
-    spec = config.get("transport", "ipc")
+    backend = peer_transport_backend(config)
+    if backend in ("nvlink_ipc", "nvlink_fabric"):
+        return NVLinkTransport(device, fabric=backend == "nvlink_fabric")
+
+    spec = config["transport"]
     if isinstance(spec, str):
-        backend = spec
         extra_cfg: dict[str, Any] = {
             k: config[k]
             for k in (
@@ -521,16 +545,9 @@ def create_peer_transport(device: int, config: dict[str, Any]) -> PeerTransport:
             )
             if k in config
         }
-    elif isinstance(spec, dict):
-        backend = spec.get("backend", "ipc")
-        extra_cfg = dict(spec)
     else:
-        raise ValueError("Peer 'transport' must be a string or JSON object")
+        extra_cfg = dict(spec)
 
-    if backend in ("ipc", "nvlink_ipc"):
-        return NVLinkTransport(device, fabric=False)
-    if backend in ("fabric", "nvlink_fabric"):
-        return NVLinkTransport(device, fabric=True)
     if backend == "dynamic":
         module_path = extra_cfg.get("module_path") or extra_cfg.get(
             "transport_module_path"
