@@ -11,12 +11,14 @@ from diffusers.models.embeddings import PixArtAlphaTextProjection
 
 from sglang.kernels.ops.diffusion import (
     SANA_VIDEO_LINEAR_ATTENTION,
+    SANA_VIDEO_SM120,
     BitExactFusionGate,
     fused_depthwise_conv3x3_bias_glu,
     fused_interleaved_rope_fp64,
     fused_relu_interleaved_rope_fp64,
     tensors_equal,
     try_sana_video_linear_attention,
+    try_sana_video_sm120_blocks_and_norm_out,
 )
 from sglang.multimodal_gen.configs.models.dits.sana_video import SanaVideoConfig
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
@@ -639,6 +641,7 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             self.inner_dim, math.prod(self.patch_size) * self.out_channels
         )
         self.layer_names = ["transformer_blocks"]
+        SANA_VIDEO_SM120.mark(self)
 
     def post_load_weights(self) -> None:
         if self.rope.freqs_cos.is_meta or self.rope.freqs_sin.is_meta:
@@ -685,27 +688,43 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         encoder_hidden_states = self.caption_norm(encoder_hidden_states)
 
-        for block in self.transformer_blocks:
-            hidden_states = block(
-                hidden_states,
-                encoder_hidden_states,
-                encoder_attention_mask,
-                timestep,
-                post_patch_frames,
-                post_patch_height,
-                post_patch_width,
-                rotary_emb,
-                **(
-                    {"cfg_prefix": first_block_cfg_prefix}
-                    if first_block_cfg_prefix is not None
-                    else {}
-                ),
-            )
-            first_block_cfg_prefix = None
-
-        hidden_states = self.norm_out(
-            hidden_states, embedded_timestep, self.scale_shift_table
+        fused_hidden = try_sana_video_sm120_blocks_and_norm_out(
+            self,
+            hidden_states,
+            encoder_hidden_states,
+            encoder_attention_mask,
+            timestep,
+            embedded_timestep,
+            post_patch_frames,
+            post_patch_height,
+            post_patch_width,
+            rotary_emb,
+            first_block_cfg_prefix,
         )
+        if fused_hidden is not None:
+            hidden_states = fused_hidden
+        else:
+            for block in self.transformer_blocks:
+                hidden_states = block(
+                    hidden_states,
+                    encoder_hidden_states,
+                    encoder_attention_mask,
+                    timestep,
+                    post_patch_frames,
+                    post_patch_height,
+                    post_patch_width,
+                    rotary_emb,
+                    **(
+                        {"cfg_prefix": first_block_cfg_prefix}
+                        if first_block_cfg_prefix is not None
+                        else {}
+                    ),
+                )
+                first_block_cfg_prefix = None
+
+            hidden_states = self.norm_out(
+                hidden_states, embedded_timestep, self.scale_shift_table
+            )
         hidden_states = self.proj_out(hidden_states)
         hidden_states = hidden_states.reshape(
             batch_size,

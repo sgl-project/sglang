@@ -5,14 +5,29 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.embeddings import PixArtAlphaTextProjection, TimestepEmbedding
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion import (
+    SANA_FUSED_DIT,
+    SANA_SM120,
     BitExactFusionGate,
     can_use_fused_layernorm_modulate,
+    can_use_sana_cnhw_bias_silu_dw3x3_glu_cuda,
+    can_use_sana_linear_attention_triton,
+    can_use_sana_sm120_blocks,
     fused_bias_glu,
     fused_bias_silu,
     fused_layernorm_modulate_raw,
     is_plain_layer_norm,
     residual_gate_add,
+    sana_cnhw_bias_silu_dw3x3_glu_cuda,
+    sana_linear_attention_packed_qkv,
+    sana_sm120_add_ln_modulate,
+    sana_sm120_conv1x1_bias_silu,
+    sana_sm120_conv1x1_linear,
+    sana_sm120_linear_attn_d32,
+    sana_sm120_ln_modulate,
+    sana_sm120_nhwc_dwconv3x3_bias_glu,
+    sana_sm120_qkv_gemm,
 )
 from sglang.multimodal_gen.configs.models.dits.sana import SanaConfig
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
@@ -25,6 +40,11 @@ from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+try:
+    from sgl_fa3 import flash_attn_with_kvcache as _sgl_fa3_kvcache
+except ImportError:
+    _sgl_fa3_kvcache = None
 
 _SANA_LN_MOD = BitExactFusionGate("Sana fused LN+modulate", per_signature=True)
 # Direct module-level state keeps BCG warmup launch overhead equal to the
@@ -317,6 +337,84 @@ class GLUMBConv(nn.Module):
             groups=hidden_channels * 2,
         )
         self.conv_point = nn.Conv2d(hidden_channels, out_channels, 1, 1, 0, bias=False)
+        SANA_FUSED_DIT.mark(self)
+
+    def can_use_cnhw_fused(
+        self, hidden_states: torch.Tensor, height: int, width: int
+    ) -> bool:
+        if not SANA_FUSED_DIT.is_enabled(self):
+            return False
+        if not (
+            type(self.conv_inverted) is nn.Conv2d
+            and type(self.conv_depth) is nn.Conv2d
+            and type(self.conv_point) is nn.Conv2d
+        ):
+            return False
+        for mod in (self, self.conv_inverted, self.conv_depth, self.conv_point):
+            if mod._forward_hooks or mod._forward_pre_hooks:
+                return False
+        if not (
+            self.conv_inverted.kernel_size == (1, 1)
+            and self.conv_inverted.stride == (1, 1)
+            and self.conv_inverted.padding == (0, 0)
+            and self.conv_inverted.groups == 1
+            and self.conv_depth.kernel_size == (3, 3)
+            and self.conv_depth.stride == (1, 1)
+            and self.conv_depth.padding == (1, 1)
+            and self.conv_depth.dilation == (1, 1)
+            and self.conv_depth.groups == self.conv_depth.in_channels
+            and self.conv_point.kernel_size == (1, 1)
+            and self.conv_point.stride == (1, 1)
+            and self.conv_point.padding == (0, 0)
+            and self.conv_point.groups == 1
+        ):
+            return False
+        return (
+            hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and hidden_states.ndim == 3
+            and hidden_states.shape[1] == height * width
+            and self.conv_inverted.weight.dtype == torch.bfloat16
+            and self.conv_inverted.weight.is_contiguous()
+            and self.conv_point.weight.dtype == torch.bfloat16
+            and self.conv_point.weight.is_contiguous()
+            and can_use_sana_cnhw_bias_silu_dw3x3_glu_cuda(
+                hidden_states,
+                self.conv_inverted.bias,
+                self.conv_depth.weight,
+                self.conv_depth.bias,
+                height,
+                width,
+            )
+        )
+
+    def forward_tokens(
+        self, hidden_states: torch.Tensor, height: int, width: int
+    ) -> torch.Tensor:
+        batch_size, seq_len, in_channels = hidden_states.shape
+        w_inv = self.conv_inverted.weight.view(
+            self.conv_inverted.out_channels, in_channels
+        )
+        # Zero-copy CNHW projection: [2*C_mid, C_in] @ [C_in, B*S] -> [2*C_mid, B*S] contiguous.
+        h = torch.mm(w_inv, hidden_states.view(batch_size * seq_len, in_channels).T)
+        mid = sana_cnhw_bias_silu_dw3x3_glu_cuda(
+            h,
+            self.conv_inverted.bias,
+            self.conv_depth.weight,
+            self.conv_depth.bias,
+            batch_size,
+            height,
+            width,
+        )
+        w_pt = self.conv_point.weight.view(
+            self.conv_point.out_channels, self.conv_point.in_channels
+        )
+        if self.conv_point.bias is not None:
+            out = torch.addmm(self.conv_point.bias, mid.T, w_pt.T)
+        else:
+            out = torch.mm(mid.T, w_pt.T)
+        return out.view(batch_size, seq_len, self.conv_point.out_channels)
 
     def forward(self, hidden_states):
         hidden_states = sana_conv_bias_silu(self.conv_inverted, hidden_states)
@@ -342,11 +440,20 @@ class SanaLinearAttention(nn.Module):
         self.to_out = nn.ModuleList(
             [nn.Linear(inner_dim, query_dim, bias=True), nn.Identity()]
         )
+        SANA_FUSED_DIT.mark(self)
 
     def forward(self, hidden_states):
         B, S, _ = hidden_states.shape
 
         qkv, _ = self.to_qkv(hidden_states)
+        if SANA_FUSED_DIT.is_enabled(self) and can_use_sana_linear_attention_triton(
+            qkv, self.num_heads, self.head_dim
+        ):
+            hidden_states = sana_linear_attention_packed_qkv(
+                qkv, self.num_heads, self.head_dim
+            )
+            return _mps_safe_linear(self.to_out[0], hidden_states)
+
         query, key, value = qkv.split(
             [self.inner_dim, self.inner_dim, self.inner_dim], dim=-1
         )
@@ -369,6 +476,47 @@ class SanaLinearAttention(nn.Module):
         return hidden_states
 
 
+def _can_use_sana_fa3_cross_attn(query: torch.Tensor, head_dim: int) -> bool:
+    return (
+        _sgl_fa3_kvcache is not None
+        and query.is_cuda
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and head_dim <= 256
+        and head_dim % 8 == 0
+        and current_arch().is_sm(9, 0)
+    )
+
+
+def _compute_contiguous_mask_bounds(
+    mask: torch.Tensor,
+    *,
+    verify_contiguous: bool,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Convert 2D bool ``[B, T]`` mask to ``(cache_seqlens, cache_leftpad)`` for FA3.
+
+    Supports unmasked, right-padded, left-padded, and two-sided padded contiguous
+    token spans purely on GPU (zero CPU sync when ``verify_contiguous=False``).
+    Returns ``None`` if ``verify_contiguous=True`` detects a non-contiguous mask.
+    """
+    if mask.ndim != 2 or not mask.is_cuda:
+        return None
+    seq_len = mask.shape[1]
+    idx = torch.arange(seq_len, device=mask.device, dtype=torch.int32)
+    start_idx = torch.where(mask, idx, seq_len).amin(dim=-1).to(torch.int32)
+    end_idx = (torch.where(mask, idx, -1).amax(dim=-1) + 1).to(torch.int32)
+    has_any = mask.any(dim=-1)
+    zeros = torch.zeros_like(start_idx)
+    start_idx = torch.where(has_any, start_idx, zeros)
+    end_idx = torch.where(has_any, end_idx, zeros)
+    if verify_contiguous:
+        expected = (idx[None, :] >= start_idx[:, None]) & (
+            idx[None, :] < end_idx[:, None]
+        )
+        if not bool((expected == mask).all().item()):
+            return None
+    return end_idx, start_idx
+
+
 class SanaCrossAttention(nn.Module):
     def __init__(self, query_dim, cross_attention_dim, num_heads, head_dim, bias=False):
         super().__init__()
@@ -385,9 +533,14 @@ class SanaCrossAttention(nn.Module):
         self.to_out = nn.ModuleList(
             [nn.Linear(inner_dim, query_dim, bias=True), nn.Identity()]
         )
+        SANA_FUSED_DIT.mark(self)
 
     def forward(
-        self, hidden_states, encoder_hidden_states, encoder_attention_mask=None
+        self,
+        hidden_states,
+        encoder_hidden_states,
+        encoder_attention_mask=None,
+        fa3_kv_bounds=None,
     ):
         B, S, _ = hidden_states.shape
         T = encoder_hidden_states.shape[1]
@@ -395,6 +548,28 @@ class SanaCrossAttention(nn.Module):
         query = _mps_safe_linear(self.to_q, hidden_states)
         kv, _ = self.to_kv(encoder_hidden_states)
         key, value = kv.split([self.inner_dim, self.inner_dim], dim=-1)
+
+        if (
+            SANA_FUSED_DIT.is_enabled(self)
+            and _can_use_sana_fa3_cross_attn(query, self.head_dim)
+            and (fa3_kv_bounds is not None or encoder_attention_mask is None)
+        ):
+            q = query.view(B, S, self.num_heads, self.head_dim)
+            k = key.view(B, T, self.num_heads, self.head_dim)
+            v = value.view(B, T, self.num_heads, self.head_dim)
+            if fa3_kv_bounds is not None:
+                cache_seqlens, cache_leftpad = fa3_kv_bounds
+            else:
+                cache_seqlens, cache_leftpad = None, None
+            hidden_states = _sgl_fa3_kvcache(
+                q=q,
+                k_cache=k,
+                v_cache=v,
+                cache_seqlens=cache_seqlens,
+                cache_leftpad=cache_leftpad,
+                causal=False,
+            ).reshape(B, S, -1)
+            return _mps_safe_linear(self.to_out[0], hidden_states)
 
         query = query.view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
         key = key.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
@@ -457,6 +632,7 @@ class SanaTransformerBlock(nn.Module):
         height,
         width,
         encoder_attention_mask=None,
+        fa3_kv_bounds=None,
     ):
         batch_size = hidden_states.shape[0]
 
@@ -470,14 +646,20 @@ class SanaTransformerBlock(nn.Module):
         hidden_states = sana_residual_gate_add(hidden_states, attn_output, gate_msa)
 
         attn_output = self.attn2(
-            hidden_states, encoder_hidden_states, encoder_attention_mask
+            hidden_states,
+            encoder_hidden_states,
+            encoder_attention_mask,
+            fa3_kv_bounds=fa3_kv_bounds,
         )
         hidden_states = hidden_states + attn_output
 
         norm_hidden = sana_ln_modulate(self.norm2, hidden_states, scale_mlp, shift_mlp)
-        norm_hidden = norm_hidden.unflatten(1, (height, width)).permute(0, 3, 1, 2)
-        ff_output = self.ff(norm_hidden)
-        ff_output = ff_output.flatten(2, 3).permute(0, 2, 1)
+        if self.ff.can_use_cnhw_fused(norm_hidden, height, width):
+            ff_output = self.ff.forward_tokens(norm_hidden, height, width)
+        else:
+            norm_hidden = norm_hidden.unflatten(1, (height, width)).permute(0, 3, 1, 2)
+            ff_output = self.ff(norm_hidden)
+            ff_output = ff_output.flatten(2, 3).permute(0, 2, 1)
         hidden_states = sana_residual_gate_add(hidden_states, ff_output, gate_mlp)
 
         return hidden_states
@@ -553,6 +735,73 @@ class SanaTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
 
         self.layer_names = ["transformer_blocks"]
+        SANA_SM120.mark(self)
+
+    def _run_blocks_sm120(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        timestep_emb: torch.Tensor,
+        embedded_timestep: torch.Tensor,
+        height: int,
+        width: int,
+        encoder_attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        blocks = self.transformer_blocks
+        batch_size = hidden_states.shape[0]
+        temb_6 = timestep_emb.reshape(batch_size, 6, -1)
+        mods = [
+            (block.scale_shift_table[None] + temb_6).chunk(6, dim=1) for block in blocks
+        ]
+        final_shift, final_scale = (
+            self.scale_shift_table[None] + embedded_timestep[:, None]
+        ).chunk(2, dim=1)
+
+        shift_msa_0, scale_msa_0, _, _, _, _ = mods[0]
+        norm_hidden = sana_sm120_ln_modulate(
+            hidden_states, blocks[0].norm1, scale_msa_0, shift_msa_0
+        )
+        num_blocks = len(blocks)
+        for idx, block in enumerate(blocks):
+            _, _, gate_msa, shift_mlp, scale_mlp, gate_mlp = mods[idx]
+            qkv = sana_sm120_qkv_gemm(block.attn1.to_qkv, norm_hidden)
+            attn1_mid = sana_sm120_linear_attn_d32(qkv)
+            attn1_out = block.attn1.to_out[0](attn1_mid)
+            hidden_states = sana_residual_gate_add(hidden_states, attn1_out, gate_msa)
+
+            attn2_out = block.attn2(
+                hidden_states, encoder_hidden_states, encoder_attention_mask
+            )
+            hidden_states, norm_mlp = sana_sm120_add_ln_modulate(
+                hidden_states, attn2_out, None, block.norm2, scale_mlp, shift_mlp
+            )
+
+            ff_mid = sana_sm120_conv1x1_bias_silu(block.ff.conv_inverted, norm_mlp)
+            ff_mid = sana_sm120_nhwc_dwconv3x3_bias_glu(
+                block.ff.conv_depth, ff_mid, height, width
+            )
+            ff_out = sana_sm120_conv1x1_linear(block.ff.conv_point, ff_mid)
+
+            if idx + 1 < num_blocks:
+                next_shift_msa, next_scale_msa, _, _, _, _ = mods[idx + 1]
+                hidden_states, norm_hidden = sana_sm120_add_ln_modulate(
+                    hidden_states,
+                    ff_out,
+                    gate_mlp,
+                    blocks[idx + 1].norm1,
+                    next_scale_msa,
+                    next_shift_msa,
+                )
+            else:
+                _, hidden_states = sana_sm120_add_ln_modulate(
+                    hidden_states,
+                    ff_out,
+                    gate_mlp,
+                    self.norm_out.norm,
+                    final_scale,
+                    final_shift,
+                )
+        return hidden_states
 
     def forward(
         self,
@@ -563,7 +812,6 @@ class SanaTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         encoder_attention_mask: torch.Tensor = None,
         **kwargs,
     ) -> torch.Tensor:
-
         # Input validation - fail fast
         if encoder_hidden_states is None:
             raise ValueError("SANA forward pass requires encoder_hidden_states")
@@ -615,18 +863,52 @@ class SanaTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             # every block's cross-attention reads the mask as bool: cast it once
             encoder_attention_mask = encoder_attention_mask.bool()
 
-        for block in self.transformer_blocks:
-            hidden_states = block(
+        if SANA_SM120.is_enabled(self) and can_use_sana_sm120_blocks(
+            self.transformer_blocks, self.norm_out, hidden_states
+        ):
+            hidden_states = self._run_blocks_sm120(
                 hidden_states,
                 encoder_hidden_states,
                 timestep_emb,
+                embedded_timestep,
                 post_patch_height,
                 post_patch_width,
                 encoder_attention_mask=encoder_attention_mask,
             )
-        hidden_states = self.norm_out(
-            hidden_states, embedded_timestep, self.scale_shift_table
-        )
+        else:
+            fa3_kv_bounds = None
+            if (
+                encoder_attention_mask is not None
+                and self.transformer_blocks
+                and SANA_FUSED_DIT.is_enabled(self.transformer_blocks[0].attn2)
+                and _can_use_sana_fa3_cross_attn(
+                    hidden_states, self.transformer_blocks[0].attn2.head_dim
+                )
+            ):
+                capturing = torch.cuda.is_current_stream_capturing()
+                if not capturing:
+                    fa3_kv_bounds = _compute_contiguous_mask_bounds(
+                        encoder_attention_mask, verify_contiguous=True
+                    )
+                    self._fa3_cross_attn_mask_verified = fa3_kv_bounds is not None
+                elif getattr(self, "_fa3_cross_attn_mask_verified", False):
+                    fa3_kv_bounds = _compute_contiguous_mask_bounds(
+                        encoder_attention_mask, verify_contiguous=False
+                    )
+
+            for block in self.transformer_blocks:
+                hidden_states = block(
+                    hidden_states,
+                    encoder_hidden_states,
+                    timestep_emb,
+                    post_patch_height,
+                    post_patch_width,
+                    encoder_attention_mask=encoder_attention_mask,
+                    fa3_kv_bounds=fa3_kv_bounds,
+                )
+            hidden_states = self.norm_out(
+                hidden_states, embedded_timestep, self.scale_shift_table
+            )
         hidden_states = _mps_safe_linear(self.proj_out, hidden_states)
         hidden_states = hidden_states.reshape(
             batch_size, post_patch_height, post_patch_width, p, p, self.out_channels
