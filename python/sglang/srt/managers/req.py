@@ -467,6 +467,7 @@ class Req(ReqDllmMixin):
         # Input and output info
         self.rid = rid
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
+        # Never edit in place, assign a new array: ranking_match_resume relies on it.
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (
             origin_input_ids_unpadded
