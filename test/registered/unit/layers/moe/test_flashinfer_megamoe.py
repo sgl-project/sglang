@@ -296,6 +296,58 @@ def test_persistent_finalize_env_off_requests_nothing(monkeypatch):
     assert layer._flashinfer_megamoe_num_valid_tokens is None
 
 
+def test_autotune_stages_capacity_as_live_count_and_restores_it(monkeypatch):
+    """The persistent finalize rejects a live count above the rows staged for
+    tuning, so each profile runs with `capacity`; the real forward needs the
+    count its caller wrote."""
+    module, forward, tensors, _, _ = _profile_fixture(monkeypatch, num_tokens=1)
+    live = torch.tensor([3], dtype=torch.int32)
+    forward._num_valid_tokens = live
+    seen = []
+
+    class Temporary:
+        def __init__(self, **kwargs):
+            pass
+
+        def warmup(self, inputs):
+            seen.append(("tune", int(live.item())))
+
+        def get_tuned_knobs(self):
+            return {"native_tactic": 1}
+
+        def destroy(self):
+            pass
+
+    class Mega:
+        supports_output_view = False
+
+        def create_workspace(self, capacity, knobs=None):
+            return capacity
+
+        def warmup(self, inputs, workspace=None):
+            seen.append(("warmup", int(live.item())))
+
+        def forward(self, inputs, workspace=None):
+            seen.append(("forward", int(live.item())))
+            return inputs.hidden_states
+
+    fake_moe = types.ModuleType("flashinfer.moe_ep")
+    fake_moe.MoEEpMegaLayer = Temporary
+    monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe)
+
+    with module.megamoe_autotune_context(
+        decode_num_tokens=2, prefill_num_tokens=4, managed=False
+    ):
+        forward(Mega(), tensors)
+
+    assert seen == [
+        (kind, capacity)
+        for capacity in (1, 2, 4)
+        for kind in ("tune", "warmup")
+    ] + [("forward", 3)]
+
+
 def test_adapter_keeps_router_ids_int32(monkeypatch):
     module = _load_megamoe_module(monkeypatch)
 
@@ -813,11 +865,8 @@ def test_rubin_mx_uses_sm107_kernel_and_preserves_encoded_weights(
 ):
     adapter = _load_megamoe_module(monkeypatch)
     monkeypatch.setattr(adapter, "get_device_sm", lambda: 107)
-    # This test is about the SM107 config; the fake configs below do not take
-    # the persistent-finalize kwargs.
-    adapter.envs.SGLANG_FLASHINFER_MEGAMOE_TOPK_REDUCE_PERSISTENT = (
-        types.SimpleNamespace(get=lambda: False)
-    )
+    # With the persistent finalize on (the default), the SM107 configs still get
+    # no finalize kwargs: they have no such fields, and the fakes below reject them.
     packed_fp4 = weight_format == "mxfp4"
     scale_byte = torch.full((1, 128, 4), 124, dtype=torch.uint8)
     scale = (

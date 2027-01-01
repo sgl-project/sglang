@@ -162,7 +162,13 @@ class MegaMoeTunedForward:
     """
 
     def __init__(
-        self, bootstrap, fleet_params, backend, *, decode_max_tokens_per_rank=0
+        self,
+        bootstrap,
+        fleet_params,
+        backend,
+        *,
+        num_valid_tokens=None,
+        decode_max_tokens_per_rank=0,
     ):
         if backend.megakernel.knobs is not None:
             raise ValueError("MegaMoE startup tuning requires knobs=None")
@@ -171,6 +177,9 @@ class MegaMoeTunedForward:
         self.bootstrap = bootstrap
         self.fleet_params = fleet_params
         self.backend = backend
+        # The live-row count a persistent finalize reads; None when the config
+        # has none. Tuning stages `capacity` rows, so it must hold `capacity`.
+        self._num_valid_tokens = num_valid_tokens
         self.workspaces: dict[int, Any] = {}
         self._fallback_used = False
         self._profile_capacities: tuple[int, ...] = ()
@@ -286,6 +295,9 @@ class MegaMoeTunedForward:
         profile_inputs = _profile_inputs(
             tensors, capacity, self.fleet_params.num_experts
         )
+        if self._num_valid_tokens is not None:
+            # The persistent finalize rejects a live count above the staged rows.
+            self._num_valid_tokens.fill_(capacity)
         # Rank zero decides whether every EP rank reuses or tunes this profile.
         # The context records also deduplicate layers with the same geometry.
         knobs = self._broadcast(
@@ -340,8 +352,16 @@ class MegaMoeTunedForward:
             # Keep small-N profiles bounded by decode, plus one prefill profile.
             capacities = set(_capacities(context.decode_num_tokens))
             capacities.add(context.prefill_num_tokens)
+            live_rows = (
+                None
+                if self._num_valid_tokens is None
+                else self._num_valid_tokens.clone()
+            )
             for capacity in sorted(capacities):
                 self._prepare_profile(mega, tensors, capacity)
+            if live_rows is not None:
+                # Profiling overwrote the count; the real forward needs its own.
+                self._num_valid_tokens.copy_(live_rows)
             self._profile_capacities = tuple(sorted(self.workspaces))
 
         count = self._common_tokens(tensors)

@@ -416,6 +416,7 @@ def _ensure_flashinfer_megamoe_layer(
             bootstrap,
             fleet_params,
             backend,
+            num_valid_tokens=layer._flashinfer_megamoe_num_valid_tokens,
             decode_max_tokens_per_rank=(
                 _resolve_decode_max_tokens_per_rank(max_tokens_per_rank)
                 if with_decode_workspace
@@ -533,13 +534,13 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
         config_kwargs = dict(
             intermediate_size=layer.intermediate_size_per_partition,
             top_k=layer.top_k,
-            **_persistent_finalize_kwargs(layer=layer),
             combine_dtype=resolve_flashinfer_megamoe_combine_dtype(),
             input_norm_const=input_norm_const,
             **activation_kwargs,
         )
         in_kernel_reduce = envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
         if get_device_sm() == 107:
+            # The SM107 configs have no finalize_mode / num_valid_tokens_tensor.
             from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
 
             megakernel_config = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
@@ -551,6 +552,7 @@ def ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
             megakernel_config = Nvfp4CutedslMegaMoeConfig(
                 apply_routing_weights_before_fc2=True,
                 enable_in_kernel_fc2_reduce=in_kernel_reduce,
+                **_persistent_finalize_kwargs(layer=layer),
                 **config_kwargs,
             )
 
@@ -575,10 +577,10 @@ def ensure_mxfp8_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
         top_k=layer.top_k,
         kind="mxfp8_e4m3",
         gate_up_clamp=layer.moe_runner_config.swiglu_limit,
-        **_persistent_finalize_kwargs(layer=layer),
     )
     in_kernel_reduce = envs.SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE.get()
     if get_device_sm() == 107:
+        # The SM107 configs have no finalize_mode / num_valid_tokens_tensor.
         from flashinfer.moe_ep import Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig
 
         megakernel_config = Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
@@ -588,7 +590,9 @@ def ensure_mxfp8_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
         from flashinfer.moe_ep import Mxfp8CutedslMegaMoeConfig
 
         megakernel_config = Mxfp8CutedslMegaMoeConfig(
-            enable_in_kernel_fc2_reduce=in_kernel_reduce, **config_kwargs
+            enable_in_kernel_fc2_reduce=in_kernel_reduce,
+            **_persistent_finalize_kwargs(layer=layer),
+            **config_kwargs,
         )
     return _ensure_flashinfer_megamoe_layer(
         layer,
