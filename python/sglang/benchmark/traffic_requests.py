@@ -352,8 +352,8 @@ async def async_request_trt_llm(
         return output
 
 
-def _extract_cache_from_sglext(data, output):
-    """Extract cache hit details from sglext in OAI-compatible responses."""
+def _record_openai_cache(data, output):
+    """Prefer the cache tier breakdown over usage, even across stream chunks."""
     sglext = data.get("sglext") or {}
     details = sglext.get("cached_tokens_details")
     if details:
@@ -363,6 +363,11 @@ def _extract_cache_from_sglext(data, output):
             + (details.get("storage") or 0)
         )
         output.cached_tokens_details = details
+    elif output.cached_tokens_details is None and data.get("usage"):
+        prompt_details = data["usage"].get("prompt_tokens_details") or {}
+        cached_tokens = prompt_details.get("cached_tokens")
+        if cached_tokens is not None:
+            output.cached_tokens = cached_tokens
 
 
 def _record_server_prompt_len(data, output):
@@ -545,7 +550,7 @@ async def async_request_openai_completions(
                         _record_server_prompt_len(data, output)
 
                         if args.cache_report:
-                            _extract_cache_from_sglext(data, output)
+                            _record_openai_cache(data, output)
 
                         if data.get("error"):
                             raise RuntimeError(
@@ -770,7 +775,7 @@ async def async_request_openai_chat_completions(
                             _meta_info.get("spec_cap_lens_histogram", []) or []
                         )
                         if args.cache_report:
-                            _extract_cache_from_sglext(response_json, output)
+                            _record_openai_cache(response_json, output)
                     else:
                         # Streaming response
                         received_frame = False
@@ -806,7 +811,7 @@ async def async_request_openai_chat_completions(
                             _record_server_prompt_len(data, output)
 
                             if args.cache_report:
-                                _extract_cache_from_sglext(data, output)
+                                _record_openai_cache(data, output)
 
                             if not choices:
                                 continue
