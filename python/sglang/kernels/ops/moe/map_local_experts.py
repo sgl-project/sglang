@@ -27,9 +27,7 @@ def map_topk_ids_to_local_experts(
     topk_ids: torch.Tensor,
     local_expert_mapping: torch.Tensor,
 ) -> torch.Tensor:
-    """Map global expert ids to local ids via ``local_expert_mapping`` on CUDA."""
-    assert topk_ids.is_cuda and topk_ids.is_contiguous()
-    assert local_expert_mapping.is_cuda and local_expert_mapping.is_contiguous()
+    """Map contiguous CUDA topk_ids via a contiguous CUDA local_expert_mapping."""
     numel = topk_ids.numel()
     out = torch.empty_like(topk_ids, dtype=local_expert_mapping.dtype)
     if numel > 0:
