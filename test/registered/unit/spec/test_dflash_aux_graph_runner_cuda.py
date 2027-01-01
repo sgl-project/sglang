@@ -117,8 +117,12 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
                 if with_swa:
                     batch["swa_cache_loc"] = _SLOTS - batch["cache_loc"]
                 self.assertTrue(runner.can_run_graph(bs, batch["target_hidden"]))
-                runner.load_batch(**batch).replay()
                 rows = bs * _BLOCK
+                graph = runner.load_batch(**batch)
+                if with_swa and bs == 3:
+                    # Make a write through stale window IDs in the fourth request visible.
+                    runner.hidden[rows : 4 * _BLOCK].fill_(123)
+                graph.replay()
                 eager_state.append(
                     batch["target_hidden"],
                     batch["cache_loc"],

@@ -185,7 +185,6 @@ class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
             rows = bs * _BLOCK
             self.assertTrue(torch.equal(runner.cache_loc[:rows], batch["cache_loc"]))
             self.assertTrue(torch.equal(runner.swa_cache_loc[:rows], window))
-        self.assertFalse(runner.swa_cache_loc[rows:].any())
         self.assertEqual(int(runner.commit_lens[3]), 0)
 
     def test_mla_draft_uses_kv_routes(self):

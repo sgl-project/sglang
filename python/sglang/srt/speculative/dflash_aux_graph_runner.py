@@ -159,8 +159,6 @@ class DFlashAuxGraphRunner:
             self.cache_loc[rows:padded_rows].zero_()
             if self.corrector_locs is not None:
                 self.corrector_locs[rows:padded_rows].zero_()
-            if self.swa_cache_loc is not None:
-                self.swa_cache_loc[rows:padded_rows].zero_()
         return self.graphs[bucket]
 
     def cleanup(self) -> None:
