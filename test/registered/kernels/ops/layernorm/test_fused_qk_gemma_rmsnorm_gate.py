@@ -4,7 +4,10 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.layers.qk_norm import fused_qk_gemma_rmsnorm_with_gate
+from sglang.srt.layers.qk_norm import (
+    fused_qk_gemma_rmsnorm,
+    fused_qk_gemma_rmsnorm_with_gate,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -83,6 +86,37 @@ def test_fused_qk_gemma_rmsnorm_with_gate(
     torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(gate_out, gate_ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("seq_len", [0, 1, 7, 128])
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fused_qk_gemma_rmsnorm(seq_len: int, head_dim: int, dtype: torch.dtype):
+    num_heads, num_kv_heads = 16, 4
+    eps = 1e-6
+    q = torch.randn(seq_len, num_heads, head_dim, device=DEVICE, dtype=dtype)
+    k = torch.randn(seq_len, num_kv_heads, head_dim, device=DEVICE, dtype=dtype)
+    q_weight = torch.randn(head_dim, device=DEVICE, dtype=dtype)
+    k_weight = torch.randn(head_dim, device=DEVICE, dtype=dtype)
+
+    q_out, k_out = fused_qk_gemma_rmsnorm(q, k, q_weight, k_weight, eps, head_dim)
+    assert q_out.shape == (seq_len * num_heads, head_dim)
+    assert k_out.shape == (seq_len * num_kv_heads, head_dim)
+    if seq_len > 0:
+        q_f = q.reshape(-1, head_dim).float()
+        k_f = k.reshape(-1, head_dim).float()
+        q_ref = (
+            q_f
+            * (q_f.pow(2).mean(dim=-1, keepdim=True) + eps).rsqrt()
+            * (q_weight.float() + 1.0)
+        ).to(dtype)
+        k_ref = (
+            k_f
+            * (k_f.pow(2).mean(dim=-1, keepdim=True) + eps).rsqrt()
+            * (k_weight.float() + 1.0)
+        ).to(dtype)
+        torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
 
 
 if __name__ == "__main__":
