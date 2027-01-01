@@ -13,7 +13,6 @@ import numpy as np
 import soundfile
 from datasets import load_dataset
 from evaluate import load
-from jiwer import cer
 from openai import AsyncOpenAI, OpenAI
 from transformers import AutoTokenizer
 
@@ -214,8 +213,7 @@ async def bound_asr(
                 out = text.lower().strip()
                 ref = reference.lower().strip()
 
-            samples, sample_rate = audio
-            return latency, num_output_tokens, out, ref, len(samples) / sample_rate
+            return latency, num_output_tokens, out, ref
         except Exception as e:
             print(f"Error during ASR: {e}")
             return None
@@ -258,9 +256,11 @@ async def process_dataset(
     )
 
     tasks = []
+    audio_sizes = []
     print(f"Processing {len(data)} samples...")
     for sample in data:
         audio, sr = sample["audio"]["array"], sample["audio"]["sampling_rate"]
+        audio_sizes.append((len(audio), sr))
         tasks.append(
             bound_asr(
                 sem,
@@ -281,7 +281,13 @@ async def process_dataset(
     start = time.perf_counter()
     results = await asyncio.gather(*tasks)
     elapsed = time.perf_counter() - start
-    return [r for r in results if r is not None], elapsed
+    # gather preserves input order even when concurrent requests finish out of order.
+    successful = [
+        (*result, frames / rate)
+        for result, (frames, rate) in zip(results, audio_sizes)
+        if result is not None
+    ]
+    return successful, elapsed
 
 
 def run_evaluation(args):
@@ -337,6 +343,8 @@ def run_evaluation(args):
     rtfx = audio_duration_s / total_test_time
 
     if args.error_rate == "cer":
+        from jiwer import cer
+
         score = 100 * cer(references, predictions)
     else:
         score = 100 * load("wer").compute(
