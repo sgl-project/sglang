@@ -23,6 +23,7 @@ import torch
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
     get_local_dp_buffer,
+    get_local_dp_buffer_len,
 )
 from sglang.srt.layers.layer_boundary.layout import (
     batches_are_unpadded,
@@ -146,14 +147,21 @@ def get_attn_tp_context():
 def attn_tp_gather(tensor: torch.Tensor, *, owned: bool = False) -> torch.Tensor:
     """Gather this rank's attention-TP slice of the rows into all of them: in
     the local DP buffer, or in a buffer of its own for an output that
-    outlives the next use of that buffer (``owned``)."""
+    outlives the next use of that buffer (``owned``) or for a batch the local
+    DP buffer was not sized for."""
     parallel = get_parallel()
-    if owned or batches_are_unpadded():
-        # MLP sync, which sizes the local DP buffer for a batch, does not run
-        # for an unpadded one.
-        gathered = tensor.new_empty(
-            (tensor.shape[0] * parallel.attn_tp_size, tensor.shape[-1])
-        )
+    gathered_rows = tensor.shape[0] * parallel.attn_tp_size
+    if (
+        owned
+        or batches_are_unpadded()
+        # MLP sync sizes the local DP buffer for a batch, and does not run for
+        # an unpadded one. A batch that does not go through it either -- a
+        # standalone forward such as pipeline chunk profiling or warmup --
+        # leaves the buffer stale (zero rows on the first forward), so its
+        # size has to be checked rather than assumed.
+        or get_local_dp_buffer_len() != gathered_rows
+    ):
+        gathered = tensor.new_empty((gathered_rows, tensor.shape[-1]))
     else:
         gathered = get_local_dp_buffer(
             parallel.attn_tp_group, hidden_size=tensor.shape[-1]
