@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from typing import Any, Sequence
 
 import torch
 
@@ -27,6 +28,10 @@ class LinearAttnKernelBase(ABC):
     # g/beta as None and skip the separate gating launch.
     defers_prefill_gates: bool = False
 
+    # True when breakable prefill graphs should capture extend() without being asked: it is
+    # not slower there than at an eager break, at any size.
+    prefers_prefill_graph: bool = False
+
     # True when extend() honors the fp32 track snapshot (track_state /
     # track_chunk_idx), natively or by routing tracked batches to a kernel
     # that does. KDAAttnBackend asserts this before allocating the snapshot
@@ -38,6 +43,13 @@ class LinearAttnKernelBase(ABC):
     # True when extend() reads and writes each slot's recurrent state at the
     # pool's own slot pitch, so an envelope-strided pool needs no packed copy.
     extend_honors_slot_pitch: bool = False
+
+    def build_prefill_metadata(
+        self, seq_lens_cpu: Sequence[int], *, cu_seqlens: torch.Tensor
+    ) -> Any:
+        """What extend() takes as ``prefill_metadata`` in every layer of one eager
+        forward, built from the host's sequence lengths; None if it takes nothing."""
+        return None
 
     @abstractmethod
     def decode(
