@@ -2644,6 +2644,69 @@ class TestKernelMetadataBuilders(CustomTestCase):
             positions=[1, 2], out_cache_loc=[201, 202], seq_lens=[5, 6], batch_size=2
         )
 
+    def test_scoring_depends_on_longest_compressed_prefix(self):
+        backend, fm = self._backend()
+        batch = self._batch()
+        batch.forward_mode = ForwardMode.DECODE
+        backend._dsv41_skip_limits = backend._dsv41_identity_limits()
+        for length, c1, c2 in (
+            (512, True, True),
+            (513, False, True),
+            (1025, False, True),
+            (1026, False, False),
+        ):
+            with self.subTest(length=length):
+                batch.seq_lens_cpu = batch.seq_lens = torch.tensor([2, length])
+                batch.positions = batch.seq_lens - 1
+                backend._compute_kernel_metadata(batch)
+                self.assertEqual((fm.c1_skip_scoring, fm.c2_skip_scoring), (c1, c2))
+
+    def test_candidate_coverage_limits_only_the_publisher_ratio(self):
+        backend = _low_ratio_backend(ratios=(1, 1, 2))
+        backend._dsv41_candidate_source_layer = 1
+        backend._dsv41_candidate_topk_blocks = 2
+        backend._dsv41_candidate_block_size = 8
+        backend._dsv41_index_source_layers = (1, 2)
+        self.assertEqual(backend._dsv41_identity_limits(), {1: 16, 2: 512})
+
+        # A C1 publisher cannot omit blocks needed by a C2 consumer.
+        backend._dsv41_index_source_layers = (1, 2, 3)
+        self.assertEqual(backend._dsv41_identity_limits(), {})
+
+    def test_short_prefill_requires_index_k_and_exposes_only_completed_pairs(self):
+        backend, fm = self._backend(bs=2, tokens_per_req=2)
+        backend._dsv4_index_topk = 3
+        backend._dsv41_skip_limits = backend._dsv41_identity_limits()
+        batch = _batch(
+            positions=[0, 1, 4, 5],
+            out_cache_loc=[128, 129, 260, 261],
+            seq_lens=[2, 6],
+            batch_size=2,
+        )
+        batch.forward_mode = ForwardMode.EXTEND
+        batch.seq_lens_cpu = batch.seq_lens
+        backend._compute_kernel_metadata(batch)
+        layer = SimpleNamespace(
+            layer_id=2, compress_ratio=2, indexer=SimpleNamespace(owns_k=True)
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "index K needs the compressor latent"
+        ):
+            backend._low_ratio_index_topk(
+                layer, None, None, None, batch.positions, batch
+            )
+
+        backend._low_ratio_index_topk(
+            layer, None, None, None, batch.positions, batch, store_index_k=False
+        )
+        torch.testing.assert_close(
+            fm.c2_topk_indices,
+            torch.tensor(
+                [[-1, -1, -1], [0, -1, -1], [0, 1, -1], [0, 1, 2]],
+                dtype=torch.int32,
+            ),
+        )
+
     def test_mqsmla_metadata_is_one_table_per_ratio_from_the_config(self):
         backend, fm = self._backend()
         recorder, calls = _metadata_recorder((48,))
