@@ -51,6 +51,7 @@ class ContextWorkloadGenerator(WorkloadGenerator):
         self.ready_queue = ReadyQueue(init_requests=init_requests)
 
         self.response_queue = queue.Queue()
+        self.total_requests = num_requests
         self.pbar = tqdm(total=num_requests)
         self.performance_metrics = {
             "ttft": [],
@@ -65,25 +66,17 @@ class ContextWorkloadGenerator(WorkloadGenerator):
         self.logfile = args.log_file
         self.enable_round_barrier = False
 
-    def response_handler(self):
-        while True:
-            try:
-                client_id, response = self.response_queue.get(
-                    timeout=10
-                )  # Block until response is available
-                if not response.success:
-                    raise ValueError(f"Request failed with error: {response.error}")
-                self.performance_metrics["ttft"].append(response.ttft)
-                self.performance_metrics["itl"].extend(response.itl)
-                self.performance_metrics["latency"].append(response.latency)
-                self.performance_metrics["prompt_len"].append(response.prompt_len)
-                self.performance_metrics["cached_tokens"].append(response.cached_tokens)
-                self.performance_metrics["generated_len"].append(response.generated_len)
-                self.completed_requests += 1
+    def _request_label(self, client_id):
+        return f"client {client_id}"
 
-            except queue.Empty:
-                if self.pbar.n == self.pbar.total:
-                    break
+    def response_handler(self):
+        for _, response in self._responses():
+            self.performance_metrics["ttft"].append(response.ttft)
+            self.performance_metrics["itl"].extend(response.itl)
+            self.performance_metrics["latency"].append(response.latency)
+            self.performance_metrics["prompt_len"].append(response.prompt_len)
+            self.performance_metrics["cached_tokens"].append(response.cached_tokens)
+            self.performance_metrics["generated_len"].append(response.generated_len)
 
 
 if __name__ == "__main__":
