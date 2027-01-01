@@ -149,10 +149,16 @@ class DPBudget:
         else:
             return None
 
-        # Increment the load of that worker by one as a heuristic
-        self.total_requests[target_rank] += 1
-        self.total_tokens[target_rank] += estimated_tokens
+        self.record_dispatch(target_rank, estimated_tokens)
         return target_rank
+
+    def record_dispatch(self, rank: int, estimated_tokens: int = 0) -> None:
+        """Include the dispatch in subsequent picks until the next snapshot."""
+        # A pinned request can target an elastic slot outside the launch budget.
+        if rank >= self.num_dp_ranks:
+            return
+        self.total_requests[rank] += 1
+        self.total_tokens[rank] += estimated_tokens
 
 
 class DataParallelController:
@@ -976,17 +982,19 @@ class DataParallelController:
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
+            self.dp_budget.record_dispatch(req.routed_dp_rank)
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
     def total_tokens_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
-            return
         # input_embeds requests carry input_ids=None.
         estimated_tokens = (
             len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
         )
+        if self.maybe_external_dp_rank_routing(req):
+            self.dp_budget.record_dispatch(req.routed_dp_rank, estimated_tokens)
+            return
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
