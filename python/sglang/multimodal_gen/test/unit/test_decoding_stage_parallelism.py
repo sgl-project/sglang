@@ -161,10 +161,22 @@ class TestDecodingStageParallelism(unittest.TestCase):
                 StageParallelismType.REPLICATED,
             )
 
+    @staticmethod
+    def _configure_ltx2_refinement_stage(stage, *, use_parallel_decode: bool) -> None:
+        stage.transformer = None
+        stage.pipeline = None
+        stage._fsdp_shard_width_cache = None
+        stage.server_args = SimpleNamespace(
+            enable_cfg_parallel=True,
+            sp_degree=1,
+            hsdp_shard_dim=1,
+            should_use_fsdp_for_component=lambda _: False,
+        )
+        stage.vae = SimpleNamespace(use_parallel_decode=use_parallel_decode)
+
     def test_ltx2_refinement_broadcasts_when_decode_uses_all_ranks(self):
         stage = object.__new__(LTX2RefinementStage)
-        stage.server_args = SimpleNamespace(enable_cfg_parallel=True)
-        stage.vae = SimpleNamespace(use_parallel_decode=True)
+        self._configure_ltx2_refinement_stage(stage, use_parallel_decode=True)
 
         with (
             patch(
@@ -183,8 +195,7 @@ class TestDecodingStageParallelism(unittest.TestCase):
 
     def test_ltx2_refinement_stays_main_rank_only_without_parallel_decode(self):
         stage = object.__new__(LTX2RefinementStage)
-        stage.server_args = SimpleNamespace(enable_cfg_parallel=True)
-        stage.vae = SimpleNamespace(use_parallel_decode=False)
+        self._configure_ltx2_refinement_stage(stage, use_parallel_decode=False)
 
         with (
             patch(
@@ -224,6 +235,18 @@ class TestToUnitRange(unittest.TestCase):
 
         self.assertIsNot(result, image)
         torch.testing.assert_close(image, torch.tensor([-1.0, 0.0, 1.0]))
+
+    def test_in_place_accepts_inference_output_outside_inference_mode(self):
+        with torch.inference_mode():
+            image = torch.tensor([-1.5, -1.0, 0.0, 1.0, 1.5])
+        self.assertTrue(image.is_inference())
+        expected = (image / 2 + 0.5).clamp(0, 1)
+
+        with torch.inference_mode(False), torch.no_grad():
+            result = _to_unit_range(image, in_place=True)
+
+        self.assertIs(result, image)
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

@@ -31,11 +31,12 @@ def _load_module_by_path(name: str, path: Path):
 
 
 try:
-    from sglang.benchmark.one_batch_server import (
-        DEFAULT_TIMEOUT,
+    from sglang.benchmark.endpoint import DEFAULT_TIMEOUT
+    from sglang.benchmark.server_batch import (
         should_skip_due_to_max_running_requests,
         should_skip_due_to_token_capacity,
     )
+    from sglang.benchmark.traffic_requests import get_server_info
     from sglang.benchmark.utils import get_tokenizer
     from sglang.srt.speculative.dspark_components.dspark_sps import (
         SpsAdditiveCostTable,
@@ -57,6 +58,7 @@ except ImportError as exc:
     load_sps_table_from_path = _table_module.load_sps_table_from_path
     profile_sps_table = _table_module.profile_sps_table
     DEFAULT_TIMEOUT = 60
+    get_server_info = None
     get_tokenizer = None
     should_skip_due_to_max_running_requests = None
     should_skip_due_to_token_capacity = None
@@ -115,6 +117,7 @@ INFO_RECORD_ENABLE_HINT = (
 
 class ServerContext(msgspec.Struct, frozen=True):
     base_url: str
+    load_url: str
     tokenizer_path: str
     tp_size: int
     dp_size: int
@@ -176,6 +179,7 @@ def run_profile(
     local_tokenizer_path: Optional[str],
     fracs: Optional[list[float]],
     admin_api_key: Optional[str] = None,
+    load_url: Optional[str] = None,
 ) -> None:
     if get_tokenizer is None:
         raise RuntimeError(
@@ -211,6 +215,7 @@ def run_profile(
         local_tokenizer_path=local_tokenizer_path,
         allowed_modes=("compact", "cap-accept") if offdiag else ("static",),
         admin_api_key=admin_api_key,
+        load_url=load_url,
     )
     vocab_size = len(get_tokenizer(context.tokenizer_path))
     batch_sizes = sorted(set(batch_sizes))
@@ -355,6 +360,7 @@ def profile_all(
     fracs: Optional[list[float]],
     plot: bool,
     admin_api_key: Optional[str] = None,
+    load_url: Optional[str] = None,
 ) -> None:
     run_profile(
         base_url=base_url,
@@ -365,6 +371,7 @@ def profile_all(
         local_tokenizer_path=local_tokenizer_path,
         fracs=fracs,
         admin_api_key=admin_api_key,
+        load_url=load_url,
     )
     fit_profile(
         out=out,
@@ -420,10 +427,9 @@ def fetch_server_context(
     local_tokenizer_path: Optional[str],
     allowed_modes: tuple[str, ...] = ("static",),
     admin_api_key: Optional[str] = None,
+    load_url: Optional[str] = None,
 ) -> ServerContext:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    info = response.json()
+    info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
 
     speculative_algorithm = info.get("speculative_algorithm")
     if speculative_algorithm not in PROFILED_ALGORITHMS:
@@ -494,8 +500,11 @@ def fetch_server_context(
             "--local-tokenizer-path explicitly."
         )
 
+    if load_url and load_url != base_url:
+        requests.get(load_url + "/health", timeout=DEFAULT_TIMEOUT).raise_for_status()
+
     internal_state = internal_states[0]
-    dp_size = int(internal_state.get("dp_size") or 1)
+    dp_size = len(internal_states)
     cuda_graph_max_bs = resolve_cuda_graph_max_bs(internal_state=internal_state)
     max_running_per_dp = internal_state.get("effective_max_running_requests_per_dp", -1)
     if max_running_per_dp and max_running_per_dp > 0:
@@ -516,6 +525,7 @@ def fetch_server_context(
 
     return ServerContext(
         base_url=base_url,
+        load_url=load_url or base_url,
         tokenizer_path=tokenizer_path,
         tp_size=int(info.get("tp_size", 1) or 1),
         dp_size=dp_size,
@@ -666,7 +676,7 @@ def run_one_round(
 
     start_time = time.monotonic()
     load_thread = start_load(
-        base_url=context.base_url,
+        base_url=context.load_url,
         num_requests=batch_size,
         input_len=settings.input_len,
         max_new_tokens=max_new_tokens,
@@ -886,9 +896,8 @@ def set_forced_budget_frac(
 
 
 def fetch_rank_rows(*, base_url: str) -> list[list[SpsRow]]:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    internal_states = response.json().get("internal_states") or []
+    server_info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
+    internal_states = server_info.get("internal_states") or []
     rank_rows: list[list[SpsRow]] = []
     for state in internal_states:
         payload = state.get(INFO_RECORD_PAYLOAD_KEY) or {}
@@ -1199,8 +1208,25 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
     def mbin(m):
         return round(m / mbin_w) * mbin_w
 
+    def m_weights(m):
+        """Each M probe's share of theta(m)."""
+        if not fit_slope:
+            return {mbin(m): 1.0}
+        low, high = mbins
+        share = (m - low) / (high - low)
+        return {low: 1.0 - share, high: share}
+
     bslist = sorted({c["bs"] for c in cells})
     mbins = sorted({mbin(c["M"]) for c in cells})
+    # One bin prices every verify budget the same. A bin per M has more unknowns
+    # than cells, since M differs in nearly every cell, so fit one slope instead.
+    # Batch sizes with a single M each cannot separate it from alpha.
+    fit_slope = len(mbins) == 1 and len({(c["bs"], c["M"]) for c in cells}) > len(
+        bslist
+    )
+    if fit_slope:
+        lengths = [c["M"] for c in cells]
+        mbins = [min(lengths), max(lengths)]
     bs_col = {b: i for i, b in enumerate(bslist[1:])}
     m_col = {m: i for i, m in enumerate(mbins[1:])}
     num_cols = 1 + len(bs_col) + len(m_col)
@@ -1211,8 +1237,9 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
         design[row, 0] = 1.0
         if c["bs"] in bs_col:
             design[row, 1 + bs_col[c["bs"]]] = 1.0
-        if mbin(c["M"]) in m_col:
-            design[row, 1 + len(bs_col) + m_col[mbin(c["M"])]] = 1.0
+        for m, weight in m_weights(c["M"]).items():
+            if m in m_col:
+                design[row, 1 + len(bs_col) + m_col[m]] = weight
 
     beta, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
     bias = float(beta[0])
@@ -1223,7 +1250,13 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
     for m in mbins[1:]:
         theta[m] = float(beta[1 + len(bs_col) + m_col[m]])
 
-    resid = [c["T"] - (bias + alpha[c["bs"]] + theta[mbin(c["M"])]) for c in cells]
+    resid = [
+        c["T"]
+        - bias
+        - alpha[c["bs"]]
+        - sum(theta[m] * weight for m, weight in m_weights(c["M"]).items())
+        for c in cells
+    ]
     rel = [abs(r) / c["T"] * 100 for r, c in zip(resid, cells)]
     rms = (sum(r * r for r in resid) / len(resid)) ** 0.5
     tbar = statistics.fmean(c["T"] for c in cells)
@@ -1307,6 +1340,7 @@ def write_manifest(
 ) -> None:
     manifest = {
         "base_url": context.base_url,
+        "load_url": context.load_url,
         "tp_size": context.tp_size,
         "dp_size": context.dp_size,
         "verify_num_draft_tokens": context.verify_num_draft_tokens,
@@ -1411,6 +1445,17 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
         default="",
         help="Base URL of the already-running DSpark server, e.g. "
         "http://localhost:30000. The profiler never launches a server.",
+    )
+    parser.add_argument(
+        "--load-url",
+        type=str,
+        default=None,
+        help="Base URL that receives the /generate load (default: --base-url). "
+        "For a PD deployment, set --base-url to the decode server, which "
+        "serves /server_info, abort, flush and the budget pin, and --load-url "
+        "to a router whose only decode worker is that server, so every load "
+        "request is prefilled before it decodes. The decode server must spread "
+        "requests evenly over its DP ranks (round_robin).",
     )
     parser.add_argument(
         "--admin-api-key",
@@ -1592,6 +1637,7 @@ def cli_main() -> None:
             local_tokenizer_path=args.local_tokenizer_path,
             fracs=args.fracs,
             admin_api_key=args.admin_api_key,
+            load_url=args.load_url,
         )
     elif args.command == "fit":
         fit_profile(
@@ -1613,6 +1659,7 @@ def cli_main() -> None:
             fracs=args.fracs,
             admin_api_key=args.admin_api_key,
             plot=args.plot,
+            load_url=args.load_url,
         )
 
 

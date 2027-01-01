@@ -12,9 +12,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 class TestMooncakeAmdGemPool(unittest.TestCase):
     def _with_pool_env(self, value):
-        return patch.object(
-            envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL, "get", return_value=value
-        )
+        return patch.object(envs.SGLANG_CUSTOM_MEM_POOL, "get", return_value=value)
 
     def test_amd_gem_is_a_supported_pool_type(self):
         with self._with_pool_env("AMD_GEM"):
