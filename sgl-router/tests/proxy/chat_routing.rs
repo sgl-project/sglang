@@ -22,6 +22,7 @@ use sgl_router::state::load_monitor::router_inflight_load::{
 };
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpSocket;
 use tower::ServiceExt;
 
 mod cancellation;
@@ -66,6 +67,13 @@ fn config_for(_worker_url: &str) -> Config {
         proxy: ProxyConfig::default(),
         router_inflight_load: InflightLoadConfig::default(),
     }
+}
+
+/// Reserve a loopback port for a fixture that refuses connections.
+fn bind_non_listening_socket() -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
 }
 
 fn build_ctx_with_worker(url: &str) -> Arc<AppContext> {
@@ -187,10 +195,8 @@ async fn edge_counters_recorded_through_middleware() {
 
 #[tokio::test]
 async fn non_streaming_upstream_unreachable_returns_502_unreachable() {
-    // Bind a port, drop it — guarantees a closed/refused TCP destination.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let socket = bind_non_listening_socket();
+    let dead_url = format!("http://{}", socket.local_addr().unwrap());
 
     let ctx = build_ctx_with_worker(&dead_url);
     let app = build_router(ctx);
@@ -1856,10 +1862,8 @@ async fn assert_engine_abort(worker: &crate::common::mock_worker::MockWorker) {
 /// stack (not inside a long-lived future) is what this test pins.
 #[tokio::test]
 async fn non_streaming_error_path_drops_active_load_guard() {
-    // Dead upstream — first connect attempt fails fast.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let socket = bind_non_listening_socket();
+    let dead_url = format!("http://{}", socket.local_addr().unwrap());
 
     let ctx = build_ctx_with_worker(&dead_url);
     let router_inflight_load = Arc::clone(&ctx.router_inflight_load);
