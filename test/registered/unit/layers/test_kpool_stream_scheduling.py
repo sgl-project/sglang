@@ -76,6 +76,87 @@ class TestKPoolStreamScheduling(unittest.TestCase):
             )
             torch.testing.assert_close(actual_unscaled, expected, rtol=0, atol=0)
 
+    def test_deferred_rotation_falls_back_for_a_misaligned_query(self):
+        # Both views are contiguous, but only the first meets the kernel's
+        # 8-byte load alignment. The fallback must still rotate exactly once.
+        matrix = torch.tensor([[1.0]])
+        for _ in range(7):
+            matrix = torch.cat(
+                (
+                    torch.cat((matrix, matrix), dim=1),
+                    torch.cat((matrix, -matrix), dim=1),
+                ),
+                dim=0,
+            )
+
+        def hadamard(query):
+            return (query.float() @ matrix.T * (128**-0.5)).to(torch.bfloat16)
+
+        def quantize(query, block_size, scale_fmt):
+            assert scale_fmt == "ue8m0"
+            rows = query.float().reshape(-1, block_size)
+            abs_max = rows.abs().amax(dim=-1).clamp(min=1e-4)
+            scale = torch.exp2(torch.ceil(torch.log2(abs_max / 448.0)))
+            q8 = (rows / scale.unsqueeze(-1)).clamp(-448.0, 448.0)
+            return (
+                q8.to(torch.float8_e4m3fn).view(query.shape),
+                scale.view(*query.shape[:-1], 1),
+            )
+
+        def fused(query, head_weights, softmax_scale):
+            # The real kernel's TensorMatcher requires an 8-byte aligned query.
+            assert query.dtype == torch.bfloat16
+            assert query.is_contiguous() and query.storage_offset() % 4 == 0
+            q8, scale = quantize(hadamard(query), 128, "ue8m0")
+            return q8, head_weights.unsqueeze(-1) * scale * softmax_scale
+
+        rotations = []
+
+        def rotate(query):
+            rotations.append(query)
+            return hadamard(query)
+
+        storage = torch.arange(257, dtype=torch.bfloat16)
+        gate = torch.tensor([[0.75, 1.25]], dtype=torch.float32)
+        indexer = SimpleNamespace(
+            block_size=128,
+            scale_fmt="ue8m0",
+            softmax_scale=128**-0.5,
+        )
+        indexer._resolve_head_gate_weights = MethodType(
+            IndexerKPool._resolve_head_gate_weights, indexer
+        )
+        indexer._apply_q_scale_and_softmax_scale = MethodType(
+            _eager(IndexerKPool._apply_q_scale_and_softmax_scale), indexer
+        )
+        with (
+            patch.object(
+                indexer_module, "fused_kpool_q_hadamard_quant", side_effect=fused
+            ),
+            patch.object(indexer_module, "rotate_activation", side_effect=rotate),
+        ):
+            for offset in (0, 1):
+                q = storage[offset : offset + 256].view(1, 2, 128)
+                q8, weights = IndexerKPool._quantize_query_and_weights(
+                    indexer, q, None, gate, quantize, deferred_rotation=True
+                )
+                expected_q8, expected_scale = quantize(hadamard(q), 128, "ue8m0")
+                expected_weights = (
+                    gate.unsqueeze(-1) * expected_scale * indexer.softmax_scale
+                )
+                torch.testing.assert_close(
+                    q8.view(torch.uint8),
+                    expected_q8.view(torch.uint8),
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+                if offset == 0:
+                    self.assertEqual(rotations, [])
+                else:
+                    self.assertEqual(len(rotations), 1)
+                    self.assertIs(rotations[0], q)
+
     def test_projection_reordering_preserves_rope_and_third_stream(self):
         for skip_rope in (False, True):
             streams = _Streams()
