@@ -59,6 +59,9 @@ class TestSM90MegaMHC(unittest.TestCase):
         from sglang.srt.models.deepseek_v4 import DeepseekV4DecoderLayerBase
         from sglang.srt.models.deepseek_v4_boundary import HcRead, LayerCall
 
+        class BoundaryLayer(torch.nn.Module):
+            mega_mhc_enabled_phases = DeepseekV4DecoderLayerBase.mega_mhc_enabled_phases
+
         norm = SimpleNamespace(
             cast_x_before_out_mul=False,
             variance_size_override=None,
@@ -68,8 +71,7 @@ class TestSM90MegaMHC(unittest.TestCase):
         for sm90 in (False, True):
             for enabled in (False, True):
                 self.platform.is_sm90, self.platform.is_sm100 = sm90, not sm90
-                layer = DeepseekV4DecoderLayerBase.__new__(DeepseekV4DecoderLayerBase)
-                torch.nn.Module.__init__(layer)
+                layer = BoundaryLayer()
                 layer.hc_cfg = self.cfg._replace(cp_prefill=False)
                 layer.boundary_mhc_fusions, layer.engram = True, None
                 layer.attn_hc = SimpleNamespace(cfg=layer.hc_cfg)
