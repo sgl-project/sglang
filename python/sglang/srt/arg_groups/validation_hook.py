@@ -149,7 +149,6 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
-    "hf_chat_template_name",
     "enable_custom_logit_processor",
     "enable_return_routed_experts",
     # The Rust server drops the request fields these act on

@@ -187,6 +187,9 @@ pub struct ServerArgs {
     /// Optional built-in chat-template name or path to a Jinja/legacy JSON
     /// template file. Without an override, uses the tokenizer config template.
     pub chat_template: Option<String>,
+    /// `--hf-chat-template-name`: named checkpoint template to select when a
+    /// HuggingFace tokenizer defines multiple chat templates.
+    pub hf_chat_template_name: Option<String>,
     /// `--default-chat-template-kwargs`, under each request's own.
     pub default_chat_template_kwargs: HashMap<String, serde_json::Value>,
     /// Parser selected by `--tool-call-parser`.
@@ -362,6 +365,7 @@ impl ServerArgs {
         log_level,
         log_level_http,
         chat_template,
+        hf_chat_template_name,
         default_chat_template_kwargs,
         tool_call_parser,
         reasoning_parser,
@@ -442,6 +446,7 @@ impl ServerArgs {
         log_level: String,
         log_level_http: Option<String>,
         chat_template: Option<String>,
+        hf_chat_template_name: Option<String>,
         default_chat_template_kwargs: String,
         tool_call_parser: Option<String>,
         reasoning_parser: Option<String>,
@@ -523,6 +528,7 @@ impl ServerArgs {
             log_level,
             log_level_http,
             chat_template,
+            hf_chat_template_name,
             default_chat_template_kwargs: serde_json::from_str(&default_chat_template_kwargs)
                 .expect("default_chat_template_kwargs is a JSON object"),
             tool_call_parser,
@@ -618,6 +624,7 @@ impl Default for ServerArgs {
             log_level: "info".into(),
             log_level_http: None,
             chat_template: None,
+            hf_chat_template_name: None,
             default_chat_template_kwargs: HashMap::new(),
             tool_call_parser: None,
             reasoning_parser: None,

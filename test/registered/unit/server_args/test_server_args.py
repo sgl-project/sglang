@@ -6683,7 +6683,6 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "allowed_local_media_paths": ["--allowed-local-media-paths", "/media"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
-        "hf_chat_template_name": ["--hf-chat-template-name", "tool_use"],
         "enable_custom_logit_processor": ["--enable-custom-logit-processor"],
         "enable_return_routed_experts": ["--enable-return-routed-experts"],
         "enable_return_indexer_topk": ["--enable-return-indexer-topk"],
@@ -6838,6 +6837,8 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
                 "--skip-server-warmup",
                 # Honored by the Rust server.
                 "--enable-cache-report",
+                "--hf-chat-template-name",
+                "tool_use",
                 "--default-chat-template-kwargs",
                 '{"enable_thinking": false}',
                 "--enable-strict-thinking",

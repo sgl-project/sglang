@@ -69,6 +69,7 @@ def _server_args(ext, port: int, is_multimodal: bool = False, **overrides):
         log_level="warning",
         log_level_http=None,
         chat_template=None,
+        hf_chat_template_name=None,
         default_chat_template_kwargs="{}",
         tool_call_parser=None,
         reasoning_parser=None,
