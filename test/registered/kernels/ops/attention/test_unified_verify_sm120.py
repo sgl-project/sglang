@@ -85,5 +85,56 @@ def test_unified_verify_matches_extend(head_dim, width, window):
         assert torch.equal(actual[-1], changed[-1])
 
 
+@pytest.mark.parametrize("width", [8, 9])
+def test_d512_packed_head_boundary(width):
+    """The second query head must read its own mask rows and stay in its KV group."""
+    sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+    # Put the grid above half an SM wave so eight rows can pack but nine cannot.
+    batch = sms // 16 + 1
+    prefix = 65
+    length = prefix + width
+    rng = torch.Generator(device="cuda").manual_seed(37)
+
+    def randn(n, heads):
+        return torch.randn(
+            n, heads, 512, device="cuda", dtype=torch.bfloat16, generator=rng
+        )
+
+    q = randn(batch * width, 8)
+    k, v = randn(batch * length, 2), randn(batch * length, 2)
+    offsets = torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+    mask = torch.ones(batch, width, length, device="cuda", dtype=torch.bool)
+    mask[:, :, prefix:] = torch.eye(width, device="cuda", dtype=torch.bool)
+    mask[:, :, prefix] = True
+
+    def run(verify):
+        out = torch.full_like(q, float("nan"))
+        kernel = ea._fwd_kernel_unified
+        with patch.object(kernel, "run", wraps=kernel.run) as launch:
+            ea.extend_attention_fwd_unified(
+                q,
+                out,
+                k,
+                v,
+                1.0,
+                1.0,
+                qo_indptr=offsets * width,
+                kv_indptr=offsets * length,
+                kv_indices=torch.arange(batch * length, device="cuda"),
+                prefix_lens=torch.full_like(offsets[:-1], prefix),
+                max_len_extend=width,
+                custom_mask=mask.flatten(),
+                mask_indptr=offsets * (width * length),
+                is_target_verify=verify,
+            )
+        assert torch.isfinite(out).all()
+        return out, launch.call_args.kwargs["PACK_HEADS"]
+
+    ref, _ = run(False)
+    actual, packed = run(True)
+    assert packed == (2 if width == 8 else 1)
+    assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
