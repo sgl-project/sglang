@@ -564,24 +564,30 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertLess(max(result), 0)
 
     def test_split_metadata_calls_do_not_queue_behind_another_thread(self):
-        """A load thread opening many sessions can hold every helper thread. The
+        """A load thread opening many sessions keeps every helper thread busy. The
         scheduler thread's lookup must go on without them."""
         store, fake_store = _make_store()
-        from sglang.srt.mem_cache.storage.mooncake_store import mooncake_store
+        begun, release, ended = threading.Semaphore(0), threading.Event(), []
 
+        def start(keys):
+            begun.release()
+            release.wait(2)
+            ended.append(len(keys))
+            return [0] * len(keys)
+
+        fake_store.batch_get_session_start = start
         fake_store.batch_is_exist = lambda keys: [1] * len(keys)
-        release = threading.Event()
-        busy = [
-            mooncake_store.METADATA_EXECUTOR.submit(release.wait, 10)
-            for _ in range(mooncake_store.METADATA_HELPERS)
-        ]
+        keys = [str(i) for i in range(3000)]
+        loader = threading.Thread(target=store.start_get_sessions, args=(keys,))
+        loader.start()
         try:
-            self.assertEqual(
-                store._batch_exist([str(i) for i in range(3000)]), [1] * 3000
-            )
-            self.assertFalse(any(future.done() for future in busy))
+            for _ in range(4):
+                self.assertTrue(begun.acquire(timeout=10))
+            self.assertEqual(store._batch_exist(keys), [1] * 3000)
+            self.assertEqual(ended, [])
         finally:
             release.set()
+            loader.join()
 
     def test_default_local_buffer_size_is_preserved(self):
         _, fake_store = _make_store()
