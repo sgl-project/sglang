@@ -8,7 +8,9 @@ from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 import torch.nn as nn
 
+from sglang.multimodal_gen.runtime.loader.utils import MappedRegions
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    host_copies_would_not_fit,
     tensor_storage_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
@@ -16,6 +18,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
     is_dit_component_name,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    _host_resident_tables,
     compute_streamed_layers,
     estimate_layer_weight_bytes,
 )
@@ -47,6 +50,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     pinned_cpu_weight_bytes,
+    weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -78,16 +82,70 @@ def _module_parameter_weight_bytes(module: nn.Module) -> int:
     )
 
 
+def _host_resident_table_weight_bytes(module: nn.Module) -> int:
+    """Declared vocab tables currently kept on CPU instead of the accelerator."""
+    return tensor_storage_bytes(
+        table.weight
+        for table in _host_resident_tables(module)
+        if table.weight.device.type == "cpu"
+    )
+
+
+def _component_uses_mapped_snapshot(
+    module: nn.Module, *, weight_bytes: int, mixed_dtype: bool = False
+) -> bool:
+    """Whether ``ComponentOffloadStrategy`` keeps an mmap snapshot (no D2H)."""
+    if not _supports_snapshot_offload() or mixed_dtype:
+        return False
+    if weight_snapshot(module) is not None:
+        return True
+    parameters = list(module.parameters())
+    if not parameters or not all(
+        p.device.type == "cpu" and not p.is_pinned() for p in parameters
+    ):
+        return False
+    if not host_copies_would_not_fit(weight_bytes):
+        return False
+    regions = MappedRegions()
+    return all(regions.holds(p) for p in parameters)
+
+
+def _host_to_device_transfer_work(
+    weight_bytes: int,
+    *,
+    param_weight_bytes: int,
+    pinned_bytes: int,
+    pageable_cost_multiplier: float,
+) -> int:
+    """One-way H2D transfer work, pricing pinned vs pageable host bytes."""
+    if param_weight_bytes > 0 and pinned_bytes >= param_weight_bytes:
+        return weight_bytes
+    if pinned_bytes > 0:
+        covered = min(pinned_bytes, weight_bytes)
+        return covered + round(pageable_cost_multiplier * (weight_bytes - covered))
+    return round(pageable_cost_multiplier * weight_bytes)
+
+
 def _component_offload_transfer_work(
     weight_bytes: int,
     *,
+    param_weight_bytes: int = 0,
+    pinned_bytes: int = 0,
+    avoids_writeback: bool = False,
     component_used: bool,
     pageable_cost_multiplier: float,
 ) -> int:
-    """Blocking pageable H2D plus D2H copy back to host on ``finish_use``."""
+    """H2D copy plus D2H writeback on ``finish_use`` unless a snapshot avoids D2H."""
     if not component_used or weight_bytes <= 0:
         return 0
-    return round((pageable_cost_multiplier + 1.0) * weight_bytes)
+    h2d_work = _host_to_device_transfer_work(
+        weight_bytes,
+        param_weight_bytes=param_weight_bytes,
+        pinned_bytes=pinned_bytes,
+        pageable_cost_multiplier=pageable_cost_multiplier,
+    )
+    d2h_work = 0 if avoids_writeback else weight_bytes
+    return h2d_work + d2h_work
 
 
 def _snapshot_offload_transfer_work(
@@ -101,12 +159,12 @@ def _snapshot_offload_transfer_work(
     """One-way H2D copy with zero D2H; pinned bytes avoid the pageable penalty."""
     if not component_used or weight_bytes <= 0:
         return 0
-    if param_weight_bytes > 0 and pinned_bytes >= param_weight_bytes:
-        return weight_bytes
-    if pinned_bytes > 0:
-        covered = min(pinned_bytes, weight_bytes)
-        return covered + round(pageable_cost_multiplier * (weight_bytes - covered))
-    return round(pageable_cost_multiplier * weight_bytes)
+    return _host_to_device_transfer_work(
+        weight_bytes,
+        param_weight_bytes=param_weight_bytes,
+        pinned_bytes=pinned_bytes,
+        pageable_cost_multiplier=pageable_cost_multiplier,
+    )
 
 
 def _adjust_non_streaming_layerwise_work(
@@ -151,7 +209,10 @@ def component_runtime_weight_bytes(modules: Mapping[str, object]) -> dict[str, i
         managed_peak = sum(
             manager.peak_managed_device_weight_bytes() for manager in managers
         )
-        runtime_bytes[name] = max(0, full_bytes - managed_bytes) + managed_peak
+        host_resident_bytes = _host_resident_table_weight_bytes(module)
+        runtime_bytes[name] = (
+            max(0, full_bytes - managed_bytes - host_resident_bytes) + managed_peak
+        )
     return runtime_bytes
 
 
@@ -988,6 +1049,7 @@ def _unconfigured_layerwise_targets(
     current_mode: str,
     full_weight_bytes: int,
     current_pinned_bytes: int = 0,
+    coarse_transfer_work: int | None = None,
     num_inference_steps: int,
     prefetch_value: float,
     residency_policy: str,
@@ -1038,11 +1100,12 @@ def _unconfigured_layerwise_targets(
         layer_uses=layer_uses,
         pageable_cost_multiplier=pageable_cost_multiplier,
     )
-    coarse_transfer_work = _component_offload_transfer_work(
-        full_weight_bytes,
-        component_used=component_used,
-        pageable_cost_multiplier=pageable_cost_multiplier,
-    )
+    if coarse_transfer_work is None:
+        coarse_transfer_work = _component_offload_transfer_work(
+            full_weight_bytes,
+            component_used=component_used,
+            pageable_cost_multiplier=pageable_cost_multiplier,
+        )
     maximum_transfer_work = max(layerwise_maximum_transfer_work, coarse_transfer_work)
     coarse_savings = max(0, maximum_transfer_work - coarse_transfer_work)
     current_resident = current_mode == RESIDENT
@@ -1387,6 +1450,26 @@ def collect_residency_targets(
             current_pinned_bytes = pinned_cpu_weight_bytes(module)
             current_resident = current_mode == RESIDENT
             current_snapshot = current_mode == SNAPSHOT_OFFLOAD
+            current_component = current_mode == COMPONENT_OFFLOAD
+            # Price an observed component-offload state with its live pinned vs
+            # pageable storage and mmap-snapshot path; keep cold/unpinned costs
+            # for transitions into component-offload from other placements.
+            observed_component_avoids_writeback = (
+                current_component
+                and _component_uses_mapped_snapshot(
+                    module,
+                    weight_bytes=weight_bytes,
+                    mixed_dtype=name in mixed_dtype_names,
+                )
+            )
+            component_transfer_work = _component_offload_transfer_work(
+                weight_bytes,
+                param_weight_bytes=param_weight_bytes,
+                pinned_bytes=current_pinned_bytes if current_component else 0,
+                avoids_writeback=observed_component_avoids_writeback,
+                component_used=component_used,
+                pageable_cost_multiplier=pageable_cost_multiplier,
+            )
             virtual_targets: list[ResidencyTarget] = []
             maximum_transfer_work = 0
             if (
@@ -1404,6 +1487,7 @@ def collect_residency_targets(
                         current_mode=current_mode,
                         full_weight_bytes=weight_bytes,
                         current_pinned_bytes=current_pinned_bytes,
+                        coarse_transfer_work=component_transfer_work,
                         num_inference_steps=num_inference_steps,
                         prefetch_value=prefetch_value,
                         residency_policy=residency_policy,
@@ -1416,11 +1500,6 @@ def collect_residency_targets(
                         pageable_cost_multiplier=pageable_cost_multiplier,
                     )
                 )
-            component_transfer_work = _component_offload_transfer_work(
-                weight_bytes,
-                component_used=component_used,
-                pageable_cost_multiplier=pageable_cost_multiplier,
-            )
             emit_snapshot_offload = current_snapshot or (
                 allow_snapshot_offload
                 and (allow_host_pin_reallocation or not pin_cpu_memory)
@@ -1432,6 +1511,12 @@ def collect_residency_targets(
             resident_pinned_bytes = (
                 0 if allow_host_pin_reallocation else current_pinned_bytes
             )
+            # Keeping an already-pinned component-offload state is a no-op in
+            # apply, so it retains its live pinned host footprint instead of
+            # crediting unreleased pins to competing components.
+            component_target_pinned_bytes = (
+                current_pinned_bytes if current_component else 0
+            )
             candidates.extend(
                 [
                     ResidencyTarget(
@@ -1442,8 +1527,12 @@ def collect_residency_targets(
                         h2d_bytes_per_request=max(
                             0, maximum_transfer_work - component_transfer_work
                         ),
-                        pinned_host_delta_bytes=-current_pinned_bytes,
-                        host_unpin_scratch_bytes=current_pinned_bytes,
+                        pinned_host_delta_bytes=(
+                            component_target_pinned_bytes - current_pinned_bytes
+                        ),
+                        host_unpin_scratch_bytes=(
+                            0 if current_component else current_pinned_bytes
+                        ),
                         host_materialize_scratch_bytes=(
                             weight_bytes if current_resident else 0
                         ),
@@ -1457,9 +1546,9 @@ def collect_residency_targets(
                         present_device_delta_bytes=(
                             -weight_bytes if current_resident else 0
                         ),
-                        current_placement=(current_mode == COMPONENT_OFFLOAD),
+                        current_placement=current_component,
                         target_device_weight_bytes=0,
-                        target_pinned_host_bytes=0,
+                        target_pinned_host_bytes=component_target_pinned_bytes,
                     ),
                     ResidencyTarget(
                         component_name=name,
@@ -1616,6 +1705,11 @@ def collect_residency_targets(
             _module_parameter_weight_bytes(module), managed_weight_bytes
         )
         unmanaged_weight_bytes = max(0, full_weight_bytes - managed_weight_bytes)
+        host_resident_bytes = (
+            0
+            if current_permanent
+            else min(unmanaged_weight_bytes, _host_resident_table_weight_bytes(module))
+        )
         component_transfer_work = _component_offload_transfer_work(
             full_weight_bytes,
             component_used=component_used,
@@ -1660,10 +1754,14 @@ def collect_residency_targets(
                         -full_weight_bytes if current_permanent else 0
                     ),
                     active_device_delta_bytes=(
-                        managed_weight_bytes - current_peak_device_bytes
+                        managed_weight_bytes
+                        - current_peak_device_bytes
+                        + host_resident_bytes
                     ),
                     present_device_delta_bytes=(
-                        managed_weight_bytes - current_peak_device_bytes
+                        managed_weight_bytes
+                        - current_peak_device_bytes
+                        + host_resident_bytes
                     ),
                     inactive_device_delta_bytes=-current_inactive_device_bytes,
                     target_device_weight_bytes=0,
@@ -1701,10 +1799,14 @@ def collect_residency_targets(
                             -full_weight_bytes if current_permanent else 0
                         ),
                         active_device_delta_bytes=(
-                            managed_weight_bytes - current_peak_device_bytes
+                            managed_weight_bytes
+                            - current_peak_device_bytes
+                            + host_resident_bytes
                         ),
                         present_device_delta_bytes=(
-                            managed_weight_bytes - current_peak_device_bytes
+                            managed_weight_bytes
+                            - current_peak_device_bytes
+                            + host_resident_bytes
                         ),
                         inactive_device_delta_bytes=-current_inactive_device_bytes,
                         target_device_weight_bytes=0,
@@ -1845,7 +1947,9 @@ def collect_residency_targets(
                             and target_pinned_layers == current_pinned_layers
                         ),
                         target_device_weight_bytes=(
-                            unmanaged_weight_bytes + target_resident_bytes
+                            unmanaged_weight_bytes
+                            - host_resident_bytes
+                            + target_resident_bytes
                         ),
                         target_pinned_host_bytes=target_pinned_bytes,
                         overlappable_streamed_bytes=overlappable_bytes,
@@ -1900,15 +2004,21 @@ def collect_residency_targets(
                     ),
                     permanent_residency=True,
                     active_device_delta_bytes=(
-                        managed_weight_bytes - current_peak_device_bytes
+                        managed_weight_bytes
+                        - current_peak_device_bytes
+                        + host_resident_bytes
                     ),
                     # Stage-scoped resident layers are released after the use,
                     # so the complete managed footprint is new elsewhere.
                     inactive_device_delta_bytes=(
-                        managed_weight_bytes - current_inactive_device_bytes
+                        managed_weight_bytes
+                        - current_inactive_device_bytes
+                        + host_resident_bytes
                     ),
                     present_device_delta_bytes=(
-                        managed_weight_bytes - current_inactive_device_bytes
+                        managed_weight_bytes
+                        - current_inactive_device_bytes
+                        + host_resident_bytes
                     ),
                     current_placement=(
                         current_permanent and permanent_pins == current_pinned_layers

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.placement import (
     NoFeasiblePlacementError,
@@ -94,16 +94,10 @@ def vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) -> 
     return max(int(budget_bytes * reserve_fraction), capped_floor)
 
 
-def current_placement_reserve_shortfall_bytes(
-    reports: Iterable[RankResidencyReport],
+def _current_placement_reserve_deficit_bytes(
+    reports: Sequence[RankResidencyReport],
 ) -> int:
-    """Return the largest allocation or reserve deficit of the measured placement.
-
-    This checks the placement that just executed without regenerating a
-    candidate frontier or running the optimizer. It is therefore suitable for
-    the single post-adjustment validation pass.
-    """
-    reports = list(reports)
+    """Return the largest explicit VRAM reserve deficit of the measured placement."""
     if not reports:
         return 0
     target_workload_measured = not any(report.warmup_oom for report in reports) and any(
@@ -129,6 +123,23 @@ def current_placement_reserve_shortfall_bytes(
         # must still leave the same reserve for the next request.
         realized_footprint = max(measured_peak, report.observed_reserved_bytes)
         shortfalls.append(realized_footprint + reserve - report.budget_bytes)
+    return max(0, max(shortfalls, default=0))
+
+
+def current_placement_allocation_limit_shortfall_bytes(
+    reports: Iterable[RankResidencyReport],
+) -> int:
+    """Return the largest violation of frozen peak or per-phase allocation limits."""
+    shortfalls = []
+    for report in reports:
+        if report.estimated_peak_bytes is None:
+            continue
+        measured_peak = max(
+            [
+                report.estimated_peak_bytes,
+                *report.estimated_peak_bytes_by_phase.values(),
+            ]
+        )
         if report.peak_allocation_limit_bytes is not None:
             shortfalls.append(measured_peak - report.peak_allocation_limit_bytes)
         for phase_name, phase_peak in report.estimated_peak_bytes_by_phase.items():
@@ -138,6 +149,22 @@ def current_placement_reserve_shortfall_bytes(
             if phase_limit is not None:
                 shortfalls.append(phase_peak - phase_limit)
     return max(0, max(shortfalls, default=0))
+
+
+def current_placement_reserve_shortfall_bytes(
+    reports: Iterable[RankResidencyReport],
+) -> int:
+    """Return the largest allocation or reserve deficit of the measured placement.
+
+    This checks the placement that just executed without regenerating a
+    candidate frontier or running the optimizer. It is therefore suitable for
+    the single post-adjustment validation pass.
+    """
+    reports = list(reports)
+    return max(
+        _current_placement_reserve_deficit_bytes(reports),
+        current_placement_allocation_limit_shortfall_bytes(reports),
+    )
 
 
 def _phase_base_name(phase_name: str) -> str:
@@ -584,7 +611,7 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
         for report in reports
     }
     reserve = max(reserves_by_rank.values())
-    current_placement_reserve_shortfall = current_placement_reserve_shortfall_bytes(
+    current_placement_reserve_shortfall = _current_placement_reserve_deficit_bytes(
         reports
     )
 

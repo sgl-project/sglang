@@ -29,12 +29,10 @@ def pinned_cpu_weight_bytes(module: nn.Module) -> int:
     )
 
 
-def clear_weight_snapshot(module: nn.Module, *, to_cpu: bool = False) -> bool:
-    """Drop an attached CPU snapshot, optionally restoring CPU parameters."""
+def clear_weight_snapshot(module: nn.Module) -> bool:
+    """Drop an attached CPU snapshot without restoring CPU parameters."""
     if weight_snapshot(module) is None:
         return False
-    if to_cpu:
-        return restore_weight_snapshot(module)
     del module._offload_weight_snapshot
     return True
 
