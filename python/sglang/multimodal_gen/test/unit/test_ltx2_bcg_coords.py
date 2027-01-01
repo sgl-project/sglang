@@ -301,6 +301,7 @@ class TestLTX2GuidanceBCG(CustomTestCase):
             audio_scheduler=scheduler,
             stage="stage1",
             is_warmup=warmup,
+            extra={},
             is_ltx23_variant=False,
             use_ltx23_legacy_one_stage=mode in ("legacy", "legacy_batched"),
             use_ltx23_hq_timestep_semantics=False,
@@ -527,7 +528,7 @@ class TestLTX2DenseAttentionBCG(CustomTestCase):
                 )
                 model = Mock(return_value="eager")
                 result = stage._ltx2_call_current_model(
-                    SimpleNamespace(is_warmup=False),
+                    SimpleNamespace(is_warmup=False, extra={}),
                     SimpleNamespace(current_model=model),
                     {"value": 7},
                 )
