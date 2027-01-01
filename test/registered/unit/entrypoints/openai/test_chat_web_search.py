@@ -167,6 +167,42 @@ class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
         normalize_assistant_tool_call_arguments(assistant.model_dump())
         self.assertEqual((tool.role, tool.content), ("tool", "Invalid"))
 
+    def test_whitespace_only_arguments_replay_as_an_empty_json_object(self):
+        """Whitespace arguments execute as an empty object but are not valid JSON,
+        so replaying them verbatim fails strict history normalization."""
+        for raw_arguments in ("", "   ", "\n\t"):
+            with self.subTest(arguments=raw_arguments):
+                messages: list = []
+                web_tools.append_web_tool_turn(
+                    messages,
+                    content=None,
+                    reasoning_content=None,
+                    builtin_calls=[("c1", "web_search", raw_arguments)],
+                    executions=[
+                        web_tools.WebToolExecution(
+                            call_id="c1", formatted_output="Invalid"
+                        )
+                    ],
+                )
+                assistant, tool = messages
+                self.assertEqual(assistant.tool_calls[0].function.arguments, "{}")
+                normalize_assistant_tool_call_arguments(assistant.model_dump())
+                self.assertEqual((tool.role, tool.content), ("tool", "Invalid"))
+
+        messages: list = []
+        web_tools.append_web_tool_turn(
+            messages,
+            content=None,
+            reasoning_content=None,
+            builtin_calls=[("c1", "web_search", ' {"query": "x"} ')],
+            executions=[
+                web_tools.WebToolExecution(call_id="c1", formatted_output="Found")
+            ],
+        )
+        self.assertEqual(
+            messages[0].tool_calls[0].function.arguments, ' {"query": "x"} '
+        )
+
 
 class TestChatWebSearch(unittest.IsolatedAsyncioTestCase):
     """/v1/chat/completions requests that run the web tool loop.

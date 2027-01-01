@@ -597,12 +597,16 @@ def _replayable_arguments(raw_arguments: str) -> str:
 
     The renderers reject arguments that are not a JSON object; replaying those
     would fail the next turn instead of letting the model read the tool error.
+    Whitespace-only arguments execute as an empty object, but are not valid JSON
+    for strict history normalization, so they replay as ``{}`` too.
     """
+    if not raw_arguments or not raw_arguments.strip():
+        return "{}"
     try:
         parse_tool_arguments(raw_arguments)
     except Exception:
         return "{}"
-    return raw_arguments or "{}"
+    return raw_arguments
 
 
 def append_web_tool_turn(
