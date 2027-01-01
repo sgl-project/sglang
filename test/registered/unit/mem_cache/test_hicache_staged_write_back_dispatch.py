@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
+from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo, IndexKeyLayout
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -27,6 +28,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     AsymmetricMHATokenToKVPoolHost,
     HiSparseMHATokenToKVPoolHost,
@@ -47,6 +49,7 @@ def _window_hit(req):
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
+DSA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.dsa"
 MHA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.mha"
 
 
@@ -440,6 +443,69 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         )
         self.assertIs(pool_transfers[0].host_indices, mock.sentinel.host_indices)
         self.assertIs(pool_transfers[0].device_indices, mock.sentinel.device_indices)
+
+    @mock.patch.dict(
+        f"{DSA_POOL_HOST_MODULE}.ALLOC_MEMORY_FUNCS",
+        {"cpu": lambda dims, dtype, **_: torch.empty(dims, dtype=dtype)},
+    )
+    @mock.patch(f"{DSA_POOL_HOST_MODULE}.host_memory_preflight", return_value=(0, 1))
+    def test_layer_sharded_dsa_page_first_backup(self, _):
+        # This rank owns device layer 1. Layer 2 is the unsharded MTP draft.
+        page_size = 64
+        layout = IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+        buffers = tuple(
+            torch.zeros(4, layout.page_bytes(page_size), dtype=torch.uint8)
+            for _ in range(2)
+        )
+        host = DSAIndexerPoolHost(
+            IndexKeyBufferInfo(
+                buffers=buffers,
+                page_size=page_size,
+                compress_ratio=1,
+                key_layout=layout,
+            ),
+            layer_mapping={1: 0, 2: 1},
+            target_device_layer_num=2,
+            num_host_pages=4,
+            transfer_page_size=page_size,
+            layout="page_first",
+            layer_sharded=True,
+            buffer_device="cpu",
+            dtype=torch.float16,
+            pin_memory=False,
+        )
+        self.addCleanup(host.destroy)
+        slots = torch.arange(page_size)
+        for staged in (False, True):
+            host.can_use_write_back_jit = staged
+            host.staging_buffer = torch.empty_like(host.index_k_with_scale_buffer)
+            with (
+                self.subTest(staged=staged),
+                mock.patch(
+                    f"{DSA_POOL_HOST_MODULE}.jit_transfer_hicache_all_layer_mla_staged_lf_pf"
+                ) as jit,
+                mock.patch(
+                    f"{DSA_POOL_HOST_MODULE}.transfer_kv_all_layer_mla_lf_pf",
+                    create=True,
+                ) as fallback,
+            ):
+                host.backup_from_device_all_layer(
+                    None, slots, slots + page_size, "kernel"
+                )
+                writer, unused = (jit, fallback) if staged else (fallback, jit)
+                writer.assert_called_once()
+                unused.assert_not_called()
+                args = writer.call_args.kwargs
+                ptrs = args["ptr_src" if staged else "src_layers"]
+                self.assertEqual(ptrs.tolist(), [b.data_ptr() for b in buffers])
+                self.assertIs(args["dst"], host.index_k_with_scale_buffer)
+                self.assertEqual(args["src_indices"].tolist(), [1])
+                self.assertEqual(args["dst_indices"].tolist(), [0])
+                if not staged:
+                    self.assertEqual(args["num_layers"], 2)
+                    self.assertEqual(
+                        args["dst_layout_dim"], 2 * layout.page_bytes(page_size)
+                    )
 
     def test_mha_load_block_quota_needs_a_jit_layout(self):
         """SGLANG_HICACHE_LOAD_BLOCK_QUOTA sets the CTA quota of the per-layer JIT
