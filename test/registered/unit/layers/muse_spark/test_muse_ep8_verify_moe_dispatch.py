@@ -43,9 +43,9 @@ class TestFinalizeAllreduceCols(CustomTestCase):
         cls.far = far
 
     def cols(self):
-        op = object.__new__(self.far._MuseFinalizeAllreduceCols)
-        op.served, op.rank, op.nr = _Served(), 0, 8
-        return op
+        # Exercise the real host dispatch without constructing HIP peer inboxes.
+        cls = self.far._MuseFinalizeAllreduceCols
+        return SimpleNamespace(served=_Served(), _uses_cols=cls._uses_cols)
 
     def test_rows_served_by_the_column_split_form(self):
         cols = self.far._MuseFinalizeAllreduceCols._uses_cols
@@ -53,16 +53,20 @@ class TestFinalizeAllreduceCols(CustomTestCase):
 
     def test_applies_fills_the_gap_and_keeps_the_served_forms(self):
         op = self.cols()
+        applies = self.far._MuseFinalizeAllreduceCols.applies
         for m in range(8, 513, 8):
             with self.subTest(rows=m):
-                self.assertEqual(op.applies(m), m < 96 or m >= 128)
-        self.assertFalse(op.applies(20))
+                self.assertEqual(applies(op, m), m < 96 or m >= 128)
+        self.assertFalse(applies(op, 20))
 
     def test_rows_outside_the_window_run_the_served_op(self):
         op = self.cols()
+        dispatch = self.far._MuseFinalizeAllreduceCols.__call__
         for m in (8, 96, 128, 256):
             ids = torch.zeros((m, 8), dtype=torch.int32)
-            self.assertEqual(op(None, None, None, ids, 0, 32, 1e-6, 0.0), "served")
+            self.assertEqual(
+                dispatch(op, None, None, None, ids, 0, 32, 1e-6, 0.0), "served"
+            )
 
     def test_grid_stays_within_one_block_per_cu(self):
         spb = self.far._MuseFinalizeAllreduceCols._slices_per_block
@@ -227,7 +231,7 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
     (Muse-Spark-Open MXFP4 excludes them from quantization): a BF16 layer has no a4w4 state and must not reach
     prepare_compact_a4_split_n; one MXFP4 layer compiles the split-N kernels, or a warning says none could."""
 
-    N_LAYERS, BF16_LAYERS, HIDDEN, LOCAL_START = 62, (0, 61), 4096, 96
+    N_LAYERS, BF16_LAYERS, HIDDEN, LOCAL_START = 62, (0, 61), 4096, 128
 
     @classmethod
     def setUpClass(cls):
@@ -239,22 +243,48 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
 
     def model(self, local_experts):
         m, layers = self.m, []
-        for idx in range(self.N_LAYERS):
-            moe = m.MuseSpark1xMoE.__new__(m.MuseSpark1xMoE)
-            nn.Module.__init__(moe)
-            experts_cls = (
-                m.MuseSpark1xNativeExperts
-                if idx in self.BF16_LAYERS
-                else m.MuseSpark1xMxfp4Experts
-            )
-            with torch.device("meta"):
-                moe.experts = experts_cls(local_experts, self.HIDDEN, self.HIDDEN)
-            moe.local_expert_start = self.LOCAL_START
-            moe.expert_load_verify = None
-            moe.pre_expert_proj = moe.post_expert_proj = None
-            layer = nn.Module()
-            layer.mlp = moe
-            layers.append(layer)
+        ep = 256 // local_experts
+        parallel = SimpleNamespace(
+            tp_size=ep,
+            moe_tp_size=1,
+            moe_ep_size=ep,
+            moe_ep_rank=self.LOCAL_START // local_experts,
+        )
+        config = SimpleNamespace(
+            num_shared_experts=0,
+            num_local_experts=256,
+            num_experts_per_tok=8,
+            hidden_size=self.HIDDEN,
+            moe_hidden_size=self.HIDDEN,
+            moe_intermediate_size=self.HIDDEN,
+            output_multiplier=1.0,
+            routed_scaling_factor=1.0,
+            rms_norm_eps=1e-6,
+            post_norm_eps=1e-6,
+        )
+        quant = SimpleNamespace(
+            get_name=lambda: "quark",
+            quant_config={
+                "global_quant_config": {
+                    "weight": {"dtype": "fp4", "scale_format": "e8m0", "group_size": 32}
+                }
+            },
+            exclude_layers=[f"layers.{i}.mlp.experts" for i in self.BF16_LAYERS],
+        )
+        with (
+            torch.device("meta"),
+            patch.object(m, "get_parallel", return_value=parallel),
+            patch.object(m.mxfp4_moe, "COMPACT_A4_ENABLED", False),
+        ):
+            for idx in range(self.N_LAYERS):
+                layer = nn.Module()
+                layer.mlp = m.MuseSpark1xMoE(
+                    config, idx, False, f"layers.{idx}.mlp", quant_config=quant
+                )
+                self.assertEqual(
+                    layer.mlp.mxfp4_checkpoint, idx not in self.BF16_LAYERS
+                )
+                layers.append(layer)
         inner = nn.Module()
         inner.layers = nn.ModuleList(layers)
         return SimpleNamespace(model=inner)
