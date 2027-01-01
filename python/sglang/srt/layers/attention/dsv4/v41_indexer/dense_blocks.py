@@ -80,37 +80,38 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
         return BlockIds(blocks=self.blocks[rows], rows_per_request=rows_per_request)
 
 
+# Below 42 verify rows (e.g. C1..C6 with 6 rows/request), the five per-layer
+# all-gathers outweigh the SM120 paged-score savings at short live contexts.
+_VERIFY_TP_SHARD_MIN_ROWS = 42
+
+
 def _verify_row_shard(
     inputs: DecodeInputs, selector: TopKSelector
 ) -> Optional[RowShard]:
-    # Sharing the selection requires replicated queries. Overlapped
-    # Engram projections can diverge across TP ranks on SM120.
+    tp_shard = envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD
+    enabled = tp_shard.get() if tp_shard.is_set() else True
+    rows = inputs.req_rows.numel()
     if not (
-        inputs.is_verify
-        and envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.get()
+        enabled
+        and rows >= _VERIFY_TP_SHARD_MIN_ROWS
+        and inputs.is_verify
         and get_platform().is_sm120
         and inputs.compress_ratio == 1
         and selector.backend.is_sgl_kernel()
-        and envs.SGLANG_TOPK_V2_MODE.get() == 2
+        and envs.SGLANG_TOPK_V2_MODE.get() != 0
         and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
-        and not envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
     ):
         return None
     parallel = get_parallel()
     world = parallel.attn_tp_size
     if world == 1 or world != parallel.tp_size:
         return None
-    shard = RowShard(
+    return RowShard(
         group=parallel.attn_tp_group,
         rank=parallel.attn_tp_rank,
         world=world,
         row_align=1,
     )
-    # Check the last rank on all peers before committing to the collective.
-    rows = inputs.req_rows.numel()
-    if rows <= (world - 1) * shard.rows_per_rank(rows):
-        return None
-    return shard
 
 
 class DenseBlocksBackend:
@@ -139,6 +140,16 @@ class DenseBlocksBackend:
         if candidate_topk_blocks > 0 and (platform.is_sm90 or platform.is_sm120):
             # Paged decode selects, masks and maps blocks of this size only.
             assert candidate_block_size == CANDIDATE_BLOCK_SIZE
+        if (
+            platform.is_sm120
+            and torch.cuda.is_available()
+            and selector.backend.is_sgl_kernel()
+            and envs.SGLANG_TOPK_V2_MODE.get() != 0
+        ):
+            from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module
+
+            # Preload mode-2 top-k before larger verify graph buckets trigger it.
+            _jit_topk_v2_module(deterministic=True)
 
     def publish_prefill(self, inputs: PrefillInputs):
         if self.use_deep_gemm_publish:
@@ -183,23 +194,28 @@ class DenseBlocksBackend:
             return None
         if isinstance(d, PagedDecodeScores):
             topk_blocks = min(self.topk_blocks, -(-d.lmax // self.block_size))
-            nblocks, valid_lens = candidate_row_lens(
-                seq_lens=d.lens, topk_blocks=topk_blocks, block_size=self.block_size
-            )
-            blocks = self.selector.amax_blocks(
-                logits=d.scores,
-                seq_lens=d.lens,
-                nblocks=nblocks,
-                topk_blocks=topk_blocks,
-            )
-            if self.can_pack_decode_candidates and not inputs.is_verify:
-                candidates = _candidate_rows(
-                    blocks=blocks, nblocks=nblocks, valid_lens=valid_lens, d=d
-                )
+            if d.bs == 0:
+                blocks = d.lens.new_empty((0, topk_blocks))
+                candidates = d.lens.new_empty((0, d.lmax), dtype=torch.bool)
             else:
-                candidates = candidate_block_mask(
-                    blocks=blocks, width=d.lmax, block_size=self.block_size
+                nblocks, valid_lens = candidate_row_lens(
+                    seq_lens=d.lens, topk_blocks=topk_blocks, block_size=self.block_size
                 )
+                blocks = self.selector.amax_blocks(
+                    logits=d.scores,
+                    seq_lens=d.lens,
+                    nblocks=nblocks,
+                    topk_blocks=topk_blocks,
+                    deterministic=d.row_shard is not None,
+                )
+                if self.can_pack_decode_candidates and not inputs.is_verify:
+                    candidates = _candidate_rows(
+                        blocks=blocks, nblocks=nblocks, valid_lens=valid_lens, d=d
+                    )
+                else:
+                    candidates = candidate_block_mask(
+                        blocks=blocks, width=d.lmax, block_size=self.block_size
+                    )
             # Paged consumers read only decode_candidates, so the blocks' order is free.
             published = BlockIds(
                 blocks=blocks,

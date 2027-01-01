@@ -1633,7 +1633,7 @@ struct TopKKernel {
         .with_device(device_)
         .verify(scores);
     // Mode 2: the cluster paths' tie keys hold a 20-bit row index.
-    if constexpr (impl::kDeterministic) {
+    if constexpr (impl::kDeterministic && SUPPORT_CLUSTER) {
       RuntimeCheck(
           L.unwrap() <= (1u << impl::kDeterministicIdxBits), "deterministic top-k: rows of at most 2^20 scores");
     }
@@ -1767,7 +1767,7 @@ struct TopKKernel {
         .ensure_alignment(16)
         .verify(scores);
     // Mode 2: the cluster paths' tie keys hold a 20-bit row index.
-    if constexpr (impl::kDeterministic) {
+    if constexpr (impl::kDeterministic && SUPPORT_CLUSTER) {
       RuntimeCheck(
           L.unwrap() <= (1u << impl::kDeterministicIdxBits), "deterministic top-k: rows of at most 2^20 scores");
     }

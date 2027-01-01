@@ -491,7 +491,8 @@ def test_verify_shard_remaps_logical_positions():
         dst[:2] = ints([[1, 3, -1, -1], [2, -1, -1, -1]])
         dst[2:] = local
 
-    def select(scores, lens, *, out, plan):
+    def select(scores, lens, *, out, plan, deterministic=False):
+        assert deterministic
         out.copy_(ints([[2, 1, 3, 0]]))
 
     group = SimpleNamespace(all_gather_into_tensor=gather)

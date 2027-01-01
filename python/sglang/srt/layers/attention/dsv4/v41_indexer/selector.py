@@ -115,12 +115,15 @@ class TopKSelector:
         *,
         out: torch.Tensor,
         plan: Optional[torch.Tensor],
+        deterministic: bool = False,
     ) -> None:
         """Each row's top-k positions among its first ``lens`` columns; ``plan``, the
         top-k v2 plan of ``lens``, is read by sgl-kernel only."""
         if self.backend.is_sgl_kernel():
             assert plan is not None, "sgl-kernel raw top-k needs the top-k v2 plan"
-            topk_transform_paged_v2(scores, lens, None, out, 1, plan)
+            topk_transform_paged_v2(
+                scores, lens, None, out, 1, plan, deterministic=deterministic
+            )
             return
         self._positions(scores, lens, out)
 
@@ -135,11 +138,19 @@ class TopKSelector:
         seq_lens: torch.Tensor,
         nblocks: torch.Tensor,
         topk_blocks: int,
+        *,
+        deterministic: bool = False,
     ) -> torch.Tensor:
         """``[rows, topk_blocks]`` ids of the blocks of 8 with the largest maxima among
         each row's first ``seq_lens`` positions, the newest block always kept."""
         if self.backend.is_sgl_kernel():
-            return amax_topk_blocks(logits, seq_lens, nblocks, topk_blocks)
+            return amax_topk_blocks(
+                logits,
+                seq_lens,
+                nblocks,
+                topk_blocks,
+                deterministic=deterministic,
+            )
         blocks = torch.empty(
             (logits.shape[0], topk_blocks), dtype=torch.int32, device=logits.device
         )

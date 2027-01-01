@@ -1,5 +1,6 @@
 """TP row sharding for the V4.1 prefill and verify indexers."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -84,13 +85,29 @@ class TestPrefillQueryView(CustomTestCase):
 
 
 class TestVerifyRowShard(CustomTestCase):
-    def shard(self, rows, rank, *, overlap=False, topk=2, tp=8, ratio=1, verify=True):
+    def shard(
+        self,
+        rows,
+        rank,
+        *,
+        flag=None,
+        overlap=True,
+        topk=1,
+        tp=8,
+        ratio=1,
+        verify=True,
+    ):
         selector = TopKSelector(DSATopKBackend.SGL_KERNEL)
         inputs = SimpleNamespace(
             req_rows=torch.empty(rows), compress_ratio=ratio, is_verify=verify
         )
         parallel = SimpleNamespace(
             attn_tp_rank=rank, attn_tp_group=None, attn_tp_size=8, tp_size=tp
+        )
+        flag_ctx = (
+            envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.override(flag)
+            if flag is not None
+            else patch.dict("os.environ", {}, clear=False)
         )
         with (
             patch.object(
@@ -99,37 +116,137 @@ class TestVerifyRowShard(CustomTestCase):
                 return_value=SimpleNamespace(is_sm120=True),
             ),
             patch.object(dense_blocks, "get_parallel", return_value=parallel),
-            envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.override(True),
+            flag_ctx,
             envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
             envs.SGLANG_TOPK_V2_MODE.override(topk),
             envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(overlap),
         ):
-            return dense_blocks._verify_row_shard(inputs, selector)
+            if flag is None:
+                os.environ.pop("SGLANG_OPT_DSV4_INDEXER_TP_SHARD", None)
+                envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.clear()
+            try:
+                return dense_blocks._verify_row_shard(inputs, selector)
+            finally:
+                if flag is None:
+                    envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.clear()
 
-    def test_contiguous_rows(self):
-        for rows, per_rank in ((72, 9), (102, 13), (120, 15)):
+    def test_contiguous_rows_and_empty_trailing_rank(self):
+        for rows, per_rank in ((42, 6), (72, 9), (102, 13), (120, 15)):
             for rank in range(8):
                 with self.subTest(rows=rows, rank=rank):
                     shard = self.shard(rows, rank)
+                    self.assertIsNotNone(shard)
                     self.assertEqual(shard.rows_per_rank(rows), per_rank)
+                    start = min(rank * per_rank, rows)
                     self.assertEqual(
                         shard.local_rows(rows),
-                        slice(rank * per_rank, min(rows, (rank + 1) * per_rank)),
+                        slice(start, min(rows, start + per_rank)),
                     )
 
     def test_replicated_fallback(self):
-        # At 42 rows the last rank would be empty. All ranks must skip the gather.
-        for rank in range(8):
-            self.assertIsNone(self.shard(42, rank))
+        for rows in (6, 24, 36, 41):
+            for flag in (None, True):
+                with self.subTest(rows=rows, flag=flag):
+                    self.assertIsNone(self.shard(rows, 0, flag=flag))
         for kwargs in (
-            dict(overlap=True),
-            dict(topk=1),
+            dict(flag=False),
+            dict(topk=0),
             dict(tp=16),
             dict(verify=False),
             dict(ratio=2),
         ):
             with self.subTest(**kwargs):
                 self.assertIsNone(self.shard(72, 0, **kwargs))
+
+    def test_empty_trailing_rank_participates_in_all_gather(self):
+        from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+        from sglang.srt.layers.attention.dsv4.v41_indexer.types import DecodeInputs
+
+        rows, topk, lmax = 42, 8, 64
+        gathered_inputs = []
+
+        class Group:
+            def all_gather_into_tensor(self, out, local):
+                gathered_inputs.append(local.clone())
+                out.fill_(-1)
+                out[:rows] = torch.arange(rows * topk, dtype=torch.int32).view(
+                    rows, topk
+                ) % lmax
+
+        parallel = SimpleNamespace(
+            attn_tp_rank=7, attn_tp_group=Group(), attn_tp_size=8, tp_size=8
+        )
+        selector = TopKSelector(DSATopKBackend.SGL_KERNEL)
+        req_to_token = (
+            torch.arange(7 * 128, dtype=torch.int32).view(7, 128) + 1000
+        )
+        pool = SimpleNamespace(
+            get_index_k_with_scale_buffer=lambda _: torch.zeros(
+                (4, 64 * 68), dtype=torch.uint8
+            )
+        )
+        indexer = SimpleNamespace(
+            index_topk=topk,
+            queries=lambda q_lora, freqs: torch.zeros((rows, 32, 128)),
+            head_weights=lambda x: torch.zeros((rows, 32)),
+        )
+        with patch.object(
+            dense_blocks,
+            "get_platform",
+            return_value=SimpleNamespace(is_sm90=False, is_sm120=True),
+        ), patch.object(
+            dense_blocks.torch.cuda, "is_available", return_value=False
+        ), patch.object(
+            scoring,
+            "get_platform",
+            return_value=SimpleNamespace(is_sm90=False, is_sm120=True),
+        ), patch.object(
+            dense_blocks, "get_parallel", return_value=parallel
+        ), patch.object(
+            scoring,
+            "flat_selection_slots",
+            side_effect=lambda raw, starts, flat, out: out[: raw.shape[0]].copy_(
+                flat[starts[:, None] + raw.long()]
+            ),
+        ):
+            backend = dense_blocks.DenseBlocksBackend(
+                token_to_kv_pool=pool,
+                req_to_token=req_to_token,
+                candidate_topk_blocks=16,
+                candidate_block_size=8,
+                use_deep_gemm_publish=False,
+                use_deep_gemm_consume=False,
+                selector=selector,
+            )
+            out_pub = torch.full((rows, topk), -9, dtype=torch.int32)
+            out_con = torch.full((rows, topk), -9, dtype=torch.int32)
+            base_kwargs = dict(
+                indexer=indexer,
+                compress_ratio=1,
+                freqs_cis=torch.ones((128, 64), dtype=torch.complex64),
+                x=torch.zeros((rows, 1)),
+                q_lora=torch.zeros((rows, 1)),
+                positions=torch.full((rows,), 31, dtype=torch.int32),
+                req_rows=torch.arange(7, dtype=torch.int32).repeat_interleave(6),
+                paged_metadata=SimpleNamespace(
+                    max_compressed_seq_len=lmax, rows_per_request=6
+                ),
+                is_verify=True,
+            )
+            published = backend.publish_decode(
+                DecodeInputs(layer_id=0, out_page_indices=out_pub, **base_kwargs)
+            )
+            self.assertEqual(published.blocks.shape, (0, 8))
+            backend.consume_decode(
+                DecodeInputs(layer_id=1, out_page_indices=out_con, **base_kwargs),
+                published,
+            )
+        self.assertEqual(len(gathered_inputs), 2)
+        for local in gathered_inputs:
+            self.assertEqual(local.shape, (6, topk))
+            self.assertTrue(torch.all(local == -1).item())
+        self.assertTrue(torch.equal(out_pub, out_con))
+        self.assertTrue(torch.all(out_pub >= 1000).item())
 
 
 if __name__ == "__main__":

@@ -4475,6 +4475,21 @@ class DeepseekV4Model(nn.Module):
         ]
         if not layer_ids:
             return None
+        # FlashInfer's CUTLASS/TRTLLM MXFP8 GEMMs share mutable workspace across
+        # streams (flashinfer#7675), which can diverge TP-replicated projections.
+        if any(
+            getattr(
+                getattr(self.layers[i].engram.wkv, "quant_method", None),
+                "mxfp8_dense_backend",
+                None,
+            )
+            in (
+                Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
+                Mxfp8DenseGemmBackend.FLASHINFER_TRTLLM,
+            )
+            for i in layer_ids
+        ):
+            return None
         current_stream = torch.cuda.current_stream()
         # Every rank looks up in layer order: the lookups' TP all-reduces stay here.
         embs = [

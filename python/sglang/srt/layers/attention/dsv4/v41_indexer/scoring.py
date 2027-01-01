@@ -648,27 +648,31 @@ def decode_scores(
             req, lens = req[rows], lens[rows]
             bs = req.shape[0]
         lens = lens.to(torch.int32)
-        # Prepare the device-side plan before scoring, away from its top-k consumer.
-        plan = plan_topk_v2(lens) if compute_topk_plan else None
-        scores = fp4_index_logits_paged(
-            q,
-            weights,
-            req,
-            req_to_token,
-            lens,
-            table,
-            table.shape[1] // 68,
-            lmax,
-            ratio,
-            candidate_mask,
-            workspace=workspace,
-            rows_per_request=(
-                metadata.rows_per_request
-                if inputs.is_verify
-                and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
-                else 1
-            ),
-        )
+        if bs == 0:
+            plan = None
+            scores = q.new_empty((0, lmax), dtype=torch.float32)
+        else:
+            # Prepare the device-side plan before scoring, away from its top-k consumer.
+            plan = plan_topk_v2(lens) if compute_topk_plan else None
+            scores = fp4_index_logits_paged(
+                q,
+                weights,
+                req,
+                req_to_token,
+                lens,
+                table,
+                table.shape[1] // 68,
+                lmax,
+                ratio,
+                candidate_mask,
+                workspace=workspace,
+                rows_per_request=(
+                    metadata.rows_per_request
+                    if inputs.is_verify
+                    and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
+                    else 1
+                ),
+            )
         return PagedDecodeScores(
             bs=bs,
             lmax=lmax,
@@ -701,27 +705,38 @@ def select_decode(
 ) -> None:
     k = min(topk, d.lmax)
     if isinstance(d, PagedDecodeScores):
-        idx = torch.empty((d.bs, k), dtype=torch.int32, device=d.scores.device)
-        selector.raw(d.scores, d.lens, out=idx, plan=d.plan)
-        pages = inputs.out_page_indices
         shard = d.row_shard
-        raw = None
-        if shard is not None:
-            rows = inputs.req_rows.numel()
-            # The finish kernel pads a short final share with -1.
-            pages = pages[: shard.rows_per_rank(rows)]
-            raw = torch.empty_like(pages)
-        finish_paged_indexer_topk(
-            idx,
-            d.scores,
-            d.lens,
-            d.req,
-            d.req_to_token,
-            pages,
-            raw,
-            d.ratio,
-            d.has_candidate_mask,
-        )
+        rows = inputs.req_rows.numel()
+        if shard is not None and d.bs == 0:
+            raw = inputs.out_page_indices.new_full(
+                (shard.rows_per_rank(rows), inputs.out_page_indices.shape[1]), -1
+            )
+        else:
+            idx = torch.empty((d.bs, k), dtype=torch.int32, device=d.scores.device)
+            selector.raw(
+                d.scores,
+                d.lens,
+                out=idx,
+                plan=d.plan,
+                deterministic=shard is not None,
+            )
+            pages = inputs.out_page_indices
+            raw = None
+            if shard is not None:
+                # The finish kernel pads a short final share with -1.
+                pages = pages[: shard.rows_per_rank(rows)]
+                raw = torch.empty_like(pages)
+            finish_paged_indexer_topk(
+                idx,
+                d.scores,
+                d.lens,
+                d.req,
+                d.req_to_token,
+                pages,
+                raw,
+                d.ratio,
+                d.has_candidate_mask,
+            )
         if shard is not None:
             # Gather logical indices. Each peer has its own physical KV slots.
             starts = inputs.req_rows.long() * d.req_to_token.stride(0)
