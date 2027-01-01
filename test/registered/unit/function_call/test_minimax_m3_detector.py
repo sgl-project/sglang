@@ -666,6 +666,174 @@ class TestMinimaxM3SchemaLessContainers(CustomTestCase):
         self.assertEqual(json.loads(stream_args), expected)
 
 
+class TestMinimaxM3NestedSameNameTags(CustomTestCase):
+    def setUp(self):
+        self.tools = [
+            function_tool(
+                name="nested_same",
+                description="Nested object with repeated tag name",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "item": {
+                            "type": "object",
+                            "properties": {
+                                "item": {"type": "string"},
+                                "item_id": {"type": "string"},
+                                "tag": {"type": "string"},
+                            },
+                        },
+                        "other": {
+                            "type": "object",
+                            "properties": {"item": {"type": "string"}},
+                        },
+                    },
+                },
+            ),
+        ]
+
+    def _stream_chunks(self, chunks, tools=None):
+        tools = self.tools if tools is None else tools
+        detector = MinimaxM3Detector()
+        all_calls = []
+        for chunk in chunks:
+            all_calls.extend(detector.parse_streaming_increment(chunk, tools).calls)
+        all_calls.extend(detector.finish(tools).calls)
+        collected = _collect_streamed_tool_calls(all_calls)
+        return [
+            {"name": c["name"], "args": json.loads(c["parameters"])} for c in collected
+        ]
+
+    def _assert_matches_non_stream(self, wire, expected, chunk_sizes=(1, 2, 3, 7)):
+        result = MinimaxM3Detector().detect_and_parse(wire, self.tools)
+        non_stream = [
+            {"name": c.name, "args": json.loads(c.parameters)} for c in result.calls
+        ]
+        self.assertEqual(non_stream, expected)
+        for size in (*chunk_sizes, len(wire)):
+            with self.subTest(chunk_size=size):
+                chunks = [wire[i : i + size] for i in range(0, len(wire), size)]
+                self.assertEqual(self._stream_chunks(chunks), expected)
+
+    def test_nested_same_name_object_and_all_single_splits(self):
+        wire = _wire(
+            "<tool_call>",
+            '<invoke name="nested_same">',
+            "<item>",
+            "<item>inner",
+            "</item>",
+            "<tag>after",
+            "</tag>",
+            "</item>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        expected = [
+            {"name": "nested_same", "args": {"item": {"item": "inner", "tag": "after"}}}
+        ]
+        self._assert_matches_non_stream(wire, expected)
+        for split in range(1, len(wire)):
+            with self.subTest(split=split):
+                self.assertEqual(
+                    self._stream_chunks((wire[:split], wire[split:])), expected
+                )
+
+    def test_three_levels_of_same_name_tags(self):
+        """Both inner items must close before the outer item's next field."""
+        inner = {"type": "object", "properties": {"item": {"type": "string"}}}
+        outer = {
+            "type": "object",
+            "properties": {"item": inner, "tag": {"type": "string"}},
+        }
+        self.tools.append(
+            function_tool(
+                name="nested_deep",
+                parameters={"type": "object", "properties": {"item": outer}},
+            )
+        )
+        wire = _wire(
+            "<tool_call>",
+            '<invoke name="nested_deep">',
+            "<item>",
+            "<item>",
+            "<item>leaf",
+            "</item>",
+            "</item>",
+            "<tag>after",
+            "</tag>",
+            "</item>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        args = {"item": {"item": {"item": "leaf"}, "tag": "after"}}
+        self._assert_matches_non_stream(wire, [{"name": "nested_deep", "args": args}])
+
+    def test_prefix_collision_whitespace_and_plain_xml_text(self):
+        cases = {
+            "prefix_collision": (
+                _wire(
+                    "<tool_call>",
+                    '<invoke name="nested_same">',
+                    "<item>",
+                    "<item_id>1",
+                    "</item_id>",
+                    "<tag>after",
+                    "</tag>",
+                    "</item>",
+                    "</invoke>",
+                    "</tool_call>",
+                ),
+                [
+                    {
+                        "name": "nested_same",
+                        "args": {"item": {"item_id": "1", "tag": "after"}},
+                    }
+                ],
+            ),
+            "whitespace_inside_tags": (
+                _wire(
+                    "<tool_call>",
+                    '<invoke name="nested_same">',
+                    "<item>",
+                    "< item >inner",
+                    "</ item >",
+                    "<tag>after",
+                    "</tag>",
+                    "</item >",
+                    "</invoke>",
+                    "</tool_call>",
+                ),
+                [
+                    {
+                        "name": "nested_same",
+                        "args": {"item": {"item": "inner", "tag": "after"}},
+                    }
+                ],
+            ),
+            "plain_xml_without_namespace": (
+                _wire(
+                    "<tool_call>",
+                    '<invoke name="nested_same">',
+                    "<item>",
+                    "<tag><item>literal</item>",
+                    "</tag>",
+                    "</item>",
+                    "</invoke>",
+                    "</tool_call>",
+                ),
+                [
+                    {
+                        "name": "nested_same",
+                        "args": {"item": {"tag": "<item>literal</item>"}},
+                    }
+                ],
+            ),
+        }
+        for name, (wire, expected) in cases.items():
+            with self.subTest(case=name):
+                self._assert_matches_non_stream(wire, expected, chunk_sizes=(1, 3))
+
+
 class TestMinimaxM3WithoutTools(CustomTestCase):
     """A request that declares no tools still gets the model's tool call parsed."""
 
