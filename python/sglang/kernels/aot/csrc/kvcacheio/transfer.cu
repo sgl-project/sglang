@@ -4,6 +4,7 @@
 #include <c10/util/irange.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -1107,6 +1108,111 @@ inline void transfer_kv_page_first_direct_impl(
   return;
 
 #else
+  struct PageRun {
+    int64_t first_page;
+    int64_t page_count;
+  };
+
+  // Each run needs a 2D copy per layer and buffer. On H200, batching
+  // is faster for many short runs of wide rows.
+  constexpr int64_t kMinPagesPerRun = IsLf2Pf ? 8 : 4;
+  constexpr int64_t kFewRuns = IsLf2Pf ? 16 : 1;
+  constexpr int64_t kMinPagesPerRunMany = IsLf2Pf ? 12 : 8;
+  constexpr size_t kSmallRowBytes = IsLf2Pf ? 8 * 1024 : 16 * 1024;
+  size_t row_bytes = 0;
+  int64_t max_runs = 0;
+  if (num_pages >= kMinPagesPerRun && !src_ptrs.empty() && !dst_ptrs.empty()) {
+    const auto& layer_first = IsLf2Pf ? src_ptrs[0] : dst_ptrs[0];
+    const auto& page_first = IsLf2Pf ? dst_ptrs[0] : src_ptrs[0];
+    row_bytes = static_cast<size_t>(page_size) * layer_first.stride(0) * page_first.element_size();
+    max_runs = num_pages / kMinPagesPerRun;
+    if (row_bytes > kSmallRowBytes && max_runs > kFewRuns) {
+      max_runs = std::max(kFewRuns, num_pages / kMinPagesPerRunMany);
+    }
+  }
+
+  std::vector<PageRun> page_runs;
+  page_runs.reserve(max_runs);
+  for (int64_t page = 0; max_runs > 0 && page < num_pages; ++page) {
+    const int64_t offset = page * page_size;
+    if (page > 0 && src_indices_ptr[offset] == src_indices_ptr[offset - page_size] + page_size &&
+        dst_indices_ptr[offset] == dst_indices_ptr[offset - page_size] + page_size) {
+      ++page_runs.back().page_count;
+      continue;
+    }
+    // Stop at the first excess run and batch the whole transfer.
+    if (static_cast<int64_t>(page_runs.size()) == max_runs) {
+      page_runs.clear();
+      break;
+    }
+    page_runs.push_back({page, 1});
+  }
+
+  if (!page_runs.empty()) {
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if constexpr (IsLf2Pf) {
+      const bool is_mla = dst_ptrs.size() == 1;
+      const int64_t num_layers = is_mla ? src_ptrs.size() : src_ptrs.size() / 2;
+      const int64_t dst_stride0 = dst_ptrs[0].stride(0);
+      const int64_t dst_stride1 = dst_ptrs[0].stride(1);
+      const int64_t src_stride0 = src_ptrs[0].stride(0);
+      const int64_t elem_size = dst_ptrs[0].element_size();
+      const size_t dst_pitch = static_cast<size_t>(dst_stride0) * elem_size;
+
+      for (const auto& run : page_runs) {
+        const int64_t src_start = src_indices_ptr[run.first_page * page_size];
+        const int64_t dst_page = dst_indices_ptr[run.first_page * page_size] / page_size;
+        for (int64_t layer = 0; layer < num_layers; ++layer) {
+          const char* src_k =
+              static_cast<const char*>(src_ptrs[layer].data_ptr()) + src_start * src_stride0 * elem_size;
+          char* dst_k = static_cast<char*>(dst_ptrs[0].data_ptr()) + dst_page * dst_stride0 * elem_size +
+                        (start_layer_id + layer) * dst_stride1 * elem_size;
+          C10_CUDA_CHECK(cudaMemcpy2DAsync(
+              dst_k, dst_pitch, src_k, row_bytes, row_bytes, run.page_count, cudaMemcpyDeviceToHost, stream));
+
+          if (!is_mla) {
+            const char* src_v =
+                static_cast<const char*>(src_ptrs[layer + num_layers].data_ptr()) + src_start * src_stride0 * elem_size;
+            char* dst_v = static_cast<char*>(dst_ptrs[1].data_ptr()) + dst_page * dst_stride0 * elem_size +
+                          (start_layer_id + layer) * dst_stride1 * elem_size;
+            C10_CUDA_CHECK(cudaMemcpy2DAsync(
+                dst_v, dst_pitch, src_v, row_bytes, row_bytes, run.page_count, cudaMemcpyDeviceToHost, stream));
+          }
+        }
+      }
+    } else {
+      const bool is_mla = src_ptrs.size() == 1;
+      const int64_t num_layers = is_mla ? dst_ptrs.size() : dst_ptrs.size() / 2;
+      const int64_t src_stride0 = src_ptrs[0].stride(0);
+      const int64_t src_stride1 = src_ptrs[0].stride(1);
+      const int64_t dst_stride0 = dst_ptrs[0].stride(0);
+      const int64_t elem_size = src_ptrs[0].element_size();
+      const size_t src_pitch = static_cast<size_t>(src_stride0) * elem_size;
+
+      for (const auto& run : page_runs) {
+        const int64_t src_page = src_indices_ptr[run.first_page * page_size] / page_size;
+        const int64_t dst_start = dst_indices_ptr[run.first_page * page_size];
+        for (int64_t layer = 0; layer < num_layers; ++layer) {
+          const char* src_k = static_cast<const char*>(src_ptrs[0].data_ptr()) + src_page * src_stride0 * elem_size +
+                              (start_layer_id + layer) * src_stride1 * elem_size;
+          char* dst_k = static_cast<char*>(dst_ptrs[layer].data_ptr()) + dst_start * dst_stride0 * elem_size;
+          C10_CUDA_CHECK(cudaMemcpy2DAsync(
+              dst_k, row_bytes, src_k, src_pitch, row_bytes, run.page_count, cudaMemcpyHostToDevice, stream));
+
+          if (!is_mla) {
+            const char* src_v = static_cast<const char*>(src_ptrs[1].data_ptr()) + src_page * src_stride0 * elem_size +
+                                (start_layer_id + layer) * src_stride1 * elem_size;
+            char* dst_v =
+                static_cast<char*>(dst_ptrs[layer + num_layers].data_ptr()) + dst_start * dst_stride0 * elem_size;
+            C10_CUDA_CHECK(cudaMemcpy2DAsync(
+                dst_v, row_bytes, src_v, src_pitch, row_bytes, run.page_count, cudaMemcpyHostToDevice, stream));
+          }
+        }
+      }
+    }
+    return;
+  }
+
   // Driver capability gate: only use cudaMemcpyBatchAsync on CUDA 12.8+ drivers.
   int driver_version = 0;
   cudaError_t driver_version_err = cudaDriverGetVersion(&driver_version);
