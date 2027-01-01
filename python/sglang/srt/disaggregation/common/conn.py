@@ -2899,7 +2899,7 @@ class CommonKVManager(BaseKVManager):
             )
         from sglang.srt.disaggregation.common.staging_buffer import (
             compute_head_slice_params,
-            resolve_total_kv_heads,
+            resolve_swa_total_kv_heads,
         )
 
         src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, num_layers = (
@@ -2929,7 +2929,7 @@ class CommonKVManager(BaseKVManager):
                 f"prefill={len(src_page_indices)}, decode={len(dst_page_indices)}"
             )
 
-        total_kv_heads = resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        total_kv_heads = resolve_swa_total_kv_heads(self.kv_args, self.attn_tp_size)
         src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
             src_attn_tp_size=self.attn_tp_size,
             dst_attn_tp_size=dst_attn_tp_size,

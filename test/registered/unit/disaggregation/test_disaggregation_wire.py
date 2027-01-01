@@ -2502,6 +2502,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         src_ptrs,
         item_len,
         state_type=StateType.SWA,
+        full_total_heads=None,
     ):
         prefill = object.__new__(backend)
         prefill.attn_tp_size = prefill_tp
@@ -2511,7 +2512,10 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             engine_rank=src_rank,
             gpu_id=0,
             page_size=self.PAGE_SIZE,
-            total_kv_head_num=total_heads,
+            total_kv_head_num=(
+                full_total_heads if full_total_heads is not None else total_heads
+            ),
+            swa_total_kv_head_num=(total_heads if full_total_heads is not None else 0),
             prefill_start_layer=0,
             state_types=[state_type],
             state_data_ptrs=[src_ptrs],
@@ -2549,6 +2553,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         decode_tp,
         total_heads,
         state_type=StateType.SWA,
+        full_total_heads=None,
     ):
         if state_type == StateType.DRAFT_RING:
             src_items, dst_items, tokens_per_item = (
@@ -2622,6 +2627,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     src_ptrs=src_ptrs,
                     item_len=src_item_len,
                     state_type=state_type,
+                    full_total_heads=full_total_heads,
                 )
                 prefill._tp_up_scratch = self._scratch_pool(scratch)
                 with patch(
@@ -3070,6 +3076,85 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     total_heads=total_heads,
                     state_type=StateType.DRAFT_RING,
                 )
+
+    def test_swa_distinct_head_count_uses_swa_total_kv_heads(self):
+        # Gemma-4 26B (2 full vs 8 SWA) and 31B (4 full vs 16 SWA) under
+        # heterogeneous TP-up and TP-down layouts (#63794).
+        for backend, send, topologies in (
+            (
+                MooncakeKVManager,
+                self._send_mooncake,
+                ((2, 4, 2, 8), (4, 2, 2, 8), (4, 8, 4, 16)),
+            ),
+            (
+                NixlKVManager,
+                self._send_nixl,
+                ((2, 4, 2, 8), (4, 2, 2, 8), (4, 8, 4, 16)),
+            ),
+        ):
+            for prefill_tp, decode_tp, full_heads, swa_heads in topologies:
+                with self.subTest(
+                    backend=backend.__name__,
+                    prefill_tp=prefill_tp,
+                    decode_tp=decode_tp,
+                    full_heads=full_heads,
+                    swa_heads=swa_heads,
+                ):
+                    self._check_transfer(
+                        backend=backend,
+                        send=send,
+                        prefill_tp=prefill_tp,
+                        decode_tp=decode_tp,
+                        total_heads=swa_heads,
+                        full_total_heads=full_heads,
+                    )
+
+    def test_nixl_packed_swa_uses_swa_total_kv_heads(self):
+        # Regression for #63794: _send_packed_kvcache for StateType.SWA must
+        # resolve swa_total_kv_head_num instead of full-attention total_kv_head_num.
+        page_size = 64
+        head_bytes = 512  # e.g. 256 head_dim * 2 B (bf16)
+        src_tp, dst_tp = 2, 4
+        full_heads, swa_heads = 2, 8
+        src_item_len = page_size * (swa_heads // src_tp) * head_bytes
+        dst_item_len = page_size * (swa_heads // dst_tp) * head_bytes
+
+        mgr = object.__new__(NixlKVManager)
+        mgr.attn_tp_size = src_tp
+        mgr.kv_args = SimpleNamespace(
+            engine_rank=0,
+            page_size=page_size,
+            total_kv_head_num=full_heads,
+            kv_head_num=max(1, full_heads // src_tp),
+            swa_total_kv_head_num=swa_heads,
+            state_types=[StateType.SWA],
+            state_data_ptrs=[[0x1000, 0x2000]],
+            state_item_lens=[[src_item_len, src_item_len]],
+        )
+        peer = SimpleNamespace(
+            remote="decode",
+            keys=SimpleNamespace(state=[[0, 1]]),
+            layout=SimpleNamespace(
+                attn_tp_size=dst_tp,
+                tp_rank=1,
+                state_item_lens=[[dst_item_len, dst_item_len]],
+                state_data_lens=[[dst_item_len * 8, dst_item_len * 8]],
+            ),
+        )
+        packer = Mock()
+        mgr._send_packed_kvcache(
+            packer=packer,
+            peer=peer,
+            src_pages=[0],
+            dst_pages=[0],
+            state_index=0,
+        )
+        packer.send.assert_called_once()
+        kwargs = packer.send.call_args.kwargs
+        self.assertEqual(kwargs["src_page_bytes"], src_item_len)
+        self.assertEqual(kwargs["dst_page_bytes"], dst_item_len)
+        # Rank 0 holds SWA heads [0..3]; decode rank 1 needs heads [2..3].
+        self.assertEqual(kwargs["head_offset_bytes"], 2 * head_bytes)
 
     def test_unsliceable_layouts_are_rejected(self):
         prefill = object.__new__(CommonKVManager)

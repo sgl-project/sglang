@@ -3472,6 +3472,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> int:
         from sglang.srt.disaggregation.common.staging_buffer import (
             compute_head_slice_params,
+            resolve_swa_total_kv_heads,
             resolve_total_kv_heads,
         )
 
@@ -3516,6 +3517,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             x != dst_item for x in dst_lens
         ):
             raise RuntimeError(f"TP-up gather: non-uniform {st} item lens")
+        target_total_heads = (
+            resolve_swa_total_kv_heads(self.kv_args, self.attn_tp_size)
+            if st == StateType.SWA
+            else resolve_total_kv_heads(self.kv_args, self.attn_tp_size)
+        )
         total_heads = tp_up_gather.state_total_heads(
             st=st,
             src_item=src_item,
@@ -3523,7 +3529,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             tokens_per_item=tokens_per_item,
             src_tp=self.attn_tp_size,
             dst_tp=dst_attn_tp_size,
-            target_total_heads=resolve_total_kv_heads(self.kv_args, self.attn_tp_size),
+            target_total_heads=target_total_heads,
             ring_heads_per_rank=(
                 self.kv_args.draft_kv_ring_head_num if st == StateType.DRAFT_RING else 0
             ),
