@@ -1,9 +1,11 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from sglang.srt.mem_cache.cpp_utils import native_hash
 from sglang.srt.utils.cpp_extension_loader import load_extension_with_recovery
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -61,6 +63,32 @@ def test_broken_extension_is_rebuilt_under_the_same_lock(tmp_path: Path):
     assert result is expected
     assert build_directory.is_dir()
     assert load.call_count == 2
+
+
+def test_hicache_recovery_leaves_other_hosts_lock_intact(tmp_path: Path, monkeypatch):
+    """A peer building on the same mount can have a live PyTorch lock."""
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        native_hash, "sys", SimpleNamespace(platform="linux", byteorder="little")
+    )
+
+    def build_on(host):
+        # Simulate a fresh worker without polluting the process's module cache.
+        with patch("socket.gethostname", return_value=host):
+            return native_hash._load_native_hash_module.__wrapped__()
+
+    with patch(
+        "torch.utils.cpp_extension.load",
+        side_effect=lambda **kwargs: Path(kwargs["build_directory"]),
+    ):
+        first = build_on("worker-a")
+        lock = first / "lock"
+        lock.touch()
+        build_on("worker-b")
+        assert lock.exists()
+        # Another rank on the first host still reuses its cache and recovers.
+        assert build_on("worker-a") == first
+        assert not lock.exists()
 
 
 if __name__ == "__main__":
