@@ -61,12 +61,14 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
     is_gfx95_supported,
+    is_gfx1250_supported,
     is_hip,
     is_xpu,
 )
 
 _is_cpu = is_cpu() and cpu_has_amx_support()
 _is_gfx95_supported = is_gfx95_supported()
+_is_gfx1250_supported = is_gfx1250_supported()
 _is_hip = is_hip()
 _model_ops = current_platform.get_dsv4_model_ops()
 _is_xpu = is_xpu()
@@ -393,8 +395,10 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     )
 
     parts = bf16_parts = None
-    hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
-    min_bf16_rows = 16 if get_platform().device_sm == 103 else 32
+    hopper_medium = get_platform().is_sm90 and 2 <= x_flat.shape[0] < 4096
+    min_bf16_rows = (
+        2 if get_platform().is_sm90 else (16 if get_platform().device_sm == 103 else 32)
+    )
     if (
         x.is_cuda
         and x_flat.shape[0] >= min_bf16_rows
@@ -409,20 +413,27 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     bf16_decode_grid = (
         bf16_parts is not None
-        and get_platform().is_sm100
-        and get_platform().device_sm != 107
+        and (
+            (get_platform().is_sm100 and get_platform().device_sm != 107)
+            or get_platform().is_sm90
+        )
         and x_flat.shape[0] <= 256
     )
     use_bf16_projection = bf16_parts is not None and (
         hopper_medium or bf16_decode_grid or 4096 <= x_flat.shape[0] <= 65536
     )
     hopper_fused_stats = get_platform().is_sm90 and (
-        x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
+        x.shape[0] == 1 or (bf16_parts is not None and 2 <= x.shape[0] <= 65536)
     )
-    # gfx950 uses the fused Triton port at every row count (MI350X).
-    use_fused_stats = _is_gfx95_supported or (
-        torch.version.cuda is not None
-        and (get_platform().is_blackwell or hopper_fused_stats)
+    # gfx950 and gfx1250 use the fused Triton port at every row count. On gfx1250
+    # the fp32 F.linear below is slow at small M (24 output columns).
+    use_fused_stats = (
+        _is_gfx95_supported
+        or _is_gfx1250_supported
+        or (
+            torch.version.cuda is not None
+            and (get_platform().is_blackwell or hopper_fused_stats)
+        )
     )
     if _is_cpu:
         return hc_mix_stats_sinkhorn(

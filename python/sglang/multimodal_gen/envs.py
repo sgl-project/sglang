@@ -61,7 +61,6 @@ if TYPE_CHECKING:
     SGLANG_KITCHEN_INT8_MIN_SPLIT_N: int
     SGLANG_DISABLE_COSMOS3_GUARDRAILS: bool
     SGLANG_SANA_WM_SKIP_REFINER: bool
-    SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST: bool
     SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV: bool
     SGLANG_LTX2_TWO_STAGE_DEVICE_MODE: str | None
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None
@@ -214,6 +213,7 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_SOL_ATTN_BETA: str
     SGLANG_MAGI2_SM103_EP_OVERLAP: bool
     SGLANG_MAGI2_BASE_TIER: str
+    SGLANG_MAGI2_EXPERT_MXFP4: str
     SGLANG_MAGI2_SM103_FP8_MOE: bool
     SGLANG_MAGI2_FAST_LOAD: bool
     SGLANG_MAGI2_CPU_PARALLEL_LOAD: bool
@@ -228,18 +228,6 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_TURBO_VAE_FAST: bool
     SGLANG_MAGI2_EAR_FAST: bool
     SGLANG_MAGI2_ASYM_KV_MAX_GIB: str | None
-    SGLANG_MAGI2_EXPERT_MXFP4: str
-    SGLANG_MAGI2_MHMOE: str
-    SGLANG_MAGI2_MXFP8_ULYSSES: bool
-    SGLANG_MAGI2_NPU_MHC_BACKEND: str
-    SGLANG_MAGI2_NPU_PACKED_QKV: bool
-    SGLANG_MAGI2_NPU_QKV_FUSION: bool
-    SGLANG_MAGI2_PROJECTION_PREFETCH: bool
-    SGLANG_MAGI2_QWEN_NPU_GDN: str
-    SGLANG_MAGI2_SHARD_TEXT: bool
-    SGLANG_MAGI2_SHARED_EXPERT_OVERLAP: bool
-    SGLANG_MAGI2_STRIPED_PREFETCH: bool
-    SGLANG_MAGI2_W4A8: bool
     SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB: str | None
     SGLANG_MAGI2_ASYM_KV_OFFLOAD: str
     SGLANG_USE_ROCM_FLYDSL: bool
@@ -437,11 +425,6 @@ environment_variables["SGLANG_SANA_WM_SKIP_REFINER"] = lambda: (
     os.getenv("SGLANG_SANA_WM_SKIP_REFINER", "").strip().lower()
     in {"1", "true", "yes", "on"}
 )
-# MiniMax-H3 prepared Sage SubBlock attention fused pre/post kernels (set "0"
-# to run the unfused reference path).
-environment_variables["SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST"] = lambda: (
-    os.getenv("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
-)
 # Disable prepared Sage QKV Ulysses routing when set to "1" or "true".
 environment_variables["SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV"] = lambda: (
     os.getenv("SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV", "0").lower()
@@ -597,19 +580,6 @@ _register_bool("SGLANG_DIFFUSION_ENABLE_COSMOS3_STEP_MIXED_PRECISION", "true")
 # below). When neither is set, the checkpoint fully owns the behavior.
 _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_FIRST_STEPS", int, 3)
 _register_number("SGLANG_DIFFUSION_COSMOS3_STEP_MIXED_PRECISION_LAST_STEPS", int, 3)
-# MAGI-2 Ascend loading, precision and kernel selection.
-_register_str("SGLANG_MAGI2_EXPERT_MXFP4", "off")
-_register_str("SGLANG_MAGI2_MHMOE", "auto")
-_register_bool("SGLANG_MAGI2_MXFP8_ULYSSES")
-_register_str("SGLANG_MAGI2_NPU_MHC_BACKEND", "torch")
-_register_bool("SGLANG_MAGI2_NPU_PACKED_QKV")
-_register_bool("SGLANG_MAGI2_NPU_QKV_FUSION")
-_register_bool("SGLANG_MAGI2_PROJECTION_PREFETCH")
-_register_str("SGLANG_MAGI2_QWEN_NPU_GDN", "auto")
-_register_bool("SGLANG_MAGI2_SHARD_TEXT", "true")
-_register_bool("SGLANG_MAGI2_SHARED_EXPERT_OVERLAP")
-_register_bool("SGLANG_MAGI2_STRIPED_PREFETCH")
-_register_bool("SGLANG_MAGI2_W4A8")
 
 # MAGI-2 Base high quality only. Gate reduction order and expert selection may differ.
 _register_bool("SGLANG_MAGI2_SM103_BF16X3_ROUTER", default=False)
@@ -649,6 +619,8 @@ _register_bool("SGLANG_MAGI2_SM103_EP_OVERLAP")
 # B300 fp8_experts streams FP8 experts. fp8_experts_fast also enables BF16x3
 # gating, which can change top-k selection. Both require high quality requests.
 _register_str("SGLANG_MAGI2_BASE_TIER", "")
+# TODO: Move routed expert precision into the shared config after the online quantization redesign.
+_register_str("SGLANG_MAGI2_EXPERT_MXFP4", "off")
 # Experimental W8A8 for high-quality Base requests. Retains BF16 weights and
 # caches FP8 per block (~109 GiB/rank extra at EP4). Requires immutable weights.
 _register_bool("SGLANG_MAGI2_SM103_FP8_MOE", default=False)

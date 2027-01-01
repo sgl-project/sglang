@@ -148,6 +148,8 @@ class DumperConfig(_BaseConfig):
     cleanup_previous: bool = False
     collective_timeout: int = 60
     server_port: str = "-1"
+    # The standalone control server has no auth; set DUMPER_SERVER_HOST=0.0.0.0 to expose it.
+    server_host: str = "127.0.0.1"
     non_intrusive_mode: str = "core"
     source_patcher_config: Optional[str] = None
     grafter_enable: bool = False
@@ -1370,8 +1372,14 @@ class _DumperHttpManager:
             if http_port == "reuse":
                 _log("Standalone HTTP server disabled, reusing existing ports")
             else:
-                _start_http_server(prefix="/dumper/", target=self, http_port=http_port)
-                _log(f"HTTP server started on port {http_port}")
+                http_host = self._dumper._config.server_host
+                _start_http_server(
+                    prefix="/dumper/",
+                    target=self,
+                    http_host=http_host,
+                    http_port=http_port,
+                )
+                _log(f"HTTP server started on {http_host}:{http_port}")
 
     # ------------------------------- public ---------------------------------
 
@@ -1396,9 +1404,9 @@ class _DumperHttpManager:
 # -------------------------------------- http control server ------------------------------------------
 
 
-def _start_http_server(*, prefix: str, target: object, http_port: int):
+def _start_http_server(*, prefix: str, target: object, http_host: str, http_port: int):
     handler_class = _make_http_handler(prefix=prefix, target=target)
-    server = HTTPServer(("0.0.0.0", http_port), handler_class)
+    server = HTTPServer((http_host, http_port), handler_class)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 

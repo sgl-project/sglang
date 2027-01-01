@@ -79,20 +79,35 @@ def resolve_qwen_tp_size(
     return 1
 
 
+def qwen_tp_world_size(group) -> int:
+    """Return the intra-node TP candidate size for ``group``.
+
+    When Ring parallelism spans multiple nodes (``ring_world_size > 1``), keep
+    Qwen3.5 TP strictly intra-node on ``ulysses_group`` (ring rank 0) so
+    124 decoder All-Reduces never cross inter-node links and 16-GPU ``U8xR2``
+    still runs intra-node ``TP=8``.
+    """
+    ring_ws = getattr(group, "ring_world_size", 1)
+    if ring_ws > 1:
+        return int(getattr(group, "ulysses_world_size", 1))
+    return int(group.world_size)
+
+
 def is_qwen_tp_enabled(group, encoder_parallel: str) -> bool:
     """Return whether MAGI-2 Qwen3.5 tensor parallelism should activate on ``group``."""
-    if current_platform.is_npu() or group.world_size <= 1:
+    tp_world = qwen_tp_world_size(group)
+    if current_platform.is_npu() or tp_world <= 1:
         return False
     if encoder_parallel != "fold":
         return False
-    if resolve_qwen_tp_size(group.world_size) == group.world_size:
+    if resolve_qwen_tp_size(tp_world) == tp_world:
         return True
-    if group.world_size not in _WARNED_UNSUPPORTED_TP_WORLDS:
-        _WARNED_UNSUPPORTED_TP_WORLDS.add(group.world_size)
+    if tp_world not in _WARNED_UNSUPPORTED_TP_WORLDS:
+        _WARNED_UNSUPPORTED_TP_WORLDS.add(tp_world)
         logger.warning(
-            "--encoder-parallel fold ignored: world_size=%d is not supported for "
+            "--encoder-parallel fold ignored: tp_world_size=%d is not supported for "
             "MAGI-2 Qwen3.5 tensor parallelism, falling back to rank-0 encoding",
-            group.world_size,
+            tp_world,
         )
     return False
 
