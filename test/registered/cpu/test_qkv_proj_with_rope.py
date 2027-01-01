@@ -439,6 +439,113 @@ class TestQKVProjWithROPE(CustomTestCase):
         torch.testing.assert_close(fused_k_out, k_out)
         torch.testing.assert_close(fused_v_out, v_out)
 
+    def test_zero_num_heads_raises(self):
+        dtype = torch.bfloat16
+        hidden_size = 128
+        q_lora_rank = 64
+        kv_lora_rank = 64
+        qk_nope_head_dim = 64
+        qk_rope_head_dim = 64
+        hidden_states = torch.randn(1, hidden_size, dtype=dtype)
+        q_a_proj_weight = torch.randn(q_lora_rank, hidden_size, dtype=dtype)
+        q_b_proj_weight = torch.empty(0, q_lora_rank, dtype=dtype)
+        kv_a_proj_weight = torch.randn(
+            kv_lora_rank + qk_rope_head_dim, hidden_size, dtype=dtype
+        )
+        w_kc = torch.empty(0, kv_lora_rank, qk_nope_head_dim, dtype=dtype)
+        norm_weight1 = torch.randn(q_lora_rank, dtype=dtype)
+        norm_weight2 = torch.randn(kv_lora_rank, dtype=dtype)
+        pos = torch.tensor([0], dtype=torch.int64)
+        cos_sin_cache = torch.randn(16, qk_rope_head_dim, dtype=dtype)
+        qa_packed = convert_weight_packed(q_a_proj_weight)
+        kva_packed = convert_weight_packed(kv_a_proj_weight)
+        with self.assertRaisesRegex(RuntimeError, "num_heads must be positive"):
+            qkv_proj_with_rope(
+                hidden_states,
+                qa_packed,
+                q_b_proj_weight,
+                kva_packed,
+                w_kc,
+                norm_weight1,
+                norm_weight2,
+                pos,
+                cos_sin_cache,
+                eps,
+                False,
+                False,
+                None,
+                None,
+                None,
+                None,
+                True,
+                None,
+            )
+
+        fused_weight = torch.cat([q_a_proj_weight, kv_a_proj_weight], dim=0)
+        fused_weight_packed = convert_weight_packed(fused_weight)
+        with self.assertRaisesRegex(RuntimeError, "num_heads must be positive"):
+            qkv_proj_with_rope_fused_weight(
+                hidden_states,
+                fused_weight_packed,
+                q_b_proj_weight,
+                w_kc,
+                norm_weight1,
+                norm_weight2,
+                pos,
+                cos_sin_cache,
+                eps,
+                False,
+                False,
+                None,
+                None,
+                None,
+                True,
+                None,
+                q_lora_rank,
+                kv_lora_rank,
+                qk_rope_head_dim,
+            )
+
+    def test_zero_rotary_dim_raises(self):
+        dtype = torch.bfloat16
+        hidden_size = 128
+        q_lora_rank = 64
+        kv_lora_rank = 64
+        qk_nope_head_dim = 64
+        num_heads = 4
+        hidden_states = torch.randn(1, hidden_size, dtype=dtype)
+        q_a_proj_weight = torch.randn(q_lora_rank, hidden_size, dtype=dtype)
+        q_b_proj_weight = torch.randn(
+            num_heads * qk_nope_head_dim, q_lora_rank, dtype=dtype
+        )
+        kv_a_proj_weight = torch.randn(kv_lora_rank, hidden_size, dtype=dtype)
+        w_kc = torch.randn(num_heads, kv_lora_rank, qk_nope_head_dim, dtype=dtype)
+        norm_weight1 = torch.randn(q_lora_rank, dtype=dtype)
+        norm_weight2 = torch.randn(kv_lora_rank, dtype=dtype)
+        pos = torch.tensor([0], dtype=torch.int64)
+        cos_sin_cache = torch.randn(16, 0, dtype=dtype)
+        with self.assertRaisesRegex(RuntimeError, "rotary_dim must be positive"):
+            qkv_proj_with_rope(
+                hidden_states,
+                convert_weight_packed(q_a_proj_weight),
+                convert_weight_packed(q_b_proj_weight),
+                convert_weight_packed(kv_a_proj_weight),
+                convert_weight_packed(w_kc),
+                norm_weight1,
+                norm_weight2,
+                pos,
+                cos_sin_cache,
+                eps,
+                False,
+                False,
+                None,
+                None,
+                None,
+                None,
+                True,
+                None,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
