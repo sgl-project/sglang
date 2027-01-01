@@ -89,7 +89,6 @@ class MooncakeTransport(WeightTransport):
         regions = self.check_manifest(manifest, device)
         if self._check_version is None:
             raise RuntimeError("A Mooncake export cannot fetch weights")
-        self._check_version()
         result = {
             name: torch.empty(
                 meta.nbytes,
@@ -102,6 +101,7 @@ class MooncakeTransport(WeightTransport):
         if device.type == "cuda":
             torch.cuda.current_stream(device).synchronize()
         local = [self._register(tensor) for tensor in result.values()]
+        self._check_version()
         try:
             status = self._engine.batch_transfer_sync_read(
                 regions.session_id,
