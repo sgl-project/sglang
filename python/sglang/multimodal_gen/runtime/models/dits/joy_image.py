@@ -71,7 +71,12 @@ _JOY_RESIDUAL_NORM = BitExactFusionGate(
 
 
 def _module_has_hooks(module: nn.Module) -> bool:
-    return bool(module._forward_hooks or module._forward_pre_hooks)
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+    )
 
 
 def _joy_image_qk_rope(
@@ -1029,9 +1034,15 @@ class JoyTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 and not torch.is_grad_enabled()
                 and not torch.compiler.is_compiling()
                 and not _module_has_hooks(block)
-                and not _module_has_hooks(block.txt_attn_proj)
-                and not _module_has_hooks(block.txt_mlp)
-                and not _module_has_hooks(block.fused_modulate_txt_norm2)
+                and not any(
+                    _module_has_hooks(module)
+                    for branch in (
+                        block.txt_attn_proj,
+                        block.fused_modulate_txt_norm2,
+                        block.txt_mlp,
+                    )
+                    for module in branch.modules()
+                )
             )
             defer_this = can_defer_cross_block and not is_last
             if defer_this:
