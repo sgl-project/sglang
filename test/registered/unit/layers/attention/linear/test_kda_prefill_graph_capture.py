@@ -1,12 +1,13 @@
-"""KDA varlen prefill under torch.compile with a data-dependent token count.
+"""KDA prefill convolution layout and graph capture with variable token counts.
 
 Graph capture cannot read host token counts (``extend_seq_lens_cpu``,
 ``logical_num_tokens``) without specializing on them, and cannot trace host
-syncs with a data-dependent length. Each case compiles one helper with
+syncs with a data-dependent length. Each graph test compiles one helper with
 ``fullgraph=True`` and checks it against the eager result.
 """
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -16,12 +17,15 @@ from sglang.kernels.ops.attention.fla.kda import (
     _prepare_kda_chunk_indices,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
+from sglang.srt.layers.attention.linear import kda_backend
 from sglang.srt.layers.attention.linear.kda_backend import (
     _compiled_conv_block_table,
     _mask_kda_padding_rows,
     _restore_kda_token_padding,
     _trim_kda_token_padding,
 )
+from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -123,6 +127,54 @@ class TestKDAChunkIndicesUnderCompile(CustomTestCase):
         self.assertTrue(graphs)
         for gm in graphs:
             self.assertEqual(len(_output_nodes(gm)), 1)
+
+
+class TestKDAPrefillConvLayout(CustomTestCase):
+    def test_flashkda_strided_projection(self):
+        """FlashKDA needs contiguous equal-width planes from strided projection rows.
+        CPU and unequal-width projections must retain the packed layout."""
+
+        def identity_conv(x, weight, bias, *, output_split_size, **kwargs):
+            if output_split_size:
+                return torch.stack(x.T.split(output_split_size, dim=-1))
+            return x.T.contiguous().T
+
+        # The fused projection leaves extra columns between QKV rows.
+        qkv = torch.arange(48, dtype=torch.float32).view(3, 16)[:, :12]
+        for cpu, widths, row_stride in (
+            (False, (4, 4, 4), 4),
+            (False, (6, 3, 3), 12),
+            (False, (3, 6, 3), 12),
+            (False, (3, 3, 6), 12),
+            (True, (4, 4, 4), 12),
+        ):
+            with (
+                self.subTest(cpu=cpu, widths=widths),
+                patch.object(kda_backend, "causal_conv1d_fn", identity_conv),
+                patch.object(kda_backend, "is_cpu", return_value=cpu),
+            ):
+                layer = RadixLinearAttention(
+                    layer_id=0,
+                    num_q_heads=1,
+                    num_k_heads=1,
+                    num_v_heads=1,
+                    head_q_dim=widths[0],
+                    head_k_dim=widths[1],
+                    head_v_dim=widths[2],
+                )
+                planes = kda_backend.KDAAttnBackend._convolve_prefill(
+                    prefill_backend=LinearAttnKernelBackend.FLASHKDA,
+                    layer=layer,
+                    mixed_qkv=qkv.contiguous() if cpu else qkv,
+                    conv_states=torch.zeros(1, 12, 3),
+                    cache_indices=torch.tensor([0], dtype=torch.int32),
+                    query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+                    has_initial_state=torch.tensor([False]),
+                    seq_lens_cpu=[3],
+                )
+                torch.testing.assert_close(planes, qkv.split(widths, dim=-1))
+                for plane in planes:
+                    self.assertEqual(plane.stride(), (row_stride, 1))
 
 
 class TestKDABackendPrefillUnderCompile(CustomTestCase):
