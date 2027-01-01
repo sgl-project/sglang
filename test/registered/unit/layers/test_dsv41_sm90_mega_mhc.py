@@ -19,6 +19,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+def require_sm90_mega_mhc(deep_gemm):
+    mega_mhc = getattr(deep_gemm, "mega_mhc", None)
+    if 9 not in getattr(mega_mhc, "supported_architectures", ()):
+        raise unittest.SkipTest(
+            "requires a DeepGEMM build containing SM90 MegaMHC (#172)"
+        )
+
+
 class TestSM90MegaMHC(unittest.TestCase):
     def setUp(self):
         self.cfg = mhc.HcConfig(4, 20, 1e-6, 1e-6, 5120, True, True)
@@ -157,6 +165,31 @@ class TestSM90MegaMHC(unittest.TestCase):
         ):
             mhc._can_use_mega_mhc(self.cfg, False)
 
+    def test_replay_skips_unsupported_builds(self):
+        """Unsupported builds skip before CUDA replay initialization."""
+        for name, build in (
+            ("missing_operator", SimpleNamespace()),
+            ("missing_metadata", SimpleNamespace(mega_mhc=SimpleNamespace())),
+            (
+                "sm100_only",
+                SimpleNamespace(
+                    mega_mhc=SimpleNamespace(supported_architectures=(10,))
+                ),
+            ),
+        ):
+            with (
+                self.subTest(build=name),
+                self.assertRaisesRegex(unittest.SkipTest, "requires a DeepGEMM build"),
+            ):
+                require_sm90_mega_mhc(build)
+        supported = SimpleNamespace(
+            mega_mhc=SimpleNamespace(supported_architectures=(9, 10))
+        )
+        try:
+            require_sm90_mega_mhc(supported)
+        except unittest.SkipTest as exc:
+            self.fail(f"an SM90-capable build must not skip: {exc}")
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
         "requires SM90",
@@ -164,8 +197,7 @@ class TestSM90MegaMHC(unittest.TestCase):
     def test_real_boundary_graph_replays_and_tail_stats(self):
         import deep_gemm
 
-        if 9 not in getattr(deep_gemm.mega_mhc, "supported_architectures", ()):
-            self.skipTest("requires a DeepGEMM build containing SM90 MegaMHC (#172)")
+        require_sm90_mega_mhc(deep_gemm)
         torch.manual_seed(123)
         norm = mhc.RMSNorm(5120, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
         hc = mhc.HcSubLayer(
