@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from unittest import mock
 
 import pytest
@@ -176,3 +177,7 @@ def test_rope_rotate_half_bitexact_npu_guards():
         assert not can_use_rope_rotate_half_bitexact_npu(
             x[:, :0].contiguous(), cos[:0].contiguous(), sin[:0].contiguous()
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
