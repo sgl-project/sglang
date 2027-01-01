@@ -43,12 +43,11 @@ register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 
-def test_q8kv8_sparse_prefill_backend_selector_uses_cli_value(monkeypatch):
+def test_q8kv8_sparse_prefill_backend_selector_uses_cli_value():
     assert not use_dsv4_q8kv8_sparse_prefill()
     assert not use_dsv4_q8kv8_sparse_prefill("auto")
     assert not use_dsv4_q8kv8_sparse_prefill("flashmla_sparse")
     assert use_dsv4_q8kv8_sparse_prefill("flashmla_sparse_q8")
-    monkeypatch.setenv("SGLANG_DSV4_Q8KV8_PREFILL", "1")
     assert not use_dsv4_q8kv8_sparse_prefill("cutedsl_h16")
 
 

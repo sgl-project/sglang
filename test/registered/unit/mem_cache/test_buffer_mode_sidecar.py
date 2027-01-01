@@ -421,6 +421,7 @@ class TestBufferModeSidecar(unittest.TestCase):
     def _launch_pipeline(tree, sidecar_pool_specs):
         cache = SimpleNamespace(
             tree_core=tree,
+            backup_skips_swa=lambda _: False,
             components={ComponentType.FULL: SimpleNamespace()},
             sidecar_pool_specs=sidecar_pool_specs,
             storage_existence_cache=StorageExistenceCache(),
@@ -501,6 +502,7 @@ class TestBufferModeSidecar(unittest.TestCase):
         )
 
         cache = MagicMock()
+        cache.backup_skips_swa.return_value = False
         cache.cache_controller = controller
         cache.page_size = page_size
         cache.enable_storage = True
@@ -644,7 +646,7 @@ class TestBufferModeSidecar(unittest.TestCase):
                 pipeline.write_staged_tokens_ = 0
                 pipeline._kv_shard_host_pool = lambda: None
                 pipeline.host_allocation_units = lambda host_indices, transfers: 2
-                pipeline._release_queued_span = lambda intent: None
+                pipeline._release_queued_span = lambda intent, *, staged: None
                 intent = SimpleNamespace(snapshot=snapshot, pool=pool)
 
                 self.assertTrue(
@@ -707,9 +709,8 @@ class TestBufferModeSidecar(unittest.TestCase):
 
         pipeline = BufferModePipeline.__new__(BufferModePipeline)
         pipeline._cache = cache
-        pipeline._prefetch_prefix_ctx = {}
+        pipeline.reset()
         pipeline.set_prefix_ctx(req_id, [])
-        pipeline.staged_prefetches = {}
 
         self.assertTrue(
             pipeline.stage_completed_prefetch(

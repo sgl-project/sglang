@@ -7,10 +7,7 @@ import triton.language as tl
 from einops import rearrange
 from torch.nn.parameter import Parameter
 
-from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.models.inkling_common.kernels.sconv import (
+from sglang.kernels.ops.mamba.inkling_sconv_triton import (
     SconvDecodeMetadata,
     SconvExtendMetadata,
     causal_conv1d,
@@ -18,6 +15,9 @@ from sglang.srt.models.inkling_common.kernels.sconv import (
     save_intermediate_conv_windows,
     update_sconv_cache,
 )
+from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -131,6 +131,11 @@ class ShortConvolution(nn.Module):
             layer_id=self.layer_id, stream=self.sconv_type.value
         )
 
+    def verify_scratch_rows(self, forward_batch: ForwardBatch) -> torch.Tensor | None:
+        """The row of ``_intermediate_window`` each request's windows go to;
+        None: its batch position. TARGET_VERIFY only."""
+        return self._conv_state(forward_batch).verify_scratch_rows
+
     def _weight_2d(self) -> torch.Tensor:
         return rearrange(self.weight, "d 1 w -> d w")
 
@@ -232,6 +237,7 @@ class ShortConvolution(nn.Module):
             intermediate_out=self._intermediate_window(),
             batch_size=forward_batch.batch_size,
             draft_token_num=forward_batch.spec_info.draft_token_num,
+            out_rows=self.verify_scratch_rows(forward_batch),
         )
 
     def _update_sconv_cache_for_draft_extend(

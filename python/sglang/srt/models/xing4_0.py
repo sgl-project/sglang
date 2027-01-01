@@ -62,6 +62,7 @@ from sglang.srt.models import deepseek_v2
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
 
@@ -764,7 +765,13 @@ class Xing4_0ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
                 processed_weights.append((name, loaded_weight))
 
         params_dict = dict(self.named_parameters())
+        from sglang.srt.model_loader.auto_loader import filter_pp_weights
         from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+        if self.pp_group.world_size > 1:
+            # PP stages own a layer subset. Without PP the filter would also
+            # swallow layer ids past the last layer, which must stay an error.
+            hc_weights = filter_pp_weights(hc_weights, self.start_layer, self.end_layer)
 
         for name, loaded_weight in hc_weights:
             if name in params_dict:
@@ -796,12 +803,8 @@ class Xing4_0ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        if _is_npu:
-            torch.npu.empty_cache()
-            torch.npu.synchronize()
-        else:
-            torch.cuda.empty_cache()
-            torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
