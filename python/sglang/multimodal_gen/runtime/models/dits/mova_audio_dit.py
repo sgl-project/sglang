@@ -12,6 +12,7 @@ import torch.nn as nn
 from einops import rearrange
 from torch.distributed.tensor import DTensor
 
+from sglang.kernels.ops.diffusion import MOVA_FUSED_OPS
 from sglang.multimodal_gen.configs.models.dits.mova_audio import MOVAAudioConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
@@ -139,6 +140,7 @@ class WanAudioModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.num_attention_heads = num_heads
         self.num_channels_latents = out_dim
         self.layer_names = ["blocks"]
+        MOVA_FUSED_OPS.mark(self)
         self.__post_init__()
 
     def _init_freqs(self):

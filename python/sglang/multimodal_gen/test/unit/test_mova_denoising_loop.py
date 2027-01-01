@@ -59,11 +59,18 @@ def _predict(visual_dit, latents, audio_latents, y, context, *args):
     return torch.full_like(latents, value), torch.full_like(audio_latents, value)
 
 
+def _new_stage(video_dit, audio_dit=None, bridge=None):
+    return MOVADenoisingStage(
+        video_dit,
+        video_dit_2=None,
+        audio_dit=audio_dit,
+        dual_tower_bridge=bridge,
+        scheduler=None,
+    )
+
+
 def _run(*, do_cfg: bool, enable_cfg_parallel: bool = False, cfg_rank: int = 0):
-    stage = object.__new__(MOVADenoisingStage)
-    stage.video_dit = SimpleNamespace(require_vae_embedding=False)
-    stage.video_dit_2 = None
-    stage._torch_compiled = False
+    stage = _new_stage(SimpleNamespace(require_vae_embedding=False))
     stage._predict = _predict
     batch = SimpleNamespace(
         paired_timesteps=torch.tensor([[1000.0, 1000.0], [500.0, 500.0]]),
@@ -108,18 +115,6 @@ class _HostSchedule(CountedUploads):
         return super().to(*args, **kwargs).as_subclass(SyncOnRead)
 
 
-def _new_stage(video_dit, audio_dit, bridge):
-    stage = object.__new__(MOVADenoisingStage)
-    stage.video_dit = video_dit
-    stage.video_dit_2 = None
-    stage.audio_dit = audio_dit
-    stage.dual_tower_bridge = bridge
-    stage._component_residency_manager = None
-    stage._rope_freqs_cache_key = None
-    stage._rope_freqs_cache = None
-    return stage
-
-
 class TestMOVADenoisingLoop(unittest.TestCase):
     def _assert_stepped_by(self, batch, value):
         torch.testing.assert_close(
@@ -142,7 +137,7 @@ class TestMOVADenoisingLoop(unittest.TestCase):
                 self._assert_stepped_by(batch, _NEG + _GUIDANCE * (_POS - _NEG))
 
     def test_steps_never_upload_or_read_device_timesteps(self):
-        stage = _new_stage(SimpleNamespace(require_vae_embedding=False), None, None)
+        stage = _new_stage(SimpleNamespace(require_vae_embedding=False))
         stage._rope_freqs_cache_key = "previous request"
         seen = []
 
