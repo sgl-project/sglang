@@ -58,7 +58,11 @@ import torch
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import compile_ahead, cumsum
+from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import (
+    compile_ahead,
+    cumsum,
+    max_ilp_options,
+)
 from sglang.kernels.ops.attention.linear.kda_prefill_gluon_gfx950 import (
     _band_index,
     _mm_f32,
@@ -1042,7 +1046,7 @@ def launch_gluon_gdn_chunk_prefill_gfx950(
             NW=_PREPARE_WARPS,
             L2NORM=qk_l2norm,
             num_warps=_PREPARE_WARPS,
-            llvm_fn_attrs="amdgpu-sched-strategy=max-ilp",
+            **max_ilp_options(),
         )
     store_checkpoints = checkpoint_states is not None
     _launch_state_walk(

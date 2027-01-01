@@ -99,6 +99,7 @@ from sglang.srt.utils.weight_versions import (
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.kv_canary.prefix import ExpectedPrefix
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
@@ -187,6 +188,9 @@ class ReqKvInfo:
     # past cache_protected_len at the tree's slots, freeing its own (or could
     # not tell); False only once an insert reported that it did not.
     row_rebound: Optional[bool] = None
+    # IndexShare snapshot: first page, source, start in out_cache_loc (None
+    # for a compact copy), and number of full pages before radix insertion.
+    dsa_prefill_slots: Optional[tuple[int, torch.Tensor, Optional[int], int]] = None
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -194,6 +198,14 @@ class ReqKvInfo:
     # sub-pool)) are freed; every window keeps its own cursor, by sub-pool name.
     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Window rows the request still owns below a window's cursor: the window
+    # behind each interior resume point of an unpublished span.
+    # Per sub-pool, ascending disjoint
+    # half-open [start, end) row positions; they go to the tree with the point
+    # or back to the allocator (`UnifiedRadixCache`), never by the cursor.
+    retained_windows: dict[str, list[tuple[int, int]]] = dataclasses.field(
+        default_factory=dict
+    )
 
     # Host-side KV backup the request holds across a retraction (unified cache).
     retraction_backup: Optional[RetractionBackup] = None
@@ -219,6 +231,10 @@ class ReqKvInfo:
     mamba_cow_src_index: Optional[torch.Tensor] = None
     # Deferred clear: newly allocated mamba slot needs zeroing on forward stream
     mamba_needs_clear: bool = False
+    # Depth in the working slot until the first extend after a layer-wise load.
+    mamba_linker_prefix_len: int = 0
+    # Prefix restored into this row by the external linker; skipped on offload.
+    linker_loaded_prefix_len: int = 0
 
     def window_dead_lo(self, page_size: int) -> int:
         # Lowest position this request may free itself in any window: above the
@@ -265,9 +281,39 @@ class ReqKvInfo:
         for sub_pool, cursor in self.window_evicted_seqlens.items():
             self.window_evicted_seqlens[sub_pool] = min(cursor, length)
 
+    def retained_window_ranges(self, sub_pool: str) -> list[tuple[int, int]]:
+        return list(self.retained_windows.get(sub_pool, ()))
+
+    def add_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        """Hold [start, end); a range abutting a held one joins it."""
+        ranges = self.retained_windows.setdefault(sub_pool, [])
+        assert all(e <= start or end <= s for s, e in ranges), (
+            f"retained window [{start}, {end}) overlaps {ranges}"
+        )
+        for i, (s, e) in enumerate(ranges):
+            if e == start:
+                start = s
+                ranges.pop(i)
+                break
+        for i, (s, e) in enumerate(ranges):
+            if s == end:
+                end = e
+                ranges.pop(i)
+                break
+        ranges.append((start, end))
+        ranges.sort()
+
+    def drop_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        self.retained_windows[sub_pool].remove((start, end))
+
     def mark_kv_released(self) -> None:
+        assert not any(self.retained_windows.values()), (
+            f"releasing a row that still owns retained windows {self.retained_windows}"
+        )
         self.kv_allocated_len = 0
+        self.dsa_prefill_slots = None
         self.window_evicted_seqlens.clear()
+        self.retained_windows.clear()
 
     def set_row_len(self, end: int) -> None:
         """The row holds exactly [0, end), all of it committed."""
@@ -319,6 +365,9 @@ class ReqKvInfo:
         """The row keeps at most [0, end): every length past end drops to it."""
         self.kv_allocated_len = min(self.kv_allocated_len, end)
         self.kv_committed_len = min(self.kv_committed_len, end)
+        assert all(e <= end for r in self.retained_windows.values() for _, e in r), (
+            f"truncating to {end} below retained windows {self.retained_windows}"
+        )
         self.clamp_evicted_seqlens(end)
 
     def protect_prefix(self, length: int) -> None:
@@ -357,6 +406,8 @@ class ReqKvInfo:
         self.mamba_prev_track_seqlen = None
         self.mamba_cow_src_index = None
         self.mamba_needs_clear = False
+        self.mamba_linker_prefix_len = 0
+        self.linker_loaded_prefix_len = 0
         self.kv_committed_len = 0
 
 
@@ -730,6 +781,8 @@ class Req(ReqDllmMixin):
         self.spec_cap_lens_histogram: List[int] = []
 
         # The number of times this request has been retracted / preempted.
+        self.canary_prefix: ExpectedPrefix | None = None
+        self.session_kv_end: int | None = None
         self.retraction_count = 0
         self.retraction_mb_id = None
 
@@ -820,6 +873,9 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        # Monotonic seconds, agreed by the attention group, of the first pass that ranked it
+        # under the shortest-prefill-first age caps; None until then.
+        self.prefill_queue_clock: Optional[float] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""
@@ -874,6 +930,12 @@ class Req(ReqDllmMixin):
 
     def reprefill_action(self) -> RetractionAction:
         if self.eviction_request is not None:
+            return RetractionAction.ABORT
+        from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+
+        if ring_swa_requested():
+            # The ring keeps only the window, so a re-prefill would have to
+            # rebuild it; abort instead of resuming with stale KV.
             return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
@@ -939,6 +1001,7 @@ class Req(ReqDllmMixin):
 
     def detach_kv(self) -> ReqKvInfo:
         # Hand the KV record to a new holder; the req keeps a fresh empty one.
+        self.kv.dsa_prefill_slots = None
         kv, self.kv = self.kv, ReqKvInfo()
         return kv
 
@@ -1806,8 +1869,12 @@ class Req(ReqDllmMixin):
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
+        self.canary_prefix = None
+        self.session_kv_end = None
         self.is_retracted = True
         self.retracted_stain = True
+        # A retracted request's age caps count from its return, not its first stay.
+        self.prefill_queue_clock = None
         self.input_token_logprobs = None
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None

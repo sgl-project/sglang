@@ -11,7 +11,7 @@ from unittest.mock import patch
 from sglang.srt.arg_groups.kv_cache_hook import handle_cache_compatibility
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import _deepseek_v4_overrides
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.model_executor.pool_configurator import (
+from sglang.srt.mem_cache.kv_cache_configurator import (
     create_memory_pool_configurator,
 )
 from sglang.srt.runtime_context import publish, reset_context
@@ -82,9 +82,12 @@ class TestNpuDsv41SwaPrefixTails(CustomTestCase):
             attn_dp_size=1,
             pp_size=1,
             spec_algorithm=SpeculativeAlgorithm.NONE,
+            draft_runners=(),
             layer_info=SimpleNamespace(start_layer=0, end_layer=len(ratios)),
         )
-        with patch("sglang.srt.model_executor.pool_configurator._is_npu", True):
+        with patch(
+            "sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers._is_npu", True
+        ):
             planner = create_memory_pool_configurator(kvc)
             if available_bytes is None:
                 sizes = planner.calculate_pool_sizes_from_max_tokens(65536, 128)

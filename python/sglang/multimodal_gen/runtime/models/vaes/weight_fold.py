@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import weakref
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -20,9 +23,28 @@ def register_weight_fold(module: nn.Module) -> None:
     module.register_load_state_dict_post_hook(_clear_fold)
 
 
+def clear_weight_fold(module: nn.Module) -> None:
+    module._sgl_folded = module._sgl_folded_bias = module._sgl_folded_key = None
+
+
 def _clear_fold(module, incompatible_keys) -> None:
     # Inference tensors have no version counter and a reload can reuse storage.
-    module._sgl_folded = module._sgl_folded_bias = module._sgl_folded_key = None
+    clear_weight_fold(module)
+
+
+def _invalidate_fold_on_weight_load(
+    module_ref, loader, param, loaded_weight, *args, **kwargs
+):
+    mod = module_ref()
+    if mod is not None:
+        clear_weight_fold(mod)
+    if callable(loader):
+        return loader(param, loaded_weight, *args, **kwargs)
+    if param.shape != loaded_weight.shape:
+        raise ValueError(
+            f"Shape mismatch for weight: model={param.shape}, loaded={loaded_weight.shape}"
+        )
+    param.data.copy_(loaded_weight)
 
 
 def _weight_key(weight: torch.Tensor) -> tuple | None:
@@ -47,30 +69,55 @@ def _weight_key(weight: torch.Tensor) -> tuple | None:
 
 def folded_vproj(attn: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
     v, out = attn.to_v, attn.to_out[0]
-    key = tuple(_weight_key(p) for p in (v.weight, v.bias, out.weight, out.bias))
-    if attn._sgl_folded is None or attn._sgl_folded_key != key:
-        w_v, b_v = v.weight.detach().float(), v.bias.detach().float()
-        w_o, b_o = out.weight.detach().float(), out.bias.detach().float()
-        # Softmax rows sum to one, so the folded bias broadcasts unchanged.
-        attn._sgl_folded = (w_o @ w_v).to(v.weight.dtype).contiguous()
-        attn._sgl_folded_bias = (w_o @ b_v + b_o).to(v.weight.dtype)
+    w_keys = tuple(_weight_key(p) for p in (v.weight, v.bias, out.weight, out.bias))
+    key = None if any(k is None for k in w_keys) else w_keys
+    if key is not None and attn._sgl_folded is not None and attn._sgl_folded_key == key:
+        return attn._sgl_folded, attn._sgl_folded_bias
+    w_v, b_v = v.weight.detach().float(), v.bias.detach().float()
+    w_o, b_o = out.weight.detach().float(), out.bias.detach().float()
+    # Softmax rows sum to one, so the folded bias broadcasts unchanged.
+    folded = (w_o @ w_v).to(v.weight.dtype).contiguous()
+    folded_bias = (w_o @ b_v + b_o).to(v.weight.dtype)
+    if key is not None:
+        attn._sgl_folded = folded
+        attn._sgl_folded_bias = folded_bias
         attn._sgl_folded_key = key
-    return attn._sgl_folded, attn._sgl_folded_bias
+    return folded, folded_bias
 
 
 def folded_upsample_weight(
-    module: nn.Module, conv: nn.Conv2d, *, pad_output: bool = False
+    module: nn.Module,
+    conv: nn.Conv2d,
+    *,
+    pad_output: bool = False,
+    channels_last: bool = False,
 ) -> torch.Tensor:
-    key = (_weight_key(conv.weight), pad_output)
-    if module._sgl_folded is None or module._sgl_folded_key != key:
-        folded = fold_upsample2x_conv2d_weight(conv)
-        if pad_output:
-            folded = F.pad(folded, (0, 0, 0, 0, 0, 32)).contiguous(
-                memory_format=torch.channels_last
+    w_key = _weight_key(conv.weight)
+    key = None if w_key is None else (w_key, pad_output, channels_last)
+    if (
+        key is not None
+        and module._sgl_folded is not None
+        and module._sgl_folded_key == key
+    ):
+        return module._sgl_folded
+    folded = fold_upsample2x_conv2d_weight(conv)
+    if pad_output:
+        folded = F.pad(folded, (0, 0, 0, 0, 0, 32)).contiguous(
+            memory_format=torch.channels_last
+        )
+    elif channels_last:
+        folded = folded.contiguous(memory_format=torch.channels_last)
+    if key is not None:
+        if not getattr(conv.weight, "_sgl_fold_loader_wrapped", False):
+            conv.weight.weight_loader = partial(
+                _invalidate_fold_on_weight_load,
+                weakref.ref(module),
+                getattr(conv.weight, "weight_loader", None),
             )
+            conv.weight._sgl_fold_loader_wrapped = True
         module._sgl_folded = folded
         module._sgl_folded_key = key
-    return module._sgl_folded
+    return folded
 
 
 def can_fold_upsample_conv(conv: nn.Module) -> bool:

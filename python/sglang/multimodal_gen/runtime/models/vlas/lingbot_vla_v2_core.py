@@ -25,6 +25,10 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from transformers.vision_utils import get_vision_position_ids
 
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen.runtime.layers.linear import (
+    pack_rows_into_one_buffer,
+    rows_of_one_buffer,
+)
 
 _prefix_runtime_ctx: ContextVar[tuple[Any, tuple[int, ...] | None]] = ContextVar(
     "lingbot_vla_prefix_runtime_ctx", default=(None, None)
@@ -61,7 +65,7 @@ def can_use_lingbot_vla_sm100_fast_path(
 ) -> bool:
     return (
         not is_robotwin
-        and quality in ("lossless", "high")
+        and quality_allows(quality, "lossless")
         and dtype == torch.bfloat16
         and is_sm100_or_sm103_device(device)
     )
@@ -85,33 +89,22 @@ def _pack_linears_zero_copy(
     linears: tuple[nn.Linear, ...],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Pack linear weights (and optional biases) into contiguous backing tensors and rebind views."""
-    w_packed = torch.cat([lin.weight.data for lin in linears], dim=0).contiguous()
-    offset = 0
-    for lin in linears:
-        rows = lin.weight.shape[0]
-        lin.weight.data = w_packed[offset : offset + rows]
-        offset += rows
-    if any(lin.bias is not None for lin in linears):
-        b_packed = torch.cat(
-            [
-                lin.bias.data
-                if lin.bias is not None
-                else torch.zeros(
-                    lin.weight.shape[0], device=w_packed.device, dtype=w_packed.dtype
-                )
-                for lin in linears
-            ],
-            dim=0,
-        ).contiguous()
-        offset = 0
-        for lin in linears:
-            rows = lin.weight.shape[0]
-            if lin.bias is not None:
-                lin.bias.data = b_packed[offset : offset + rows]
-            offset += rows
-    else:
-        b_packed = None
-    return w_packed, b_packed
+
+    def pack(parts: list[torch.Tensor]) -> torch.Tensor:
+        pack_rows_into_one_buffer(parts)
+        packed = rows_of_one_buffer([part.data for part in parts])
+        return torch.cat(parts) if packed is None else packed
+
+    weight = pack([lin.weight for lin in linears])
+    if all(lin.bias is None for lin in linears):
+        return weight, None
+    bias = pack(
+        [
+            lin.bias if lin.bias is not None else weight.new_zeros(lin.out_features)
+            for lin in linears
+        ]
+    )
+    return weight, bias
 
 
 @dataclass(frozen=True)
@@ -869,7 +862,7 @@ class ActionModel(nn.Module):
         self._num_kv_heads = int(config.text_config.num_key_value_heads)
         self._head_dim = int(config.text_config.head_dim)
         self._sm100_weights_packed = False
-        self._sm100_time_cache: dict[tuple, tuple] = {}
+        self._sm100_time_cache: dict[bool, tuple] = {}
 
     def _ensure_sm100_packed_weights(self) -> None:
         if self._sm100_weights_packed:
@@ -888,9 +881,11 @@ class ActionModel(nn.Module):
         self, num_steps: int, device: torch.device, dtype: torch.dtype
     ):
         key = (num_steps, device, dtype)
-        cached = self._sm100_time_cache.get(key)
-        if cached is not None:
-            return cached
+        # Ten-step graph replay needs stable buffers. Keep one other eager schedule.
+        captured = num_steps == 10
+        cached = self._sm100_time_cache.get(captured)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         width = self.state_proj.out_features
         fraction = torch.linspace(0, 1, width // 2, device=device, dtype=torch.float32)
         frequency = 1 / (0.004 * (4.0 / 0.004) ** fraction) * 2 * math.pi
@@ -931,7 +926,7 @@ class ActionModel(nn.Module):
             time_bias,
             dt,
         )
-        self._sm100_time_cache[key] = val
+        self._sm100_time_cache[captured] = (key, val)
         return val
 
     def _forward_sm100(
