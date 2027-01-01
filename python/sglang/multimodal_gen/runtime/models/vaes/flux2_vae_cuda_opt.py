@@ -19,7 +19,7 @@ the original module path bit-for-bit.
 - attention V/proj fold: softmax rows sum to 1, so
   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
 
-On SM100+ GPUs, both decoders also replace PyTorch's SM80 fallback for the
+On SM90+ GPUs, both decoders also replace PyTorch's SM80 fallback for the
 512-wide single-head bottleneck attention (>= 4096 tokens) with a 2D L2-resident
 tiled Tensor Core GEMM + FP32 online-softmax path under ``quality="lossless"``
 (matching or improving upon SDPA's fp64-oracle error).
@@ -723,8 +723,8 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
     return _install_decoder_fast_paths(
         vae,
         "FLUX.2 VAE",
-        vectorize_conv_bias=arch.is_sm_at_least(10),
-        wide_attention=arch.is_sm_at_least(10),
+        vectorize_conv_bias=arch.is_sm_at_least(9),
+        wide_attention=arch.is_sm_at_least(9),
     )
 
 
@@ -741,6 +741,6 @@ def maybe_optimize_autoencoder_kl(vae: nn.Module) -> nn.Module:
     return _install_decoder_fast_paths(
         vae,
         "AutoencoderKL VAE",
-        vectorize_conv_bias=current_arch().is_sm_at_least(10),
-        wide_attention=current_arch().is_sm_at_least(10),
+        vectorize_conv_bias=current_arch().is_sm_at_least(9),
+        wide_attention=current_arch().is_sm_at_least(9),
     )

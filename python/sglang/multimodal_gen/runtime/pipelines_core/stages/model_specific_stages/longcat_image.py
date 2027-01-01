@@ -17,10 +17,14 @@ import torch.nn.functional as F
 from sglang.kernels.ops.activation.activation import (
     silu_and_mul_with_activation_rounding,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    RESIDENT,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
@@ -253,6 +257,8 @@ def _can_use_qwen25vl_rewrite_cuda_graph(
                 or lin.weight.dtype is not torch.bfloat16
             ):
                 return False
+        if len({p.bias is None for p in (sa.q_proj, sa.k_proj, sa.v_proj)}) != 1:
+            return False
         if any(
             proj.bias is not None
             for proj in (sa.o_proj, mlp.down_proj, mlp.gate_proj, mlp.up_proj)
@@ -263,7 +269,7 @@ def _can_use_qwen25vl_rewrite_cuda_graph(
 
 class _Qwen25VLRewriteCUDAGraphDecoder:
     """SM90 FA3 static KV-cache + prefix-cache + 1-token CUDA Graph decoder
-    for Qwen2.5-VL prompt rewriting (zero extra weight VRAM via merged views)."""
+    for Qwen2.5-VL prompt rewriting with merged weight views."""
 
     def __init__(
         self,
@@ -289,59 +295,27 @@ class _Qwen25VLRewriteCUDAGraphDecoder:
         self.eps = cfg.rms_norm_eps
         self.q_dim = self.num_heads * self.head_dim
         self.kv_dim = self.num_kv_heads * self.head_dim
-        self.inter_dim = cfg.intermediate_size
         self.vocab_size = self.text_encoder.lm_head.weight.shape[0]
 
-        # Merge QKV (weights + biases) and GateUp weights via zero-copy parameter views.
+        # Leave eager parameters untouched until capture succeeds.
+        views = []
+
+        def pack(*params: nn.Parameter) -> torch.Tensor:
+            packed = torch.cat([p.detach() for p in params])
+            views.extend(zip(params, packed.split([p.shape[0] for p in params])))
+            return packed
+
         self.qkv_weights: list[torch.Tensor] = []
         self.qkv_biases: list[torch.Tensor | None] = []
         self.gu_weights: list[torch.Tensor] = []
         for layer in self.lm.layers:
-            sa = layer.self_attn
-            qkv_w = torch.cat(
-                (sa.q_proj.weight.data, sa.k_proj.weight.data, sa.v_proj.weight.data),
-                dim=0,
-            ).contiguous()
-            sa.q_proj.weight = nn.Parameter(qkv_w[: self.q_dim], requires_grad=False)
-            sa.k_proj.weight = nn.Parameter(
-                qkv_w[self.q_dim : self.q_dim + self.kv_dim], requires_grad=False
+            sa, mlp = layer.self_attn, layer.mlp
+            q, k, v = sa.q_proj, sa.k_proj, sa.v_proj
+            self.qkv_weights.append(pack(q.weight, k.weight, v.weight))
+            self.qkv_biases.append(
+                pack(q.bias, k.bias, v.bias) if q.bias is not None else None
             )
-            sa.v_proj.weight = nn.Parameter(
-                qkv_w[self.q_dim + self.kv_dim :], requires_grad=False
-            )
-            self.qkv_weights.append(qkv_w)
-
-            if (
-                sa.q_proj.bias is not None
-                and sa.k_proj.bias is not None
-                and sa.v_proj.bias is not None
-            ):
-                qkv_b = torch.cat(
-                    (sa.q_proj.bias.data, sa.k_proj.bias.data, sa.v_proj.bias.data),
-                    dim=0,
-                ).contiguous()
-                sa.q_proj.bias = nn.Parameter(qkv_b[: self.q_dim], requires_grad=False)
-                sa.k_proj.bias = nn.Parameter(
-                    qkv_b[self.q_dim : self.q_dim + self.kv_dim], requires_grad=False
-                )
-                sa.v_proj.bias = nn.Parameter(
-                    qkv_b[self.q_dim + self.kv_dim :], requires_grad=False
-                )
-                self.qkv_biases.append(qkv_b)
-            else:
-                self.qkv_biases.append(None)
-
-            mlp = layer.mlp
-            gu_w = torch.cat(
-                (mlp.gate_proj.weight.data, mlp.up_proj.weight.data), dim=0
-            ).contiguous()
-            mlp.gate_proj.weight = nn.Parameter(
-                gu_w[: self.inter_dim], requires_grad=False
-            )
-            mlp.up_proj.weight = nn.Parameter(
-                gu_w[self.inter_dim :], requires_grad=False
-            )
-            self.gu_weights.append(gu_w)
+            self.gu_weights.append(pack(mlp.gate_proj.weight, mlp.up_proj.weight))
 
         # Static FA3 KV cache [1, max_cache_len, num_kv_heads, head_dim].
         self.k_caches = [
@@ -390,6 +364,8 @@ class _Qwen25VLRewriteCUDAGraphDecoder:
         self.graph: torch.cuda.CUDAGraph | None = None
         self.static_logits: torch.Tensor | None = None
         self._capture_graph()
+        for param, view in views:
+            param.data = view
 
     def _decode_step_eager(self) -> torch.Tensor:
         sgl_fa3 = self._sgl_fa3
@@ -701,22 +677,14 @@ class LongCatPromptRewriteStage(PipelineStage):
     def _get_or_init_cg_decoder(
         self, device: torch.device, required_len: int
     ) -> _Qwen25VLRewriteCUDAGraphDecoder | None:
-        if self._cg_disabled or getattr(
-            self.text_encoder, "layerwise_offload_managers", None
-        ):
+        if self._cg_disabled:
             return None
         resolved = _normalize_device(device)
-        if self._cg_decoder is not None:
-            if (
-                self._cg_decoder.text_encoder is self.text_encoder
-                and self._cg_decoder.device == resolved
-                and required_len <= self._cg_decoder.max_cache_len
-            ):
-                return self._cg_decoder
-            if self._cg_decoder.device != resolved:
-                self._cg_decoder = None
-            else:
-                return None
+        decoder = self._cg_decoder
+        if decoder is not None:
+            if decoder.text_encoder is self.text_encoder and decoder.device == resolved:
+                return decoder if required_len <= decoder.max_cache_len else None
+            self._cg_decoder = None
         if not _can_use_qwen25vl_rewrite_cuda_graph(self.text_encoder, resolved):
             self._cg_disabled = True
             return None
@@ -740,7 +708,9 @@ class LongCatPromptRewriteStage(PipelineStage):
             return None
         return self._cg_decoder
 
-    def _rewire_prompt(self, prompt: List[str], device: torch.device) -> List[str]:
+    def _rewire_prompt(
+        self, prompt: List[str], device: torch.device, *, use_graph: bool = False
+    ) -> List[str]:
         """Rewrite prompts via `.generate()` on the Qwen2.5-VL encoder.
 
         Mirrors diffusers LongCatImagePipeline.rewire_prompt(): only
@@ -777,7 +747,7 @@ class LongCatPromptRewriteStage(PipelineStage):
         ).to(device)
 
         with set_forward_context(current_timestep=0, attn_metadata=None):
-            if inputs["input_ids"].shape[0] == 1:
+            if use_graph and inputs["input_ids"].shape[0] == 1:
                 decoder = self._get_or_init_cg_decoder(
                     device,
                     int(inputs["input_ids"].shape[1]) + REWRITE_MAX_NEW_TOKENS,
@@ -845,6 +815,9 @@ class LongCatPromptRewriteStage(PipelineStage):
         ) as text_encoder:
             assert text_encoder is not None
             self.text_encoder = text_encoder
+            resident = server_args.residency_mode("text_encoder") == RESIDENT
+            if not resident:
+                self._cg_decoder = None
 
             if enable_prompt_rewrite:
                 logger.debug(
@@ -857,7 +830,10 @@ class LongCatPromptRewriteStage(PipelineStage):
                 prompt = batch.prompt
                 if isinstance(prompt, str):
                     prompt = [prompt]
-                batch.prompt = self._rewire_prompt(prompt, device)
+                # BF16 ties can change greedy tokens. Graph addresses also require
+                # the encoder to stay resident between requests.
+                use_graph = resident and quality_allows(batch.quality, "high")
+                batch.prompt = self._rewire_prompt(prompt, device, use_graph=use_graph)
 
         # Always set: the CPU generator governs latent noise for seed
         # reproducibility (diffusers randn_tensor generates on CPU then moves

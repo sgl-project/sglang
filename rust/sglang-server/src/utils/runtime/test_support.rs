@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 use super::{Runtime, start};
 use crate::message::config::{
     ApiKeys, AuthLevel, DeploymentInfo, ModelConfig, RuntimeConfig, RustServerEndpoint,
-    RustServerServerArgs, ServerArgs,
+    RustServerServerArgs, ServerArgs, TlsConfig,
 };
 use crate::message::response::{BatchHeader, frame_decode_batch_cols};
-use crate::{AbortHook, GenerateBodyHook, GenerateHook, HttpLayer, MmProcessor};
+use crate::{
+    AbortHook, ClientIdentityExtractor, GenerateBodyHook, GenerateHook, HttpLayer, MmProcessor,
+};
 
 /// A frontend serving HTTP on one address, whose scheduler is the test.
 pub struct SchedulerlessServer(Runtime);
@@ -32,6 +34,11 @@ pub struct Extensions {
     /// A multimodal model's processor, run by one MM worker (a model without
     /// one when `None`).
     pub mm_processor: Option<Arc<dyn MmProcessor>>,
+    /// The `--ssl-port` listener: its address and settings (none when
+    /// `None`), and the package's reader of its client identities (see
+    /// `Server::start_with_extensions`).
+    pub tls: Option<(SocketAddr, TlsConfig)>,
+    pub client_identity_extractor: Option<Arc<dyn ClientIdentityExtractor>>,
 }
 
 /// One message that reached the scheduler: its type (`AbortReq`,
@@ -62,6 +69,7 @@ impl SchedulerlessServer {
                     .map(|(rank, addr)| RustServerEndpoint {
                         dp_rank: rank as u32,
                         endpoint: format!("http://{addr}"),
+                        tls_endpoint: None,
                         // Every listener of the test deployment derives the
                         // same table, so the tokens must not be random.
                         peer_token: Some(format!("test-peer-token-{rank}")),
@@ -75,6 +83,7 @@ impl SchedulerlessServer {
         let cfg = RuntimeConfig {
             rust_server_args: RustServerServerArgs {
                 http_addr: listeners[dp_rank],
+                tls_addr: extensions.tls.as_ref().map(|(addr, _)| *addr),
                 http_api_worker_num: 1,
                 ..Default::default()
             },
@@ -90,6 +99,7 @@ impl SchedulerlessServer {
                     declared_levels: extensions.auth_levels,
                     ..Default::default()
                 },
+                tls: extensions.tls.map(|(_, tls)| tls),
                 ..Default::default()
             }),
             generate_hook: extensions.generate_hook,
@@ -98,6 +108,7 @@ impl SchedulerlessServer {
             abort_hook: extensions.abort_hook,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: extensions.client_identity_extractor,
         };
         let runtime = start(cfg, extensions.http_layer)?;
         if let Some(processor) = extensions.mm_processor {
