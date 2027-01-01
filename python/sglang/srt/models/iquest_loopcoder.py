@@ -20,6 +20,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.loop_gate_blend import fused_loop_gate_blend
 from sglang.srt.configs.loop_plan import build_iquest_loop_plan
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
@@ -30,6 +31,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention, init_tp_attention_heads
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -121,6 +123,56 @@ class LoopGateProjection(nn.Module):
         gate = gate.reshape(num_tokens, num_heads * head_dim)
 
         return gate
+
+    def can_run_fused_blend(
+        self,
+        q: torch.Tensor,
+        global_attn_output: torch.Tensor,
+        local_attn_output: torch.Tensor,
+    ) -> bool:
+        proj = self.gate_proj
+        return (
+            q.is_cuda
+            and q.dtype == torch.bfloat16
+            and global_attn_output.dtype == torch.bfloat16
+            and local_attn_output.dtype == torch.bfloat16
+            and type(proj) is ColumnParallelLinear
+            and isinstance(proj.quant_method, UnquantizedLinearMethod)
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not self._forward_pre_hooks
+            and not self._forward_hooks
+            and not proj._forward_pre_hooks
+            and not proj._forward_hooks
+            and proj.weight.dtype == torch.bfloat16
+            and proj.weight.is_cuda
+            and (proj.bias is None or proj.bias.dtype == torch.bfloat16)
+            and q.stride(-1) == 1
+            and global_attn_output.stride(-1) == 1
+            and local_attn_output.stride(-1) == 1
+            and proj.weight.stride(-1) == 1
+        )
+
+    def blend_attention(
+        self,
+        q: torch.Tensor,
+        global_attn_output: torch.Tensor,
+        local_attn_output: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.can_run_fused_blend(q, global_attn_output, local_attn_output):
+            return fused_loop_gate_blend(
+                q,
+                global_attn_output,
+                local_attn_output,
+                self.gate_proj.weight,
+                self.gate_proj.bias,
+                self.num_heads,
+                self.head_dim,
+            )
+        num_tokens = q.shape[0]
+        q_reshaped = q.view(num_tokens, self.num_heads, self.head_dim).transpose(0, 1)
+        gate = self(q_reshaped)
+        return global_attn_output * gate + local_attn_output * (1 - gate)
 
 
 class LoopCoderAttention(nn.Module):
@@ -222,17 +274,10 @@ class LoopCoderAttention(nn.Module):
             # This focuses on recent tokens within the window
             local_attn_output = self.attn[pass_idx](q, k, v, forward_batch)
 
-            # Compute gating weights using query-dependent projection
             assert gate_proj is not None, "gate_proj must be provided for pass_idx > 0"
-            num_tokens = q.shape[0]
-            q_reshaped = q.view(num_tokens, self.num_heads, self.head_dim).transpose(
-                0, 1
+            attn_output = gate_proj.blend_attention(
+                q, global_attn_output, local_attn_output
             )
-            gate = gate_proj(q_reshaped)
-
-            # Mix global and local attention outputs with learned gate
-            # gate controls the balance between global context and local focus
-            attn_output = global_attn_output * gate + local_attn_output * (1 - gate)
 
         output, _ = self.o_proj(attn_output)
         return output
