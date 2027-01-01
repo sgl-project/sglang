@@ -16,6 +16,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
+import io
 import os
 import shutil
 import tempfile
@@ -803,49 +804,28 @@ class TestUncachedBatchExists(HiCacheFileLRUTestBase):
             self.assertEqual(b.batch_exists_v2(keys).kv_hit_pages, 0)
             self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
 
-    def test_get_file_non_contiguous_target_and_partial_readinto(self):
-        b = self.make_backend(enable_metadata_cache=False)
-        src = torch.arange(1, 65, dtype=torch.bfloat16).reshape(8, 8)
-        self.assertTrue(b.set("noncontig", src))
-
-        backing = torch.zeros((8, 16), dtype=torch.bfloat16)
-        target = backing[:, ::2]
-        self.assertFalse(target.is_contiguous())
-        out = b.get("noncontig", target)
-        self.assertIs(out, target)
+    def test_get_fills_non_contiguous_target(self):
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros((8, 16), dtype=torch.bfloat16)[:, ::2]
+        self.assertIs(b.get("k", target), target)
         self.assertTrue(torch.equal(target, src))
 
-        # Verify partial readinto under buffering=0 loops until all bytes arrive.
-        real_open = open
-
-        class _PartialReader:
-            def __init__(self, f):
-                self._f = f
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return self._f.__exit__(*args)
-
-            def fileno(self):
-                return self._f.fileno()
-
+    def test_get_continues_after_short_reads(self):
+        class ShortReader(io.FileIO):
             def readinto(self, buf):
-                return self._f.readinto(memoryview(buf)[:17])
+                return super().readinto(memoryview(buf)[:17])
 
-        dst = torch.zeros_like(src)
+        b = self.make_backend()
+        src = torch.arange(64, dtype=torch.uint8)
+        self.assertTrue(b.set("k", src))
+        target = torch.zeros_like(src)
         with mock.patch(
-            "builtins.open",
-            side_effect=lambda p, mode="r", *a, **kw: (
-                _PartialReader(real_open(p, mode, *a, **kw))
-                if mode == "rb"
-                else real_open(p, mode, *a, **kw)
-            ),
+            "builtins.open", side_effect=lambda p, *a, **kw: ShortReader(p)
         ):
-            out2 = b.get("noncontig", dst)
-        self.assertIs(out2, dst)
-        self.assertTrue(torch.equal(dst, src))
+            self.assertIs(b.get("k", target), target)
+        self.assertTrue(torch.equal(target, src))
 
 
 if __name__ == "__main__":
