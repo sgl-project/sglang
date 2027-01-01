@@ -95,5 +95,66 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
         )
 
 
+class TestMinimaxM2NullableArguments(CustomTestCase):
+    """A non-null value for a nullable schema type must not become null."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="set_limit",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "limit": {"type": ["integer", "null"]},
+                            "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        },
+                        "required": ["limit"],
+                    },
+                ),
+            )
+        ]
+
+    def test_non_null_values_survive_nullable_schemas(self):
+        text = (
+            f'{TOOL_CALL_START}<invoke name="set_limit">'
+            f'<parameter name="limit">7</parameter>'
+            f'<parameter name="label">weekly</parameter>'
+            f"</invoke>{TOOL_CALL_END}"
+        )
+        reference = MinimaxM2Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in reference.calls],
+            [("set_limit", {"limit": 7, "label": "weekly"})],
+        )
+
+        detector = MinimaxM2Detector()
+        calls = {}
+        tokens = []
+        for part in re.split(f"({TOOL_CALL_START}|{TOOL_CALL_END})", text):
+            tokens.extend([part] if part in (TOOL_CALL_START, TOOL_CALL_END) else part)
+        for chunk in tokens:
+            result = detector.parse_streaming_increment(chunk, self.tools)
+            for call in result.calls:
+                name, prev = calls.get(call.tool_index, (None, ""))
+                calls[call.tool_index] = (name or call.name, prev + call.parameters)
+        streamed = [(calls[i][0], json.loads(calls[i][1])) for i in sorted(calls)]
+        self.assertEqual(streamed, [("set_limit", {"limit": 7, "label": "weekly"})])
+
+    def test_explicit_null_still_parses_as_none(self):
+        text = (
+            f'{TOOL_CALL_START}<invoke name="set_limit">'
+            f'<parameter name="limit">null</parameter>'
+            f'<parameter name="label">null</parameter>'
+            f"</invoke>{TOOL_CALL_END}"
+        )
+        result = MinimaxM2Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in result.calls],
+            [("set_limit", {"limit": None, "label": None})],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

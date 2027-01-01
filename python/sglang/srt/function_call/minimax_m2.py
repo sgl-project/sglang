@@ -64,15 +64,11 @@ class MinimaxM2Detector(InvokeFormatDetector):
         Returns:
             The converted value
         """
-        if value.lower() == "null":
+        if value.lower() in ("null", "none", "nil"):
             return None
 
         # Normalize types
         normalized_types = [t.lower() for t in param_types]
-
-        # Try null first if it's in the list
-        if "null" in normalized_types or value.lower() in ("null", "none", "nil"):
-            return None
 
         # Try each type in order of preference (most specific first, string as fallback)
         # Priority: integer > number > boolean > object > array > string
