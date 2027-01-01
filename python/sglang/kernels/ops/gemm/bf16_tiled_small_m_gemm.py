@@ -95,6 +95,53 @@ ROW_MAJOR = {
     (256, 2048, 16): (16, 256, 1, 2, 3),
     (256, 2048, 32): (16, 256, 1, 2, 3),
     (256, 2048, 64): (16, 256, 1, 4, 3),
+    # Mistral 5 Flash at TP2: linear attention input projection, whose last tile is cut, and output projection,
+    (15440, 5632, 16): (64, 256, 1, 4, 3),
+    (15440, 5632, 32): (64, 256, 1, 8, 3),
+    (15440, 5632, 64): (64, 128, 1, 8, 3),
+    (15440, 5632, 128): (64, 128, 1, 4, 3),
+    (5632, 1280, 16): (32, 256, 1, 4, 3),
+    (5632, 1280, 32): (32, 256, 1, 4, 3),
+    (5632, 1280, 64): (32, 256, 1, 4, 3),
+    (5632, 1280, 128): (32, 128, 1, 4, 3),
+    # sparse attention QKV, index query, index key with head weights, and O projection,
+    (4608, 5632, 16): (32, 128, 4, 4, 3),
+    (4608, 5632, 32): (32, 128, 4, 4, 2),
+    (4608, 5632, 64): (128, 128, 4, 8, 3),
+    (4608, 5632, 128): (64, 128, 2, 4, 3),
+    (1024, 5632, 16): (32, 256, 11, 4, 3),
+    (1024, 5632, 32): (32, 256, 11, 4, 2),
+    (1024, 5632, 64): (32, 128, 11, 8, 2),
+    (160, 5632, 32): (32, 128, 22, 4, 3),
+    (160, 5632, 64): (32, 128, 22, 8, 3),
+    (160, 5632, 128): (32, 128, 22, 4, 3),
+    (5632, 4096, 16): (32, 128, 4, 4, 2),
+    (5632, 4096, 32): (32, 128, 4, 4, 2),
+    (5632, 4096, 64): (64, 128, 4, 8, 2),
+    (5632, 4096, 128): (64, 128, 2, 4, 3),
+    # shared expert up and down, latent down and up,
+    (3584, 5632, 16): (32, 128, 4, 4, 3),
+    (3584, 5632, 32): (32, 256, 2, 8, 3),
+    (3584, 5632, 64): (64, 128, 4, 4, 3),
+    (3584, 5632, 128): (64, 128, 4, 4, 3),
+    (5632, 3584, 16): (32, 128, 4, 4, 3),
+    (5632, 3584, 32): (32, 128, 4, 4, 2),
+    (5632, 3584, 64): (32, 256, 1, 4, 3),
+    (5632, 3584, 128): (64, 128, 2, 4, 3),
+    (1536, 5632, 16): (32, 128, 11, 4, 2),
+    (1536, 5632, 32): (32, 128, 11, 4, 2),
+    (1536, 5632, 64): (64, 128, 11, 8, 2),
+    (1536, 5632, 128): (32, 128, 4, 8, 3),
+    (5632, 1536, 16): (32, 256, 1, 4, 3),
+    (5632, 1536, 32): (32, 256, 1, 4, 3),
+    (5632, 1536, 64): (32, 256, 1, 4, 3),
+    (5632, 1536, 128): (32, 128, 1, 4, 3),
+    # dense MLP up and down.
+    (11264, 5632, 16): (64, 128, 4, 4, 2),
+    (11264, 5632, 32): (64, 128, 4, 4, 3),
+    (5632, 11264, 16): (64, 128, 8, 4, 2),
+    (5632, 11264, 32): (64, 128, 8, 4, 3),
+    (5632, 11264, 64): (64, 128, 11, 8, 2),
 }
 # (N, K, BM) -> per-N-block K-start rotation stride (coprime to the per-split K-tile count, 16 or 32 here) of the
 # long-K launches, so concurrent workgroups stream different K tiles; 0 or absent: the canonical in-order K loop.
@@ -268,6 +315,9 @@ def _rowmajor_partial(
     m = tl.arange(0, BM)
     kk = tl.arange(0, BK)
     n = pn * BN + tl.arange(0, BN)
+    CUT: tl.constexpr = N % BN != 0
+    # Columns past N of a cut last tile read row N - 1 of W again and are not stored.
+    wn = tl.minimum(n, N - 1) if CUT else n
     acc = tl.zeros((BM, BN), tl.float32)
     if ROT > 0:
         # Long K loops: rotate each N-block's K start so the workgroups do not all stream the same K tile at once.
@@ -279,12 +329,12 @@ def _rowmajor_partial(
                 X + m[:, None] * K + (k0 + kk)[None, :], mask=m[:, None] < M, other=0.0
             )
             b = tl.load(
-                W + n[None, :].to(tl.int64) * K + (k0 + kk)[:, None],
+                W + wn[None, :].to(tl.int64) * K + (k0 + kk)[:, None],
                 cache_modifier=".cg",
             )
             acc = tl.dot(a, b, acc)
     else:
-        bp = W + n[None, :].to(tl.int64) * K + (pk * KT_PER * BK + kk)[:, None]
+        bp = W + wn[None, :].to(tl.int64) * K + (pk * KT_PER * BK + kk)[:, None]
         ap = X + m[:, None] * K + (pk * KT_PER * BK + kk)[None, :]
         for _ in range(KT_PER):
             a = tl.load(ap, mask=m[:, None] < M, other=0.0)
@@ -295,7 +345,7 @@ def _rowmajor_partial(
     tl.store(
         P + pk * M * N + m[:, None] * N + n[None, :],
         acc.to(P.dtype.element_ty),
-        mask=m[:, None] < M,
+        mask=(m[:, None] < M) & (n[None, :] < N) if CUT else m[:, None] < M,
     )
 
 
@@ -450,7 +500,7 @@ def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         if sk == 1
         else torch.empty((sk, m, n), device=x.device, dtype=torch.float32)
     )
-    _rowmajor_partial[(n // bn, sk)](
+    _rowmajor_partial[(triton.cdiv(n, bn), sk)](
         x,
         weight,
         p,
