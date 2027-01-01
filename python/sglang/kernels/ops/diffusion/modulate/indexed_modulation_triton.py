@@ -4,11 +4,13 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import mul_rn_f32, round_bf16_to_fp32
+from sglang.kernels.numerics import round_bf16_to_fp32
 from sglang.kernels.ops.diffusion.common.partial_sum import (
     PartialSum,
+    PipelinedPartialSum,
     load_partial_sum,
     split_partials,
+    wait_partials,
 )
 
 # Column tiles per row. One program per whole row padded to a power of two
@@ -130,17 +132,17 @@ def indexed_scale_shift_bf16_(
     return x
 
 
-def _indexed_gate_bf16(
+def _launch_indexed_gate_bf16(
     output: torch.Tensor,
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor | PartialSum,
+    other: torch.Tensor,
+    peer: torch.Tensor | None,
     indices: torch.Tensor,
-) -> torch.Tensor:
-    other, peer = split_partials(other)
+) -> None:
     rows, hidden_size = x.shape
     if rows == 0:
-        return output
+        return
     block_n, tiles = _row_tiles(hidden_size)
     _indexed_gate_bf16_kernel[(rows, tiles)](
         output,
@@ -159,6 +161,34 @@ def _indexed_gate_bf16(
         HAS_PEER=peer is not None,
         num_warps=4,
     )
+
+
+def _indexed_gate_bf16(
+    output: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor | PartialSum,
+    indices: torch.Tensor,
+) -> torch.Tensor:
+    rows = x.shape[0]
+    if rows == 0:
+        wait_partials(other)
+        return output
+    if isinstance(other, PipelinedPartialSum) and 0 < other.split_row < rows:
+        split = other.split_row
+        mine, peer = other.mine, other.theirs
+        other.wait_first()
+        _launch_indexed_gate_bf16(
+            output[:split], x[:split], gate, mine[:split], peer[:split], indices[:split]
+        )
+        other.wait_rest()
+        _launch_indexed_gate_bf16(
+            output[split:], x[split:], gate, mine[split:], peer[split:], indices[split:]
+        )
+        return output
+    wait_partials(other)
+    other_t, peer = split_partials(other)
+    _launch_indexed_gate_bf16(output, x, gate, other_t, peer, indices)
     return output
 
 
@@ -184,9 +214,8 @@ def indexed_gate_bf16(
     return _indexed_gate_bf16(torch.empty_like(x), x, gate, other, indices)
 
 
-# FP32 modulation (serialized INT8 H3 keeps its AdaLN tables in FP32). Eager torch
-# computes these in FP32 and rounds to BF16 once at the end; mul_rn_f32 keeps the
-# product a separate rounding step so the following add cannot contract into an FMA.
+# Disable FMA in both FP32 launches so the product rounds before the add,
+# matching eager modulation of INT8 H3's FP32 AdaLN tables.
 
 
 @triton.jit
@@ -218,7 +247,7 @@ def _indexed_scale_shift_fp32_kernel(
         scale_ptr + index * stride_scale_row + columns, mask=mask, other=0.0
     )
 
-    scaled = mul_rn_f32(x, 1.0 + scale)
+    scaled = x * (1.0 + scale)
     tl.store(output_ptr + row * stride_x_row + columns, scaled + shift, mask=mask)
 
 
@@ -252,7 +281,7 @@ def _indexed_gate_fp32_kernel(
 
     tl.store(
         output_ptr + row * stride_output_row + columns,
-        x + mul_rn_f32(gate, other),
+        x + gate * other,
         mask=mask,
     )
 
@@ -281,6 +310,7 @@ def indexed_scale_shift_fp32_(
         indices.stride(0),
         BLOCK_N=block_n,
         num_warps=4,
+        enable_fp_fusion=False,
     )
     return x
 
@@ -310,6 +340,7 @@ def _indexed_gate_fp32(
         indices.stride(0),
         BLOCK_N=block_n,
         num_warps=4,
+        enable_fp_fusion=False,
     )
     return output
 
