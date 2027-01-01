@@ -116,14 +116,13 @@ The command builder also exposes single- and multi-GPU recipes for **RTX PRO 600
 
 ### 3.4 Fixed-tile BF16 projections on one RTX 5090
 
-On one RTX 5090, set `SGLANG_DIFFUSION_WAN_SM120_FIXED_TILE=1` before starting
-a single-GPU T2V A14B server and send requests with `quality: "exact"` (default
-Wan requests use `quality: "lossless"`). Three BF16 DiT projections at 832×480
-and 1280×720 with 81 frames then use a pinned cuBLASLt algorithm instead of the
-heuristic choice. The first call for each shape compares the result with
-Torch bit for bit and falls back to Torch if the kernel is unavailable or the
-check fails. The pinned algorithm was verified with cuBLASLt 13.1.1; other
-cuBLASLt versions use the Torch path.
+On a single RTX 5090 (SM120) with cuBLASLt 13.1.1, a single-GPU BF16 T2V A14B
+server automatically enables a pinned cuBLASLt algorithm for three DiT
+projections at 832×480 and 1280×720 (81 frames) when serving `quality: "exact"`
+requests (default Wan requests use `quality: "lossless"`). The first call for
+each shape compares the result with Torch bit for bit and falls back to Torch
+if the kernel is unavailable or the check fails. Other GPUs, multi-GPU runs,
+LoRA/quantized services, and other cuBLASLt versions stay on the Torch path.
 
 On one RTX 5090 with layerwise DiT offload and a 33 GiB service memory limit,
 a 40-step `quality: "exact"` request took 725.47 → 665.90 seconds at 832×480

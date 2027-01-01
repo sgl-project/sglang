@@ -690,7 +690,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         else:
             setproctitle(f"sgl_diffusion::scheduler_{self.local_rank}")
 
-        if envs.SGLANG_DIFFUSION_WAN_SM120_FIXED_TILE and current_platform.is_cuda():
+        if current_platform.is_cuda() and self.server_args.num_gpus == 1:
             from sglang.multimodal_gen.runtime.layers.wan_sm120_linear import (
                 prepare_wan_sm120_linear,
             )

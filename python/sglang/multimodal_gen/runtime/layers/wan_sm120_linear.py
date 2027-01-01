@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
+import os
 import threading
 import weakref
 from functools import cache
@@ -24,6 +26,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.distributed.device_communicators.cuda_wrapper import (
+    find_loaded_library,
+)
 from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
@@ -31,6 +36,7 @@ logger = init_logger(__name__)
 _SUPPORTED_ROWS = (32760, 75600)
 _WORKSPACE_BYTES = 1 << 20
 _WEIGHT_SHAPES = {(5120, 5120), (13824, 5120), (5120, 13824)}
+_SUPPORTED_CUBLASLT_VERSION = 130101
 
 
 class _ThreadState(threading.local):
@@ -66,6 +72,49 @@ def _bit_exact_bf16(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 @cache
+def _cublaslt_version() -> int | None:
+    # Probe the libcublasLt already mapped by torch before falling back to
+    # the toolkit library directory used by load_jit.
+    try:
+        loaded = find_loaded_library("libcublasLt")
+    except OSError:
+        loaded = None
+    if loaded is not None:
+        candidates = (loaded,)
+    else:
+        lib_dir = cuda_lib_dir()
+        soname = (
+            f"libcublasLt.so.{torch.version.cuda.split('.')[0]}"
+            if torch.version.cuda
+            else "libcublasLt.so"
+        )
+        candidates = (
+            os.path.join(lib_dir, soname),
+            os.path.join(lib_dir, "libcublasLt.so"),
+            soname,
+        )
+    for path in candidates:
+        try:
+            lib = ctypes.CDLL(path)
+            get_version = lib.cublasLtGetVersion
+        except (OSError, AttributeError):
+            continue
+        get_version.argtypes = []
+        get_version.restype = ctypes.c_size_t
+        return int(get_version())
+    return None
+
+
+@cache
+def is_wan_sm120_hardware(device: torch.device) -> bool:
+    return (
+        torch.cuda.get_device_capability(device) == (12, 0)
+        and torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"
+        and _cublaslt_version() == _SUPPORTED_CUBLASLT_VERSION
+    )
+
+
+@cache
 def _jit_module():
     try:
         return load_jit(
@@ -83,31 +132,12 @@ def _jit_module():
         return None
 
 
-@cache
-def _is_rtx_5090(device: torch.device) -> bool:
-    return (
-        torch.cuda.get_device_capability(device) == (12, 0)
-        and torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 5090"
-    )
-
-
 def _current_pipeline():
     manager = peek_global_component_residency_manager()
     return None if manager is None else manager.pipeline
 
 
-def _any_layer_has_lora_state(layer_dicts) -> bool:
-    return any(
-        layer.merged
-        or not layer.disable_lora
-        or layer.lora_A is not None
-        or bool(layer.lora_weights_list)
-        for layers in layer_dicts
-        for layer in layers.values()
-    )
-
-
-def _has_installed_lora(pipeline, *, use_cache: bool = False) -> bool:
+def _has_installed_lora(pipeline) -> bool:
     if get_request_lora_graph_key() is not None:
         return True
     if not isinstance(pipeline, LoRAPipeline):
@@ -123,17 +153,13 @@ def _has_installed_lora(pipeline, *, use_cache: bool = False) -> bool:
         return False
 
     # Distinguish failed /v1/set_lora wrapper creation from installed dynamic or
-    # weight-update adapters by checking the wrapped layers.
-    layer_dicts = (
-        pipeline.lora_layers,
-        pipeline.lora_layers_transformer_2,
-        pipeline.lora_layers_critic,
-    )
-    if not use_cache:
-        return _any_layer_has_lora_state(layer_dicts)
-
+    # weight-update adapters by reusing LoRAPipeline's module-state check.
     epoch = conditioning_weights_epoch()
-    counts = (len(layer_dicts[0]), len(layer_dicts[1]), len(layer_dicts[2]))
+    counts = (
+        len(pipeline.lora_layers),
+        len(pipeline.lora_layers_transformer_2),
+        len(pipeline.lora_layers_critic),
+    )
     if (
         _STATE.layer_lora_ref is not None
         and _STATE.layer_lora_ref() is pipeline
@@ -141,7 +167,12 @@ def _has_installed_lora(pipeline, *, use_cache: bool = False) -> bool:
         and _STATE.layer_lora_counts == counts
     ):
         return _STATE.layer_lora_active
-    has_state = _any_layer_has_lora_state(layer_dicts)
+
+    target_modules, _ = pipeline._get_target_lora_layers("all")
+    has_state = any(
+        pipeline._module_has_lora_state(module_name, lora_layers)
+        for module_name, lora_layers in target_modules
+    )
     _STATE.layer_lora_ref = weakref.ref(pipeline)
     _STATE.layer_lora_epoch = epoch
     _STATE.layer_lora_counts = counts
@@ -149,11 +180,12 @@ def _has_installed_lora(pipeline, *, use_cache: bool = False) -> bool:
     return has_state
 
 
-def _supported_service(args, *, pipeline=None, use_layer_cache: bool = False) -> bool:
+def _supported_service(args, *, pipeline=None) -> bool:
     # Match the resolved pipeline rather than --model-id, which is optional.
     if not (
         type(args.pipeline_config) is Wan2_2_T2V_A14B_Config
         and args.num_gpus == 1
+        and not args.quantization
         and args.lora_path is None
         and not args.lora_paths
         and not args.allow_request_lora_paths
@@ -161,7 +193,7 @@ def _supported_service(args, *, pipeline=None, use_layer_cache: bool = False) ->
         and not args.enable_breakable_cuda_graph
     ):
         return False
-    if _has_installed_lora(pipeline, use_cache=use_layer_cache):
+    if _has_installed_lora(pipeline):
         logger.warning_once(
             "Wan SM120 fixed-tile linear disabled because a LoRA adapter is installed"
         )
@@ -252,8 +284,8 @@ def _run_fixed_tile(
 
 
 def prepare_wan_sm120_linear(args, device: torch.device) -> None:
-    """Build the optional kernel before checkpoint weights occupy host memory."""
-    if _supported_service(args) and _is_rtx_5090(device):
+    """Build the kernel before checkpoint weights occupy host memory."""
+    if _supported_service(args) and is_wan_sm120_hardware(device):
         _jit_module()
 
 
@@ -278,7 +310,7 @@ def try_wan_sm120_linear(
     weight_shape = tuple(weight.shape)
     if (
         weight_shape not in _WEIGHT_SHAPES
-        or not _is_rtx_5090(x.device)
+        or not is_wan_sm120_hardware(x.device)
         or not torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         or torch.backends.cuda.cublaslt_workspace_size() != _WORKSPACE_BYTES
     ):
@@ -287,11 +319,7 @@ def try_wan_sm120_linear(
     context = get_forward_context_or_none()
     if context is None or context.forward_batch is None or context.quality != "exact":
         return None
-    if not _supported_service(
-        get_global_server_args(),
-        pipeline=_current_pipeline(),
-        use_layer_cache=True,
-    ):
+    if not _supported_service(get_global_server_args(), pipeline=_current_pipeline()):
         _STATE.clear_gates()
         return None
 

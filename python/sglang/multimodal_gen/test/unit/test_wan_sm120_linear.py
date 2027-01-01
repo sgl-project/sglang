@@ -1,4 +1,4 @@
-"""Gating, strict JIT compilation, live LoRA, and per-shape parity invariants for Wan SM120 fixed-tile linear."""
+"""Hardware/service gating, strict JIT compilation, live LoRA, and per-shape parity invariants for Wan SM120 fixed-tile linear."""
 
 import logging
 from types import SimpleNamespace
@@ -39,17 +39,29 @@ class _StubLoRAPipeline(LoRAPipeline):
         pass
 
 
+class _ExactModule:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def fixed_tile_linear(self, out, x_2d, weight, bias, workspace):
+        self.calls += 1
+        out.copy_(F.linear(x_2d, weight, bias))
+        return 0
+
+
 @pytest.fixture(autouse=True)
 def _reset_wan_sm120_state():
-    wan_sm120_linear._STATE.clear()
-    wan_sm120_linear._jit_module.cache_clear()
-    wan_sm120_linear.logger.warning_once.cache_clear()
-    set_request_lora_graph_key(None)
+    def _clear():
+        wan_sm120_linear._STATE.clear()
+        wan_sm120_linear._jit_module.cache_clear()
+        wan_sm120_linear.is_wan_sm120_hardware.cache_clear()
+        wan_sm120_linear._cublaslt_version.cache_clear()
+        wan_sm120_linear.logger.warning_once.cache_clear()
+        set_request_lora_graph_key(None)
+
+    _clear()
     yield
-    wan_sm120_linear._STATE.clear()
-    wan_sm120_linear._jit_module.cache_clear()
-    wan_sm120_linear.logger.warning_once.cache_clear()
-    set_request_lora_graph_key(None)
+    _clear()
 
 
 def _args(pipeline_config, **overrides):
@@ -57,6 +69,7 @@ def _args(pipeline_config, **overrides):
         pipeline_config=pipeline_config,
         model_id=None,
         num_gpus=1,
+        quantization=None,
         lora_path=None,
         lora_paths=None,
         allow_request_lora_paths=False,
@@ -71,6 +84,7 @@ def test_resolved_a14b_pipeline_does_not_need_model_id():
     config = Wan2_2_T2V_A14B_Config()
     assert wan_sm120_linear._supported_service(_args(config))
     assert not wan_sm120_linear._supported_service(_args(config, num_gpus=2))
+    assert not wan_sm120_linear._supported_service(_args(config, quantization="fp8"))
     assert not wan_sm120_linear._supported_service(_args(config, lora_path="adapter"))
     assert not wan_sm120_linear._supported_service(
         _args(config, lora_paths=["a=adapter"])
@@ -93,6 +107,40 @@ def test_other_wan_pipelines_are_rejected():
         )
 
 
+def test_prepare_gates_jit_on_rtx_5090_and_cublaslt_13_1_1(monkeypatch):
+    """Startup pre-compilation skips non-5090 GPUs and non-13.1.1 cuBLASLt without triggering strict JIT crashes."""
+    args = _args(Wan2_2_T2V_A14B_Config())
+    device = torch.device("cuda", 0)
+
+    def _fail(*_args, **_kwargs):
+        raise RuntimeError("missing prebuilt artifact")
+
+    monkeypatch.setattr(wan_sm120_linear, "load_jit", _fail)
+    monkeypatch.setattr(wan_sm120_linear, "cuda_lib_dir", lambda: "/tmp")
+    monkeypatch.setenv("SGLANG_CRASH_ON_JIT_COMPILE", "1")
+
+    # Non-RTX-5090 GPU: must not compile or raise.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (9, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _d: "NVIDIA H200")
+    monkeypatch.setattr(wan_sm120_linear, "_cublaslt_version", lambda: 130101)
+    wan_sm120_linear.prepare_wan_sm120_linear(args, device)
+
+    # RTX 5090 with a different cuBLASLt version: must not compile or raise.
+    wan_sm120_linear.is_wan_sm120_hardware.cache_clear()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_name", lambda _d: "NVIDIA GeForce RTX 5090"
+    )
+    monkeypatch.setattr(wan_sm120_linear, "_cublaslt_version", lambda: 120804)
+    wan_sm120_linear.prepare_wan_sm120_linear(args, device)
+
+    # RTX 5090 + cuBLASLt 13.1.1 + eligible service: reaches _jit_module and respects strict mode.
+    wan_sm120_linear.is_wan_sm120_hardware.cache_clear()
+    monkeypatch.setattr(wan_sm120_linear, "_cublaslt_version", lambda: 130101)
+    with pytest.raises(RuntimeError, match="missing prebuilt artifact"):
+        wan_sm120_linear.prepare_wan_sm120_linear(args, device)
+
+
 def test_live_lora_adapter_disables_service_and_logs_once(monkeypatch, caplog):
     """Empty wrappers from a rejected /v1/set_lora keep the fast path; installed adapters disable it and log once."""
     args = _args(Wan2_2_T2V_A14B_Config())
@@ -110,10 +158,10 @@ def test_live_lora_adapter_disables_service_and_logs_once(monkeypatch, caplog):
         pipeline.lora_initialized = True
         pipeline.lora_layers["blocks.0.attn1.to_q"] = wrapper
         assert wan_sm120_linear._supported_service(
-            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+            args, pipeline=wan_sm120_linear._current_pipeline()
         )
         assert wan_sm120_linear._supported_service(
-            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+            args, pipeline=wan_sm120_linear._current_pipeline()
         )
         assert not caplog.records
 
@@ -122,12 +170,6 @@ def test_live_lora_adapter_disables_service_and_logs_once(monkeypatch, caplog):
         x = torch.ones((2, 2), dtype=torch.bfloat16)
         w = torch.eye(2, dtype=torch.bfloat16)
         b = torch.zeros(2, dtype=torch.bfloat16)
-
-        class _ExactModule:
-            def fixed_tile_linear(self, out, x_2d, weight, bias, workspace):
-                out.copy_(F.linear(x_2d, weight, bias))
-                return 0
-
         out = wan_sm120_linear._run_fixed_tile(
             x, w, b, rows=2, weight_shape=(2, 2), module=_ExactModule(), stream_id=1
         )
@@ -145,10 +187,10 @@ def test_live_lora_adapter_disables_service_and_logs_once(monkeypatch, caplog):
         )
         pipeline.is_lora_merged["transformer"] = False
         assert not wan_sm120_linear._supported_service(
-            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+            args, pipeline=wan_sm120_linear._current_pipeline()
         )
         assert not wan_sm120_linear._supported_service(
-            args, pipeline=wan_sm120_linear._current_pipeline(), use_layer_cache=True
+            args, pipeline=wan_sm120_linear._current_pipeline()
         )
         disabled_msgs = [
             rec.getMessage()
@@ -319,23 +361,16 @@ def test_first_use_comparison_oom_returns_reference_and_disables_key(monkeypatch
     w = torch.eye(2, dtype=torch.bfloat16)
     b = torch.tensor([0.5, -1.5], dtype=torch.bfloat16)
     ref = F.linear(x, w, b)
-    launched = 0
-
-    class _ExactModule:
-        def fixed_tile_linear(self, out, x_2d, weight, bias, workspace):
-            nonlocal launched
-            launched += 1
-            out.copy_(F.linear(x_2d, weight, bias))
-            return 0
+    module = _ExactModule()
 
     def _oom_equal(a, b):
         raise torch.OutOfMemoryError("equality temp buffer OOM")
 
     monkeypatch.setattr(torch, "equal", _oom_equal)
     out = wan_sm120_linear._run_fixed_tile(
-        x, w, b, rows=2, weight_shape=(2, 2), module=_ExactModule(), stream_id=3
+        x, w, b, rows=2, weight_shape=(2, 2), module=module, stream_id=3
     )
-    assert launched == 1
+    assert module.calls == 1
     assert out is not None
     assert out.view(torch.int16).tolist() == ref.view(torch.int16).tolist()
     key = (x.device, 3, 2, (2, 2))
@@ -344,8 +379,8 @@ def test_first_use_comparison_oom_returns_reference_and_disables_key(monkeypatch
     assert key not in wan_sm120_linear._STATE.workspaces
     assert (
         wan_sm120_linear._run_fixed_tile(
-            x, w, b, rows=2, weight_shape=(2, 2), module=_ExactModule(), stream_id=3
+            x, w, b, rows=2, weight_shape=(2, 2), module=module, stream_id=3
         )
         is None
     )
-    assert launched == 1
+    assert module.calls == 1
