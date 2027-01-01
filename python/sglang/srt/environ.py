@@ -121,9 +121,15 @@ class EnvField:
         except ValueError as e:
             raise ValueError(f"Invalid value for {self.name}: {e}") from None
 
-    def is_set(self):
-        value = os.environ.get(self.name)
+    def _env_names(self) -> tuple[str, ...]:
+        return (self.name,)
+
+    def _has_value(self, name: str) -> bool:
+        value = os.environ.get(name)
         return value is not None and not (value == "" and self._empty_is_unset)
+
+    def is_set(self) -> bool:
+        return self._has_value(self.name)
 
     def set(self, value: Any):
         self._set_to_none = value is None
@@ -236,21 +242,44 @@ class _DeprecatedEnvFallback:
         super().__init__(default, secret=secret)
         self.deprecated_name = deprecated_name
 
+    def _env_names(self) -> tuple[str, ...]:
+        return (self.name, self.deprecated_name)
+
+    def is_set(self) -> bool:
+        return self._has_value(self.name) or self._has_value(self.deprecated_name)
+
     def _read(self) -> Any:
-        if not self.is_set():
-            fallback = os.getenv(self.deprecated_name)
-            if fallback is not None:
-                warnings.warn(
-                    f"Environment variable '{self.deprecated_name}' is deprecated; "
-                    f"use '{self.name}' instead. "
-                    "The alias will be removed in a future release.",
-                    # FutureWarning is shown by default; a DeprecationWarning
-                    # raised from library code is hidden from users.
-                    FutureWarning,
-                    stacklevel=2,
-                )
-                os.environ[self.name] = fallback
+        if not self._has_value(self.name) and self._has_value(self.deprecated_name):
+            fallback = os.environ[self.deprecated_name]
+            warnings.warn(
+                f"Environment variable '{self.deprecated_name}' is deprecated; "
+                f"use '{self.name}' instead. "
+                "The alias will be removed in a future release.",
+                # FutureWarning is shown by default; a DeprecationWarning
+                # raised from library code is hidden from users.
+                FutureWarning,
+                stacklevel=2,
+            )
+            os.environ[self.name] = fallback
         return super()._read()
+
+    @contextmanager
+    def override(self, value: Any):
+        backup_deprecated = os.environ.get(self.deprecated_name)
+        os.environ.pop(self.deprecated_name, None)
+        try:
+            with super().override(value):
+                yield
+        finally:
+            if backup_deprecated is not None:
+                os.environ[self.deprecated_name] = backup_deprecated
+            else:
+                os.environ.pop(self.deprecated_name, None)
+            _drop_frozen_reads()
+
+    def clear(self):
+        os.environ.pop(self.deprecated_name, None)
+        super().clear()
 
 
 class EnvBoolWithAlias(_DeprecatedEnvFallback, EnvBool):
@@ -2964,11 +2993,21 @@ def _configured_fields() -> Iterator[EnvField]:
     # Keep declaration order so validation reports the same first error.
     # Snapshotting a smaller environment avoids hundreds of failed lookups.
     names = set(os.environ) if len(os.environ) < len(vars(Envs)) else os.environ
-    return (field for field in _registered_fields() if field.name in names)
+    return (
+        field
+        for field in _registered_fields()
+        if any(name in names for name in field._env_names())
+    )
 
 
 def exportable_env_vars() -> dict[str, str]:
-    names = (field.name for field in _configured_fields() if not field.secret)
+    names = (
+        name
+        for field in _configured_fields()
+        if not field.secret
+        for name in field._env_names()
+        if name in os.environ
+    )
     return {name: _exportable_value(os.environ[name]) for name in sorted(names)}
 
 
