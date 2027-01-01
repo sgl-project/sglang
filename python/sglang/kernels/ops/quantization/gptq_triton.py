@@ -214,7 +214,9 @@ def gptq_w4a16_skinny_gemm(
     block_m, block_n, block_k, num_warps, num_stages = skinny_gemm_config(
         m, k, n, use_tuned=effective_group_size == 128 and _is_gfx1151()
     )
-    block_k = min(block_k, effective_group_size)
+    # A channelwise K can be non-power-of-two. Mask its tail within a valid tile.
+    if effective_group_size < block_k:
+        block_k = triton.next_power_of_2(k) if group_size == -1 else group_size
 
     output = torch.empty((m, n), dtype=input.dtype, device=input.device)
     grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))

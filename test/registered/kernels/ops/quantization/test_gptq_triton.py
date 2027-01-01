@@ -109,6 +109,15 @@ class TestGPTQTriton(CustomTestCase):
                     ref = x.float() @ ref_weight + bias.float()
                     self.assertLess(rel_error(out, ref), 1e-2)
 
+    def test_channelwise_non_power_of_two_k(self):
+        """A single scale group can span 96 inputs even with a 128-wide tile."""
+        for sym in (True, False):
+            with self.subTest(sym=sym):
+                kernel, layer, ref_weight = make_layer(96, 128, -1, sym, torch.float16)
+                x = torch.randn(2, 96, device=device, dtype=torch.float16)
+                out = kernel.apply(layer, x)
+                self.assertLess(rel_error(out, x.float() @ ref_weight), 1e-2)
+
     def test_zero_point_handling(self):
         for sym in [True, False]:
             with self.subTest(sym=sym):
