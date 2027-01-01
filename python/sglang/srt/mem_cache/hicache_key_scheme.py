@@ -31,6 +31,12 @@ they fix chunk boundaries, and boundaries are namespace identity. Left unset,
 each falls back to this rank's own shard, which shares only with its own
 topology.
 
+DSA and DeepSeek V4/V4.1 native pools instead store one complete native page per
+global owner layer, with the pool role and byte encoding in the digest; both
+partitions must be unset or 1. DSA keeps its real MLA KV anchor plus indexer
+pages, while DeepSeek V4 anchors the logical page with a zero-byte KV marker.
+CP, DCP and draft sidecars are unsupported for these pools.
+
 The digest prefixes every key, so any identity mismatch misses rather than
 collides. dtype is the LOGICAL one: fp8_e4m3 and fp8_e5m2 never share a
 keyspace even though both store as uint8.
@@ -40,16 +46,56 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from dataclasses import dataclass
+from typing import Literal
 
 import msgspec
 
-from sglang.srt.mem_cache.pool_host.page_unified import PAGE_UNIFIED_OBJECT_LAYOUT
+from sglang.srt.mem_cache.pool_host.page_unified import (
+    PAGE_UNIFIED_OBJECT_LAYOUT,
+    PageUnifiedLayout,
+)
 
 logger = logging.getLogger(__name__)
 
-# The digest covers the encoded struct, so any schema change changes every key.
-# Bump on any field change.
+# The digest covers the encoded struct. Single-pool keys keep their v1 encoding.
 _SCHEMA_VERSION = 1
+_HYBRID_SCHEMA_VERSION = 2
+HybridAttentionType = Literal["full", "swa"]
+
+
+@dataclass(frozen=True)
+class UnifiedPoolPlan:
+    """Topology-free object suffixes paired with runs in one host page."""
+
+    suffixes: tuple[str, ...]
+    chunk_spans: tuple[tuple[int, int], ...]
+
+    def __post_init__(self) -> None:
+        if (
+            not self.suffixes
+            or len(self.suffixes) != len(self.chunk_spans)
+            or len(set(self.suffixes)) != len(self.suffixes)
+            or any(not suffix for suffix in self.suffixes)
+        ):
+            raise ValueError("Unified pool objects require unique suffixes and spans.")
+        # A logical KV anchor persists one empty marker alongside its real pools.
+        if self.chunk_spans == ((0, 0),):
+            return
+        end = 0
+        for offset, length in sorted(self.chunk_spans):
+            if (
+                type(offset) is not int
+                or type(length) is not int
+                or offset != end
+                or length <= 0
+            ):
+                raise ValueError("Unified pool spans must cover a page without gaps.")
+            end = offset + length
+
+    @property
+    def page_bytes(self) -> int:
+        return sum(length for _, length in self.chunk_spans)
 
 
 class KVCacheNamespace(
@@ -81,6 +127,8 @@ class KVCacheNamespace(
     # orders at EQUAL sizes, so omitting this would let two deployments
     # exchange byte-permuted KV under identical keys.
     object_layout: str
+    # Hybrid pools number layers independently. UNSET omits this field in v1.
+    attention_type: HybridAttentionType | msgspec.UnsetType = msgspec.UNSET
 
 
 def namespace_digest(namespace: KVCacheNamespace) -> str:
@@ -90,7 +138,7 @@ def namespace_digest(namespace: KVCacheNamespace) -> str:
     which is why the schema versions the encoding.
     """
     encoded = msgspec.msgpack.encode(namespace)
-    return f"ukv{_SCHEMA_VERSION}-{hashlib.sha256(encoded).hexdigest()[:16]}"
+    return f"ukv{namespace.schema_version}-{hashlib.sha256(encoded).hexdigest()[:16]}"
 
 
 def derive_namespace(
@@ -103,9 +151,13 @@ def derive_namespace(
     head_group: int,
     layer_partition: int = 0,
     object_layout: str = PAGE_UNIFIED_OBJECT_LAYOUT,
+    attention_type: HybridAttentionType | None = None,
 ) -> KVCacheNamespace:
     """Derive the namespace from deployment facts plus the fleet agreements."""
     namespace = KVCacheNamespace(
+        schema_version=_SCHEMA_VERSION
+        if attention_type is None
+        else _HYBRID_SCHEMA_VERSION,
         model_id=model_id,
         dtype=dtype,
         page_size=page_size,
@@ -114,6 +166,7 @@ def derive_namespace(
         head_group=0 if rank_replicated else head_group,
         layer_partition=layer_partition,
         object_layout=object_layout,
+        attention_type=msgspec.UNSET if attention_type is None else attention_type,
     )
     _validate_grid(namespace)
     return namespace
@@ -148,6 +201,30 @@ def _validate_grid(namespace: KVCacheNamespace) -> None:
         )
 
 
+def resolve_head_group_num(local_kv_heads: int) -> int:
+    """How many head groups this rank's page_unified pool is cut into.
+
+    The pool has to be allocated before any storage backend attaches, so the
+    cut is read from the server args here rather than from the attach-time
+    plan; plan_unified_kv() re-derives the same number from the same argument
+    and the two are checked against each other when the backend attaches.
+    """
+    from sglang.srt.runtime_context import get_memory
+
+    memory = get_memory()
+    if memory.hicache_storage_key_scheme != "unified":
+        return 1
+    head_group = memory.hicache_storage_head_partition
+    if head_group is None:
+        return 1
+    if local_kv_heads % head_group != 0:
+        raise ValueError(
+            f"--hicache-storage-head-partition {head_group} must divide this rank's "
+            f"{local_kv_heads} kv heads."
+        )
+    return local_kv_heads // head_group
+
+
 def normalize_dtype(dtype: object) -> str:
     """``torch.bfloat16`` -> ``"bfloat16"``."""
     return str(dtype).removeprefix("torch.")
@@ -163,7 +240,8 @@ class UnifiedKVPlan(msgspec.Struct, frozen=True, kw_only=True):
     pairing, so the two are built together here rather than re-derived.
 
     The ranges are LOCAL to this rank's pool, so they index the host pool
-    directly; the suffixes carry the absolute, model-global coordinates.
+    directly. Suffixes use model-global layers for a single pool and compact
+    layers within each attention type for a hybrid pool.
     """
 
     namespace: KVCacheNamespace
@@ -175,6 +253,23 @@ class UnifiedKVPlan(msgspec.Struct, frozen=True, kw_only=True):
     @property
     def head_group_num(self) -> int:
         return len(self.head_ranges)
+
+    def chunk_spans(self, layout: PageUnifiedLayout) -> list[tuple[int, int]]:
+        """Byte ``(offset, length)`` of each suffix's chunk in one page block.
+
+        Plan head group ``j`` is pool head group ``j``: both cut the rank's
+        heads into equal groups in head order.
+        """
+        if layout.head_group_num != self.head_group_num:
+            raise ValueError(
+                f"the unified plan cuts {self.head_group_num} head groups but "
+                f"the page block holds {layout.head_group_num}."
+            )
+        return [
+            layout.chunk_span(layer_range=layer_range, head_group=head_group)
+            for layer_range in self.layer_ranges
+            for head_group in range(self.head_group_num)
+        ]
 
 
 def plan_unified_kv(
@@ -192,6 +287,7 @@ def plan_unified_kv(
     is_final_stage: bool,
     head_group: int | None = None,
     layer_partition: int | None = None,
+    attention_type: HybridAttentionType | None = None,
 ) -> UnifiedKVPlan:
     """Derive the namespace and this rank's chunk plan from deployment facts.
 
@@ -199,13 +295,11 @@ def plan_unified_kv(
     grid would write objects a reader cannot reassemble, and the symptom would
     be silently wrong KV rather than a miss.
     """
-    if attn_cp_size > 1:
-        raise NotImplementedError(
-            "the unified key scheme does not support attention context "
-            "parallelism yet: NSA-CP ranks hold sub-page slices (needs the "
-            "token-granule extension) and replicated-CP needs writer election. "
-            "Use --hicache-storage-key-scheme rank-suffix."
-        )
+    # Prefill CP replicates full KV pages across its ranks. Its size does not
+    # change object identity; the controller elects CP rank 0 to write each
+    # attention-TP shard. DCP's token slices are rejected during configuration.
+    if attn_cp_size < 1:
+        raise ValueError(f"attn_cp_size must be positive: {attn_cp_size}")
     if not 0 <= start_layer < end_layer:
         raise ValueError(f"invalid layer range [{start_layer}, {end_layer}).")
 
@@ -225,6 +319,7 @@ def plan_unified_kv(
         total_kv_heads=total_kv_heads,
         head_group=resolved_head_group,
         layer_partition=layer_partition or 0,
+        attention_type=attention_type,
     )
 
     layer_coords, layer_ranges = _layer_chunks(
@@ -279,7 +374,7 @@ def _resolve_head_group(
             # An explicit head_group is the operator attesting it is sharding.
             raise NotImplementedError(
                 "the unified key scheme cannot derive a namespace at 1 kv head "
-                "per rank; set --hicache-storage-head-group, or use "
+                "per rank; set --hicache-storage-head-partition, or use "
                 "--hicache-storage-key-scheme rank-suffix."
             )
         if local_kv_heads != total_kv_heads:
@@ -287,7 +382,7 @@ def _resolve_head_group(
             # digest and misses everything. Nothing else reports this -- the
             # symptom is a 0% hit rate against a populated store.
             logger.warning(
-                "unified key scheme: --hicache-storage-head-group is unset, so "
+                "unified key scheme: --hicache-storage-head-partition is unset, so "
                 "this namespace is keyed to this rank's %d of %d kv heads and "
                 "can only share objects with deployments at attn-TP %d. Set it "
                 "to total_kv_heads / lcm of the fleet's attn-TP sizes to share "

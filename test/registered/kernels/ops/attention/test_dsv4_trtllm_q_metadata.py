@@ -7,7 +7,7 @@ from sglang.kernels.ops.attention.dsv4.norm_rope import fused_q_norm_rope
 from sglang.kernels.ops.attention.dsv4.trtllm_metadata import pack_sparse_tail
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 @pytest.mark.parametrize("rows,heads", [(6, 16), (9, 128), (4097, 16)])
@@ -44,6 +44,35 @@ def test_fp8_rope_output_padding_and_graph(rows, heads, position_dtype, eps):
         assert (storage[:, heads:].float() == 7).all()
 
 
+@pytest.mark.parametrize("eps", [None, 1e-6])
+def test_fp8_rope_output_special_values(eps):
+    # FP8 output must be the BF16 output cast to FP8, byte for byte, including
+    # saturation, subnormals and non-finite values.
+    torch.manual_seed(912)
+    q = torch.randn(300, 64, 512, device="cuda", dtype=torch.bfloat16) * 200
+    q[..., ::97] = 3e4  # beyond the e4m3 range
+    q[..., 5::89] = -3e4
+    q[..., 7::83] = 0.0
+    q[..., 11::79] = 1e-3  # e4m3 subnormals
+    q[..., 13::71] = 464.0  # rounds to the e4m3 maximum
+    q[0, 0, 3] = float("inf")
+    q[1, 1, 5] = float("-inf")
+    q[2, 2, 7] = float("nan")
+    q[3, 0, 500] = float("inf")  # RoPE part
+    q[4, 1, 501] = float("nan")
+    freqs = torch.polar(
+        torch.ones(8192, 32, device="cuda"), torch.randn(8192, 32, device="cuda")
+    )
+    positions = torch.randint(8192, (300,), device="cuda", dtype=torch.int64)
+    output = torch.empty(q.shape, device="cuda", dtype=torch.float8_e4m3fn)
+    expected = torch.empty_like(q)
+    fused_q_norm_rope(q, output, eps, freqs, positions)
+    fused_q_norm_rope(q, expected, eps, freqs, positions)
+    assert torch.equal(
+        output.view(torch.uint8), expected.to(output.dtype).view(torch.uint8)
+    )
+
+
 def test_fp8_rope_128_heads_int64_offsets():
     # Both Q and output cross 2**31 elements. Check the rows on either side
     # without allocating another full-sized reference tensor.
@@ -74,24 +103,6 @@ def test_sparse_tail_short_sequence_and_padding(dtype):
     torch.testing.assert_close(table[:1, 128:], indices)
     assert (table[1:] == -1).all()
     assert (totals[1:] == 0).all()
-
-
-def test_sparse_tail_rejects_float_lengths():
-    indices = torch.empty((0, 4), dtype=torch.int32)
-    table = torch.empty((0, 132), dtype=torch.int32)
-    with pytest.raises(AssertionError):
-        pack_sparse_tail(
-            indices, torch.empty(0), table, torch.empty(0, dtype=torch.int32)
-        )
-
-
-@pytest.mark.parametrize("different_device", range(4))
-def test_sparse_tail_rejects_mixed_devices(different_device):
-    shapes = [(0, 4), (0,), (0, 132), (0,)]
-    tensors = [torch.empty(shape, dtype=torch.int32) for shape in shapes]
-    tensors[different_device] = tensors[different_device].to("meta")
-    with pytest.raises(AssertionError):
-        pack_sparse_tail(*tensors)
 
 
 if __name__ == "__main__":

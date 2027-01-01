@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
@@ -14,6 +14,7 @@ from sglang.srt.layers.sampler import Sampler, register_sampler_backend
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 
@@ -39,9 +40,15 @@ class _OracleSampler(Sampler):
         top_logprobs_nums: List[int],
         token_ids_logprobs: List[List[int]],
         positions: torch.Tensor,
+        *,
+        logprob_logits: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
-        vanilla_req_ids = sampling_info.rids_int
-        if vanilla_req_ids is None:
+        rids_int = None if forward_batch is None else forward_batch.rids_int
+        bootstrap_room_ids_int = (
+            None if forward_batch is None else forward_batch.bootstrap_room_ids_int
+        )
+        if rids_int is None:
             raise RuntimeError(
                 "_OracleSampler.forward: generalized_req_id source tensor is None; "
                 "token oracle requires a per-forward generalized_req_id source tensor "
@@ -49,8 +56,8 @@ class _OracleSampler(Sampler):
             )
         batch_next_token_ids = self._token_oracle_manager.sample_next_tokens(
             generalized_req_ids=select_generalized_req_ids(
-                vanilla_req_ids=vanilla_req_ids,
-                bootstrap_room_ids_int=sampling_info.bootstrap_room_ids_int,
+                vanilla_req_ids=rids_int,
+                bootstrap_room_ids_int=bootstrap_room_ids_int,
             ),
             logits_positions=positions,
         )

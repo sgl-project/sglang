@@ -4,8 +4,8 @@
 use anyhow::{Context, Result};
 use dynamo_tokenizers::{
     create_tokenizer_from_file, create_tokenizer_from_file_with_options, traits,
-    traits::DecodeResult, CacheTokenUsage, CachedTokenizer, FastTokenizer, Tokenizer,
-    TokenizerOptions,
+    traits::DecodeResult, CacheTokenUsage, CachedTokenizer, EncodeSegment, Encoding,
+    FastTikTokenTokenizer, FastTokenizer, TokenIdType, Tokenizer, TokenizerOptions,
 };
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -74,7 +74,7 @@ fn engine_keeps_normalizer(class: &str, normalizer: &serde_json::Value) -> bool 
 }
 
 /// Special tokens SGLang's `tokenizer(text)` puts around a prompt and [`encode`] leaves out.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct PromptAffixes {
     pub prefix: Vec<u32>,
     pub suffix: Vec<u32>,
@@ -115,7 +115,7 @@ pub fn prompt_affixes(source: &str, files: &ModelFiles) -> Result<PromptAffixes>
     );
     let plain = create_tokenizer_from_file(&path)?;
     let ids = |t: &dyn traits::Tokenizer, text: &str| -> Result<Vec<u32>> {
-        Ok(t.encode(text)?.token_ids().to_vec())
+        Ok(t.encode(text)?.into_token_ids())
     };
     let special = |key: &str| -> Result<Option<u32>> {
         let Some(token) = config[key].as_str().or(config[key]["content"].as_str()) else {
@@ -216,19 +216,90 @@ fn with_l1(
         })))
 }
 
-/// Build the encoder for `backend`; `fast` falls back to HF when fastokens cannot load the file.
+/// fastokens over a tiktoken model, with tiktoken-rs for the one input fastokens
+/// encodes differently from the engine: U+017F (long s) right after an apostrophe,
+/// which tiktoken's `(?i:'s)` case-folds into the contraction and fastokens' scanner
+/// does not. Every other input encodes on fastokens.
+struct GuardedFastTiktoken {
+    fast: FastTikTokenTokenizer,
+    reference: Arc<dyn traits::Tokenizer>,
+}
+
+/// UTF-8 of U+017F.
+const LONG_S: [u8; 2] = [0xC5, 0xBF];
+
+fn has_long_s(text: &str) -> bool {
+    text.as_bytes().windows(2).any(|w| w == LONG_S)
+}
+
+impl traits::Encoder for GuardedFastTiktoken {
+    fn encode(&self, input: &str) -> Result<Encoding> {
+        if has_long_s(input) {
+            self.reference.encode(input)
+        } else {
+            self.fast.encode(input)
+        }
+    }
+
+    fn encode_batch(&self, inputs: &[&str]) -> Result<Vec<Encoding>> {
+        inputs.iter().map(|input| self.encode(input)).collect()
+    }
+
+    fn encode_segments(&self, segments: &[EncodeSegment<'_>]) -> Result<Encoding> {
+        if segments.iter().any(|segment| has_long_s(segment.text)) {
+            self.reference.encode_segments(segments)
+        } else {
+            self.fast.encode_segments(segments)
+        }
+    }
+}
+
+impl traits::Decoder for GuardedFastTiktoken {
+    fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<DecodeResult> {
+        self.fast.decode(token_ids, skip_special_tokens)
+    }
+}
+
+impl traits::Tokenizer for GuardedFastTiktoken {
+    fn validate_prefix_cache(&self) -> Result<()> {
+        self.fast.validate_prefix_cache()
+    }
+
+    fn token_to_id(&self, token: &str) -> Result<Option<TokenIdType>> {
+        self.fast.token_to_id(token)
+    }
+
+    fn special_token_ids(&self) -> Result<Vec<TokenIdType>> {
+        self.fast.special_token_ids()
+    }
+
+    fn num_special_tokens_added(&self) -> Result<usize> {
+        self.fast.num_special_tokens_added()
+    }
+}
+
+/// Build the encoder for `backend`; `fast` falls back to the default backend for the
+/// file type when fastokens cannot load it.
 fn encoder(
     path: &str,
     backend: TokenizerBackend,
 ) -> Result<(Arc<dyn traits::Tokenizer>, EncodeBackend)> {
     if !path.ends_with(".json") {
-        if backend == TokenizerBackend::Fast {
-            tracing::warn!(
-                path,
-                "fastokens needs a tokenizer.json; encoding on tiktoken"
-            );
+        let reference = create_tokenizer_from_file(path)?;
+        if backend != TokenizerBackend::Fast {
+            return Ok((reference, EncodeBackend::Tiktoken));
         }
-        return Ok((create_tokenizer_from_file(path)?, EncodeBackend::Tiktoken));
+        return match FastTikTokenTokenizer::from_file_auto(path) {
+            Ok(fast) => Ok((
+                Arc::new(GuardedFastTiktoken { fast, reference }),
+                EncodeBackend::FastTiktoken,
+            )),
+            Err(e) => {
+                tracing::warn!(path, error = %format!("{e:#}"),
+                    "fastokens cannot load this tiktoken model; encoding on tiktoken");
+                Ok((reference, EncodeBackend::Tiktoken))
+            }
+        };
     }
     if backend == TokenizerBackend::Fast {
         match FastTokenizer::from_file(path) {
@@ -353,9 +424,78 @@ fn download_tokenizer(repo_id: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// Pure asset-selection logic backing [`ModelFiles::processor_source`].
+fn resolve_processor_source_with<F, C>(
+    local_dir: Option<&Path>,
+    repo_files: Option<&std::collections::HashSet<String>>,
+    cached_tokenizer: C,
+    mut download: F,
+) -> Result<Option<String>>
+where
+    F: FnMut(&str) -> Result<std::path::PathBuf>,
+    C: FnOnce() -> Option<std::path::PathBuf>,
+{
+    if let Some(dir) = local_dir {
+        return Ok(Some(dir.to_string_lossy().into_owned()));
+    }
+    let Some(names) = repo_files else {
+        if let Some(dir) = cached_tokenizer()
+            .and_then(|path| path.parent().map(|dir| dir.to_string_lossy().into_owned()))
+        {
+            return Ok(Some(dir));
+        }
+        tracing::warn!(
+            "HuggingFace repo listing unavailable and no cached tokenizer snapshot found; \
+             omitting shared processor source"
+        );
+        return Ok(None);
+    };
+    let mut snapshot_dir: Option<String> = None;
+    let mut record_dir = |name: &str, path: &Path| {
+        if snapshot_dir.is_none() {
+            let dir = if name.contains('/') {
+                path.parent().and_then(Path::parent)
+            } else {
+                path.parent()
+            };
+            snapshot_dir = dir.map(|dir| dir.to_string_lossy().into_owned());
+        }
+    };
+    for name in [
+        "tokenizer_config.json",
+        "config.json",
+        "chat_template.json",
+        "tokenizer.json",
+        "tiktoken.model",
+    ] {
+        if names.contains(name) {
+            let path = download(name)?;
+            record_dir(name, &path);
+        }
+    }
+    for name in names.iter().filter(|s| {
+        s.ends_with(".jinja")
+            && (!s.contains('/')
+                || s.strip_prefix("additional_chat_templates/")
+                    .is_some_and(|rest| !rest.contains('/')))
+    }) {
+        let path = download(name)?;
+        record_dir(name, &path);
+    }
+    Ok(snapshot_dir)
+}
+
+/// FIPS builds never contact HuggingFace Hub: hf-hub's HTTP client (ureq)
+/// hardcodes ring for TLS, which is not a FIPS-validated module.
+const FIPS_NO_HUB: &str = "FIPS builds do not download from HuggingFace Hub (its TLS client \
+                           is not FIPS-validated); pass --tokenizer-path with a local tokenizer file";
+
 /// Download `file` from a HuggingFace repo id and return the cached local path.
 fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
     use hf_hub::api::sync::ApiBuilder;
+    if cfg!(feature = "fips") {
+        anyhow::bail!("{FIPS_NO_HUB}");
+    }
     let api = ApiBuilder::from_env()
         .build()
         .context("initialize HuggingFace Hub client")?;
@@ -364,11 +504,28 @@ fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
         .with_context(|| format!("download {file} for HuggingFace repo {repo_id:?}"))
 }
 
+/// Look up `file` in the local HuggingFace Hub cache without making network
+/// requests or logging warnings on miss.
+fn cached_repo_file(repo_id: &str, file: &str) -> Option<std::path::PathBuf> {
+    let cache = ["HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"]
+        .iter()
+        .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()))
+        .map(|dir| hf_hub::Cache::new(dir.into()))
+        .unwrap_or_else(hf_hub::Cache::from_env);
+    cache
+        .model(repo_id.to_owned())
+        .get(file)
+        .filter(|path| path.is_file())
+}
+
 /// List the files an HF repo ships. `None` (with a warning) when the listing
-/// fails, e.g. offline with a warm cache; the caller then attempts each
-/// download individually, which is cache-first.
+/// fails, e.g. offline with a warm cache; callers fall back to the already
+/// cached snapshot directory or individual cache-first downloads.
 fn list_repo_files(repo_id: &str) -> Option<std::collections::HashSet<String>> {
     use hf_hub::api::sync::ApiBuilder;
+    if cfg!(feature = "fips") {
+        return None;
+    }
     let listing = ApiBuilder::from_env()
         .build()
         .context("initialize HuggingFace Hub client")
@@ -381,7 +538,7 @@ fn list_repo_files(repo_id: &str) -> Option<std::collections::HashSet<String>> {
         Ok(info) => Some(info.siblings.into_iter().map(|s| s.rfilename).collect()),
         Err(e) => {
             tracing::warn!(repo = %repo_id, error = %format!("{e:#}"),
-                "could not list HuggingFace repo files; trying sibling downloads individually");
+                "could not list HuggingFace repo files; falling back to local cache");
             None
         }
     }
@@ -395,7 +552,7 @@ pub struct ModelFiles {
     source: String,
     /// Directory of a local `tokenizer.json`; `None` for an HF repo id.
     local_dir: Option<std::path::PathBuf>,
-    /// Repo listing; `None` when it failed and downloads are attempted blindly.
+    /// Repo listing; `None` when the Hub listing failed.
     repo_files: Option<std::collections::HashSet<String>>,
 }
 
@@ -442,9 +599,27 @@ impl ModelFiles {
         path.is_file().then_some(path)
     }
 
+    pub(super) fn tokenizer_source(&self) -> &str {
+        &self.source
+    }
+
+    /// Materialize the template assets before the shared, offline selector reads
+    /// the same snapshot as the tokenizer. Local tokenizers already have them.
+    pub(super) fn processor_source(&self) -> Result<Option<String>> {
+        resolve_processor_source_with(
+            self.local_dir.as_deref(),
+            self.repo_files.as_ref(),
+            || {
+                cached_repo_file(&self.source, "tokenizer.json")
+                    .or_else(|| cached_repo_file(&self.source, "tiktoken.model"))
+            },
+            |name| download_repo_file(&self.source, name),
+        )
+    }
+
     /// Fail if the model may ship `file` but it cannot be downloaded,
     /// which the readers below only warn about and report as absent.
-    pub fn ensure_downloaded(&self, file: &str) -> Result<()> {
+    fn ensure_downloaded(&self, file: &str) -> Result<()> {
         if self.local_dir.is_none()
             && self
                 .repo_files
@@ -473,7 +648,7 @@ impl ModelFiles {
 
 pub fn encode(t: &Tokenizer, text: &str) -> Result<Vec<u32>> {
     let enc = t.encode(text).context("encode")?;
-    Ok(enc.token_ids().to_vec())
+    Ok(enc.into_token_ids())
 }
 
 /// Decode token ids to a complete UTF-8 string.
@@ -571,7 +746,9 @@ mod prompt_affix_tests {
 
     #[test]
     fn matches_the_engines_special_tokens() {
-        let template = json!({"type": "TemplateProcessing", "pair": [], "single": [
+        let template = json!({"type": "TemplateProcessing",
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "single": [
             {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
             {"Sequence": {"id": "A", "type_id": 0}}],
             "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});
@@ -772,5 +949,80 @@ mod cache_tests {
         let mut cat = added("cat");
         cat["single_word"] = json!(true);
         check(vec![cat], None, "catfish", false);
+    }
+
+    #[test]
+    fn resolve_processor_source_with_selects_listed_assets() {
+        use std::collections::{BTreeSet, HashSet};
+
+        // Missing repo listing falls back to the cached tokenizer snapshot dir when warm,
+        // or returns `Ok(None)` without probing when cold.
+        let warm_offline = resolve_processor_source_with(
+            None,
+            None,
+            || Some(Path::new("/cache/offline/tokenizer.json").to_path_buf()),
+            |_| unreachable!("warm offline cache should not probe downloads"),
+        )
+        .unwrap();
+        assert_eq!(warm_offline.as_deref(), Some("/cache/offline"));
+
+        let cold = resolve_processor_source_with(
+            None,
+            None,
+            || None,
+            |_| unreachable!("missing repo listing should not probe downloads"),
+        )
+        .unwrap();
+        assert_eq!(cold, None);
+
+        // With repo listing (`Some`), downloads only known assets + root/additional `.jinja`.
+        let repo_files: HashSet<String> = [
+            "tokenizer_config.json",
+            "config.json",
+            "custom.jinja",
+            "additional_chat_templates/tool_use.jinja",
+            "additional_chat_templates/nested/deep.jinja",
+            "sub/ignored.jinja",
+            "model.safetensors",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut downloaded = BTreeSet::new();
+        let dir = resolve_processor_source_with(
+            None,
+            Some(&repo_files),
+            || None,
+            |name| {
+                downloaded.insert(name.to_owned());
+                Ok(Path::new("/cache/snap").join(name))
+            },
+        )
+        .unwrap();
+        assert_eq!(dir.as_deref(), Some("/cache/snap"));
+        assert_eq!(
+            downloaded,
+            BTreeSet::from([
+                "additional_chat_templates/tool_use.jinja".to_owned(),
+                "config.json".to_owned(),
+                "custom.jinja".to_owned(),
+                "tokenizer_config.json".to_owned(),
+            ])
+        );
+
+        // When only an `additional_chat_templates/*.jinja` file is downloaded, `snapshot_dir`
+        // resolves to the snapshot root rather than the subdirectory.
+        let additional_only: HashSet<String> =
+            ["additional_chat_templates/tool_use.jinja".to_owned()]
+                .into_iter()
+                .collect();
+        let dir = resolve_processor_source_with(
+            None,
+            Some(&additional_only),
+            || None,
+            |name| Ok(Path::new("/cache/snap").join(name)),
+        )
+        .unwrap();
+        assert_eq!(dir.as_deref(), Some("/cache/snap"));
     }
 }

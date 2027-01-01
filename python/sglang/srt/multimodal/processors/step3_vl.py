@@ -11,10 +11,11 @@ from torchvision.transforms import InterpolationMode
 from torchvision.transforms import functional as F
 from transformers import BatchFeature, ProcessorMixin, TensorType
 
-from sglang.srt.managers.schedule_batch import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.step3_vl import Step3VLForConditionalGeneration
 from sglang.srt.models.step3_vl_10b import StepVLForConditionalGeneration
 from sglang.srt.models.step3p7 import Step3p7ForConditionalGeneration
+from sglang.srt.models.step5 import Step5ForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -233,32 +234,7 @@ class ImagePatcher:
     ) -> Step3Image:
         if isinstance(img, Image.Image):
             return img.crop((j, i, j + tw, i + th))
-        return img[:, i : i + th, j : j + tw].contiguous()
-
-    def get_num_patches(self, img_width: int, img_height: int) -> tuple[int, int]:
-        img_width, img_height = self.get_image_size_for_padding(img_width, img_height)
-        img_width, img_height = self.get_image_size_for_preprocess(
-            img_width, img_height
-        )
-        window_size = self.determine_window_size(
-            max(img_height, img_width), min(img_height, img_width)
-        )
-        if window_size == 0:
-            return 0, 0
-        else:
-            img_width, img_height = self.get_image_size_for_crop(
-                img_width, img_height, window_size
-            )
-            center_list, (x_num, y_num) = self.slide_window(
-                img_width,
-                img_height,
-                [(window_size, window_size)],
-                [(window_size, window_size)],
-            )
-            full_rows = (len(center_list) - 1) // x_num + 1
-            if len(center_list) > 0 and len(center_list) % x_num == 0:
-                full_rows -= 1
-            return len(center_list), full_rows
+        return F.crop(img, i, j, th, tw).contiguous()
 
     def __call__(
         self, img: Step3Image
@@ -348,16 +324,6 @@ class Step3VLProcessor:
     @property
     def image_token_id(self) -> int:
         return self.tokenizer.get_vocab()[self.image_token]
-
-    def get_num_image_tokens(self, img_width: int, img_height: int) -> int:
-        num_patches, num_newlines = self.patcher.get_num_patches(img_width, img_height)
-
-        return (
-            num_patches * (self.num_patch_feature_size + 2)
-            + self.num_image_feature_size
-            + 2
-            + num_newlines
-        )
 
     def _split_images(self, images: list[Image.Image]) -> list[ImageWithPatches]:
         result = []
@@ -459,7 +425,6 @@ class Step3VLProcessor:
 
         if len(images) == 0:
             image_inputs = {}
-            text_inputs = self.tokenizer(text)
         else:
             splitted_images_data = self._split_images(images)
             pixel_values_lst = []
@@ -505,8 +470,11 @@ class Step3VLProcessor:
                 self.replace_placeholder(t, self.image_token, image_repl_str_lst)
                 for t in text
             ]
-            text_inputs = self.tokenizer(text)
 
+        tokenizer_kwargs = {}
+        if "add_special_tokens" in kwargs:
+            tokenizer_kwargs["add_special_tokens"] = kwargs["add_special_tokens"]
+        text_inputs = self.tokenizer(text, **tokenizer_kwargs)
         return BatchFeature(
             {
                 **text_inputs,
@@ -524,7 +492,9 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         Step3VLForConditionalGeneration,
         StepVLForConditionalGeneration,
         Step3p7ForConditionalGeneration,
+        Step5ForConditionalGeneration,
     ]
+    video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         # TODO, check _processor is tokenizer or processor.
@@ -538,15 +508,6 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
             image_token_regex=re.compile(r"(?:<im_patch>)"),
         ).build(_processor)
 
-        mean = [0.48145466, 0.4578275, 0.40821073]
-        std = [0.26862954, 0.26130258, 0.27577711]
-
-    def preprocess(self, image):
-        return {"pixel_values": self.transform(image).unsqueeze(0)}
-
-    def __call__(self, image):
-        return self.preprocess(image)
-
     async def process_mm_data_async(
         self,
         image_data: List[Union[str, bytes]],
@@ -555,10 +516,11 @@ class Step3VLImageProcessor(SGLangBaseProcessor):
         *args,
         **kwargs,
     ):
+        if request_obj.video_data:
+            raise ValueError("Step3VLImageProcessor does not support video inputs.")
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
-            video_data=request_obj.video_data,
             multimodal_tokens=self.mm_tokens,
         )
 

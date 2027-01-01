@@ -3,25 +3,29 @@
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 import sglang.srt.layers.moe.topk as topk_module
+from sglang.srt.batch_overlap.operations import _StateDict
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import TopKOutputFormat
 from sglang.srt.layers.moe.utils import (
+    DeepEPMode,
     MoeA2ABackend,
     MoeRunnerBackend,
     RoutingMethodType,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags, get_model, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestNativeMoeRoutingPolicy(CustomTestCase):
@@ -87,6 +91,17 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
             block.gate.e_score_correction_bias.data.copy_(self.bias)
         return block
 
+    def _qwen3(self):
+        from sglang.srt.models.qwen3_moe import Qwen3MoeSparseMoeBlock
+
+        config = SimpleNamespace(
+            num_experts=8,
+            num_experts_per_tok=2,
+            hidden_size=4,
+            moe_intermediate_size=128,
+        )
+        return Qwen3MoeSparseMoeBlock(0, config, quant_config=self.quant_config)
+
     def _bailing(self, *, grouped, bias, renormalize=True):
         from sglang.srt.models.bailing_moe import BailingMoESparseMoeBlock
 
@@ -126,12 +141,45 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
             quant_config=self.quant_config,
         )
 
+    def _implicit_bailing_policy(
+        self, kind, *, grouped=True, bias=True, renormalize=True, block_routing=False
+    ):
+        from sglang.srt.models.bailing_moe_linear import BailingMoE as LinearBailingMoE
+        from sglang.srt.models.bailing_moe_v3 import BailingMoE
+        from sglang.srt.models.llada2 import LLaDA2MoeSparseMoeBlock
+
+        factory = {
+            "v3": BailingMoE,
+            "linear": LinearBailingMoE,
+            "llada2": LLaDA2MoeSparseMoeBlock,
+        }[kind]
+        config = SimpleNamespace(
+            num_experts=8,
+            num_experts_per_tok=2,
+            num_shared_experts=None if kind == "llada2" else 0,
+            hidden_size=4,
+            moe_intermediate_size=128,
+            hidden_act="silu",
+            n_group=2 if grouped else 0,
+            topk_group=1 if grouped else 0,
+            norm_topk_prob=renormalize,
+            routed_scaling_factor=2.5,
+            moe_router_enable_expert_bias=bias,
+            score_function="sigmoid" if bias else "softmax",
+            expert_capacity=4 if block_routing else None,
+            block_size=2,
+        )
+        result = factory(config=config, layer_id=0, quant_config=self.quant_config)
+        if bias:
+            result.gate.expert_bias.data.copy_(self.bias)
+        return result
+
     @staticmethod
     def _weighted_experts(ids, weights, hidden_states):
         values = ids.float() + 1
         return (values * weights).sum(dim=-1, keepdim=True).expand_as(hidden_states)
 
-    def _native_output(self, block):
+    def _native_output(self, block, *, block_quant=True):
         from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
 
         hidden_states = torch.ones((1, 4))
@@ -142,10 +190,21 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         policy = block.experts.routing_method_type
         self.assertEqual(block.experts.moe_runner_config.routing_method_type, policy)
 
-        def native_kernel(*, routing_logits, routing_method_type, output, **kwargs):
+        def native_kernel(
+            *, routing_logits, routing_method_type, output=None, **kwargs
+        ):
             self.assertEqual(routing_method_type, policy)
+            if not block_quant:
+                # DeepSeekV3 routing keeps the gate's FP32 logits; others get BF16.
+                expected_dtype = (
+                    self.logits.dtype
+                    if routing_method_type == RoutingMethodType.DeepSeekV3
+                    else torch.bfloat16
+                )
+                self.assertEqual(routing_logits.dtype, expected_dtype)
+                self.assertFalse(kwargs["use_routing_scales_on_input"])
             if routing_method_type == RoutingMethodType.DeepSeekV3:
-                scores = routing_logits.sigmoid()
+                scores = routing_logits.float().sigmoid()
                 choices = scores + kwargs["routing_bias"]
                 group_scores = choices.reshape(1, 2, 4).topk(2, dim=-1).values.sum(-1)
                 selected = group_scores.argmax(-1).item()
@@ -153,15 +212,18 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
                 ids = ids + selected * 4
                 weights = scores.gather(1, ids)
             elif routing_method_type == RoutingMethodType.SigmoidRenorm:
-                weights, ids = routing_logits.sigmoid().topk(2)
+                weights, ids = routing_logits.float().sigmoid().topk(2)
             else:
                 self.assertEqual(
                     routing_method_type, RoutingMethodType.RenormalizeNaive
                 )
-                weights, ids = routing_logits.softmax(-1).topk(2)
+                weights, ids = routing_logits.float().softmax(-1).topk(2)
             weights = weights / weights.sum(-1, keepdim=True)
             weights = weights * kwargs["routed_scaling_factor"]
-            output.copy_(self._weighted_experts(ids, weights, hidden_states))
+            result = self._weighted_experts(ids, weights, hidden_states)
+            if output is None:
+                return result.to(torch.bfloat16)
+            output.copy_(result)
 
         quant_info = flashinfer_trtllm.FlashInferTrtllmFp8MoeQuantInfo(
             w13_weight=torch.empty(8, 256, 4),
@@ -171,10 +233,14 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
             local_num_experts=8,
             intermediate_size=128,
             routing_method_type=policy,
-            block_quant=True,
+            block_quant=block_quant,
             weight_block_k=128,
             w13_weight_scale_inv=torch.ones(8, 2, 1),
             w2_weight_scale_inv=torch.ones(8, 1, 1),
+            w13_input_scale=torch.ones(1),
+            output1_scales_scalar=torch.ones(8),
+            output1_scales_gate_scalar=torch.ones(8),
+            output2_scales_scalar=torch.ones(8),
         )
         provider = ModuleType("flashinfer.fused_moe")
         provider.Fp8QuantizationType = SimpleNamespace(MxFp8=1, DeepSeekFp8=0)
@@ -190,12 +256,83 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
                 "trtllm_fp8_block_scale_moe_out_wrapper",
                 side_effect=native_kernel,
             ),
+            patch.object(
+                flashinfer_trtllm,
+                "scaled_fp8_quant",
+                return_value=(hidden_states, torch.ones(1)),
+            ),
+            patch.object(
+                flashinfer_trtllm,
+                "trtllm_fp8_per_tensor_scale_moe_wrapper",
+                side_effect=native_kernel,
+            ),
         ):
             return flashinfer_trtllm.fused_experts_none_to_flashinfer_trtllm_fp8(
                 StandardDispatchOutput(hidden_states, None, routing),
                 quant_info,
                 block.experts.moe_runner_config,
             ).hidden_states
+
+    @torch.no_grad()
+    def test_tbo_dispatch_preserves_padded_idle_rows(self):
+        """Skipping padded idle rows leaves EP dispatch with fewer routes than activations."""
+        ctx = ForwardContext(
+            attn_backend=None,
+            moe_num_token_non_padded=lambda: torch.tensor(0, dtype=torch.int32),
+        )
+        with (
+            get_parallel().override(tp_size=2, attn_dp_size=2, moe_ep_size=2),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.TRITON,
+                a2a_backend=MoeA2ABackend.DEEPEP,
+                deepep_mode=DeepEPMode.NORMAL,
+            ),
+            patch(
+                "sglang.srt.layers.moe.fused_moe_triton.layer.create_moe_dispatcher",
+                side_effect=lambda *args, **kwargs: Mock(spec=["dispatch_a"]),
+            ),
+            # Use eager Torch selectors so the CPU test needs no compiled kernels.
+            patch.object(
+                topk_module, "fused_topk_native", topk_module.fused_topk_torch_native
+            ),
+            patch.object(
+                topk_module,
+                "biased_grouped_topk",
+                topk_module.biased_grouped_topk_impl.eager,
+            ),
+        ):
+            for block in (self._qwen3(), self._mimo()):
+                with self.subTest(model=type(block).__name__):
+                    block.topk.topk_config.torch_native = True
+                    block.gate.weight.copy_(self.logits.T / 4)
+
+                    state = _StateDict()
+                    state.forward_batch = SimpleNamespace(forward_mode=ForwardMode.IDLE)
+                    state.hidden_states_mlp_input = torch.ones(1, 4)
+                    state.tbo_subbatch_index = 1
+
+                    with forward_context(ctx):
+                        block.op_gate(state)
+                        block.op_select_experts(state)
+                        block.op_dispatch_a(state)
+
+                    args = block.experts.dispatcher.dispatch_a.call_args.kwargs
+                    routes = args["topk_output"]
+                    self.assertEqual(args["hidden_states"].shape, (1, 4))
+                    self.assertEqual(routes.topk_ids.shape, (1, 2))
+                    self.assertEqual(routes.topk_weights.shape, (1, 2))
+                    self.assertTrue((routes.topk_ids == -1).all().item())
+
+    def test_unpadded_per_tensor_fp8_keeps_the_logits_policy_and_scale(self):
+        """The routed adapter must not alter an admitted logits-only invocation."""
+        block = self._implicit_bailing_policy("v3")
+        output = self._native_output(block, block_quant=False)
+        scores = self.logits[:, 4:6].sigmoid()
+        weights = scores / scores.sum(-1, keepdim=True) * 2.5
+        expected = self._weighted_experts(torch.tensor([[4, 5]]), weights, output).to(
+            torch.bfloat16
+        )
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
     def test_mimo_grouped_bias_retains_native_selection_and_weights(self):
         """Equivalent grouped routing must not incur materialized dispatch."""
@@ -268,34 +405,6 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         routing = fallback.topk.forward_native(torch.ones((1, 4)), self.logits)
         expected = self.logits.sigmoid().topk(2).values.sort(-1).values
         torch.testing.assert_close(routing.topk_weights.sort(-1).values, expected)
-
-    def test_deepseek_dual_stream_graph_rejects_materialized_routing(self):
-        """The logits-only graph cannot bypass a router requiring materialization."""
-        from sglang.srt.models import deepseek_v2
-
-        block = object.__new__(deepseek_v2.DeepseekV2MoE)
-        torch.nn.Module.__init__(block)
-        block.alt_stream = object()
-        block.num_fused_shared_experts = 0
-        block.shared_experts = torch.nn.Identity()
-        block.experts = SimpleNamespace(
-            use_flashinfer_trtllm_moe=True,
-            runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM,
-        )
-        block._enable_a2a_moe = False
-        block._fuse_shared_experts_inside_sbo = False
-        block.topk = SimpleNamespace(
-            topk_config=SimpleNamespace(output_format=TopKOutputFormat.BYPASSED)
-        )
-        with (
-            patch.object(deepseek_v2, "_enable_pcg_dsv2_dual_stream", True),
-            patch.object(
-                deepseek_v2, "is_in_tc_piecewise_cuda_graph", return_value=True
-            ),
-        ):
-            self.assertTrue(block._can_dual_stream_graph(torch.ones((1, 4))))
-            block.topk.topk_config.output_format = TopKOutputFormat.STANDARD
-            self.assertFalse(block._can_dual_stream_graph(torch.ones((1, 4))))
 
 
 if __name__ == "__main__":

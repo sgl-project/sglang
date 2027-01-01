@@ -1,5 +1,7 @@
 from array import array
 
+import msgspec
+
 from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
@@ -47,8 +49,14 @@ class UnifiedRadixCacheKVEventsFixtures:
         extra_key=None,
         cache_salt=None,
         session_id=None,
+        request_cache_salt=msgspec.UNSET,
     ):
-        key = RadixKey(array("q", tokens), extra_key=extra_key, cache_salt=cache_salt)
+        key = RadixKey(
+            array("q", tokens),
+            extra_key=extra_key,
+            cache_salt=cache_salt,
+            request_cache_salt=request_cache_salt,
+        )
         value = allocator.alloc(len(tokens))
         self.assertIsNotNone(value)
         return cache.insert(
@@ -81,11 +89,10 @@ class UnifiedRadixCacheKVEventsFixtures:
         return leaf
 
     def _init_hicache(self, cache, *, write_policy: str = "write_through"):
-        # Production config: kernel IO backend + page_first layout with
-        # PINNED host pools (kernel GPU DMA requires them). Pools track their
-        # cudaHostRegister'd pointers and unregister on destroy()/GC, so the
-        # many fixtures sharing this process cannot collide on recycled
-        # address ranges (rc=712).
+        # Production config: kernel IO backend + page_first layout.
+        # Pinned host pools (kernel GPU DMA requires them) track their registered
+        # pointers and unregister on destroy/GC, so fixtures sharing a process
+        # cannot collide on recycled address ranges.
         server_args = ServerArgs(
             model_path="dummy",
             page_size=self.cfg.page_size,

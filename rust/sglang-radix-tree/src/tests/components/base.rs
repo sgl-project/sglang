@@ -1,5 +1,9 @@
 use super::*;
-use crate::components::{FULL, FullComponent, MAMBA, MambaComponent, SWA, SwaComponent};
+use crate::cache_action::{CacheAction, DeviceFrees, MambaEvictExcessPathStates};
+use crate::components::{
+    FULL, Family, FullComponent, MAMBA, MambaComponent, SWA, SwaComponent, native_family,
+};
+use crate::test_utils::{access_events_recorder, expect_action};
 use crate::unified_tree_core::CacheInitParams;
 use std::sync::{Arc, Mutex};
 
@@ -7,6 +11,7 @@ use std::sync::{Arc, Mutex};
 struct DefaultComponentForTest {
     component_type: ComponentType,
     count_scale: usize,
+    uncounted_tokens: usize,
     removed: Mutex<Vec<NodeId>>,
 }
 
@@ -15,6 +20,7 @@ impl Default for DefaultComponentForTest {
         Self {
             component_type: FULL,
             count_scale: 1,
+            uncounted_tokens: 0,
             removed: Mutex::default(),
         }
     }
@@ -25,8 +31,13 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
         self.component_type
     }
 
+    fn family(&self) -> Family {
+        native_family(self.component_type())
+    }
+
     fn reclaimable_value_len(&self, node: &Node<Vec<i64>>) -> usize {
-        node.device_reclaimable_value_len(self.component_type) * self.count_scale
+        (node.device_reclaimable_value_len(self.component_type) * self.count_scale)
+            .saturating_sub(self.uncounted_tokens)
     }
 
     fn on_node_removed(&self, node_id: NodeId) {
@@ -54,14 +65,14 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
         &self,
         tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        cache_actions: &mut Vec<CacheAction>,
+        cache_actions: &mut CacheActions,
         target: EvictLayer,
     ) -> (usize, usize) {
-        cache_actions.push(CacheAction::MambaEvictExcessPathStates {
+        cache_actions.push(Box::new(MambaEvictExcessPathStates {
             tail_node_id: tree_core.arena.node(node_id).id,
-        });
+        }));
         FullComponent.evict_component(
             tree_core,
             node_id,
@@ -80,9 +91,9 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
         &self,
         tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-        cache_actions: &mut Vec<CacheAction>,
+        cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
         unimplemented!()
     }
@@ -129,6 +140,8 @@ fn insert_overlap_default_consumes_nothing() {
             namespace: Default::default(),
             value: Tensor::from_slice(&[0i64, 1, 2]),
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             prev_prefix_len: 0,
             swa_evicted_seqlen: 0,
             swa_branching_seqlen: None,
@@ -137,7 +150,6 @@ fn insert_overlap_default_consumes_nothing() {
             session_id: None,
             track_adopted_ranges: false,
         },
-        false,
         &mut InsertResult::default(),
         &mut Vec::new(),
     );
@@ -234,13 +246,10 @@ fn action_node(
     node
 }
 
-fn action_node_ids(actions: &[CacheAction]) -> Vec<usize> {
+fn action_node_ids(actions: &[Box<dyn CacheAction>]) -> Vec<usize> {
     actions
         .iter()
-        .map(|action| match action {
-            CacheAction::MambaEvictExcessPathStates { tail_node_id } => *tail_node_id,
-            _ => panic!("unexpected component action"),
-        })
+        .map(|action| expect_action::<MambaEvictExcessPathStates>(action.as_ref()).tail_node_id)
         .collect()
 }
 
@@ -375,6 +384,12 @@ fn reused_drivers_count_the_configured_components_backing() {
         assert_eq!(counted.reclaimable_value_len(core.arena.node(root)), 0);
         assert_eq!(core.component_evictable_size(component_type), counted_len);
         core.try_sanity_check(&[], &[]).unwrap();
+        if component_type == FULL {
+            assert_eq!(
+                core.mark_write_back_queued(node_id, Vec::new()).unwrap(),
+                counted_len
+            );
+        }
 
         // These ordinary drivers must consult their configured wrapper's count.
         let receipt =
@@ -424,4 +439,31 @@ fn removal_notifies_components_only_after_success() {
     assert_eq!(*observer.removed.lock().unwrap(), [child_id, parent_id]);
     assert!(core.arena.resolve(child_id).is_err());
     assert!(core.arena.resolve(parent_id).is_err());
+}
+
+#[test]
+fn access_events_report_the_driver_reclaimable_tokens() {
+    let (events, recorded) = access_events_recorder();
+    let driver = Arc::new(DefaultComponentForTest {
+        uncounted_tokens: 1,
+        ..Default::default()
+    });
+    let mut core = UnifiedTreeCore::with_components(CacheInitParams::default(), vec![driver]);
+    core.set_access_events(events);
+    let root = core.arena.root();
+    let node = core.add_new_node_(
+        root,
+        vec![1, 2, 3, 4],
+        &Tensor::from_slice(&[10i64, 11, 12, 13]),
+        0,
+        None,
+    );
+    let last_access = core.arena.node(node).last_access_counter;
+    core.evict_device_leaf(core.arena.node(node).id, /* is_write_back = */ false)
+        .unwrap();
+    // The driver counts 3 of the node's 4 device tokens as reclaimable.
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 3)]
+    );
 }
