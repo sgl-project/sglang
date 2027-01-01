@@ -36,6 +36,23 @@ test("Cookbook MDX pages use Accordion instead of raw HTML <details> blocks", ()
   );
 });
 
+test("Long cookbook pages fold benchmark appendices and keep the main sections and link targets", () => {
+  const pages = [
+    "diffusion/MiniMax/MiniMax-H3", "autoregressive/Google/Gemma4", "autoregressive/Moonshotai/Kimi-K2.6",
+    "autoregressive/MiniMax/MiniMax-M2.5", "autoregressive/Amazon/Ora",
+  ];
+  for (const page of pages) {
+    const src = readFileSync(join(DOCS_ROOT, "cookbook", `${page}.mdx`), "utf8").replace(/^`{3,}[\s\S]*?^`{3,}/gm, "");
+    const accordions = src.match(/<Accordion\b[^>]*>/g) || [];
+    assert.ok(accordions.length >= 7, page);
+    assert.deepEqual(accordions.filter((tag) => /defaultOpen/.test(tag)), [], page);
+    const ids = accordions.map((tag) => tag.match(/ id=\x22([^\x22]+)\x22/)?.[1]).filter(Boolean);
+    assert.equal(new Set(ids).size, ids.length, `${page} repeats an accordion id`);
+    const folded = [...src.matchAll(/<Accordion\b[\s\S]*?<\/Accordion>/g)].map((m) => m[0]).join("\n");
+    assert.doesNotMatch(folded, /^## /m, `${page} hides a main section`);
+  }
+});
+
 test("MDX table cells protect CLI flags and JSON/dict literals from Smartypants", () => {
   const mdxFiles = walkMdx(DOCS_ROOT);
   const violations = [];

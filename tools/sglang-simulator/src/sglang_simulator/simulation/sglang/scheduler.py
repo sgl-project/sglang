@@ -285,6 +285,7 @@ class C_SchedulerRequestReceiver(BaseHook):
 
     # Set by the owning scheduler after the native worker establishes its context.
     output_length_policy = None
+    context_len = None
 
     @classmethod
     def hook(cls, target):
@@ -315,7 +316,7 @@ class C_SchedulerRequestReceiver(BaseHook):
                     ):
                         params = copy(req.sampling_params)
                         params.max_new_tokens = policy.sample(
-                            max_length=self.model_config.context_len
+                            max_length=cls.context_len
                         )
                         req.sampling_params = params
             return raw
@@ -389,6 +390,7 @@ class C_SchedulerHook(BaseHook):
 
             parallel = get_parallel()
             self.sim_shared_length = parallel.pp_size > 1 or parallel.attn_tp_size > 1
+            C_SchedulerRequestReceiver.context_len = self.model_config.context_len
             C_SchedulerRequestReceiver.output_length_policy = (
                 self.sim_output_length
                 if self.sim_shared_length
