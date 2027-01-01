@@ -258,9 +258,10 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         else:
             # fast path: all rows share the same (skip, space) flags.
             first_skip, first_space = skip_list[0], space_list[0]
-            if all(
-                s == first_skip and sp == first_space
-                for s, sp in zip(skip_list, space_list)
+            n_rows = len(skip_list)
+            if (
+                skip_list.count(first_skip) == n_rows
+                and space_list.count(first_space) == n_rows
             ):
                 decoded = self.tokenizer.batch_decode(
                     ids_list,
