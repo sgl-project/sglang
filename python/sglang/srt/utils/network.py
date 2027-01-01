@@ -87,13 +87,20 @@ def is_unreachable_host(host: str) -> bool:
 
 
 def find_process_using_port(port: int) -> Optional[psutil.Process]:
-    for conn in psutil.net_connections(kind="inet"):
-        if conn.laddr.port == port:
-            try:
-                return psutil.Process(conn.pid)
-            except psutil.NoSuchProcess:
-                # It could happen by race condition (the proc dies when psutil.Process is called).
-                pass
+    try:
+        connections = psutil.net_connections(kind="inet")
+    except psutil.AccessDenied:
+        # macOS denies listing other processes' sockets; the port is still in use.
+        return None
+    for conn in connections:
+        if not conn.laddr or conn.laddr.port != port or conn.pid is None:
+            # psutil.Process(None) means the calling process, not an unknown one.
+            continue
+        try:
+            return psutil.Process(conn.pid)
+        except psutil.NoSuchProcess:
+            # It could happen by race condition (the proc dies when psutil.Process is called).
+            pass
 
     return None
 
@@ -132,7 +139,11 @@ def wait_port_available(
                 )
             else:
                 pid = process.pid
-                error_message = f"{port_name} is used by a process already. {process.name()=}' {process.cmdline()=} {process.status()=} {pid=}"
+                try:
+                    error_message = f"{port_name} is used by a process already. {process.name()=}' {process.cmdline()=} {process.status()=} {pid=}"
+                except psutil.Error:
+                    # The holder can exit or deny access between lookup and inspection.
+                    error_message = f"{port_name} is used by process PID {pid} already."
                 logger.info(
                     f"port {port} is in use. Waiting for {i} seconds for {port_name} to be available. {error_message}"
                 )
