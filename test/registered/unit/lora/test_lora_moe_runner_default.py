@@ -249,35 +249,40 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                 )
 
     def test_rejects_deepep_with_non_lora_moe_runner(self):
-        for backend in ("auto", "triton", "deep_gemm"):
-            for kwargs in (
-                dict(lora_target_modules=["all"]),
-                dict(lora_paths=[self.moe_adapter]),
-            ):
-                with self.subTest(backend=backend, kwargs=kwargs):
-                    with self.assertRaisesRegex(
-                        ValueError, "does not support --moe-a2a-backend deepep"
+        for a2a_backend in ("deepep", "mooncake", "nixl", "mori"):
+            for backend in ("auto", "triton", "deep_gemm"):
+                for kwargs in (
+                    dict(lora_target_modules=["all"]),
+                    dict(lora_paths=[self.moe_adapter]),
+                ):
+                    with self.subTest(
+                        a2a_backend=a2a_backend, backend=backend, kwargs=kwargs
                     ):
-                        _check(
-                            backend,
-                            lora_backend="csgmv",
-                            moe_a2a_backend="deepep",
-                            **kwargs,
-                        )
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            f"does not support --moe-a2a-backend {a2a_backend}",
+                        ):
+                            _check(
+                                backend,
+                                lora_backend="csgmv",
+                                moe_a2a_backend=a2a_backend,
+                                **kwargs,
+                            )
         # Attention-only targets, dense models, and standard dispatch remain allowed.
-        _check(
-            "auto",
-            lora_backend="csgmv",
-            moe_a2a_backend="deepep",
-            lora_paths=[self.attention_adapter],
-        )
-        _check(
-            "auto",
-            lora_backend="csgmv",
-            moe_a2a_backend="deepep",
-            lora_target_modules=["all"],
-            experts=0,
-        )
+        for a2a_backend in ("deepep", "mooncake", "nixl", "mori"):
+            _check(
+                "auto",
+                lora_backend="csgmv",
+                moe_a2a_backend=a2a_backend,
+                lora_paths=[self.attention_adapter],
+            )
+            _check(
+                "auto",
+                lora_backend="csgmv",
+                moe_a2a_backend=a2a_backend,
+                lora_target_modules=["all"],
+                experts=0,
+            )
         _check(
             "auto",
             lora_backend="csgmv",

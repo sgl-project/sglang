@@ -290,7 +290,7 @@ def check_lora_moe_runner_args(server_args: Any):
     if not backend.startswith("lora"):
         if (
             cfg.enable_lora
-            and cfg.moe_a2a_backend == "deepep"
+            and cfg.moe_a2a_backend in ("deepep", "mooncake", "nixl", "mori")
             and not backend.startswith("experimental_sgl_")
             and _has_routed_experts(model_config_of(cfg))
             and _targets_routed_experts(cfg)
