@@ -37,7 +37,7 @@ class RemoteInstanceWeightTransporter:
     engine: Optional[Any] = None
     session_id: str = ""
     nixl_agent: Optional[Any] = None
-    # name -> (address, numel, element size), once this runner registered with or loaded through a transfer engine
+    # name -> (address, numel, element size), once published for peer writes or loaded through a transfer engine
     weight_locations: Optional[dict[str, tuple[int, int, int]]] = None
     parallelism_config: Optional[RankParallelismConfig] = None
     _nixl_registration: Optional[Any] = None

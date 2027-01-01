@@ -1485,8 +1485,8 @@ async def remote_instance_transfer_engine_info(rank: int = None, role: str = "ta
 
 @app.get("/rank_info")
 async def rank_info(rank: int = None, role: str = "target"):
-    """Get what the `role` runner (target or a draft) of one rank published: its parallelism config and, when its
-    weights are registered with a transfer engine, their locations and the transport info to reach them."""
+    """Get what the `role` runner (target or a draft) of one rank published: its parallelism config, its weight
+    locations, and, when its weights are registered with a transfer engine, the transport info to reach them."""
     if rank is None or rank < 0:
         return ORJSONResponse(
             {"error": {"message": "Missing or invalid rank parameter"}},

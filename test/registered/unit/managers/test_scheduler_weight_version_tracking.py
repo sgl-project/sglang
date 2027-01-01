@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import torch
+import zmq
 from torch import nn
 
 from sglang.srt.managers.io_struct import (
@@ -352,10 +353,9 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_colocated_param_bytes_pull_needs_an_open_sync_base_session(self):
         """Outside a sync_base session the weights are in their packed serving layout, so raw param bytes would
         corrupt them; the pull is refused on every rank before any socket is opened."""
-        for manager in (
-            self._manager(_runner(), session=False),
-            self._build_session_manager(sync_base=False),
-        ):
+        adapter_only = self._manager(_runner(), session=False)
+        adapter_only._session = _WeightUpdateSession(selector="all", sync_base=False)
+        for manager in (self._manager(_runner(), session=False), adapter_only):
             output = manager.update_weights_from_colocated_param_bytes(
                 UpdateWeightsFromColocatedParamBytesReqInput(
                     socket_paths_by_device_uuid={}, timeout_s=1.0
@@ -366,10 +366,95 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
             self.assertIn("sync_base weight-update session", output.message)
             self.assertIsNone(manager._colocated_pull_socket)
 
-    def _build_session_manager(self, *, sync_base: bool):
-        manager = self._manager(_runner(), session=False)
-        manager._session = _WeightUpdateSession(selector="all", sync_base=sync_base)
-        return manager
+    def test_colocated_param_bytes_validates_preconditions_and_gathers_errors(self):
+        """Invalid timeout, unpublished weights, or missing GPU UUID must fail through the control gather."""
+        runner = _runner()
+        runner.remote_instance_weight_transporter = SimpleNamespace(
+            weight_locations=None
+        )
+        manager = self._manager(runner)
+
+        bad_timeout = manager.update_weights_from_colocated_param_bytes(
+            UpdateWeightsFromColocatedParamBytesReqInput(
+                socket_paths_by_device_uuid={}, timeout_s=0.0
+            )
+        )
+        self.assertFalse(bad_timeout.success)
+        self.assertIn("timeout_s must be positive", bad_timeout.message)
+
+        unpublished = manager.update_weights_from_colocated_param_bytes(
+            UpdateWeightsFromColocatedParamBytesReqInput(
+                socket_paths_by_device_uuid={}, timeout_s=1.0
+            )
+        )
+        self.assertFalse(unpublished.success)
+        self.assertIn("published no weight locations", unpublished.message)
+
+        runner.remote_instance_weight_transporter.weight_locations = {"w": (0, 4, 2)}
+        with (
+            patch("torch.cuda.current_device", return_value=0),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.current_platform",
+                SimpleNamespace(get_device_uuid=lambda dev: "gpu-0"),
+            ),
+        ):
+            missing_gpu = manager.update_weights_from_colocated_param_bytes(
+                UpdateWeightsFromColocatedParamBytesReqInput(
+                    socket_paths_by_device_uuid={"gpu-1": "ipc:///tmp/x.sock"},
+                    timeout_s=1.0,
+                )
+            )
+        self.assertFalse(missing_gpu.success)
+        self.assertIn("gpu-0", missing_gpu.message)
+
+    def test_colocated_param_bytes_catches_pull_failures_closes_socket_and_deduplicates_gather(
+        self,
+    ):
+        """A timeout or unexpected pull error must close the socket and still reach the group gather."""
+        runner = _runner()
+        runner.remote_instance_weight_transporter = SimpleNamespace(
+            weight_locations={"w": (0, 4, 2)}
+        )
+        runner.model = SimpleNamespace(named_parameters=lambda: [])
+        req = UpdateWeightsFromColocatedParamBytesReqInput(
+            socket_paths_by_device_uuid={"gpu-0": "ipc:///tmp/x.sock"}, timeout_s=1.0
+        )
+
+        for exc, expected_msg in (
+            (zmq.Again(), "within 1.0s"),
+            (RuntimeError("ipc open failed"), "ipc open failed"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                manager = self._manager(runner)
+                fake_sock = MagicMock()
+                manager._colocated_pull_socket = fake_sock
+                manager._colocated_pull_socket_path = "ipc:///tmp/x.sock"
+                with (
+                    patch("torch.cuda.current_device", return_value=0),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.current_platform",
+                        SimpleNamespace(get_device_uuid=lambda dev: "gpu-0"),
+                    ),
+                    patch.object(
+                        manager, "_get_colocated_pull_socket", return_value=fake_sock
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.pull_param_bytes",
+                        side_effect=exc,
+                    ),
+                    patch(
+                        "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                        side_effect=lambda err: [err, err],
+                    ),
+                ):
+                    output = manager.update_weights_from_colocated_param_bytes(req)
+
+                self.assertFalse(output.success)
+                self.assertIn(expected_msg, output.message)
+                # identical errors from multiple ranks are deduplicated
+                self.assertEqual(output.message.count(expected_msg), 1)
+                fake_sock.close.assert_called_once()
+                self.assertIsNone(manager._colocated_pull_socket)
 
     def test_distributed_update_receives_once_on_target_loads_into_each(self):
         """A draft runner that received its own broadcast would deadlock the update group."""
@@ -746,10 +831,24 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
 
         platform = patch(
             "sglang.srt.managers.scheduler_components.weight_updater.current_platform",
-            SimpleNamespace(get_weight_update_handlers=lambda: {"ici": transport}),
+            SimpleNamespace(
+                get_weight_update_handlers=lambda: {"ici": transport},
+                get_device_uuid=lambda dev: "gpu-0",
+            ),
         )
         platform.start()
         self.addCleanup(platform.stop)
+        for patcher in (
+            patch("torch.cuda.current_device", return_value=0),
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.pull_param_bytes",
+                side_effect=lambda **kwargs: (
+                    self.log.append("write colocated_param_bytes") and None
+                ),
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.log = []
 
     def _overlap_manager(self, *, session):
@@ -757,6 +856,10 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
             return lambda *args, **kwargs: self.log.append(f"write {name}") or DEFAULT
 
         target = _runner()
+        target.remote_instance_weight_transporter = SimpleNamespace(
+            weight_locations={"w": (0, 4, 2)}
+        )
+        target.model = SimpleNamespace(named_parameters=lambda: [])
         for name in (
             "begin_weight_update",
             "end_weight_update",
@@ -767,6 +870,7 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         ):
             getattr(target.weight_updater, name).side_effect = record_write(name)
         manager = self._manager(target, session=session)
+        manager._get_colocated_pull_socket = lambda **kwargs: MagicMock()
         scheduler = SimpleNamespace(
             schedule_stream=_RecordingStream("schedule", self.log),
             forward_stream=_RecordingStream("forward", self.log),
@@ -798,6 +902,15 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
                 True,
                 lambda m: m.plugin_weight_update(
                     PluginWeightUpdateReqInput(handler="ici")
+                ),
+            ),
+            "colocated_param_bytes": (
+                True,
+                lambda m: m.update_weights_from_colocated_param_bytes(
+                    UpdateWeightsFromColocatedParamBytesReqInput(
+                        socket_paths_by_device_uuid={"gpu-0": "ipc:///tmp/x.sock"},
+                        timeout_s=1.0,
+                    )
                 ),
             ),
         }

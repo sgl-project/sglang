@@ -807,6 +807,9 @@ class TokenizerControlMixin:
         assert get_parallel().dp_size == 1, (
             "data-parallel replicas are not supported for colocated param-byte updates"
         )
+        assert get_parallel().pp_size == 1, (
+            "pipeline-parallel stages are not supported for colocated param-byte updates"
+        )
         return await self._weight_update_session_call(
             self.update_weights_from_colocated_param_bytes_communicator,
             obj,

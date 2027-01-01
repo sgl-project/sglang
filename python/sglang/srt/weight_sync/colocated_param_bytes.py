@@ -63,11 +63,14 @@ def pull_param_bytes(
 ) -> Optional[str]:
     """Runs one sync's pull on `sock` and returns the first error, or None.
 
-    An error is acknowledged to the trainer and returned, never raised, so the trainer stops sending and every TP
-    rank still reaches the scheduler's barrier. A silent trainer surfaces as `zmq.Again` from the socket's timeout.
+    Validation and copy errors are acknowledged to the trainer and returned, so the trainer can stop sending cleanly
+    and the caller can gather outcomes across ranks. A silent trainer before any error surfaces as `zmq.Again` from
+    the socket's timeout; if an error was already sent, a later timeout returns that original error instead.
     """
     sock.send_pyobj(Hello(device_uuid))
-    shared: Shared = sock.recv_pyobj()
+    shared = sock.recv_pyobj()
+    if not isinstance(shared, Shared):
+        return f"expected Shared from colocated trainer, got {type(shared).__name__}"
     # the trainer and this rank may index the same GPU differently; the patch resolves it by UUID
     monkey_patch_torch_reductions()
     buffers = MultiprocessingSerializer.deserialize(shared.serialized_buffers)
@@ -75,51 +78,73 @@ def pull_param_bytes(
         role: set() for role in params_by_role
     }
     error = None
-    while not isinstance(write := sock.recv_pyobj(), End):
+    received_end = False
+    try:
+        while not isinstance(write := sock.recv_pyobj(), End):
+            if error is None:
+                if not isinstance(write, Write):
+                    error = f"expected Write or End, got {type(write).__name__}"
+                else:
+                    error = _copy_write(
+                        buffers=buffers,
+                        write=write,
+                        params_by_role=params_by_role,
+                        published_nbytes_by_role=published_nbytes_by_role,
+                        written_names_by_role=written_names_by_role,
+                    )
+            sock.send_pyobj(Ack(error))
+        received_end = True
+    except zmq.Again:
         if error is None:
-            error = _copy_write(
-                buffer=buffers[write.buffer_index],
-                write=write,
-                params_by_role=params_by_role,
-                published_nbytes_by_role=published_nbytes_by_role,
-                written_names_by_role=written_names_by_role,
-            )
-        sock.send_pyobj(Ack(error))
-    del buffers
-    torch.cuda.ipc_collect()
+            raise
+    finally:
+        del buffers
+        torch.cuda.ipc_collect()
     if error is None:
         error = _unwritten_params_error(
             expected_names_by_role=shared.expected_names_by_role,
             written_names_by_role=written_names_by_role,
         )
-    sock.send_pyobj(Closed())
+    if received_end:
+        sock.send_pyobj(Closed())
     return error
 
 
 def _copy_write(
     *,
-    buffer: torch.Tensor,
+    buffers: List[torch.Tensor],
     write: Write,
     params_by_role: Dict[str, Dict[str, torch.nn.Parameter]],
     published_nbytes_by_role: Dict[str, Dict[str, int]],
     written_names_by_role: Dict[str, Set[str]],
 ) -> Optional[str]:
+    if not 0 <= write.buffer_index < len(buffers):
+        return (
+            f"invalid transfer buffer index {write.buffer_index} (have {len(buffers)})"
+        )
     if write.role not in params_by_role:
         return f"bytes for runner {write.role!r}, which this session does not update ({sorted(params_by_role)})"
+    buffer = buffers[write.buffer_index]
     params = params_by_role[write.role]
     published_nbytes = published_nbytes_by_role[write.role]
     dsts, srcs = [], []
     for name, offset, nbytes in write.params:
-        if name not in published_nbytes:
+        if name not in published_nbytes or name not in params:
             return f"{write.role}.{name} is not a published weight of this rank"
         if nbytes != published_nbytes[name]:
             return f"{write.role}.{name}: {nbytes} bytes sent, {published_nbytes[name]} published"
+        if offset < 0 or nbytes < 0 or offset + nbytes > buffer.numel():
+            return (
+                f"{write.role}.{name}: byte range [{offset}, {offset + nbytes}) "
+                f"is out of bounds for transfer buffer of {buffer.numel()} bytes"
+            )
         dsts.append(_published_byte_range(param=params[name], nbytes=nbytes))
         srcs.append(buffer[offset : offset + nbytes])
         written_names_by_role[write.role].add(name)
-    torch._foreach_copy_(dsts, srcs)
-    # the trainer refills the buffer once it has the Ack
-    torch.cuda.current_stream().synchronize()
+    if dsts:
+        torch._foreach_copy_(dsts, srcs)
+        # the trainer refills the buffer once it has the Ack
+        torch.cuda.current_stream().synchronize()
     return None
 
 

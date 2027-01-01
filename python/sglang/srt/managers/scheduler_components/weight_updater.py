@@ -78,7 +78,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 from sglang.srt.weight_sync.colocated_param_bytes import pull_param_bytes
 from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
@@ -536,13 +536,16 @@ class SchedulerWeightUpdaterManager:
                 "sync_base weight-update session",
             )
         with self._observe_weight_load("colocated_param_bytes"):
+            self.scheduler.wait_for_launched_forward()
             error = self._pull_colocated_param_bytes(recv_req)
             if error is not None:
                 logger.error(error)
-            # every rank reaches the gather, failed or not
-            errors = [None] * torch.distributed.get_world_size(group=self.tp_cpu_group)
-            torch.distributed.all_gather_object(errors, error, group=self.tp_cpu_group)
-            errors = [error for error in errors if error is not None]
+            # every rank in the control-broadcast group reaches the gather, failed or not
+            errors = list(
+                dict.fromkeys(
+                    e for e in control_request_all_gather_object(error) if e is not None
+                )
+            )
             return UpdateWeightsFromColocatedParamBytesReqOutput(
                 success=not errors, message="; ".join(errors) or "Success"
             )
@@ -550,6 +553,8 @@ class SchedulerWeightUpdaterManager:
     def _pull_colocated_param_bytes(
         self, recv_req: UpdateWeightsFromColocatedParamBytesReqInput
     ) -> Optional[str]:
+        if recv_req.timeout_s <= 0:
+            return f"timeout_s must be positive, got {recv_req.timeout_s}"
         runners = self._select_runners(self._session.selector)
         unpublished = [
             role
@@ -586,6 +591,9 @@ class SchedulerWeightUpdaterManager:
             )
         except zmq.Again:
             error = f"no message from the colocated trainer at {socket_path} within {recv_req.timeout_s}s"
+        except Exception as e:
+            logger.exception("colocated param-byte pull failed")
+            error = f"colocated param-byte pull failed: {e}"
         if error is not None:
             # a failed exchange can leave messages queued on the pair
             self._close_colocated_pull_socket()
@@ -601,7 +609,9 @@ class SchedulerWeightUpdaterManager:
             self._colocated_pull_socket.setsockopt(zmq.LINGER, 0)
             self._colocated_pull_socket.connect(socket_path)
             self._colocated_pull_socket_path = socket_path
-        self._colocated_pull_socket.setsockopt(zmq.RCVTIMEO, int(timeout_s * 1000))
+        timeout_ms = max(1, int(timeout_s * 1000))
+        self._colocated_pull_socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
+        self._colocated_pull_socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
         return self._colocated_pull_socket
 
     def _close_colocated_pull_socket(self) -> None:

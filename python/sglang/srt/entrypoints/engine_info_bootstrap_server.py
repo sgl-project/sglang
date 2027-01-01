@@ -29,8 +29,8 @@ class EngineInfoBootstrapServer:
     """Lightweight HTTP server for per-rank model info registration.
 
     Runs in a daemon thread on node_rank==0. Each ModelRunner registers one rank-info record via HTTP PUT after
-    model initialization: its parallelism config and, when its weights are registered with a transfer engine, their
-    locations and the transport info to reach them. External consumers query via HTTP GET. Each model runner of a rank
+    model initialization: its parallelism config, its weight locations, and, when its weights are registered with a
+    transfer engine, the transport info to reach them. External consumers query via HTTP GET. Each model runner of a rank
     registers under its weight-update role (``target``, or a draft role such as ``draft``), so a speculative draft
     never replaces its target's entry.
     """
