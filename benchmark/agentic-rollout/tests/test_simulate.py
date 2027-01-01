@@ -1,10 +1,12 @@
 """CPU protocol tests using a local HTTP server; no model downloads."""
 
 import builtins
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,6 +18,19 @@ from aiohttp import web
 class Tokenizer:
     def encode(self, text, **kwargs):
         return list(text.encode())
+
+
+class ArgumentTests(unittest.TestCase):
+    def test_nonpositive_workload_counts_are_rejected(self):
+        required = ["--tokenizer", "fake", "--output-dir", "unused"]
+        for flag in ("--concurrency", "--conversations", "--turns"):
+            for value in ("0", "-1"):
+                with self.subTest(flag=flag, value=value):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
+                        bench.parse_args([*required, flag, value])
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn(flag, stderr.getvalue().splitlines()[-1])
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
