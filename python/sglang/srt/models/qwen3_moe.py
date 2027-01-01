@@ -1104,6 +1104,37 @@ class Qwen3MoeForCausalLM(nn.Module):
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self._is_unused_checkpoint_weight(name, is_mtp=False)
 
+    def _load_stacked_expert_weight(
+        self, name: str, weight: torch.Tensor, params: dict[str, nn.Parameter]
+    ) -> None:
+        # Transformers 5 stores all experts together, with gate rows before up rows.
+        prefix, projection = name.rsplit(".", 1)
+        num_experts = self.config.num_experts
+        hidden = self.config.hidden_size
+        intermediate = self.config.moe_intermediate_size
+        gate_up = projection == "gate_up_proj"
+        expected = (
+            (num_experts, 2 * intermediate, hidden)
+            if gate_up
+            else (num_experts, hidden, intermediate)
+        )
+        if weight.shape != expected:
+            raise ValueError(
+                f"{name}: expected shape {expected}, got {tuple(weight.shape)}"
+            )
+
+        if gate_up:
+            target = f"{prefix}.w13_weight"
+            gate, up = weight.chunk(2, dim=1)
+            shards = (("w1", gate), ("w3", up))
+        else:
+            target = f"{prefix}.w2_weight"
+            shards = (("w2", weight),)
+        for shard_id, shard in shards:
+            FusedMoE.load_stacked_expert_weights(
+                params[target], shard, target, shard_id
+            )
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
@@ -1154,6 +1185,10 @@ class Qwen3MoeForCausalLM(nn.Module):
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:
                     continue
+            if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
+                self._load_stacked_expert_weight(name, loaded_weight, params_dict)
+                continue
+
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).
                 if weight_name not in name:
