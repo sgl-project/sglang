@@ -1,4 +1,4 @@
-"""Dense activation/quantization fusion: the block-FP8 DeepGEMM path on CUDA, and
+"""Dense activation/quantization fusion: per-token and block FP8 on CUDA, and
 on gfx95 the aiter bpreshuffle block-FP8 path and per-tensor FP8 down projections."""
 
 from __future__ import annotations
@@ -244,10 +244,13 @@ class DenseSiluAndMulQuant:
         # ROCm: whether down_proj's weights turned out per-tensor, without a
         # static input scale; known only once they have loaded.
         self._per_tensor = None
+        # CUDA online dynamic per-token FP8 (weight_block_size is None).
+        self._cuda_per_token = False
+        self._cuda_per_token_ready = None
         if _is_hip:
             self.enabled = self._rocm_candidate(down_proj)
             return
-        if not (is_cuda() and get_platform().is_sm100):
+        if not is_cuda():
             return
 
         from sglang.srt.layers import deep_gemm_wrapper
@@ -262,11 +265,19 @@ class DenseSiluAndMulQuant:
         if not (
             type(down_proj) is RowParallelLinear
             and type(method) is Fp8LinearMethod
-            and method.weight_block_size == [128, 128]
             and method.quant_config.activation_scheme == "dynamic"
             and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
-            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
             and down_proj.input_is_parallel
+        ):
+            return
+        if method.weight_block_size is None:
+            self._cuda_per_token = down_proj.input_size_per_partition % 8 == 0
+            self.enabled = self._cuda_per_token
+            return
+        if not (
+            get_platform().is_sm100
+            and method.weight_block_size == [128, 128]
+            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
         ):
             return
         backend = method.w8a8_block_fp8_linear
@@ -375,6 +386,17 @@ class DenseSiluAndMulQuant:
             if not is_decode:
                 return act_fn(x)
             return self._forward_decode_rocm(x, act_fn, down_proj)
+        if self._cuda_per_token:
+            if not is_decode:
+                return act_fn(x)
+            if self._cuda_per_token_ready is None:
+                # The loader installs the quantization scales after construction.
+                self._cuda_per_token_ready = (
+                    getattr(self.down_proj, "input_scale", None) is None
+                    and getattr(self.down_proj, "weight_scale", None) is not None
+                )
+            if not self._cuda_per_token_ready:
+                return act_fn(x)
 
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
         from sglang.srt.layers.activation import SiluAndMul
@@ -383,7 +405,6 @@ class DenseSiluAndMulQuant:
         if (
             down_proj is not self.down_proj
             or down_proj.quant_method is not self.quant_method
-            or down_proj.weight.shape != self.weight_shape
             or type(act_fn) is not SiluAndMul
             or (act_fn._forward_method or act_fn._resolve_forward_method())
             != act_fn.forward_cuda
@@ -398,15 +419,33 @@ class DenseSiluAndMulQuant:
             or not x.is_cuda
             or x.ndim != 2
             or x.shape[0] == 0
+            or not x.is_contiguous()
+            or x.device != down_proj.weight.device
+        ):
+            return act_fn(x)
+
+        if self._cuda_per_token:
+            if (
+                x.data_ptr() % 16
+                or x.shape[1] != 2 * down_proj.input_size_per_partition
+            ):
+                return act_fn(x)
+            from sglang.kernels.ops.activation.silu_per_token_fp8 import (
+                silu_and_mul_per_token_quant_fp8,
+            )
+
+            q, scale = silu_and_mul_per_token_quant_fp8(x)
+            return q, scale, x.dtype
+
+        if (
+            down_proj.weight.shape != self.weight_shape
             or (
                 getattr(down_proj, "small_m_w8a16", False)
                 and down_proj.bias is None
                 and x.shape[0] <= fp8_small_m_max_tokens(down_proj)
             )
-            or not x.is_contiguous()
             or x.data_ptr() % 32 != 0
             or x.stride(0) % 16 != 0
-            or x.device != down_proj.weight.device
             or x.shape[1] != 2 * self.weight_shape[1]
         ):
             return act_fn(x)

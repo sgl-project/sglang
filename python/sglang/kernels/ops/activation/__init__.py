@@ -240,6 +240,12 @@ for _fn in (
         f"activation.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module="silu_mul_quant"
     )
 del _fn
+register_op(
+    "activation.silu_and_mul_per_token_quant_fp8",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="silu_per_token_fp8",
+)
 for _fn in ("silu_and_mul_clamp", "silu_and_mul_contig_post_quant"):
     register_op(
         f"activation.{_fn}",
