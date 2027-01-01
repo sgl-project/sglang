@@ -192,7 +192,6 @@ def cutlass_w4a8_moe(
     )
 
     c1 = torch.empty((m * topk, n * 2), device=device, dtype=torch.bfloat16)
-    c2 = torch.empty((m * topk, k), device=device, dtype=torch.bfloat16)
 
     cutlass_w4a8_moe_mm(
         c1,
@@ -210,6 +209,9 @@ def cutlass_w4a8_moe(
         topk,
     )
 
+    # Keep only the two adjacent stages live. The current stream can reuse
+    # the input storage as soon as the first GEMM has been enqueued.
+    del gateup_input
     intermediate_q = torch.empty(
         (m * topk, n), dtype=torch.float8_e4m3fn, device=device
     )
@@ -236,6 +238,8 @@ def cutlass_w4a8_moe(
             swiglu_limit=swiglu_limit,
         )
 
+    del c1
+    c2 = torch.empty((m * topk, k), device=device, dtype=torch.bfloat16)
     cutlass_w4a8_moe_mm(
         c2,
         intermediate_q,
@@ -252,6 +256,7 @@ def cutlass_w4a8_moe(
         topk,
     )
 
+    del intermediate_q
     output = torch.empty_like(a)
 
     post_reorder_for_cutlass_moe(
@@ -382,7 +387,6 @@ def cutlass_w4a8_moe_deepep_normal(
         offsets_out=expert_offsets,
     )
     c1 = torch.empty((m * topk, n * 2), device=device, dtype=torch.bfloat16)
-    c2 = torch.zeros((m * topk, k), device=device, dtype=torch.bfloat16)
 
     cutlass_w4a8_moe_mm(
         c1,
@@ -399,14 +403,19 @@ def cutlass_w4a8_moe_deepep_normal(
         128,
         topk,
     )
+    del gateup_input
     intermediate = torch.empty((m * topk, n), device=device, dtype=torch.bfloat16)
     silu_and_mul(c1, intermediate)
+    del c1
 
     intermediate_q = torch.empty(
         intermediate.shape, dtype=torch.float8_e4m3fn, device=device
     )
     per_tensor_quant_fp8(intermediate, intermediate_q, a2_scale.float(), True)
+    del intermediate
 
+    # DeepEP can leave holes for non-local routes. Preserve zero initialization.
+    c2 = torch.zeros((m * topk, k), device=device, dtype=torch.bfloat16)
     cutlass_w4a8_moe_mm(
         c2,
         intermediate_q,
@@ -422,6 +431,7 @@ def cutlass_w4a8_moe_deepep_normal(
         128,
         topk,
     )
+    del intermediate_q
     num_tokens = src2dst.shape[0] // topk
     output = torch.empty(
         (num_tokens, c2.shape[1]),
