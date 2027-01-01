@@ -396,6 +396,9 @@ class Envs:
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
     # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
     SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
+    # QSA decode / target verify on CUDA SM80-SM89 (A100, A10, L4, L40S, RTX 30/40
+    # series): the split-K kernel HIP uses, in place of the packed fallback.
+    SGLANG_QSA_CUDA_SPLITK_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

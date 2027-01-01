@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -192,6 +193,43 @@ def _resolve_fa3_sparse_decode():
     except ImportError:
         return None
     return flash_attn_with_kvcache
+
+
+@lru_cache(maxsize=8)
+def _cuda_capability(device_index: Optional[int]) -> Tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
+def _use_splitk_decode(device: torch.device, k_buffer: torch.Tensor, kv_scales) -> bool:
+    """Decode with the split-K kernel that reads the selected K/V in place.
+
+    HIP always uses it. On CUDA it covers SM80-SM89, where the fallback packs
+    every row's selection into scratch for a second kernel.
+    """
+    if is_hip():
+        return True
+    if device.type != "cuda" or not envs.SGLANG_QSA_CUDA_SPLITK_DECODE.get():
+        return False
+    capability = _cuda_capability(device.index)
+    if not (8, 0) <= capability < (9, 0):
+        return False
+    # The kernel reads unscaled token-major rows, not FP4 codes or HND pages.
+    if kv_scales is not None or k_buffer.dim() != 3:
+        return False
+    # Triton has no e4m3 type below SM89, so an FP8 pool stays on the fallback there.
+    return k_buffer.dtype != torch.float8_e4m3fn or capability >= (8, 9)
+
+
+# The default split count follows the batch size; a fixed one keeps every row's
+# reduction order, so under deterministic inference a row has the same bits in any batch.
+_DETERMINISTIC_DECODE_SPLITS = 16
+
+
+def _splitk_decode_num_splits() -> Optional[int]:
+    # HIP keeps its adaptive count: a fixed one has not been timed there.
+    if is_batch_invariant_mode_enabled() and not is_hip():
+        return _DETERMINISTIC_DECODE_SPLITS
+    return None
 
 
 @lru_cache(maxsize=1)
@@ -2874,7 +2912,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip():
+        if _use_splitk_decode(q.device, k_buffer, kv_scales):
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -2884,6 +2922,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                num_splits=_splitk_decode_num_splits(),
             )
             return output.reshape(q.shape[0], -1)
 
