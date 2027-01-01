@@ -96,6 +96,10 @@ class MuseSpark1xRMSNorm(nn.Module):
                 output_norm_gain_center_type, residual_id
             )
 
+    def effective_weight(self) -> Optional[torch.Tensor]:
+        """Public for plugins; None for a weightless norm."""
+        return self._get_effective_weight()
+
     def _get_effective_weight(self) -> Optional[torch.Tensor]:
         if self.weight is None or not self.zero_centered_gamma:
             return self.weight
@@ -147,11 +151,6 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
                 x.reshape(-1, self.hidden_size), self.eps
             ).reshape(x.shape)
         return F.rms_norm(x, (self.hidden_size,), None, self.eps).to(dtype)
-
-
-class MuseSpark1xResidualConnection(nn.Module):
-    def forward(self, stream: torch.Tensor, branch: torch.Tensor) -> torch.Tensor:
-        return stream + branch.to(stream.dtype)
 
 
 class MuseSpark1xNormPreservingResidualConnection(nn.Module):

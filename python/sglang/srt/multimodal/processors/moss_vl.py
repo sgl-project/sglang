@@ -28,6 +28,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 class MossVLImageProcessor(SGLangBaseProcessor):
     models = [MossVLForConditionalGeneration]
+    video_input_support = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
@@ -606,6 +607,8 @@ class MossVLImageProcessor(SGLangBaseProcessor):
                     else None
                 ),
                 visible_frame_counts=visible_frame_counts,
+                # Cross-attention reads one request-wide vision prefix and mask.
+                has_causal_image_positions=False,
             )
         finally:
             self._remove_temp_video_paths(temp_video_paths)

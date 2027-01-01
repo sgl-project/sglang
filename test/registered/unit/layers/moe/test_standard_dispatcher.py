@@ -7,7 +7,6 @@ import torch
 import sglang.srt.layers.moe.topk as topk_module
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatcher,
 )
@@ -22,7 +21,7 @@ from sglang.srt.runtime_context import get_context, get_flags, get_model, get_pa
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 def _ep_dispatcher(*, moe_ep_rank: int, num_shared: int = 0):
@@ -35,6 +34,7 @@ def _ep_dispatcher(*, moe_ep_rank: int, num_shared: int = 0):
     dispatcher.num_local_experts = 4 + num_shared
     dispatcher.skip_local_expert_mapping = False
     dispatcher.use_aiter_moe_runner = False
+    dispatcher.fp4_allgather = False
     dispatcher.local_expert_mapping = None
     dispatcher.expert_mask_gpu = None
     return dispatcher
@@ -87,9 +87,30 @@ class TestStandardDispatcherPrebuild(CustomTestCase):
                 dispatcher.prebuild()
                 self.assertIsNone(dispatcher.local_expert_mapping)
 
+    def test_striped_shared_slots_map_to_the_rank_replica(self):
+        """Striped fused shared slots (GLM-5.x on aiter under EP): id 8 + r is rank r's
+        replica of the shared expert, local id 4; the other ranks' ids stay off."""
+        for rank in (0, 1):
+            with self.subTest(moe_ep_rank=rank):
+                dispatcher = _ep_dispatcher(moe_ep_rank=rank, num_shared=1)
+                dispatcher.num_experts = 8 + 2
+                dispatcher.striped_shared_slots = True
+                mapping = dispatcher._build_local_expert_mapping()
+                expected = torch.full((10,), -1, dtype=torch.int32)
+                expected[4 * rank : 4 * rank + 4] = torch.arange(4, dtype=torch.int32)
+                expected[8 + rank] = 4
+                self.assertTrue(torch.equal(mapping, expected))
+                dispatcher.use_aiter_moe_runner = True
+                mask = (mapping >= 0) & (mapping < dispatcher.num_local_experts)
+                self.assertEqual(int(mask.sum()), 5)
+
 
 class TestLayerRunnerDispatch(CustomTestCase):
     def setUp(self):
+        self.enterContext(patch.object(topk_module, "_is_xpu", False))
+        self.enterContext(
+            patch.object(topk_module, "grouped_topk", topk_module.grouped_topk_gpu)
+        )
         self.enterContext(
             patch(
                 "sglang.srt.layers.moe.token_dispatcher.standard.get_device",
@@ -121,17 +142,6 @@ class TestLayerRunnerDispatch(CustomTestCase):
                 moe_tp_size=1,
                 moe_tp_rank=0,
             )
-        )
-
-    @staticmethod
-    def _config():
-        return MoeRunnerConfig(
-            num_experts=4,
-            num_local_experts=2,
-            num_fused_shared_experts=0,
-            hidden_size=4,
-            intermediate_size_per_partition=96,
-            top_k=2,
         )
 
     def _build_layer(self, method, *, scheme=None, routing_method_type=None):

@@ -7,7 +7,7 @@ these tests verify the lifecycle and inverse, not on-device kernel parity.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import sys
 import threading
@@ -175,7 +175,9 @@ def _make_updater(model):
         get_model=lambda: model,
         update_model_fields=lambda model, **kwargs: None,
         recapture_cuda_graph=lambda: None,
-        get_model_runner=lambda: SimpleNamespace(server_args=get_server_args()),
+        get_model_runner=lambda: SimpleNamespace(
+            server_args=get_server_args(), load_config=LoadConfig(load_format="auto")
+        ),
     )
 
 
@@ -276,6 +278,9 @@ class TestFlashInferTrtllmBf16MoEReload(CustomTestCase):
                 if fail_post_load:
                     self.assertFalse(success)
                     self.assertIn("Injected post-load failure", message)
+                    self.assertIn("Rolled back", message)
+                    self.assertEqual(updater.model_config.model_path, "original")
+                    self.assertIsNone(model._weights_invalid_error)
                 else:
                     self.assertTrue(success, message)
                 for (name, param), (_, expected) in zip(

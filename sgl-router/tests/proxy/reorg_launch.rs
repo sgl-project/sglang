@@ -6,8 +6,10 @@ use serde_json::json;
 use std::{process::Stdio, time::Duration};
 use tokio::process::Command;
 
+/// The binary serves chat under each supported --policy with no --chat-routing
+/// flag, so the default routing path is the one a bare launch gets.
 #[tokio::test]
-async fn existing_policy_flags_launch_reorg_routing() {
+async fn policy_flags_launch_without_chat_routing_flag() {
     let worker = MockWorker::start(vec![]).await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
@@ -34,8 +36,6 @@ async fn existing_policy_flags_launch_reorg_routing() {
                 &port.to_string(),
                 "--worker-urls",
                 &worker.url,
-                "--chat-routing",
-                "reorg",
                 "--policy",
                 policy,
             ])

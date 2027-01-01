@@ -8,8 +8,6 @@ Run with ``python <this file>``; it relaunches under torchrun on 2, 4 and 8 GPUs
 
 from __future__ import annotations
 
-import atexit
-import logging
 import os
 import random
 from unittest import mock
@@ -19,7 +17,6 @@ import torch
 import torch.distributed as dist
 from torch._C._distributed_c10d import _SymmetricMemory
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
@@ -35,8 +32,8 @@ from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     requant_weight_ue8m0,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 # SM90 only, like the model's gate; 8 GPUs cover TP2, TP4 and TP8
@@ -78,15 +75,7 @@ _stock_comm: CustomAllReduceV2 | None = None
 @cache_once
 def _init():
     local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)), local_rank=local_rank, backend="nccl"
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
+    coord = init_world_group_once(non_default_stream=False)
     comm = CustomAllReduceV2(
         coord.cpu_group,
         torch.device(f"cuda:{local_rank}"),
@@ -259,7 +248,9 @@ def test_final(hidden: int, rows: int):
     out = staged.clone()
     ref_res, _ = _reference(_gather(partial), residual_all, w_a, w_a, scalar)
     all_out = _gather(out)
-    torch.testing.assert_close(out.float(), ref_res.float(), rtol=2e-2, atol=2e-2)
+    # the same residual math as test_site, so the same bound: x one bf16 ulp off from
+    # multimem.ld_reduce moves a = bf16(norm(x)) by up to two ulps, times 0.75
+    torch.testing.assert_close(out.float(), ref_res.float(), rtol=2e-2, atol=5e-2)
     torch.testing.assert_close(residual, out[row0 : row0 + mine])
     for i, other in enumerate(all_out):
         assert torch.equal(other, out), f"out differs on rank {i}"

@@ -119,10 +119,6 @@ class DensePlan:
         if self.a_tiles.get("SPLIT_MODE", "serial") not in ("serial", "planes"):
             raise ValueError("SPLIT_MODE is 'serial' or 'planes'")
 
-    @property
-    def needs_aligned_route(self) -> bool:
-        return self.a_family is AFamily.GROUPED or self.b_family is BFamily.GROUPED
-
 
 def _decode_default() -> DensePlan:
     return DensePlan(

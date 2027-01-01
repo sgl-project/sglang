@@ -26,6 +26,7 @@ from sglang.srt import runtime_context as rc
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.dcp import all_gather_kv_cache_for_mha_extend
+from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mha
 from sglang.srt.layers.dcp.layout import (
     filter_dcp_local_chunk_kv_indices,
     get_dcp_lens,
@@ -34,7 +35,7 @@ from sglang.srt.layers.linear import QKVParallelLinear, ReplicatedParallelGroup
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 DCP_SIZES = [1, 2, 3, 4, 8]
 LENS = list(range(0, 41))
@@ -227,6 +228,44 @@ class TestAllGatherKvCacheForMhaExtend(CustomTestCase):
 
 
 class TestGetDcpLens(CustomTestCase):
+    def test_mha_merge_supports_base2_lse(self):
+        rank_lses = [
+            torch.tensor([[1.0, 3.0]], dtype=torch.float32),
+            torch.tensor([[2.0, 1.0]], dtype=torch.float32),
+        ]
+        rank_outs = [
+            torch.tensor([[[2.0], [5.0]]], dtype=torch.float32),
+            torch.tensor([[[8.0], [1.0]]], dtype=torch.float32),
+        ]
+        global_lse = torch.logsumexp(
+            torch.stack(rank_lses) * math.log(2.0), dim=0
+        ) * math.log2(math.e)
+        weights = [torch.exp2(lse - global_lse) for lse in rank_lses]
+
+        class FakeGroup:
+            world_size = 2
+            rank_in_group = 0
+
+            def all_gather(self, tensor, dim):
+                self.assert_tensor = tensor
+                return torch.cat(rank_lses, dim=dim)
+
+            def all_reduce(self, tensor):
+                return tensor + rank_outs[1] * weights[1].unsqueeze(-1)
+
+        merged_out, merged_lse = cp_lse_ag_out_rs_mha(
+            rank_outs[0].clone(),
+            rank_lses[0],
+            FakeGroup(),
+            return_lse=True,
+            is_lse_base_on_e=False,
+        )
+        expected_out = sum(
+            out * weight.unsqueeze(-1) for out, weight in zip(rank_outs, weights)
+        )
+        torch.testing.assert_close(merged_out, expected_out[:, :1])
+        torch.testing.assert_close(merged_lse, global_lse[:, :1])
+
     def test_start_none_matches_owner_count(self):
         for n in DCP_SIZES:
             for rank in range(n):
@@ -269,7 +308,10 @@ class TestGetDcpLens(CustomTestCase):
 
             def all_gather(self, tensor, dim):
                 self.all_gather_calls += 1
-                return torch.cat((tensor, tensor + 10), dim=dim)
+                return torch.cat([tensor] * self.world_size, dim=dim)
+
+            def all_reduce(self, tensor):
+                return tensor * self.world_size
 
         group = FakeDcpGroup()
         backend = TritonAttnBackend.__new__(TritonAttnBackend)
@@ -289,8 +331,11 @@ class TestGetDcpLens(CustomTestCase):
 
         kernel_q_shapes = []
         kernel_k = []
+        prefix = []
 
-        def fake_extend_attention(q, k, _v, out, *_args, lse_extend, **_kwargs):
+        def fake_extend_attention(q, k, v, out, *_args, lse_extend, **kwargs):
+            if kwargs.get("skip_extend"):
+                prefix.append((q.shape, k.shape, v.shape))
             kernel_q_shapes.append(q.shape)
             kernel_k.append(k.clone())
             out.copy_(q.float())
@@ -312,8 +357,8 @@ class TestGetDcpLens(CustomTestCase):
         q = torch.arange(4, dtype=torch.bfloat16).view(1, 4)
         k = torch.tensor([[[0.0, 1.0], [10.0, 11.0]]])
 
-        with rc.get_parallel().override(dcp_group=group):
-            out = backend._forward_extend_dcp(
+        def forward():
+            return backend._forward_extend_dcp(
                 q=q,
                 k=k,
                 v=k.clone(),
@@ -324,11 +369,21 @@ class TestGetDcpLens(CustomTestCase):
                 sinks=None,
             )
 
+        with rc.get_parallel().override(dcp_group=group):
+            out = forward()
+
         self.assertEqual(group.all_gather_calls, 0)
         self.assertEqual(kernel_q_shapes, [torch.Size([1, 2, 2])])
         # In TP4/DCP4 with two KV heads, ranks 0 and 1 both belong to KV head 0.
         self.assertTrue(torch.equal(kernel_k[0], k[:, 0:1]))
         self.assertTrue(torch.equal(out, q))
+
+        # Prefix attention needs both KV heads for the gathered queries.
+        backend.forward_metadata.kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
+        backend.forward_metadata.kv_indices = torch.tensor([0], dtype=torch.int64)
+        with rc.get_parallel().override(dcp_group=group):
+            forward()
+        self.assertEqual(prefix, [((1, 8, 2), (0, 2, 2), (0, 2, 2))])
 
     def test_dense_q_indptr_matches_the_arange_it_replaces(self):
         from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend

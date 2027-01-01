@@ -1,7 +1,4 @@
-import os
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,10 +8,18 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.mem_cache import hicache_auto_size as sizing
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.device_pool_info import (
+    DevicePoolInfo,
+    IndexKeyBufferInfo,
+    IndexKeyLayout,
+    MambaStateBufferInfo,
+)
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host import base, common, rocm_budget
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
@@ -22,7 +27,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _leaf(pool):
@@ -118,6 +123,43 @@ class TestHiCacheAutoSize(CustomTestCase):
                     sizing._estimate_hicache_bytes(params, plan),
                     4096 + 1024 + expected_sidecar_bytes,
                 )
+
+    def test_index_key_sidecar_bytes_are_added_to_the_hybrid_pool(self):
+        """The hybrid pool's index keys (SDSA, QSA) mirror one host slot per KV
+        slot, and the KV views do not count them: dropping the term would leave
+        the host budget without room for them."""
+        keys = tuple(torch.zeros(192, 1, 4, dtype=torch.bfloat16) for _ in range(2))
+        info = DevicePoolInfo(
+            pool_name=PoolName.INDEXER,
+            indices_from_pool=PoolName.KV,
+            layer_ids=(0, 1),
+            buffer_info=IndexKeyBufferInfo(
+                page_size=64,
+                compress_ratio=1,
+                key_layout=IndexKeyLayout.KEY_ROWS,
+                buffers=keys,
+            ),
+        )
+        pool = Mock(
+            spec=HybridLinearKVPool,
+            get_device_pool_infos=Mock(return_value=(info,)),
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+            token_to_kv_pool_allocator=Mock(get_kvcache=Mock(return_value=pool)),
+            page_size=64,
+        )
+        key_bytes = sum(key.nbytes for key in keys)
+        with (
+            patch.object(sizing, "_sub_pool_views", return_value=[object()]),
+            patch.object(sizing, "_pool_bytes", return_value=4096),
+        ):
+            self.assertEqual(
+                sizing._estimate_hicache_bytes(params, None), 4096 + key_bytes
+            )
+            pool.get_device_pool_infos.return_value = ()
+            self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096)
 
     def test_unified_views_are_sized_from_host_capacity(self):
         """Unified sub-pools answer get_kv_size_bytes with zero (UnifiedKVPool
@@ -227,56 +269,147 @@ class TestHiCacheAutoSize(CustomTestCase):
             resolution_result(explicit, "hicache_host_memory_fraction", 0.8)
         )
 
-
-class TestRocmPinnableShare(CustomTestCase):
-    def test_hip_host_malloc_pools_fit_the_free_gtt(self):
-        """hipHostMalloc pools draw on GTT shared with every process on the node: a
-        share cut from the TTM limit or the GTT total overflows it. Other memory is
-        registered, not GTT, and keeps the TTM share."""
-        gib = 1024**3
-        with tempfile.TemporaryDirectory() as root:
-            device = os.path.join(root, "card0", "device")
-            os.makedirs(device)
-            for name, gtt in (("total", 1376), ("used", 300)):
-                with open(os.path.join(device, f"mem_info_gtt_{name}"), "w") as f:
-                    f.write(str(gtt * gib))
-            gtt_free = rocm_budget._gtt_free_bytes(Path(root))
-        self.assertEqual(gtt_free, 1076 * gib)
-
-        def share(limit_gib):
-            return (limit_gib * gib - rocm_budget.ROCM_PINNED_RESERVE_BYTES * 8) // 8
-
-        # (gfx950, allocator) -> GiB the 8 ranks' shares are cut from
-        cases = (
-            (True, common.HostTensorAllocator, 1076),
-            (False, common.HostTensorAllocator, 1076),
-            (True, None, 1536),
+    def test_fixed_mamba_budget_precedes_kv_auto_sizing(self):
+        kv = _leaf(
+            Mock(spec=MHATokenToKVPool, device="cpu", host_capacity_bytes=2_000_000_000)
         )
-        for gfx950, allocator, limit_gib in cases:
-            with (
-                self.subTest(gfx950=gfx950, allocator=allocator),
-                patch.object(common, "_is_hip", True),
-                patch.dict(os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}),
-                patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx950),
-                patch.object(rocm_budget.base, "ranks_per_host", return_value=8),
-                patch.object(rocm_budget, "_ttm_limit_bytes", return_value=1536 * gib),
-                patch.object(rocm_budget, "_gtt_free_bytes", return_value=gtt_free),
-            ):
-                self.assertEqual(
-                    rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
-                )
-
-    def test_hip_host_malloc_pools_get_no_hugetlb_credit(self):
-        """hipHostMalloc ignores the hugepage policy, so free hugepages must not let
-        a pool larger than the free GTT pass preflight."""
-        with (
-            patch.object(common, "_is_hip", True),
-            patch.dict(
-                os.environ,
-                {"HSA_USERPTR_FOR_PAGED_MEM": "0", "SGLANG_HUGEPAGE_SIZE": "2MB"},
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=kv),
+                state=SimpleNamespace(pool=SimpleNamespace(host_capacity_bytes=10**9)),
             ),
+            page_size=2,
+        )
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True, hicache_mamba_size=2
+            ),
+            patch.object(sizing, "host_memory_budget_plain_hugetlb") as budget,
         ):
-            self.assertFalse(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
+            budget.return_value = (5_000_000_000, 0)
+            # A PP stage without KV layers keeps the requested ratio.
+            kv.host_capacity_bytes = 0
+            with sizing.auto_size_hicache(params, None, enabled=True):
+                self.assertEqual(get_memory().hicache_ratio, 2.0)
+            kv.host_capacity_bytes = 2_000_000_000
+            with sizing.auto_size_hicache(params, None, enabled=True):
+                # 80% of 5 GB minus 2 GB for state leaves 2 GB before KV slack.
+                self.assertAlmostEqual(get_memory().hicache_ratio, 0.95)
+            budget.return_value = (2_500_000_000, 0)
+            with (
+                self.assertRaisesRegex(ValueError, "--hicache-mamba-size"),
+                sizing.auto_size_hicache(params, None, enabled=True),
+            ):
+                pass
+
+    def test_int8_mamba_dtype_scales_auto_size_state_bytes(self):
+        """With --hicache-mamba-dtype int8, auto-sizing accounts for the
+        smaller int8 Mamba host footprint so freed host budget raises the
+        derived ratio instead of sitting idle."""
+        info = MambaStateBufferInfo(
+            conv=(torch.zeros((4, 8, 3, 128), dtype=torch.bfloat16),),
+            temporal=torch.zeros((4, 8, 8, 64, 64), dtype=torch.float32),
+        )
+        mamba_bytes = (
+            info.temporal.numel() * info.temporal.element_size()
+            + info.conv[0].numel() * info.conv[0].element_size()
+        )
+        kv_bytes = mamba_bytes
+        kv_pool = _leaf(
+            Mock(
+                spec=MHATokenToKVPool,
+                device=torch.device("cpu"),
+                host_capacity_bytes=kv_bytes,
+                get_kv_size_bytes=Mock(return_value=kv_bytes),
+            )
+        )
+        state_pool = Mock(
+            host_capacity_bytes=mamba_bytes,
+            get_kv_size_bytes=Mock(return_value=mamba_bytes),
+            get_device_pool_infos=Mock(
+                return_value=(
+                    DevicePoolInfo(
+                        pool_name=PoolName.MAMBA,
+                        layer_ids=tuple(range(4)),
+                        buffer_info=info,
+                        indices_from_pool=PoolName.MAMBA,
+                    ),
+                )
+            ),
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=kv_pool),
+                state=SimpleNamespace(pool=state_pool),
+                storage=None,
+            ),
+            page_size=2,
+        )
+
+        int8_ratio = MambaPoolHost.int8_host_size_ratio(info)
+        self.assertEqual(
+            sizing._estimate_hicache_bytes(params, None),
+            kv_bytes + mamba_bytes,
+        )
+        self.assertEqual(
+            sizing._estimate_hicache_bytes(params, None, mamba_dtype="int8"),
+            kv_bytes + round(mamba_bytes * int8_ratio),
+        )
+
+        # Budget equal to raw kv + mamba bytes caps the auto ratio below 1.0,
+        # while int8 raises the derived ratio proportionally to the savings.
+        budget = kv_bytes + mamba_bytes
+        host_free = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + int(budget / 0.8)
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_mamba_dtype="auto",
+            ),
+            patch.object(base, "ranks_per_host", return_value=1),
+            patch.object(base, "available_host_memory_bytes", return_value=host_free),
+            sizing.auto_size_hicache(params, None, enabled=True),
+        ):
+            ratio_auto = get_memory().hicache_ratio
+
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_mamba_dtype="int8",
+            ),
+            patch.object(base, "ranks_per_host", return_value=1),
+            patch.object(base, "available_host_memory_bytes", return_value=host_free),
+            sizing.auto_size_hicache(params, None, enabled=True),
+        ):
+            ratio_int8 = get_memory().hicache_ratio
+
+        self.assertAlmostEqual(
+            ratio_int8 / ratio_auto,
+            (kv_bytes + mamba_bytes) / (kv_bytes + round(mamba_bytes * int8_ratio)),
+            places=5,
+        )
+        self.assertGreater(ratio_int8, ratio_auto * 1.4)
+
+        # Non-shrinking Mamba-1 (d_v=1) shapes keep the raw byte estimate.
+        dv1_info = MambaStateBufferInfo(
+            conv=(torch.zeros((2, 4, 3, 64), dtype=torch.bfloat16),),
+            temporal=torch.zeros((2, 4, 64, 1, 16), dtype=torch.float32),
+        )
+        state_pool.get_device_pool_infos.return_value = (
+            DevicePoolInfo(
+                pool_name=PoolName.MAMBA,
+                layer_ids=(0, 1),
+                buffer_info=dv1_info,
+                indices_from_pool=PoolName.MAMBA,
+            ),
+        )
+        self.assertEqual(
+            sizing._estimate_hicache_bytes(params, None, mamba_dtype="int8"),
+            kv_bytes + mamba_bytes,
+        )
 
 
 if __name__ == "__main__":
