@@ -45,10 +45,21 @@ _TRITON_KERNELS = [
     ("acceptance_estimator", "refit_acceptance"),
     ("reconstruct_tree", "reconstruct_indices_from_tree_mask_triton"),
     ("reconstruct_tree", "reconstruct_indices_from_tree_mask_func"),
+    ("tidar_reject", "tidar_reject_sample"),
+    ("tidar_reject", "tidar_prepare_sf_step"),
+    ("tidar_reject", "tidar_prepare_tf_step"),
+    ("tidar_reject", "tidar_gather_canvas"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_op(f"speculative.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
+
+register_op(
+    "speculative.markov_bf16_sample_step",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="tidar_reject",
+)
 
 register_op("speculative.simulated_accept", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("speculative.dflash_simulated_accept", KernelBackend.JIT, spec.CUDA_ONLY)
