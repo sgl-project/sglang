@@ -13,6 +13,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import
     CausalDMDDenoisingStage,
     expand_causal_block_prompts,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    toggle_quality_fusions,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
     ImageVAEEncodingStage,
 )
@@ -169,6 +172,8 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        if isinstance(self.transformer, torch.nn.Module):
+            toggle_quality_fusions([self.transformer], batch.quality)
         return self._forward_one_shot_common(
             batch, server_args, use_cfg=self._use_cfg(batch)
         )

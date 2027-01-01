@@ -20,6 +20,7 @@ from sglang.kernels.ops.diffusion import (
     HUNYUAN_QKNORM,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
+    LONGLIVE2_FUSED_OPS,
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
     MINIMAX_H3_NORM_MODULATE,
@@ -83,6 +84,7 @@ _ADAPTER_SAFE_FUSIONS = {
     SANA_VIDEO2_SOFTMAX_ATTENTION: "runs on the projections' outputs",
     VIDU_S3_FUSED_OPS: "norm, modulation, SwiGLU+quantize, and QK-RoPE on projections' outputs; no linear weights",
     VIDU_S3_REFINER_SAGE_ATTENTION: "runs on the projections' outputs",
+    LONGLIVE2_FUSED_OPS: "norm, modulation, residual, and QK-RMSNorm+RoPE on projections' outputs; no linear weights",
 }
 
 
