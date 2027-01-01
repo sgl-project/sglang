@@ -1,14 +1,16 @@
 """Shared-read-done event utilities for graph and eager runners."""
 
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.runtime_context import get_memory
 from sglang.srt.utils import is_cuda
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
 
@@ -24,25 +26,36 @@ def make_external_event(device_module) -> Optional[torch.cuda.Event]:
 
 
 def maybe_publish_prefill_shared_read_done(
-    model_runner, forward_batch, device_module
+    model_runner,
+    shared_read_ends: SharedReadEnds,
+    device_module,
+    *,
+    canary_batch: Optional["ForwardBatch"] = None,
 ) -> None:
-    """Publish prefill read-done after compliant metadata initialization."""
-    if not envs.SGLANG_ENABLE_PREFILL_WAR_READ_DONE.get():
+    """Publish prefill read-done at the resolved pre-replay boundary.
+
+    With the KV canary on, ``canary_batch`` is the batch the eager
+    ``model.forward`` gets: the canary resolves it here, before the event.
+    Without one the barrier stays coarse."""
+    if shared_read_ends is not SharedReadEnds.PRE_REPLAY:
         return
-    if forward_batch.forward_mode != ForwardMode.EXTEND:
+    if not model_runner.spec_algorithm.supports_prefill_shared_read_done():
         return
-    # TODO(Jialin): Relax for EAGLE/MTP after validating the later
-    # draft-extend reader's WAR boundary.
-    if (
-        not model_runner.spec_algorithm.is_none()
-        and not model_runner.spec_algorithm.is_dflash_family()
+    # Host and storage offload copy a stashed chunk's KV ordered only behind the
+    # schedule stream, so they need the whole-forward barrier unless every such
+    # copy waits for the forward stream itself.
+    memory = get_memory()
+    if memory.enable_lmcache or (
+        (memory.enable_hierarchical_cache or memory.hicache_storage_backend is not None)
+        and not model_runner.kv_offload_fenced_on_forward_stream
     ):
-        # Other speculative algorithms may have a later draft-extend reader.
         return
-    # The record lands right after replay prep, so PRE_REPLAY only.
-    declared = model_runner.attn_backend.shared_read_ends(forward_batch.forward_mode)
-    if declared is not SharedReadEnds.PRE_REPLAY:
-        return
+    if (canary := model_runner.canary_manager) is not None:
+        if canary_batch is None:
+            return
+        canary.resolve(canary_batch)
+        if canary.reads_shared_tables_after_forward:
+            return
     logger.info_once(
         "Prefill shared-read-done fastpath active (%s)",
         type(model_runner.attn_backend).__name__,

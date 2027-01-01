@@ -6,12 +6,14 @@ Frame 1-N: Raw tensor data buffers (one per tensor)
 """
 
 import ctypes
-import json
 import logging
-from dataclasses import dataclass
+from typing import Annotated
 
+import msgspec
 import torch
 import zmq
+
+from sglang.srt.utils.media_wire import _check_buffer
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,8 @@ _DTYPE_TO_STR = {
     torch.int64: "int64",
     torch.uint8: "uint8",
     torch.bool: "bool",
+    torch.complex64: "complex64",
+    torch.complex128: "complex128",
 }
 _STR_TO_DTYPE = {v: k for k, v in _DTYPE_TO_STR.items()}
 
@@ -48,7 +52,7 @@ class TensorWrapper:
     """Expose a CPU-contiguous tensor's data buffer for zero-copy ZMQ send."""
 
     def __init__(self, tensor: torch.Tensor):
-        if tensor.is_cuda or tensor.is_npu:
+        if tensor.device.type != "cpu":
             tensor = tensor.cpu()
         if not tensor.is_contiguous():
             tensor = tensor.contiguous()
@@ -59,29 +63,22 @@ class TensorWrapper:
         self._view = memoryview(self._c_buf)
 
 
-@dataclass
-class TensorDescriptor:
+class TensorDescriptor(msgspec.Struct, forbid_unknown_fields=True):
     field_name: str
     shape: list[int]
     dtype: str
-    list_index: int = -1  # -1 means not part of a list
+    list_index: Annotated[int, msgspec.Meta(ge=-1)] = -1
 
-    def to_dict(self) -> dict:
-        return {
-            "field_name": self.field_name,
-            "shape": self.shape,
-            "dtype": self.dtype,
-            "list_index": self.list_index,
-        }
 
-    @classmethod
-    def from_dict(cls, d: dict) -> "TensorDescriptor":
-        return cls(
-            field_name=d["field_name"],
-            shape=d["shape"],
-            dtype=d["dtype"],
-            list_index=d.get("list_index", -1),
-        )
+class _TensorHeader(msgspec.Struct, forbid_unknown_fields=True):
+    tensor_descriptors: list[TensorDescriptor]
+    scalar_fields: dict[str, object] = {}
+
+
+_header_decoder = msgspec.json.Decoder(_TensorHeader)
+
+# bound sparse holes across the message to 512 KiB of pointers on 64-bit hosts
+_MAX_SPARSE_SLOTS = 1 << 16
 
 
 def pack_tensors(
@@ -127,12 +124,8 @@ def pack_tensors(
                 )
                 buffers.append(wrapper)
 
-    metadata = {
-        "tensor_descriptors": [d.to_dict() for d in descriptors],
-        "scalar_fields": scalar_fields or {},
-    }
-    metadata_bytes = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
-    return metadata_bytes, buffers
+    header = _TensorHeader(descriptors, scalar_fields or {})
+    return msgspec.json.encode(header), buffers
 
 
 def send_tensors(
@@ -153,40 +146,42 @@ def unpack_tensors(
     device: str | torch.device = "cpu",
 ) -> tuple[dict[str, torch.Tensor | list[torch.Tensor]], dict]:
     """Unpack multipart message frames into tensor fields and scalar fields."""
-    metadata_frame = parts[0]
-    metadata_bytes = (
-        bytes(metadata_frame.buffer)
-        if hasattr(metadata_frame, "buffer")
-        else bytes(metadata_frame)
-    )
-    metadata = json.loads(metadata_bytes)
-
-    descriptors = [
-        TensorDescriptor.from_dict(d) for d in metadata["tensor_descriptors"]
-    ]
-    scalar_fields = metadata.get("scalar_fields", {})
-
+    if not parts:
+        raise ValueError("Missing tensor header")
+    header = _header_decoder.decode(memoryview(parts[0]))
+    descriptors = header.tensor_descriptors
     if len(parts) - 1 != len(descriptors):
         raise ValueError(
             f"Expected {len(descriptors)} tensor frames, got {len(parts) - 1}"
         )
 
-    tensor_fields: dict[str, torch.Tensor | list[torch.Tensor]] = {}
-    list_sizes: dict[str, int] = {}
-    for desc in descriptors:
-        if desc.list_index >= 0:
-            current_max = list_sizes.get(desc.field_name, 0)
-            list_sizes[desc.field_name] = max(current_max, desc.list_index + 1)
-
-    for field_name, size in list_sizes.items():
-        tensor_fields[field_name] = [None] * size
-
-    for i, desc in enumerate(descriptors):
-        frame = parts[i + 1]
-        buf = frame.buffer if hasattr(frame, "buffer") else bytes(frame)
+    # Validate the whole batch before allocating lists or copying any tensor.
+    slots: dict[str, set[int]] = {}
+    frames = []
+    for desc, frame in zip(descriptors, parts[1:]):
+        indices = slots.setdefault(desc.field_name, set())
+        index = desc.list_index
+        if index in indices or (indices and (index == -1 or -1 in indices)):
+            raise ValueError(f"Conflicting tensor descriptors for {desc.field_name}")
+        indices.add(index)
         dtype = str_to_dtype(desc.dtype)
+        buf = memoryview(frame).cast("B")
+        _check_buffer(desc.shape, dtype.itemsize, buf)
+        frames.append((desc, buf, dtype))
+
+    sizes = {
+        name: max(indices) + 1 for name, indices in slots.items() if -1 not in indices
+    }
+    if sum(size - len(slots[name]) for name, size in sizes.items()) > _MAX_SPARSE_SLOTS:
+        raise ValueError("Too many sparse tensor slots")
+    tensor_fields = {name: [None] * size for name, size in sizes.items()}
+    for desc, buf, dtype in frames:
         # clone() to own the memory (decouple from ZMQ buffer lifetime)
-        tensor = torch.frombuffer(buf, dtype=dtype).reshape(desc.shape).clone()
+        tensor = (
+            torch.empty(desc.shape, dtype=dtype)
+            if 0 in desc.shape
+            else torch.frombuffer(buf, dtype=dtype).reshape(desc.shape).clone()
+        )
         if device != "cpu" and device != torch.device("cpu"):
             tensor = tensor.to(device)
 
@@ -195,4 +190,4 @@ def unpack_tensors(
         else:
             tensor_fields[desc.field_name] = tensor
 
-    return tensor_fields, scalar_fields
+    return tensor_fields, header.scalar_fields

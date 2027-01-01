@@ -3,8 +3,8 @@ from typing import List, Optional, Union
 from transformers.configuration_utils import PretrainedConfig
 from transformers.models.glm_ocr.configuration_glm_ocr import GlmOcrVisionConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
-from sglang.srt.runtime_context import get_parallel
 
 _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS = (
     "architectures",
@@ -105,7 +105,7 @@ class Glm5NextTextConfig(PretrainedConfig):
         attention_bias: bool = False,
         attention_dropout: float = 0.0,
         n_routed_experts: Optional[int] = 288,
-        num_experts_per_tok: int = 7,
+        num_experts_per_tok: int = 8,
         n_shared_experts: int = 1,
         n_group: int = 1,
         topk_group: int = 1,
@@ -252,18 +252,15 @@ class Glm5NextTextConfig(PretrainedConfig):
         return [i for i in range(self.num_hidden_layers) if self.is_kda_layer(i)]
 
     @property
-    def nextn_layer_ids(self):
-        num_nextn_layers = self.num_nextn_predict_layers or 0
-        return [self.num_hidden_layers + i for i in range(num_nextn_layers)]
-
-    @property
     def full_attention_layer_ids(self):
         return [i for i in range(self.num_hidden_layers) if not self.is_kda_layer(i)]
 
     @property
     def mamba2_cache_params(self) -> KimiLinearCacheParams:
+        from sglang.srt.runtime_context import linear_attn_tp_size
+
         shape = KimiLinearStateShape.create(
-            tp_world_size=get_parallel().attn_tp_size,
+            tp_world_size=linear_attn_tp_size(),
             num_heads=self.linear_attn_config["num_heads"],
             head_dim=self.linear_attn_config["head_dim"],
             conv_kernel_size=self.linear_attn_config["short_conv_kernel_size"],
@@ -339,3 +336,17 @@ class Glm5NextConfig(PretrainedConfig):
         for key in _GLM5_NEXT_TOP_LEVEL_CONFIG_KEYS:
             if hasattr(self.text_config, key):
                 setattr(self, key, getattr(self.text_config, key))
+
+
+def _configure_glm5_next_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "Glm5NextForConditionalGenerationNextN"
+    model_config.hf_text_config.architectures = list(
+        model_config.hf_config.architectures
+    )
+    model_config.hf_text_config.num_nextn_predict_layers = 1
+    model_config.hf_text_config.linear_attn_config = None
+
+
+register_draft_model_config(
+    "Glm5NextForConditionalGeneration", _configure_glm5_next_draft
+)

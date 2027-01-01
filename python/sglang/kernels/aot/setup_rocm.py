@@ -54,7 +54,6 @@ sources = [
     "csrc/moe/moe_align_kernel.cu",
     "csrc/moe/moe_topk_softmax_kernels.cu",
     "csrc/moe/moe_topk_sigmoid_kernels.cu",
-    "csrc/speculative/eagle_utils.cu",
     "csrc/kvcacheio/transfer.cu",
     "csrc/memory/weak_ref_tensor.cpp",
     "csrc/elementwise/pos_enc.cu",
@@ -105,6 +104,10 @@ hipcc_flags = [
     fp8_macro,
     f"-DSGL_TOPK_DYNAMIC_SMEM_BYTES={topk_dynamic_smem_bytes}",
 ]
+# gfx1250 is wave32. Without this, utils.h gives every host pass WARP_SIZE 64,
+# which only matches the device pass on the wave64 GFX9 targets.
+if amdgpu_target == "gfx1250":
+    hipcc_flags.append("-DSGL_ROCM_WARP_SIZE=32")
 
 ext_modules = [
     CUDAExtension(

@@ -2,12 +2,14 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import functools
 import os
 from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from sglang.kernels.ops.attention.fla.index import (
     prepare_chunk_indices,
@@ -18,12 +20,74 @@ from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
     is_nvidia_hopper,
 )
+from sglang.srt.utils import is_hip
 
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
 GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
 GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
 GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
+
+_CHUNK_H_BV_CANDIDATES = (64, 32, 16)
+
+
+@functools.lru_cache(maxsize=None)
+def _num_compute_units(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.lru_cache(maxsize=None)
+def _is_gfx950(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    arch = getattr(props, "gcnArchName", "") or getattr(props, "name", "")
+    return "gfx950" in arch
+
+
+def _select_chunk_h_config(
+    N: int, H: int, V: int, NT: int, is_varlen: bool, device_index: int
+) -> tuple[int, int, int]:
+    """Select the ROCm GDN `chunk_h` launch geometry as (BV, num_warps, num_stages).
+
+    Other targets keep the configured default (BV 32, 4 warps, 2 stages); MI300
+    also needs it to fit three stages in 64 KiB LDS. On gfx950 the grid is
+    (N * H, cdiv(V, BV)) and every program re-reads k and w for its V slice, so
+    BV is the widest tile that still fills three quarters of the CUs. Narrower
+    tiles only add redundant loads, wider ones leave CUs idle. A long recurrence
+    on a grid that does not already fill the device takes three stages, and the
+    BV=32 tile runs best on two warps.
+    """
+    BV, num_warps, num_stages = (
+        GDN_CHUNK_H_BV,
+        GDN_CHUNK_H_NUM_WARPS,
+        GDN_CHUNK_H_NUM_STAGES,
+    )
+    if _is_gfx950(device_index):
+        num_cus = _num_compute_units(device_index)
+        candidates = [bv for bv in _CHUNK_H_BV_CANDIDATES if bv <= V] or [16]
+        BV = next(
+            (bv for bv in candidates if triton.cdiv(V, bv) * N * H >= num_cus * 3 // 4),
+            candidates[-1],
+        )
+        chunks_per_seq = NT // max(N, 1) if is_varlen else NT
+        programs = triton.cdiv(V, BV) * N * H
+        num_warps = 2 if BV == 32 else 4
+        num_stages = 3 if chunks_per_seq >= 32 and programs <= num_cus else 2
+    # Explicit overrides win over the tuned choice.
+    if (bv_env := os.getenv("SGLANG_GDN_CHUNK_H_BV")) is not None:
+        BV = int(bv_env)
+    if (warps_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS")) is not None:
+        num_warps = int(warps_env)
+    if (stages_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES")) is not None:
+        num_stages = int(stages_env)
+    return BV, num_warps, num_stages
+
+
+def _chunk_count_bucket(num_chunks: int) -> int:
+    if guard_or_false(num_chunks <= 32):
+        return 0
+    if guard_or_false(num_chunks <= 128):
+        return 1
+    return 2
 
 
 @triton.autotune(
@@ -63,6 +127,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_init_state,
     cu_seqlens,
     chunk_offsets,
+    track_state,
+    track_chunk_idx,
+    stride_track_state,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -78,8 +145,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     IS_VARLEN: tl.constexpr,
     NT_BUCKET: tl.constexpr,
     USE_EXP2: tl.constexpr,
+    TRACK_STATE: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = (
@@ -104,12 +173,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_h4 = tl.zeros([BV, 64], dtype=tl.float32)
 
     # calculate offset
-    h += ((boh * H + i_h) * V * K).to(tl.int64)
-    v += ((bos * H + i_h) * V).to(tl.int64)
-    k += ((bos * Hg + i_h // (H // Hg)) * K).to(tl.int64)
-    w += ((bos * H + i_h) * K).to(tl.int64)
+    # Widen before the products: casting afterwards only widens a wrapped int32.
+    bos, boh = bos.to(tl.int64), boh.to(tl.int64)
+    h += (boh * H + i_h) * V * K
+    v += (bos * H + i_h) * V
+    k += (bos * Hg + i_h // (H // Hg)) * K
+    w += (bos * H + i_h) * K
     if SAVE_NEW_VALUE:
-        v_new += ((bos * H + i_h) * V).to(tl.int64)
+        v_new += (bos * H + i_h) * V
     stride_v = H * V
     stride_h = H * V * K
     stride_k = Hg * K
@@ -130,89 +201,106 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     if INPLACE_UPDATE:
         ht = ht + i_h * V * K
 
+    if TRACK_STATE:
+        i_track = tl.load(track_chunk_idx + i_n).to(tl.int32)
+        p_track_base = track_state + i_n.to(tl.int64) * stride_track_state + i_h * V * K
+    else:
+        i_track = -1
+        p_track_base = track_state
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64)
+    m_k1 = o_k1 < K
+    o_k2 = 64 + o_k1
+    m_k2 = o_k2 < K
+    o_k3 = 128 + o_k1
+    m_k3 = o_k3 < K
+    o_k4 = 192 + o_k1
+    m_k4 = o_k4 < K
+    m_h1 = m_v[:, None] & m_k1[None, :]
+    m_h2 = m_v[:, None] & m_k2[None, :]
+    m_h3 = m_v[:, None] & m_k3[None, :]
+    m_h4 = m_v[:, None] & m_k4[None, :]
+
     # load initial state
     if USE_INITIAL_STATE and valid_state:
-        p_h0_1 = tl.make_block_ptr(h0, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
-        b_h1 += tl.load(p_h0_1, boundary_check=(0, 1)).to(tl.float32)
+        p_h0_1 = h0 + o_v[:, None] * K + o_k1[None, :]
+        b_h1 += tl.load(p_h0_1, mask=m_h1, other=0.0).to(tl.float32)
         if K > 64:
-            p_h0_2 = tl.make_block_ptr(
-                h0, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
-            )
-            b_h2 += tl.load(p_h0_2, boundary_check=(0, 1)).to(tl.float32)
+            p_h0_2 = h0 + o_v[:, None] * K + o_k2[None, :]
+            b_h2 += tl.load(p_h0_2, mask=m_h2, other=0.0).to(tl.float32)
         if K > 128:
-            p_h0_3 = tl.make_block_ptr(
-                h0, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
-            )
-            b_h3 += tl.load(p_h0_3, boundary_check=(0, 1)).to(tl.float32)
+            p_h0_3 = h0 + o_v[:, None] * K + o_k3[None, :]
+            b_h3 += tl.load(p_h0_3, mask=m_h3, other=0.0).to(tl.float32)
         if K > 192:
-            p_h0_4 = tl.make_block_ptr(
-                h0, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
-            )
-            b_h4 += tl.load(p_h0_4, boundary_check=(0, 1)).to(tl.float32)
+            p_h0_4 = h0 + o_v[:, None] * K + o_k4[None, :]
+            b_h4 += tl.load(p_h0_4, mask=m_h4, other=0.0).to(tl.float32)
 
     # main recurrence
     for i_t in range(NT):
-        p_h1 = tl.make_block_ptr(
-            h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
-        )
-        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
+        o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
+        m_t = o_t < T
+        p_h1 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :]
+        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), mask=m_h1)
         if K > 64:
-            p_h2 = tl.make_block_ptr(
-                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
-            )
-            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), boundary_check=(0, 1))
+            p_h2 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :]
+            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), mask=m_h2)
         if K > 128:
-            p_h3 = tl.make_block_ptr(
-                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
-            )
-            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), boundary_check=(0, 1))
+            p_h3 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k3[None, :]
+            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), mask=m_h3)
         if K > 192:
-            p_h4 = tl.make_block_ptr(
-                h + i_t * stride_h, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
-            )
-            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
+            p_h4 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k4[None, :]
+            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
-        p_w = tl.make_block_ptr(
-            w, (T, K), (stride_w, 1), (i_t * BT, 0), (BT, 64), (1, 0)
-        )
-        b_w = tl.load(p_w, boundary_check=(0, 1))
+        # The constexpr guard must nest: MUSA triton evaluates both operands of
+        # `TRACK_STATE and ...` and dereferences the None track_state pointer.
+        # TODO(musa-triton): MUSA's Triton pin (srt_musa: triton==3.2.0) does not
+        # short-circuit constexpr operands; upstream Triton >= 3.4 does. Merge
+        # the two guards back into `if TRACK_STATE and i_t == i_track:` once the
+        # MUSA pin moves to >= 3.4.
+        if TRACK_STATE:
+            if i_t == i_track:
+                p_t1 = p_track_base + o_v[:, None] * K + o_k1[None, :]
+                tl.store(p_t1, b_h1, mask=m_h1)
+                if K > 64:
+                    p_t2 = p_track_base + o_v[:, None] * K + o_k2[None, :]
+                    tl.store(p_t2, b_h2, mask=m_h2)
+                if K > 128:
+                    p_t3 = p_track_base + o_v[:, None] * K + o_k3[None, :]
+                    tl.store(p_t3, b_h3, mask=m_h3)
+                if K > 192:
+                    p_t4 = p_track_base + o_v[:, None] * K + o_k4[None, :]
+                    tl.store(p_t4, b_h4, mask=m_h4)
+
+        p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
+        b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
         b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
         if K > 64:
-            p_w = tl.make_block_ptr(
-                w, (T, K), (stride_w, 1), (i_t * BT, 64), (BT, 64), (1, 0)
-            )
-            b_w = tl.load(p_w, boundary_check=(0, 1))
+            p_w = w + o_t[:, None] * stride_w + o_k2[None, :]
+            b_w = tl.load(p_w, mask=m_t[:, None] & m_k2[None, :], other=0.0)
             b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
         if K > 128:
-            p_w = tl.make_block_ptr(
-                w, (T, K), (stride_w, 1), (i_t * BT, 128), (BT, 64), (1, 0)
-            )
-            b_w = tl.load(p_w, boundary_check=(0, 1))
+            p_w = w + o_t[:, None] * stride_w + o_k3[None, :]
+            b_w = tl.load(p_w, mask=m_t[:, None] & m_k3[None, :], other=0.0)
             b_v += tl.dot(b_w, tl.trans(b_h3).to(b_w.dtype))
         if K > 192:
-            p_w = tl.make_block_ptr(
-                w, (T, K), (stride_w, 1), (i_t * BT, 192), (BT, 64), (1, 0)
-            )
-            b_w = tl.load(p_w, boundary_check=(0, 1))
+            p_w = w + o_t[:, None] * stride_w + o_k4[None, :]
+            b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
             b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
-        p_v = tl.make_block_ptr(
-            v, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
-        )
-        b_v = tl.load(p_v, boundary_check=(0, 1)) - b_v
+        m_tv = m_t[:, None] & m_v[None, :]
+        p_v = v + o_t[:, None] * stride_v + o_v[None, :]
+        b_v = tl.load(p_v, mask=m_tv, other=0.0) - b_v
 
         if SAVE_NEW_VALUE:
-            p_v = tl.make_block_ptr(
-                v_new, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
-            )
-            tl.store(p_v, b_v.to(p_v.dtype.element_ty), boundary_check=(0, 1))
+            p_v = v_new + o_t[:, None] * stride_v + o_v[None, :]
+            tl.store(p_v, b_v.to(p_v.dtype.element_ty), mask=m_tv)
 
         last_idx = min((i_t + 1) * BT, T) - 1
         if USE_G:
             b_g_last = tl.load(g + bos * H + last_idx * H + i_h)
-            p_g = tl.make_block_ptr(
-                g + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
-            )
-            b_g = tl.load(p_g, boundary_check=(0,))
+            p_g = g + bos * H + i_h + o_t * H
+            b_g = tl.load(p_g, mask=m_t, other=0.0)
             b_v = b_v * safe_exp(b_g_last - b_g)[:, None]
             b_g_last = exp(b_g_last)
             b_h1 = b_h1 * b_g_last
@@ -269,49 +357,35 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_h4 *= exp(b_gk_last4)[None, :]
         b_v = b_v.to(k.dtype.element_ty)
 
-        p_k = tl.make_block_ptr(
-            k, (K, T), (1, stride_k), (0, i_t * BT), (64, BT), (0, 1)
-        )
-        b_k = tl.load(p_k, boundary_check=(0, 1))
+        p_k = k + o_k1[:, None] + o_t[None, :] * stride_k
+        b_k = tl.load(p_k, mask=m_k1[:, None] & m_t[None, :], other=0.0)
         b_h1 += tl.trans(tl.dot(b_k, b_v))
         if K > 64:
-            p_k = tl.make_block_ptr(
-                k, (K, T), (1, stride_k), (64, i_t * BT), (64, BT), (0, 1)
-            )
-            b_k = tl.load(p_k, boundary_check=(0, 1))
+            p_k = k + o_k2[:, None] + o_t[None, :] * stride_k
+            b_k = tl.load(p_k, mask=m_k2[:, None] & m_t[None, :], other=0.0)
             b_h2 += tl.trans(tl.dot(b_k, b_v))
         if K > 128:
-            p_k = tl.make_block_ptr(
-                k, (K, T), (1, stride_k), (128, i_t * BT), (64, BT), (0, 1)
-            )
-            b_k = tl.load(p_k, boundary_check=(0, 1))
+            p_k = k + o_k3[:, None] + o_t[None, :] * stride_k
+            b_k = tl.load(p_k, mask=m_k3[:, None] & m_t[None, :], other=0.0)
             b_h3 += tl.trans(tl.dot(b_k, b_v))
         if K > 192:
-            p_k = tl.make_block_ptr(
-                k, (K, T), (1, stride_k), (192, i_t * BT), (64, BT), (0, 1)
-            )
-            b_k = tl.load(p_k, boundary_check=(0, 1))
+            p_k = k + o_k4[:, None] + o_t[None, :] * stride_k
+            b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
             b_h4 += tl.trans(tl.dot(b_k, b_v))
 
     # epilogue
     if INPLACE_UPDATE and valid_state:
-        p_ht = tl.make_block_ptr(ht, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
-        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+        p_ht = ht + o_v[:, None] * K + o_k1[None, :]
+        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_h1)
         if K > 64:
-            p_ht = tl.make_block_ptr(
-                ht, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
-            )
-            tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+            p_ht = ht + o_v[:, None] * K + o_k2[None, :]
+            tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_h2)
         if K > 128:
-            p_ht = tl.make_block_ptr(
-                ht, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
-            )
-            tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+            p_ht = ht + o_v[:, None] * K + o_k3[None, :]
+            tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), mask=m_h3)
         if K > 192:
-            p_ht = tl.make_block_ptr(
-                ht, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
-            )
-            tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+            p_ht = ht + o_v[:, None] * K + o_k4[None, :]
+            tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_h4)
 
 
 def chunk_gated_delta_rule_fwd_h(
@@ -326,10 +400,24 @@ def chunk_gated_delta_rule_fwd_h(
     cu_seqlens: Optional[torch.LongTensor] = None,
     chunk_indices: Optional[torch.LongTensor] = None,
     use_exp2: bool = False,
+    inplace_update: bool = True,
+    track_state: Optional[torch.Tensor] = None,
+    track_chunk_idx: Optional[torch.Tensor] = None,
+    chunk_offsets: Optional[torch.Tensor] = None,
+    inplace_v_new: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert not (use_exp2 and g is not None), (
         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
     )
+    assert (track_state is None) == (track_chunk_idx is None), (
+        "track_state and track_chunk_idx must be passed together"
+    )
+    if track_state is not None:
+        # The caller rounds once to the pool dtype; a narrower buffer would
+        # silently double-round the snapshot.
+        assert track_state.dtype == torch.float32, (
+            f"track_state must be fp32, got {track_state.dtype}"
+        )
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = CHUNK_SIZE
@@ -340,21 +428,37 @@ def chunk_gated_delta_rule_fwd_h(
     if cu_seqlens is None:
         N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
     else:
-        N, NT, chunk_offsets = (
-            len(cu_seqlens) - 1,
-            len(chunk_indices),
-            prepare_chunk_offsets(cu_seqlens, BT),
-        )
+        # A caller-built chunk_offsets (CUDA-graph capture) must not go through
+        # prepare_chunk_offsets: its tensor_cache would replay capture-time values.
+        N, NT = len(cu_seqlens) - 1, len(chunk_indices)
+        if chunk_offsets is None:
+            chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
     h = k.new_empty(B, NT, H, V, K)
 
-    v_new = torch.empty_like(u) if save_new_value else None
+    if save_new_value:
+        # Safe in-place reuse relies on disjoint CTA/chunk RAW access and single-config autotune.
+        if inplace_v_new and u.is_contiguous() and not u.requires_grad:
+            v_new = u
+        else:
+            v_new = torch.empty_like(u)
+    else:
+        v_new = None
+
+    if is_hip() and g is not None:
+        BV, num_warps, num_stages = _select_chunk_h_config(
+            N, H, V, NT, cu_seqlens is not None, k.device.index
+        )
+        kernel = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
+        launch_kwargs = dict(BV=BV, num_warps=num_warps, num_stages=num_stages)
+    else:
+        kernel, launch_kwargs = chunk_gated_delta_rule_fwd_kernel_h_blockdim64, {}
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+        return (N * H, triton.cdiv(V, meta["BV"]))
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    kernel[grid](
         k=k,
         v=u,
         w=w,
@@ -369,6 +473,9 @@ def chunk_gated_delta_rule_fwd_h(
         stride_init_state=(initial_state.stride(0) if initial_state is not None else 0),
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
+        track_state=track_state,
+        track_chunk_idx=track_chunk_idx,
+        stride_track_state=(track_state.stride(0) if track_state is not None else 0),
         T=T,
         H=H,
         Hg=Hg,
@@ -378,10 +485,12 @@ def chunk_gated_delta_rule_fwd_h(
         USE_G=g is not None,
         USE_GK=gk is not None,
         USE_INITIAL_STATE=initial_state is not None,
-        INPLACE_UPDATE=True,
+        INPLACE_UPDATE=inplace_update,
         SAVE_NEW_VALUE=v_new is not None,
         IS_VARLEN=cu_seqlens is not None,
-        NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
+        NT_BUCKET=_chunk_count_bucket(NT),
         USE_EXP2=use_exp2,
+        TRACK_STATE=track_state is not None,
+        **launch_kwargs,
     )
     return h, v_new

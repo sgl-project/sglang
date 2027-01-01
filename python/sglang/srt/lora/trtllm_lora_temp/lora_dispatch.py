@@ -1,15 +1,8 @@
-"""experimental_sgl_trtllm MoE LoRA dispatch (original single-stream).
+"""Single-stream MoE LoRA dispatch.
 
-This is the LoRA-enabled fused-experts path added by the trtllm-lora work — it
-was originally a function in ``layers/moe/moe_runner/flashinfer_trtllm.py`` and
-is now hosted here so that file holds only a re-export. The function name
-remains ``fused_experts_none_to_experimental_sgl_trtllm_fp8_lora`` for
-import-site stability.
-
-When ``SGLANG_LORA_TWO_STREAM=1`` is set, this is the function the
-``install_two_stream_overrides()`` monkey-patch swaps for the side-stream
-version in :mod:`sglang.srt.lora.trtllm_lora_temp.moe_overlap`. Otherwise it runs as
-the active path.
+With ``SGLANG_EXPERIMENTAL_LORA_OPTI=1``, ``install_two_stream_overrides``
+installs the side-stream implementations from :mod:`.moe_overlap` and keeps
+these functions as fallbacks.
 """
 
 from __future__ import annotations
@@ -19,12 +12,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
-from sglang.srt.distributed import get_tp_group
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
-from sglang.srt.utils.common import next_power_of_2
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -47,12 +40,12 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp8_lora(
 ) -> StandardCombineInput:
     from flashinfer.fused_moe import Fp8QuantizationType
 
-    from sglang.kernels.ops.moe.trtllm_lora_temp import (
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp import (
         trtllm_fp8_block_scale_moe_lora_finalize,
         trtllm_fp8_block_scale_routed_moe_lora,
     )
-    from sglang.kernels.ops.moe.trtllm_lora_temp.topk_pack import fused_pack_topk
-    from sglang.kernels.ops.moe.trtllm_lora_temp.virtual_experts import (
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp.topk_pack import fused_pack_topk
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp.virtual_experts import (
         merged_experts_fused_moe_lora_add,
     )
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
@@ -167,7 +160,7 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp8_lora(
     direct_down_output = None
     if use_virtual_lora_store:
         with use_symmetric_memory(
-            get_tp_group(), disabled=not is_allocation_symmetric()
+            get_parallel().tp_group, disabled=not is_allocation_symmetric()
         ):
             direct_down_output = torch.empty(
                 hidden_states.shape[0],
@@ -277,7 +270,9 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp8_lora(
             topk_ids,
         )
 
-    with use_symmetric_memory(get_tp_group(), disabled=not is_allocation_symmetric()):
+    with use_symmetric_memory(
+        get_parallel().tp_group, disabled=not is_allocation_symmetric()
+    ):
         output = torch.empty(
             hidden_states.shape[0],
             hidden_states.shape[1],
@@ -314,9 +309,9 @@ def fused_experts_none_to_experimental_sgl_trtllm_bf16_lora(
     down grouped GEMM -> finalize, then the virtual-experts down-LoRA is merged into
     the output. Single-stream version (no two-stream overlap yet — phase 2).
     """
-    from sglang.kernels.ops.moe.trtllm_lora_temp import trtllm_bf16_routed_moe_lora
-    from sglang.kernels.ops.moe.trtllm_lora_temp.topk_pack import fused_pack_topk
-    from sglang.kernels.ops.moe.trtllm_lora_temp.virtual_experts import (
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp import trtllm_bf16_routed_moe_lora
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp.topk_pack import fused_pack_topk
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp.virtual_experts import (
         merged_experts_fused_moe_lora_add,
     )
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -401,7 +396,9 @@ def fused_experts_none_to_experimental_sgl_trtllm_bf16_lora(
     elif routing_method_type == RoutingMethodType.DeepSeekV3:
         routing_method_type = RoutingMethodType.TopK
 
-    with use_symmetric_memory(get_tp_group(), disabled=not is_allocation_symmetric()):
+    with use_symmetric_memory(
+        get_parallel().tp_group, disabled=not is_allocation_symmetric()
+    ):
         direct_down_output = torch.empty(
             hidden_states.shape[0],
             hidden_states.shape[1],
@@ -470,11 +467,11 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp4_lora(
     then the virtual-experts down-LoRA is merged into the output. Single-stream
     version; ``moe_overlap.py`` provides the two-stream variant.
     """
-    from sglang.kernels.ops.moe.trtllm_lora_temp import (
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp import (
         trtllm_fp4_block_scale_routed_moe_lora,
     )
-    from sglang.kernels.ops.moe.trtllm_lora_temp.topk_pack import fused_pack_topk
-    from sglang.kernels.ops.moe.trtllm_lora_temp.virtual_experts import (
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp.topk_pack import fused_pack_topk
+    from sglang.kernels.ops.lora.moe.trtllm_lora_temp.virtual_experts import (
         merged_experts_fused_moe_lora_add,
     )
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -557,7 +554,9 @@ def fused_experts_none_to_experimental_sgl_trtllm_fp4_lora(
         topk_weights=topk_weights,
     )
 
-    with use_symmetric_memory(get_tp_group(), disabled=not is_allocation_symmetric()):
+    with use_symmetric_memory(
+        get_parallel().tp_group, disabled=not is_allocation_symmetric()
+    ):
         direct_down_output = torch.empty(
             hidden_states.shape[0],
             hidden_states.shape[1],

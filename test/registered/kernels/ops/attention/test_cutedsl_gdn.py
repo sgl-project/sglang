@@ -2,26 +2,23 @@
 
 import sys
 
-import numpy as np
 import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
 try:
-    import cuda.bindings.driver as cuda_driver
     import cutlass  # noqa: F401
-    from cutlass.cute.runtime import from_dlpack
 
-    from sglang.kernels.ops.attention import cutedsl_gdn
+    from sglang.kernels.ops.attention import cutedsl_gdn, cutedsl_kda
 
     CUTEDSL_AVAILABLE = True
 except ImportError:
     CUTEDSL_AVAILABLE = False
-    cutedsl_gdn = None
+    cutedsl_gdn = cutedsl_kda = None
 
 try:
-    from sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent import (
+    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
     )
 
@@ -29,10 +26,12 @@ try:
 except ImportError:
     TRITON_AVAILABLE = False
 
-register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
-def run_triton_kernel(A_log, dt_bias, q, k, v, a, b, initial_state, indices, scale):
+def run_triton_kernel(
+    A_log, dt_bias, q, k, v, a, b, initial_state, indices, scale, cu_seqlens=None
+):
     return fused_sigmoid_gating_delta_rule_update(
         A_log=A_log,
         a=a,
@@ -47,266 +46,591 @@ def run_triton_kernel(A_log, dt_bias, q, k, v, a, b, initial_state, indices, sca
         initial_state_indices=indices,
         scale=scale,
         use_qk_l2norm_in_kernel=True,
-        cu_seqlens=None,
+        cu_seqlens=cu_seqlens,
     )
 
 
-@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
-@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
-@pytest.mark.skip(
-    reason=(
-        "Temporary CI workaround: CuTe DSL GDN precision is currently unstable "
-        "against the Triton reference and needs follow-up investigation."
+_STATE_TOLERANCES = {
+    torch.float32: (1e-4, 1e-4),
+    torch.bfloat16: (2e-2, 2e-2),
+    torch.float16: (5e-3, 1e-2),
+}
+
+
+def _random_qkv_gates(tokens, H, K, HV, V, *, varlen, dtype=torch.bfloat16):
+    lead = (1, tokens) if varlen else (tokens, 1)
+    gate_shape = (tokens, HV) if varlen else (tokens, 1, HV)
+    return (
+        torch.randn(*lead, H, K, dtype=dtype, device="cuda"),
+        torch.randn(*lead, H, K, dtype=dtype, device="cuda"),
+        torch.randn(*lead, HV, V, dtype=dtype, device="cuda"),
+        torch.randn(*gate_shape, dtype=dtype, device="cuda"),
+        torch.randn(*gate_shape, dtype=dtype, device="cuda"),
     )
-)
-@pytest.mark.parametrize("B", [16, 128])
-def test_cutedsl_gdn_precision(B: int):
-    """Test precision of CuTe DSL GDN kernel against Triton reference."""
-    torch.manual_seed(2025)
-    T, H, K, V, HV = 1, 16, 128, 128, 32
+
+
+def _assert_decode_close(out, ref, state, ref_state, state_dtype):
+    atol, rtol = _STATE_TOLERANCES[state_dtype]
+    torch.testing.assert_close(
+        out.float(), ref.float(), atol=max(1e-3, atol), rtol=max(1e-2, rtol)
+    )
+    torch.testing.assert_close(state, ref_state, atol=atol, rtol=rtol)
+
+
+def _run_decode_pair(inputs, pool, ref_pool, indices, cu_seqlens, scale):
+    out = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        *inputs, pool, indices, cu_seqlens, scale=scale
+    )
+    ref = run_triton_kernel(*inputs, ref_pool, indices, scale, cu_seqlens)
+    return out, ref
+
+
+def _check_decode_steps(
+    B,
+    V,
+    varlen,
+    *,
+    steps,
+    pool_view="4d",
+    dt_bias_dtype=torch.bfloat16,
+    state_dtype=torch.float32,
+    check_pool_integrity=False,
+):
+    T, H, K, HV = 1, 16, 128, 32
     scale = K**-0.5
+    lead = (1, B) if varlen else (B, T)
+    gate_shape = (B, HV) if varlen else (B, T, HV)
 
     A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
-    dt_bias = torch.randn(HV, dtype=torch.bfloat16, device="cuda")
-    a = torch.randn(B, T, HV, dtype=torch.bfloat16, device="cuda")
-    b = torch.randn(B, T, HV, dtype=torch.bfloat16, device="cuda")
-    q = torch.randn(B, T, H, K, dtype=torch.bfloat16, device="cuda")
-    k = torch.randn(B, T, H, K, dtype=torch.bfloat16, device="cuda")
-    v = torch.randn(B, T, HV, V, dtype=torch.bfloat16, device="cuda")
-    indices = torch.arange(B, dtype=torch.int32, device="cuda")
-    state_cutedsl = torch.randn(B, HV, K, V, dtype=torch.float32, device="cuda")
-    state_triton = state_cutedsl.clone().reshape(-1).contiguous()
-
-    # Warmup compilation
-    _ = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-        A_log, dt_bias, q, k, v, a, b, state_cutedsl.clone(), indices, scale=scale
+    dt_bias = torch.randn(HV, dtype=dt_bias_dtype, device="cuda")
+    pool_size = 2 * B + 1
+    indices = torch.randperm(pool_size, device="cuda")[:B].to(torch.int32)
+    indices[B // 2] = -1
+    valid = indices >= 0
+    cu_seqlens = (
+        torch.arange(B + 1, dtype=torch.int32, device="cuda") if varlen else None
     )
-    torch.cuda.synchronize()
+    state_cutedsl = torch.randn(pool_size, HV, V, K, dtype=state_dtype, device="cuda")
+    state_triton = state_cutedsl.clone()
+    pool = state_cutedsl.view(-1) if pool_view == "1d" else state_cutedsl
+    if check_pool_integrity:
+        untouched_mask = torch.ones(pool_size, dtype=torch.bool, device="cuda")
+        untouched_mask[indices[valid].long()] = False
+        untouched_ref = state_cutedsl[untouched_mask].clone()
 
-    # Fresh state for actual test
-    state_cutedsl = torch.randn(B, HV, K, V, dtype=torch.float32, device="cuda")
-    state_triton = state_cutedsl.clone().reshape(-1).contiguous()
+    for _ in range(steps):
+        a = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
+        b = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
+        q = torch.randn(*lead, H, K, dtype=torch.bfloat16, device="cuda")
+        k = torch.randn(*lead, H, K, dtype=torch.bfloat16, device="cuda")
+        v = torch.randn(*lead, HV, V, dtype=torch.bfloat16, device="cuda")
 
-    out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
-        A_log, dt_bias, q, k, v, a, b, state_cutedsl, indices, scale=scale
-    )
-    out_triton = run_triton_kernel(
-        A_log, dt_bias, q, k, v, a, b, state_triton, indices, scale
-    )
-
-    # Check precision: diff > 0.1 must be < 1% of elements
-    abs_diff = (out_triton.float() - out_cutedsl.float()).abs()
-    max_diff = abs_diff.max().item()
-    mean_diff = abs_diff.mean().item()
-    fail_rate = (abs_diff > 0.1).float().mean().item() * 100
-    has_nan = torch.isnan(out_cutedsl).any() or torch.isinf(out_cutedsl).any()
-
-    kernel_type = "SmallBatch" if B < 32 else "LargeBatch"
-    print(
-        f"\n  B={B} ({kernel_type}): max_diff={max_diff:.2e}, mean_diff={mean_diff:.2e}, fail_rate={fail_rate:.2f}%"
-    )
-
-    assert not has_nan, "Output contains NaN/Inf"
-    assert fail_rate < 1.0, f"Fail rate {fail_rate:.2f}% >= 1%"
-
-
-@pytest.mark.skipif(
-    True,
-    reason="Skip the performance test because the speedup ratio is highly unstable in the CI environment. ",
-)
-@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
-@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
-@pytest.mark.parametrize("B", [1, 128])
-def test_cutedsl_gdn_performance(B: int):
-    """Benchmark CuTe DSL GDN kernel against Triton reference."""
-    torch.manual_seed(2025)
-    T, H, K, V, HV = 1, 16, 128, 128, 32
-    N = B
-    scale = K**-0.5
-    is_varlen = True
-    warmup, bench_iters, run_iters = 10, 100, 10
-
-    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
-    dt_bias = torch.randn(HV, dtype=torch.bfloat16, device="cuda")
-    indices = torch.arange(N, dtype=torch.int32, device="cuda")
-    state_cutedsl = torch.randn(N, HV, K, V, dtype=torch.float32, device="cuda")
-    state_triton = state_cutedsl.reshape(-1).contiguous()
-    cu_seqlens = torch.zeros(N + 1, dtype=torch.int32, device="cuda")
-    o_cutedsl = torch.zeros(1, N, HV, V, dtype=torch.bfloat16, device="cuda")
-
-    # Prepare tensors for multiple runs
-    q_list, k_list, v_list, a_list, b_list = [], [], [], [], []
-    q_tensor_list, k_tensor_list, v_tensor_list, a_tensor_list, b_tensor_list = (
-        [],
-        [],
-        [],
-        [],
-        [],
-    )
-    q_triton, k_triton, v_triton, a_triton, b_triton = [], [], [], [], []
-
-    for ri in range(run_iters):
-        torch.manual_seed(2025 + ri)
-        q_i = torch.randn(1, N, H, K, dtype=torch.bfloat16, device="cuda")
-        k_i = torch.randn(1, N, H, K, dtype=torch.bfloat16, device="cuda")
-        v_i = torch.randn(1, N, HV, V, dtype=torch.bfloat16, device="cuda")
-        a_i = torch.randn(N, HV, dtype=torch.bfloat16, device="cuda")
-        b_i = torch.randn(N, HV, dtype=torch.bfloat16, device="cuda")
-
-        q_list.append(q_i)
-        k_list.append(k_i)
-        v_list.append(v_i)
-        a_list.append(a_i)
-        b_list.append(b_i)
-        q_tensor_list.append(from_dlpack(q_i, assumed_align=16))
-        k_tensor_list.append(from_dlpack(k_i, assumed_align=16))
-        v_tensor_list.append(from_dlpack(v_i, assumed_align=16))
-        a_tensor_list.append(from_dlpack(a_i, assumed_align=16))
-        b_tensor_list.append(from_dlpack(b_i, assumed_align=16))
-        q_triton.append(q_i.transpose(0, 1).contiguous())
-        k_triton.append(k_i.transpose(0, 1).contiguous())
-        v_triton.append(v_i.transpose(0, 1).contiguous())
-        a_triton.append(a_i.unsqueeze(1).contiguous())
-        b_triton.append(b_i.unsqueeze(1).contiguous())
-
-    A_log_t = from_dlpack(A_log, assumed_align=16)
-    dt_bias_t = from_dlpack(dt_bias, assumed_align=16)
-    h0_t = from_dlpack(state_cutedsl, assumed_align=16)
-    idx_t = from_dlpack(indices, assumed_align=16)
-    o_t = from_dlpack(o_cutedsl, assumed_align=16)
-    cu_t = from_dlpack(cu_seqlens, assumed_align=16)
-
-    torch_stream = torch.cuda.Stream()
-    stream = cuda_driver.CUstream(torch_stream.cuda_stream)
-
-    # Compile kernels
-    compiled = cutedsl_gdn._get_compiled_kernel(N, H, HV, K, V, N, N < 32, is_varlen)
-    torch.cuda.synchronize()
-
-    for ri in range(run_iters):
-        _ = run_triton_kernel(
-            A_log,
-            dt_bias,
-            q_triton[ri],
-            k_triton[ri],
-            v_triton[ri],
-            a_triton[ri],
-            b_triton[ri],
+        out_cutedsl, out_triton = _run_decode_pair(
+            (A_log, dt_bias, q, k, v, a, b),
+            pool,
             state_triton,
             indices,
+            cu_seqlens,
             scale,
         )
-    torch.cuda.synchronize()
 
-    def run_cutedsl():
-        for ri in range(run_iters):
-            compiled(
-                cu_t,
-                q_tensor_list[ri],
-                k_tensor_list[ri],
-                v_tensor_list[ri],
-                a_tensor_list[ri],
-                b_tensor_list[ri],
-                A_log_t,
-                dt_bias_t,
-                h0_t,
-                idx_t,
-                o_t,
-                stream,
+        if check_pool_integrity:
+            assert torch.isfinite(out_cutedsl.reshape(B, HV, V)[valid]).all()
+            assert torch.isfinite(state_cutedsl).all()
+            # Untouched pool slots must remain bit-identical (guards against OOB writes).
+            torch.testing.assert_close(
+                state_cutedsl[untouched_mask], untouched_ref, atol=0, rtol=0
             )
-
-    def run_triton():
-        for ri in range(run_iters):
-            _ = run_triton_kernel(
-                A_log,
-                dt_bias,
-                q_triton[ri],
-                k_triton[ri],
-                v_triton[ri],
-                a_triton[ri],
-                b_triton[ri],
-                state_triton,
-                indices,
-                scale,
-            )
-
-    # Warmup
-    with torch.cuda.stream(torch_stream):
-        run_cutedsl()
-    torch.cuda.synchronize()
-    run_triton()
-    torch.cuda.synchronize()
-
-    # Capture CUDA graphs
-    graph_triton = torch.cuda.CUDAGraph()
-    graph_cutedsl = torch.cuda.CUDAGraph()
-    try:
-        with torch.cuda.graph(graph_triton):
-            run_triton()
-        with torch.cuda.graph(graph_cutedsl, stream=torch_stream):
-            run_cutedsl()
-        torch.cuda.synchronize()
-    except Exception:
-        graph_triton = graph_cutedsl = None
-
-    # Warmup with graphs
-    for _ in range(warmup):
-        if graph_cutedsl:
-            graph_cutedsl.replay()
-        else:
-            with torch.cuda.stream(torch_stream):
-                run_cutedsl()
-        torch.cuda.synchronize()
-
-        if graph_triton:
-            graph_triton.replay()
-        else:
-            run_triton()
-        torch.cuda.synchronize()
-
-    # Benchmark
-    triton_times, cutedsl_times = [], []
-    for _ in range(bench_iters):
-        start, end = (
-            torch.cuda.Event(enable_timing=True),
-            torch.cuda.Event(enable_timing=True),
+        _assert_decode_close(
+            out_cutedsl.reshape(B, HV, V)[valid],
+            out_triton.reshape(B, HV, V)[valid],
+            state_cutedsl.float(),
+            state_triton.float(),
+            state_dtype,
         )
-        start.record()
-        if graph_triton:
-            graph_triton.replay()
-        else:
-            run_triton()
-        end.record()
-        torch.cuda.synchronize()
-        triton_times.append(start.elapsed_time(end))
 
-        start, end = (
-            torch.cuda.Event(enable_timing=True),
-            torch.cuda.Event(enable_timing=True),
-        )
-        with torch.cuda.stream(torch_stream):
-            start.record()
-            if graph_cutedsl:
-                graph_cutedsl.replay()
-            else:
-                run_cutedsl()
-            end.record()
-        torch.cuda.synchronize()
-        cutedsl_times.append(start.elapsed_time(end))
 
-    triton_mean = np.mean(triton_times) / run_iters * 1000
-    triton_std = np.std(triton_times) / run_iters * 1000
-    cutedsl_mean = np.mean(cutedsl_times) / run_iters * 1000
-    cutedsl_std = np.std(cutedsl_times) / run_iters * 1000
-    speedup = triton_mean / cutedsl_mean
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize("pool_view", ["4d", "1d"])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize(("B", "V"), [(8, 64), (16, 128), (128, 128)])
+def test_cutedsl_gdn_precision(B: int, V: int, varlen: bool, pool_view: str):
+    """CuTe DSL decode must read and update the Triton [pool, HV, V, K] state pool."""
+    torch.manual_seed(2025)
+    _check_decode_steps(B, V, varlen, steps=3, pool_view=pool_view)
 
-    kernel_type = "SmallBatch" if B < 32 else "LargeBatch"
-    print(
-        f"\n  B={B} ({kernel_type}): Triton={triton_mean:.2f}±{triton_std:.2f}μs, CuTeDSL={cutedsl_mean:.2f}±{cutedsl_std:.2f}μs, speedup={speedup:.2f}x"
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize("dt_bias_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("B", [16, 64])
+def test_cutedsl_gdn_dt_bias_dtypes(B: int, varlen: bool, dt_bias_dtype: torch.dtype):
+    """Support both BF16 and FP32 dt_bias without silent bit reinterpretation."""
+    torch.manual_seed(2026)
+    _check_decode_steps(
+        B, 128, varlen, steps=2, dt_bias_dtype=dt_bias_dtype, check_pool_integrity=True
     )
 
-    min_speedup = 1.0 if B < 32 else 1.15
-    assert speedup >= min_speedup, f"Speedup {speedup:.2f}x < {min_speedup}x for B={B}"
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dt_bias_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("B", [16, 64])
+def test_cutedsl_gdn_state_and_dt_bias_dtypes(
+    B: int, varlen: bool, dt_bias_dtype: torch.dtype, state_dtype: torch.dtype
+):
+    """Support BF16/FP16 state pools and FP32/BF16 dt_bias without silent corruption."""
+    torch.manual_seed(2026)
+    _check_decode_steps(
+        B,
+        128,
+        varlen,
+        steps=2,
+        dt_bias_dtype=dt_bias_dtype,
+        state_dtype=state_dtype,
+        check_pool_integrity=True,
+    )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize(
+    ("B", "state_dtype"), [(8, torch.float32), (64, torch.float32), (8, torch.bfloat16)]
+)
+def test_cutedsl_gdn_strided_pool_and_split_ab(B: int, state_dtype: torch.dtype):
+    """Envelope-strided state pools and non-contiguous split a/b must match Triton."""
+    torch.manual_seed(2027)
+    H, K, V, HV = 16, 128, 128, 32
+    scale = K**-0.5
+    pool_size = B + 12
+    extra_pad = 128  # extra elements per slot so stride(0) > HV * V * K
+
+    raw_backing = torch.randn(
+        pool_size, HV * V * K + extra_pad, dtype=state_dtype, device="cuda"
+    )
+    pad_ref = raw_backing[:, HV * V * K :].clone()
+    state_cutedsl = raw_backing[:, : HV * V * K].view(pool_size, HV, V, K)
+    assert state_cutedsl.stride(0) == HV * V * K + extra_pad
+    state_triton = state_cutedsl.clone()
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    indices = torch.randperm(pool_size, device="cuda")[:B].to(torch.int32)
+    cu_seqlens = torch.arange(B + 1, dtype=torch.int32, device="cuda")
+
+    mixed_ba = torch.randn(B, 2 * HV, dtype=torch.bfloat16, device="cuda")
+    b, a = mixed_ba.split([HV, HV], dim=-1)
+    assert not a.is_contiguous() and not b.is_contiguous()
+    q = torch.randn(1, B, H, K, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(1, B, H, K, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(1, B, HV, V, dtype=torch.bfloat16, device="cuda")
+
+    out_cutedsl, out_triton = _run_decode_pair(
+        (A_log, dt_bias, q, k, v, a, b),
+        state_cutedsl,
+        state_triton,
+        indices,
+        cu_seqlens,
+        scale,
+    )
+
+    torch.testing.assert_close(raw_backing[:, HV * V * K :], pad_ref, atol=0, rtol=0)
+    _assert_decode_close(
+        out_cutedsl, out_triton, state_cutedsl, state_triton, state_dtype
+    )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_cutedsl_gdn_fp16_inputs_and_cuda_graph(state_dtype: torch.dtype):
+    """FP16 inputs/outputs and CUDA Graph capture/replay must match Triton (H=16, HV=48)."""
+    torch.manual_seed(2028)
+    B, H, K, V, HV = 16, 16, 128, 128, 48
+    scale = K**-0.5
+    pool_size = 2 * B + 2
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    indices = torch.randperm(pool_size, device="cuda")[:B].to(torch.int32)
+    cu_seqlens = torch.arange(B + 1, dtype=torch.int32, device="cuda")
+
+    inputs = (
+        A_log,
+        dt_bias,
+        *_random_qkv_gates(B, H, K, HV, V, varlen=True, dtype=torch.float16),
+    )
+
+    state_init = (
+        torch.randn(pool_size, HV, V, K, dtype=state_dtype, device="cuda") * 0.2
+    )
+    state_cutedsl = state_init.clone()
+    state_triton = state_init.clone()
+
+    # Warmup compile before CUDA Graph capture.
+    out_warmup = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        *inputs, state_cutedsl, indices, cu_seqlens, scale=scale
+    )
+    assert out_warmup.dtype == torch.float16
+    state_cutedsl.copy_(state_init)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out_graph = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+            *inputs, state_cutedsl, indices, cu_seqlens, scale=scale
+        )
+    g.replay()
+    torch.cuda.synchronize()
+
+    out_triton = run_triton_kernel(*inputs, state_triton, indices, scale, cu_seqlens)
+    _assert_decode_close(
+        out_graph, out_triton, state_cutedsl, state_triton, state_dtype
+    )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("B", [8, 64])
+def test_cutedsl_gdn_indices_dtype(B: int, varlen: bool, indices_dtype: torch.dtype):
+    """Both int32 and int64 initial_state_indices must update exact target slots."""
+    torch.manual_seed(2029)
+    H, K, V, HV = 16, 128, 128, 32
+    scale = K**-0.5
+    pool_size = 2 * B + 2
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    indices = torch.randperm(pool_size, device="cuda")[:B].to(indices_dtype)
+    indices[B // 2] = -1
+    valid = indices >= 0
+    cu_seqlens = (
+        torch.arange(B + 1, dtype=torch.int32, device="cuda") if varlen else None
+    )
+    inputs = (A_log, dt_bias, *_random_qkv_gates(B, H, K, HV, V, varlen=varlen))
+
+    state_cutedsl = torch.randn(pool_size, HV, V, K, dtype=torch.float32, device="cuda")
+    state_triton = state_cutedsl.clone()
+    untouched = torch.ones(pool_size, dtype=torch.bool, device="cuda")
+    untouched[indices[valid].long()] = False
+    untouched_ref = state_cutedsl[untouched].clone()
+
+    out_cutedsl, out_triton = _run_decode_pair(
+        inputs, state_cutedsl, state_triton, indices, cu_seqlens, scale
+    )
+
+    torch.testing.assert_close(state_cutedsl[untouched], untouched_ref, atol=0, rtol=0)
+    _assert_decode_close(
+        out_cutedsl.reshape(B, HV, V)[valid],
+        out_triton.reshape(B, HV, V)[valid],
+        state_cutedsl,
+        state_triton,
+        torch.float32,
+    )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("B", [8, 64])
+def test_cutedsl_gdn_output_store_precision(B: int, varlen: bool, dtype: torch.dtype):
+    """The output store must avoid an intermediate BF16 rounding step."""
+    H, HV, K, V = 1, 1, 128, 128
+    lead = (1, B) if varlen else (B, 1)
+    gate_shape = (B, HV) if varlen else (B, 1, HV)
+    inputs = dict(dtype=dtype, device="cuda")
+    value = 1.005859375  # Exact FP16; BF16 rounds to 1.0078125.
+    # With k=0 and g=0.5, constant state and normalized q=1 yield value.
+    state = torch.full((B, HV, V, K), 2 * value, device="cuda")
+    out = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log=torch.zeros(HV, dtype=torch.float32, device="cuda"),
+        dt_bias=torch.zeros(HV, **inputs),
+        q=torch.ones(*lead, H, K, **inputs),
+        k=torch.zeros(*lead, H, K, **inputs),
+        v=torch.zeros(*lead, HV, V, **inputs),
+        a=torch.zeros(*gate_shape, **inputs),
+        b=torch.zeros(*gate_shape, **inputs),
+        initial_state_source=state,
+        initial_state_indices=torch.arange(B, dtype=torch.int32, device="cuda"),
+        cu_seqlens=(
+            torch.arange(B + 1, dtype=torch.int32, device="cuda") if varlen else None
+        ),
+    )
+    assert out.dtype == dtype
+    assert out.shape == (*lead, HV, V)
+    # Allow FP32 math error, but not the 0.001953125 BF16 rounding error.
+    torch.testing.assert_close(out, torch.full_like(out, value), atol=1e-5, rtol=0)
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.parametrize(("B", "T"), [(0, 1), (1, 0)])
+def test_cutedsl_gdn_empty_batch_preserves_layout(B: int, T: int):
+    H, HV, K, V = 2, 4, 128, 64
+    q = torch.empty(B, T, H, K, dtype=torch.bfloat16)
+    v = torch.empty(B, T, HV, V, dtype=q.dtype)
+    out = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log=torch.empty(HV),
+        dt_bias=torch.empty(HV),
+        q=q,
+        k=torch.empty_like(q),
+        v=v,
+        a=torch.empty(B, T, HV, dtype=q.dtype),
+        b=torch.empty(B, T, HV, dtype=q.dtype),
+        initial_state_source=torch.empty(1, HV, V, K, dtype=torch.float32),
+        initial_state_indices=torch.empty(0, dtype=torch.int32),
+    )
+    assert out.shape == v.shape
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+def test_cutedsl_gdn_unaligned_contiguous_qk_views():
+    """Contiguous Q/K views with a 2-byte offset must match aligned copies."""
+    torch.manual_seed(2029)
+    B, H, K, V, HV = 4, 16, 128, 128, 32
+    fp16 = dict(dtype=torch.float16, device="cuda")
+
+    q_buf = torch.randn(B * H * K + 1, **fp16)
+    k_buf = torch.randn(B * H * K + 1, **fp16)
+    q_unaligned = q_buf[1:].view(B, 1, H, K)
+    k_unaligned = k_buf[1:].view(B, 1, H, K)
+    assert q_unaligned.is_contiguous() and q_unaligned.data_ptr() % 16 != 0
+    assert k_unaligned.is_contiguous() and k_unaligned.data_ptr() % 16 != 0
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    v = torch.randn(B, 1, HV, V, **fp16)
+    a = torch.randn(B, 1, HV, **fp16)
+    b = torch.randn(B, 1, HV, **fp16)
+    indices = torch.arange(B, dtype=torch.int32, device="cuda")
+    state_aligned = torch.randn(B, HV, V, K, **fp16)
+    state_unaligned = state_aligned.clone()
+
+    out_aligned = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log,
+        dt_bias,
+        q_unaligned.clone(),
+        k_unaligned.clone(),
+        v,
+        a,
+        b,
+        state_aligned,
+        indices,
+    )
+    out_unaligned = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        A_log, dt_bias, q_unaligned, k_unaligned, v, a, b, state_unaligned, indices
+    )
+    torch.testing.assert_close(out_unaligned, out_aligned, atol=0, rtol=0)
+    torch.testing.assert_close(state_unaligned, state_aligned, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.parametrize(
+    ("state_dtype", "pool_heads", "error"),
+    [
+        (torch.float64, 32, "initial_state_source dtypes"),
+        (torch.float32, 16, "initial_state_source shape"),
+    ],
+)
+def test_cutedsl_gdn_rejects_invalid_state_pool(state_dtype, pool_heads, error):
+    B, H, K, V, HV = 2, 16, 128, 128, 32
+    bf16 = dict(dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match=error):
+        cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+            A_log=torch.zeros(HV, dtype=torch.float32, device="cuda"),
+            dt_bias=torch.zeros(HV, **bf16),
+            q=torch.zeros(B, 1, H, K, **bf16),
+            k=torch.zeros(B, 1, H, K, **bf16),
+            v=torch.zeros(B, 1, HV, V, **bf16),
+            a=torch.zeros(B, 1, HV, **bf16),
+            b=torch.zeros(B, 1, HV, **bf16),
+            initial_state_source=torch.zeros(
+                B, pool_heads, V, K, dtype=state_dtype, device="cuda"
+            ),
+            initial_state_indices=torch.arange(B, dtype=torch.int32, device="cuda"),
+        )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.parametrize("kernel", ["gdn", "kda"])
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"scale": 1.0},
+        {"use_qk_l2norm_in_kernel": False},
+        {"softplus_beta": 2.0},
+        {"softplus_threshold": 10.0},
+    ],
+)
+def test_cutedsl_decode_rejects_uncompiled_constants(kernel: str, override: dict):
+    """The decode kernels are compiled with fixed numerics; another value must raise
+    instead of being silently ignored."""
+    B, H, K, V, HV = 2, 16, 128, 128, 32
+    gate_dim = (HV, K) if kernel == "kda" else (HV,)
+    update = (
+        cutedsl_kda.cutedsl_fused_sigmoid_gating_kda_update
+        if kernel == "kda"
+        else cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update
+    )
+    bf16 = dict(dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="only supports"):
+        update(
+            A_log=torch.zeros(HV, dtype=torch.float32, device="cuda"),
+            dt_bias=torch.zeros(*gate_dim, **bf16),
+            q=torch.zeros(B, 1, H, K, **bf16),
+            k=torch.zeros(B, 1, H, K, **bf16),
+            v=torch.zeros(B, 1, HV, V, **bf16),
+            a=torch.zeros(B, 1, *gate_dim, **bf16),
+            b=torch.zeros(B, 1, HV, **bf16),
+            initial_state_source=torch.zeros(B, HV, V, K, device="cuda"),
+            initial_state_indices=torch.arange(B, dtype=torch.int32, device="cuda"),
+            **override,
+        )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.parametrize(
+    ("N", "HV", "V", "is_16bit_state", "sm_major", "expected"),
+    [
+        (1, 32, 128, False, 9, 4),
+        (1, 48, 128, False, 9, 8),
+        (4, 32, 128, False, 9, 16),
+        (8, 32, 128, False, 9, 16),
+        (8, 32, 128, False, 10, 32),
+        (1, 32, 128, True, None, 8),
+        (4, 32, 128, True, None, 16),
+        (8, 32, 128, True, None, 32),
+        (16, 32, 128, True, None, 64),
+        (8, 48, 128, True, None, 64),
+        (1, 32, 16, False, 10, 4),
+        (1, 32, 16, True, None, 8),
+    ],
+)
+def test_cutedsl_gdn_select_tile_v(N, HV, V, is_16bit_state, sm_major, expected):
+    assert (
+        cutedsl_gdn._select_tile_v(
+            N, HV, V, is_16bit_state=is_16bit_state, sm_major=sm_major
+        )
+        == expected
+    )
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_cutedsl_gdn_single_batch_parity(state_dtype: torch.dtype):
+    """Exercise B=1, HV=32 decode tiles (tile_v=4 FP32, tile_v=8 16-bit) against Triton."""
+    torch.manual_seed(2028)
+    B, H, HV, K, V = 1, 16, 32, 128, 128
+    scale = K**-0.5
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    inputs = (A_log, dt_bias, *_random_qkv_gates(B, H, K, HV, V, varlen=False))
+
+    state_cutedsl = torch.randn(4, HV, V, K, dtype=state_dtype, device="cuda")
+    state_triton = state_cutedsl.clone()
+    untouched_ref = state_cutedsl[1:].clone()
+    indices = torch.tensor([0], dtype=torch.int32, device="cuda")
+
+    out_cutedsl = cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+        *inputs, state_cutedsl, indices, scale=scale
+    )
+    out_triton = run_triton_kernel(*inputs, state_triton, indices, scale)
+
+    _assert_decode_close(
+        out_cutedsl, out_triton, state_cutedsl[0], state_triton[0], state_dtype
+    )
+    torch.testing.assert_close(state_cutedsl[1:], untouched_ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
+def test_cutedsl_gdn_two_step_decode_matches_triton_verify():
+    """Two single-step FP32 CuTe DSL decodes match one 2-step Triton target_verify."""
+    torch.manual_seed(2029)
+    B, T, H, HV, K, V = 2, 2, 16, 32, 128, 128
+    scale = K**-0.5
+
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(HV, dtype=torch.float32, device="cuda")
+    q, k, v, a, b = _random_qkv_gates(B * T, H, K, HV, V, varlen=True)
+
+    num_slots = B + 2
+    init_state = torch.randn(num_slots, HV, V, K, dtype=torch.float32, device="cuda")
+    indices = torch.arange(B, dtype=torch.int32, device="cuda")
+
+    # Two single-step CuTe DSL decodes (token t of request i sits at row i * T + t).
+    state_decode = init_state.clone()
+    decode_cu_seqlens = torch.arange(B + 1, dtype=torch.int32, device="cuda")
+    decode_outs = []
+    for t in range(T):
+        rows = [i * T + t for i in range(B)]
+        decode_outs.append(
+            cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
+                A_log=A_log,
+                dt_bias=dt_bias,
+                q=q[:, rows].contiguous(),
+                k=k[:, rows].contiguous(),
+                v=v[:, rows].contiguous(),
+                a=a[rows].contiguous(),
+                b=b[rows].contiguous(),
+                initial_state_source=state_decode,
+                initial_state_indices=indices,
+                cu_seqlens=decode_cu_seqlens,
+                scale=scale,
+                use_qk_l2norm_in_kernel=True,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+            )
+        )
+
+    # One two-step Triton target_verify over the same initial state.
+    state_verify_pool = init_state.clone()
+    intermediate_states = torch.zeros(
+        num_slots, T, HV, V, K, dtype=torch.float32, device="cuda"
+    )
+    verify_cu_seqlens = torch.arange(0, B * T + 1, T, dtype=torch.int32, device="cuda")
+    verify_out = fused_sigmoid_gating_delta_rule_update(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=state_verify_pool,
+        initial_state_indices=indices,
+        cu_seqlens=verify_cu_seqlens,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        is_kda=False,
+        disable_state_update=True,
+        intermediate_states_buffer=intermediate_states,
+        intermediate_state_indices=indices,
+        cache_steps=T,
+        retrieve_parent_token=None,
+    )
+
+    step2_rows = [i * T + 1 for i in range(B)]
+    torch.testing.assert_close(
+        decode_outs[1].float(),
+        verify_out[:, step2_rows].float(),
+        atol=1e-3,
+        rtol=1e-2,
+    )
+    torch.testing.assert_close(
+        state_decode[indices],
+        intermediate_states[indices, 1],
+        atol=1e-4,
+        rtol=1e-4,
+    )
 
 
 if __name__ == "__main__":

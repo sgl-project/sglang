@@ -3,10 +3,12 @@
 Compares the hpc_ops fused func (hpc.fuse_moe_blockwise) against the triton
 fused_experts reference and an fp32 exact reference on realistic blockwise
 FP8 quantized weights. Skipped when HPC-Ops (https://github.com/Tencent/hpc-ops)
-is not installed or the GPU is not SM90 (the kernels ship sm90a only).
+is not installed or the GPU is not SM90. SM120 W8A8/W4A8 is covered by
+test_hpc_ops_sm120_layout.py (layout) and test/manual/quant/test_hpc_ops_sm120_moe.py.
 """
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -24,7 +26,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-large")
 
 # Qwen3-30B-A3B-FP8 MoE shapes.
 E, TOPK, H, I = 128, 8, 2048, 768
@@ -91,6 +93,10 @@ class TestHpcOpsMoeBlockwise(CustomTestCase):
             activation="silu",
             is_gated=True,
             inplace=False,
+            # The fused func reads the layer's MoE placement off the config.
+            layer=SimpleNamespace(
+                moe_tp_size=1, moe_tp_rank=0, moe_ep_size=1, moe_ep_rank=0
+            ),
         )
 
     def _run_hpc_ops(self, x, w13, w2, w13_scale, w2_scale, topk_weights, topk_ids):
@@ -104,7 +110,6 @@ class TestHpcOpsMoeBlockwise(CustomTestCase):
             w2_weight=w2,
             block_quant=True,
             global_num_experts=E,
-            moe_ep_rank=0,
             w13_weight_scale_inv=pad_hpc_ops_block_scale(w13_scale),
             w2_weight_scale_inv=pad_hpc_ops_block_scale(w2_scale),
             block_shape=[128, 128],
@@ -175,7 +180,6 @@ class TestHpcOpsMoeBlockwise(CustomTestCase):
                     w2_weight=w2,
                     block_quant=False,
                     global_num_experts=E,
-                    moe_ep_rank=0,
                     gate_up_alphas=w13_scale * a1_scale,
                     down_alphas=w2_scale * a2_scale,
                     w13_input_scale=a1_scale,

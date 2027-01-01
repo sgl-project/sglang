@@ -4,12 +4,15 @@ from types import SimpleNamespace
 import torch
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime.entrypoints.utils import (
+from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
     normalize_output_seeds,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import (
+    InputValidationStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
 )
@@ -131,6 +134,64 @@ class TestMultiOutputGrouping(unittest.TestCase):
             ["rid:0", "rid:1"],
         )
 
+    def test_sequential_stage_matches_entrypoint_output_expansion(self):
+        def make_req():
+            req = Req(
+                sampling_params=SamplingParams(
+                    request_id="rid",
+                    prompt="p",
+                    output_path="/tmp",
+                    output_file_name="image.png",
+                    num_outputs_per_prompt=2,
+                    seed=[100, 101],
+                    generator_device="cpu",
+                )
+            )
+            return req
+
+        entrypoint_outputs = expand_request_outputs(make_req())
+        sequential_parent = make_req()
+        sequential_outputs = list(
+            InputValidationStage().iter_sequential_requests(
+                sequential_parent,
+                SimpleNamespace(
+                    pipeline_config=SimpleNamespace(
+                        supports_sequential_multi_output_inference=lambda: True
+                    )
+                ),
+            )
+        )
+
+        def expansion_signature(req):
+            return (
+                req.request_id,
+                req.seed,
+                req.num_outputs_per_prompt,
+                req.output_file_name,
+                req.extra["parent_request_id"],
+                req.extra["output_index"],
+                req.metrics.request_id,
+            )
+
+        self.assertEqual(
+            [expansion_signature(req) for req in sequential_outputs],
+            [expansion_signature(req) for req in entrypoint_outputs],
+        )
+        self.assertTrue(
+            all(
+                req.trace_ctx is sequential_parent.trace_ctx
+                for req in sequential_outputs
+            )
+        )
+        self.assertEqual(
+            [req.generator[0].initial_seed() for req in sequential_outputs],
+            [100, 101],
+        )
+        self.assertEqual([req.seeds for req in sequential_outputs], [[100], [101]])
+        self.assertIsNot(
+            sequential_outputs[0].generator[0], sequential_outputs[1].generator[0]
+        )
+
     def test_split_batched_latents_uses_original_batched_tensor(self):
         stage = LatentPreparationStage.__new__(LatentPreparationStage)
         src = Req(sampling_params=SamplingParams(prompt="p"))
@@ -177,6 +238,21 @@ class TestMultiOutputGrouping(unittest.TestCase):
         )
         self.assertIsNot(reqs[0].extra["mu"], reqs[1].extra["mu"])
 
+    def test_freeze_for_dedup_separates_large_tensors_with_different_content(self):
+        """Two same-shape tensors above the inline-content limit must not share a
+        fingerprint, or the second request receives the first one's stage output."""
+        first = torch.zeros(300)
+        second = torch.ones(300)
+
+        self.assertNotEqual(
+            PipelineStage.freeze_for_dedup(first),
+            PipelineStage.freeze_for_dedup(second),
+        )
+        self.assertEqual(
+            PipelineStage.freeze_for_dedup(first),
+            PipelineStage.freeze_for_dedup(first),
+        )
+
     def test_declarative_stage_dedup_runs_distinct_fingerprints_separately(self):
         stage = CountingDedupStage()
         reqs = [
@@ -206,6 +282,28 @@ class TestMultiOutputGrouping(unittest.TestCase):
         self.assertTrue(torch.equal(reqs[1].latents, torch.tensor([[[1.0]]])))
         self.assertTrue(torch.equal(reqs[0].latent_ids, torch.tensor([[[10.0]]])))
         self.assertTrue(torch.equal(reqs[1].latent_ids, torch.tensor([[[11.0]]])))
+
+    def test_merge_expanded_outputs_preserves_sample_rate_for_tuple_audio(self):
+        """Merged list outputs with tuple/numpy audio must retain audio_sample_rate."""
+        import numpy as np
+
+        from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
+            OutputBatch,
+        )
+
+        a0 = np.zeros((2, 16), dtype=np.float32)
+        a1 = np.ones((2, 16), dtype=np.float32)
+        f0 = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+        f1 = np.ones((2, 4, 4, 3), dtype=np.uint8)
+        merged = GPUWorker._merge_expanded_output_batches(
+            [
+                OutputBatch(output=[(f0, a0)], audio=a0, audio_sample_rate=44100),
+                OutputBatch(output=[(f1, a1)], audio=a1, audio_sample_rate=44100),
+            ]
+        )
+        self.assertEqual(len(merged.output), 2)
+        self.assertEqual(merged.audio_sample_rate, 44100)
 
 
 if __name__ == "__main__":

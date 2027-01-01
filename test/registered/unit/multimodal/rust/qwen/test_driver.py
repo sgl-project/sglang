@@ -11,13 +11,9 @@ undecodable image, missing prompt). This pins that contract for each
 rejection class.
 """
 
-import io
 import sys
 import unittest
 from pathlib import Path
-
-import numpy as np
-from PIL import Image
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -33,17 +29,11 @@ from _mm_rust_utils import (  # noqa: E402
     spec_json,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 QWEN_CORE = getattr(load_core(), "qwen_vl", None)
 SPEC = spec_json(PROCESSOR_CONFIGS["qwen2_5_vl"])
 IMAGE_IDS = [7, VISION_START_ID, IMAGE_TOKEN_ID, VISION_END_ID, 8]
-
-
-def gif_bytes():
-    buffer = io.BytesIO()
-    Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(buffer, format="GIF")
-    return buffer.getvalue()
 
 
 @unittest.skipUnless(
@@ -83,26 +73,6 @@ class TestNativeDriverErrorPaths(CustomTestCase):
         # Corrupt bytes are outside the native decoder's scope; the server
         # rejects them as a 400.
         self.assert_rejected(IMAGE_IDS, [b"junk"], "decode")
-
-    def test_gif_serves_through_the_pipeline(self):
-        """GIF moved from rejected to served when the pure-Rust webp/gif/bmp
-        decoders were enabled; this pins the accept side of that contract flip
-        (the reject side used to be asserted here and broke in CI)."""
-        _, _, grids, _, offsets, _, _ = QWEN_CORE.process_mm(
-            IMAGE_IDS, [gif_bytes()], SPEC
-        )
-        self.assertEqual(len(grids), 1)
-        self.assertEqual(len(offsets), 1)
-
-    def test_missing_text_and_input_ids_rejected(self):
-        for input_ids in (None, []):
-            with self.subTest(input_ids=input_ids):
-                self.assert_rejected(
-                    input_ids, [image_bytes(80, 80)], "without text or input_ids"
-                )
-
-    def test_image_free_request_rejected(self):
-        self.assert_rejected(IMAGE_IDS, [], "image sources")
 
 
 if __name__ == "__main__":

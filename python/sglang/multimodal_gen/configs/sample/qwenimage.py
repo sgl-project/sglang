@@ -40,3 +40,13 @@ class QwenImageLayeredSamplingParams(QwenImageSamplingParams):
     num_inference_steps: int = 50
     cfg_normalize: bool = True
     use_en_prompt: bool = True
+
+    @classmethod
+    def image_request_extra_fields(cls) -> frozenset[str]:
+        return super().image_request_extra_fields() | frozenset(
+            {"cfg_normalize", "use_en_prompt"}
+        )
+
+    @property
+    def num_samples_per_request(self) -> int:
+        return self.num_frames

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from sglang.srt.utils import is_hip
+
 DEFAULT_CHUNK_SIZE: int = 256
 
 DEFAULT_MAX_STEPS: int = 400
-
-VERY_LONG_PROMPT_LEN: int = 8 * DEFAULT_CHUNK_SIZE
 
 SMALL_MODEL: str = "Qwen/Qwen3-0.6B"
 
@@ -21,6 +21,8 @@ def base_engine_kwargs(
         model_path=model_path,
         chunked_prefill_size=chunked_prefill_size,
     )
+    if is_hip():
+        kwargs.update(kv_canary="none", kv_canary_sweep_interval=0)
     kwargs.update(overrides)
     return kwargs
 
