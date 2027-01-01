@@ -14,6 +14,7 @@ import urllib.request
 import zipfile
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,8 +22,23 @@ API_ROOT = "https://api.github.com"
 API_VERSION = "2022-11-28"
 DEFAULT_WORKFLOW = "pr-test-mlu.yml"
 ARTIFACT_JOB_NAME_PREFIX = "MLU / "
-DEFAULT_RUNNER_GROUP = "mlu-ci"
+DEFAULT_RUNNER_GROUP = "mlu-ci-runners"
 ARTIFACT_PREFIX = "mlu-ci-result-pr"
+CHECK_SUITE_BATCH_SIZE = 100
+# Include earlier attempts even when a rerun skipped the MLU matrix.
+CHECK_SUITES_QUERY = """
+query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on CheckSuite {
+      id
+      checkRuns(first: 100, filterBy: {checkType: ALL}) {
+        pageInfo { hasNextPage }
+        nodes { name conclusion }
+      }
+    }
+  }
+}
+"""
 INFRA_TIMEOUT_STAGES = {
     "external_task",
     "github_client",
@@ -56,10 +72,15 @@ class GitHubApi:
         self.opener = urllib.request.build_opener(StripCrossHostAuthorization())
 
     def request(
-        self, path: str, *, accept: str = "application/vnd.github+json"
+        self,
+        path: str,
+        *,
+        accept: str = "application/vnd.github+json",
+        data: bytes | None = None,
     ) -> bytes:
         request = urllib.request.Request(
             f"{API_ROOT}{path}",
+            data=data,
             headers={
                 "Accept": accept,
                 "Authorization": f"Bearer {self.token}",
@@ -67,17 +88,20 @@ class GitHubApi:
                 "X-GitHub-Api-Version": API_VERSION,
             },
         )
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
         try:
             with self.opener.open(request, timeout=60) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             raise GitHubApiError(
-                exc.code, f"GitHub API GET {path} failed: HTTP {exc.code}: {detail}"
+                exc.code,
+                f"GitHub API {request.get_method()} {path} failed: HTTP {exc.code}: {detail}",
             ) from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(
-                f"GitHub API GET {path} unavailable: {exc.reason}"
+                f"GitHub API {request.get_method()} {path} unavailable: {exc.reason}"
             ) from exc
 
     def get_json(self, path: str) -> dict[str, Any]:
@@ -85,6 +109,22 @@ class GitHubApi:
         if not isinstance(payload, dict):
             raise RuntimeError(f"GitHub API returned non-object JSON for {path}")
         return payload
+
+    def check_suites(self, ids: list[str]) -> dict[str, dict[str, Any]]:
+        data = json.dumps(
+            {"query": CHECK_SUITES_QUERY, "variables": {"ids": ids}}
+        ).encode()
+        payload = json.loads(self.request("/graphql", data=data))
+        if payload.get("errors"):
+            raise RuntimeError(payload["errors"][0]["message"])
+        nodes = (payload.get("data") or {}).get("nodes")
+        if nodes is None:
+            raise RuntimeError("Missing check suite nodes in GraphQL response")
+        return {
+            node["id"]: node["checkRuns"]
+            for node in nodes
+            if node and node.get("id") and node.get("checkRuns")
+        }
 
 
 def parse_timestamp(value: str) -> Optional[datetime]:
@@ -139,6 +179,7 @@ def list_workflow_runs(
         fresh = [run for run in batch if int(run["id"]) not in seen]
         seen.update(int(run["id"]) for run in fresh)
         runs.extend(fresh)
+        print(f"Listed {len(runs)} workflow runs", flush=True)
         if len(batch) < 1000:
             break
         if not fresh:
@@ -159,6 +200,51 @@ def list_workflow_runs(
         if (created_at := parse_timestamp(str(run.get("created_at", ""))))
         and start <= created_at < end
     ]
+
+
+def only_skipped_mlu_checks(
+    checks: dict[str, Any], job_name_prefix: str, attempts: int
+) -> bool:
+    nodes = checks.get("nodes")
+    if not nodes or (checks.get("pageInfo") or {}).get("hasNextPage", True):
+        return False
+    conclusions = []
+    for check in nodes:
+        if not check or not check.get("name"):
+            return False
+        if check["name"].startswith(job_name_prefix):
+            conclusions.append(check.get("conclusion"))
+    # An incomplete attempt history cannot rule out earlier MLU executions.
+    return len(conclusions) >= attempts and all(c == "SKIPPED" for c in conclusions)
+
+
+def filter_skipped_runs(
+    api: GitHubApi, runs: list[dict[str, Any]], job_name_prefix: str
+) -> list[dict[str, Any]]:
+    """Skip REST job lookups only when all MLU checks are known to be skipped."""
+    candidates = []
+    for offset in range(0, len(runs), CHECK_SUITE_BATCH_SIZE):
+        batch = runs[offset : offset + CHECK_SUITE_BATCH_SIZE]
+        ids = [
+            run["check_suite_node_id"]
+            for run in batch
+            if run.get("check_suite_node_id") and run.get("status") == "completed"
+        ]
+        try:
+            suites = api.check_suites(ids) if ids else {}
+        except (RuntimeError, OSError, HTTPException, ValueError) as exc:
+            print(f"Check suite query failed, falling back to REST: {exc}", flush=True)
+            suites = {}
+        for run in batch:
+            checks = suites.get(run.get("check_suite_node_id"), {})
+            if not only_skipped_mlu_checks(
+                checks, job_name_prefix, max(1, int(run.get("run_attempt", 1)))
+            ):
+                candidates.append(run)
+        screened = offset + len(batch)
+        if screened % 1000 == 0 or screened == len(runs):
+            print(f"Screened {screened}/{len(runs)} workflow runs", flush=True)
+    return candidates
 
 
 def list_attempt_jobs(
@@ -228,7 +314,10 @@ def collect_records(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     records: list[dict[str, Any]] = []
     collection_errors: list[dict[str, Any]] = []
-    for run in list_workflow_runs(api, repo, workflow, start, end, event):
+    runs = list_workflow_runs(api, repo, workflow, start, end, event)
+    candidates = filter_skipped_runs(api, runs, artifact_job_name_prefix)
+    print(f"Collecting job details for {len(candidates)} candidate runs", flush=True)
+    for run in candidates:
         run_id = int(run["id"])
         latest_attempt = max(1, int(run.get("run_attempt", 1)))
         artifacts: Optional[list[dict[str, Any]]] = None
@@ -331,6 +420,7 @@ def collect_records(
                         "metadata_error": metadata_error,
                     }
                 )
+    print(f"Collected {len(records)} MLU job attempts", flush=True)
     return records, collection_errors
 
 

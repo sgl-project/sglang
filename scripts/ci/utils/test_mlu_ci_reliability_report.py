@@ -63,6 +63,55 @@ class TestMLUCIReport(unittest.TestCase):
                 None, "example/sglang", "pr-test-mlu.yml", start, end, "all"
             )
 
+    def test_screening_only_discards_confirmed_skips(self):
+        def suite(name, *conclusions, more=False):
+            return {
+                "id": name,
+                "checkRuns": {
+                    "pageInfo": {"hasNextPage": more},
+                    "nodes": [
+                        {"name": "call-gate / pr-gate", "conclusion": "SUCCESS"},
+                        *[{"name": "MLU / one", "conclusion": c} for c in conclusions],
+                    ],
+                },
+            }
+
+        nodes = [
+            suite("skipped", "SKIPPED"),
+            suite("rerun", "SKIPPED", "SUCCESS"),
+            suite("cancelled", "CANCELLED"),
+            suite("partial", "SKIPPED", more=True),
+            suite("gate-only"),
+            suite("missing-attempt", "SKIPPED"),
+            None,
+        ]
+        runs = [
+            {
+                "status": "completed",
+                "check_suite_node_id": node["id"] if node else "missing",
+            }
+            for node in nodes
+        ]
+        runs[1]["run_attempt"] = runs[5]["run_attempt"] = 2
+        api = report.GitHubApi("test-token")
+        response = json.dumps({"data": {"nodes": nodes}}).encode()
+        with patch.object(api, "request", return_value=response) as request:
+            candidates = report.filter_skipped_runs(api, runs, "MLU / ")
+        self.assertEqual(candidates, runs[1:])
+        query = json.loads(request.call_args.kwargs["data"])
+        self.assertIn("checkType: ALL", query["query"])
+        self.assertEqual(
+            query["variables"]["ids"], [r["check_suite_node_id"] for r in runs]
+        )
+
+    def test_screening_failure_keeps_batch_for_rest(self):
+        api = report.GitHubApi("test-token")
+        runs = [{"status": "completed", "check_suite_node_id": "suite"}]
+        with patch.object(
+            api, "request", return_value=b'{"errors":[{"message":"unavailable"}]}'
+        ):
+            self.assertEqual(report.filter_skipped_runs(api, runs, "MLU / "), runs)
+
     def test_successful_run_produces_json_and_markdown(self):
         prefix = "/repos/example/sglang/actions"
         responses = {
@@ -81,7 +130,7 @@ class TestMLUCIReport(unittest.TestCase):
                     {
                         "id": 101,
                         "name": "MLU / extra-test-1-mlu",
-                        "runner_group_name": "mlu-ci",
+                        "runner_group_name": "mlu-ci-runners",
                         "runner_name": "mlu-runner-1",
                         "status": "completed",
                         "conclusion": "success",
@@ -157,7 +206,7 @@ class TestMLUCIReport(unittest.TestCase):
         single = {
             "id": 101,
             "name": "MLU / one",
-            "runner_group_name": "mlu-ci",
+            "runner_group_name": "mlu-ci-runners",
             "runner_name": "mlu-runner",
             "status": "completed",
             "started_at": "2026-10-06T10:01:00Z",
