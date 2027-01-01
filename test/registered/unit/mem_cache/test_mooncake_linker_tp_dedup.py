@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import TransferReady
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -387,7 +387,10 @@ class TestStorageSharing(CustomTestCase):
             close=lambda: None,
         )
         with (
-            get_context().override_server_args(hicache_storage_key_scheme="rank-suffix"),
+            get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0),
+            get_context().override_server_args(
+                hicache_storage_key_scheme="rank-suffix"
+            ),
             patch.object(
                 mooncake_direct_linker,
                 "resolve_hybrid_device_pool_group",
