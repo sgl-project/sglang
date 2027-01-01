@@ -151,10 +151,11 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
         x0_grid = sample.unsqueeze(1) - sigma.unsqueeze(1) * model_output
 
         raw_t = raw_src.expand(sample.shape[0]).reshape(token_shape)
-        delta = raw_t - raw_dst.expand(sample.shape[0]).reshape(token_shape)
-        substeps = (delta * self.num_policy_substeps).round().long().clamp(min=1)
-        substep_size = delta / substeps
-        for index in range(self._piflow_substeps[step_index]):
+        substep_count = self._piflow_substeps[step_index]
+        # _piflow_substeps is this step's uniform count from the same fp32 pair,
+        # so segment is the per-token delta and every iteration is active.
+        substep_size = segment / substep_count
+        for _ in range(substep_count):
             # the checkpoint predicts x0 on a grid in unwarped time
             policy_t = sigma / (shift + (1 - shift) * sigma)
             t = ((policy_t - policy_dst) / policy_segment).clamp(0, 1) * (
@@ -172,11 +173,9 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
             del values, x0, indices, t, t0, t1, policy_t
             next_raw = (raw_t - substep_size).clamp(min=0)
             next_sigma = shift_timesteps(next_raw, shift)
-            updated = sample + velocity * (next_sigma - sigma)
-            active = substeps > index
-            sample = torch.where(active, updated, sample)
-            sigma = torch.where(active, next_sigma, sigma)
-            raw_t = torch.where(active, next_raw, raw_t)
+            sample = sample + velocity * (next_sigma - sigma)
+            sigma = next_sigma
+            raw_t = next_raw
         return sample
 
     def _step_index_for(self, timestep: torch.Tensor | float) -> int:
