@@ -411,7 +411,7 @@ def kda_decode_mtp_kernel(
         # Warp starting at token p1_par needs its window advanced that
         # many steps; the g path is pointwise and needs none.
         if p1_job == 0:
-            for _pi in cutlass.range_constexpr(P1_JOB_WARPS - 1):
+            for _pi in cutlass.range_constexpr(min(P1_JOB_WARPS - 1, T_LOOP)):
                 if (
                     _pi < cutlass.min(p1_par, n_tok)
                     if cutlass.const_expr(IS_RAGGED)
@@ -425,7 +425,7 @@ def kda_decode_mtp_kernel(
                         r_state[1 * VEC_SIZE + i] = r_state[2 * VEC_SIZE + i]
                         r_state[2 * VEC_SIZE + i] = _xn
         elif p1_job == 1:
-            for _pi in cutlass.range_constexpr(P1_JOB_WARPS - 1):
+            for _pi in cutlass.range_constexpr(min(P1_JOB_WARPS - 1, T_LOOP)):
                 if (
                     _pi < cutlass.min(p1_par, n_tok)
                     if cutlass.const_expr(IS_RAGGED)
