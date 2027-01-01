@@ -50,8 +50,8 @@ class CuteDslTileMixin:
     WIDE_TOKEN_WIDTH = 64
     XWIDE_TOKEN_WIDTH = 128
     PERSISTENT_CLUSTERS = 128
-    WIDE_EXPECTED_M_THRESHOLD: int
-    XWIDE_EXPECTED_M_THRESHOLD = 96
+    WIDE_EXPECTED_M_THRESHOLD = 12
+    XWIDE_EXPECTED_M_THRESHOLD = 64
     OUTPUT_WIDTH = 128
 
     # Supplied by the concrete provider: class attributes ...

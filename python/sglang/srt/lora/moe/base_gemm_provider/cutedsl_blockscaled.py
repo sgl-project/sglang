@@ -42,7 +42,6 @@ if TYPE_CHECKING:
 
 
 class _CuteDslBlockScaledMixin(CuteDslTileMixin):
-    WIDE_EXPECTED_M_THRESHOLD = 32
     SF_VEC_SIZE = 32
     derived_base_weights = "packed block-scale atoms"
     supports_epilogue_down_lora = True

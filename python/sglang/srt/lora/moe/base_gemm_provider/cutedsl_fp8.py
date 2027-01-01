@@ -46,7 +46,6 @@ class _CuteDslFp8Mixin(CuteDslTileMixin):
     """FP8 rows, FP32 scales per 128 columns (per row in the per-channel subclass)."""
 
     _DTYPE_TAG = "fp8"
-    WIDE_EXPECTED_M_THRESHOLD = 32
     _PER_TOKEN = False
     # The contiguous fill finishes the pair map on the way.
     _fill_finalizes_map = True

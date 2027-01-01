@@ -33,7 +33,6 @@ class _CuteDslBf16Mixin(CuteDslTileMixin):
     """BF16 rows are the row domains' default encoding: their fill and buffers."""
 
     _DTYPE_TAG = "bf16"
-    WIDE_EXPECTED_M_THRESHOLD = 16
 
     def _plan_rows(self, num_tokens: int, expected_m: int) -> tuple[int, int]:
         """Unscaled rows: slab-aligned m_max first, then a token width that fits it."""
@@ -130,7 +129,7 @@ class CuteDslBf16MaskedProvider(_CuteDslBf16Mixin, MaskedRowDomainProvider):
             return super().prepare(hidden_states, topk_ids, top_k, workspace)
         # Prepare rows, pair map and both schedules in one launch.
         num_experts = self.quant_info.num_local_experts
-        expected_m = expected_rows_per_expert(num_pairs, num_experts)
+        expected_m = expected_rows_per_expert(num_pairs, self.quant_info.num_experts)
         token_width, m_max = self._plan_rows(hidden_states.size(0), expected_m)
         geometry = self._stage_geometry(token_width)
         device = hidden_states.device

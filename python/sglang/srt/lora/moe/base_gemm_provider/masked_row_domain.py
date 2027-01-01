@@ -46,9 +46,13 @@ class MaskedRowDomainProvider(MoeBaseProvider):
         self._gate_up_slices = admit_weight_layout(quant_info)
 
     def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
-        num_experts = self.quant_info.num_local_experts
-        expected_m = expected_rows_per_expert(num_tokens * top_k, num_experts)
-        return (num_experts, self._plan_rows(num_tokens, expected_m)[1])
+        expected_m = expected_rows_per_expert(
+            num_tokens * top_k, self.quant_info.num_experts
+        )
+        return (
+            self.quant_info.num_local_experts,
+            self._plan_rows(num_tokens, expected_m)[1],
+        )
 
     def stage_specs(
         self, lead: tuple[int, ...], *, fused_act: bool
@@ -64,7 +68,7 @@ class MaskedRowDomainProvider(MoeBaseProvider):
     ) -> MaskedRowState:
         num_experts = self.quant_info.num_local_experts
         num_pairs = topk_ids.numel()
-        expected_m = expected_rows_per_expert(num_pairs, num_experts)
+        expected_m = expected_rows_per_expert(num_pairs, self.quant_info.num_experts)
         token_width, m_max = self._plan_rows(hidden_states.size(0), expected_m)
         device = hidden_states.device
         masked_m = prepare_buffer(

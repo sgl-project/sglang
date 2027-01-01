@@ -15,7 +15,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _provider(num_experts: int, hidden: int, intermediate: int, gen):
+def _provider(
+    num_experts: int,
+    hidden: int,
+    intermediate: int,
+    gen,
+    *,
+    global_experts: int | None = None,
+):
     from sglang.srt.lora.moe.base_gemm_provider.cutedsl_bf16 import (
         CuteDslBf16MaskedProvider,
     )
@@ -31,7 +38,7 @@ def _provider(num_experts: int, hidden: int, intermediate: int, gen):
         MoeLoraBf16QuantInfo(
             w13_weight=w13.cuda(),
             w2_weight=w2.cuda(),
-            num_experts=num_experts,
+            num_experts=num_experts if global_experts is None else global_experts,
             num_local_experts=num_experts,
             intermediate_size=intermediate,
             hidden_size=hidden,
@@ -69,23 +76,33 @@ def test_small_prepare_admission_boundaries():
 
 
 @pytest.mark.parametrize(
-    "hidden,tokens,top_k", [(768, 1, 2), (1536, 3, 3), (1032, 8, 4)]
+    "hidden,tokens,top_k,local_experts,global_experts",
+    [
+        (768, 1, 2, 16, 16),
+        (1536, 3, 3, 16, 16),
+        (1032, 8, 4, 16, 16),
+        # EP4: 32 pairs over 8 global experts -> em=4 (<12 -> tw=8); local=2 would pick 64.
+        (1032, 8, 4, 2, 8),
+    ],
 )
 def test_single_launch_prepare_matches_the_standard_path(
-    monkeypatch, hidden, tokens, top_k
+    monkeypatch, hidden, tokens, top_k, local_experts, global_experts
 ):
     from sglang.kernels.ops.lora.moe import dispatch_masked_small as small
     from sglang.srt.lora.moe.base_gemm_provider import cutedsl_bf16 as provider_module
 
-    num_experts, intermediate = 16, 256
-    gen = torch.Generator(device="cpu").manual_seed(7 + hidden + tokens)
-    provider = _provider(num_experts, hidden, intermediate, gen)
+    intermediate = 256
+    gen = torch.Generator(device="cpu").manual_seed(7 + hidden + tokens + local_experts)
+    provider = _provider(
+        local_experts, hidden, intermediate, gen, global_experts=global_experts
+    )
     hidden_states = (
         (torch.randn((tokens, hidden), generator=gen) * 0.2).to(torch.bfloat16).cuda()
     )
     ids = torch.stack(
-        [torch.randperm(num_experts, generator=gen)[:top_k] for _ in range(tokens)]
+        [torch.randperm(global_experts, generator=gen)[:top_k] for _ in range(tokens)]
     ).to(torch.int32)
+    ids = torch.where(ids < local_experts, ids, -1)
     if tokens >= 2:
         ids[1, 0] = -1  # a pair without an expert
     ids = ids.cuda()
@@ -108,6 +125,8 @@ def test_single_launch_prepare_matches_the_standard_path(
     got = provider.prepare(hidden_states, ids, top_k)
     torch.cuda.synchronize()
     assert len(calls) == 1, "the single-launch path did not run"
+    assert got.token_width == ref.token_width == 8
+    assert provider.stage_rows(tokens, top_k) == (local_experts, got.m_max)
 
     _same_state(ref, got, ids, hidden)
 
