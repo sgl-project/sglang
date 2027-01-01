@@ -268,6 +268,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             req_to_token=torch.arange(8).unsqueeze(0)
         )
         manager.page_size = 1
+        manager.is_eagle = False
         manager._deferred_offloads = None
         manager.offload_stride = 1
         manager.request_counter = 0
