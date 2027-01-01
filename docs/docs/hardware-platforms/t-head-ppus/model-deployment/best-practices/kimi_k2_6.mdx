@@ -1,0 +1,738 @@
+---
+title: "Kimi-K2.6"
+metatags:
+  description: "Deploy Kimi-K2.6 with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** FlyTiger documents this recipe with its SGLang-for-SAIL v0.5.17 image. Use the image, weights, and prerequisites from the [original recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=181).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | MXFP4-FP8 / INT4-W4A16 |
+| ZhenWu 810E | W4A8-INT8 |
+
+For environment and weight preparation, see the [Kimi-K2.6 tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k2_6).
+
+The original recipe includes the platform measurements and the image used to obtain them.
+
+## ZhenWu M890
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=181). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (1.2.2.1.1)
+
+```bash
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+sglang serve --host 0.0.0.0 --port 8999 --model-path <path-to-Kimi-K2.6-MXFP4-FP8> --tp-size 8 --mem-fraction-static 0.9 --disable-radix-cache --trust-remote-code --watchdog-timeout 3600 --dist-timeout 3600 --decode-attention-backend flashmla --prefill-attention-backend fa3 --disable-piecewise-cuda-graph
+```
+
+### Benchmark (1.2.2.1.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=16000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+```
+
+### Server (1.2.2.2.1)
+
+```bash
+# 所有节点都要配置的环境变量
+export DECODE_NODE=<your-decode-ip>
+
+# Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node0/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 0 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-MXFP4-FP8> --tp-size 16 \
+    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --max-running-requests 1024 --moe-a2a-backend deepep --deepep-mode auto \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 16 --disable-piecewise-cuda-graph
+
+# Node1
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node1/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 1 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-MXFP4-FP8> --tp-size 16 \
+    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --max-running-requests 1024 --moe-a2a-backend deepep --deepep-mode auto \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 16 --disable-piecewise-cuda-graph
+```
+
+### Server (1.2.2.2.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-MXFP4-FP8> --tp-size 8 \
+    --mem-fraction-static 0.93 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --max-running-requests 64 --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+    --disable-piecewise-cuda-graph
+```
+
+### Benchmark (1.2.2.2.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 20 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 200 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+```
+
+### Server (1.2.2.3.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-MXFP4-FP8> \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 8 \
+    --disaggregation-mode prefill --mem-fraction-static 0.9
+```
+
+### Server (1.2.2.3.1)
+
+```bash
+# 所有节点都要配置的环境变量
+export DECODE_NODE=<your-decode-ip>
+
+# Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node0/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 0 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-MXFP4-FP8> \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 16 \
+    --mem-fraction-static 0.7 --max-running-requests 1024 --moe-a2a-backend deepep \
+    --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 16 \
+    --disaggregation-mode decode
+
+# Node1
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node1/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 1 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-MXFP4-FP8> \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 16 \
+    --mem-fraction-static 0.7 --max-running-requests 1024 --moe-a2a-backend deepep \
+    --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 16 \
+    --disaggregation-mode decode
+```
+
+### Router (1.2.2.3.1)
+
+```bash
+export PREFILL_NODE=<prefill-ip>
+export DECODE_NODE=<decode-ip>
+
+# router 运行在 Prefill 相同的 Node 上
+# router 服务需要指明 Prefill Node 和 Decode Node 的服务接口
+python -m sglang_router.launch_router \
+  --pd-disaggregation \
+  --host 0.0.0.0 \
+  --mini-lb \
+  --port 7000 \
+  --prefill "http://$PREFILL_NODE:8999" \
+  --decode "http://$DECODE_NODE:8999"
+```
+
+### Server (1.2.2.3.2)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-MXFP4-FP8> \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 8 \
+    --mem-fraction-static 0.93 --max-running-requests 64 \
+    --disaggregation-mode decode
+```
+
+### Router (1.2.2.3.3)
+
+```bash
+export PREFILL_NODE0=<prefill-ip>
+export PREFILL_NODE1=<prefill-ip>
+export DECODE_NODE=<decode-ip>
+
+# router 运行在 Prefill 相同的 Node 上
+# router 服务需要指明 Prefill Node 和 Decode Node 的服务接口
+python -m sglang_router.launch_router \
+  --pd-disaggregation \
+  --host 0.0.0.0 \
+  --mini-lb \
+  --port 7000 \
+  --prefill "http://$PREFILL_NODE0:8999" \
+  --prefill "http://$PREFILL_NODE1:8999" \
+  --decode "http://$DECODE_NODE:8999"
+```
+
+### Benchmark (1.2.2.3.4)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 8 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 80 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+```
+
+### Server (1.2.3.1.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code --model-path <path-to-Kimi-K2.6> --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 --prefill-attention-backend fa3 --decode-attention-backend flashmla --disable-piecewise-cuda-graph
+```
+
+### Benchmark (1.2.3.1.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+```
+
+### Server (1.2.3.2.1)
+
+```bash
+# 所有节点都要配置的环境变量
+export DECODE_NODE=<your-decode-ip>
+
+# Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node0/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 0 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --tp-size 16 \
+    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --max-running-requests 1024 --moe-a2a-backend deepep --deepep-mode auto \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 16 --disable-piecewise-cuda-graph
+
+# Node1
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node1/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 1 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --tp-size 16 \
+    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --max-running-requests 1024 --moe-a2a-backend deepep --deepep-mode auto \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 16 --disable-piecewise-cuda-graph
+```
+
+### Server (1.2.3.2.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --tp-size 8 \
+    --mem-fraction-static 0.93 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --max-running-requests 64 --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+    --disable-piecewise-cuda-graph
+```
+
+### Benchmark (1.2.3.2.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 12 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 120 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+```
+
+### Server (1.2.3.3.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 8 \
+    --disaggregation-mode prefill --mem-fraction-static 0.9
+```
+
+### Server (1.2.3.3.1)
+
+```bash
+# 所有节点都要配置的环境变量
+export DECODE_NODE=<your-decode-ip>
+
+# Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node0/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 0 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 16 \
+    --mem-fraction-static 0.7 --max-running-requests 1024 --moe-a2a-backend deepep \
+    --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 16 \
+    --disaggregation-mode decode
+
+# Node1
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node1/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 1 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 16 \
+    --mem-fraction-static 0.7 --max-running-requests 1024 --moe-a2a-backend deepep \
+    --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 16 \
+    --disaggregation-mode decode
+```
+
+### Server (1.2.3.3.2)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --dist-timeout 3600 \
+    --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 8 \
+    --disaggregation-mode prefill --mem-fraction-static 0.9
+```
+
+### Server (1.2.3.3.2)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --dist-timeout 3600 \
+    --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 8 \
+    --mem-fraction-static 0.93 --max-running-requests 64 \
+    --disaggregation-mode decode
+```
+
+### Server (1.2.3.3.3)
+
+```bash
+# 所有节点都要配置的环境变量
+export DECODE_NODE=<your-decode-ip>
+
+# Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node0/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 0 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --dist-timeout 3600 \
+    --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 16 \
+    --mem-fraction-static 0.7 --max-running-requests 1024 --moe-a2a-backend deepep \
+    --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 16 \
+    --disaggregation-mode decode
+
+# Node1
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache_node1/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --dist-init-addr ${DECODE_NODE}:7678 \
+    --nnodes 2 --node-rank 1 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --dist-timeout 3600 \
+    --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --tp-size 16 \
+    --mem-fraction-static 0.7 --max-running-requests 1024 --moe-a2a-backend deepep \
+    --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 16 \
+    --disaggregation-mode decode
+```
+
+### Benchmark (1.2.3.3.4)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 8 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 80 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+```
+
+
+## ZhenWu 810E
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=181). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (2.2.2.1.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code --model-path <path-to-Kimi-K2.6-W4A8-INT8> --tp-size 8 --prefill-attention-backend fa3 --decode-attention-backend flashmla --dist-timeout 3600 --watchdog-timeout 3600 --mem-fraction-static 0.9 --disable-piecewise-cuda-graph
+```
+
+### Server (2.2.2.2.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-W4A8-INT8> --tp-size 16 --prefill-attention-backend fa3 \
+    --decode-attention-backend flashmla --dist-timeout 3600 --watchdog-timeout 3600 \
+    --mem-fraction-static 0.85 --disable-piecewise-cuda-graph --ep-size 16 --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 16 --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --max-running-requests 256
+```
+
+### Benchmark (2.2.2.2.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 16 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 160 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+
+python3 -m sglang.bench_serving --max-concurrency 15 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 150 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+```
+
+### Server (2.2.2.3.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-W4A8-INT8> --log-level info \
+    --enable-cache-report --enable-metrics --watchdog-timeout 3600 --dist-timeout 3600 \
+    --decode-attention-backend flashmla --prefill-attention-backend fa3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disaggregation-mode prefill --tp-size 8 --mem-fraction-static 0.9
+```
+
+### Server (2.2.2.3.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6-W4A8-INT8> --log-level info \
+    --enable-cache-report --enable-metrics --watchdog-timeout 3600 --dist-timeout 3600 \
+    --decode-attention-backend flashmla --prefill-attention-backend fa3 \
+    --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disaggregation-mode decode --tp-size 16 --ep-size 16 --moe-dense-tp-size 1 --enable-dp-lm-head \
+    --enable-dp-attention --dp-size 16 --max-running-requests 256 --mem-fraction-static 0.85
+```
+
+### Benchmark (2.2.2.3.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 8 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 80 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+
+python3 -m sglang.bench_serving --max-concurrency 78 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 780 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+```
+
+### Server (2.2.3.1.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code --model-path <path-to-Kimi-K2.6> --tp-size 8 --prefill-attention-backend fa3 --decode-attention-backend flashmla --dist-timeout 3600 --watchdog-timeout 3600 --mem-fraction-static 0.9 --disable-piecewise-cuda-graph
+```
+
+### Server (2.2.3.2.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --tp-size 16 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla --dist-timeout 6000 \
+    --watchdog-timeout 6000 --mem-fraction-static 0.85 --disable-piecewise-cuda-graph \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 16 \
+    --max-running-requests 256 --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --moe-a2a-backend deepep --deepep-mode auto
+```
+
+### Benchmark (2.2.3.2.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 16 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 160 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+
+python3 -m sglang.bench_serving --max-concurrency 9 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 90 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 8999
+```
+
+### Server (2.2.3.3.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --log-level info \
+    --enable-cache-report --enable-metrics --prefill-attention-backend fa3 \
+    --decode-attention-backend flashmla --dist-timeout 60000 --watchdog-timeout 60000 \
+    --soft-watchdog-timeout 60000 --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disaggregation-mode prefill --tp-size 8 --cuda-graph-max-bs 512 --mem-fraction-static 0.9
+```
+
+### Server (2.2.3.3.1)
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <path-to-Kimi-K2.6> --log-level info \
+    --enable-cache-report --enable-metrics --prefill-attention-backend fa3 \
+    --decode-attention-backend flashmla --dist-timeout 60000 --watchdog-timeout 60000 \
+    --soft-watchdog-timeout 60000 --disable-piecewise-cuda-graph --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-kimi-k2.6-eagle3-mla> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disaggregation-mode decode --tp-size 16 --moe-dense-tp-size 1 --enable-dp-lm-head \
+    --enable-dp-attention --dp-size 16 --max-running-requests 256 --moe-a2a-backend deepep \
+    --deepep-mode auto --mem-fraction-static 0.85
+```
+
+### Benchmark (2.2.3.3.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 8 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 80 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+
+python3 -m sglang.bench_serving --max-concurrency 58 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 580 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 10 --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 7000
+```

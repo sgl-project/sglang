@@ -1,0 +1,521 @@
+---
+title: "MiniMax-M2.7"
+metatags:
+  description: "Deploy MiniMax-M2.7 with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** FlyTiger documents this recipe with its SGLang-for-SAIL v0.5.17 image. Use the image, weights, and prerequisites from the [original recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=199).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | FP8 channel-wise / MXFP4 |
+| ZhenWu 810E | W8A8-INT8 |
+
+For environment and weight preparation, see the [MiniMax-M2.7 tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m2_7).
+
+The original recipe includes the platform measurements and the image used to obtain them.
+
+## ZhenWu M890
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=199). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (2.2.2.1.1)
+
+```bash
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --tp-size 2 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --attention-backend fa3 --dtype bfloat16 --tool-call-parser minimax-m2 \
+    --reasoning-parser minimax-append-think
+```
+
+### Benchmark (2.2.2.1.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=4000 --random-output-len=1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=64000 --random-output-len=1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (2.2.2.2.1)
+
+```bash
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-MiniMax-M2.7-FP8-Channelwise> \
+    --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --context-length 196608 \
+    --attention-backend fa3 --dtype bfloat16 --tool-call-parser minimax-m2 \
+    --reasoning-parser minimax-append-think
+```
+
+### Benchmark (2.2.2.2.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 62 \
+    --dataset-name random --random-input-len=16 --random-output-len=1000 \
+    --random-range-ratio 1 --num-prompts 620 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 36 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 360 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (2.2.2.3.1)
+
+```bash
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-MiniMax-M2.7-FP8-Channelwise> \
+    --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --moe-a2a-backend deepep \
+    --deepep-mode auto --attention-backend fa3 --dtype bfloat16 --context-length 196608 \
+    --tool-call-parser minimax-m2 --reasoning-parser minimax-append-think --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 8
+```
+
+### Benchmark (2.2.2.3.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 34 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 340 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (2.2.2.4.1)
+
+```bash
+export PYTHONUNBUFFERED=1
+export SAIL_SGL_DEEPEP_ICN=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGL_DEEP_EP_RECV_HOOK=False
+export SGL_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-MiniMax-M2.7-FP8-Channelwise> \
+    --log-level info --enable-cache-report --enable-metrics --disable-shared-experts-fusion \
+    --page-size 64 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --tp-size 8 --mem-fraction-static 0.9 --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --context-length 196608 \
+    --attention-backend fa3 --disaggregation-mode prefill
+```
+
+### Server (2.2.2.4.1)
+
+```bash
+export PYTHONUNBUFFERED=1
+export SAIL_SGL_DEEPEP_ICN=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGL_DEEP_EP_RECV_HOOK=False
+export SGL_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 40000 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-MiniMax-M2.7-FP8-Channelwise> \
+    --log-level info --enable-cache-report --enable-metrics --disable-shared-experts-fusion \
+    --page-size 64 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --tp-size 8 --mem-fraction-static 0.9 --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --context-length 196608 \
+    --attention-backend fa3 --disaggregation-mode decode --moe-a2a-backend deepep \
+    --deepep-mode low_latency --dtype bfloat16 --moe-dense-tp-size 1 --enable-dp-lm-head \
+    --enable-dp-attention --dp-size 8
+```
+
+### Router (2.2.2.4.1)
+
+```bash
+python -m sglang_router.launch_router --pd-disaggregation \
+    --host 0.0.0.0 --mini-lb \
+    --port 12345 \
+    --prefill http://node0:30000 \
+    --decode http://node1:40000
+```
+
+### Benchmark (2.2.2.4.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 8 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 80 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=100000 --random-output-len=1000 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (2.2.3.1.1)
+
+```bash
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --tp-size 2 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disable-custom-all-reduce --attention-backend fa3 --dtype bfloat16 \
+    --tool-call-parser minimax-m2 --reasoning-parser minimax-append-think
+```
+
+### Server (2.2.3.2.1)
+
+```bash
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --context-length 196608 \
+    --attention-backend fa3 --dtype bfloat16 --tool-call-parser minimax-m2 \
+    --reasoning-parser minimax-append-think
+```
+
+### Benchmark (2.2.3.2.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 104 \
+    --dataset-name random --random-input-len=16 --random-output-len=1000 \
+    --random-range-ratio 1 --num-prompts 1040 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 56 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 560 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (2.2.3.3.1)
+
+```bash
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --moe-a2a-backend deepep \
+    --deepep-mode auto --attention-backend fa3 --dtype bfloat16 --context-length 196608 \
+    --tool-call-parser minimax-m2 --reasoning-parser minimax-append-think --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 8
+```
+
+### Benchmark (2.2.3.3.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 52 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 520 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (2.2.3.4.1)
+
+```bash
+export PYTHONUNBUFFERED=1
+export SAIL_SGL_DEEPEP_ICN=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGL_DEEP_EP_RECV_HOOK=False
+export SGL_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --log-level info --enable-cache-report --enable-metrics --disable-shared-experts-fusion \
+    --page-size 64 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --tp-size 8 --mem-fraction-static 0.9 --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --context-length 196608 \
+    --attention-backend fa3 --disaggregation-mode prefill
+```
+
+### Server (2.2.3.4.1)
+
+```bash
+export PYTHONUNBUFFERED=1
+export SAIL_SGL_DEEPEP_ICN=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGL_DEEP_EP_RECV_HOOK=False
+export SGL_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 40000 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --log-level info --enable-cache-report --enable-metrics --disable-shared-experts-fusion \
+    --page-size 64 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --tp-size 8 --mem-fraction-static 0.9 --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --disable-custom-all-reduce --max-running-requests 256 --context-length 196608 \
+    --attention-backend fa3 --disaggregation-mode decode --moe-a2a-backend deepep \
+    --deepep-mode low_latency --dtype bfloat16 --moe-dense-tp-size 1 --enable-dp-lm-head \
+    --enable-dp-attention --dp-size 8
+```
+
+
+## ZhenWu 810E
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=199). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (3.2.2.1.1)
+
+```bash
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 \
+    --port 12345 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --tp-size 4 \
+    --attention-backend fa3 \
+    --mem-fraction-static 0.9 \
+    --dist-timeout 3600 \
+    --watchdog-timeout 3600 \
+    --quantization w8a8_int8
+```
+
+### Benchmark (3.2.2.1.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=4000 --random-output-len=1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=16000 --random-output-len=1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=64000 --random-output-len=1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=100000 --random-output-len=1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (3.2.2.2.1)
+
+```bash
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 \
+    --port 12345 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model>\
+    --tp-size 4 \
+    --attention-backend fa3 \
+    --mem-fraction-static 0.9 \
+    --dist-timeout 3600 \
+    --watchdog-timeout 3600 \
+    --quantization w8a8_int8 \
+    --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 3
+```
+
+### Benchmark (3.2.2.2.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 14 \
+    --dataset-name random --random-input-len=16 --random-output-len=1000 \
+    --random-range-ratio 1 --num-prompts 140 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 10 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 100 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (3.2.2.3.1)
+
+```bash
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --tp-size 16 --attention-backend fa3 --mem-fraction-static 0.9 --dist-timeout 3600 \
+    --watchdog-timeout 3600 --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention \
+    --dp-size 8 --quantization w8a8_int8 --max-running-requests 128 --speculative-algorithm EAGLE3 \
+    --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --moe-a2a-backend deepep --deepep-mode auto
+```
+
+### Benchmark (3.2.2.3.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 80 \
+    --dataset-name random --random-input-len=16 --random-output-len=1000 \
+    --random-range-ratio 1 --num-prompts 800 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 36 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 360 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
+
+### Server (3.2.2.4.1)
+
+```bash
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SAIL_SGL_DEEPEP_ICN=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGL_DEEP_EP_RECV_HOOK=False
+export SGL_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --log-level info --enable-cache-report --enable-metrics --quantization w8a8_int8 \
+    --dist-timeout 60000 --watchdog-timeout 60000 --page-size 64 --attention-backend fa3 \
+    --max-running-requests 256 --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --disable-custom-all-reduce --disaggregation-mode prefill --tp-size 8 --mem-fraction-static 0.9
+```
+
+### Server (3.2.2.4.1)
+
+```bash
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SAIL_SGL_DEEPEP_ICN=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGL_DEEP_EP_RECV_HOOK=False
+export SGL_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 40000 --disable-radix-cache \
+    --trust-remote-code \
+    --model-path <path-to-model> \
+    --log-level info --enable-cache-report --enable-metrics --quantization w8a8_int8 \
+    --dist-timeout 60000 --watchdog-timeout 60000 --page-size 64 --attention-backend fa3 \
+    --max-running-requests 256 --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --disable-custom-all-reduce --disaggregation-mode decode --tp-size 16 --dp-size 8 \
+    --dtype bfloat16 --load-balance-method auto --decode-log-interval 50 --cuda-graph-max-bs 128 \
+    --prefill-round-robin-balance --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention \
+    --speculative-algorithm EAGLE3 --speculative-attention-mode decode \
+    --speculative-draft-model-path <path-to-MiniMax-M2.5-Eagle3> \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+    --moe-a2a-backend deepep --deepep-mode low_latency --mem-fraction-static 0.8
+```
+
+### Router (3.2.2.4.1)
+
+```bash
+python -m sglang_router.launch_router \
+    --pd-disaggregation \
+    --host 0.0.0.0 \
+    --mini-lb \
+    --port 12345 \
+    --prefill http://node0:30000 \
+    --decode http://node1:40000
+```
+
+### Benchmark (3.2.2.4.2)
+
+```bash
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+python3 -m sglang.bench_serving --max-concurrency 8 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 80 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 81 \
+    --dataset-name random --random-input-len=4096 --random-output-len=1500 \
+    --random-range-ratio 1 --num-prompts 810 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 \
+    --dataset-name random --random-input-len=100000 --random-output-len=1000 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --dataset-path <path-to-ShareGPT_V3_unfiltered_cleaned_split.json> \
+    --host 0.0.0.0 --port 12345
+```
