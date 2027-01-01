@@ -7,7 +7,6 @@ wiring."""
 
 import builtins
 import copy
-import functools
 import importlib.util
 import math
 import os
@@ -15,7 +14,7 @@ import tempfile
 import threading
 import unittest
 import weakref
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
@@ -126,6 +125,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     synthetic_multiview_pixels,
 )
 from sglang.multimodal_gen.runtime.utils.vision import iter_video_frames, load_video
+from sglang.multimodal_gen.test.unit._helpers import _fails_if_hung
 
 # The V1.2 LiDAR contract of the joint export (transformer/config.json multiview.lidar).
 LIDAR_BLOCK = {
@@ -1666,23 +1666,6 @@ def _views(cameras, *, vision=False):
             view["vision_path"] = f"vision_{index}.png"
         views.append(view)
     return views
-
-
-def _fails_if_hung(test):
-    @functools.wraps(test)
-    def bounded(self):
-        outcome = Future()
-
-        def run():
-            try:
-                outcome.set_result(test(self))
-            except BaseException as exc:
-                outcome.set_exception(exc)
-
-        threading.Thread(target=run, daemon=True).start()
-        outcome.result(timeout=60)
-
-    return bounded
 
 
 class TestSamplingParamsAndInputStage(unittest.TestCase):

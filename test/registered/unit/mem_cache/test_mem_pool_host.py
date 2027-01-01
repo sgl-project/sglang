@@ -562,6 +562,24 @@ class TestLazyHostPoolRelease(CustomTestCase):
         finally:
             host.destroy()
 
+        # With a fixed size, the stage takes the slot count of the other stages.
+        with unittest.mock.patch(
+            "sglang.srt.mem_cache.pool_host.mamba.sync_fixed_hicache_size",
+            side_effect=lambda size, _: min(size, 100),
+        ):
+            host = MambaPoolHost(
+                info.buffer_info,
+                host_to_device_ratio=2,
+                host_size=2,
+                device_capacity=4,
+                layout="page_first",
+                pin_memory=False,
+            )
+        try:
+            self.assertEqual(host.size, 101)
+        finally:
+            host.destroy()
+
     def test_deepseek_v4_pool_lazy_release(self):
         pool = self._make_deepseek_v4_pool()
         self._assert_lazy_release(pool)
