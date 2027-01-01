@@ -46,8 +46,6 @@ class DeepSeekV3Detector(BaseFormatDetector):
         super().__init__()
         self.bot_token = "<｜tool▁calls▁begin｜>"
         self.eot_token = "<｜tool▁calls▁end｜>"
-        self.func_call_regex = r"<｜tool▁call▁begin｜>.*?<｜tool▁call▁end｜>"
-        self.func_detail_regex = r"<｜tool▁call▁begin｜>(.*)<｜tool▁sep｜>(.*)\n```json\n(.*)\n```<｜tool▁call▁end｜>"
         self._last_arguments = ""
         self.current_tool_id = -1
 
@@ -65,20 +63,34 @@ class DeepSeekV3Detector(BaseFormatDetector):
         """
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
-        if self.bot_token not in text:
+        if idx == -1:
             return StreamingParseResult(normal_text=normal_text, calls=[])
-        match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
+
+        # A bare end token can be part of a JSON string. The literal newline
+        # before the closing fence cannot occur inside a valid JSON string.
+        begin = "<｜tool▁call▁begin｜>"
+        end_token = "<｜tool▁call▁end｜>"
+        end = "\n```" + end_token
+        pos = idx + len(self.bot_token)
         calls = []
         try:
-            for match_result in match_result_list:
-                # Get function name
-                func_detail = re.search(self.func_detail_regex, match_result, re.DOTALL)
-                func_name = func_detail.group(2)
-                func_args = func_detail.group(3)
-                func_args = json.loads(func_args)
-                # construct match_result for parse_base_json
+            while (start := text.find(begin, pos)) != -1:
+                start += len(begin)
+                stop = text.find(end, start)
+                if stop == -1:
+                    # Preserve the plain-text fallback for a missing fence.
+                    if text.find(end_token, start) != -1:
+                        return StreamingParseResult(normal_text=text)
+                    break
+                header, args = text[start:stop].split("\n```json\n", 1)
+                # A malformed call must not borrow the next call's JSON block.
+                if end_token in header:
+                    return StreamingParseResult(normal_text=text)
+                _, func_name = header.split("<｜tool▁sep｜>", 1)
+                func_args = json.loads(args)
                 match_result = {"name": func_name, "parameters": func_args}
                 calls.extend(self.parse_base_json(match_result, tools))
+                pos = stop + len(end)
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
