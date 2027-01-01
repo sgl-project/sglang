@@ -18,6 +18,7 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 DSV4_NUM_ROUTED_EXPERTS = 384
 _MX_GROUP = 32
@@ -435,9 +436,9 @@ def _hash_route_kernel(
         logits_ptr + rows.to(tl.int64)[:, None] * stride_lm + eid, mask=m2, other=0.0
     ).to(tl.float32)
     # triton_hash_topk's weight expression, unscaled
-    wt = tl.sqrt(tl.maximum(lg, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(lg))))
+    wt = tl.sqrt(tl.maximum(lg, 0.0) + libdevice.log1p(tl.exp(-tl.abs(lg))))
     wt = tl.where(m2, wt, 0.0)
-    out_w = wt / tl.sum(wt, axis=1)[:, None]
+    out_w = wt / (tl.sum(wt, axis=1)[:, None] + 1e-20)
     out_i = eid
     if HAS_MAP:
         out_i = tl.load(map_ptr + eid, mask=m2, other=0).to(tl.int32)

@@ -169,6 +169,9 @@ class TestRocmDsv4MegaRoute(CustomTestCase):
                     0, EXPERTS, (vocab, TOPK), device=self.dev, generator=g
                 ).to(torch.int32)
                 input_ids = torch.randint(0, vocab, (m,), device=self.dev, generator=g)
+                # log(1 + exp(x)) rounds to 0 at -20 in fp32; exp(x) underflows at -120.
+                for row, val in enumerate((-20.0, -120.0)):
+                    logits[row, tid2eid[input_ids[row]].long()] = val
                 dmap = (
                     torch.randperm(EXPERTS, device=self.dev, generator=g)
                     if use_map

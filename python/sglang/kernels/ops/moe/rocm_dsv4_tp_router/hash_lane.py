@@ -9,6 +9,7 @@ from typing import Tuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 N_COLS = 7168
 NGRP = N_COLS // 32
@@ -50,12 +51,12 @@ def _hash_route_kernel(
             mask=rmask2,
             other=0.0,
         ).to(tl.float32)
-        sp = tl.maximum(lg, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(lg)))
+        sp = tl.maximum(lg, 0.0) + libdevice.log1p(tl.exp(-tl.abs(lg)))
         wt = tl.sqrt(sp)
         wt = tl.where(rmask2, wt, 0.0)
         s = tl.sum(wt, axis=1)
         is_sh = kcol[None, :] == TOPK
-        out_w = tl.where(is_sh, shared_w, wt / s[:, None])
+        out_w = tl.where(is_sh, shared_w, wt / (s[:, None] + 1e-20))
         out_i = tl.where(is_sh, NE, eid)
         wm = rmask[:, None] & (kcol[None, :] < WIDTH)
         off = rows[:, None] * WIDTH + kcol[None, :]
