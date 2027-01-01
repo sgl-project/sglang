@@ -164,8 +164,8 @@ class TreeCoreDefaultCompatibilityTest(CustomTestCase):
         tree_core_registry._RUST_TREE_CORE_MANIFEST.is_file.return_value = True
         tree_core_registry._RUST_TREE_CORE_MANIFEST.parent.parent = self.workspace
 
-    def test_source_install_defaults_to_rust_on_cpu_and_cuda(self):
-        for device in ("cpu", "cuda:1"):
+    def test_source_install_defaults_to_rust_on_cpu_cuda_and_xpu(self):
+        for device in ("cpu", "cuda:1", "xpu:1"):
             with self.subTest(device=device):
                 params = _cache_init_params()
                 params.token_to_kv_pool_allocator = SimpleNamespace(device=device)
@@ -230,7 +230,7 @@ class TreeCoreDefaultCompatibilityTest(CustomTestCase):
 
     def test_unsupported_device_uses_python(self):
         params = _cache_init_params()
-        params.token_to_kv_pool_allocator = SimpleNamespace(device="xpu:0")
+        params.token_to_kv_pool_allocator = SimpleNamespace(device="mps")
         self.assertEqual(select_tree_core_backend(params), "python")
 
     def test_explicit_rust_uses_the_same_compatibility_fallback(self):

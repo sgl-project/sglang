@@ -1,8 +1,4 @@
-"""DeepSeek-V4 MXFP4 expert backend backed by FlashInfer CUTLASS MoE.
-
-``Fp8Config`` selects this backend for SM90 and SM120; SM100 uses the
-TRT-LLM implementation.
-"""
+"""FlashInfer CUTLASS MXFP4 experts on SM90 and Blackwell."""
 
 from __future__ import annotations
 
@@ -14,8 +10,8 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
-from sglang.srt.runtime_context import get_exec, get_platform
-from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0, round_up
 
 # Suppress TRT-LLM CUTLASS trace logs without overriding user configuration.
 os.environ.setdefault("TLLM_LOG_LEVEL", "INFO")
@@ -64,16 +60,28 @@ def _preprocess_humming_in_expert_chunks(
 
 
 class Mxfp4FlashinferCutlassMoEMethod:
-    """FlashInfer MXFP4 MoE: W4A16/W4A8 on SM90 and W4A8 on SM120."""
+    """FlashInfer MXFP4 MoE: W4A16/W4A8 on SM90 and W4A8 on Blackwell."""
 
     fuse_routed_scaling_factor_in_topk = True
 
     def __init__(self, fp8_method, prefix: str):
         if not is_flashinfer_available():
             raise RuntimeError("Mxfp4FlashinferCutlassMoEMethod requires FlashInfer.")
-        self._use_mxfp8_act_scaling = get_platform().is_sm120
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            _worker_device_capability,
+        )
+
+        # The layout follows this worker's GPU; the platform flags describe
+        # device 0, which is not this one under --base-gpu-id.
+        major, minor = _worker_device_capability()
+        self._sm = major * 10 + minor
+        self._use_mxfp8_act_scaling = major in (10, 12)
         precision = get_exec().moe.flashinfer_mxfp4_moe_precision
-        # precision=fp8 is an SM90 knob (Humming W4A8); on SM120 the MXFP8
+        if major == 10 and precision == "bf16":
+            raise ValueError(
+                "MXFP4 with a post-SiLU clamp requires MXFP8 activations on SM10x."
+            )
+        # precision=fp8 is an SM90 knob (Humming W4A8); on Blackwell the MXFP8
         # activation path already computes in FP8, so the flag is simply inert
         # there rather than an error -- one config can move across hardware.
         self._use_sm90_humming = not self._use_mxfp8_act_scaling and precision == "fp8"
@@ -97,20 +105,20 @@ class Mxfp4FlashinferCutlassMoEMethod:
         params_dtype,
         **extra_weight_attrs,
     ):
-        # Both CUTLASS paths require dimensions aligned to 128.
-        if hidden_size % 128 != 0 or intermediate_size_per_partition % 128 != 0:
+        alignment = 128 if self._use_sm90_humming else _GROUP_SIZE
+        if hidden_size % 128 or intermediate_size_per_partition % alignment:
             raise ValueError(
-                "Mxfp4FlashinferCutlassMoEMethod requires hidden_size and "
-                "intermediate_size_per_partition to be multiples of 128 "
-                f"(got hidden={hidden_size}, "
-                f"intermediate={intermediate_size_per_partition})."
+                f"MXFP4 CUTLASS requires hidden_size ({hidden_size}) divisible by 128 "
+                f"and intermediate_size_per_partition ({intermediate_size_per_partition}) "
+                f"divisible by {alignment}."
             )
-        # Keep checkpoint scales in native E8M0 instead of staging them as FP32.
+        # FusedMoE slices the checkpoint by its logical TP width and zero-fills
+        # the tail of each gate, up and down buffer independently.
         self._fp8.create_weights(
             layer,
             num_experts,
             hidden_size,
-            intermediate_size_per_partition,
+            round_up(intermediate_size_per_partition, 128),
             params_dtype,
             fp4_scale_dtype=torch.float8_e8m0fnu,
             **extra_weight_attrs,
@@ -173,7 +181,6 @@ class Mxfp4FlashinferCutlassMoEMethod:
         if getattr(layer, "_mega_moe_weights_built", False):
             return
 
-        arch = "SM120" if self._use_mxfp8_act_scaling else "SM90"
         precision = (
             "W4A8" if self._use_sm90_humming or self._use_mxfp8_act_scaling else "W4A16"
         )
@@ -184,7 +191,7 @@ class Mxfp4FlashinferCutlassMoEMethod:
         )
         log_info_on_rank0(
             logger,
-            f"Preparing DSv4 MXFP4 experts for FlashInfer {arch} CUTLASS {precision} "
+            f"Preparing MXFP4 experts for FlashInfer SM{self._sm} CUTLASS {precision} "
             f"(layer: {self.prefix}{chunk_info})...",
         )
 
@@ -206,7 +213,7 @@ class Mxfp4FlashinferCutlassMoEMethod:
                 not layer.w13_weight.is_contiguous()
                 or not layer.w2_weight.is_contiguous()
             ):
-                raise ValueError("SM120 FlashInfer MXFP4 weights must be contiguous.")
+                raise ValueError("FlashInfer MXFP4 weights must be contiguous.")
             for scale_u8 in (w13_scale_u8, w2_scale_u8):
                 scale_u8.copy_(block_scale_interleave(scale_u8).reshape_as(scale_u8))
         else:
@@ -267,7 +274,7 @@ class Mxfp4FlashinferCutlassMoEMethod:
                 layer.w2_weight_scale_inv = Parameter(w2_s_il, requires_grad=False)
 
         layer._dsv4_mxfp4_backend = (
-            "flashinfer_cutlass_sm120"
+            f"flashinfer_cutlass_sm{self._sm}"
             if self._use_mxfp8_act_scaling
             else (
                 "flashinfer_cutlass_sm90_fp8"

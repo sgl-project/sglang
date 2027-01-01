@@ -3,9 +3,13 @@ title: LLaDA 2.1
 metatags:
     description: "Deploy LLaDA 2.1 with SGLang - large-scale discrete diffusion language model with parallel token generation, iterative denoising, MoE architecture, and reinforcement learning for reasoning."
 modalities: [text]
+capabilities: [dllm, moe]
 ---
 
-import { LLaDA21Deployment } from '/src/snippets/autoregressive/llada-21-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=dllm">dLLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/inclusionAI/llada-21.jsx";
 
 ## 1. Model Introduction
 
@@ -74,7 +78,7 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, and decoding mode. SGLang supports serving LLaDA-2.1 on NVIDIA H100, H200, B200, AMD MI300X, MI325X, MI355X GPUs, and Intel Xeon CPUs.
 
-<LLaDA21Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -159,7 +163,7 @@ This section provides deployment configurations optimized for different hardware
 Start the server using the command generated above, for example on NVIDIA GPUs:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path inclusionAI/LLaDA2.1-mini \
   --dllm-algorithm JointThreshold \
   --tp 1 \
@@ -174,7 +178,7 @@ python -m sglang.launch_server \
 On Intel Xeon CPUs:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path inclusionAI/LLaDA2.1-mini \
   --device cpu \
   --disable-overlap-schedule \
@@ -448,7 +452,7 @@ This section uses **industry-standard configurations** for comparable benchmark 
 **Model Deployment:**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path inclusionAI/LLaDA2.1-mini \
   --dllm-algorithm JointThreshold \
   --tp 1 \
@@ -575,7 +579,7 @@ Max ITL (ms):                            92.08
 **Model Deployment:**
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path inclusionAI/LLaDA2.1-flash \
   --dllm-algorithm JointThreshold \
   --tp 4 \

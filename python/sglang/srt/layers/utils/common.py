@@ -57,13 +57,21 @@ def strict_contiguous(x: torch.Tensor) -> torch.Tensor:
 
 
 def copy_or_rebind_param(
-    module: torch.nn.Module, name: str, new_value: torch.Tensor
+    module: torch.nn.Module,
+    name: str,
+    new_value: torch.Tensor,
+    *,
+    match_stride: bool = False,
 ) -> None:
     """Keep parameter identities stable for CUDA graph reuse and hot reload."""
     new_value = new_value.detach()
     param = getattr(module, name, None)
     if isinstance(param, Parameter):
-        if param.data.shape == new_value.shape and param.data.dtype == new_value.dtype:
+        if (
+            param.shape == new_value.shape
+            and param.dtype == new_value.dtype
+            and (not match_stride or param.stride() == new_value.stride())
+        ):
             param.data.copy_(new_value)
         else:
             param.data = new_value
@@ -167,3 +175,27 @@ def bind_or_assign(target, source):
         return target
     else:
         return source
+
+
+def linear_accepts_fp8_tuple(linear: torch.nn.Module) -> bool:
+    quant_method = getattr(linear, "quant_method", None)
+    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
+        getattr(quant_method, "block_quant", False)
+        or getattr(quant_method, "use_mxfp8", False)
+    )
+
+
+def select_fused_ar_input_for_linear(hidden_states, linear: torch.nn.Module):
+    """Pick the member of a fused-AR output tuple that ``linear`` can consume."""
+    if not isinstance(hidden_states, tuple):
+        return hidden_states
+    if len(hidden_states) == 3:
+        hs_bf16, hs_fp8, hs_scale = hidden_states
+        if linear_accepts_fp8_tuple(linear):
+            return (hs_fp8, hs_scale)
+        return hs_bf16
+    if len(hidden_states) == 2 and linear_accepts_fp8_tuple(linear):
+        return hidden_states
+    raise TypeError(
+        f"{linear.__class__.__name__} cannot consume fused AR quant tuple input"
+    )

@@ -35,7 +35,7 @@ from sglang.srt.layers.moe.moe_runner.deep_gemm import (
 from sglang.srt.layers.moe.moe_runner.deep_gemm import (
     post_permute_deep_gemm_to_deepep_normal as _shared_post_permute,
 )
-from sglang.srt.layers.offloader import get_offloader
+from sglang.srt.layers.offloader import forbid_copy_engine_usage
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import dispose_tensor
 
@@ -59,12 +59,11 @@ def pre_permute_deepep_ll_to_deep_gemm(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> DeepGemmRunnerInput:
-    hidden_states, hidden_states_scale, topk_ids, topk_weights, masked_m, expected_m = (
-        dispatch_output
-    )
-
-    running_state["topk_ids"] = topk_ids
-    running_state["topk_weights"] = topk_weights
+    # Attribute access: DeepEPLLDispatchOutput grows optional trailing fields.
+    hidden_states = dispatch_output.hidden_states
+    hidden_states_scale = dispatch_output.hidden_states_scale
+    running_state["topk_ids"] = dispatch_output.topk_ids
+    running_state["topk_weights"] = dispatch_output.topk_weights
     running_state["hidden_states_shape"] = hidden_states.shape
     running_state["hidden_states_dtype"] = hidden_states.dtype
     running_state["hidden_states_device"] = hidden_states.device
@@ -83,8 +82,8 @@ def pre_permute_deepep_ll_to_deep_gemm(
         hidden_states=hidden_states,
         hidden_states_scale=hidden_states_scale,
         use_masked_gemm=True,
-        masked_m=masked_m,
-        expected_m=expected_m,
+        masked_m=dispatch_output.masked_m,
+        expected_m=dispatch_output.expected_m,
         activation_scale_block_size=activation_scale_block_size,
     )
 
@@ -164,7 +163,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
     m_indices = buffer_init(all_tokens, device=hidden_states.device, dtype=torch.int32)
     output_index = torch.empty_like(topk_ids)
 
-    if get_offloader().forbid_copy_engine_usage:
+    if forbid_copy_engine_usage():
         num_recv_tokens_per_expert_gpu = copy_list_to_gpu_no_ce(
             num_recv_tokens_per_expert
         )

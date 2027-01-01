@@ -58,23 +58,13 @@ def _transformer_config(**overrides):
 
 
 def _projector_model(projector_type="domino"):
-    model = DFlashDraftModel.__new__(DFlashDraftModel)
-    nn.Module.__init__(model)
-    model.projector_type = projector_type
-    model.config = SimpleNamespace(hidden_size=8)
-    model.layers = nn.ModuleList()
-    model.corrector = None
-    if projector_type == "domino":
-        model.prefix_gru = nn.GRU(8, 4, batch_first=True, bias=False)
-        model.embed_proj = nn.Sequential(
-            nn.Linear(12, 5, bias=False),
-            nn.SiLU(),
-            nn.Linear(5, 31, bias=False),
-        )
-    else:
-        model.prefix_gru = None
-        model.embed_proj = None
-    return model
+    config = _domino_config()
+    if projector_type is None:
+        del config.dflash_config["projector_type"]
+    with patch.object(DFlashDraftModel, "decoder_layer_cls") as layer_cls:
+        layer_cls.return_value = nn.Module()
+        layer_cls.return_value.self_attn = nn.Identity()
+        return DFlashDraftModel(config)
 
 
 def _projector_weights(model):
@@ -200,7 +190,7 @@ class TestDFlashDominoWeights(CustomTestCase):
             model.load_weights(weights.items())
 
     def test_projector_weights_require_domino_config(self):
-        model = _projector_model(projector_type="domnio")
+        model = _projector_model(projector_type=None)
         with self.assertRaisesRegex(ValueError, "projector_type"):
             model.load_weights([("prefix_gru.weight_ih_l0", torch.empty(12, 8))])
 

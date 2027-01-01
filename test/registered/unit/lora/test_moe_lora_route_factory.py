@@ -26,24 +26,6 @@ def _load(name, source):
     return module
 
 
-_VIEW = _load("_route_view", "sglang/kernels/ops/lora/common/route_view.py")
-_TRITON = SimpleNamespace(
-    jit=lambda function: function,
-    cdiv=lambda value, divisor: (value + divisor - 1) // divisor,
-    language=SimpleNamespace(),
-)
-with patch.dict(
-    sys.modules,
-    {
-        "triton": _TRITON,
-        "triton.language": _TRITON.language,
-        "sglang.kernels.ops.lora.common.route_view": _VIEW,
-        "sglang.kernels.ops.lora.moe.virtual_experts": SimpleNamespace(
-            _align_block_size_jit=None
-        ),
-    },
-):
-    ROUTING = _load("_route_factory", "sglang/kernels/ops/lora/common/routing.py")
 Workspace = _load("_route_workspace", "sglang/srt/lora/workspace.py").LoraWorkspace
 
 

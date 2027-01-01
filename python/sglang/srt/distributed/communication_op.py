@@ -7,7 +7,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed
 
-from sglang.srt.runtime_context import is_control_broadcast_local
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    is_control_broadcast_local,
+)
 from sglang.srt.utils import broadcast_pyobj
 
 from .parallel_state import (
@@ -94,7 +98,7 @@ def broadcast_tensor_dict(
     return get_tp_group().broadcast_tensor_dict(tensor_dict, src)
 
 
-def attn_cp_tp_broadcast_pyobj(data: Any) -> Any:
+def attn_cp_tp_broadcast_pyobj(data: Any, **kwargs) -> Any:
     """Broadcast from the (attn-TP 0, attn-CP 0) rank to every rank of its DP shard."""
     # attn-TP and attn-CP are orthogonal factors of the shard and no single group
     # covers both. The attn-TP 0 ranks first share it along CP, which makes every
@@ -103,11 +107,11 @@ def attn_cp_tp_broadcast_pyobj(data: Any) -> Any:
     cp_group = get_attn_cp_group()
     if cp_group.world_size > 1 and tp_group.rank_in_group == 0:
         data = broadcast_pyobj(
-            data, cp_group.rank, cp_group.cpu_group, src=cp_group.ranks[0]
+            data, cp_group.rank, cp_group.cpu_group, src=cp_group.ranks[0], **kwargs
         )
     if tp_group.world_size > 1:
         data = broadcast_pyobj(
-            data, tp_group.rank, tp_group.cpu_group, src=tp_group.ranks[0]
+            data, tp_group.rank, tp_group.cpu_group, src=tp_group.ranks[0], **kwargs
         )
     return data
 
@@ -140,6 +144,19 @@ def control_request_all_gather_object(obj: Any) -> List[Any]:
             )
             gathered = [o for rank_objs in per_rank for o in rank_objs]
     return gathered
+
+
+def all_reduce_launch_ranks(
+    values: list[int], *, op: torch.distributed.ReduceOp
+) -> list[int]:
+    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
+    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
+        return list(values)
+    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
+    torch.distributed.all_reduce(
+        reduced, op=op, group=get_parallel().world_group.cpu_group
+    )
+    return reduced.tolist()
 
 
 def attention_tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
