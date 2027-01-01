@@ -273,8 +273,8 @@ class GPTQIntelAMXMoEKernel:
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         activation = self.moe_runner_config.activation
-        assert activation in ("silu", "gelu"), (
-            f"Only SiLU and GELU activations are supported, got {activation}."
+        assert activation in ("silu", "gelu", "relu2"), (
+            f"Only SiLU, GELU and ReLU2 activations are supported, got {activation}."
         )
 
         x = dispatch_output.hidden_states

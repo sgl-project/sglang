@@ -124,11 +124,21 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
 
         extra_weight_attrs.update({"quant_method": strategy, "is_transposed": True})
 
+        # Non-gated activations (e.g. relu2) have no gate half in w13. Size w13
+        # to the real up_proj width so the loader shards it per TP rank.
+        moe_runner_config = getattr(layer, "moe_runner_config", None)
+        is_gated = moe_runner_config is None or moe_runner_config.is_gated
+        w13_n = (
+            2 * intermediate_size_per_partition
+            if is_gated
+            else intermediate_size_per_partition
+        )
+
         w13_qweight = torch.nn.Parameter(
             torch.empty(
                 num_experts,
                 hidden_size // pack_factor,
-                2 * intermediate_size_per_partition,
+                w13_n,
                 dtype=torch.int32,
             ),
             requires_grad=False,
@@ -152,7 +162,7 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
             torch.empty(
                 num_experts,
                 scales_size13,
-                2 * intermediate_size_per_partition,
+                w13_n,
                 dtype=params_dtype,
             ),
             requires_grad=False,
@@ -171,7 +181,7 @@ class GPTQIntelAMXMoEScheme(GPTQMoESchemeBase):
             torch.empty(
                 num_experts,
                 scales_size13,
-                2 * intermediate_size_per_partition // pack_factor,
+                w13_n // pack_factor,
                 dtype=torch.int32,
             ),
             requires_grad=False,

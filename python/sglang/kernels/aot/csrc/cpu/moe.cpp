@@ -905,17 +905,14 @@ at::Tensor fused_experts_cpu(
     const std::optional<std::string>& activation) {
   const CPUActMethod act_func = act_method_from_string(activation, alpha.has_value(), limit.has_value());
   const bool is_relu2 = act_func == CPUActMethod::relu2;
-  // The int8 kernel only supports SiLU; int4 supports SiLU and GELU; relu2 is UNQUANT only.
+  // The int8 kernel only supports SiLU; int4 supports SiLU, GELU and ReLU2.
   TORCH_CHECK(
       !(moe_comp_method == CPUQuantMethod::INT8_W8A8) || act_func == CPUActMethod::silu_and_mul,
       "fused_experts_cpu: INT8_W8A8 supports activation='silu' only");
   TORCH_CHECK(
       moe_comp_method != CPUQuantMethod::INT4_W4A8 || act_func == CPUActMethod::silu_and_mul ||
-          act_func == CPUActMethod::gelu_and_mul,
-      "fused_experts_cpu: INT4_W4A8 supports activation='silu' or 'gelu'");
-  TORCH_CHECK(
-      !is_relu2 || moe_comp_method == CPUQuantMethod::BF16,
-      "fused_experts_cpu: activation='relu2' is only supported for unquantized weights");
+          act_func == CPUActMethod::gelu_and_mul || act_func == CPUActMethod::relu2,
+      "fused_experts_cpu: INT4_W4A8 supports activation='silu', 'gelu' or 'relu2'");
 
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
@@ -948,8 +945,10 @@ at::Tensor fused_experts_cpu(
 
   int64_t M = hidden_states.size(0);
   int64_t K = hidden_states.size(1);
-  int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
-                                                           : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
+  int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8
+                  ? (is_relu2 ? w1_scale.value().size(1) * w1_scale.value().size(3)
+                              : w1_scale.value().size(1) * w1_scale.value().size(3) / 2)
+                  : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
 
