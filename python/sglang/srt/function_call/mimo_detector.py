@@ -190,9 +190,15 @@ class MiMoDetector(BaseFormatDetector):
                         last_end = match.end()
                         continue
                 calls.extend(self.parse_base_json(parsed, tools))
+                # Whitespace around accepted calls is framing, not content.
+                gap = text[last_end : match.start()]
+                if gap.strip():
+                    normal_text += gap
+                last_end = match.end()
 
-            last_end = match.end()
-
+        tail = text[last_end:]
+        if tail.strip():
+            normal_text += tail
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
     def parse_streaming_increment(
