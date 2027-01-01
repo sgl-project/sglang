@@ -492,9 +492,10 @@ def _stream_sub_batch(
                 return
             chunk = chunk.decode("utf-8")
             if chunk and chunk.startswith("data:"):
-                if chunk == "data: [DONE]":
+                payload = chunk[5:].strip()
+                if payload == "[DONE]":
                     break
-                data = json.loads(chunk[5:].strip("\n"))
+                data = json.loads(payload)
                 if "error" in data:
                     raise RuntimeError(f"Request has failed. {data}.")
 
