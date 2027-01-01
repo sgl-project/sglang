@@ -189,6 +189,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     apply_nemotron_shortcut_launch_defaults(server_args)
 
     from sglang.srt.arg_groups.kv_cache_hook import (
+        handle_bf16_kv_cache_compatibility,
         handle_cache_compatibility,
         handle_indexer_kv_cache_compatibility,
         handle_int8_kv_cache_compatibility,
@@ -330,6 +331,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_int8_kv_cache_compatibility, server_args)
     run_hook(handle_indexer_kv_cache_compatibility, server_args)
     run_hook(handle_platform_kv_cache_dtype_compatibility, server_args)
+    run_hook(handle_bf16_kv_cache_compatibility, server_args)
     run_post_process_pass(server_args, _page_size_default)
     run_hook(handle_amd_specifics, server_args)
     run_hook(handle_nccl_pre_warm, server_args)
