@@ -9,6 +9,10 @@ from typing import Any, cast
 from huggingface_hub import hf_hub_download, snapshot_download
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    maybe_download_model,
+    verify_model_config_and_directory,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -31,10 +35,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.
     Ideogram4ProgressiveDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    maybe_download_model,
-    verify_model_config_and_directory,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -175,6 +175,12 @@ class Ideogram4Pipeline(LoRAPipeline, ComposedPipelineBase):
     decoding_stage_cls = Ideogram4DecodingStage
 
     def create_pipeline_stages(self, server_args: ServerArgs):
+        if (server_args.ring_degree or 1) > 1:
+            raise NotImplementedError(
+                "Ideogram 4/4.6 sequence parallelism does not support ring_degree > 1 "
+                "on its masked attention path; use --ulysses-degree and/or "
+                "--kv-gather-degree (or --sp-degree) instead."
+            )
         self.add_stage(InputValidationStage())
         self.add_stage_factory(
             RoleType.ENCODER,

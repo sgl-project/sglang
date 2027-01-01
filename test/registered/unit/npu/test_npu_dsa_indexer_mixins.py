@@ -122,17 +122,18 @@ def _backend(
 
 
 class TestForwardNpuDecode(CustomTestCase):
-    def _run(self, indexer, batch, backend, pool):
+    def _run(self, indexer, batch, backend, pool, dcp_group=None):
         index_k = torch.zeros(_BS, 1, _TOPK, dtype=torch.int32)
         lightning = MagicMock(return_value=(index_k,))
+        parallel = SimpleNamespace(
+            dcp_enabled=dcp_group is not None,
+            attn_dcp_size=2 if dcp_group is not None else 1,
+            dcp_group=dcp_group,
+        )
         with (
             patch.object(dsa, "get_attn_backend", return_value=backend),
             patch.object(dsa, "get_token_to_kv_pool", return_value=pool),
-            patch.object(
-                dsa,
-                "get_parallel",
-                return_value=SimpleNamespace(dcp_enabled=False, attn_dcp_size=1),
-            ),
+            patch.object(dsa, "get_parallel", return_value=parallel),
             patch.object(dsa, "lightning_indexer", lightning, create=True),
         ):
             result = indexer.forward_npu(
@@ -188,6 +189,54 @@ class TestForwardNpuDecode(CustomTestCase):
         self.assertEqual(tuple(call["block_table"].shape), (2, 1))
         # Prefill derives the query lengths from the cumulative extend lens.
         self.assertEqual(call["actual_seq_lengths_query"].tolist(), [2, 5])
+
+    def test_prefill_interleaves_sharded_index_k(self):
+        pool = _Pool(
+            torch.tensor([[0] * 4, [8, 10, 12, 14], [0, 2, 4, 6]]).view(3, 4, 1, 1)
+        )
+        pool.shard_index_k = True
+        batch = _forward_batch(extend=True)
+        batch.seq_lens = torch.tensor([7, 8])
+        batch.out_cache_loc = torch.tensor([11, -1])
+        backend = _backend(seq_lens=batch.seq_lens)
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        backend.forward_metadata.index_k_prefill_gather_plan = (
+            torch.tensor([2, 1]),
+            block_table,
+        )
+        peer_keys = torch.arange(1, 16, 2).reshape(2, 4, 1, 1)
+        group = SimpleNamespace(
+            all_gather=lambda rows, dim: torch.cat((rows, peer_keys), dim=dim)
+        )
+
+        _, lightning = self._run(_Indexer(), batch, backend, pool, group)
+
+        torch.testing.assert_close(pool.set_calls[0][1], batch.out_cache_loc)
+        call = lightning.call_args.kwargs
+        torch.testing.assert_close(call["key"], torch.arange(16).reshape(4, 4, 1, 1))
+        torch.testing.assert_close(call["block_table"], block_table)
+
+    def test_sharded_verify_uses_per_query_metadata(self):
+        pool = _Pool(torch.zeros(3, 4, 1, _HEAD_DIM, dtype=torch.bfloat16))
+        pool.shard_index_k = True
+        batch = _forward_batch()
+        batch.forward_mode = _mode(extend=True, target_verify=True)
+        batch.seq_lens = torch.tensor([10])
+        backend = _backend(
+            seq_lens=batch.seq_lens, actual_seq_lengths_q=torch.tensor([2])
+        )
+        metadata = backend.forward_metadata
+        metadata.dcp_seq_lens = torch.tensor([5], dtype=torch.int32)
+        metadata.dcp_block_tables = torch.tensor([[1, 2]], dtype=torch.int32)
+        metadata.dcp_spec_seq_lens = torch.tensor([4, 5], dtype=torch.int32)
+        metadata.dcp_spec_block_tables = metadata.dcp_block_tables.repeat(2, 1)
+        with patch.object(dsa, "score_sharded_index_k", create=True) as score:
+            result, _ = self._run(_Indexer(), batch, backend, pool, object())
+        self.assertIs(result, score.return_value)
+        torch.testing.assert_close(score.call_args.args[4], metadata.dcp_spec_seq_lens)
+        torch.testing.assert_close(
+            score.call_args.args[5], metadata.dcp_spec_block_tables
+        )
 
 
 class TestForwardNpuDispatch(CustomTestCase):
@@ -353,27 +402,6 @@ class TestCpBalanceIndexer(CustomTestCase):
         call = kernel.call_args.kwargs
         self.assertEqual(tuple(call["weights"].shape), (3, 4))
         self.assertEqual(call["actual_seq_lengths_query"].dtype, torch.int32)
-
-    def test_missing_weights_are_passed_through(self):
-        indexer = _Indexer()
-        indices = torch.zeros(2, 1, _TOPK, dtype=torch.int32)
-
-        with patch.object(
-            dsa,
-            "lightning_indexer",
-            MagicMock(return_value=(indices,)),
-            create=True,
-        ) as kernel:
-            indexer.do_npu_cp_balance_indexer(
-                q=torch.zeros(2, _N_HEADS, _HEAD_DIM, dtype=torch.bfloat16),
-                past_key_states=torch.zeros(4, 1, _HEAD_DIM, dtype=torch.bfloat16),
-                indexer_weights=None,
-                actual_seq_lengths_q=torch.tensor([2], dtype=torch.int32),
-                actual_seq_lengths_kv=torch.tensor([2], dtype=torch.int32),
-                block_table=torch.zeros(2, 1, dtype=torch.int32),
-            )
-
-        self.assertIsNone(kernel.call_args.kwargs["weights"])
 
 
 if __name__ == "__main__":

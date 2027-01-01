@@ -30,7 +30,7 @@ class BasicAPIContractMixin:
         self.assertEqual(resp.status_code, 200)
 
     def test_get_server_info(self):
-        resp = requests.get(self.base_url + "/get_server_info", timeout=10)
+        resp = requests.get(self.base_url + "/server_info", timeout=10)
         self.assertEqual(resp.status_code, 200)
         info = resp.json()
         # Must expose at least some scheduler/server-args bundle.
@@ -38,7 +38,7 @@ class BasicAPIContractMixin:
         self.assertGreater(len(info), 0)
 
     def test_get_model_info(self):
-        resp = requests.get(self.base_url + "/get_model_info", timeout=10)
+        resp = requests.get(self.base_url + "/model_info", timeout=10)
         self.assertEqual(resp.status_code, 200)
         info = resp.json()
         self.assertIn("model_path", info)

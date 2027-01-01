@@ -18,7 +18,7 @@ from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.inkling_common.sconv import ShortConvolution
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -559,6 +559,9 @@ class TestInklingCheckpointIndices(CustomTestCase):
                             InklingShortConvHybridAttnBackend
                         )
                         wrapper.full_attn_backend = Mock()
+                        wrapper.full_attn_backend.resolve.return_value = (
+                            SimpleNamespace(use_sliding_window_kv_pool=True)
+                        )
                         wrapper.short_conv_backend = backend
                         wrapper.attn_backend_list = [wrapper.full_attn_backend, backend]
                         steps.append((wrapper, backend, pool))
@@ -569,6 +572,7 @@ class TestInklingCheckpointIndices(CustomTestCase):
                     batch.extend_seq_lens = torch.tensor([4], device="cuda")
                     batch.extend_prefix_lens = None
                     batch.extend_num_tokens = 4
+                    batch.input_ids = torch.zeros(4, dtype=torch.int64, device="cuda")
                     batch.spec_info = EagleDraftExtendInput(
                         num_accept_tokens=torch.tensor([3], device="cuda")
                     )
@@ -599,13 +603,16 @@ class TestInklingCheckpointIndices(CustomTestCase):
                         planned = common.prepare_for_draft_extend(
                             batch.spec_info,
                             schedule_batch,
-                            torch.zeros(4, dtype=torch.int64, device="cuda"),
+                            batch.input_ids,
                             4,
                             runner,
                             graph_runner,
                             return_hidden_states_before_norm=False,
                         )
                     self.assertIs(planned, batch)
+                    batch.mark_forward_metadata_ready.assert_called_once_with(
+                        replan_equivalent=True
+                    )
                     destinations = []
                     # Inspect the real pre-plan, then repeat step 0 and enter step 1.
                     for index in (0, 0, 1):
@@ -652,6 +659,42 @@ class TestInklingCheckpointIndices(CustomTestCase):
                         torch.testing.assert_close(cache, expected, rtol=0, atol=0)
                     if not static:
                         self.assertFalse(torch.equal(destinations[0], destinations[-1]))
+
+    def test_eager_draft_extend_indexes_padded_tokens(self):
+        from sglang.srt.speculative import eagle_worker_common as common
+        from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+
+        backend, _, _, slots = self.make_backend(static=True, draft_token_num=4)
+        full = Mock(use_sliding_window_kv_pool=False)
+        full.resolve.return_value = full
+        full.get_cuda_graph_seq_len_fill_value.return_value = 1
+        wrapper = InklingShortConvHybridAttnBackend(full, backend, [0])
+        batch = common.ForwardBatch(
+            forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+            batch_size=1,
+            input_ids=torch.arange(4, device="cuda"),
+            positions=torch.arange(2, 6, device="cuda"),
+            req_pool_indices=torch.tensor([1], device="cuda"),
+            seq_lens=torch.tensor([6], device="cuda"),
+            seq_lens_sum=6,
+            out_cache_loc=torch.arange(1, 5, device="cuda"),
+            extend_num_tokens=4,
+            extend_seq_lens=torch.tensor([4], device="cuda"),
+            extend_prefix_lens=torch.tensor([2], device="cuda"),
+            mamba_track_indices=slots[-1:],
+            spec_info=EagleDraftExtendInput(num_tokens_per_req=4),
+        )
+        common.init_draft_extend_metadata(batch, wrapper)
+        self.assertFalse(batch.needs_forward_metadata_init())
+
+        batch.batch_size = 2
+        batch._pad_inputs_to_size(SimpleNamespace(attn_backend=wrapper), 8, 2)
+        self.assertTrue(batch.needs_forward_metadata_init())
+        wrapper.init_forward_metadata(batch)
+        metadata = backend.sconv_metadata
+        self.assertEqual(metadata.precomputed["si"].tolist(), [0] * 4 + [1] * 4)
+        self.assertEqual(metadata.cache_indices.numel(), 2)
+        self.assertEqual(metadata.track_cache_indices.numel(), 2)
 
     def test_static_draft_staging_keeps_checkpoint_metadata(self):
         from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
@@ -732,10 +775,14 @@ class TestInklingCheckpointIndices(CustomTestCase):
         worker = SimpleNamespace(
             draft_runner=model_runner,
             speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
+            topk=1,
+            hot_token_id=None,
             seed_dsa_topk_from_draft_extend=False,
+            dsa_seed_topk_width=None,
             mtp_model_runner=lambda step: model_runner,
             draft_runtime=STOCK_EAGLE_DRAFT_RUNTIME,
             use_rejection_sampling=False,
+            vocab_shard_draft=False,
         )
         runtime = SimpleNamespace(
             mamba=SimpleNamespace(enable_mamba_extra_buffer=tracking),
@@ -800,6 +847,13 @@ class TestInklingCheckpointIndices(CustomTestCase):
             stack.enter_context(
                 patch.object(eagle.EAGLEDraftExtendCudaGraphRunner, "capture")
             )
+            stack.enter_context(
+                patch.object(
+                    eagle.EAGLEDraftExtendCudaGraphRunner,
+                    "captures_top1",
+                    return_value=False,
+                )
+            )
             return eagle.EAGLEDraftExtendCudaGraphRunner(worker).buffers
 
     def _make_draft_checkpoint_runner(self, multilayer, static, tracking, fused=False):
@@ -845,6 +899,7 @@ class TestInklingCheckpointIndices(CustomTestCase):
         runner.buffers = buffers
         runner.captured_req_width = 4
         runner.forward_mode = ForwardMode.DRAFT_EXTEND_V2
+        runner.capture_hidden_mode = CaptureHiddenMode.LAST
         runner.extend_seq_lens_cpu = [4] * 4
         runner.require_mlp_tp_gather = False
         runner.require_attn_tp_gather = False
@@ -861,7 +916,10 @@ class TestInklingCheckpointIndices(CustomTestCase):
             supports_draft_extend_metadata_staging=False
         )
         runner.draft_extend_attn_backend = backend
-        runner.eagle_worker = SimpleNamespace(draft_extend_attn_backend_list=[backend])
+        runner.eagle_worker = SimpleNamespace(
+            draft_extend_attn_backend_list=[backend],
+            _draft_step_capture_mode=lambda step, mode: mode,
+        )
         runner.model_runner = SimpleNamespace(
             model_config=SimpleNamespace(model_is_mrope=False),
             spec_algorithm=SimpleNamespace(is_standalone=lambda: False),
@@ -1035,6 +1093,12 @@ class TestInklingCheckpointIndices(CustomTestCase):
             patch.object(eagle, "maybe_flashinfer_autotune_speculative_draft"),
             patch.object(eagle, "set_dp_buffer_len"),
             patch.object(eagle, "set_is_extend_in_batch"),
+            # Stock capture; test_eagle_draft_extend_cuda_graph_runner covers top-1.
+            patch.object(
+                eagle.EAGLEDraftExtendCudaGraphRunner,
+                "captures_top1",
+                return_value=False,
+            ),
         ):
             if multilayer:
                 batch = runner.get_forward_batch(4)

@@ -135,7 +135,9 @@ def _allocate_prefill_result(
     return result
 
 
-# In eager decode the table stride can grow on every token.
+# Decode page tables have shape [qo_len, max_seqlen_k], so their row stride
+# varies with context length. Keep it dynamic (matching the prefill kernel
+# below) to avoid compiling one cubin per observed length.
 @triton.jit(do_not_specialize=["page_table_row_stride"])
 def transform_index_page_table_decode_kernel(
     page_table_ptr: torch.Tensor,

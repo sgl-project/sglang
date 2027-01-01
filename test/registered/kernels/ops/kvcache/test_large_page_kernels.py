@@ -13,7 +13,7 @@ from sglang.kernels.ops.kvcache.copy_pages import _BLOCK, copy_pages, page_block
 from sglang.kernels.ops.kvcache.zero_pages import bind_zero_pages, zero_pages
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 # More than 65535 blocks of 2048 words, plus a partial block.
 PAGE_WORDS = (65535 + 3) * _BLOCK + 5

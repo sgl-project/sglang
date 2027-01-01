@@ -5,7 +5,7 @@ The Triton kernels migrated here live in this package
 ``KernelSpec`` metadata is registered below for inventory (backend = Triton).
 """
 
-from sglang.kernels.registry import _register_op
+from sglang.kernels.registry import register_op
 from sglang.kernels.spec import KernelBackend
 
 # (module, public_fn) migrated from constrained/triton_ops.
@@ -16,7 +16,7 @@ _TRITON_KERNELS = [
     ("trie_mask", "mask_sparse_prefix_logits"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    _register_op(f"grammar.{_fn}", KernelBackend.TRITON, module=_mod)
+    register_op(f"grammar.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
 __all__ = []

@@ -10,11 +10,13 @@ import importlib
 import traceback
 import unittest
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.ci.path_routing import module_paths, under
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
-register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
+maybe_stub_sgl_kernel()
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 class TestProcessorImports(CustomTestCase):

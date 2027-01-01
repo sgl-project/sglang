@@ -200,12 +200,17 @@ def main():
         torch.npu.set_device(0)
     if args.kernel_source:
         if args.device == "cpu":
-            for name in ("sgl_kernel_npu", "sgl_kernel_npu.sparsity_driven_kv_offload"):
+            for name in (
+                "sgl_kernel_npu",
+                "sgl_kernel_npu.operators",
+                "sgl_kernel_npu.operators.mem_cache",
+            ):
                 package = ModuleType(name)
                 package.__path__ = []
                 sys.modules[name] = package
         load(
-            "sgl_kernel_npu.sparsity_driven_kv_offload.row_metadata", args.kernel_source
+            "sgl_kernel_npu.operators.mem_cache.prepare_sparse_kv_offload_rows",
+            args.kernel_source,
         )
     load(PKG + ".mtp", SOURCE / "mtp.py")
     kernels = load(PKG + ".row_metadata", SOURCE / "row_metadata.py")

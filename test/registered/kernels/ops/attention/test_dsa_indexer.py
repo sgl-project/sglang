@@ -1,3 +1,4 @@
+import dataclasses
 import unittest
 from itertools import product
 from typing import List, Optional, Tuple
@@ -21,7 +22,6 @@ from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
-    _topk_transform_v2_packed,
 )
 from sglang.srt.layers.attention.dsa.utils import (
     _fp8_mqa_logits_torch,
@@ -729,6 +729,16 @@ class TestDSAIndexer(CustomTestCase):
         query_lens: Optional[List[int]] = None,
     ):
         num_rows = sum(query_lens) if query_lens is not None else batch_size
+        if query_lens is None:
+            row_to_batch = torch.arange(
+                batch_size, dtype=torch.int32, device=self.device
+            )
+        else:
+            row_to_batch = torch.repeat_interleave(
+                torch.arange(batch_size, dtype=torch.int32, device=self.device),
+                torch.tensor(query_lens, dtype=torch.int32, device=self.device),
+                output_size=num_rows,
+            )
         # Shifted PAGED rows use global score offsets and request-local page tables.
         # Give each packed row more than topk entries to exercise actual selection.
         if with_row_starts and topk_transform_method == TopkTransformMethod.PAGED:
@@ -743,16 +753,6 @@ class TestDSAIndexer(CustomTestCase):
                     torch.arange(batch_size + 1, dtype=torch.int32, device=self.device)
                     * packed_row_size
                 )
-                if query_lens is None:
-                    row_to_batch = torch.arange(
-                        batch_size, dtype=torch.int32, device=self.device
-                    )
-                else:
-                    row_to_batch = torch.repeat_interleave(
-                        torch.arange(batch_size, dtype=torch.int32, device=self.device),
-                        torch.tensor(query_lens, dtype=torch.int32, device=self.device),
-                        output_size=num_rows,
-                    )
                 row_starts = cu_seqlens_k[:-1][row_to_batch]
                 seq_lens_expanded = torch.randint(
                     topk + 1,
@@ -856,8 +856,19 @@ class TestDSAIndexer(CustomTestCase):
             ),
         )
 
+        # The SGL backend gets the metadata the DSA backend builds: a token -> request
+        # map, and one page-table row per score row for decode-shaped (verify) rows.
+        sgl_attn_metadata = dataclasses.replace(
+            attn_metadata,
+            token_to_batch_idx=row_to_batch,
+            real_page_table=(
+                page_table_1[row_to_batch]
+                if row_starts is None and query_lens is not None
+                else page_table_1
+            ),
+        )
         metadata_sgl = DSAIndexerMetadata(
-            attn_metadata=attn_metadata,
+            attn_metadata=sgl_attn_metadata,
             topk_transform_method=topk_transform_method,
             topk_backend=DSATopKBackend.SGL_KERNEL,
         )
@@ -884,11 +895,7 @@ class TestDSAIndexer(CustomTestCase):
             ) as mock_top_k_page_table_transform,
         ):
             out_sgl = metadata_sgl.topk_transform(
-                logits,
-                topk,
-                ks=row_starts,
-                cu_seqlens_q=q_lens,
-                batch_idx_list=batch_idx_list,
+                logits, topk, ks=row_starts, cu_seqlens_q=q_lens
             )
             out_flashinfer = metadata_flashinfer.topk_transform(
                 logits,
@@ -1408,15 +1415,8 @@ class TestDSAIndexer(CustomTestCase):
                 )
             )
 
-    def test_packed_paged_extend_dispatch(self):
-        """PAGED extend top-k with row starts runs the packed v2 kernel, exactly.
-
-        That holds for a whole-forward call and for the indexer's row chunks.
-        Without packed_extend_topk, a prefill-CP rank's token shard stays on
-        legacy for both calls.
-        """
-        import sgl_kernel
-
+    def test_packed_paged_extend_capture(self):
+        """Packed PAGED extend returns the selected positions and their KV slots."""
         topk, page_size = 2048, 64
         # (key-axis base, keys, row windows) per request; base 3203 is unaligned and
         # the windows reach the trivial, Register2, Register4 and Streaming paths.
@@ -1497,58 +1497,39 @@ class TestDSAIndexer(CustomTestCase):
         cp_shard = make_metadata(cp_rows, prefill_cp_sharded=True)
         chunk = slice(1, 5)  # crosses the request boundary
         cp_chunk = cp_rows[:2]  # crosses it on the CP rank
-        # (call, metadata, rows of the unsharded batch, kwargs, (packed, legacy) calls)
         cases = [
-            ("whole forward", whole, slice(None), {}, (1, 0)),
-            ("indexer row chunk", whole, chunk, chunk_kwargs(chunk), (1, 0)),
-            ("prefill-CP whole forward", cp_shard, cp_rows, {}, (0, 1)),
-            (
-                "prefill-CP row chunk",
-                cp_shard,
-                cp_chunk,
-                chunk_kwargs(cp_chunk),
-                (0, 1),
-            ),
+            ("whole forward", whole, slice(None), {}),
+            ("indexer row chunk", whole, chunk, chunk_kwargs(chunk)),
+            ("prefill-CP whole forward", cp_shard, cp_rows, {}),
+            ("prefill-CP row chunk", cp_shard, cp_chunk, chunk_kwargs(cp_chunk)),
         ]
         scores = self._make_tie_free_logits(num_rows, row_stride)
-        for name, metadata, rows, kwargs, want_calls in cases:
-            with self.subTest(call=name):
+        for name, metadata, rows, kwargs in cases:
+            with (
+                self.subTest(call=name),
+                envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+            ):
                 # Row-gather first, then cut the columns: the logits keep
                 # DeepGEMM's padded row stride, as the packed path requires.
-                with (
-                    envs.SGLANG_DSA_FUSE_TOPK.override(True),
-                    envs.SGLANG_OPT_USE_TOPK_V2.override(True),
-                    patch(
-                        "sglang.srt.layers.attention.dsa.dsa_topk_backend."
-                        "_topk_transform_v2_packed",
-                        wraps=_topk_transform_v2_packed,
-                    ) as packed,
-                    patch(
-                        "sgl_kernel.fast_topk_transform_fused",
-                        wraps=sgl_kernel.fast_topk_transform_fused,
-                    ) as legacy,
-                ):
-                    out = metadata.topk_transform(
-                        scores[rows].clone()[:, :num_cols],
-                        topk,
-                        ks=row_starts[rows],
-                        **kwargs,
-                    )
-                self.assertEqual(
-                    (packed.call_count, legacy.call_count),
-                    want_calls,
-                    "(packed, legacy) calls",
+                out, positions = metadata.topk_transform_with_positions(
+                    scores[rows].clone()[:, :num_cols],
+                    topk,
+                    ks=row_starts[rows],
+                    **kwargs,
                 )
-                with (
-                    envs.SGLANG_DSA_FUSE_TOPK.override(True),
-                    envs.SGLANG_OPT_USE_TOPK_V2.override(False),
-                ):
-                    ref = metadata.topk_transform(
-                        scores[rows].clone()[:, :num_cols],
-                        topk,
-                        ks=row_starts[rows],
-                        **kwargs,
-                    )
+                ref = metadata.topk_transform(
+                    scores[rows].clone()[:, :num_cols],
+                    topk,
+                    ks=row_starts[rows],
+                    **kwargs,
+                )
+                mapped = page_table_1[
+                    token_to_batch_idx[rows, None], positions.clamp_min(0)
+                ]
+                self.assertTrue(
+                    torch.equal(out, mapped.masked_fill_(positions == -1, -1))
+                )
                 self.assertTrue(
                     torch.equal(
                         torch.sort(out, dim=-1).values, torch.sort(ref, dim=-1).values
@@ -1571,11 +1552,11 @@ class TestDSAIndexer(CustomTestCase):
             topk_transform_method=TopkTransformMethod.PAGED,
             topk_backend=DSATopKBackend.FLASHINFER,
         )
-        for metadata, use_v2 in ((whole, False), (whole, True), (flashinfer, False)):
+        for metadata in (whole, flashinfer):
             with (
-                self.subTest(backend=metadata.topk_backend, capture_v2=use_v2),
+                self.subTest(backend=metadata.topk_backend),
                 envs.SGLANG_DSA_FUSE_TOPK.override(True),
-                envs.SGLANG_OPT_USE_TOPK_V2.override(use_v2),
+                envs.SGLANG_OPT_USE_TOPK_V2.override(True),
             ):
                 tied = torch.zeros_like(scores)[:, :num_cols]
                 slots, positions = metadata.topk_transform_with_positions(
