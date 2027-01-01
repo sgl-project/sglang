@@ -458,13 +458,21 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.num_folded_verify_ids_steps = 0
         self.num_relayed_in_graph_steps = 0
         draft_window = getattr(self.draft_model, "draft_context_window_size", None)
-        if (
-            draft_window is not None
-            and self.draft_model_runner.draft_attention_backend != "flashinfer"
-        ):
+        draft_backend = self.draft_model_runner.draft_attention_backend
+        if draft_window is not None and draft_backend not in {
+            "flashinfer",
+            *({"triton"} if is_hip() else set()),
+        }:
             raise ValueError(
-                "DSpark draft SWA requires FlashInfer MLA. "
-                "Set --speculative-draft-attention-backend flashinfer."
+                "DSpark draft SWA requires FlashInfer MLA. On ROCm, use "
+                "--speculative-draft-attention-backend triton with the "
+                "bounded-prefix Triton adapter."
+            )
+        if draft_window is not None and is_hip() and draft_backend == "triton":
+            logger.info(
+                "DSpark proposal attention uses Triton: bounded prefix plus "
+                "the full bidirectional block (window=%d).",
+                draft_window,
             )
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.query_token_num),
