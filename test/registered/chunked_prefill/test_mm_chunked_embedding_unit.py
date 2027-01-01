@@ -11,6 +11,7 @@ CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 
 from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -21,6 +22,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
 )
+from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
@@ -77,8 +79,7 @@ _CPU = torch.device("cpu")
 
 
 def _num_tokens(item: MultimodalDataItem) -> int:
-    start, end = item.offsets[0]
-    return end - start + 1
+    return sum(end - start + 1 for start, end in item.offsets)
 
 
 def _item_embedding(item: MultimodalDataItem) -> torch.Tensor:
@@ -112,7 +113,7 @@ def _run_by_item_chunks(encoder):
     return [
         torch.cat(
             mm_schedule._get_chunked_embedding_by_item(
-                encoder, items, prefix_len, extend_len, _CPU
+                encoder, items, prefix_len, extend_len, _CPU, owner="req"
             ),
             dim=0,
         )
@@ -127,7 +128,14 @@ def _run_full_chunks(encoder):
     outs = []
     for prefix_len, extend_len in CHUNKS:
         chunk, _ = mm_schedule._get_chunked_embedding_full(
-            encoder, items, ITEM_OFFSETS, prefix_len, extend_len, input_ids, _CPU
+            encoder,
+            items,
+            ITEM_OFFSETS,
+            prefix_len,
+            extend_len,
+            input_ids,
+            _CPU,
+            owner="req",
         )
         outs.append(chunk)
     return outs
@@ -165,7 +173,9 @@ def test_full_matches_by_item():
 def test_list_cache_entries_own_storage():
     mm_schedule.init_mm_embedding_cache(1 << 30)
     items = _make_items()
-    mm_schedule._get_chunked_embedding_by_item(_encoder_list, items, 0, TOTAL_LEN, _CPU)
+    mm_schedule._get_chunked_embedding_by_item(
+        _encoder_list, items, 0, TOTAL_LEN, _CPU, owner="req"
+    )
     for item in items:
         emb = mm_schedule.embedding_cache.get_single(item.cache_key).embedding
         own_bytes = emb.numel() * emb.element_size()
@@ -178,7 +188,7 @@ def test_tensor_cache_entries_own_storage(per_request):
     items = _make_items()
     if per_request:
         chunks = mm_schedule._get_chunked_embedding_by_item(
-            _encoder_tensor, items, 0, TOTAL_LEN, _CPU
+            _encoder_tensor, items, 0, TOTAL_LEN, _CPU, owner="req"
         )
     else:
         request = mm_schedule.PerImageRequestInfo(
@@ -187,12 +197,13 @@ def test_tensor_cache_entries_own_storage(per_request):
             items_offset=ITEM_OFFSETS,
             extend_prefix_len=0,
             extend_seq_len=TOTAL_LEN,
+            owner="req",
         )
         embeddings = mm_schedule._batch_encode_per_image_misses(
             _encoder_tensor, [request], _CPU
         )
         chunks = mm_schedule._assemble_per_image_chunk(
-            request.overlapping, embeddings, 0, TOTAL_LEN
+            req_info=request, hash_to_embedding=embeddings
         )
     for item, chunk in zip(items, chunks):
         emb = mm_schedule.embedding_cache.get_single(item.cache_key).embedding
@@ -216,6 +227,7 @@ def test_tensor_encoder_chunks_survive_cache_pressure(
         [TOTAL_LEN],
         [ITEM_OFFSETS],
         torch.zeros(TOTAL_LEN, dtype=torch.long),
+        owner_rids=["req"],
     )
     assert torch.equal(chunk, _encoder_tensor(items))
     assert mm_schedule.embedding_cache.current_size <= cache_bytes
@@ -232,7 +244,7 @@ def test_by_item_mismatched_cache_entry_is_reencoded():
     encoder = Mock(side_effect=_encoder_list)
 
     chunks = mm_schedule._get_chunked_embedding_by_item(
-        encoder, items, 0, TOTAL_LEN, _CPU
+        encoder, items, 0, TOTAL_LEN, _CPU, owner="req"
     )
 
     assert sum(chunk.shape[0] for chunk in chunks) == sum(
@@ -256,6 +268,7 @@ def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
             items_offset=ITEM_OFFSETS[:2],
             extend_prefix_len=0,
             extend_seq_len=TOTAL_LEN,
+            owner="req",
         )
     ]
     encoder = Mock(side_effect=_encoder_list)
@@ -299,6 +312,7 @@ def test_multi_offset_audio_item_is_chunked_and_cached_per_item(
             [extend_len],
             [[offset for item in items for offset in item.offsets]],
             input_ids,
+            owner_rids=["req"],
         )
         return chunk
 
@@ -362,6 +376,7 @@ def test_cached_audio_items_concatenate_once_in_request_order(
         [[offset for item_offsets in offsets_per_item for offset in item_offsets]]
         * num_requests,
         input_ids,
+        owner_rids=[f"req{i}" for i in range(num_requests)],
     )
 
     assert torch.equal(chunk, expected)
@@ -411,6 +426,299 @@ def test_precomputed_audio_slices_concatenate_once(monkeypatch, prefix, length, 
     concat.assert_called_once()
 
 
+# Chunks split the second and fourth frames.
+VIDEO_RUNS = ((2, 5), (7, 10), (12, 15), (17, 20))
+RUNS_VIDEO_LEN = 24
+RUNS_VIDEO_CHUNKS = [(0, 9), (9, 9), (18, 6)]
+VIDEO_TOKENS = sum(end - start + 1 for start, end in VIDEO_RUNS)
+PATHS = ["full", "batched", "per_request"]
+
+
+def _media_item(hash_=77, modality=Modality.VIDEO, offsets=VIDEO_RUNS):
+    return MultimodalDataItem(
+        modality=modality, hash=hash_, feature=torch.zeros(1), offsets=list(offsets)
+    )
+
+
+def _path_item(monkeypatch, path):
+    monkeypatch.setattr(mm_schedule, "_is_hip", path == "per_request")
+    if path == "full":
+        return _media_item()
+    if path == "batched":
+        return _media_item(offsets=[(3, 18)])
+    return _media_item(modality=Modality.AUDIO)
+
+
+def test_pruned_video_is_encoded_once_per_request():
+    mm_schedule.init_mm_embedding_cache(0)
+    prompt = [1, 0, 0, 4, 5, 0, 0, 0, 9, 10, 0, 0, 12, 13]
+    item = MultimodalDataItem(
+        modality=Modality.VIDEO,
+        hash=5,
+        feature=torch.zeros(1),
+        offsets=[(1, 2), (5, 7), (10, 11)],
+        model_specific_data={"pre_chunked_input_ids": prompt},
+    )
+    rows = torch.arange(7 * HIDDEN, dtype=torch.float32).reshape(7, HIDDEN)
+    encoder = Mock(
+        return_value=EVSEmbeddingResult(embedding=rows, num_tokens_per_frame=[1, 4, 2])
+    )
+
+    outs = [
+        mm_schedule._get_chunked_embedding_full(
+            encoder,
+            [item],
+            item.offsets,
+            start,
+            length,
+            torch.tensor(prompt[start : start + length]),
+            _CPU,
+            owner="req",
+        )
+        for start, length in [(0, 4), (4, 5), (9, 5)]
+    ]
+
+    encoder.assert_called_once()
+    assert [chunk.shape[0] for chunk, _ in outs] == [1, 4, 2]
+    assert torch.equal(torch.cat([chunk for chunk, _ in outs]), rows)
+    pad = item.pad_value
+    assert outs[0][1].tolist() == [1, pad, 4, 5]
+    assert outs[1][1].tolist() == [pad, pad, pad, pad, 9]
+    assert outs[2][1].tolist() == [10, pad, pad, 12, 13]
+    assert not mm_schedule._prefill_rows
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_item_is_encoded_once_per_request(monkeypatch, path):
+    mm_schedule.init_mm_embedding_cache(0)
+    item = _path_item(monkeypatch, path)
+    expected = _item_embedding(item)
+    encoder = Mock(
+        return_value=expected.reshape(4, 4, HIDDEN) if path == "full" else expected
+    )
+
+    chunks, owners = [], []
+    for prefix_len, extend_len in RUNS_VIDEO_CHUNKS:
+        chunks.append(_run_video_chunk(encoder, [item], prefix_len, extend_len))
+        owners.append(set(mm_schedule._prefill_rows))
+
+    encoder.assert_called_once()
+    sizes = [6, 9, 1] if path == "batched" else [6, 7, 3]
+    assert [chunk.shape[0] for chunk in chunks] == sizes
+    assert torch.equal(torch.cat(chunks), expected)
+    assert owners == [{"r"}, {"r"}, set()]
+    assert not any(
+        isinstance(value, mm_schedule._PrefillRows)
+        for value in item.model_specific_data.values()
+    )
+
+
+@pytest.mark.parametrize("path", ["full", "batched"])
+def test_embedding_evicted_between_chunks_is_not_encoded_again(monkeypatch, path):
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    item = _path_item(monkeypatch, path)
+    encoder = Mock(side_effect=_encoder_tensor)
+
+    chunks = [_run_video_chunk(encoder, [item], *RUNS_VIDEO_CHUNKS[0])]
+    (kept,) = mm_schedule._prefill_rows["r"].values()
+    (cached,) = mm_schedule.embedding_cache.mm_cache.values()
+    assert kept.first_row == 0
+    assert kept.result.embedding is cached.embedding
+    mm_schedule.embedding_cache.clear()
+    chunks += _run_video_chunks(encoder, [item], RUNS_VIDEO_CHUNKS[1:])
+
+    encoder.assert_called_once()
+    assert torch.equal(torch.cat(chunks), _item_embedding(item))
+    assert not mm_schedule._prefill_rows
+
+
+def test_rows_in_a_buffer_the_encoder_reuses_are_copied():
+    # The next encoder call overwrites the same slice.
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    buffer = torch.empty(2 * VIDEO_TOKENS, HIDDEN)
+
+    def encode(items):
+        buffer[:VIDEO_TOKENS] = _item_embedding(items[0])
+        return buffer[:VIDEO_TOKENS]
+
+    item, other = _media_item(), _media_item(78)
+    chunks = [_run_video_chunk(encode, [item], *RUNS_VIDEO_CHUNKS[0]).clone()]
+    (kept,) = mm_schedule._prefill_rows["r"].values()
+    (cached,) = mm_schedule.embedding_cache.mm_cache.values()
+    assert kept.result.embedding is cached.embedding
+    _run_video_chunk(encode, [other], 0, RUNS_VIDEO_LEN)
+    chunks += _run_video_chunks(encode, [item], RUNS_VIDEO_CHUNKS[1:])
+
+    assert torch.equal(torch.cat(chunks), _item_embedding(item))
+
+
+class _Prefetch(mm_schedule.PrefetchedEmbeddingFunc):
+    def __init__(self, item, rid="r"):
+        self.held = {item.cache_key: _item_embedding(item)}
+        self.rid = rid
+
+    def __call__(self, items):
+        raise AssertionError("encoded an item the prefetch holds")
+
+    def has_prefetched(self):
+        return bool(self.held)
+
+    def prefetched(self, item_key, token_count):
+        return self.held.get(item_key)
+
+    def holds_for(self, rid, item_key):
+        return rid == self.rid and item_key in self.held
+
+
+@pytest.mark.parametrize("path", ["batched", "per_request"])
+def test_rows_the_prefetch_holds_are_not_copied(monkeypatch, path):
+    mm_schedule.init_mm_embedding_cache(0)
+    item = _path_item(monkeypatch, path)
+    prefetch = _Prefetch(item)
+
+    chunks = []
+    for prefix_len, extend_len in RUNS_VIDEO_CHUNKS:
+        chunks.append(_run_video_chunk(prefetch, [item], prefix_len, extend_len))
+        assert not mm_schedule._prefill_rows
+
+    assert torch.equal(torch.cat(chunks), _item_embedding(item))
+
+
+@pytest.mark.parametrize("path", ["batched", "per_request"])
+def test_page_held_for_another_request_survives_its_release(monkeypatch, path):
+    mm_schedule.init_mm_embedding_cache(0)
+    item = _path_item(monkeypatch, path)
+    prefetch = _Prefetch(item, rid="other")
+
+    chunks = [_run_video_chunk(prefetch, [item], *RUNS_VIDEO_CHUNKS[0])]
+    prefetch.held.clear()
+    chunks += _run_video_chunks(prefetch, [item], RUNS_VIDEO_CHUNKS[1:])
+
+    assert torch.equal(torch.cat(chunks), _item_embedding(item))
+    assert not mm_schedule._prefill_rows
+
+
+def test_page_held_for_the_request_twice_keeps_no_rows():
+    mm_schedule.init_mm_embedding_cache(0)
+    first, second = _media_item(offsets=[(3, 18)]), _media_item(offsets=[(22, 37)])
+    prefetch = _Prefetch(first)
+
+    chunks = []
+    for prefix_len, extend_len in ((0, 30), (30, 10)):
+        chunks.append(
+            _run_video_chunk(prefetch, [first, second], prefix_len, extend_len)
+        )
+        assert not mm_schedule._prefill_rows
+
+    expected = _item_embedding(first)
+    assert torch.equal(torch.cat(chunks), torch.cat([expected, expected]))
+
+
+def test_request_that_starts_over_is_encoded_again():
+    mm_schedule.init_mm_embedding_cache(0)
+    item = _media_item()
+    encoder = Mock(side_effect=_encoder_tensor)
+
+    _run_video_chunk(encoder, [item], *RUNS_VIDEO_CHUNKS[0])
+    chunks = _run_video_chunks(encoder, [item], RUNS_VIDEO_CHUNKS)
+
+    assert encoder.call_count == 2
+    assert torch.equal(torch.cat(chunks), _item_embedding(item))
+    assert not mm_schedule._prefill_rows
+
+
+def test_same_image_twice_in_a_request_reads_its_own_rows():
+    mm_schedule.init_mm_embedding_cache(0)
+    first, second = _media_item(offsets=[(3, 18)]), _media_item(offsets=[(22, 37)])
+    encoder = Mock(side_effect=_encoder_tensor)
+
+    chunks = []
+    for prefix_len, extend_len in ((0, 9), (9, 20), (29, 11)):
+        chunks.append(
+            _run_video_chunk(encoder, [first, second], prefix_len, extend_len)
+        )
+        if prefix_len == 0:
+            (kept,) = mm_schedule._prefill_rows["r"].values()
+            assert kept.first_row > 0
+
+    expected = _item_embedding(first)
+    assert torch.equal(torch.cat(chunks), torch.cat([expected, expected]))
+    assert encoder.call_count == 2
+    assert not mm_schedule._prefill_rows
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_kept_rows_are_not_served_to_another_request(monkeypatch, path):
+    # The second request starts farther along after a longer prefix hit.
+    mm_schedule.init_mm_embedding_cache(0)
+    continuing, other = _path_item(monkeypatch, path), _path_item(monkeypatch, path)
+    expected = _item_embedding(continuing)
+    encode = Mock(side_effect=[expected, expected + 1])
+
+    chunks = [_run_video_chunk(encode, [continuing], *RUNS_VIDEO_CHUNKS[0])]
+    _run_video_chunk(encode, [other], 12, RUNS_VIDEO_LEN - 12, owner_rid="other")
+    chunks += _run_video_chunks(encode, [continuing], RUNS_VIDEO_CHUNKS[1:])
+
+    assert encode.call_count == 2
+    assert torch.equal(torch.cat(chunks), expected)
+    assert not mm_schedule._prefill_rows
+
+
+def test_kept_rows_hit_skips_the_cache():
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    item = _media_item()
+    encoder = Mock(side_effect=_encoder_tensor)
+    cache = mm_schedule.embedding_cache
+
+    chunks = [_run_video_chunk(encoder, [item], *RUNS_VIDEO_CHUNKS[0])]
+    (cache_hash,) = cache.mm_cache
+    cache.clear()
+    colliding = mm_schedule.EmbeddingResult(embedding=torch.zeros(3, HIDDEN))
+    cache.set(cache_hash, colliding)
+    cache.get = Mock(wraps=cache.get)
+    chunks += _run_video_chunks(encoder, [item], RUNS_VIDEO_CHUNKS[1:])
+
+    cache.get.assert_not_called()
+    assert cache.mm_cache[cache_hash] is colliding
+    encoder.assert_called_once()
+    assert torch.equal(torch.cat(chunks), _item_embedding(item))
+    assert not mm_schedule._prefill_rows
+
+
+def test_keeping_rows_leaves_the_cache_order_alone():
+    mm_schedule.init_mm_embedding_cache(1 << 30)
+    items = [
+        _media_item(11, Modality.AUDIO, [(2, 3), (10, 11)]),
+        _media_item(12, Modality.AUDIO, [(6, 7)]),
+    ]
+
+    mm_schedule._get_chunked_prefill_embedding(
+        _encoder_list,
+        items,
+        [0, 2],
+        [0],
+        [9],
+        [[(2, 3), (6, 7), (10, 11)]],
+        torch.zeros(1, dtype=torch.long),
+        owner_rids=["req"],
+    )
+
+    assert list(mm_schedule.embedding_cache.mm_cache) == [
+        item.cache_key for item in items
+    ]
+    assert len(mm_schedule._prefill_rows["req"]) == 1
+
+
+def test_first_row_out_of_range_is_an_error():
+    rows = torch.zeros(4, HIDDEN)
+    with pytest.raises(AssertionError):
+        mm_schedule.get_embedding_chunk(rows, 0, 9, VIDEO_RUNS, first_row=12)
+    with pytest.raises(AssertionError):
+        mm_schedule._slice_item_chunk(
+            rows, _media_item(offsets=[(3, 18)]), 3, 9, first_row=12
+        )
+
+
 @pytest.mark.parametrize(
     "n_ids,n_placeholders,ids_dtype",
     [
@@ -449,7 +757,6 @@ if __name__ == "__main__":
 # preceded by a two-token timestamp, as Qwen3-VL lays them out.
 GROUPS = 6
 GROUP_ROWS = 16
-VIDEO_OFFSETS = [(2 + 6 * k, 5 + 6 * k) for k in range(GROUPS)]
 VIDEO_LEN = 2 + 6 * GROUPS
 # Chunks of 7 tokens cut the frame groups at 20-23, 26-29 and 32-35.
 VIDEO_CHUNKS = [(p, min(7, VIDEO_LEN - p)) for p in range(0, VIDEO_LEN, 7)]
@@ -683,7 +990,7 @@ def test_a_subclass_does_not_inherit_the_frame_group_declaration():
     _assert_chunks_equal(
         outs, [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
     )
-    assert model.call_rows == [GROUPS * GROUP_ROWS] * len(VIDEO_CHUNKS)
+    assert model.call_rows == [GROUPS * GROUP_ROWS]
 
 
 @pytest.mark.parametrize("partial_last", [False, True])
@@ -894,10 +1201,17 @@ class _Unreadable:
         raise AssertionError(f"the plan read feature.{name}")
 
 
+def _ranks(tp_size):
+    return get_parallel().override(
+        tp_size=tp_size, attn_tp_size=tp_size, moe_tp_size=tp_size
+    )
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("deferred", [False, True])
-def test_the_plan_reads_no_feature(deferred):
+def test_the_plan_reads_no_feature(deferred, tp_size):
     """Ranks that hold different feature states must plan alike, or their
-    encoder collectives diverge."""
+    encoder collectives diverge. Only one GPU splits a deferred video."""
     mm_schedule.init_mm_embedding_cache(0)
     model = _FrameGroupModel()
     plans = []
@@ -914,20 +1228,24 @@ def test_the_plan_reads_no_feature(deferred):
             extend_prefix_len=7,
             extend_seq_len=7,
         )
-        with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        with (
+            _ranks(tp_size),
+            mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        ):
             plan = mm_schedule._plan_frame_groups(
                 model.get_video_feature, req_info, owner_rid="r"
             )
         plans.append(None if plan is None else (plan.split, plan.chunk_start))
 
     assert plans[0] == plans[1]
-    assert plans[0] == (None if deferred else ([True], 7))
+    assert plans[0] == (None if deferred and tp_size > 1 else ([True], 7))
 
 
 def _held_tail(rid):
     mm_schedule._held_video_tails[rid] = mm_schedule._HeldVideoTail(
         item_key=b"k", group=0, chunk_start=1, epoch=0, rows=torch.zeros(1, HIDDEN)
     )
+    mm_schedule._prefill_rows[rid] = {("item",): object()}
 
 
 def _abort_without_session(req):
@@ -965,6 +1283,7 @@ def test_every_request_exit_releases_only_its_own_held_tail(request_exit):
     )
     request_exit(req)
     assert set(mm_schedule._held_video_tails) == {"other"}
+    assert set(mm_schedule._prefill_rows) == {"other"}
 
 
 def test_closing_a_session_releases_its_turns_held_tails():
@@ -977,6 +1296,7 @@ def test_closing_a_session_releases_its_turns_held_tails():
     controller._has_live_readers.return_value = False
     SessionController._close(controller, "s")
     assert set(mm_schedule._held_video_tails) == {"other"}
+    assert set(mm_schedule._prefill_rows) == {"other"}
 
 
 def test_a_weight_update_drops_every_held_tail():
@@ -987,6 +1307,7 @@ def test_a_weight_update_drops_every_held_tail():
     )
     assert mm_schedule._held_video_tails == {}
     assert mm_schedule._held_video_tail_epoch == epoch + 1
+    assert not mm_schedule._prefill_rows
 
 
 class _RecordingCache(mm_schedule.MultiModalStaticCache):
@@ -1091,7 +1412,7 @@ def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
         return out
 
     with (
-        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(1),
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(0),
         mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(1),
     ):
         image_rows = run(
@@ -1101,6 +1422,10 @@ def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
             [8, 10],
             [[(1, 3), (5, 6)], [(2, 5), (7, 9)]],
         )
+    with (
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(1),
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(1),
+    ):
         video_rows = run([video], [0, 1], [0], [14], [video.offsets])
 
     def rows(item):
@@ -1131,3 +1456,375 @@ def test_images_and_short_videos_keep_main_calls_with_frame_groups_declared(
         ("set", "combined", 0, (), (8, HIDDEN)),
     ]
     reconstruct.assert_not_called()
+
+
+def _sized_image(seed, start, tokens, grid_key="image_grid_thw", grid=None):
+    gen = torch.Generator().manual_seed(seed)
+    meta = {}
+    if grid_key is not None:
+        meta[grid_key] = (
+            grid
+            if grid is not None
+            else torch.tensor([[1, tokens, 4]], dtype=torch.long)
+        )
+    return MultimodalDataItem(
+        modality=Modality.IMAGE,
+        hash=7000 + seed,
+        feature=torch.randn(tokens, HIDDEN, generator=gen),
+        offsets=[(start, start + tokens - 1)],
+        model_specific_data=meta,
+    )
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+@pytest.mark.parametrize("returns_list", [False, True])
+def test_image_vit_chunking_splits_by_patch_budget_and_matches_unchunked(
+    monkeypatch, per_request, returns_list
+):
+    """Per-image ViT misses are partitioned by patch budget with bitwise-identical output."""
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    # 6 images * 8192 patches each (grid [1, 64, 128]) -> under 16384 cap: [2, 2, 2];
+    # under default 40960 cap: [5, 1] (5 images stay unsplit, 6th splits).
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(6)]
+    offsets = [item.offsets[0] for item in items]
+    total_len = 28
+    input_ids = torch.zeros(total_len, dtype=torch.long)
+
+    def run_with_cap(cap):
+        mm_schedule.init_mm_embedding_cache(0)
+        call_sizes = []
+
+        def encoder(batch_items):
+            call_sizes.append(len(batch_items))
+            embs = [item.feature for item in batch_items]
+            return embs if returns_list else torch.cat(embs, dim=0)
+
+        with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(cap):
+            out, _ = mm_schedule._get_chunked_prefill_embedding(
+                encoder,
+                items,
+                [0, len(items)],
+                [0],
+                [total_len],
+                [offsets],
+                input_ids,
+                owner_rids=["r0"],
+            )
+        return out, call_sizes
+
+    unchunked, unchunked_calls = run_with_cap(0)
+    chunked_16k, calls_16k = run_with_cap(16384)
+    chunked_default, calls_default = run_with_cap(None)
+
+    assert unchunked_calls == [6]
+    assert calls_16k == [2, 2, 2]
+    assert calls_default == [5, 1]
+    assert (
+        max(calls_default) * 8192 <= mm_schedule._DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL
+    )
+    torch.testing.assert_close(chunked_16k, unchunked, rtol=0, atol=0)
+    torch.testing.assert_close(chunked_default, unchunked, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "grid_key, grid_val, expected_patches",
+    [
+        ("image_grid_thw", torch.tensor([[1, 60, 136]]), 8160),
+        ("grid_thws", torch.tensor([[1, 48, 64]]), 3072),
+        ("image_grid_hws", [[40, 80]], 3200),
+        ("image_grid_hws", np.array([[40, 60]]), 2400),
+        ("image_grid_hws", np.array([40, 60]), 2400),
+        ("image_grid_hws", [np.array([40, 60]), np.array([30, 50])], 3900),
+        (None, None, 4000),  # fallback: expected_token_count (1000) * 4
+    ],
+)
+def test_item_vision_patches_supports_grid_keys_and_fallback(
+    grid_key, grid_val, expected_patches
+):
+    item = _sized_image(1, 0, 10, grid_key=grid_key, grid=grid_val)
+    assert mm_schedule._item_vision_patches(item, expected_token_count=1000) == (
+        expected_patches
+    )
+
+
+def test_numpy_image_grid_hws_chunks_without_error():
+    """LocateAnything-style NumPy image_grid_hws arrays partition cleanly."""
+    items = [
+        _sized_image(
+            i,
+            i * 4,
+            3,
+            grid_key="image_grid_hws",
+            grid=np.array([[100, 100]], dtype=np.int64),
+        )
+        for i in range(3)
+    ]
+    assert mm_schedule._partition_image_miss_chunks(items, [3, 3, 3], 15000) == [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+    ]
+
+
+def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_image(
+    monkeypatch,
+):
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    grid_18k = torch.tensor([[1, 144, 128]], dtype=torch.long)  # 18,432 patches
+    grid_24k = torch.tensor([[1, 192, 128]], dtype=torch.long)
+    items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(5)]
+
+    class _DpShardedEncoder:
+        use_data_parallel = True
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    class _FullBatchEncoder:
+        """Model like LocateAnything that runs the full batch on every rank."""
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    dp_model = _DpShardedEncoder()
+    full_batch_model = _FullBatchEncoder()
+
+    with (
+        mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(16384),
+        get_mm().override(mm_enable_dp_encoder=True),
+        _ranks(2),
+    ):
+        assert mm_schedule._image_vit_max_patches_per_rank() == 16384
+        assert mm_schedule._image_vit_dp_shards(dp_model.get_image_feature) == 2
+        # Non-DP encoders stay on the single-rank cap even with mm_enable_dp_encoder.
+        assert mm_schedule._image_vit_dp_shards(full_batch_model.get_image_feature) == 1
+        assert mm_schedule._partition_image_miss_chunks(
+            items,
+            [3] * 5,
+            mm_schedule._image_vit_max_patches_per_rank(),
+            dp_shards=mm_schedule._image_vit_dp_shards(dp_model.get_image_feature),
+        ) == [(0, 4), (4, 5)]
+        assert mm_schedule._partition_image_miss_chunks(
+            items,
+            [3] * 5,
+            mm_schedule._image_vit_max_patches_per_rank(),
+            dp_shards=mm_schedule._image_vit_dp_shards(
+                full_batch_model.get_image_feature
+            ),
+        ) == [(0, 2), (2, 4), (4, 5)]
+
+    # Fast path & full-candidate check avoid running DP LB on every prefix.
+    lb_calls = 0
+    real_lb = mm_schedule.get_dp_encoder_lb_assignment
+
+    def counting_lb(*args, **kwargs):
+        nonlocal lb_calls
+        lb_calls += 1
+        return real_lb(*args, **kwargs)
+
+    monkeypatch.setattr(mm_schedule, "get_dp_encoder_lb_assignment", counting_lb)
+
+    # Total patches <= single-rank cap: zero DP LB calls.
+    small_batch = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    assert mm_schedule._partition_image_miss_chunks(
+        small_batch, [3] * 4, 32768, dp_shards=2
+    ) == [(0, 4)]
+    assert lb_calls == 0
+
+    # Fits across 2 ranks well within greedy LPT upper bound: zero planner LB calls.
+    fit_two_ranks = [_sized_image(10 + i, i * 4, 3, grid=grid_8k) for i in range(6)]
+    assert mm_schedule._partition_image_miss_chunks(
+        fit_two_ranks, [3] * 6, 32768, dp_shards=2
+    ) == [(0, 6)]
+    assert lb_calls == 0
+
+    # Tight fit at exact 2 * 16,384 boundary runs exactly one DP LB call on full batch.
+    tight_fit = [_sized_image(100 + i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    assert mm_schedule._partition_image_miss_chunks(
+        tight_fit, [3] * 4, 16384, dp_shards=2
+    ) == [(0, 4)]
+    assert lb_calls == 1
+
+    # Uneven split: three 18,432-patch images fit 2 * 32,768 aggregate, but
+    # greedy DP LB assigns two (36,864 > 32,768) to one rank, so split [2, 1].
+    uneven = [_sized_image(20 + i, i * 4, 3, grid=grid_18k) for i in range(3)]
+    assert mm_schedule._partition_image_miss_chunks(
+        uneven, [3, 3, 3], 32768, dp_shards=2
+    ) == [(0, 2), (2, 3)]
+
+    oversized = [
+        _sized_image(10, 0, 3, grid=grid_24k),
+        _sized_image(11, 4, 3, grid=grid_8k),
+    ]
+    assert mm_schedule._partition_image_miss_chunks(oversized, [3, 3], 16384) == [
+        (0, 1),
+        (1, 2),
+    ]
+
+    # Empty DP loads expose an unexpected assignment instead of silently returning 0.
+    monkeypatch.setattr(
+        mm_schedule, "get_dp_encoder_lb_assignment", lambda *_a, **_kw: ([], [], [])
+    )
+    with pytest.raises(ValueError):
+        mm_schedule._dp_chunk_peak_rank_load([8192], None, 2)
+
+
+def test_non_image_and_single_miss_skip_image_patch_planner(monkeypatch):
+    """Audio/single-miss batches take the direct path using an O(1) modality check."""
+    planner = Mock(side_effect=AssertionError("planner should not run"))
+    monkeypatch.setattr(mm_schedule, "_partition_image_miss_chunks", planner)
+
+    class _NoTouchItem(MultimodalDataItem):
+        def is_image(self):
+            raise AssertionError("trailing non-image items should not be scanned")
+
+    audio_items = [
+        MultimodalDataItem(
+            modality=Modality.AUDIO, hash=800, feature=torch.ones(2, HIDDEN)
+        ),
+        _NoTouchItem(modality=Modality.AUDIO, hash=801, feature=torch.ones(2, HIDDEN)),
+        _NoTouchItem(modality=Modality.AUDIO, hash=802, feature=torch.ones(2, HIDDEN)),
+    ]
+    out_audio = mm_schedule._encode_image_misses_in_chunks(
+        lambda items: [item.feature for item in items],
+        audio_items,
+        [2, 2, 2],
+        _CPU,
+    )
+    assert len(out_audio) == 3
+
+    single_img = [_sized_image(99, 0, 3)]
+    out_single = mm_schedule._encode_image_misses_in_chunks(
+        lambda items: [item.feature for item in items],
+        single_img,
+        [3],
+        _CPU,
+    )
+    assert len(out_single) == 1
+    planner.assert_not_called()
+
+
+def test_zero_image_cap_preserves_existing_video_frame_group_packing():
+    """SGLANG_MM_VIT_MAX_PATCHES_PER_CALL=0 disables image chunking without
+    changing video frame-group packing (still 1 group per call)."""
+    with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(0):
+        assert mm_schedule._image_vit_max_patches_per_rank() is None
+        packs = mm_schedule._frame_group_packs(
+            range(0, 4), num_groups=4, group_patches=100
+        )
+    assert packs == [range(0, 1), range(1, 2), range(2, 3), range(3, 4)]
+
+
+def test_image_vit_chunking_plan_reads_no_feature():
+    """Chunk boundaries rely only on replicated metadata so TP/DP ranks agree."""
+    grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    tensor_items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    unreadable_items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    for item in unreadable_items:
+        item.feature = _Unreadable()
+
+    plan_tensor = mm_schedule._partition_image_miss_chunks(tensor_items, [3] * 4, 16384)
+    plan_unreadable = mm_schedule._partition_image_miss_chunks(
+        unreadable_items, [3] * 4, 16384
+    )
+    assert plan_tensor == plan_unreadable == [(0, 2), (2, 4)]
+
+
+class _DeferredFeature:
+    """A transport proxy: only reconstruct turns it into the tensor."""
+
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+
+class _DeferringFrameGroupModel(_FrameGroupModel):
+    video_frame_group_temporal_patches = 1
+
+    def get_video_feature(self, items):
+        # The whole-video path materializes a deferred feature in the model.
+        for item in items:
+            if isinstance(item.feature, _DeferredFeature):
+                item.feature = item.feature.tensor
+        return super().get_video_feature(items)
+
+
+def _deferred(video):
+    # A deferred item arrives hashed; its proxy cannot be hashed.
+    video.set_pad_value()
+    video.feature = _DeferredFeature(video.feature)
+    video.model_specific_data[DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY] = True
+    return video
+
+
+@pytest.fixture
+def copies(monkeypatch):
+    """(item hash, chunk index) of each copy `MultimodalDataItem.reconstruct` made."""
+    log = {"chunk": None, "copies": []}
+
+    def reconstruct(item, target_device, ipc_consumer_count=1):
+        assert isinstance(item.feature, _DeferredFeature)
+        log["copies"].append((item.hash, log["chunk"]))
+        item.feature = item.feature.tensor
+
+    monkeypatch.setattr(mm_schedule, "CudaIpcTensorTransportProxy", _DeferredFeature)
+    monkeypatch.setattr(MultimodalDataItem, "reconstruct", reconstruct)
+    # The copy targets the current GPU, which a CPU-only run does not have.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    return log
+
+
+def _run_logged_chunks(copies, model, videos, chunks):
+    outs = []
+    for index, (prefix_len, extend_len) in enumerate(chunks):
+        copies["chunk"] = index
+        outs.append(
+            _run_video_chunk(model.get_video_feature, videos, prefix_len, extend_len)
+        )
+    return outs
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_a_deferred_video_is_split_and_copied_once_only_on_one_gpu(copies, tp_size):
+    """On one GPU the encoding rank is this one: the video is copied at its first
+    chunk and encoded by frame group. On several, it keeps the whole-video path."""
+    mm_schedule.init_mm_embedding_cache(0)
+    model = _DeferringFrameGroupModel()
+    video = _make_video()
+    expected = [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
+    video = _deferred(video)
+    with _ranks(tp_size), mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        outs = _run_logged_chunks(copies, model, [video], VIDEO_CHUNKS)
+
+    _assert_chunks_equal(outs, expected)
+    if tp_size == 1:
+        assert copies["copies"] == [(video.hash, 0)]
+        assert sum(model.call_rows) == GROUPS * GROUP_ROWS
+        assert max(model.call_rows) <= 2 * GROUP_ROWS
+    else:
+        assert copies["copies"] == []
+        assert model.call_rows == [GROUPS * GROUP_ROWS]
+
+
+@pytest.mark.parametrize("leading_video_cached", [False, True])
+def test_deferred_videos_are_copied_at_the_first_chunk_of_their_request(
+    copies, leading_video_cached
+):
+    """Every deferred video of a split request is copied at its first processed
+    chunk, releasing its transport lease as the whole-video path does, including
+    a leading video that a radix hit covers."""
+    mm_schedule.init_mm_embedding_cache(0)
+    model = _DeferringFrameGroupModel()
+    videos = [_make_video(seed=7), _make_video(seed=8, start=VIDEO_LEN)]
+    end = 2 * VIDEO_LEN
+    # A radix hit covers the first video: prefill starts at the second.
+    first = VIDEO_LEN if leading_video_cached else 0
+    chunks = [(p, min(7, end - p)) for p in range(first, end, 7)]
+    expected = [_expected_request_rows(videos, p, n) for p, n in chunks]
+    videos = [_deferred(v) for v in videos]
+    with mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8):
+        outs = _run_logged_chunks(copies, model, videos, chunks)
+
+    _assert_chunks_equal(outs, expected)
+    assert copies["copies"] == [(v.hash, 0) for v in videos]
+    assert sum(model.call_rows) <= 2 * GROUPS * GROUP_ROWS

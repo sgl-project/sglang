@@ -41,6 +41,15 @@ export const ComfyUISupport = ({ model = "video", note }) => {
       integratedKey: "qwen_image_edit",
       note: "Image editing through the integrated path is experimental.",
     },
+    "qwen-image-2.1": {
+      serverNode: "SGLDiffusion Generate Image",
+      integratedKey: "qwen_image21",
+      workflow: "qwen_image21_t2i_sgld.json",
+    },
+    ltxav: {
+      serverNode: "SGLDiffusion Generate Video",
+      integratedKey: "ltxav",
+    },
     "minimax-h3": {
       serverNode: "SGLDiffusion Generate MiniMax-H3",
       integratedKey: "minimax_h3",
@@ -65,7 +74,7 @@ export const ComfyUISupport = ({ model = "video", note }) => {
       </p>
 
       <p>
-        <strong>Server mode</strong> — SGLang runs the pipeline and ComfyUI
+        <strong>Server mode:</strong> SGLang runs the pipeline and ComfyUI
         sends the request. Start a server as shown above, point the{" "}
         <code>SGLDiffusion Server Model</code> node at it, then generate with{" "}
         <code>{spec.serverNode}</code>.
@@ -75,31 +84,33 @@ export const ComfyUISupport = ({ model = "video", note }) => {
       </p>
 
       {spec.integratedKey ? (
+        <>
+          <p>
+            <strong>Integrated mode:</strong> ComfyUI's own sampler, CLIP, and
+            VAE drive the loop while SGLang replaces the model forward. Load the
+            checkpoint with <code>SGLDiffusion UNET Loader</code> and set{" "}
+            <code>model_type</code> to <code>{spec.integratedKey}</code> on the{" "}
+            <code>SGLDiffusion Options</code> node.
+            {spec.workflow ? (
+              <>
+                {" "}
+                A reference workflow is included at{" "}
+                <code>{`${PLUGIN_PATH}/workflows/${spec.workflow}`}</code>.
+              </>
+            ) : null}
+          </p>
+          {extraNote ? <p>{extraNote}</p> : null}
+        </>
+      ) : extraNote ? (
         <p>
-          <strong>Integrated mode</strong> — ComfyUI's own sampler, CLIP, and
-          VAE drive the loop while SGLang replaces the model forward. Load the
-          checkpoint with <code>SGLDiffusion UNET Loader</code> and set{" "}
-          <code>model_type</code> to <code>{spec.integratedKey}</code> on the{" "}
-          <code>SGLDiffusion Options</code> node.
-          {spec.workflow ? (
-            <>
-              {" "}
-              A reference workflow is included at{" "}
-              <code>{`${PLUGIN_PATH}/workflows/${spec.workflow}`}</code>.
-            </>
-          ) : null}
+          <strong>Integrated mode:</strong> {extraNote}
         </p>
       ) : (
         <p>
-          <strong>Integrated mode</strong> — not available for this model
-          {spec.integratedBlockedBecause
-            ? `: ${spec.integratedBlockedBecause}`
-            : ", which has no executor in the plugin"}
-          . Use server mode.
+          <strong>Integrated mode:</strong> unavailable for this model, which
+          has no executor in the plugin. Use server mode.
         </p>
       )}
-
-      {extraNote ? <p>{extraNote}</p> : null}
     </div>
   );
 };

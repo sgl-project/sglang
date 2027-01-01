@@ -1,10 +1,11 @@
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
@@ -33,6 +34,7 @@ class TestSamplingMaskValidation(CustomTestCase):
         self.manager.allow_auto_truncate = False
         self.manager.validate_total_tokens = False
         self.manager.is_generation = True
+        self.manager.disaggregation_mode = DisaggregationMode.NULL
         self.manager.model_config = SimpleNamespace(
             joint_head_config=None, pointer_head=None
         )
@@ -189,12 +191,89 @@ class TestSamplingMaskValidation(CustomTestCase):
                     input_ids=[1, 2, 3],
                     sampling_params=sampling_params,
                     token_indices_to_pool=indices,
+                    return_logprob=True,
+                    logprob_start_len=0,
                 )
                 if accepted:
                     self.manager._validate_one_request(req, req.input_ids)
                 else:
                     with self.assertRaisesRegex(ValueError, "token_indices_to_pool"):
                         self.manager._validate_one_request(req, req.input_ids)
+
+    def _positions_read(self, indices, return_logprob=True, logprob_start_len=0):
+        req = GenerateReqInput(
+            input_ids=[1, 2, 3],
+            sampling_params={"max_new_tokens": 0},
+            token_indices_to_pool=indices,
+            return_logprob=return_logprob,
+            logprob_start_len=logprob_start_len,
+        )
+        self.manager._validate_one_request(req, req.input_ids)
+
+    def test_token_indices_to_pool_on_a_generation_model_requires_return_logprob(self):
+        """The positions are read as next-token logprobs: without them no row returns."""
+        self._positions_read([1, 2])
+        with self.assertRaisesRegex(ValueError, "requires return_logprob"):
+            self._positions_read([1, 2], return_logprob=False)
+
+    def test_position_reads_require_local_logits_and_result_processing(self):
+        with get_parallel().override(tp_size=2, attn_dp_size=2, moe_tp_size=2):
+            with get_parallel().override(enable_dp_lm_head=False):
+                with self.assertRaisesRegex(ValueError, "independent LM head"):
+                    self._positions_read([1])
+            with get_parallel().override(enable_dp_lm_head=True, lm_head_vp_size=0):
+                self._positions_read([1])
+            with get_parallel().override(enable_dp_lm_head=True, lm_head_vp_size=2):
+                with self.assertRaisesRegex(ValueError, "independent LM head"):
+                    self._positions_read([1])
+        with get_parallel().override(pp_size=2):
+            with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+                self._positions_read([1])
+        self.manager.disaggregation_mode = DisaggregationMode.PREFILL
+        with self.assertRaisesRegex(ValueError, "disaggregated"):
+            self._positions_read([1])
+
+    def test_token_indices_to_pool_starts_at_or_after_logprob_start_len(self):
+        """A position before logprob_start_len has no row and may be in a cached prefix."""
+        for indices, logprob_start_len, accepted in (
+            ([1, 2], 0, True),
+            ([1, 2], 1, True),
+            ([1, 2], 2, False),
+            ([2, 1], 2, False),
+            ([1, 2], -1, False),  # the default: the rows start after the prompt
+            ([1, 2], None, False),
+        ):
+            with self.subTest(indices=indices, logprob_start_len=logprob_start_len):
+                if accepted:
+                    self._positions_read(indices, logprob_start_len=logprob_start_len)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "requires logprob_start_len"
+                    ):
+                        self._positions_read(
+                            indices, logprob_start_len=logprob_start_len
+                        )
+
+    def test_token_indices_to_pool_on_a_generation_model_is_in_ascending_order(self):
+        """A prompt split into prefill chunks returns its rows chunk by chunk."""
+        self._positions_read([1, 1, 2])
+        with self.assertRaisesRegex(ValueError, "ascending order"):
+            self._positions_read([2, 1])
+
+    def test_token_indices_to_pool_rules_are_for_generate_on_a_generation_model(self):
+        """Pooling hidden states (embedding or non-generation) skips logprob rules."""
+        self.manager.is_generation = False
+        requests = [
+            request_type(
+                input_ids=[1, 2, 3],
+                sampling_params={"max_new_tokens": 0},
+                token_indices_to_pool=[2, 1],
+            )
+            for request_type in (EmbeddingReqInput, GenerateReqInput)
+        ]
+        for req in requests:
+            with self.subTest(request=type(req).__name__):
+                self.manager._validate_token_indices_to_pool(req, req.input_ids)
 
     def test_logprob_start_len_must_be_at_least_minus_one(self):
         for logprob_start_len, return_logprob, accepted in (
@@ -249,6 +328,36 @@ class TestSamplingMaskValidation(CustomTestCase):
             )
             forwarded_counts.append(tokenized_request.top_logprobs_num)
         self.assertEqual(forwarded_counts, [5, 0, 0, 7])
+
+    def test_hy4_dfly_native_sampling_defaults_preserve_explicit_policy(self):
+        self.manager.model_config.vocab_size = 32
+        self.manager.model_config.token_id_vocab_size = 32
+        self.manager.model_config.hf_config = SimpleNamespace(
+            architectures=["HYV4VLForConditionalGeneration"]
+        )
+        self.manager.sampling_params_class = SamplingParams
+        self.manager.tokenizer = None
+        self.manager.fake_bootstrap_room_counter = 0
+        for preferred, requested, greedy in [
+            (None, {}, True),
+            (None, {"temperature": 0.9}, False),
+            ({"temperature": 0.9}, {}, False),
+            ({"temperature": 0.9}, {"temperature": 0}, True),
+        ]:
+            with (
+                self.subTest(preferred=preferred, requested=requested),
+                get_context().override_server_args(speculative_algorithm="DFLY"),
+            ):
+                self.manager.preferred_sampling_params = preferred
+                req = GenerateReqInput(input_ids=[1, 2], sampling_params=requested)
+                req.normalize_batch_and_arguments()
+                self.manager.rid_to_state = {
+                    req.rid: SimpleNamespace(time_stats=APIServerReqTimeStats())
+                }
+                tokenized = self.manager._create_tokenized_object(
+                    req, "", req.input_ids
+                )
+                self.assertEqual(tokenized.sampling_params.top_k == 1, greedy)
 
     def test_max_thinking_tokens_keeps_custom_params_validation(self):
         """Merging thinking_budget into custom_params must not coerce a malformed

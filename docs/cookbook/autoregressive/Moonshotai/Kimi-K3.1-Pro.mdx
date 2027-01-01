@@ -193,6 +193,7 @@ Kimi K3.1 Pro always thinks; set the depth with the top-level `reasoning_effort`
 - **MegaMoE.** Non-prefill roles must set `--max-running-requests`; do not add `--enable-symm-mem` (it deadlocks).
 - **PP prefill.** Keep `SGLANG_PP_LAYER_PARTITION=24,24,24,21` and `CUDA_MODULE_LOADING=EAGER` (both in the High-Throughput prefill cell).
 - **HiCache.** Use `--hicache-io-backend direct --hicache-mem-layout page_first_direct` with `--mamba-max-states-per-path 1` (the HiCache overlay adds them).
+- **Tokenizer.** For long or multi-turn agentic prompts, add `--tokenizer-backend fastokens`. The Kimi tokenizer encodes every prompt in Python on the API server, so this CPU time grows with the prompt and adds to time to first token. [fastokens](https://github.com/crusoecloud/fastokens) encodes it in Rust and returns the same token ids. `lmsysorg/sglang:dev-kimi-k31-pro` includes it. The MI350X / MI355X image does not, so run `pip install "fastokens>=0.3.5"` in it first. From source, install it with `pip install -e "python[fastokens]"`. Without the package, the launch fails with an `ImportError`. With Dynamo in front of SGLang workers (`dynamo.frontend --dyn-chat-processor sglang`, as in [Agentic Long-Context Deployment](#agentic-long-context-deployment)), the frontend encodes the prompt, so set `DYN_TOKENIZER=fastokens` (or pass `--tokenizer fastokens`) on `dynamo.frontend`. Dynamo's tokenizer prefix cache (`DYN_TOKENIZER_CACHE`) only serves Dynamo's own chat processor, so it does not help on this path.
 
 <a id="amd-tips" />
 

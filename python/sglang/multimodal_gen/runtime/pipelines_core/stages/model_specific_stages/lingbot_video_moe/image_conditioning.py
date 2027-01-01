@@ -4,6 +4,9 @@ import torch
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    ComponentUse,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
     ImageVAEEncodingStage,
@@ -29,6 +32,24 @@ class LingBotVideoImageConditioningStage(ImageVAEEncodingStage):
 
     # Outputs live in batch.extra and the posterior is sampled, so no cross-request reuse.
     deduplicated_output_fields = ()
+
+    def component_uses(
+        self, server_args: ServerArgs, stage_name: str | None = None
+    ) -> list[ComponentUse]:
+        vae_dtype = resolve_precision(
+            server_args, self.component_name, precision_attr="vae_precision"
+        )
+        stage_name = self._component_stage_name(stage_name)
+        return [
+            ComponentUse(
+                stage_name,
+                self.component_name,
+                target_dtype=vae_dtype,
+                # T2V returns immediately without touching the VAE; I2V opens
+                # the use explicitly via use_declared_component below.
+                start_at_stage_entry=False,
+            )
+        ]
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
