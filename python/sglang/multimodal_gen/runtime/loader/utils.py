@@ -5,6 +5,7 @@
 
 import bisect
 import contextlib
+import functools
 import glob
 import json
 import os
@@ -151,6 +152,7 @@ def get_param_names_mapping(
         Callable[[str], str]: A function that maps parameter names from source to target format
     """
 
+    @functools.cache
     def mapping_fn(name: str) -> tuple[str, Any, Any]:
         # support chained conversions, e.g.:
         # transformer.xxx.lora_down -> xxx.lora_down -> xxx.proj_down

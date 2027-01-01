@@ -72,6 +72,7 @@ class _UseRecorder(TorchDispatchMode):
         self.users: Counter[int] = Counter()
         self.used_bytes = 0
         self.peak_bytes = 0
+        self.results: dict[tuple, torch.Tensor] = {}
 
     def add(self, tensor: torch.Tensor) -> None:
         storage = tensor.untyped_storage()
@@ -94,7 +95,7 @@ class _UseRecorder(TorchDispatchMode):
         kwargs = kwargs or {}
         read = [self.source_of(x) for x in _tensors_in(*args, *kwargs.values())]
         self.read.update(read)
-        result = func(*args, **kwargs)
+        result = self._run(func, args, kwargs)
         for tensor in _tensors_in(result):
             if tensor.is_meta and not read:
                 # It would have no data in the load either, if the weight has none there.
@@ -102,6 +103,35 @@ class _UseRecorder(TorchDispatchMode):
             self.add(tensor)
         self.peak_bytes = max(self.peak_bytes, self.used_bytes)
         return result
+
+    def _run(self, func, args: tuple, kwargs: dict[str, Any]) -> Any:
+        # Layers repeat, and a result without data depends on shapes and dtypes only.
+        tensors = list(_tensors_in(*args, *kwargs.values()))
+        if (
+            not tensors
+            or func.is_view
+            or func._schema.is_mutable
+            or not all(tensor.is_meta for tensor in tensors)
+        ):
+            return func(*args, **kwargs)
+        key = (func, _describe(args), _describe(tuple(kwargs.items())))
+        if key in self.results:
+            return self.results[key].clone()
+        result = func(*args, **kwargs)
+        if isinstance(result, torch.Tensor) and not any(
+            result.untyped_storage()._cdata == tensor.untyped_storage()._cdata
+            for tensor in tensors
+        ):
+            self.results[key] = result.clone()
+        return result
+
+
+def _describe(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.shape, value.stride(), value.dtype
+    if isinstance(value, (list, tuple)):
+        return type(value), tuple(map(_describe, value))
+    return type(value), value
 
 
 def _tensors_in(*values: Any) -> Iterator[torch.Tensor]:
