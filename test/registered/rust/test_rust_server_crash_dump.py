@@ -63,6 +63,7 @@ def _server_args(ext, port: int, is_multimodal: bool = False, **overrides):
         tls=None,
         plaintext_listener_routes=ext.PlaintextListenerRoutes.All,
         grpc_port=None,
+        native_shutdown_enabled=False,
         grpc_response_timeout_secs=300,
         api_key=None,
         admin_api_key=None,
