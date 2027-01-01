@@ -274,9 +274,13 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
 
         has_images = len(images_list) > 0
         has_local_crops = []
-        if len(images_spatial_crop) > 0:
+        spatial_crop_shapes: List[Tuple[int, int]] = []
+        if len(images_spatial_crop) > 0 and images_spatial_crop.shape[-1] >= 2:
+            spatial_crop_shapes = [
+                (int(crop[0]), int(crop[1])) for crop in images_spatial_crop
+            ]
             has_local_crops = [
-                (crop[0] > 1 or crop[1] > 1).item() for crop in images_spatial_crop
+                cols > 1 or rows > 1 for cols, rows in spatial_crop_shapes
             ]
 
         if len(images_list) == 0:
@@ -284,11 +288,8 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         else:
             images = torch.stack(images_list, dim=0)
 
-        if v2_layout:
-            # Bundled tensors split on dim 0; one crop-shape row per image.
-            images_spatial_crop = images_spatial_crop.unsqueeze(1)
-        else:
-            images_spatial_crop = torch.stack([images_spatial_crop], dim=0)
+        # Split crop shapes on the same page axis as pixel_values.
+        images_spatial_crop = images_spatial_crop.unsqueeze(1)
 
         prepare = VLChatProcessorOutput(
             input_ids=input_ids,
@@ -300,6 +301,7 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         )
         prepare.has_images = has_images
         prepare.has_local_crops = has_local_crops
+        prepare.spatial_crop_shapes = spatial_crop_shapes
 
         return prepare
 

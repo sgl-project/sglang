@@ -30,11 +30,11 @@ requires_nvidia_cuda = pytest.mark.skipif(
     reason="Requires NVIDIA CUDA GPU",
 )
 
-requires_sm100_cuda = pytest.mark.skipif(
+requires_sm90_cuda = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or not current_arch().is_sm_at_least(10),
-    reason="Requires NVIDIA SM100+ CUDA GPU",
+    or not current_arch().is_sm_at_least(9),
+    reason="Requires NVIDIA SM90+ CUDA GPU",
 )
 
 
@@ -270,7 +270,7 @@ def _count_fusions():
         vae_opt.FusedGroupNormSiLU.forward_with_conv_bias = orig_fwb
 
 
-@requires_sm100_cuda
+@requires_sm90_cuda
 @pytest.mark.parametrize(
     "dtype,channels",
     [
@@ -319,7 +319,7 @@ def test_kl_vae_decoder_fusion_activations_and_inference_mode(
                 assert torch.equal(fast_out, base_out)
 
 
-@requires_sm100_cuda
+@requires_sm90_cuda
 def test_kl_vae_gn_stats_invalidated_by_hook_and_inplace_mutation() -> None:
     device = torch.device("cuda")
     vae = _build_mini_kl_vae(device, dtype=torch.bfloat16, block_out_channels=(64, 128))

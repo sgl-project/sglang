@@ -3,7 +3,6 @@ import os
 import pathlib
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -80,51 +79,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-
-
-class _FakeStream:
-    def wait_stream(self, _stream) -> None:
-        return None
-
-    def wait_event(self, _event) -> None:
-        return None
-
-
-class _FakeEvent:
-    def record(self, _stream) -> None:
-        return None
-
-    def synchronize(self) -> None:
-        return None
-
-
-class _FakeDeviceModule:
-    @staticmethod
-    def synchronize():
-        pass
-
-    @staticmethod
-    def empty_cache():
-        pass
-
-    Stream = _FakeStream
-    Event = _FakeEvent
-
-    @staticmethod
-    def is_available() -> bool:
-        return True
-
-    @staticmethod
-    def current_device() -> int:
-        return 0
-
-    @staticmethod
-    def current_stream() -> _FakeStream:
-        return _FakeStream()
-
-    @staticmethod
-    def stream(_stream):
-        return nullcontext()
+from sglang.multimodal_gen.test.unit.memory._helpers import (
+    _FakeDeviceModule,
+    _FakeEvent,
+    _FakeStream,
+    _patch_fake_device,
+)
 
 
 class _DummyBlock(torch.nn.Module):
@@ -1391,13 +1351,6 @@ class _MultiGroupComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
             {name: tuple(param.shape) for name, param in self.named_parameters()}
         )
         return super().to(*args, **kwargs)
-
-
-def _patch_fake_device(monkeypatch):
-    monkeypatch.setattr(
-        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
-    )
-    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
 
 
 def _resident_manager(
