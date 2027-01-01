@@ -2579,6 +2579,24 @@ def _prepare_humming_nvfp4_a16(layer: torch.nn.Module) -> None:
     )
 
 
+def _prepare_context_kv(layer: torch.nn.Module, width: int) -> None:
+    # Repack from the original rows. The packed format interleaves Q with
+    # KV, and different draft layers can have different tensor scales.
+    kv = torch.nn.Module()
+    kv.input_size_per_partition = layer.input_size_per_partition
+    kv.output_size_per_partition = width
+    kv.logical_widths = [width]
+    kv.params_dtype = layer.params_dtype
+    kv.weight = Parameter(layer.weight[-width:], requires_grad=False)
+    kv.weight_scale = Parameter(layer.weight_scale[-width:], requires_grad=False)
+    kv.weight_scale_2 = Parameter(layer.weight_scale_2[-1:], requires_grad=False)
+    _prepare_humming_nvfp4_a16(kv)
+    for name, param in list(kv.named_parameters(recurse=False)):
+        delattr(kv, name)
+        kv.register_buffer(name, param.detach(), persistent=False)
+    layer.context_kv_proj = kv
+
+
 class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
     """Linear method for ModelOpt NVFP4A16 checkpoints.
 
@@ -2681,6 +2699,14 @@ class ModelOptNvFp4A16LinearMethod(LinearMethodBase):
         layer.quant_config = self.quant_config
 
         if equal_scales and _can_use_humming_nvfp4_a16(layer, self.quant_config):
+            from sglang.srt.layers.linear import QKVParallelLinear
+
+            if (
+                isinstance(layer, QKVParallelLinear)
+                and 0 < layer.context_kv_width < layer.output_size_per_partition
+                and layer.context_kv_width % 8 == 0
+            ):
+                _prepare_context_kv(layer, layer.context_kv_width)
             _prepare_humming_nvfp4_a16(layer)
             return
 
