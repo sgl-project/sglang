@@ -86,12 +86,12 @@ class ImageProcessorV2:
         result = np.zeros((size, size, channels), dtype=np.uint8)
 
         coords = np.nonzero(mask)
+        if coords[0].size == 0:
+            raise ValueError("input image is empty")
         x_min, x_max = coords[0].min(), coords[0].max()
         y_min, y_max = coords[1].min(), coords[1].max()
-        crop_h = x_max - x_min
-        crop_w = y_max - y_min
-        if crop_h == 0 or crop_w == 0:
-            raise ValueError("input image is empty")
+        crop_h = x_max - x_min + 1
+        crop_w = y_max - y_min + 1
         desired_size = int(size * (1 - border_ratio))
         scale = desired_size / max(crop_h, crop_w)
         scaled_h = int(crop_h * scale)
@@ -103,7 +103,7 @@ class ImageProcessorV2:
         y2_max = y2_min + scaled_w
 
         result[x2_min:x2_max, y2_min:y2_max] = cv2.resize(
-            image[x_min:x_max, y_min:y_max],
+            image[x_min : x_max + 1, y_min : y_max + 1],
             (scaled_w, scaled_h),
             interpolation=cv2.INTER_AREA,
         )
