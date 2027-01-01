@@ -265,6 +265,71 @@ def materialize_output_sample(
     return MaterializedOutput(sample=sample, frames=frames, audio=audio, fps=fps)
 
 
+def _save_video_output(
+    *,
+    save_file_path: str,
+    frames: list[Any],
+    fps: int,
+    quality: float,
+    audio: Any,
+    audio_sample_rate: Optional[int],
+    x264_preset: Optional[str],
+) -> None:
+    if os.path.splitext(save_file_path)[1].lower() == ".mp4":
+        from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
+
+        if pyav_video_encoder.is_pyav_available():
+            audio_np = video_encoder._normalize_audio_to_numpy(audio)
+            selected_sr = (
+                video_encoder._pick_audio_sample_rate(
+                    audio_np=audio_np,
+                    audio_sample_rate=audio_sample_rate,
+                    fps=fps,
+                    num_frames=len(frames),
+                )
+                if audio_np is not None
+                else None
+            )
+            try:
+                pyav_video_encoder.save_video_pyav(
+                    save_file_path,
+                    frames,
+                    fps=fps,
+                    quality=quality,
+                    x264_preset=x264_preset,
+                    audio=audio_np,
+                    audio_sample_rate=selected_sr,
+                )
+                return
+            except Exception as exc:
+                pyav_video_encoder.log_pyav_fallback_warning(logger, exc)
+
+    saved_with_audio = video_encoder._try_save_video_with_audio(
+        save_file_path=save_file_path,
+        frames=frames,
+        fps=fps,
+        audio=audio,
+        audio_sample_rate=audio_sample_rate,
+        quality=quality,
+        x264_preset=x264_preset,
+    )
+    if not saved_with_audio:
+        x264.save_video_ffmpeg(
+            save_file_path,
+            frames,
+            fps=fps,
+            quality=quality,
+            x264_preset=x264_preset,
+        )
+        video_encoder._maybe_mux_audio_into_mp4(
+            save_file_path=save_file_path,
+            audio=audio,
+            frames=frames,
+            fps=fps,
+            audio_sample_rate=audio_sample_rate,
+        )
+
+
 def save_materialized_output(
     materialized: MaterializedOutput,
     data_type: DataType,
@@ -296,34 +361,18 @@ def save_materialized_output(
         logger.info("No output path provided, output not saved")
         return image_bytes
 
-    os.makedirs(os.path.dirname(save_file_path), exist_ok=True)
+    os.makedirs(os.path.dirname(save_file_path) or ".", exist_ok=True)
     if data_type == DataType.VIDEO:
         quality = output_compression / 10 if output_compression is not None else 5
-        saved_with_audio = video_encoder._try_save_video_with_audio(
+        _save_video_output(
             save_file_path=save_file_path,
             frames=materialized.frames,
             fps=materialized.fps,
+            quality=quality,
             audio=materialized.audio,
             audio_sample_rate=audio_sample_rate,
-            quality=quality,
             x264_preset=x264_preset,
         )
-        if not saved_with_audio:
-            x264.save_video_ffmpeg(
-                save_file_path,
-                materialized.frames,
-                fps=materialized.fps,
-                quality=quality,
-                x264_preset=x264_preset,
-            )
-
-            video_encoder._maybe_mux_audio_into_mp4(
-                save_file_path=save_file_path,
-                audio=materialized.audio,
-                frames=materialized.frames,
-                fps=materialized.fps,
-                audio_sample_rate=audio_sample_rate,
-            )
     elif len(materialized.frames) > 1:
         for i, image in enumerate(materialized.frames):
             parts = save_file_path.rsplit(".", 1)
@@ -390,6 +439,7 @@ def save_outputs(
     image_bytes_out: Optional[list[bytes | None]] = None,
     output_compression: Optional[int] = None,
     x264_preset: Optional[str] = None,
+    request_quality: str = "exact",
     enable_frame_interpolation: bool = False,
     frame_interpolation_exp: int = 1,
     frame_interpolation_scale: float = 1.0,
@@ -426,6 +476,7 @@ def save_outputs(
             audio_sample_rate=audio_sample_rate,
             output_compression=output_compression,
             x264_preset=x264_preset,
+            request_quality=request_quality,
         )
 
     for idx, (sample, save_file_path) in enumerate(zip(samples, save_file_paths)):
@@ -462,6 +513,7 @@ def save_outputs(
                         audio_sample_rate=audio_sample_rate,
                         output_compression=output_compression,
                         x264_preset=x264_preset,
+                        request_quality=request_quality,
                     )
                 if direct_saved:
                     if samples_out is not None:

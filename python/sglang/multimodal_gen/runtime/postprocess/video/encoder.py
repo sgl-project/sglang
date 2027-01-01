@@ -274,9 +274,7 @@ def _plan_parallel_gop(
     cpus = x264.available_cpu_count()
     if cpus < 16:
         return None
-    num_segments = min(6, max(2, num_frames // 14), max(1, cpus // 6))
-    if num_segments < 2:
-        return None
+    num_segments = min(6, num_frames // 14, cpus // 6)
     threads_per_worker = max(2, min(8, cpus // num_segments))
     # Mildly front-loaded GOP schedule: early segments finish encoding while
     # the VAE is still decoding, leaving a shorter tail on the final segment.
@@ -515,6 +513,7 @@ class CudaVideoEncoder:
         output_compression: Optional[int] = None,
         x264_preset: Optional[str] = None,
         max_queued_frames: int = 0,
+        request_quality: str = "exact",
     ) -> "CudaVideoEncoder | None":
         """Start ffmpeg, or return None when this output cannot use the path.
 
@@ -551,8 +550,10 @@ class CudaVideoEncoder:
                     wav_path = f.name
             if audio_np is not None:
                 write_wav(audio_np)
+            # Chroma subsampling and independent GOPs both change decoded frames.
             use_yuv420p = (
-                height % 2 == 0
+                request_quality == "high"
+                and height % 2 == 0
                 and width % 2 == 0
                 and height * width >= _MIN_GPU_YUV_FRAME_PIXELS
             )
@@ -560,7 +561,9 @@ class CudaVideoEncoder:
             frame_bytes = (
                 (height * width * 3) // 2 if use_yuv420p else height * width * 3
             )
-            gop_plan = _plan_parallel_gop(num_frames, height, width)
+            gop_plan = (
+                _plan_parallel_gop(num_frames, height, width) if use_yuv420p else None
+            )
             parallel_sink = None
             command: list[str] = []
             if gop_plan is not None:
@@ -667,6 +670,8 @@ class CudaVideoEncoder:
 
     def write(self, frames: torch.Tensor) -> None:
         """Queue [3, t, H, W] frames; raise once the encoder has failed."""
+        if self._finished:
+            raise RuntimeError("video encoder is closed")
         if frames.dim() == 3:
             frames = frames.unsqueeze(1)
         if (
@@ -754,6 +759,8 @@ class CudaVideoEncoder:
         # never blocks for good: after a failure the writer keeps draining
         if self._error is not None:
             raise RuntimeError("video encoder failed") from self._error
+        if self._finished:
+            raise RuntimeError("video encoder is closed")
         self._queue.put(item)
 
     def _stop_thread(self) -> None:
@@ -825,6 +832,7 @@ def _try_save_cuda_video_direct(
     audio_sample_rate: Optional[int],
     output_compression: Optional[int],
     x264_preset: Optional[str] = None,
+    request_quality: str = "exact",
 ) -> bool:
     """Save CUDA frames, or CPU tensor frames with NVENC enabled."""
     video, audio = _split_sample_audio(sample)
@@ -874,7 +882,10 @@ def _try_save_cuda_video_direct(
             if video.device.type != "cuda":
                 return False
             encoder = CudaVideoEncoder.open(
-                save_file_path, audio=audio, **encoder_kwargs
+                save_file_path,
+                audio=audio,
+                request_quality=request_quality,
+                **encoder_kwargs,
             )
             if encoder is None:
                 return False
@@ -919,6 +930,7 @@ def _try_save_cuda_videos_direct(
     audio_sample_rate: Optional[int],
     output_compression: Optional[int],
     x264_preset: Optional[str] = None,
+    request_quality: str = "exact",
 ) -> list[bool] | None:
     """Save independent CUDA videos concurrently when memory permits."""
     if (
@@ -965,10 +977,7 @@ def _try_save_cuda_videos_direct(
         return None
     if sum(temporary_bytes) > int(free_bytes) // 4:
         return None
-    try:
-        available_cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        available_cpus = os.cpu_count() or 1
+    available_cpus = x264.available_cpu_count()
     encoder_threads = sorted(
         (x264.x264_auto_thread_count(int(video.shape[-2])) for video in videos),
         reverse=True,
@@ -980,6 +989,7 @@ def _try_save_cuda_videos_direct(
         return _try_save_cuda_video_direct(
             save_file_path=save_file_paths[idx],
             sample=samples[idx],
+            request_quality=request_quality,
             fps=fps,
             audio_sample_rate=audio_sample_rate,
             output_compression=output_compression,

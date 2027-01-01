@@ -26,6 +26,7 @@ def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
     obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
+    obj.use_flash_attn = False
     obj.use_flash_mla = obj.use_mla = True
     obj.use_paged_mtp = False
     obj.use_dsa = False
@@ -199,12 +200,11 @@ def test_graph_metadata_preserves_prefix_and_stable_addresses(backend):
 def test_target_verify_dispatches_to_flash_mla_and_zeroes_padding(backend):
     mode = ForwardMode.TARGET_VERIFY
     batch = make_batch(mode, [125, 0])
-    metadata = mod.ForwardMetadata(
-        seq_lens=torch.empty_like(batch.seq_lens),
-        block_tables=torch.zeros(2, 4, dtype=torch.int32),
-    )
-    backend._prepare_flash_mla_metadata(metadata, batch.seq_lens)
-    backend.forward_metadata = metadata
+    with patch.object(
+        mod, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
+    ):
+        backend.init_forward_metadata(batch)
+    metadata = backend.forward_metadata
     width = 8
     tokens = 2 * width + 2  # DP padding.
     q = torch.zeros(tokens, 2, 512, dtype=torch.bfloat16)
@@ -392,7 +392,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         page_size=128,
         model_config=model_config,
         kv_cache_dtype=torch.bfloat16,
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         req_to_token_pool=SimpleNamespace(
             row_width=512, req_to_token=torch.zeros(2, 512)
         ),
@@ -637,10 +637,16 @@ def test_pool_configurator_only_merges_dspark_target_cache(
     with patch.dict(
         sys.modules, {"sglang.srt.speculative.draft_parallel": MagicMock()}
     ):
-        from sglang.srt.mem_cache import kv_cache_configurator as config_mod
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            configurator as config_mod,
+        )
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            sizing_helpers,
+        )
 
     config = config_mod.KVCacheConfigurator.__new__(config_mod.KVCacheConfigurator)
     config.is_draft_worker = is_draft
+    config.token_to_kv_pool = None
     config.modelslim_cache_layout = None
     config.kv_shard_rank = None
     config.server_args = SimpleNamespace(indexer_kv_cache_dtype=None)
@@ -665,7 +671,7 @@ def test_pool_configurator_only_merges_dspark_target_cache(
     constructor.return_value.get_kv_size_bytes.return_value = 0
     with (
         patch.object(pool_mod, "NPUMLATokenToKVPool", constructor),
-        patch.object(config_mod, "_is_npu", True),
+        patch.object(sizing_helpers, "_is_npu", True),
         patch.object(
             config_mod.KVCacheConfigurator, "_build_mha_quant_method", return_value=None
         ),

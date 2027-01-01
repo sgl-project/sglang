@@ -24,11 +24,7 @@ X264_PRESET = "fast"
 
 def x264_auto_thread_count(height: int) -> int:
     """Match x264's auto frame-thread count for progressive video."""
-    try:
-        cpu_count = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        cpu_count = os.cpu_count() or 1
-    cpu_limit = max(1, cpu_count * 3 // 2)
+    cpu_limit = max(1, available_cpu_count() * 3 // 2)
     macroblock_rows = max(1, (height + 15) // 16)
     row_limit = max(1, macroblock_rows // 2)
     return min(cpu_limit, row_limit, 128)

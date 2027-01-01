@@ -43,7 +43,7 @@ class RuntimeEndpoint(BaseBackend):
         self.verify = verify
 
         res = http_request(
-            self.base_url + "/get_model_info",
+            self.base_url + "/model_info",
             api_key=self.api_key,
             verify=self.verify,
         )

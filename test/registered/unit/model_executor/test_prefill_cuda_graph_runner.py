@@ -9,6 +9,7 @@ import torch
 
 import sglang.srt.model_executor.model_runner_components.cuda_graph_setup as graph_setup
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler_components.dp_attn import (
@@ -22,6 +23,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.graph_memory_usage import summarize_graph_memory_usage
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     capture_prefill_graph,
@@ -345,6 +347,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
             server_args=SimpleNamespace(),
             model=SimpleNamespace(),
+            attn_backend=AttentionBackend(),
             # One request of 512 tokens is the largest capture batch.
             model_config=SimpleNamespace(context_len=512),
             req_to_token_pool=SimpleNamespace(size=1),
@@ -356,13 +359,41 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 graph_setup, "resolve_language_model", return_value=SimpleNamespace()
             ),
         ):
-            capture = capture_prefill_graph(
+            runner = capture_prefill_graph(
                 model_runner=model_runner,
                 eager_runner=eager_runner,
             )
 
-        self.assertIs(capture.runner, eager_runner)
-        self.assertEqual(capture.memory_usage, {"prefill": 0})
+        self.assertIs(runner, eager_runner)
+        self.assertEqual(summarize_graph_memory_usage([runner])["prefill"], 0)
+
+    def test_prefill_capture_respects_backend_token_limit_after_alignment(self):
+        """Check that the backend limit applies to padded capture buckets."""
+        prefill = SimpleNamespace(bs=[256, 257], backend=Backend.BREAKABLE)
+        model_runner = SimpleNamespace(
+            device="cuda",
+            is_draft_worker=False,
+            lora_manager=None,
+            spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
+            model=SimpleNamespace(language_model=object()),
+            attn_backend=AttentionBackend(),
+            model_config=SimpleNamespace(context_len=512),
+            req_to_token_pool=SimpleNamespace(size=1),
+        )
+        model_runner.attn_backend.prefill_cuda_graph_max_tokens = 260
+        with (
+            get_context().override_server_args(
+                enable_prefill_cp=False,
+                cuda_graph_config=SimpleNamespace(prefill=prefill),
+            ),
+            patch.object(
+                graph_setup, "get_cuda_graph_batch_size_alignment", return_value=8
+            ),
+        ):
+            capture_prefill_graph(model_runner=model_runner, eager_runner=object())
+
+        # The 257-token bucket rounds up to 264, exceeding the limit.
+        self.assertEqual(prefill.bs, [256])
 
     def test_pp_proxy_output_is_trimmed_to_raw_prefill_tokens(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)

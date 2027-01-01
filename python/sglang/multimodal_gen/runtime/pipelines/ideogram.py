@@ -175,6 +175,12 @@ class Ideogram4Pipeline(LoRAPipeline, ComposedPipelineBase):
     decoding_stage_cls = Ideogram4DecodingStage
 
     def create_pipeline_stages(self, server_args: ServerArgs):
+        if (server_args.ring_degree or 1) > 1:
+            raise NotImplementedError(
+                "Ideogram 4/4.6 sequence parallelism does not support ring_degree > 1 "
+                "on its masked attention path; use --ulysses-degree and/or "
+                "--kv-gather-degree (or --sp-degree) instead."
+            )
         self.add_stage(InputValidationStage())
         self.add_stage_factory(
             RoleType.ENCODER,

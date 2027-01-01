@@ -102,6 +102,7 @@ def test_parallel_gop_close_and_abort(tmp_path, monkeypatch):
     def open_encoder(path):
         encoder = video_encoder.CudaVideoEncoder.open(
             str(path),
+            request_quality="high",
             device=frames.device,
             height=h,
             width=w,
@@ -294,6 +295,7 @@ def test_parallel_gop_exact_fps_and_frame_count(
     out_path = str(tmp_path / f"clip_{num_frames}_{fps}.mp4")
     enc = video_encoder.CudaVideoEncoder.open(
         out_path,
+        request_quality="high",
         device=frames.device,
         height=height,
         width=width,
@@ -372,6 +374,7 @@ def test_parallel_gop_f0_psnr_matches_rgb24_baseline(tmp_path, monkeypatch) -> N
     pgop_path = str(tmp_path / "pgop.mp4")
     enc = video_encoder.CudaVideoEncoder.open(
         pgop_path,
+        request_quality="high",
         device=frames.device,
         height=height,
         width=width,

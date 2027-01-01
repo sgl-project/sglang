@@ -2,8 +2,11 @@ import os
 import tempfile
 import unittest
 from contextlib import ExitStack
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import torch
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
@@ -32,6 +35,11 @@ def _graph_config(decode="full"):
     return CudaGraphConfig.from_dict(
         {"decode": {"backend": decode}, "prefill": {"backend": "breakable"}}
     )
+
+
+def _dense_draft():
+    draft = SimpleNamespace(architectures=["LlamaForCausalLM"])
+    return patch("sglang.srt.hf_transformers.get_config", return_value=draft)
 
 
 class TestMLUSpeculativeArgs(CustomTestCase):
@@ -131,7 +139,8 @@ class TestMLUSpeculativeArgs(CustomTestCase):
             ("mlu", (dedup,), "full", "deduplication"),
             ("mlu", (), "breakable", "MLU decode graph.*full.*disabled"),
             ("triton", (glue, dedup, precarve), "breakable", None),
-            ("mlu", (glue, dedup, precarve), "disabled", None),
+            ("mlu", (precarve,), "disabled", "pre-carve"),
+            ("mlu", (dedup,), "disabled", "deduplication"),
         ):
             with (
                 self.subTest(backend=backend, decode=decode, error=error),
@@ -153,22 +162,32 @@ class TestMLUSpeculativeArgs(CustomTestCase):
                     self.assertEqual(graph.decode.backend, Backend.DISABLED)
                     self.assertEqual(graph.prefill.backend, Backend.DISABLED)
 
-    def test_native_speculative_graphs_follow_async_assert(self):
-        for enabled, expected in ((True, Backend.DISABLED), (False, Backend.FULL)):
+    def test_native_prefill_graph_is_independent_of_decode(self):
+        for algorithm, decode, async_assert in (
+            (None, "full", False),
+            ("EAGLE3", "full", False),
+            ("EAGLE3", "disabled", False),
+            ("EAGLE3", "full", True),
+        ):
             with (
-                self.subTest(enabled=enabled),
-                envs.SGLANG_ENABLE_ASYNC_ASSERT.override(enabled),
+                self.subTest(
+                    algorithm=algorithm, decode=decode, async_assert=async_assert
+                ),
+                envs.SGLANG_ENABLE_ASYNC_ASSERT.override(async_assert),
             ):
                 args = self._make_args(
                     attention_backend="mlu",
-                    speculative_algorithm="EAGLE3",
-                    cuda_graph_config=_graph_config(),
+                    speculative_algorithm=algorithm,
+                    cuda_graph_config=_graph_config(decode),
                 )
                 handle_mlu_backends(args)
                 handle_mlu_graph_backend_compatibility(args)
                 graph = resolving_view(args).cuda_graph_config
-                self.assertEqual(graph.decode.backend, expected)
-                self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+                if async_assert:
+                    self.assertEqual(graph.decode.backend, Backend.DISABLED)
+                    self.assertEqual(graph.prefill.backend, Backend.DISABLED)
+                else:
+                    self.assertEqual(graph, _graph_config(decode))
 
     def test_speculative_validation_uses_resolved_settings(self):
         for backend, defaults, error, message in (
@@ -220,6 +239,155 @@ class TestMLUSpeculativeArgs(CustomTestCase):
         handle_mlu_backends(args)
         with self.assertRaisesRegex(ValueError, "positive num_steps"):
             handle_speculative_decoding(args)
+
+    def _dsa_args(self, *, layers=1, **opts):
+        opts.setdefault("model_arch", "GlmMoeDsaForCausalLM")
+        opts.setdefault("speculative_algorithm", "NEXTN")
+        args = self._make_args(**opts)
+        args._model_config.dtype = torch.bfloat16
+        hf = args._model_config.hf_config
+        if layers is not None:
+            hf.num_nextn_predict_layers = layers
+        hf.index_topk = 2048
+        handle_mlu_backends(args)
+        return args
+
+    def test_native_dsa_mtp(self):
+        for model_arch, algorithm in (
+            ("GlmMoeDsaForCausalLM", "NEXTN"),
+            ("DeepseekV32ForCausalLM", "EAGLE"),
+            ("DeepseekV3ForCausalLM", "EAGLE"),
+        ):
+            with self.subTest(model_arch=model_arch, algorithm=algorithm):
+                args = self._dsa_args(
+                    model_arch=model_arch,
+                    speculative_algorithm=algorithm,
+                    cuda_graph_config=_graph_config(),
+                )
+                handle_speculative_decoding(args)
+                handle_mlu_graph_backend_compatibility(args)
+                cfg = resolving_view(args)
+                self.assertEqual(cfg.speculative_algorithm, "EAGLE")
+                self.assertEqual(cfg.speculative_eagle_topk, 1)
+                self.assertEqual(cfg.speculative_num_draft_tokens, 4)
+                self.assertEqual(cfg.cuda_graph_config, _graph_config())
+
+    def test_dsa_external_draft_backend(self):
+        self.enterContext(_dense_draft())
+        for algorithm, backend in product(
+            ("EAGLE", "EAGLE3", "STANDALONE"), (None, "triton")
+        ):
+            with self.subTest(algorithm=algorithm, backend=backend):
+                args = self._dsa_args(
+                    layers=0,
+                    speculative_algorithm=algorithm,
+                    speculative_draft_model_path="external",
+                    speculative_draft_attention_backend=backend,
+                    cuda_graph_config=_graph_config(),
+                )
+                handle_speculative_decoding(args)
+                handle_mlu_graph_backend_compatibility(args)
+                cfg = resolving_view(args)
+                self.assertEqual(cfg.attention_backend, "mlu")
+                self.assertEqual(cfg.speculative_draft_attention_backend, backend)
+                self.assertEqual(cfg.speculative_draft_model_revision, "main")
+                graph = cfg.cuda_graph_config
+                expected = (
+                    (Backend.DISABLED, Backend.DISABLED)
+                    if backend == "triton"
+                    else (Backend.FULL, Backend.BREAKABLE)
+                )
+                self.assertEqual(
+                    (graph.decode.backend, graph.prefill.backend), expected
+                )
+
+    def test_dsa_draft_rejections(self):
+        self.enterContext(_dense_draft())
+        # page_size=1 bypasses the common check for paged tree drafting.
+        tree = dict(page_size=1, speculative_eagle_topk=2)
+        sharded_map = dict(tp_size=2, speculative_token_map="map.pt")
+        attn_dp = dict(tp_size=2, attn_dp_size=2)
+        for algorithm, path, backend, options, error in (
+            ("STANDALONE", None, None, {}, "external"),
+            ("EAGLE3", "unused", None, {}, "external"),
+            ("EAGLE3", "external", "fa3", {}, "same attention backend"),
+            ("NEXTN", None, "triton", {}, "same attention backend"),
+            ("EAGLE3", "external", "triton", tree, "topk=1"),
+            ("NEXTN", None, None, sharded_map, "unsharded LM head"),
+            ("EAGLE", "external", None, sharded_map, "unsharded LM head"),
+            ("EAGLE", "external", None, attn_dp, "attention DP"),
+        ):
+            with self.subTest(algorithm=algorithm, path=path, backend=backend):
+                args = self._dsa_args(
+                    speculative_algorithm=algorithm,
+                    speculative_draft_model_path=path,
+                    speculative_draft_attention_backend=backend,
+                    **options,
+                )
+                with self.assertRaisesRegex(ValueError, error):
+                    handle_speculative_decoding(args)
+
+    def test_dsa_triton_draft_rejects_hnd_cache(self):
+        with envs.SGLANG_USE_HND_KVCACHE.override(True), _dense_draft():
+            args = self._dsa_args(
+                speculative_draft_model_path="external",
+                speculative_draft_attention_backend="triton",
+            )
+            with self.assertRaisesRegex(ValueError, "SGLANG_USE_HND_KVCACHE=0"):
+                handle_speculative_decoding(args)
+
+    def test_dsa_mtp_requires_one_bundled_layer(self):
+        """Reject incompatible checkpoints before starting the draft worker."""
+        for layers in (None, 0, 2):
+            with (
+                self.subTest(layers=layers),
+                self.assertRaisesRegex(ValueError, "num_nextn_predict_layers"),
+            ):
+                handle_speculative_decoding(self._dsa_args(layers=layers))
+
+    def test_dsa_mtp_uses_target_revision(self):
+        """An explicit target path must not switch a pinned NextN head to main."""
+        for path, draft_revision in (
+            (None, None),
+            ("unused", None),
+            ("unused", "pinned"),
+        ):
+            with self.subTest(path=path, draft_revision=draft_revision):
+                args = self._dsa_args(
+                    revision="pinned",
+                    speculative_draft_model_path=path,
+                    speculative_draft_model_revision=draft_revision,
+                )
+                with patch("sglang.srt.hf_transformers.get_config") as get_config:
+                    handle_speculative_decoding(args)
+                get_config.assert_not_called()
+                cfg = resolving_view(args)
+                self.assertEqual(cfg.speculative_draft_model_path, cfg.model_path)
+                self.assertEqual(cfg.speculative_draft_model_revision, "pinned")
+                self.assertIsNone(cfg.speculative_draft_attention_backend)
+        with self.assertRaisesRegex(ValueError, "draft-model-revision"):
+            self._dsa_args(revision="pinned", speculative_draft_model_revision="other")
+
+    def test_dsa_rejects_external_sparse_draft(self):
+        from transformers import DeepseekV3Config
+
+        for override in (False, True):
+            with (
+                self.subTest(override=override),
+                tempfile.TemporaryDirectory() as draft,
+            ):
+                config = DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
+                if not override:
+                    config.index_topk = 2048
+                config.save_pretrained(draft)
+                args = self._dsa_args(
+                    speculative_draft_model_path=draft,
+                    json_model_override_args='{"index_topk": 2048}'
+                    if override
+                    else "{}",
+                )
+                with self.assertRaisesRegex(NotImplementedError, "NextN"):
+                    handle_speculative_decoding(args)
 
     def test_triton_draft_token_bounds(self):
         for steps, draft_tokens, valid in (
@@ -309,18 +477,20 @@ class TestMLUSpeculativeArgs(CustomTestCase):
 
     def test_graph_defaults_are_scoped_to_speculation(self):
         graph_config = _graph_config()
-        for algorithm in (None, "EAGLE3"):
-            with self.subTest(algorithm=algorithm):
+        for backend, algorithm in product((None, "triton"), (None, "EAGLE3")):
+            with self.subTest(backend=backend, algorithm=algorithm):
                 args = self._make_args(
-                    speculative_algorithm=algorithm, cuda_graph_config=graph_config
+                    attention_backend=backend,
+                    speculative_algorithm=algorithm,
+                    cuda_graph_config=graph_config,
                 )
                 handle_mlu_backends(args)
                 resolved = resolution_result(args, "cuda_graph_config")
-                if algorithm is None:
-                    self.assertEqual(resolved, graph_config)
-                else:
-                    self.assertEqual(resolved.decode.backend, Backend.FULL)
+                if backend == "triton" and algorithm is not None:
+                    self.assertEqual(resolved.decode.backend, Backend.DISABLED)
                     self.assertEqual(resolved.prefill.backend, Backend.DISABLED)
+                else:
+                    self.assertEqual(resolved, graph_config)
                 self.assertEqual(args.cuda_graph_config.decode.backend, Backend.FULL)
                 self.assertEqual(
                     args.cuda_graph_config.prefill.backend, Backend.BREAKABLE
