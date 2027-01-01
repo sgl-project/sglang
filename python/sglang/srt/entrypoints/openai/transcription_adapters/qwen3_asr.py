@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from transformers.models.qwen3_asr.processing_qwen3_asr import LANGUAGE_CODE_TO_NAME
+
 from sglang.srt.entrypoints.openai.protocol import (
     TranscriptionRequest,
     TranscriptionUsage,
@@ -34,6 +36,18 @@ class Qwen3ASRAdapter(TranscriptionAdapter):
     @property
     def prompt_template(self) -> str:
         return DEFAULT_ASR_PROMPT
+
+    def build_prompt(self, request: TranscriptionRequest, tokenizer) -> str:
+        if not request.language:
+            return ""
+        language_name = LANGUAGE_CODE_TO_NAME.get(request.language)
+        if language_name is None:
+            raise ValueError(
+                f"Qwen3-ASR does not support language {request.language!r}. "
+                f"Use one of {', '.join(LANGUAGE_CODE_TO_NAME)}."
+            )
+        # Prefill the assistant's language header so generation starts at the transcript.
+        return f"{DEFAULT_ASR_PROMPT}language {language_name}{self.ASR_TEXT_TAG}"
 
     def build_sampling_params(self, request: TranscriptionRequest) -> dict:
         temperature = request.temperature

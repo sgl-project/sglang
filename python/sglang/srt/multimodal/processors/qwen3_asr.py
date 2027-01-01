@@ -41,7 +41,6 @@ class Qwen3ASRMultimodalProcessor(BaseMultimodalProcessor):
         self.ATTR_NAME_TO_MODALITY.update({"feature_attention_mask": Modality.AUDIO})
 
     def _build_transcription_prompt(self, input_text: Union[str, list]) -> str:
-        # TODO: support `force_language`
         if isinstance(input_text, list):
             input_text = self._tokenizer.decode(input_text)
         if not input_text or not input_text.strip():
