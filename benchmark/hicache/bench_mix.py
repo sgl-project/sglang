@@ -196,7 +196,7 @@ class UserGenerator:
         user_id = self.user_id
         self.user_id += 1
 
-        rand_ratio = random.randint(0, self.cumulative_ratios[-1])
+        rand_ratio = random.randrange(self.cumulative_ratios[-1])
         i = len(self.cumulative_ratios)
         for idx, cumulative_ratio in enumerate(self.cumulative_ratios):
             if rand_ratio >= cumulative_ratio:
