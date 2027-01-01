@@ -800,7 +800,6 @@ class PrefillAdder:
                 req,
                 chunk_tokens,
                 truncation_align_size,
-                negotiate_delayer=not expanding,
             )
             if fit is None:
                 return None
@@ -853,6 +852,17 @@ class PrefillAdder:
                 )
         else:
             scratch_delta = (0, 0)
+        # A continuing chunk runs this pass unconditionally; signal peers to
+        # piggyback instead of delaying.
+        if new_len and not expanding and self.prefill_delayer_single_pass is not None:
+            self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
+                local_prefillable=True,
+                running_batch=self.running_batch.batch_size(),
+                max_prefill_bs=self.max_prefill_bs,
+                max_running_requests=self.max_running_requests,
+                waiting_queue_len=self.waiting_queue_len,
+                is_chunked_continuation=True,
+            )
         mm_patches = (
             req.multimodal_inputs.vit_patch_tokens(
                 req.prefix_len, req.prefix_len + new_len
@@ -878,12 +888,9 @@ class PrefillAdder:
         req: Req,
         chunk_tokens: int,
         truncation_align_size: Optional[int],
-        *,
-        negotiate_delayer: bool = True,
     ) -> Optional[Tuple[int, int]]:
         """The next chunk's length and the limit admission chose for it; None
-        when it finds no room this pass. Past the first memory check it
-        negotiates the prefill delayer."""
+        when it finds no room this pass."""
         _rem_tokens = self.memory_budget.available_chunk_tokens(self.chunk_budget(req))
         if _rem_tokens is None:
             return None
@@ -900,17 +907,6 @@ class PrefillAdder:
                 return None
             # Otherwise the chunk itself is shorter than one aligned step;
             # take it unaligned to make progress.
-
-        # A mid-chunk rank prefills this pass regardless of the delayer
-        # verdict, so report prefillable=True and ignore the result.
-        if negotiate_delayer and self.prefill_delayer_single_pass is not None:
-            self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
-                local_prefillable=True,
-                running_batch=self.running_batch.batch_size(),
-                max_prefill_bs=self.max_prefill_bs,
-                max_running_requests=self.max_running_requests,
-                waiting_queue_len=self.waiting_queue_len,
-            )
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         limit = self.cuts.continuation_limit(

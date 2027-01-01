@@ -9,6 +9,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
     _NegotiateOutput,
+    _record_single_pass_result,
     _State,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -96,7 +97,7 @@ class TestPrefillDelayerDecision(CustomTestCase):
                 ):
                     delayer._gather_info = MagicMock(
                         return_value=torch.tensor(
-                            [[1, 0, 8, 4, 1, int(gathered_expired)]]
+                            [[1, 0, 8, 4, 1, int(gathered_expired), 0]]
                         )
                     )
                     start_time = float("-inf") if local_expired else time.perf_counter()
@@ -116,8 +117,11 @@ class TestPrefillDelayerDecision(CustomTestCase):
         slots, prefill is allowed within max_delay_passes passes."""
         max_delay_passes = 3
         for case, gathered in (
-            ("some ranks not prefillable", [[1, 0, 8, 4, 1, 0], [0, 0, 8, 4, 1, 0]]),
-            ("too few free slots", [[1, 0, 8, 4, 8, 0]]),
+            (
+                "some ranks not prefillable",
+                [[1, 0, 8, 4, 1, 0, 0], [0, 0, 8, 4, 1, 0, 0]],
+            ),
+            ("too few free slots", [[1, 0, 8, 4, 8, 0, 0]]),
         ):
             with self.subTest(case):
                 delayer = _delayer(
@@ -140,6 +144,116 @@ class TestPrefillDelayerDecision(CustomTestCase):
                     if allowed:
                         break
                 self.assertTrue(allowed, f"still delayed after {passes} passes")
+
+    def test_chunked_continuation_releases_mixed_delay_only(self):
+        """A continuing chunk overrides a mixed-prefillability delay so peers
+        piggyback, while wait_timeout/token_watermark keep precedence and the
+        all-prefillable branch keeps its existing anti-fragmentation verdicts."""
+        # Mixed with continuing chunk releases before max_delay_passes and resets state.
+        delayer = _delayer(
+            _max_delay_passes=4,
+            _queue_trigger_enabled=False,
+            attn_dp_enabled=True,
+            num_dp_ranks=2,
+            _gather_info=MagicMock(
+                return_value=torch.tensor(
+                    [[1, 0, 4, 4, 1, 0, 1], [0, 0, 4, 4, 0, 0, 0]]
+                )
+            ),
+        )
+        out = delayer._negotiate_should_allow_prefill_pure(
+            prev_state=_State(delayed_count=2, start_time=time.perf_counter()),
+            local_prefillable=True,
+            token_usage=0.8,
+            running_batch=4,
+            max_prefill_bs=4,
+            max_running_requests=128,
+            waiting_queue_len=1,
+            is_chunked_continuation=True,
+        )
+        self.assertTrue(out.output_allow)
+        self.assertEqual(out.output_reason, "chunked_continuation")
+        self.assertIsNone(out.next_state)
+        self.assertEqual(out.wait_forward_passes, 2)
+        _record_single_pass_result(
+            actual_execution=True,
+            output=out,
+            metrics_collector=None,
+            debug_log_enabled=True,
+        )
+
+        # Mixed without continuing chunk still delays.
+        delayer._gather_info = MagicMock(
+            return_value=torch.tensor([[1, 0, 4, 4, 1, 0, 0], [0, 0, 4, 4, 0, 0, 0]])
+        )
+        out = delayer._negotiate_should_allow_prefill_pure(
+            prev_state=None,
+            local_prefillable=True,
+            token_usage=0.8,
+            running_batch=4,
+            max_prefill_bs=4,
+            max_running_requests=128,
+            waiting_queue_len=1,
+        )
+        self.assertFalse(out.output_allow)
+        self.assertEqual(out.output_reason, "delay")
+
+        # wait_timeout and token_watermark retain precedence over chunked_continuation.
+        for name, gathered, prev_state, expected_reason in (
+            (
+                "wait_timeout_precedence",
+                [[1, 0, 4, 4, 1, 0, 1], [0, 0, 4, 4, 0, 0, 0]],
+                _State(delayed_count=3, start_time=time.perf_counter()),
+                "wait_timeout",
+            ),
+            (
+                "token_watermark_precedence",
+                [[1, 1, 4, 4, 1, 0, 1], [0, 0, 4, 4, 0, 0, 0]],
+                None,
+                "token_watermark",
+            ),
+        ):
+            with self.subTest(case=name):
+                delayer._gather_info = MagicMock(return_value=torch.tensor(gathered))
+                out = delayer._negotiate_should_allow_prefill_pure(
+                    prev_state=prev_state,
+                    local_prefillable=True,
+                    token_usage=0.8,
+                    running_batch=4,
+                    max_prefill_bs=4,
+                    max_running_requests=128,
+                    waiting_queue_len=1,
+                    is_chunked_continuation=True,
+                )
+                self.assertTrue(out.output_allow)
+                self.assertEqual(out.output_reason, expected_reason)
+
+        # "all" branch is untouched: slot_condition still delays, unconstrained stays no_wait.
+        for name, running_batch, max_running, expected_allow, expected_reason in (
+            ("all_slot_delay_preserved", 8, 8, False, "delay"),
+            ("all_no_wait_preserved", 4, 128, True, "no_wait"),
+        ):
+            with self.subTest(case=name):
+                delayer._gather_info = MagicMock(
+                    return_value=torch.tensor(
+                        [
+                            [1, 0, running_batch, 4, 4, 0, 1],
+                            [1, 0, running_batch, 4, 4, 0, 0],
+                        ]
+                    )
+                )
+                out = delayer._negotiate_should_allow_prefill_pure(
+                    prev_state=None,
+                    local_prefillable=True,
+                    token_usage=0.8,
+                    running_batch=running_batch,
+                    max_prefill_bs=4,
+                    max_running_requests=max_running,
+                    waiting_queue_len=4,
+                    is_chunked_continuation=True,
+                )
+                self.assertEqual(out.output_allow, expected_allow)
+                self.assertEqual(out.output_reason, expected_reason)
 
 
 if __name__ == "__main__":

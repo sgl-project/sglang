@@ -1,4 +1,5 @@
 import itertools
+import threading
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -13,6 +14,11 @@ from sglang.srt.disaggregation.prefill import (
     max_bootstrap_input_len,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.prefill_delayer import (
+    PrefillDelayer,
+    PrefillDelayerSinglePassExecutor,
+    _State,
+)
 from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
@@ -57,7 +63,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.req_time_stats import SchedulerReqTimeStats
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.session.streaming_session import (
@@ -67,7 +73,7 @@ from sglang.srt.session.streaming_session import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
     largest_take,
@@ -103,9 +109,11 @@ class _RecordingDelayer:
     def __init__(self, allow: bool):
         self.allow = allow
         self.calls = []
+        self.call_kwargs = []
 
     def negotiate_should_allow_prefill(self, local_prefillable, **kwargs):
         self.calls.append(local_prefillable)
+        self.call_kwargs.append(kwargs)
         return self.allow
 
 
@@ -2558,7 +2566,215 @@ class TestPrefillAdder(CustomTestCase):
 
         self.assertIsNone(result)  # chunk fully admitted, not truncated
         self.assertEqual(delayer.calls, [True])
+        self.assertTrue(delayer.call_kwargs[0].get("is_chunked_continuation"))
         self.assertIn(req, adder.can_run_list)
+
+    def test_chunked_req_not_negotiated_when_parked(self):
+        """A continuing chunk parked by fit_chunk, strict-grid rounding, or
+        request_slot_reserve, or skipped with chunk_tokens=0, must not report
+        prefillable before committing."""
+        cases = (
+            "fit_chunk_none",
+            "strict_grid_zero",
+            "slot_reserve_reject",
+            "zero_token_skip",
+        )
+        for reason in cases:
+            with self.subTest(reason=reason):
+                delayer = _RecordingDelayer(allow=True)
+                self.mock_token_allocator.request_slot_reserve.side_effect = None
+                self.mock_token_allocator.request_slot_reserve.return_value = 0
+                if reason == "fit_chunk_none":
+                    adder = self._create_delayer_adder(
+                        available_tokens=100_000, delayer=delayer, rem_chunk_tokens=500
+                    )
+                    req = self._create_delayer_req(200, max_new_tokens=100)
+                    with patch.object(
+                        adder.memory_budget, "fit_chunk", return_value=None
+                    ):
+                        result = adder.add_chunked_req(req, adder.chunk_budget(req))
+                elif reason == "strict_grid_zero":
+                    adder = self._create_delayer_adder(
+                        available_tokens=100_000, delayer=delayer, rem_chunk_tokens=40
+                    )
+                    adder.cuts = PrefillCuts(
+                        page_size=adder.page_size,
+                        grid=64,
+                        policy=GridPolicy.REQUIRED,
+                    )
+                    req = self._create_delayer_req(200)
+                    result = adder.add_chunked_req(req, adder.chunk_budget(req))
+                elif reason == "slot_reserve_reject":
+                    self.mock_token_allocator.request_slot_reserve.return_value = 500
+                    adder = self._create_delayer_adder(
+                        available_tokens=200, delayer=delayer, rem_chunk_tokens=100
+                    )
+                    req = self._create_delayer_req(200, max_new_tokens=8)
+                    result = adder.add_chunked_req(req, adder.chunk_budget(req))
+                else:
+                    adder = self._create_delayer_adder(
+                        available_tokens=100_000, delayer=delayer, rem_chunk_tokens=500
+                    )
+                    req = self._create_delayer_req(200)
+                    result = adder.add_chunked_req(req, 0)
+
+                self.assertIs(result, req)
+                self.assertEqual(delayer.calls, [])
+                self.assertEqual(adder.can_run_list, [])
+                self.assertEqual(adder.chunked_req_waits, reason != "zero_token_skip")
+
+    def test_midchunk_mixed_piggyback_and_parked_chunk_dp(self):
+        """Under mixed DP prefillability, a committed mid-chunk lets both its
+        local tail waiting request and prefillable peers piggyback; a parked
+        chunk enters the gather via finalize(0) so peers still delay."""
+        for case, dp_size in (
+            ("midchunk_piggyback", 3),
+            ("parked_chunk_delays_peer", 2),
+        ):
+            with self.subTest(case=case):
+                barrier = threading.Barrier(dp_size)
+                shared = {}
+                rank_local = threading.local()
+
+                def fake_all_gather(output, local, group=None):
+                    shared[rank_local.rank] = local.clone()
+                    barrier.wait(timeout=5)
+                    rows = output.view(dp_size, -1)
+                    for r in range(dp_size):
+                        rows[r] = shared[r]
+                    barrier.wait(timeout=5)
+
+                with (
+                    published_topology(tp_size=dp_size, attn_dp_size=dp_size),
+                    patch(
+                        "sglang.srt.managers.prefill_delayer.all_gather_single",
+                        side_effect=fake_all_gather,
+                    ),
+                    get_parallel().override(
+                        tp_group=SimpleNamespace(cpu_group=None, device_group=None)
+                    ),
+                ):
+                    delayers = []
+                    for _ in range(dp_size):
+                        d = PrefillDelayer(
+                            max_delay_passes=4, token_usage_low_watermark=None
+                        )
+                        d._debug_log_enabled = True
+                        if case == "midchunk_piggyback":
+                            d._curr_state = _State(delayed_count=1)
+                        delayers.append(d)
+
+                    results = {}
+                    errors = []
+
+                    def make_rank_adder(
+                        avail: int, executor, rem_chunk_tokens: int = 500
+                    ):
+                        rb = self.create_running_batch()
+                        rb.batch_size.return_value = 0
+                        alloc = self.create_token_allocator(
+                            available_size=avail, full_available_size=avail
+                        )
+                        return self.create_adder(
+                            running_batch=rb,
+                            tree_cache=self.create_tree_cache(),
+                            token_to_kv_pool_allocator=alloc,
+                            prefill_delayer_single_pass=executor,
+                            rem_chunk_tokens=rem_chunk_tokens,
+                            max_prefill_bs=4,
+                            max_running_requests=32,
+                            waiting_queue_len=1,
+                        )
+
+                    def run_rank(rank: int):
+                        rank_local.rank = rank
+                        try:
+                            executor = PrefillDelayerSinglePassExecutor(
+                                delayers[rank], token_usage=0.8
+                            )
+                            if rank == 0:
+                                if case == "parked_chunk_delays_peer":
+                                    adder = make_rank_adder(
+                                        100_000, executor, rem_chunk_tokens=40
+                                    )
+                                    adder.cuts = PrefillCuts(
+                                        page_size=adder.page_size,
+                                        grid=64,
+                                        policy=GridPolicy.REQUIRED,
+                                    )
+                                    chunk_req = self._create_delayer_req(
+                                        200, rid="r0_chunk", max_new_tokens=8
+                                    )
+                                    chunk_res = adder.add_chunked_req(
+                                        chunk_req, adder.chunk_budget(chunk_req)
+                                    )
+                                else:
+                                    adder = make_rank_adder(100_000, executor)
+                                    chunk_req = self._create_delayer_req(
+                                        800, rid="r0_chunk", max_new_tokens=100
+                                    )
+                                    chunk_res = adder.add_chunked_req(
+                                        chunk_req, 200, expandable=True
+                                    )
+                                results["r0_chunk_admitted"] = (
+                                    chunk_req in adder.can_run_list
+                                )
+                                results["r0_chunk_unfinished"] = chunk_res is chunk_req
+                                tail_req = self._create_delayer_req(50, rid="r0_tail")
+                                results["r0_tail"] = _add_req(
+                                    adder, tail_req, has_chunked_req=True
+                                )
+                                if case == "midchunk_piggyback":
+                                    adder.expand_chunked_req()
+                                    results["r0_expanded_end"] = chunk_req.extend_end
+                                executor.finalize(
+                                    actual_prefill_bs=len(adder.can_run_list)
+                                )
+                            elif rank == 1:
+                                adder = make_rank_adder(100_000, executor)
+                                peer_req = self._create_delayer_req(50, rid="r1_peer")
+                                results["r1_peer"] = _add_req(adder, peer_req)
+                                executor.finalize(
+                                    actual_prefill_bs=len(adder.can_run_list)
+                                )
+                            else:
+                                executor.finalize(actual_prefill_bs=0)
+                            results[f"r{rank}_out"] = executor._result
+                        except BaseException as exc:
+                            errors.append((rank, exc))
+
+                    threads = [
+                        threading.Thread(target=run_rank, args=(r,))
+                        for r in range(dp_size)
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10)
+                    self.assertEqual(errors, [])
+
+                    if case == "midchunk_piggyback":
+                        self.assertTrue(results["r0_chunk_admitted"])
+                        self.assertTrue(results["r0_chunk_unfinished"])
+                        self.assertEqual(results["r0_tail"], AddReqResult.CONTINUE)
+                        self.assertEqual(results["r0_expanded_end"], 450)
+                        self.assertEqual(results["r1_peer"], AddReqResult.CONTINUE)
+                        for r in range(dp_size):
+                            self.assertTrue(results[f"r{r}_out"].output_allow)
+                            self.assertEqual(
+                                results[f"r{r}_out"].output_reason,
+                                "chunked_continuation",
+                            )
+                            self.assertIsNone(delayers[r]._curr_state)
+                    else:
+                        self.assertFalse(results["r0_chunk_admitted"])
+                        self.assertEqual(results["r0_tail"], AddReqResult.NO_TOKEN)
+                        self.assertEqual(results["r1_peer"], AddReqResult.OTHER)
+                        for r in range(dp_size):
+                            self.assertFalse(results[f"r{r}_out"].output_allow)
+                            self.assertEqual(
+                                results[f"r{r}_out"].output_reason, "delay"
+                            )
 
     def _create_delayer_adder(self, *, available_tokens, delayer, **kwargs):
         self.mock_token_allocator.available_size.return_value = available_tokens
