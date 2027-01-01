@@ -2,12 +2,16 @@
 traverse_tree's prune-on-reject keeps verifying siblings and rolling back on it.
 """
 
+import json
 import unittest
 
 import torch
 from llguidance import LLTokenizer, grammar_from
+from tokenizers import Tokenizer
+from transformers import PreTrainedTokenizerFast
 
-from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
+from sglang.srt.constrained.base_grammar_backend import InvalidGrammarObject
+from sglang.srt.constrained.llguidance_backend import GuidanceBackend, GuidanceGrammar
 from sglang.srt.sampling.grammar_mask import traverse_tree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -92,6 +96,280 @@ class TestGuidanceAcceptEosLiteral(CustomTestCase):
         with self.assertRaises(ValueError):
             self.grammar.accept_token(self.eos)
         self.assertFalse(self.grammar.ll_matcher.is_error())
+
+
+def _build_byte_level_fast_tokenizer(
+    special_tokens: list[str], added_non_special: list[str] = ()
+) -> PreTrainedTokenizerFast:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    vocab = {chr(c): i for i, c in enumerate(cs)}
+    added_tokens = []
+    for tok in special_tokens:
+        tid = len(vocab)
+        vocab[tok] = tid
+        added_tokens.append(
+            {
+                "id": tid,
+                "content": tok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            }
+        )
+    for tok in added_non_special:
+        tid = len(vocab)
+        vocab[tok] = tid
+        added_tokens.append(
+            {
+                "id": tid,
+                "content": tok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            }
+        )
+    tok_json = json.dumps(
+        {
+            "version": "1.0",
+            "truncation": None,
+            "padding": None,
+            "added_tokens": added_tokens,
+            "normalizer": None,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": False,
+                "trim_offsets": True,
+                "use_regex": True,
+            },
+            "post_processor": None,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": True,
+                "trim_offsets": True,
+                "use_regex": True,
+            },
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        }
+    )
+    return PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer.from_str(tok_json),
+        eos_token="<|endoftext|>",
+    )
+
+
+class TestGuidanceStructuralTagSpecialTokens(CustomTestCase):
+    """Legacy structural tags must accept special token IDs in triggers, begin,
+    and end delimiters, enforce at_least_one, and handle shared triggers cleanly."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tokenizer = _build_byte_level_fast_tokenizer(
+            special_tokens=[
+                "<|endoftext|>",
+                "<tool_call>",
+                "</tool_call>",
+                "[TOOL_CALLS]",
+                "<|message_model|>",
+                "<|content_invoke_tool_json|>",
+                "<|end_message|>",
+            ],
+            added_non_special=["<non_special>"],
+        )
+        cls.backend = GuidanceBackend(cls.tokenizer)
+        cls.eos_id = cls.tokenizer.convert_tokens_to_ids("<|endoftext|>")
+        cls.open_id = cls.tokenizer.convert_tokens_to_ids("<tool_call>")
+        cls.close_id = cls.tokenizer.convert_tokens_to_ids("</tool_call>")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.backend.executor.shutdown(wait=True)
+
+    def _is_token_allowed(self, grammar: GuidanceGrammar, token_id: int) -> bool:
+        mask = grammar.allocate_vocab_mask(
+            grammar.llguidance_tokenizer.vocab_size, 1, "cpu"
+        )
+        grammar.fill_vocab_mask(mask, 0)
+        return bool(int(mask[0, token_id // 32]) & (1 << (token_id % 32)))
+
+    def _accept_all(self, grammar: GuidanceGrammar, token_ids: list[int]) -> None:
+        for tid in token_ids:
+            grammar.accept_token(tid)
+
+    def test_qwen_required_tool_call_accepts_closing_special_token_and_multiple_calls(
+        self,
+    ):
+        key = json.dumps(
+            {
+                "type": "structural_tag",
+                "triggers": ["<tool_call>"],
+                "at_least_one": True,
+                "structures": [
+                    {
+                        "begin": '<tool_call>\n{"name": "get_weather", "arguments": ',
+                        "schema": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                        },
+                        "end": "}\n</tool_call>",
+                    }
+                ],
+            }
+        )
+        grammar = self.backend.dispatch_structural_tag(key)
+        self.assertIsInstance(grammar, GuidanceGrammar)
+        # at_least_one=True must block EOS before the first tool call completes.
+        self.assertFalse(self._is_token_allowed(grammar, self.eos_id))
+
+        ll_tok = grammar.llguidance_tokenizer
+        first_call = (
+            [self.open_id]
+            + ll_tok.tokenize_str(
+                '\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+            )
+            + [self.close_id]
+        )
+        second_call = (
+            ll_tok.tokenize_str("\n")
+            + [self.open_id]
+            + ll_tok.tokenize_str(
+                '\n{"name": "get_weather", "arguments": {"city": "Rome"}}\n'
+            )
+            + [self.close_id]
+        )
+        self._accept_all(grammar, first_call)
+        self.assertTrue(self._is_token_allowed(grammar, self.eos_id))
+        self._accept_all(grammar, second_call)
+        grammar.accept_token(self.eos_id)
+        self.assertTrue(grammar.is_terminated())
+
+    def test_distinct_multi_special_token_triggers_and_end_tokens(self):
+        msg_id = self.tokenizer.convert_tokens_to_ids("<|message_model|>")
+        invoke_id = self.tokenizer.convert_tokens_to_ids("<|content_invoke_tool_json|>")
+        end_id = self.tokenizer.convert_tokens_to_ids("<|end_message|>")
+        key = json.dumps(
+            {
+                "type": "structural_tag",
+                "triggers": [
+                    "<|message_model|>alpha<|content_invoke_tool_json|>",
+                    "<|message_model|>beta<|content_invoke_tool_json|>",
+                ],
+                "structures": [
+                    {
+                        "begin": '<|message_model|>alpha<|content_invoke_tool_json|>{"name":"alpha","args":',
+                        "schema": {"type": "object"},
+                        "end": "}<|end_message|>",
+                    },
+                    {
+                        "begin": '<|message_model|>beta<|content_invoke_tool_json|>{"name":"beta","args":',
+                        "schema": {"type": "object"},
+                        "end": "}<|end_message|>",
+                    },
+                ],
+            }
+        )
+        grammar = self.backend.dispatch_structural_tag(key)
+        self.assertIsInstance(grammar, GuidanceGrammar)
+        ll_tok = grammar.llguidance_tokenizer
+        seq = (
+            [msg_id]
+            + ll_tok.tokenize_str("beta")
+            + [invoke_id]
+            + ll_tok.tokenize_str('{"name":"beta","args":{}}')
+            + [end_id]
+        )
+        self._accept_all(grammar, seq)
+        grammar.accept_token(self.eos_id)
+        self.assertTrue(grammar.is_terminated())
+
+    def test_non_angle_bracket_special_trigger_and_non_special_tag(self):
+        mistral_id = self.tokenizer.convert_tokens_to_ids("[TOOL_CALLS]")
+        mistral_key = json.dumps(
+            {
+                "type": "structural_tag",
+                "triggers": ["[TOOL_CALLS]"],
+                "structures": [
+                    {
+                        "begin": '[TOOL_CALLS] [{"name":"lookup","arguments":',
+                        "schema": {"type": "object"},
+                        "end": "}]",
+                    }
+                ],
+            }
+        )
+        grammar = self.backend.dispatch_structural_tag(mistral_key)
+        self.assertIsInstance(grammar, GuidanceGrammar)
+        ll_tok = grammar.llguidance_tokenizer
+        self._accept_all(
+            grammar,
+            [mistral_id] + ll_tok.tokenize_str(' [{"name":"lookup","arguments":{}}]'),
+        )
+        grammar.accept_token(self.eos_id)
+        self.assertTrue(grammar.is_terminated())
+
+        plain_key = json.dumps(
+            {
+                "type": "structural_tag",
+                "triggers": ["<non_special>"],
+                "structures": [
+                    {
+                        "begin": "<non_special>",
+                        "schema": {"type": "object"},
+                        "end": "</non_special>",
+                    }
+                ],
+            }
+        )
+        plain_grammar = self.backend.dispatch_structural_tag(plain_key)
+        self.assertIsInstance(plain_grammar, GuidanceGrammar)
+        self.assertNotIsInstance(plain_grammar, InvalidGrammarObject)
+        self._accept_all(
+            plain_grammar,
+            ll_tok.tokenize_str("<non_special>{}</non_special>"),
+        )
+        plain_grammar.accept_token(self.eos_id)
+        self.assertTrue(plain_grammar.is_terminated())
+
+    def test_many_tools_sharing_trigger_stay_within_row_limits(self):
+        key = json.dumps(
+            {
+                "type": "structural_tag",
+                "triggers": ["<fn="],
+                "structures": [
+                    {
+                        "begin": f"<fn=tool_{i}>",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                        },
+                        "end": "</tool_call>",
+                    }
+                    for i in range(700)
+                ],
+            }
+        )
+        grammar = self.backend.dispatch_structural_tag(key)
+        self.assertIsInstance(grammar, GuidanceGrammar)
+        ll_tok = grammar.llguidance_tokenizer
+        seq = ll_tok.tokenize_str('<fn=tool_699>{"x":"ok"}') + [self.close_id]
+        self._accept_all(grammar, seq)
+        grammar.accept_token(self.eos_id)
+        self.assertTrue(grammar.is_terminated())
 
 
 if __name__ == "__main__":
