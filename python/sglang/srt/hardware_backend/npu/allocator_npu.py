@@ -1,3 +1,5 @@
+from functools import cache
+from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
@@ -6,11 +8,17 @@ from sglang.srt.mem_cache.allocator import (
     PagedTokenToKVPoolAllocator,
     alloc_extend_naive,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.utils import get_num_new_pages
-from sglang.srt.utils import next_power_of_2
+from sglang.srt.utils.triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
+
+
+@cache
+def _accepts_num_new_pages(alloc_extend_indices):
+    return "num_new_pages" in signature(alloc_extend_indices).parameters
 
 
 class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
@@ -25,6 +33,15 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     ):
         super().__init__(size, page_size, dtype, device, kvcache, need_sort)
         self.roundup = page_size - 1
+        # Only fused target pools receive a budget during KV pool construction.
+        plan = getattr(kvcache, "sparse_kv_budget_plan", None)
+        self._shared_decode_pool = plan is not None and plan.shared_decode_pool
+
+    def prealloc_ceiling_fits(self, demand: KVDemand) -> bool | None:
+        if not self._shared_decode_pool:
+            return super().prealloc_ceiling_fits(demand)
+        # The Indexer K backing store includes a dummy page outside the allocator.
+        return demand.full_tokens <= self.num_pages * self.page_size
 
     def alloc_extend(
         self,
@@ -55,33 +72,29 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if num_new_pages_item > len(self.free_pages):
             return None
 
-        if num_new_pages_item < 200:
-            from sgl_kernel_npu.mem_cache.allocator import alloc_extend_kernel
+        from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
 
-            out_indices = torch.empty(
-                (extend_num_tokens,),
-                dtype=torch.int64,
-                device=self.device,
+        out_indices = torch.empty(
+            (extend_num_tokens,),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        args = (
+            prefix_lens,
+            seq_lens,
+            last_loc,
+            self.free_pages,
+            self.page_size,
+            out_indices,
+        )
+        if _accepts_num_new_pages(alloc_extend_indices):
+            alloc_extend_indices(
+                *args, extend_num_tokens, num_new_pages=num_new_pages_item
             )
-            max_num_extend_tokens = next_power_of_2(extend_num_tokens)
-            bs = prefix_lens.shape[0]
-            alloc_extend_kernel[(bs,)](
-                prefix_lens,
-                seq_lens,
-                last_loc,
-                self.free_pages,
-                out_indices,
-                next_power_of_2(bs),
-                self.page_size,
-                max_num_extend_tokens,
-            )
-
+        elif num_new_pages_item < 200 and self.page_size.bit_count() == 1:
+            # Older wheels use the extension bound as a constexpr and require power-of-two pages.
+            alloc_extend_indices(*args, next_power_of_2(extend_num_tokens))
         else:
-            out_indices = torch.empty(
-                (extend_num_tokens,),
-                dtype=torch.int32,
-                device=self.device,
-            )
             alloc_extend_naive(
                 prefix_lens,
                 seq_lens,
@@ -96,7 +109,7 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             assert len(torch.unique(out_indices)) == len(out_indices)
 
         self.free_pages = self.free_pages[num_new_pages_item:]
-        return out_indices.int()
+        return out_indices
 
     def alloc_decode(
         self,

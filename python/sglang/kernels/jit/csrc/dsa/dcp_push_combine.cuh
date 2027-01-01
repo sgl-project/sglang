@@ -3,6 +3,7 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/distributed/communicator.cuh>
 #include <sgl_kernel/distributed/ptx.cuh>
@@ -27,12 +28,12 @@
 // then, at `lse_offset`, one 16 B word [lse, -0, -0, -0] per row.
 //
 // A warp owns a row at a time, on the same (block, warp) on every rank, so the
-// producer and the consumer of a row share a block and its phase counter; the
-// plane is this op's own, so a call may use fewer blocks than the plane has.
+// producer and the consumer of a row share a block; every block commits the
+// plane's single phase word, so a call may use fewer blocks than the plane has.
 
 namespace sglang {
 
-using device::distributed::Counter;
+using device::distributed::EpochCounter;
 using host::distributed::CommunicatorRef;
 
 namespace dcp_push_combine {
@@ -58,7 +59,7 @@ struct Params {
   int64_t lse_stride_h;
   uint8_t* out;  // [B, H / N * kHeadDim] bf16, contiguous
   uint8_t* workspaces[kWorldSize];
-  Counter* counter;
+  EpochCounter* counter;
   uint32_t slot_bytes;
   uint32_t lse_offset;
   uint32_t rank;
@@ -76,7 +77,7 @@ SGL_DEVICE float bf16_hi(uint32_t w) {
 }
 
 SGL_DEVICE uint32_t pack_bf16x2(float lo, float hi) {
-  const __nv_bfloat162 p = __floats2bfloat162_rn(lo, hi);
+  const bf16x2_t p = __float22bfloat162_rn(make_float2(lo, hi));
   return *reinterpret_cast<const uint32_t*>(&p);
 }
 
@@ -108,7 +109,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
   const uint32_t hpr = p.heads_per_rank;
 
   device::PDLWaitPrimary<kUsePDL>();
-  const uint32_t phase = p.counter[bx].get() & 1;
+  const uint32_t phase = p.counter->load();
   const auto slot = [&](uint32_t dst, uint32_t src) {
     return p.workspaces[dst] + (phase * kWorldSize + src) * p.slot_bytes;
   };
@@ -162,7 +163,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     float lse_max = lse;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-      lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, off));
+      lse_max = fmaxf(lse_max, __shfl_xor_sync(device::warp::kFullMask, lse_max, off));
     }
     if (lse_max == -INFINITY) lse_max = 0.f;
     float w = 0.f;
@@ -174,7 +175,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     float weight_sum = 0.f;
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      const float wi = __shfl_sync(0xffffffffu, w, i);
+      const float wi = __shfl_sync(device::warp::kFullMask, w, i);
       weight_sum += wi;
       if (lane < kRowVecs) {
         Vec16 x;
@@ -205,8 +206,8 @@ __global__ __launch_bounds__(kBlockSize, 1) void push_combine_kernel(const __gri
     }
   }
 
-  __syncthreads();
-  if (threadIdx.x == 0) p.counter[bx].set(phase ^ 1);
+  __syncthreads();  // every thread has read the phase before this block commits
+  if (threadIdx.x == 0) p.counter->commit();
 }
 
 }  // namespace dcp_push_combine
@@ -225,7 +226,7 @@ struct DcpPushCombineKernel {
     CHECK_HOST(push.world_size == kWorldSize) << push.world_size;
     SymbolicSize B = {"batch"}, H = {"num_heads"}, HO = {"local_heads_x_head_dim"};
     SymbolicDevice device;
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
     TensorMatcher({B, H, kHeadDim}).with_strides({-1, -1, 1}).with_dtype<bf16_t>().with_device(device).verify(v);
     TensorMatcher({B, H}).with_strides({-1, -1}).with_dtype<float>().with_device(device).verify(lse);
     TensorMatcher({B, HO}).with_dtype<bf16_t>().with_device(device).verify(out);
@@ -260,9 +261,8 @@ struct DcpPushCombineKernel {
     p.heads_per_rank = static_cast<uint32_t>(hpr);
     p.lse_base_e = lse_base_e;
     // A warp per row is enough: small batches launch fewer blocks. The grid is
-    // a function of the row count alone, so every rank maps a row to the same
-    // block and that block's phase counter (blocks past it keep their phase).
-    const auto num_blocks = std::min<int64_t>(push.num_blocks, div_ceil(num_rows, int64_t{kWarps}));
+    // a function of the row count alone, so every rank maps a row to the same block.
+    const auto num_blocks = std::min<int64_t>(push.default_blocks, div_ceil(num_rows, int64_t{kWarps}));
     LaunchKernel(static_cast<uint32_t>(num_blocks), kBlockSize, v.device())
         .enable_pdl(kUsePDL)(push_combine_kernel<kWorldSize, kUsePDL>, p);
   }

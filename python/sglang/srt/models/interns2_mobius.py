@@ -41,7 +41,12 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import (
+    add_prefix,
+)
+from sglang.srt.layers.utils.common import (
+    linear_accepts_fp8_tuple as _linear_accepts_fp8_tuple,
+)
 from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -53,7 +58,6 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5ForConditionalGeneration,
     Qwen3_5GatedDeltaNet,
-    _linear_accepts_fp8_tuple,
 )
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import is_cuda
@@ -245,11 +249,12 @@ def _load_mobius_weights_strict(
     for source_name, loaded_weight in weights:
         if _is_intentional_mobius_skip(source_name, config.tie_word_embeddings):
             continue
+        name = _normalize_mobius_weight_name(source_name)
+        if owner.visual is None and name.startswith(owner.vision_weight_prefixes):
+            continue
         if source_name in loaded_sources:
             raise ValueError(f"Mobius checkpoint key is duplicated: {source_name}")
         loaded_sources.add(source_name)
-
-        name = _normalize_mobius_weight_name(source_name)
         if ".meta_mlp." in name and name.endswith(
             (
                 "experts.gate_up_proj",

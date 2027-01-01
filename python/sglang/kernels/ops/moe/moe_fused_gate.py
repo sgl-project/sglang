@@ -11,6 +11,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.moe import moe_route_radix, moe_route_warp
+from sglang.kernels.ops.moe.fill_padded_rows import _fill_dp_pad_rows
 
 _SCORING_FUNC_MAP = {
     "sigmoid": 0,
@@ -20,93 +21,18 @@ _SCORING_FUNC_MAP = {
 
 
 @triton.jit
-def _sm120_router_top22_kernel(
-    scores_ptr,
-    bias_ptr,
-    weights_ptr,
-    ids_ptr,
-    stride_sm,
-    stride_sn,
-    scale,
-    RENORMALIZE: tl.constexpr,
-    APPLY_SCALE: tl.constexpr,
-    USE_PDL: tl.constexpr,
-):
-    row = tl.program_id(0)
-    n = tl.arange(0, 512)
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-    scores = tl.load(scores_ptr + row * stride_sm + n * stride_sn).to(tl.float32)
-    bias = tl.load(bias_ptr + n).to(tl.float32)
-    activated = tl.sigmoid(scores)
-    biased = activated + bias
-    biased = tl.where(biased == biased, biased, -1e30)
-    biased = tl.where(biased == 0.0, 0.0, biased)
-    bits = biased.to(tl.uint32, bitcast=True)
-    ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
-    keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - n.to(tl.uint32)).to(tl.uint64)
-    winners = tl.topk(keys, 32)
-    ids = (0xFFFFFFFF - (winners & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
-    k = tl.arange(0, 32)
-    values = tl.gather(activated, ids, axis=0)
-    values = tl.where(k < 22, values, 0.0)
-    total = tl.sum(values, 0)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-    if RENORMALIZE:
-        values = values / tl.where(total > 0.0, total, 1.0)
-    if APPLY_SCALE:
-        values = values * scale
-    tl.store(weights_ptr + row * 22 + k, values, k < 22)
-    tl.store(ids_ptr + row * 22 + k, ids, k < 22)
-
-
-def _topk_gate_small_m(
-    scores,
-    bias,
-    topk=22,
-    renormalize=True,
-    routed_scaling_factor=1.0,
-    apply_routed_scaling_factor_on_output=False,
-):
-    assert scores.is_cuda and bias.device == scores.device
-    assert scores.ndim == 2 and scores.shape[1] == 512
-    assert scores.dtype == torch.float32
-    assert 1 <= scores.shape[0] <= 16
-    assert bias.shape == (512,) and bias.dtype == torch.float32 and bias.is_contiguous()
-    assert topk == 22
-    m = scores.shape[0]
-    weights = torch.empty((m, 22), device=scores.device, dtype=torch.float32)
-    ids = torch.empty((m, 22), device=scores.device, dtype=torch.int32)
-    pdl = is_arch_support_pdl()
-    _sm120_router_top22_kernel[(m,)](
-        scores,
-        bias,
-        weights,
-        ids,
-        scores.stride(0),
-        scores.stride(1),
-        float(routed_scaling_factor),
-        RENORMALIZE=bool(renormalize),
-        APPLY_SCALE=bool(apply_routed_scaling_factor_on_output),
-        USE_PDL=pdl,
-        num_warps=1,
-        **({"launch_pdl": True} if pdl else {}),
-    )
-    return weights, ids
-
-
-@triton.jit
 def _router_triton_kernel(
     scores_ptr,  # [M, N] raw logits, fp32/fp16/bf16 (upcast to fp32 on load)
     bias_ptr,  # [N]    fp32/fp16/bf16 (upcast to fp32 on load)
     bias_alt_ptr,
     input_ids_ptr,
     num_token_non_padded_ptr,
+    dp_real_rows_ptr,  # [num DP ranks] int64 (HAS_DP_ROWS)
     out_weights_ptr,  # [M, K] fp32
     out_indices_ptr,  # [M, K] int32
     out_packed_ptr,  # [M, K] int32 (HAS_PACKED)
     M,
+    dp_rows_per_rank,
     routed_scaling_factor,
     moe_softcapping,
     N: tl.constexpr,
@@ -128,8 +54,10 @@ def _router_triton_kernel(
     HAS_TOKEN_BIAS: tl.constexpr,
     BIAS_ALT_TOKEN_ID: tl.constexpr,
     HAS_PADDING: tl.constexpr,
+    HAS_DP_ROWS: tl.constexpr,  # rows form a MAX_LEN DP gather, real rows first
     HAS_PACKED: tl.constexpr,
     RENORMALIZE_EPSILON: tl.constexpr,
+    AOT_GATE_NUMERICS: tl.constexpr,  # sigmoid + renorm as sgl-kernel's AOT gate
     USE_PDL: tl.constexpr,
     SCORES_SPLIT_K: tl.constexpr,  # > 1: scores are split-K partials, summed in order
     stride_bias,
@@ -176,6 +104,12 @@ def _router_triton_kernel(
     live_m = mask_m
     if HAS_PADDING:
         live_m = live_m & (offs_m < tl.load(num_token_non_padded_ptr))
+    if HAS_DP_ROWS:
+        # DP rank r owns rows [r * dp_rows_per_rank, (r + 1) * dp_rows_per_rank);
+        # the first dp_real_rows[r] of them are real.
+        dp_rank = offs_m // dp_rows_per_rank
+        dp_real = tl.load(dp_real_rows_ptr + dp_rank, mask=mask_m, other=0)
+        live_m = live_m & (offs_m - dp_rank * dp_rows_per_rank < dp_real)
     row_bias = bias[None, :]
     if HAS_TOKEN_BIAS:
         input_ids = tl.load(
@@ -200,7 +134,14 @@ def _router_triton_kernel(
 
     if SCORING_FUNC == 0:
         # sigmoid(x) = 1 / (1 + exp(-x)); bias is for ranking only, weight is bias-free.
-        activated = tl.sigmoid(scores)
+        if AOT_GATE_NUMERICS:
+            # 1.f / (1.f + __expf(-x)) as sgl-kernel compiles it: exp2 of the
+            # fp32-rounded -x*log2(e), then a correctly rounded reciprocal.
+            activated = libdevice.rcp_rn(
+                1.0 + tl.math.exp2(scores * -1.4426950408889634)
+            )
+        else:
+            activated = tl.sigmoid(scores)
         biased = activated + row_bias
     elif SCORING_FUNC == 1:
         if SQRTSOFTPLUS_LOG1P:
@@ -276,6 +217,8 @@ def _router_triton_kernel(
 
     cur = biased  # [BLOCK_M, BLOCK_N]
     remaining = tl.broadcast_to(mask_n[None, :], (BLOCK_M, BLOCK_N))
+    # Selection-order sum, the reduction order of the AOT gate's renorm.
+    selection_sum = tl.zeros([BLOCK_M, 1], dtype=tl.float32)
     for k in tl.static_range(K_ROUTED):
         max_val = tl.max(cur, axis=1)[:, None]  # [BLOCK_M, 1]
         is_max = remaining & (cur == max_val)
@@ -284,6 +227,7 @@ def _router_triton_kernel(
         win_activated = tl.sum(
             tl.where(offs_n[None, :] == win_lane, activated, 0.0), axis=1
         )[:, None]  # [BLOCK_M, 1]
+        selection_sum = selection_sum + win_activated
         slot = offs_k[None, :] == k  # [1, BLOCK_K]
         selected_vals = tl.where(slot, win_activated, selected_vals)
         selected_idx = tl.where(slot, win_lane, selected_idx)
@@ -298,11 +242,18 @@ def _router_triton_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     if RENORMALIZE:
-        if RENORMALIZE_EPSILON > 0.0:
-            norm = routed_sum + RENORMALIZE_EPSILON
+        if AOT_GATE_NUMERICS:
+            # A zero sum leaves every selected weight zero, as the AOT gate does.
+            norm_factor = libdevice.rcp_rn(
+                tl.where(selection_sum > 0.0, selection_sum, 1.0)
+            )
+            selected_vals = selected_vals * norm_factor
         else:
-            norm = tl.where(routed_sum > 0.0, routed_sum, 1.0)  # [BLOCK_M, 1]
-        selected_vals = selected_vals / norm
+            if RENORMALIZE_EPSILON > 0.0:
+                norm = routed_sum + RENORMALIZE_EPSILON
+            else:
+                norm = tl.where(routed_sum > 0.0, routed_sum, 1.0)  # [BLOCK_M, 1]
+            selected_vals = selected_vals / norm
     if APPLY_SCALE:
         selected_vals = selected_vals * routed_scaling_factor
     if K_ROUTED < K:
@@ -312,7 +263,7 @@ def _router_triton_kernel(
         shared_idx = (N + (offs_k - K_ROUTED)).to(tl.int32)[None, :]
         selected_vals = tl.where(is_shared, shared_weight, selected_vals)
         selected_idx = tl.where(is_shared, shared_idx, selected_idx)
-    if HAS_PADDING:
+    if HAS_PADDING or HAS_DP_ROWS:
         selected_vals = tl.where(live_m[:, None], selected_vals, 0.0)
         selected_idx = tl.where(live_m[:, None], selected_idx, -1)
 
@@ -346,6 +297,17 @@ def _dummy_i32(device: torch.device) -> torch.Tensor:
     return t
 
 
+def _mask_dp_pad_routes(
+    routes: Tuple[torch.Tensor, torch.Tensor], dp_real_rows: Optional[torch.Tensor]
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # The radix fast path below has no DP padding-row mask; give it the Triton
+    # kernel's contract afterwards.
+    if dp_real_rows is not None:
+        _fill_dp_pad_rows(routes[0], dp_real_rows, 0.0)
+        _fill_dp_pad_rows(routes[1], dp_real_rows, -1)
+    return routes
+
+
 @debug_kernel_api
 def moe_fused_gate(
     scores: torch.Tensor,
@@ -364,9 +326,11 @@ def moe_fused_gate(
     input_ids: Optional[torch.Tensor] = None,
     bias_alt_token_id: Optional[int] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    dp_real_rows: Optional[torch.Tensor] = None,
     renormalize_epsilon: float = 0.0,
     packed_out: Optional[torch.Tensor] = None,
     sqrtsoftplus_log1p: bool = False,
+    aot_gate_numerics: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Triton fused router: scoring + bias + topk + (optional) renorm/scale.
 
@@ -376,17 +340,28 @@ def moe_fused_gate(
     partials ``[S, M, N]``, which the kernel sums over S in order first.
 
     Rows past the device scalar ``num_token_non_padded`` return zero weights and -1 ids.
+    So do the padding rows of a MAX_LEN DP gather: with ``dp_real_rows`` (one integer
+    count per DP rank), the rows form one equal slot per rank, real rows first.
     Positive ``renormalize_epsilon`` uses ``sum + epsilon`` instead of the zero-sum guard.
     ``sqrtsoftplus_log1p`` evaluates sqrtsoftplus through ``log1p`` and ranks NaNs first
     (DeepSeek-V4.1); off, the DeepSeek-V4 formula and NaN order are kept.
     ``packed_out`` ([M, topk] int32, optional) receives the FlashInfer routed-MoE form
     ``(id << 16) | bf16_bits(weight)``, bitwise identical to ``fused_pack_topk``.
+    ``aot_gate_numerics`` (sigmoid, single group) reproduces sgl-kernel's AOT
+    ``moe_fused_gate`` bit for bit: the sigmoid through a correctly rounded
+    reciprocal, and renormalization by the reciprocal of the sum accumulated in
+    selection order. Router implementations with different rounding are bypassed.
     """
     scoring_func = scoring_func.lower()
     scoring_func_int = _SCORING_FUNC_MAP.get(scoring_func)
     assert scoring_func_int is not None, (
         f"Unknown scoring_func '{scoring_func}', must be one of {list(_SCORING_FUNC_MAP.keys())}"
     )
+    if aot_gate_numerics:
+        assert scoring_func_int == 0 and num_expert_group <= 1, (
+            "aot_gate_numerics reproduces the single-group sigmoid AOT gate only"
+        )
+        assert renormalize_epsilon == 0.0, "the AOT gate has no renorm epsilon"
     assert scores.dtype in (
         torch.float32,
         torch.float16,
@@ -427,41 +402,7 @@ def moe_fused_gate(
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
 
-    from sglang.srt.environ import envs
-
     cuda = current_arch().cuda
-    # The fast paths below read one 2-D score tensor, not split-K partials.
-    if (
-        split_k == 1
-        and envs.SGLANG_OPT_SM120_MTP_ROUTER_TOP22.get()
-        and scores.is_cuda
-        and current_arch().is_sm(12, 0)
-        and 2 <= scores.shape[0] <= 16
-        and scores.shape[1] == 512
-        and scores.dtype == torch.float32
-        and scores.stride(1) == 1
-        and bias is not None
-        and bias.dtype == torch.float32
-        and bias.is_contiguous()
-        and topk == 22
-        and scoring_func == "sigmoid"
-        and num_fused_shared_experts == 0
-        and num_expert_group <= 1
-        and moe_softcapping == 0.0
-        and input_ids is None
-        and num_token_non_padded is None
-        and renormalize_epsilon == 0.0
-        and packed_out is None
-        and not sqrtsoftplus_log1p
-    ):
-        return _topk_gate_small_m(
-            scores,
-            bias,
-            topk=topk,
-            renormalize=renormalize,
-            routed_scaling_factor=routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
-        )
 
     # K3 radix-select fast path: native-CUDA radix-select replaces the 16
     # dependent argmax rounds (single CTA per token; ids bit-identical to this
@@ -473,6 +414,7 @@ def moe_fused_gate(
     if (
         split_k == 1
         and scoring_func == "sigmoid"
+        and not aot_gate_numerics
         and num_fused_shared_experts == 0
         and num_expert_group <= 1
         and moe_softcapping == 0.0
@@ -491,12 +433,16 @@ def moe_fused_gate(
             apply_routed_scaling_factor_on_output,
         )
         if moe_route_radix.covered(scores, bias, topk):
-            return moe_route_radix.route_radix(*radix_args, sorted=False)
+            return _mask_dp_pad_routes(
+                moe_route_radix.route_radix(*radix_args, sorted=False), dp_real_rows
+            )
 
     # One-warp-per-token CUDA router: same selection, order and padding contract
-    # as the Triton kernel below.
+    # (num_token_non_padded and DP rows) as the Triton kernel below, but its
+    # approximate sigmoid reciprocal does not preserve the AOT gate's rounding.
     if (
         split_k == 1
+        and not aot_gate_numerics
         and moe_softcapping == 0.0
         and moe_route_warp.covered(
             scores.dtype,
@@ -526,11 +472,14 @@ def moe_fused_gate(
             input_ids=input_ids,
             bias_alt=bias_alt,
             bias_alt_token_id=bias_alt_token_id,
+            dp_real_rows=dp_real_rows,
         )
 
     M, N = scores.shape
     K = topk
     K_routed = topk - num_fused_shared_experts
+    if dp_real_rows is not None and M % dp_real_rows.numel() != 0:
+        raise ValueError(f"{M} rows do not split into {dp_real_rows.numel()} DP slots")
     if num_expert_group > 1:
         assert N % num_expert_group == 0, "num_experts must be divisible by group count"
         assert 1 <= topk_group <= num_expert_group, "invalid topk_group"
@@ -570,10 +519,12 @@ def moe_fused_gate(
         bias_alt,
         input_ids,
         num_token_non_padded,
+        dp_real_rows,
         weights,
         indices,
         packed_out if packed_out is not None else _unused_i32,
         M,
+        M // dp_real_rows.numel() if dp_real_rows is not None else 1,
         float(routed_scaling_factor),
         float(moe_softcapping),
         N=N,
@@ -595,8 +546,10 @@ def moe_fused_gate(
         HAS_TOKEN_BIAS=input_ids is not None,
         BIAS_ALT_TOKEN_ID=bias_alt_token_id,
         HAS_PADDING=num_token_non_padded is not None,
+        HAS_DP_ROWS=dp_real_rows is not None,
         HAS_PACKED=packed_out is not None,
         RENORMALIZE_EPSILON=renormalize_epsilon,
+        AOT_GATE_NUMERICS=bool(aot_gate_numerics),
         USE_PDL=use_pdl,
         SCORES_SPLIT_K=split_k,
         stride_bias=bias.stride(0) if bias is not None else 0,

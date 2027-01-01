@@ -29,9 +29,11 @@ import requests
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
+    admin_post,
     calculate_rouge_l,
     popen_launch_server,
 )
@@ -43,7 +45,7 @@ register_cuda_ci(
 )
 register_amd_ci(
     est_time=380,
-    suite="nightly-amd-1-gpu",
+    suite="nightly-test-1-gpu-amd",
     nightly=True,
 )
 
@@ -94,7 +96,7 @@ class Operation:
 class TestCase:
     description: str
     base: str
-    max_loras_per_batch: int
+    max_device_loras: int
     all_adapters: List[str]
     op_sequence: List[Operation]
     initial_adapters: Optional[List[Union[str, dict]]] = None
@@ -137,7 +139,7 @@ DYNAMIC_UPDATE_CASE = TestCase(
     max_lora_rank=256,
     lora_target_modules=["all"],
     # Four adapters plus base rows over three slots: eviction by construction.
-    max_loras_per_batch=3,
+    max_device_loras=3,
     all_adapters=[SQL_ADAPTER, TOPIC_ADAPTER, OCR_ADAPTER, QV_ADAPTER],
     initial_adapters=[
         # The three supported lora-path formats.
@@ -188,7 +190,7 @@ class LoRAUpdateServerTestSession:
         testcase: CustomTestCase,
         model_path: str,
         lora_paths: Optional[List[Union[str, dict]]],
-        max_loras_per_batch: int,
+        max_device_loras: int,
         max_lora_rank: Optional[int],
         enable_lora: Optional[bool] = None,
         lora_target_modules: Optional[List[str]] = None,
@@ -200,7 +202,7 @@ class LoRAUpdateServerTestSession:
         self.lora_paths = lora_paths
         self.max_lora_rank = max_lora_rank
         self.lora_target_modules = lora_target_modules
-        self.max_loras_per_batch = max_loras_per_batch
+        self.max_device_loras = max_device_loras
         self.lora_backend = lora_backend
         self.cuda_graph_max_bs_decode = cuda_graph_max_bs_decode
         self.enable_lora = enable_lora
@@ -220,17 +222,18 @@ class LoRAUpdateServerTestSession:
         other_args = [
             "--cuda-graph-max-bs-decode",
             str(self.cuda_graph_max_bs_decode),
-            "--max-loras-per-batch",
-            str(self.max_loras_per_batch),
+            "--max-device-loras",
+            str(self.max_device_loras),
             "--lora-backend",
             self.lora_backend,
             "--random-seed",
             "42",
-            "--max-running-request",
+            "--max-running-requests",
             "1",
             "--mem-fraction-static",
             str(MEM_FRACTION_STATIC),
             "--disable-radix-cache",
+            *ADMIN_LAUNCH_ARGS_FOR_TEST,
         ]
         if self.enable_lora:
             other_args.append("--enable-lora")
@@ -276,7 +279,7 @@ class LoRAUpdateServerTestSession:
     ):
         if lora_path is None:
             lora_path = lora_name
-        response = requests.post(
+        response = admin_post(
             DEFAULT_URL_FOR_TEST + "/load_lora_adapter",
             json={"lora_name": lora_name, "lora_path": lora_path, "pinned": pinned},
         )
@@ -290,7 +293,7 @@ class LoRAUpdateServerTestSession:
 
     def unload_lora_adapter(self, lora_name: str):
         del self.expected_adapters[lora_name]
-        response = requests.post(
+        response = admin_post(
             DEFAULT_URL_FOR_TEST + "/unload_lora_adapter",
             json={"lora_name": lora_name},
         )
@@ -344,7 +347,7 @@ class TestLoRADynamicUpdate(CustomTestCase):
         test_case: TestCase,
         initial_adapters,
         op_sequence: List[Operation],
-        max_loras_per_batch: int,
+        max_device_loras: int,
     ) -> List[List[str]]:
         """Run the operations on one server; return the recorded forward outputs."""
         forward_outputs = []
@@ -352,7 +355,7 @@ class TestLoRADynamicUpdate(CustomTestCase):
             testcase=self,
             model_path=test_case.base,
             lora_paths=initial_adapters,
-            max_loras_per_batch=max_loras_per_batch,
+            max_device_loras=max_device_loras,
             max_lora_rank=test_case.max_lora_rank,
             lora_target_modules=test_case.lora_target_modules,
             enable_lora=test_case.enable_lora,
@@ -415,7 +418,7 @@ class TestLoRADynamicUpdate(CustomTestCase):
         # Eviction pressure by construction: more distinct adapters (plus the
         # base slot) are served than the pool has slots.
         served = {adapter for op in recorded for _, adapter in op.data} | {None}
-        self.assertGreater(len(served), test_case.max_loras_per_batch)
+        self.assertGreater(len(served), test_case.max_device_loras)
 
         print("=" * 100)
         print(f"Dynamic pass: {test_case.description}")
@@ -423,7 +426,7 @@ class TestLoRADynamicUpdate(CustomTestCase):
             test_case,
             test_case.initial_adapters,
             test_case.op_sequence,
-            max_loras_per_batch=test_case.max_loras_per_batch,
+            max_device_loras=test_case.max_device_loras,
         )
         print("=" * 100)
         print(f"Static pass: {len(recorded)} forwards with every adapter preloaded")
@@ -434,7 +437,7 @@ class TestLoRADynamicUpdate(CustomTestCase):
             test_case,
             test_case.all_adapters,
             recorded,
-            max_loras_per_batch=len(test_case.all_adapters) + 1,
+            max_device_loras=len(test_case.all_adapters) + 1,
         )
 
         self.assertEqual(len(dynamic_output), len(static_output))
