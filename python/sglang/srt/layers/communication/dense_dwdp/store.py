@@ -77,6 +77,10 @@ class ShardStore:
         for layout in self.layouts:
             self._unit_offset.append(numel)
             numel += layout.shard_numel
+        self._allocate_shard(numel)
+
+    def _allocate_shard(self, numel: int) -> None:
+        group, group_rank = self.group, self.group_rank
         device_id = self.device.index
         es = self.slots.element_size()
         gran = get_device_granularity(device_id)
@@ -223,7 +227,7 @@ class ShardStore:
                 }
         self.check_loaded()
         # A peer must not pull this shard before its host-to-device copies land.
-        torch.cuda.synchronize(self.device)
+        torch.get_device_module(self.device).synchronize(self.device)
         dist.barrier(group=self.group)
 
     def _build_ops(self, u: int) -> list:
