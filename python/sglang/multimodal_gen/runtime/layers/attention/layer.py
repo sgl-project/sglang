@@ -2301,6 +2301,10 @@ class USPAttention(nn.Module):
             or torch.cuda.is_current_stream_capturing()
             or _is_2d_ulysses_kv_gather()
             or k.shape[2] % get_ulysses_parallel_world_size() != 0
+            or (
+                is_in_breakable_cuda_graph()
+                and _can_capture_2rank_ipc_dense_attention(self, (q, k, v), {})
+            )
         ):
             return None
         route: str | None = None
@@ -3852,7 +3856,92 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
             _safe_sequence_parallel_world_size() == 1 or effective_skip_sp
         ) and not _has_extra_attention_inputs(args, kwargs):
             return True
-    return False
+
+    return mode is True and _can_capture_2rank_ipc_dense_attention(
+        attn_layer, args, kwargs
+    )
+
+
+def _can_capture_2rank_ipc_dense_attention(
+    attn_layer, args: tuple, kwargs: dict
+) -> bool:
+    """Whether a 2-rank NVLink IPC dense USPAttention call can be captured in BCG.
+
+    Pre-warmed 2-rank IPC exchanges use device-side sequence counters and
+    peer-mapped staging buffers (no host syncs or dynamic allocations during
+    capture), so explicit ``capture_dense_attention=True`` dense attention layers
+    can stay inside a single captured CUDA graph segment across NVLink peers.
+    """
+    if (
+        not isinstance(attn_layer, USPAttention)
+        or isinstance(attn_layer, UlyssesAttention_VSA)
+        or not current_platform.is_cuda()
+        or _safe_sequence_parallel_world_size() != 2
+        or get_ulysses_parallel_world_size() != 2
+        or get_ring_parallel_world_size() != 1
+        or _is_2d_ulysses_kv_gather()
+        or attn_layer.enable_packed_qkv_input_a2a
+        or attn_layer.skip_sequence_parallel
+        or bool(kwargs.get("skip_sequence_parallel_override", False))
+        or ulysses_fp8_exchange.request_wants_fp8_exchange()
+    ):
+        return False
+
+    attn_impl = attn_layer.attn_impl
+    if (
+        envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT
+        and len(args) >= 3
+        and attn_impl.ulysses_qkv_format(
+            args[0], args[1], args[2], get_sp_group().ulysses_group
+        )
+        is not None
+    ):
+        return False
+
+    if attn_layer.backend in (
+        AttentionBackendEnum.TORCH_SDPA,
+        AttentionBackendEnum.TORCH_CUDNN_SDPA,
+        AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+    ):
+        pass
+    elif attn_layer.backend == AttentionBackendEnum.FA:
+        from sglang.kernels.arch import current_arch
+
+        if not (
+            current_arch().is_sm(9, 0)
+            and isinstance(attn_impl, _fa_backend.FlashAttentionImpl)
+            and _fa_backend.fa_ver == 3
+            and not attn_impl._request_skip_softmax_threshold()[0]
+        ):
+            return False
+    else:
+        return False
+
+    if len(args) < 3:
+        return False
+    q, k, v = args[0], args[1], args[2]
+    if not (
+        isinstance(q, torch.Tensor)
+        and isinstance(k, torch.Tensor)
+        and isinstance(v, torch.Tensor)
+        and q.is_cuda
+        and q.ndim == k.ndim == v.ndim == 4
+        and q.dtype == k.dtype == v.dtype
+        and q.shape[0] == k.shape[0] == v.shape[0]
+        and q.shape[2] % 2 == 0
+        and k.shape[2] % 2 == 0
+        and v.shape[2] % 2 == 0
+    ):
+        return False
+
+    if _has_extra_attention_inputs(args, kwargs):
+        return False
+
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+        _ipc_ready_group,
+    )
+
+    return _ipc_ready_group() is not None
 
 
 def _make_breakable_attention_forward(forward_method):
