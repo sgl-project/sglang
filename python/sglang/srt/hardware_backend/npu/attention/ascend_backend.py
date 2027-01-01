@@ -3053,12 +3053,20 @@ class AscendAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: torch.Tensor = None,
     ):
-
         is_prefill = (
             forward_batch.forward_mode.is_extend()
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
         )
+
+        # A PP stage may reuse top-k indices from the previous stage
+        # before running its first local indexer.
+        if (
+            is_prefill
+            and not getattr(forward_batch, "dsa_cp_metadata_prepared", False)
+            and dsa_use_prefill_cp(forward_batch)
+        ):
+            self.prepare_dsa_cp_metadata(forward_batch)
 
         if save_kv_cache:
             k = k.view(-1, layer.tp_k_head_num, self.kv_lora_rank)
