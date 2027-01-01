@@ -241,6 +241,36 @@ def panels_for(reqs, scrapes, origin, duration):
         "L1: (active + evictable) / GPU capacity. L2: host used / host capacity.",
         [one("L1 GPU", l1_usage, color=0), one("L2 CPU", l2_usage, color=1)],
     )
+    pool_samples = []
+    for t, samples in parsed:
+        peaks = {}
+        full = values(samples, "full_token_usage")
+        if full:
+            peaks["Full attention"] = max(full.values())
+        for labels, usage in values(samples, "window_token_usage").items():
+            window = dict(labels).get("window")
+            if window is not None:
+                name = f"Window {window}"
+                peaks[name] = max(peaks.get(name, usage), usage)
+        pool_samples.append((t, peaks))
+
+    pools = sorted({name for _, peaks in pool_samples for name in peaks})
+    if pools:
+        add(
+            "Peak KV Pool Usage",
+            "%",
+            "Maximum active usage across reporting ranks at each scrape, excluding evictable tokens.",
+            [
+                one(
+                    name,
+                    [
+                        [t, peaks[name] * 100 if name in peaks else None]
+                        for t, peaks in pool_samples
+                    ],
+                )
+                for name in pools
+            ],
+        )
     add(
         "KV Tokens",
         "tokens",
