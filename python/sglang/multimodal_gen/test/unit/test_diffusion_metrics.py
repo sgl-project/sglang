@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prometheus lifecycle, replica ownership and disabled-path regressions."""
 
+import math
 import os
 import subprocess
 import sys
@@ -27,6 +28,10 @@ from sglang.multimodal_gen.runtime.observability import metrics as metrics_modul
 from sglang.multimodal_gen.runtime.observability import perf_logger
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.realtime.session import (
+    RealtimeSession,
+    RealtimeSessionCache,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -244,6 +249,77 @@ def test_lora_deduplicates_adapters_and_resets_inactive_modules(metrics):
     assert sample(registry, "lora_module_active", module="transformer") == 0
 
 
+def test_action_metrics_count_removed_sessions_and_rejected_batches(metrics):
+    collector, registry = metrics
+    cache = RealtimeSessionCache(max_sessions=2, max_bytes=10, metrics=collector)
+
+    class SizedSession(RealtimeSession):
+        def __init__(self, size):
+            super().__init__()
+            self.size = size
+
+        def resident_bytes(self):
+            return self.size
+
+    def item(name, size):
+        return SimpleNamespace(
+            realtime_session_id="action/" + name,
+            extra={"action_session": True},
+            session=SizedSession(size),
+        )
+
+    cache.commit_actions([item("a", 4), item("b", 6)])
+    assert sample(registry, "action_session_budget_bytes") == 10
+    with pytest.raises(ValueError, match="budget"):
+        cache.commit_actions([item("a", 7), item("c", 4)])
+    assert (
+        sample(registry, "action_session_commit_rejections_total", reason="budget") == 1
+    )
+    assert sample(registry, "action_sessions_resident") == 2
+    assert sample(registry, "action_session_accounted_bytes") == 10
+
+    # Removing a restores capacity, but b still has to go to fit c.
+    cache.commit_actions([item("c", 9)])
+    for reason in ("capacity_and_budget", "budget"):
+        assert sample(registry, "action_session_evictions_total", reason=reason) == 1
+    assert sample(registry, "action_sessions_resident") == 1
+    assert sample(registry, "action_session_accounted_bytes") == 9
+    assert cache.release("action/c")
+    assert not cache.release("action/c")
+    assert sample(registry, "action_sessions_resident") == 0
+    assert sample(registry, "action_session_accounted_bytes") == 0
+
+
+def test_action_accounting_without_budget_is_optional_and_recovers(metrics):
+    collector, registry = metrics
+    calls = []
+
+    class History(RealtimeSession):
+        def resident_bytes(self):
+            calls.append(self)
+            if len(calls) == 1:
+                raise RuntimeError("unavailable storage")
+            return 16
+
+    item = SimpleNamespace(
+        realtime_session_id="action/a",
+        extra={"action_session": True},
+        session=History(),
+    )
+    RealtimeSessionCache().commit_actions([item])
+    assert not calls
+
+    cache = RealtimeSessionCache(metrics=collector)
+    cache.commit_actions([item])
+    assert math.isnan(sample(registry, "action_session_accounted_bytes"))
+    assert sample(registry, "action_sessions_resident") == 1
+    assert sample(registry, "action_session_budget_bytes") is None
+    item.session = History()
+    cache.commit_actions([item])
+    assert sample(registry, "action_session_accounted_bytes") == 16
+    assert len(calls) == 2
+
+
 def test_multiprocess_scrape_keeps_role_and_replica_gauges_separate(tmp_path):
     env = {**os.environ, "PROMETHEUS_MULTIPROC_DIR": str(tmp_path)}
     worker = """
@@ -254,6 +330,8 @@ for i in range(int(sys.argv[3])):
     m.enqueue(i, is_warmup=False)
 m.dispatch(0)
 m.finish(0, error=False)
+if sys.argv[1] == "monolithic":
+    m.update_action_sessions(int(sys.argv[3]), 1024, None)
 """
     for role, replica, count in [
         ("monolithic", "0", 2),
@@ -277,6 +355,10 @@ multiprocess.MultiProcessCollector(r)
 assert r.get_sample_value('sglang:diffusion_num_queue_reqs', {'role':'monolithic','replica':'0'}) == 1
 assert r.get_sample_value('sglang:diffusion_num_queue_reqs', {'role':'monolithic','replica':'1'}) == 2
 assert r.get_sample_value('sglang:diffusion_num_queue_reqs', {'role':'decoder','replica':'0'}) == 0
+for replica, count in [('0', 2), ('1', 3)]:
+    labels = {'role':'monolithic', 'replica':replica}
+    assert r.get_sample_value('sglang:diffusion_action_sessions_resident', labels) == count
+    assert r.get_sample_value('sglang:diffusion_action_session_budget_bytes', labels) is None
 assert b'sglang:diffusion_requests_total' in generate_latest(r)
 args = SimpleNamespace(enable_metrics=True, media_gateway_key_file=None, api_key=None, admin_api_key=None,
     pipeline_config=SimpleNamespace(
@@ -286,6 +368,7 @@ app.state.server_warmup_done = asyncio.Event()
 response = TestClient(app).get('/metrics')
 assert response.status_code == 200
 assert 'sglang:diffusion_requests_total' in response.text
+assert 'sglang:diffusion_action_session_accounted_bytes' in response.text
 args.enable_metrics = False
 assert TestClient(create_app(args)).get('/metrics').status_code == 404
 """
