@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.preprocessing import (
     ImageProcessorV2,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
+    TextEncodingStage,
+)
 
 
 def _sana_text_outputs(
@@ -288,6 +291,19 @@ def test_sana_video_compacts_cfg_branches_independently(
     assert batch.negative_prompt_seq_lens == [[negative_tokens]]
     assert int(batch.prompt_attention_mask[0].sum()) == positive_tokens
     assert int(batch.negative_attention_mask[0].sum()) == negative_tokens
+
+
+def test_negative_prompt_uses_requested_sequence_length():
+    """The shared stage encoded the negative prompt at the tokenizer default, so a
+    custom max_sequence_length gave the CFG branches different text lengths."""
+    stage = TextEncodingStage.__new__(TextEncodingStage)
+    captured = {}
+    stage.encode_text = lambda *args, **kwargs: captured.update(kwargs)
+
+    stage.get_or_compute_negative_text_embedding(
+        SimpleNamespace(negative_prompt="Blurry", max_sequence_length=128), None, [0]
+    )
+    assert captured["max_length"] == 128
 
 
 @pytest.mark.parametrize(
