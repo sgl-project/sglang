@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None
     SGLANG_DIFFUSION_CFG_GATE_STEP: float
     SGLANG_DIFFUSION_WAN_TEXT_PADDING: str
+    SGLANG_DIFFUSION_WAN_SM120_FIXED_TILE: bool
     SGLANG_DIFFUSION_BCG_MAX_ENTRIES: int
     SGLANG_DIFFUSION_BCG_MAX_SEGMENTS: int
     # on by default; engages only on 2 ranks with peer-to-peer access and falls
@@ -408,6 +409,9 @@ _register_number("SGLANG_DIFFUSION_CFG_GATE_STEP", float, 1.0)
 # 64. Both are faster but change the bf16 rounding, so outputs are not
 # bit-identical to "max".
 _register_str("SGLANG_DIFFUSION_WAN_TEXT_PADDING", "max")
+# Opt-in on one RTX 5090 (SM120): use a pinned cuBLASLt algorithm for three
+# Wan2.2 T2V A14B BF16 DiT projections (480p/720p, 81f), verified bit-for-bit.
+_register_bool("SGLANG_DIFFUSION_WAN_SM120_FIXED_TILE")
 # Kernel backend for convrot_int8 (online or serialized ConvRot INT8):
 # "auto" prefers SGLang's JIT-compiled convrot_int8 ops where they build
 # and run (CC 9.0, 10.0, 12.0, 12.1 with nvcc) and falls back to

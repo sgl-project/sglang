@@ -55,6 +55,9 @@ USE_CPU_AMX = current_platform.is_cpu() and cpu_has_amx_support()
 _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM
 if _USE_AITER_TGEMM:
     from aiter.tuned_gemm import tgemm
+_USE_WAN_SM120_FIXED_TILE = (
+    current_platform.is_cuda() and envs.SGLANG_DIFFUSION_WAN_SM120_FIXED_TILE
+)
 # gfx1250 has no tuned hipBLASLt bf16 kernels. For FLUX.2 shapes FlyDSL's a16w16
 # runs 930-960 TFLOPS vs 650-700 for Inductor's templates and ~880 for tgemm, and
 # the TDM kernel another 9-15% on top of that once tuned, loaded or idle. Both are
@@ -366,6 +369,15 @@ def apply_unquantized_linear(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply a plain linear projection with the runtime's reference semantics."""
+    if _USE_WAN_SM120_FIXED_TILE:
+        from sglang.multimodal_gen.runtime.layers.wan_sm120_linear import (
+            try_wan_sm120_linear,
+        )
+
+        result = try_wan_sm120_linear(x, weight, bias)
+        if result is not None:
+            return result
+
     if x.device.type == "mps":
         if x.dtype == weight.dtype and (bias is None or bias.dtype == x.dtype):
             return F.linear(x, weight, bias)
