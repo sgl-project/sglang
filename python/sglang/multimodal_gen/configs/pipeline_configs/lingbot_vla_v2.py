@@ -87,6 +87,8 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
     dit_precision: str = "bf16"
     supports_auto_residency: bool = False
     enable_action_cuda_graph: bool = True
+    prefix_cuda_graph_max_entries: int = 2
+    action_cuda_graph_max_entries: int = 8
     inputs_normalized: bool | None = None
     image_keys: tuple[str, ...] = field(init=False, default=())
     image_size: tuple[int, int] = field(init=False, default=(0, 0))
@@ -97,6 +99,20 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
     default_num_inference_steps: int = field(init=False, default=0)
 
     def validate_server_args(self, server_args: Any) -> None:
+        if (
+            type(self.action_cuda_graph_max_entries) is not int
+            or self.action_cuda_graph_max_entries < 0
+        ):
+            raise ValueError(
+                "action_cuda_graph_max_entries must be a non-negative integer"
+            )
+        if (
+            type(self.prefix_cuda_graph_max_entries) is not int
+            or self.prefix_cuda_graph_max_entries < 0
+        ):
+            raise ValueError(
+                "prefix_cuda_graph_max_entries must be a non-negative integer"
+            )
         if (
             server_args.num_gpus != 1
             or getattr(server_args, "disagg_role", "monolithic") != "monolithic"
@@ -238,8 +254,13 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
         return router
 
     def action_metadata(self, server_args: Any) -> dict[str, Any]:
-        cuda_graph = self.enable_action_cuda_graph
-        if cuda_graph and self.inputs_normalized:
+        prefix_graph = (
+            self.dit_precision == "bf16" and self.prefix_cuda_graph_max_entries > 0
+        )
+        cuda_graph = self.enable_action_cuda_graph and (
+            prefix_graph or self.action_cuda_graph_max_entries > 0
+        )
+        if cuda_graph and self.inputs_normalized and not prefix_graph:
             from sglang.kernels import PlatformInfo, select_kernel
 
             cuda_graph = select_kernel(
