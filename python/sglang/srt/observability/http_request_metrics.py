@@ -92,7 +92,16 @@ def add_http_request_metrics_middleware(app):
             metrics.routing_keys_active.inc(routing_key)
 
         try:
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception:
+                # ServerErrorMiddleware converts this to a 500 after unwinding.
+                metrics.responses_total.labels(
+                    endpoint=path,
+                    method=method,
+                    status_code="500",
+                ).inc()
+                raise
 
             metrics.responses_total.labels(
                 endpoint=path,
