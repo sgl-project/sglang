@@ -37,9 +37,9 @@ from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import Pi05CoreModel
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
@@ -56,19 +56,24 @@ from sglang.multimodal_gen.runtime.vla.parallel import (
     broadcast_tensor_from_rank,
     get_vla_split_group,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
+from sglang.multimodal_gen.runtime.vla.pi05.prompt_bucketing import (
+    bucket_prompt_tokens,
+    effective_token_length,
+    select_prompt_token_bucket,
+)
+from sglang.multimodal_gen.runtime.vla.pi05.ragged import (
     VLARaggedDenoiseRunner,
     ragged_attention_available,
+)
+from sglang.multimodal_gen.runtime.vla.pi05.rtc import (
+    Pi05RTCGuidance,
+    rtc_guidance_weight,
+    rtc_guided_velocity,
 )
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
     VLADensePrefixCache,
     VLAPrefixCacheManager,
-)
-from sglang.multimodal_gen.runtime.vla.prompt_bucketing import (
-    bucket_prompt_tokens,
-    effective_token_length,
-    select_prompt_token_bucket,
 )
 
 logger = init_logger(__name__)
@@ -160,7 +165,7 @@ class Pi05PolicyModel(nn.Module):
             )
         self._fp8_projection_names = []
         if quantization_config is not None:
-            from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+            from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
                 replace_projections,
                 validate_quantization_config,
             )
@@ -196,7 +201,7 @@ class Pi05PolicyModel(nn.Module):
             self.core_model.to(device)
             self._set_prefix_output_device()
         if self._fp8_projection_names:
-            from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+            from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
                 finalize_fp8_weights,
             )
 
@@ -219,7 +224,9 @@ class Pi05PolicyModel(nn.Module):
         self.graph_runner = VLADenoiseGraphRunner(
             enabled=config.action_cuda_graph_available(),
             max_entries=config.action_cuda_graph_max_entries,
-            evict_on_miss=evict_graphs_on_miss,
+            # Measured on RTX 5090: a recapture adds ~13 ms to one request, an
+            # eager denoise adds ~33 ms to every request whose prefix length missed.
+            evict_on_miss=True,
         )
         self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
@@ -279,7 +286,7 @@ class Pi05PolicyModel(nn.Module):
                 f"Pi0.5 online {label} requires single-GPU resident BF16 inference "
                 f"on sm{min_capability[0]}{min_capability[1]}+"
             )
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+        from sglang.multimodal_gen.runtime.vla.pi05.int8 import (
             quantize_projections_fp8,
             quantize_projections_int8,
         )
@@ -1396,7 +1403,18 @@ class Pi05PolicyModel(nn.Module):
         num_steps: int,
         use_cuda_graph: bool = True,
         generator: torch.Generator | None = None,
+        rtc_guidance: Pi05RTCGuidance | None = None,
     ) -> torch.Tensor:
+        if rtc_guidance is not None:
+            # Guidance needs each step's velocity on the host process. Reject
+            # the paths that would otherwise drop it silently.
+            if observation.batch_size != 1:
+                raise ValueError("pi0.5 RTC guidance supports one observation")
+            if get_vla_split_group() is not None:
+                raise ValueError("pi0.5 RTC guidance does not support split VLA stages")
+            # The action graph covers only denoise_step. Guidance and the Euler
+            # update run after replay on the same stream, and read the graph's
+            # static output before the next replay overwrites it.
         offload_action = self._offload_action_expert_between_requests()
         if offload_action:
             self._move_action_modules_to_device(self.device)
@@ -1407,6 +1425,10 @@ class Pi05PolicyModel(nn.Module):
             prefix_context,
             self.config.action_horizon,
         )
+        if rtc_guidance is not None and action_sp_enabled:
+            raise ValueError(
+                "pi0.5 RTC guidance does not support action sequence parallelism"
+            )
         if split is None or split.rank == split.action_root:
             x_t = noise
             if x_t is None:
@@ -1449,7 +1471,13 @@ class Pi05PolicyModel(nn.Module):
             dtype=torch.float32,
             device=self.device,
         )
-        for timestep_value in timesteps:
+        if rtc_guidance is not None:
+            rtc_target, rtc_weights = rtc_guidance.prepare(x_t)
+            # Same float32 schedule on the host, so guidance adds no device sync.
+            rtc_times = torch.linspace(
+                1.0, 1.0 / num_steps, num_steps, dtype=torch.float32
+            ).tolist()
+        for step, timestep_value in enumerate(timesteps):
             timestep = timestep_value.expand(observation.batch_size)
             velocity = self.denoise_step(
                 prefix_context,
@@ -1460,6 +1488,17 @@ class Pi05PolicyModel(nn.Module):
                 action_sp_enabled=action_sp_enabled,
                 denoise_layout=denoise_layout,
             )
+            if rtc_guidance is not None:
+                velocity = rtc_guided_velocity(
+                    x_t,
+                    velocity,
+                    rtc_times[step],
+                    rtc_target,
+                    rtc_weights,
+                    rtc_guidance_weight(
+                        rtc_times[step], rtc_guidance.max_guidance_weight
+                    ),
+                )
             x_t.add_(velocity, alpha=dt)
         if action_sp_enabled:
             x_t = sequence_model_parallel_all_gather(x_t.contiguous(), dim=1)

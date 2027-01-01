@@ -8,6 +8,8 @@ import http.server
 import io
 import ipaddress
 import os
+import select
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -34,6 +36,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.hunyuan3d import (
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.openai import (
     image_api,
+    media_input,
     mesh_api,
     utils,
     video_api,
@@ -137,7 +140,7 @@ def test_openai_video_iterator_stops_at_the_last_nonempty_page(monkeypatch):
     ],
 )
 def test_sanitize_upload_filename(filename, expected):
-    assert utils.sanitize_upload_filename(filename, "fallback") == expected
+    assert media_input.sanitize_upload_filename(filename, "fallback") == expected
 
 
 def test_ensure_path_within_root_rejects_escape(tmp_path):
@@ -164,7 +167,7 @@ def image_source(request, monkeypatch):
         )
     )
     monkeypatch.setattr(
-        utils.httpx,
+        media_input.httpx,
         "AsyncClient",
         lambda **kwargs: client_cls(transport=transport, **kwargs),
     )
@@ -175,7 +178,9 @@ def test_save_image_sources_within_uploads_root(tmp_path, image_source):
     source, suffix = image_source
     root = tmp_path / "uploads"
     saved = asyncio.run(
-        utils.save_image_to_path(source, str(root / "input"), uploads_root=str(root))
+        media_input.save_image_to_path(
+            source, str(root / "input"), uploads_root=str(root)
+        )
     )
     assert Path(saved) == root / f"input{suffix}"
     assert Path(saved).read_bytes() == b"image"
@@ -225,12 +230,12 @@ def test_failed_image_write_preserves_destination(
                 yield stream
 
     with monkeypatch.context() as fault:
-        fault.setattr(utils, "open", partial(failing_write, open), raising=False)
+        fault.setattr(media_input, "open", partial(failing_write, open), raising=False)
         fault.setattr(image_io, "open", partial(failing_write, open), raising=False)
         fault.setattr(os, "fdopen", partial(failing_write, os.fdopen))
         with pytest.raises(Exception) as caught:
             asyncio.run(
-                utils.save_image_to_path(
+                media_input.save_image_to_path(
                     source, str(tmp_path / "input"), uploads_root=str(tmp_path)
                 )
             )
@@ -240,7 +245,7 @@ def test_failed_image_write_preserves_destination(
         assert target.read_bytes() == b"previous image"
     # a later request must replace the file with a complete input
     saved = asyncio.run(
-        utils.save_image_to_path(
+        media_input.save_image_to_path(
             b"complete image", str(target), uploads_root=str(tmp_path)
         )
     )
@@ -252,7 +257,7 @@ def test_save_image_sources_reject_escape_before_writing(tmp_path, image_source)
     root = tmp_path / "uploads"
     with pytest.raises(ValueError, match="escapes"):
         asyncio.run(
-            utils.save_image_to_path(
+            media_input.save_image_to_path(
                 source, str(root / ".." / "outside"), uploads_root=str(root)
             )
         )
@@ -268,7 +273,7 @@ def test_final_upload_path_cannot_follow_symlink_outside_root(tmp_path, image_so
     (root / f"input{suffix}").symlink_to(outside)
     with pytest.raises(Exception) as caught:
         asyncio.run(
-            utils.save_image_to_path(
+            media_input.save_image_to_path(
                 source, str(root / "input"), uploads_root=str(root)
             )
         )
@@ -305,7 +310,7 @@ def test_input_storage_modes_admit_identical_bytes(
     ) as root:
         path = Path(
             asyncio.run(
-                utils.save_image_to_path(
+                media_input.save_image_to_path(
                     source, str(Path(root) / "input"), uploads_root=root
                 )
             )
@@ -315,10 +320,12 @@ def test_input_storage_modes_admit_identical_bytes(
             assert decoded.getpixel((0, 0)) == (0, 0, 128)
         with media_budget(2 * len(data) - 1):
             upload = UploadFile(io.BytesIO(data), filename="first.png")
-            asyncio.run(utils.save_image_to_path(upload, str(Path(root) / "first.png")))
+            asyncio.run(
+                media_input.save_image_to_path(upload, str(Path(root) / "first.png"))
+            )
             with pytest.raises(Exception, match="budget|download"):
                 asyncio.run(
-                    utils.save_image_to_path(source, str(Path(root) / "second"))
+                    media_input.save_image_to_path(source, str(Path(root) / "second"))
                 )
             assert not list(Path(root).glob("second*"))
     assert path.exists() is persistent
@@ -328,7 +335,7 @@ def test_video_upload_sanitizes_filename_and_preserves_metadata(tmp_path):
     filename = "../../../evil.png"
     upload = UploadFile(io.BytesIO(b"image"), filename=filename)
     saved = asyncio.run(
-        utils.save_first_input_image([upload], "request", str(tmp_path))
+        media_input.save_first_input_image([upload], "request", str(tmp_path))
     )
     assert Path(saved) == tmp_path / "request_evil.png"
     assert Path(saved).read_bytes() == b"image"
@@ -748,7 +755,7 @@ def _patch_download(monkeypatch, tmp_path, handler):
     monkeypatch.setattr(utils.tempfile, "tempdir", str(part_dir))
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        utils.httpx,
+        media_input.httpx,
         "AsyncClient",
         lambda **kw: real_client(
             transport=httpx.MockTransport(_streamed(handler)), **kw
@@ -783,7 +790,9 @@ def test_image_download_over_size_limit_is_rejected(monkeypatch, tmp_path, handl
     part_dir = _patch_download(monkeypatch, tmp_path, handler)
     target = tmp_path / "in" / "img.png"
     with pytest.raises(Exception) as caught:
-        asyncio.run(utils._save_url_image_to_path("https://x.test/a.png", str(target)))
+        asyncio.run(
+            media_input._save_url_image_to_path("https://x.test/a.png", str(target))
+        )
     assert "exceeds" in _reason(caught.value)
     # The message reaches the client as a 400; neither the URL nor the cause is in it.
     assert str(caught.value) == "Failed to download image from URL"
@@ -809,7 +818,9 @@ def test_image_download_requests_identity_and_rejects_compressed_body(
     part_dir = _patch_download(monkeypatch, tmp_path, handler)
     target = tmp_path / "in" / "img.png"
     with pytest.raises(Exception) as caught:
-        asyncio.run(utils._save_url_image_to_path("https://x.test/a.png", str(target)))
+        asyncio.run(
+            media_input._save_url_image_to_path("https://x.test/a.png", str(target))
+        )
     assert "Content-Encoding" in _reason(caught.value)
     assert str(caught.value) == "Failed to download image from URL"
     assert seen and set(seen) == {"identity"}
@@ -835,7 +846,9 @@ def test_image_download_has_one_deadline(monkeypatch, tmp_path):
     )
     target = tmp_path / "in" / "img.png"
     with pytest.raises(Exception) as caught:
-        asyncio.run(utils._save_url_image_to_path("https://x.test/a.png", str(target)))
+        asyncio.run(
+            media_input._save_url_image_to_path("https://x.test/a.png", str(target))
+        )
     assert isinstance(caught.value.__cause__, TimeoutError)
     assert not target.exists()
     assert not any(part_dir.iterdir())
@@ -854,7 +867,7 @@ def test_image_download_within_limit_is_saved(monkeypatch, tmp_path):
     )
     target = tmp_path / "in" / "img.png"
     saved = asyncio.run(
-        utils._save_url_image_to_path("https://x.test/a.png", str(target))
+        media_input._save_url_image_to_path("https://x.test/a.png", str(target))
     )
     assert Path(saved).read_bytes() == b"x" * 512
     assert not any(part_dir.iterdir())
@@ -892,7 +905,7 @@ def test_cancelled_image_download_leaves_no_partial_file(monkeypatch, tmp_path):
             lambda _: httpx.Response(200, stream=Stream()),
         )
         task = asyncio.create_task(
-            utils._save_url_image_to_path("https://x.test/image.png", str(target))
+            media_input._save_url_image_to_path("https://x.test/image.png", str(target))
         )
         try:
             await asyncio.wait_for(occupied.wait(), 5)
@@ -923,7 +936,9 @@ def test_image_download_rejects_destination_directory(monkeypatch, tmp_path):
     target = tmp_path / "image.png"
     target.mkdir()
     with pytest.raises(Exception) as caught:
-        asyncio.run(utils._save_url_image_to_path("https://x.test/a.png", str(target)))
+        asyncio.run(
+            media_input._save_url_image_to_path("https://x.test/a.png", str(target))
+        )
     assert "directory" in _reason(caught.value)
     assert not list(target.iterdir())
     assert not list(part_dir.iterdir())
@@ -952,7 +967,7 @@ def test_image_download_retry_keeps_only_complete_output(
     part_dir = _patch_download(monkeypatch, tmp_path, handler)
     target = tmp_path / "image.png"
     target.write_bytes(b"existing image")
-    request = utils._save_url_image_to_path("https://x.test/a.png", str(target))
+    request = media_input._save_url_image_to_path("https://x.test/a.png", str(target))
     if recover:
         assert asyncio.run(request) == str(target)
     else:
@@ -1008,7 +1023,7 @@ def test_upscaler_uses_bounded_cache(monkeypatch):
 
 
 def test_rife_uses_bounded_cache(monkeypatch):
-    import sglang.multimodal_gen.runtime.utils.hf_diffusers_utils as hf
+    import sglang.multimodal_gen.runtime.loader.weights.hub as hf
 
     class FakeModel:
         def __init__(self):
@@ -1105,9 +1120,27 @@ def test_pinned_https_preserves_original_sni_host_and_redirect_policy(
     )
     port = server.server_port
     url = f"https://one.media.test:{port}/first"
+    targets = []
+
+    class Proxy(Handler):
+        def do_CONNECT(self):
+            targets.append(self.path)
+            with socket.create_connection(server.server_address, timeout=5) as origin:
+                self.send_response_only(200)
+                self.end_headers()
+                peers = {self.connection: origin, origin: self.connection}
+                while readable := select.select(list(peers), [], [], 5)[0]:
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        peers[source].sendall(data)
+
     try:
         assert media_io.get_image_bytes(url) == body
-        saved = asyncio.run(utils._save_url_image_to_path(url, str(tmp_path / "saved")))
+        saved = asyncio.run(
+            media_input._save_url_image_to_path(url, str(tmp_path / "saved"))
+        )
         assert Path(saved).read_bytes() == body
         assert seen == [f"one.media.test:{port}", f"two.media.test:{port}"] * 2
         assert names == ["one.media.test", "two.media.test"] * 2
@@ -1117,10 +1150,24 @@ def test_pinned_https_preserves_original_sni_host_and_redirect_policy(
             media_io.get_image_bytes(f"https://other.media.test:{port}/image.png")
         monkeypatch.setenv("no_proxy", "")
         monkeypatch.setenv("NO_PROXY", "")
-        monkeypatch.setenv("https_proxy", "http://proxy.media.test:3000")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+            proxy_thread.start()
+            try:
+                monkeypatch.setenv(
+                    "https_proxy", f"http://127.0.0.1:{proxy.server_port}"
+                )
+                assert media_io.get_image_bytes(url) == body
+            finally:
+                proxy.shutdown()
+                proxy_thread.join()
+        assert targets == [f"127.0.0.1:{port}"] * 2
+        assert seen[-2:] == [f"one.media.test:{port}", f"two.media.test:{port}"]
+        assert names[-2:] == ["one.media.test", "two.media.test"]
+        monkeypatch.setenv("https_proxy", "socks5://proxy.media.test:3000")
         with pytest.raises(ValueError, match="direct route"):
             media_io.get_image_bytes(url)
-        assert len(seen) == 4
+        assert len(seen) == 6
     finally:
         media_io.configure_media_url_security(*previous)
         server.shutdown()

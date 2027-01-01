@@ -20,6 +20,7 @@ import torch
 from sglang.srt.hf_transformers.config import get_config
 from sglang.srt.hf_transformers.dflash_gguf import (
     build_plain_dflash_gguf_config,
+    is_plain_dflash_gguf,
     plain_dflash_gguf_weights,
 )
 from sglang.srt.hf_transformers.gguf_native import (
@@ -297,7 +298,7 @@ class TestDFlashGGUF(CustomTestCase):
                 side_effect=AssertionError("Plain DFlash extraction reached LiLiCorr"),
             ):
                 self.assertEqual(read_gguf_architecture(str(path)), "dflash")
-                self.assertFalse(has_native_gguf_support(str(path)))
+                self.assertFalse(is_plain_dflash_gguf(str(path)))
                 with self.assertRaisesRegex(ValueError, "without LiLiCorr"):
                     build_plain_dflash_gguf_config(str(path))
 

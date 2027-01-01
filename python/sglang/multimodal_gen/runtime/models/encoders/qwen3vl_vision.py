@@ -9,6 +9,10 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from sglang.media_input.vision_grid import (
+    compute_cu_seqlens_from_grid_numpy,
+    vision_position_ids,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
     PackedSequenceMetadata,
     qwen_vl_vision_attention,
@@ -18,10 +22,6 @@ from sglang.srt.models.qwen3_vl import (
     Qwen3_VisionMLP,
     Qwen3VLMoeVisionPatchMerger,
     Qwen3VLVisionPatchEmbed,
-)
-from sglang.srt.models.utils import (
-    compute_cu_seqlens_from_grid_numpy,
-    vision_position_ids,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -72,6 +72,8 @@ class Qwen3VLVisionBlock(nn.Module):
         layer_idx: int,
         quant_config: Any = None,
         prefix: str = "visual",
+        *,
+        allow_fa3: bool,
         parallel_group: LinearParallelGroup = "tp",
     ) -> None:
         super().__init__()
@@ -81,6 +83,8 @@ class Qwen3VLVisionBlock(nn.Module):
             config,
             prefix=f"{prefix}.blocks.{layer_idx}.attn",
             model_name="Qwen3-VL",
+            allow_fa3=allow_fa3,
+            allow_autotune=allow_fa3,
             quant_config=quant_config,
             replicated=parallel_group == "replicated",
         )
@@ -193,7 +197,14 @@ class Qwen3VLVisionTransformer(nn.Module):
         self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim // 2)
         self.blocks = nn.ModuleList(
             Qwen3VLVisionBlock(
-                config, layer_idx, quant_config, prefix, parallel_group=parallel_group
+                config,
+                layer_idx,
+                quant_config,
+                prefix,
+                # H3 video requires native vision math even at TP1, where the
+                # replicated tower uses the ordinary TP projection layout.
+                allow_fa3=not replicated,
+                parallel_group=parallel_group,
             )
             for layer_idx in range(config.depth)
         )

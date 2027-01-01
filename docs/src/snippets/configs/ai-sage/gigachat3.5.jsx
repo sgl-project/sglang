@@ -73,8 +73,8 @@ sgl-eval run gsm8k \\
   // After an end-to-end Docker run: drop `runModes`, point dockerImages at that tag.
   runModes: ["python"],
   dockerImages: {
-    h100: "lmsysorg/sglang:dev",
-    h200: "lmsysorg/sglang:dev",
+    h100: "lmsysorg/sglang-nightly:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {

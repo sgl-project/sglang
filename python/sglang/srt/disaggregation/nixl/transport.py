@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -8,6 +9,7 @@ import msgspec
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.nixl.buffers import NixlBufferDesc
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -44,7 +46,6 @@ class StridedRun(msgspec.Struct, frozen=True):
 
 
 _DONE = Result(Status.DONE)
-_PENDING = Result(Status.PENDING)
 
 # (ptr, length, device): one engine registration.
 _Region = Tuple[int, int, int]
@@ -87,19 +88,22 @@ class NixlRemoteBuffers(RemoteBuffers):
         self.devices = devices
 
 
+class NixlTransferError(RuntimeError):
+    """A post or poll failed, so a NIC may still be touching the buffers."""
+
+    def __init__(self, reason: str, *, rejected: bool = False):
+        super().__init__(reason)
+        self.rejected = rejected
+
+
+class NixlFailure(Result, frozen=True, kw_only=True):
+    # Keep creation errors distinct from writes whose completion is unknown.
+    error: Exception
+
+
 class NixlHandle(Handle):
-    def __init__(
-        self,
-        *,
-        xfer: Any = None,
-        result: Optional[Result] = None,
-        error: Optional[BaseException] = None,
-    ):
-        self.xfer = xfer
-        # Set once final; a handle that never posted starts final.
+    def __init__(self, result: Result):
         self.result = result
-        # What NIXL raised creating, posting or polling this transfer, if anything.
-        self.error = error
 
 
 class _Layout(msgspec.Struct, frozen=True):
@@ -109,19 +113,22 @@ class _Layout(msgspec.Struct, frozen=True):
     runs: Tuple[StridedRun, ...]
     allow_expansion: bool
     dlist: Any
+    optional: bool = False
 
 
 class NixlTransport(Transport):
+    """Synchronous writes over a NIXL agent shared by the transfer workers."""
+
     def __init__(self, *, agent: Any):
         # One agent per KVManager, owned here: close() also drops its peers.
         self._agent = agent
         # (ptr, length, device) each key is registered with. Keys sharing a
         # region share one engine registration.
         self._registrations: Dict[BufferKey, _Region] = {}
-        self._remotes: Dict[str, NixlRemoteBuffers] = {}
-        # Prepared dlists by side ("" for this side, else the peer's agent name)
+        self._remotes: Dict[str, List[NixlRemoteBuffers]] = {}
+        # Prepared dlists by side (None for this side, else the imported remote)
         # and layout name; reload() rebuilds a peer's from their kept runs.
-        self._layouts: Dict[str, Dict[str, _Layout]] = {}
+        self._layouts: Dict[Optional[NixlRemoteBuffers], Dict[str, _Layout]] = {}
         # Newer NIXL prepares compressed (addr, len, dev_id, stride, count) runs
         # directly; cleared on the first TypeError to expand per block instead.
         self._use_strided_descs = True
@@ -188,10 +195,6 @@ class NixlTransport(Transport):
         return self._agent.name
 
     @property
-    def agent_metadata(self) -> bytes:
-        return self._agent.get_agent_metadata()
-
-    @property
     def supports_strided_runs(self) -> bool:
         return self._use_strided_descs
 
@@ -211,16 +214,17 @@ class NixlTransport(Transport):
                 != (r.ptr, r.length, r.device)
             ]
         )
-        registered_regions = set(self._registrations.values())
+        registered_regions = {r for r in self._registrations.values() if r[1]}
         # Keys of each region NIXL has not registered yet, recorded only once it
         # has, so a retry after a failed call registers them again.
         pending: Dict[_Region, List[BufferKey]] = {}
+        zero_len: List[Tuple[BufferKey, _Region]] = []
         for r in registrations:
-            if r.length == 0:
-                # An elided entry keeps its position; nothing writes it.
-                continue
             region = (r.ptr, r.length, r.device)
-            if region in registered_regions:
+            if r.length == 0:
+                # Elided or unregistered entries keep their position for export.
+                zero_len.append((r.key, region))
+            elif region in registered_regions:
                 self._registrations[r.key] = region
             else:
                 pending.setdefault(region, []).append(r.key)
@@ -233,15 +237,20 @@ class NixlTransport(Transport):
             for region in regions:
                 for key in pending[region]:
                     self._registrations[key] = region
+        for key, region in zero_len:
+            self._registrations[key] = region
 
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys.
 
         A key keeps its address while a local prepared layout uses it: that
         dlist holds the address it had when prepared."""
+        # Fresh scratch keys need no scan of concurrently changing layouts.
+        if not keys:
+            return
         in_use = {
             run.key
-            for layout in self._layouts.get("", {}).values()
+            for layout in self._layouts.get(None, {}).values()
             for run in layout.runs
         }.intersection(keys)
         if in_use:
@@ -251,7 +260,11 @@ class NixlTransport(Transport):
         released_regions = {
             self._registrations.pop(key) for key in keys if key in self._registrations
         }
-        unused_regions = released_regions - set(self._registrations.values())
+        unused_regions = {
+            region
+            for region in released_regions - set(self._registrations.values())
+            if region[1]
+        }
         for kind, regions in self._by_mem_kind(unused_regions).items():
             self._agent.deregister_memory(
                 self._agent.get_reg_descs(self._reg_descs(regions), kind)
@@ -268,58 +281,131 @@ class NixlTransport(Transport):
             grouped.setdefault(_mem_kind(region[2]), []).append(region)
         return grouped
 
-    def import_registration(
-        self,
-        *,
-        agent_name: str,
-        metadata: bytes,
-        bases: Dict[BufferKey, int],
-        devices: Dict[BufferKey, int],
-    ) -> NixlRemoteBuffers:
-        """Import the current registration fields and load the peer's agent."""
-        self._agent.add_remote_agent(metadata)
-        remote = NixlRemoteBuffers(
-            agent_name=agent_name, metadata=metadata, bases=bases, devices=devices
+    def export_buffers(self, keys: Sequence[BufferKey]) -> NixlBufferDesc:
+        regions = [self._registrations[key] for key in keys]
+        return NixlBufferDesc(
+            agent_name=self.agent_name,
+            metadata=self._agent.get_agent_metadata(),
+            bases=[ptr for ptr, _, _ in regions],
+            devices=[device for _, _, device in regions],
         )
-        self._remotes[agent_name] = remote
+
+    def import_buffers(
+        self, desc: NixlBufferDesc, keys: Sequence[BufferKey]
+    ) -> NixlRemoteBuffers:
+        bases = dict(zip(keys, desc.bases, strict=True))
+        devices = dict(zip(keys, desc.devices, strict=True))
+        existing = self._remotes.get(desc.agent_name)
+        if existing:
+            if existing[-1].metadata != desc.metadata:
+                raise ValueError(
+                    f"NIXL agent {desc.agent_name!r} was imported again with "
+                    "different metadata"
+                )
+        else:
+            self._agent.add_remote_agent(desc.metadata)
+        remote = NixlRemoteBuffers(
+            agent_name=desc.agent_name,
+            metadata=desc.metadata,
+            bases=bases,
+            devices=devices,
+        )
+        self._remotes.setdefault(desc.agent_name, []).append(remote)
         return remote
+
+    def matches_remote(
+        self,
+        remote: NixlRemoteBuffers,
+        desc: NixlBufferDesc,
+        keys: Sequence[BufferKey],
+    ) -> bool:
+        return (
+            remote.agent_name == desc.agent_name
+            and remote.metadata == desc.metadata
+            and len(keys) == len(desc.bases) == len(desc.devices)
+            and remote.bases == dict(zip(keys, desc.bases))
+            and remote.devices == dict(zip(keys, desc.devices))
+        )
 
     def is_loaded(self, remote: NixlRemoteBuffers) -> bool:
         """False once NIXL dropped the peer, as it does after a remote disconnect."""
         return self._agent.check_remote_metadata(remote.agent_name)
 
     def reload(self, remote: NixlRemoteBuffers) -> None:
-        """Load a dropped peer again and rebuild the dlists prepared over it. A
-        failed load or rebuild leaves the peer dropped, its dlists kept for a later
-        reload.
+        """Load a dropped peer again and rebuild the dlists prepared over every
+        import of that agent. A failed load or rebuild leaves the peer dropped,
+        its dlists kept for a later reload.
 
         No write_prepared() over this peer may run concurrently."""
-        # Unreachable until rebuilt: a dlist prepared before the reload is invalid
-        # once the peer is loaded again.
-        stale = self._layouts.pop(remote.agent_name, {})
+        # Unreachable until rebuilt: reloading an agent invalidates every dlist
+        # prepared over any import of that agent_name.
+        targets = list(self._remotes.get(remote.agent_name, (remote,)))
+        if remote not in targets:
+            targets.append(remote)
+        stale = {r: self._layouts.pop(r, {}) for r in targets}
         try:
             self._agent.add_remote_agent(remote.metadata)
         except Exception:
-            self._layouts[remote.agent_name] = stale
+            for r, layouts in stale.items():
+                if layouts:
+                    self._layouts[r] = layouts
             raise
         try:
-            rebuilt = {
-                name: msgspec.structs.replace(
-                    layout,
-                    dlist=self._prepare_dlist(
-                        remote=remote,
-                        runs=layout.runs,
-                        allow_expansion=layout.allow_expansion,
-                    ),
-                )
-                for name, layout in stale.items()
-            }
+            rebuilt: Dict[NixlRemoteBuffers, Dict[str, _Layout]] = {}
+            for r, layouts in stale.items():
+                required = {
+                    name: msgspec.structs.replace(
+                        layout,
+                        dlist=self._prepare_dlist(
+                            remote=r,
+                            runs=layout.runs,
+                            allow_expansion=layout.allow_expansion,
+                        ),
+                    )
+                    for name, layout in layouts.items()
+                    if not layout.optional
+                }
+                if required:
+                    rebuilt[r] = required
         except Exception:
             self.unload(remote)
             # The peer is dropped again, so a stale dlist can only fail to post.
-            self._layouts[remote.agent_name] = stale
+            for r, layouts in stale.items():
+                if layouts:
+                    self._layouts[r] = layouts
             raise
-        self._layouts[remote.agent_name] = rebuilt
+        for r, layouts in stale.items():
+            for name, layout in layouts.items():
+                if not layout.optional:
+                    continue
+                try:
+                    rebuilt.setdefault(r, {})[name] = msgspec.structs.replace(
+                        layout,
+                        dlist=self._prepare_dlist(
+                            remote=r,
+                            runs=layout.runs,
+                            allow_expansion=layout.allow_expansion,
+                        ),
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "NIXL reload dropped optional layout %s for %s: %s",
+                        name,
+                        r.agent_name,
+                        e,
+                    )
+        self._layouts.update(rebuilt)
+
+    def discard_registration(self, remote: NixlRemoteBuffers) -> None:
+        """Roll back a new peer whose transfer preparation failed."""
+        self._layouts.pop(remote, None)
+        remotes = self._remotes.get(remote.agent_name)
+        if remotes is None or remote not in remotes:
+            return
+        remotes.remove(remote)
+        if not remotes:
+            del self._remotes[remote.agent_name]
+            self.unload(remote)
 
     def unload(self, remote: NixlRemoteBuffers) -> None:
         self._agent.remove_remote_agent(remote.agent_name)
@@ -336,8 +422,10 @@ class NixlTransport(Transport):
     def write_all(
         self, remote: NixlRemoteBuffers, copies: Sequence[Copy]
     ) -> List[NixlHandle]:
-        """One NIXL transfer per (source, destination) memory kind: a NIXL
-        descriptor list holds a single memory kind."""
+        """NIXL requires one descriptor list per memory kind. Finish each
+        group before submitting the next and report one final result."""
+        if not copies:
+            return []
         groups: Dict[Tuple[str, str], List[Copy]] = {}
         for c in copies:
             kinds = (
@@ -345,14 +433,16 @@ class NixlTransport(Transport):
                 _mem_kind(remote.devices[c.dst]),
             )
             groups.setdefault(kinds, []).append(c)
-        return [
-            self._post_copies(remote=remote, kinds=kinds, copies=group)
-            for kinds, group in groups.items()
-        ]
+        try:
+            for kinds, group in groups.items():
+                self._write_copies(remote, kinds, group)
+        except Exception as exc:
+            return [NixlHandle(NixlFailure(Status.FAILED, reason=str(exc), error=exc))]
+        return [NixlHandle(_DONE)]
 
-    def _post_copies(
-        self, *, remote: NixlRemoteBuffers, kinds: Tuple[str, str], copies: List[Copy]
-    ) -> NixlHandle:
+    def _write_copies(
+        self, remote: NixlRemoteBuffers, kinds: Tuple[str, str], copies: List[Copy]
+    ) -> None:
         src_reqs = np.vstack(
             [self._descs(*self._locate(None, c.src), c.ranges[:, 0], c) for c in copies]
         )
@@ -362,20 +452,13 @@ class NixlTransport(Transport):
                 for c in copies
             ]
         )
-        try:
-            xfer = self._agent.initialize_xfer(
-                "WRITE",
-                self._agent.get_xfer_descs(src_reqs, kinds[0]),
-                self._agent.get_xfer_descs(dst_reqs, kinds[1]),
-                remote.agent_name,
-            )
-        except Exception as e:
-            reason = f"NIXL could not create the transfer: {e}"
-            return NixlHandle(result=Result(Status.FAILED, reason=reason), error=e)
-        if not xfer:
-            reason = "NIXL could not create the transfer"
-            return NixlHandle(result=Result(Status.FAILED, reason=reason))
-        return self._post(xfer)
+        xfer = self._agent.initialize_xfer(
+            "WRITE",
+            self._agent.get_xfer_descs(src_reqs, kinds[0]),
+            self._agent.get_xfer_descs(dst_reqs, kinds[1]),
+            remote.agent_name,
+        )
+        self._transfer_sync(xfer)
 
     def _locate(
         self, remote: Optional[NixlRemoteBuffers], key: BufferKey
@@ -402,20 +485,24 @@ class NixlTransport(Transport):
         runs: Sequence[StridedRun],
         *,
         allow_expansion: bool = True,
+        optional: bool = False,
     ) -> None:
         """Prepare and keep the NIXL dlist `layout` from runs over local buffers
         (remote None) or a peer's, replacing one of that name.
 
         Tries the strided API first and falls back to expanding one descriptor
         per block when the installed NIXL rejects the Nx5 layout; with
-        allow_expansion False that raises TypeError instead.
+        allow_expansion False that raises TypeError instead. An optional layout
+        is dropped rather than unloading the peer if reload() cannot rebuild it.
         """
         dlist = self._prepare_dlist(
             remote=remote, runs=runs, allow_expansion=allow_expansion
         )
-        side = "" if remote is None else remote.agent_name
-        self._layouts.setdefault(side, {})[layout] = _Layout(
-            runs=tuple(runs), allow_expansion=allow_expansion, dlist=dlist
+        self._layouts.setdefault(remote, {})[layout] = _Layout(
+            runs=tuple(runs),
+            allow_expansion=allow_expansion,
+            dlist=dlist,
+            optional=optional,
         )
 
     def _prepare_dlist(
@@ -453,14 +540,12 @@ class NixlTransport(Transport):
 
     def is_prepared(self, *, remote: Optional[NixlRemoteBuffers], layout: str) -> bool:
         """False while reload() rebuilds the peer's dlists."""
-        side = "" if remote is None else remote.agent_name
-        return layout in self._layouts.get(side, {})
+        return layout in self._layouts.get(remote, {})
 
     def discard_prepared(
         self, *, remote: Optional[NixlRemoteBuffers], layout: str
     ) -> None:
-        side = "" if remote is None else remote.agent_name
-        self._layouts.get(side, {}).pop(layout, None)
+        self._layouts.get(remote, {}).pop(layout, None)
 
     def write_prepared(
         self,
@@ -470,59 +555,46 @@ class NixlTransport(Transport):
         remote: NixlRemoteBuffers,
         dst_layout: str,
         dst_indices: np.ndarray,
-    ) -> List[NixlHandle]:
+    ) -> None:
         """Write the blocks of local `src_layout` at `src_indices` into those of
         the peer's `dst_layout` at `dst_indices`."""
-        src = self._layouts[""][src_layout].dlist
-        dst = self._layouts[remote.agent_name][dst_layout].dlist
-        try:
-            xfer = self._agent.make_prepped_xfer(
-                "WRITE", src, src_indices, dst, dst_indices
-            )
-        except Exception as e:
-            reason = f"NIXL could not create the transfer: {e}"
-            return [NixlHandle(result=Result(Status.FAILED, reason=reason), error=e)]
-        if not xfer:
-            reason = "NIXL could not create the transfer"
-            return [NixlHandle(result=Result(Status.FAILED, reason=reason))]
-        return [self._post(xfer)]
+        src = self._layouts[None][src_layout].dlist
+        dst = self._layouts[remote][dst_layout].dlist
+        xfer = self._agent.make_prepped_xfer(
+            "WRITE", src, src_indices, dst, dst_indices
+        )
+        self._transfer_sync(xfer)
 
-    def _post(self, xfer: Any) -> NixlHandle:
-        # The NIXL Python API raises on a failed post rather than returning "ERR".
+    def _transfer_sync(self, xfer: Any) -> None:
+        if not xfer:
+            raise RuntimeError("NIXL could not create the transfer")
+        # A rejected post can already have writes on the wire. Creation
+        # failures above are safe to report without suppressing the abort ACK.
         try:
             state = self._agent.transfer(xfer)
-        except Exception as e:
-            reason, error = f"NIXL rejected the post: {e}", e
-        else:
-            if state != "ERR":
-                return NixlHandle(xfer=xfer)
-            reason, error = "NIXL rejected the post", None
-        return NixlHandle(
-            xfer=xfer, result=Result(Status.FAILED, reason=reason), error=error
-        )
+        except Exception as exc:
+            raise NixlTransferError(
+                f"NIXL rejected the post: {exc}", rejected=True
+            ) from exc
+        if state == "ERR":
+            raise NixlTransferError("NIXL rejected the post", rejected=True)
+        while state != "DONE":
+            try:
+                state = self._agent.check_xfer_state(xfer)
+            except Exception as exc:
+                raise NixlTransferError(f"NIXL state unreadable: {exc}") from exc
+            if state == "ERR":
+                raise NixlTransferError("NIXL reported ERR")
+            if state != "DONE":
+                time.sleep(0)
 
     def status(self, handle: NixlHandle) -> Result:
-        if handle.result is not None:
-            return handle.result
-        try:
-            state = self._agent.check_xfer_state(handle.xfer)
-        except Exception as e:
-            # Not proof that the write into the peer's memory is over.
-            result = Result(Status.FAILED, reason=f"NIXL state unreadable: {e}")
-            handle.error = e
-        else:
-            if state == "DONE":
-                result = _DONE
-            elif state == "ERR":
-                result = Result(Status.FAILED, reason="NIXL reported ERR")
-            else:
-                return _PENDING
-        handle.result = result
-        return result
+        return handle.result
 
     def close(self) -> None:
         self._layouts.clear()
-        for remote in list(self._remotes.values()):
+        for remotes in list(self._remotes.values()):
+            remote = remotes[-1]
             if self.is_loaded(remote):
                 self.unload(remote)
         self._remotes.clear()
