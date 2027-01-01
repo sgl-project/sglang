@@ -172,7 +172,6 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched.dllm_config = None
         sched.lora_drainer = None
         sched.prefill_admission_no_token = False
-        sched.new_token_ratio_tracker = SimpleNamespace(current=0.7)
         sched.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )

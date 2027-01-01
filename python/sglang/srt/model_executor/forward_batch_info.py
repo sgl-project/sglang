@@ -75,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_parallel,
+    get_platform,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -565,6 +566,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # "Borrowed" into a dedicated "Forward-resolved snapshot" group.
     # The original sequence length without being chunked. Qwen-1M related.
     orig_seq_lens: Optional[torch.Tensor] = None
+    # Original prompt lengths for reference SWA. Unlike orig_seq_lens these
+    # exclude generated tokens when a retracted request is prefetched again.
+    reference_lens_cpu: Optional[List[int]] = None
 
     # This iteration's KV ids, translated once per sub-pool (`IterationIds`).
     # Every forward of the iteration holds the same plan; `out_cache_loc` is
@@ -1101,9 +1105,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             extend_prefix_lens = batch.prefix_lens
             extend_logprob_start_lens = batch.extend_logprob_start_lens
 
-        # ScheduleBatch.sampling_info is already swapped to the forward-only
-        # copy by Scheduler.run_batch under overlap mode (see save/restore
-        # block there). Use it directly.
         seq_lens_cpu = batch.seq_lens_cpu
 
         beam = None
@@ -1173,6 +1174,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 else None
             ),
             orig_seq_lens=batch.orig_seq_lens,
+            reference_lens_cpu=(
+                [len(req.origin_input_ids) for req in batch.reqs]
+                if _is_npu
+                and model_runner.prefill_aware_swa
+                and batch.forward_mode.is_extend_without_speculative()
+                else None
+            ),
             out_cache_loc_dsv4=batch.out_cache_loc_dsv4,
             engram_history=batch.engram_history,
             engram_staged_rows=batch.engram_staged_rows,
@@ -1260,18 +1268,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         iteration_ids.bind(ret, runner_ids, cols=write_cols)
 
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
-            hashed = _hash_rids_to_tensor(
+            ret.rids_int = _hash_rids_to_tensor(
                 rids=[req.rid for req in batch.reqs],
                 device=device,
             )
-            bootstrap_room_ids = _bootstrap_rooms_to_tensor(
+            ret.bootstrap_room_ids_int = _bootstrap_rooms_to_tensor(
                 bootstrap_rooms=[req.bootstrap_room for req in batch.reqs],
                 device=device,
             )
-            batch.sampling_info.rids_int = hashed
-            batch.sampling_info.bootstrap_room_ids_int = bootstrap_room_ids
-            ret.rids_int = hashed
-            ret.bootstrap_room_ids_int = bootstrap_room_ids
 
         if envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get():
             ret.req_all_ids_flat, ret.req_all_ids_lens = compute_req_all_ids_info(
@@ -2429,14 +2433,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         if self.rids_int is not None:
             self.rids_int = self._pad_tensor_to_size(self.rids_int, bs)
-            if self.sampling_info is not None:
-                self.sampling_info.rids_int = self.rids_int
         if self.bootstrap_room_ids_int is not None:
             self.bootstrap_room_ids_int = self._pad_tensor_to_size(
                 self.bootstrap_room_ids_int, bs, value=-1
             )
-            if self.sampling_info is not None:
-                self.sampling_info.bootstrap_room_ids_int = self.bootstrap_room_ids_int
 
         if self.spec_info is not None and self.spec_info.is_draft_input():
             spec_info = self.spec_info
@@ -2622,6 +2622,8 @@ def enable_num_token_non_padded():
         get_parallel().moe_ep_size > 1
         or world_dp_gather_enabled()
         or get_moe_a2a_backend().is_customized()
+        # A replayed SAIL MegaMoE graph can contain padding even at EP=1.
+        or (get_platform().is_sail and get_moe_a2a_backend().is_megamoe())
     ):
         return True
     # DP attention + TP MoE gathers each rank's whole padded chunk into the MoE,

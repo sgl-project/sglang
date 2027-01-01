@@ -1,29 +1,43 @@
 """ROCm Inkling2 prefill sequence parallelism of the residual stream.
 
-Rank r owns rows [r * S, (r + 1) * S) of the step's Tpad = W * S rows (T padded up to a multiple of W). Between
-the collectives each rank keeps a window of S + HALO rows: HALO rows before its block (rank 0: after it), so the
-causal short convolution of its block sees three rows of history. The attention and MoE outputs are reduced with
-a row-block reduce-scatter (QuickReduce INT4) into the window instead of an all-reduce; the attention input is
-computed on the block and all-gathered in FP8 (per-128-channel scales), the MoE input is routed and MX-quantized on the block and its
-packed rows are all-gathered exactly. Conv states are updated by the rank owning each sequence's last row and
-synchronized across ranks once at the end of the forward (decode runs replicated).
+Rank r owns rows [r * S, (r + 1) * S) of the step's Tpad = W * S rows (T padded up to a multiple of W). Between the
+collectives each rank keeps a window of S + HALO rows: HALO rows before its block (rank 0: after it), so the causal
+short convolution of its block sees three rows of history. The attention and MoE outputs are reduced with a
+row-block reduce-scatter (QuickReduce at the ROCM_QUICK_REDUCE_QUANTIZATION level: INT4 / INT6 / INT8; unquantized,
+fp16 transport and sum, for NONE or unset) into the window instead of an all-reduce; the attention input is computed
+on the block and all-gathered (in FP8 with per-128-channel scales at a quantized level, exactly otherwise), the MoE
+input is routed and MX-quantized on the block and its packed rows are all-gathered exactly. Conv states are updated
+by the rank owning each sequence's last row and synchronized across ranks once at the end of the forward (decode
+runs replicated).
 
-It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (TP > 1),
-to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). It changes the
-numerics: one INT4 quantization per sum instead of two per all-reduce, and the attention input passes
-through FP8.
+It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (today
+TP8/EP8, where AITER's fused MoE is enabled) on one node with custom all-reduce enabled, to plain extend steps of
+MIN_TOKENS up to the chunked-prefill size whose rows per rank give every part of the MoE gather a multiple of 16
+bytes (``wanted`` and ``applies``). At a quantized level it changes the numerics: one quantization per sum instead
+of two per all-reduce, and the attention input passes through FP8; with ROCM_QUICK_REDUCE_QUANTIZATION unset or
+NONE the gathers are exact and the reduce-scatter is unquantized (fp16 transport and sum).
 """
 
+import math
+import os
 from contextlib import contextmanager
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.communication import quick_rs_ag_hip
-from sglang.kernels.ops.communication.quick_rs_ag_hip import INT4, RAW, QuickRsAg
+from sglang.kernels.ops.communication.quick_rs_ag_hip import (
+    FP,
+    INT4,
+    INT6,
+    INT8,
+    RAW,
+    QuickRsAg,
+)
 from sglang.kernels.ops.quantization import inkling2_fp8_rows
+from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_schedule
+from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 # Short-convolution width - 1: the rows of history a window carries before its block.
@@ -34,21 +48,45 @@ MIN_TOKENS = 8192
 _GATHER_ROW_BYTES = 3 * 2
 
 
+def _moe_rows_multiple(hidden: int, top_k: int) -> int:
+    """The rows per rank a step's MoE gather needs: gather_rows moves each part in 16-byte atoms, so S rows of every
+    part must be a multiple of 16 bytes. Per row the parts (inkling2_hip.sp_moe) take hidden / 2 bytes (the MXFP4
+    input; MXFP8 takes hidden), hidden / 32 (its e8m0 scales) and 4 * top_k (the FP32 weights, the INT32 ids).
+    Inkling-2-Small (hidden 4608, top-8): any S; top-k 2: an even S."""
+    return max(
+        16 // math.gcd(16, row) for row in (hidden // 2, hidden // 32, 4 * top_k)
+    )
+
+
+_QUICK_REDUCE_LEVELS = {"INT4": INT4, "INT6": INT6, "INT8": INT8}
+
+
+def quick_reduce_level() -> int:
+    """The reduce-scatter level SP runs at, from ROCM_QUICK_REDUCE_QUANTIZATION like the quick all-reduce: INT4 /
+    INT6 / INT8 as set, anything else (unset or NONE included) FP (unquantized: fp16 transport and sum), so a
+    server that asked for no quantized quick reduce gets no quantized reduces."""
+    return _QUICK_REDUCE_LEVELS.get(
+        os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE"), FP
+    )
+
+
 class _Comms:
     """The layers' collectives alternate AG RS AG RS on one QuickRsAg, as it requires; the gathers of the final
     hidden and of any captured hidden states (extra all-gathers per step) go through PyNccl, which has no
     alternation rule."""
 
-    def __init__(self, max_tokens: int, hidden: int):
+    def __init__(self, max_tokens: int, hidden: int, top_k: int):
         group = get_parallel().attn_tp_group
         self.world, self.rank = group.world_size, group.rank_in_group
         # PyNccl: exact collectives that CUDA graphs can capture (a torch.distributed collective inside a captured
         # prefill graph trips the NCCL watchdog's event queries: hipErrorCapturedEvent).
         self.pynccl = group.require_pynccl_comm("Inkling2 prefill SP")
+        self.level = quick_reduce_level()
         self.layers = QuickRsAg(
-            group.cpu_group, max_tokens * hidden * _GATHER_ROW_BYTES, INT4
+            group.cpu_group, max_tokens * hidden * _GATHER_ROW_BYTES, self.level
         )
         self.max_tokens = max_tokens
+        self.rows_multiple = _moe_rows_multiple(hidden, top_k)
 
 
 _COMMS: _Comms | None = None
@@ -68,8 +106,9 @@ def _max_tokens(hidden: int, world: int) -> int:
 def wanted(hidden: int, conv_width: int, aiter_experts: bool) -> bool:
     """Whether a model of this shape runs prefill SP on this rank's setup: gfx950, every layer's experts on
     AITER's fused MoE (it takes the pre-quantized packed input), EP over the attention TP ranks of a world quick
-    RS/AG serves with a PyNccl communicator, width-4 short convolutions, and chunked prefill of at least MIN_TOKENS. Every rank decides the
-    same."""
+    RS/AG serves with a PyNccl communicator, width-4 short convolutions, chunked prefill of at least MIN_TOKENS,
+    and custom all-reduce's terms (not disabled, the TP group on one node): QuickRsAg exchanges HIP IPC handles.
+    Every rank decides the same."""
     if not (
         is_hip() and is_gfx95_supported() and aiter_experts and conv_width == HALO + 1
     ):
@@ -86,15 +125,18 @@ def wanted(hidden: int, conv_width: int, aiter_experts: bool) -> bool:
         and parallel.attn_tp_group.get_available_pynccl_comm() is not None
         and inkling2_moe_aiter.takes_quantized_input()
         and _max_tokens(hidden, world) >= MIN_TOKENS
+        and not get_exec().comm.disable_custom_all_reduce
+        # A collective, so last: every rank reaches it or none does.
+        and all(in_the_same_node_as(parallel.attn_tp_group.cpu_group, source_rank=0))
     )
 
 
-def init(hidden: int) -> None:
+def init(hidden: int, top_k: int) -> None:
     """At model init, before the KV pool is sized: allocate the communication buffers."""
     global _COMMS
     if _COMMS is None:
         world = get_parallel().attn_tp_size
-        _COMMS = _Comms(_max_tokens(hidden, world), hidden)
+        _COMMS = _Comms(_max_tokens(hidden, world), hidden, top_k)
 
 
 def active() -> "SpStep | None":
@@ -152,9 +194,14 @@ class SpStep(msgspec.Struct):
     def gather_attention_input(self, block: torch.Tensor) -> torch.Tensor:
         """gather() of the attention input through FP8 e4m3 rows with per-128-channel scales where the packed format
         takes it (bf16, hidden a multiple of 512): quantized here, the packed bytes all-gathered exactly, the step's
-        rows dequantized to bf16 (n, T, H) / (T, H)."""
+        rows dequantized to bf16 (n, T, H) / (T, H). Exact bf16 when the quick reduce level is FP (see
+        ``quick_reduce_level``)."""
         hidden = block.shape[-1]
-        if block.dtype != torch.bfloat16 or not inkling2_fp8_rows.fits(hidden):
+        if (
+            self.comms.level == FP
+            or block.dtype != torch.bfloat16
+            or not inkling2_fp8_rows.fits(hidden)
+        ):
             return self.gather(block)
         packed = self.comms.layers.all_gather(
             inkling2_fp8_rows.quantize_rows(block.contiguous()), level=RAW
@@ -168,7 +215,7 @@ class SpStep(msgspec.Struct):
         return tuple(f[: self.tokens] for f in full)
 
     def reduce_scatter(self, partial_sums: torch.Tensor) -> torch.Tensor:
-        """(T, H) per-rank partial sums -> this rank's window of the sum (INT4: one quantization per sum)."""
+        """(T, H) per-rank partial sums -> this rank's window of the sum (quantized levels: one quantization per sum)."""
         if partial_sums.dtype != torch.bfloat16:
             partial_sums = partial_sums.to(torch.bfloat16)
         if partial_sums.shape[0] != self.padded:
@@ -306,11 +353,13 @@ def _build_step(comms, tokens, meta, track_dst, track_mask):
 
 
 def applies(forward_batch, tokens: int) -> bool:
-    # Plain extend only: no mixed decode rows, no speculative verify / draft or dLLM steps.
+    # Plain extend only: no mixed decode rows, no speculative verify / draft or dLLM steps. Rows per rank (the
+    # step's shard) a multiple of rows_multiple, or the MoE gather refuses the step; every rank decides the same.
     return (
         _COMMS is not None
         and forward_batch.forward_mode == ForwardMode.EXTEND
         and MIN_TOKENS <= tokens <= _COMMS.max_tokens
+        and -(-tokens // _COMMS.world) % _COMMS.rows_multiple == 0
     )
 
 

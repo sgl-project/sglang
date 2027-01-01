@@ -542,7 +542,7 @@ class Inkling2CausalLLM(nn.Module):
             aiter_experts=all(layer.mlp.experts.aiter_layout for layer in self.layers),
         )
         if self.sp_prefill:
-            inkling2_sp_hip.init(config.hidden_size)
+            inkling2_sp_hip.init(config.hidden_size, config.num_experts_per_tok)
         self.norm = RMSNorm(
             config.hidden_size,
             config.rms_norm_eps,

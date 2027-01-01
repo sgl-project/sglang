@@ -36,12 +36,12 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         if (
             self._compressed_layout is NPUDSV4KVLayout.V41_BF16
             and kvc.spec_algorithm.is_dspark()
+            and kvc.draft_runners
             and not get_exec().features.enable_encoder_swa_bounded_replay
         ):
             # A3 draft stages own only a BF16 SWA pool, not compressed KV/indexers.
-            aux = kvc.spec_aux_config
-            self._draft_swa_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
+            self._draft_swa_layers = sum(
+                int(r.layer_info.num_effective_layers) for r in kvc.draft_runners
             )
             assert self._draft_swa_layers > 0, "DSpark draft layer count is required"
             self._draft_kv_priced_exactly = True
@@ -99,9 +99,11 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 flat_row_bytes=swa_kv_bytes,
             )
             draft_bytes = 0
-            if kvc.spec_algorithm.is_dspark() and uses_draft_swa_ring():
-                aux = kvc.spec_aux_config
-                layers = int(aux.dspark_num_stages or aux.dflash_draft_num_layers or 0)
+            if (
+                kvc.spec_algorithm.is_dspark()
+                and self._dspark_draft_layers > 0
+                and uses_draft_swa_ring()
+            ):
                 ring = get_draft_swa_ring_size(
                     self.sliding_window_size, draft_tokens, self.page_size
                 )
@@ -109,7 +111,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 page_bytes = v4_layout.page_bytes(
                     self.page_size, self.qk_nope_head_dim, self.qk_rope_head_dim
                 )
-                draft_bytes = pages * layers * page_bytes
+                draft_bytes = pages * self._dspark_draft_layers * page_bytes
             self.request_window_bytes = max(
                 self.request_window_bytes, spec.nbytes + draft_bytes
             )
