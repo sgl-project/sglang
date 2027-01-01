@@ -1012,9 +1012,8 @@ class JoyTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         txt_suffix_len = txt.shape[1] if sequence_shard_enabled else 0
 
-        # Defer complex RoPE table creation unless the fallback path runs.
-        vis_complex_freqs = None
-        txt_complex_freqs = None
+        vis_complex_freqs = _joy_complex_freqs(vis_freqs_cis)
+        txt_complex_freqs = _joy_complex_freqs(txt_freqs_cis)
 
         num_blocks = len(self.double_blocks)
         can_defer_cross_block = (
