@@ -219,11 +219,11 @@ class TestPtpcFp8Loading(CustomTestCase):
     def load(self, tp_size, rank, tensors, *, kv_heads=KV_HEADS, config=None):
         tiny = _TinyModel(self, tp_size, rank, kv_heads=kv_heads)
         model = tiny.build(quark(config or release_quant_config(NUM_LAYERS)))
-        # The GPU-only post-load preparations of the BF16 router / pooler stay off on CPU. Ulysses stays enabled
-        # (TP > 1): preparing it would all-gather the FP8 attention weights through the metadata-only TP group.
+        # The GPU-only post-load packing of the full-size BF16 router / pooler stays off for these CPU tensors. Ulysses
+        # stays enabled (TP > 1): preparing it would all-gather the FP8 attention weights through the metadata-only
+        # TP group.
         with (
-            patch.object(muse.router_pooler, "JOINT_ROUTER_POOLER", False),
-            patch.object(muse, "_DENSE_TILED", False),
+            patch.object(muse.router_pooler, "prepare_joint_router_pooler"),
             patch.object(muse, "_PREFILL_DENSE_FP8", False),
         ):
             self.assertEqual(muse.ulysses_enabled(), tp_size > 1)
