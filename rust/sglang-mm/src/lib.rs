@@ -9,6 +9,7 @@
 pub mod common;
 pub mod driver;
 pub mod dsv41;
+pub mod glm5_next;
 pub mod inkling;
 pub mod pipeline;
 pub mod qwen_vl;
@@ -24,5 +25,6 @@ fn _multimodal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     inkling::register(m)?;
     dsv41::register(m)?;
     qwen_vl::register(m)?;
+    glm5_next::register(m)?;
     Ok(())
 }
