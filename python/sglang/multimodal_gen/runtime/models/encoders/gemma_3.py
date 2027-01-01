@@ -17,7 +17,10 @@ from sglang.kernels.ops.diffusion.norm.gemma3_rmsnorm_rope_jit import (
     gemma3_qk_rmsnorm_rope_256_bitexact,
     gemma3_rmsnorm_bitexact,
 )
-from sglang.multimodal_gen.configs.models.encoders.base import BaseEncoderOutput
+from sglang.multimodal_gen.configs.models.encoders.base import (
+    BaseEncoderOutput,
+    _compute_shared_left_pad_len,
+)
 from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_conditioning
 from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
@@ -79,20 +82,6 @@ def _load_with_shard_id(
 
 def _has_hooks(module: nn.Module) -> bool:
     return bool(module._forward_hooks or module._forward_pre_hooks)
-
-
-def _compute_shared_left_pad_len(attention_mask: torch.Tensor | None) -> int:
-    """Return leading all-zero left-padding column count shared across batch."""
-    if (
-        attention_mask is None
-        or attention_mask.dim() != 2
-        or attention_mask.shape[1] <= 1
-    ):
-        return 0
-    valid_any = attention_mask.bool().any(dim=0)
-    if not bool(valid_any.any().item()):
-        return 0
-    return int(valid_any.to(torch.int64).argmax().item())
 
 
 class Gemma3RMSNorm(nn.Module):
@@ -730,7 +719,7 @@ class Gemma3TextModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         output_hidden_states: bool | None = None,
-        allow_lossless: bool = False,
+        allow_fast_encoding: bool = False,
         **kwargs,
     ) -> BaseEncoderOutput:
         output_hidden_states = (
@@ -768,7 +757,7 @@ class Gemma3TextModel(nn.Module):
                 seq_len,
                 attention_mask,
                 hidden_states.device,
-                allow_causal_fastpath=allow_lossless,
+                allow_causal_fastpath=allow_fast_encoding,
             )
             pos_rows = position_ids.shape[0]
             pos_flat = position_ids.flatten().to(dtype=torch.long)
@@ -811,7 +800,7 @@ class Gemma3TextModel(nn.Module):
                     and attn.sliding_window is not None
                     and seq_len > attn.sliding_window
                 )
-                if allow_lossless and all_valid and not needs_sliding:
+                if allow_fast_encoding and all_valid and not needs_sliding:
                     layer_mask = None
                     layer_causal = True
                 elif not needs_sliding:
@@ -1011,7 +1000,7 @@ class Gemma3ForConditionalGeneration(
         input_ids: torch.LongTensor,
         pixel_values: torch.FloatTensor | None = None,
         compact_left_padding: bool = False,
-        allow_lossless: bool = False,
+        allow_fast_encoding: bool = False,
         **kwargs,
     ):
         pad_len = 0
@@ -1023,16 +1012,13 @@ class Gemma3ForConditionalGeneration(
             and kwargs.get("attention_mask") is not None
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
-            and not self._forward_hooks
-            and not self._forward_pre_hooks
-            and not self.language_model._forward_hooks
-            and not self.language_model._forward_pre_hooks
+            and not _has_hooks(self)
+            and not _has_hooks(self.language_model)
         ):
             pad_len = _compute_shared_left_pad_len(kwargs["attention_mask"])
             if pad_len > 0:
                 seq_len = input_ids.shape[1]
                 input_ids = input_ids[:, pad_len:]
-                kwargs = dict(kwargs)
                 kwargs["attention_mask"] = kwargs["attention_mask"][:, pad_len:]
                 kwargs["position_ids"] = (
                     torch.arange(
@@ -1083,7 +1069,7 @@ class Gemma3ForConditionalGeneration(
         output = self.language_model.forward(
             llm_input_ids,
             inputs_embeds=inputs_embeds,
-            allow_lossless=allow_lossless,
+            allow_fast_encoding=allow_fast_encoding,
             **kwargs,
         )
         if pad_len > 0:

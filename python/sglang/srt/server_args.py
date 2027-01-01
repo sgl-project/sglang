@@ -458,10 +458,10 @@ class ServerArgs:
             default=_declared_default("kv_canary_real_data"),
             choices=[m.name.lower() for m in _real_kv_hash_modes()],
             help=(
-                "Check the real KV-cache in the canary. "
-                "'none' (default) disables the feature. "
-                "'partial' checks the first 16 bytes of each real-KV slot. "
-                "'all' checks the full real-KV slot."
+                "Fingerprint selected KV bytes in the canary. "
+                "'none' (default) disables fingerprinting. "
+                "'partial' fingerprints the first 16 bytes of the first segment of each selected source. "
+                "'all' fingerprints every byte of the selected segments."
             ),
         )
 
@@ -543,7 +543,8 @@ class ServerArgs:
         return TokenizerManager
 
     def url(self, port: int | None = None):
-        scheme = "https" if self.ssl_certfile else "http"
+        # With --ssl-port the TLS listener is beside a plaintext --port.
+        scheme = "https" if self.ssl_certfile and self.ssl_port is None else "http"
         # When binding to all interfaces, use loopback for internal requests.
         host = self.host
         if not host or host == "0.0.0.0":

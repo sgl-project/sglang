@@ -144,9 +144,9 @@ def stack_tensors(name: str, tensors: list[torch.Tensor]) -> torch.Tensor:
     return torch.stack(tensors, dim=0)
 
 
-def _allow_lossless_text_encoding(batch: Req) -> bool:
+def _allow_fast_text_encoding(batch: Req) -> bool:
     params = getattr(batch, "sampling_params", None)
-    return quality_allows(getattr(params, "quality", "lossless"), "lossless")
+    return quality_allows(getattr(params, "quality", "exact"), "high")
 
 
 class TextEncodingStage(ConditionEncodingStage):
@@ -231,7 +231,7 @@ class TextEncodingStage(ConditionEncodingStage):
                 server_args,
                 encoder_index=all_indices,
                 return_attention_mask=True,
-                allow_lossless=_allow_lossless_text_encoding(batch),
+                allow_fast_encoding=_allow_fast_text_encoding(batch),
             )
 
     def _append_positive_text_outputs(
@@ -380,9 +380,9 @@ class TextEncodingStage(ConditionEncodingStage):
         all_indices: list[int] = list(range(len(self.text_encoders)))
 
         max_seq_length = batch.max_sequence_length
-        allow_lossless = _allow_lossless_text_encoding(batch)
+        allow_fast_encoding = _allow_fast_text_encoding(batch)
 
-        if allow_lossless and self._can_batch_cfg_prompts(batch, server_args):
+        if allow_fast_encoding and self._can_batch_cfg_prompts(batch, server_args):
             pos_texts = (
                 [prompt_text] if isinstance(prompt_text, str) else list(prompt_text)
             )
@@ -400,7 +400,7 @@ class TextEncodingStage(ConditionEncodingStage):
                 encoder_index=all_indices,
                 return_attention_mask=True,
                 max_length=None,
-                allow_lossless=allow_lossless,
+                allow_fast_encoding=allow_fast_encoding,
             )
             prompt_embeds_list = [e[:n_pos] for e in all_embeds_list]
             neg_embeds_list = [e[n_pos:] for e in all_embeds_list]
@@ -441,7 +441,7 @@ class TextEncodingStage(ConditionEncodingStage):
                 encoder_index=all_indices,
                 return_attention_mask=True,
                 max_length=max_seq_length,
-                allow_lossless=allow_lossless,
+                allow_fast_encoding=allow_fast_encoding,
             )
 
             if batch.do_classifier_free_guidance:
@@ -584,7 +584,7 @@ class TextEncodingStage(ConditionEncodingStage):
         max_length: int | None = None,
         truncation: bool | None = None,
         padding: bool | str | None = None,
-        allow_lossless: bool = False,
+        allow_fast_encoding: bool = False,
     ):
         """
         Encode plain text using selected text encoder(s) and return embeddings.
@@ -732,7 +732,7 @@ class TextEncodingStage(ConditionEncodingStage):
                 encoder_params = inspect.signature(text_encoder.forward).parameters
                 if "use_cache" in encoder_params:
                     encoder_forward_kwargs["use_cache"] = False
-                if allow_lossless:
+                if allow_fast_encoding:
                     if (
                         getattr(
                             postprocess_func, "_supports_compact_left_padding", False
@@ -740,8 +740,8 @@ class TextEncodingStage(ConditionEncodingStage):
                         and "compact_left_padding" in encoder_params
                     ):
                         encoder_forward_kwargs["compact_left_padding"] = True
-                    if "allow_lossless" in encoder_params:
-                        encoder_forward_kwargs["allow_lossless"] = True
+                    if "allow_fast_encoding" in encoder_params:
+                        encoder_forward_kwargs["allow_fast_encoding"] = True
                 self._begin_text_encoder_use(i)
                 postprocess_sig = inspect.signature(postprocess_func)
 

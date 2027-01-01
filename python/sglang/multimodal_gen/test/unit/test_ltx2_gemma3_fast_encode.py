@@ -15,7 +15,10 @@ from sglang.kernels.ops.diffusion.norm.gemma3_rmsnorm_rope_jit import (
     gemma3_qk_rmsnorm_rope_256_bitexact,
     gemma3_rmsnorm_bitexact,
 )
-from sglang.multimodal_gen.configs.models.encoders.base import BaseEncoderOutput
+from sglang.multimodal_gen.configs.models.encoders.base import (
+    BaseEncoderOutput,
+    _compute_shared_left_pad_len,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
     _gemma_postprocess_func,
     pack_text_embeds,
@@ -23,7 +26,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 )
 from sglang.multimodal_gen.runtime.models.encoders.gemma_3 import (
     Gemma3RMSNorm,
-    _compute_shared_left_pad_len,
 )
 
 _CUDA_NVIDIA = torch.cuda.is_available() and torch.version.hip is None

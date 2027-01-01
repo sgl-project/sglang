@@ -42,6 +42,10 @@ def _module_to_pinned_cpu(module: torch.nn.Module) -> None:
             )
             pin.copy_(t.data, non_blocking=True)
             t.data = pin
+    for submodule in module.modules():
+        offload = getattr(submodule, "offload_derived_weights_to_pinned_cpu", None)
+        if callable(offload):
+            offload()
 
 
 def _get_module_device(module: torch.nn.Module) -> str:

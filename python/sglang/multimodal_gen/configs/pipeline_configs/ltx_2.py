@@ -9,6 +9,9 @@ from sglang.multimodal_gen.configs.models.encoders import (
     BaseEncoderOutput,
     EncoderConfig,
 )
+from sglang.multimodal_gen.configs.models.encoders.base import (
+    _compute_shared_left_pad_len,
+)
 from sglang.multimodal_gen.configs.models.encoders.gemma_3 import Gemma3Config
 from sglang.multimodal_gen.configs.models.vaes.ltx_audio import LTXAudioVAEConfig
 from sglang.multimodal_gen.configs.models.vaes.ltx_video import (
@@ -148,20 +151,6 @@ def sync_ltx23_runtime_vae_markers(
             setattr(arch_config, key, value)
 
 
-def _compute_shared_left_pad_len(attention_mask: torch.Tensor | None) -> int:
-    """Return leading all-zero left-padding column count shared across batch."""
-    if (
-        attention_mask is None
-        or attention_mask.dim() != 2
-        or attention_mask.shape[1] <= 1
-    ):
-        return 0
-    valid_any = attention_mask.bool().any(dim=0)
-    if not bool(valid_any.any().item()):
-        return 0
-    return int(valid_any.to(torch.int64).argmax().item())
-
-
 def _gemma_postprocess_func(
     outputs: BaseEncoderOutput,
     text_inputs: dict,
@@ -176,56 +165,26 @@ def _gemma_postprocess_func(
             pipeline_config is not None
             and pipeline_config.dit_config.arch_config.caption_proj_before_connector
         )
-        pad_len = int(getattr(outputs, "left_pad_len", 0) or 0)
-        if pad_len > 0:
-            # Encoder already compacted out the leading `pad_len` zero-mask tokens.
-            hidden_states = torch.stack(hidden_states_tuple, dim=-1)
-            compact_mask = attention_mask[:, pad_len:]
-            if use_v2:
-                packed = pack_text_embeds_v2(hidden_states, compact_mask)
-            else:
-                packed = pack_text_embeds(
-                    hidden_states, compact_mask.sum(dim=-1), padding_side="left"
-                )
-            full = packed.new_zeros((packed.shape[0], full_seq_len, packed.shape[2]))
-            full[:, pad_len:, :] = packed
-            return full
-
-        # Bit-exact compact packing: slice shared leading left-padding columns
-        # before stacking all 49 hidden states so normalization skips zero-masked prefix.
-        slice_pad = 0
-        if (
-            len(hidden_states_tuple) > 0
-            and hidden_states_tuple[0].dim() == 3
-            and hidden_states_tuple[0].shape[1] == full_seq_len
-        ):
-            if use_v2:
-                slice_pad = _compute_shared_left_pad_len(attention_mask)
-            else:
-                seq_lens = attention_mask.sum(dim=-1)
-                max_valid = int(seq_lens.max().item()) if seq_lens.numel() > 0 else 0
-                if 0 < max_valid < full_seq_len:
-                    slice_pad = full_seq_len - max_valid
-
-        if slice_pad > 0:
-            compact_states = torch.stack(
-                [h[:, slice_pad:, :] for h in hidden_states_tuple], dim=-1
-            )
-            compact_mask = attention_mask[:, slice_pad:]
-            if use_v2:
-                packed = pack_text_embeds_v2(compact_states, compact_mask)
-            else:
-                packed = pack_text_embeds(compact_states, seq_lens, padding_side="left")
-            full = packed.new_zeros((packed.shape[0], full_seq_len, packed.shape[2]))
-            full[:, slice_pad:, :] = packed
-            return full
+        pad_len = getattr(outputs, "left_pad_len", 0)
+        if not pad_len and hidden_states_tuple[0].shape[1] == full_seq_len:
+            # Slice before stacking all layers. The encoder may have done this already.
+            pad_len = _compute_shared_left_pad_len(attention_mask)
+            if pad_len:
+                hidden_states_tuple = [h[:, pad_len:] for h in hidden_states_tuple]
 
         hidden_states = torch.stack(hidden_states_tuple, dim=-1)
+        mask = attention_mask[:, pad_len:]
         if use_v2:
-            return pack_text_embeds_v2(hidden_states, attention_mask)
-
-        sequence_lengths = attention_mask.sum(dim=-1)
-        return pack_text_embeds(hidden_states, sequence_lengths, padding_side="left")
+            packed = pack_text_embeds_v2(hidden_states, mask)
+        else:
+            packed = pack_text_embeds(
+                hidden_states, mask.sum(dim=-1), padding_side="left"
+            )
+        if not pad_len:
+            return packed
+        full = packed.new_zeros((packed.shape[0], full_seq_len, packed.shape[2]))
+        full[:, pad_len:, :] = packed
+        return full
     else:
         raise AttributeError(
             "Unsupported text encoder output: expected `hidden_states`."

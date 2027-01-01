@@ -17,9 +17,6 @@ Usage::
 
 from __future__ import annotations
 
-import atexit
-import logging
-import os
 from typing import Optional
 
 import pytest
@@ -33,8 +30,8 @@ from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
     DcpFusedTopK,
     _localize_compact_kernel,
 )
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 from sglang.test.kernels.utils import multigpu_pytest_main
 
 register_cuda_ci(est_time=47, stage="extra-b", runner_config="8-gpu-b300")
@@ -48,20 +45,8 @@ SEEDS = (1234, 1235, 1236)  # inputs the graph alternates between
 
 @cache_once
 def _init_once() -> Optional[DcpFusedTopK]:
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    torch.cuda.set_stream(torch.cuda.Stream())
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = ps.init_world_group(
-        ranks=list(range(world_size)), local_rank=local_rank, backend="nccl"
-    )
-    get_parallel().override_permanently(world_group=ps._WORLD)
-    atexit.register(dist.destroy_process_group)
-    logging.disable(logging.INFO)
-    return DcpFusedTopK.create(
-        ps._WORLD, MAX_ROWS, TOPK, PAGE_SIZE, ps._WORLD.rank_in_group
-    )
+    coord = init_world_group_once()
+    return DcpFusedTopK.create(coord, MAX_ROWS, TOPK, PAGE_SIZE, coord.rank_in_group)
 
 
 def _rows(kind: str, seed: int) -> list[torch.Tensor]:

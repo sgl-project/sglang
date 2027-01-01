@@ -22,7 +22,10 @@ from sglang.srt.platforms.device_mixin import (
 )
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.platforms.mps import MpsSRTPlatform
+from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.platforms.sail import SailSRTPlatform
+from sglang.srt.platforms.xpu import XpuSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -140,6 +143,21 @@ class TestDeviceMixin(CustomTestCase):
 # ---------------------------------------------------------------------------
 # SRTPlatform
 # ---------------------------------------------------------------------------
+
+
+class TestDFlashCapability(CustomTestCase):
+    def test_dflash_capability_defaults_to_existing_platform_support(self):
+        self.assertFalse(SRTPlatform().supports_dflash())
+        for platform in (
+            CudaSRTPlatform(),
+            NPUSRTPlatform(),
+            RocmSRTPlatform(),
+            SailSRTPlatform(),
+            XpuSRTPlatform(),
+        ):
+            with self.subTest(platform=type(platform).__name__):
+                self.assertTrue(platform.supports_dflash())
+                self.assertTrue(platform.supports_speculative_algorithm("dflash"))
 
 
 class TestFlashInferAvailability(CustomTestCase):

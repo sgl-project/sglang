@@ -756,16 +756,13 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
         recv_from_tokenizer=None,
         recv_skipper=None,
         input_blocker=None,
-        mm_receiver=None,
-        model_config=SimpleNamespace(is_multimodal=False),
         max_recv_per_poll=-1,
-        request_retirer=None,
         get_last_batch=lambda: None,
         rust_server_mode=False,
     )
     sent_by_src = []
 
-    def broadcast_pyobj(data, rank, dist_group, src):
+    def broadcast_pyobj(data, rank, dist_group, src, codec=None):
         if rank == src:
             sent_by_src.append(data)
         return sent_by_src[-1]
@@ -785,7 +782,7 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
             ),
             patch(
                 _RECEIVER + "attn_cp_tp_broadcast_pyobj",
-                side_effect=lambda reqs: reqs,
+                side_effect=lambda reqs, codec=None: reqs,
             ),
             patch(_RECEIVER + "broadcast_pyobj", side_effect=broadcast_pyobj),
         ):

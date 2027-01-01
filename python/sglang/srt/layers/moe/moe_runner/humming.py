@@ -26,6 +26,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_post_permute,
     register_pre_permute,
 )
+from sglang.srt.layers.moe.moe_runner.deep_gemm import _silu_and_mul_clamp
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -176,6 +177,12 @@ class HummingRunnerCore(MoeRunnerCore):
         self.global_num_experts = config.num_experts
         self.activation = config.activation
         self.swiglu_limit = config.swiglu_limit
+        # The fused FP8 paths only support clamping before SiLU.
+        self.post_silu_limit = (
+            config.gemm1_clamp_limit
+            if config.activation == "silu" and config.gemm1_alpha is None
+            else None
+        )
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
         HummingRunnerCore.runner_cores[id(self)] = self
@@ -204,6 +211,39 @@ class HummingRunnerCore(MoeRunnerCore):
             gemm_type=humming_gemm_type,
             sublayer_name="w2",
         )
+        # On SM90, short-K W4A8 indexed w2 (e.g. K=640, 5 K-stages) pays heavy
+        # warp-specialization producer/consumer startup overhead; non-warp-spec
+        # 3-stage 3-CTA/SM without stream-K is faster across low/mid batch sizes
+        # while keeping block_m=8 (shared alignment with w13) and FP32 accum.
+        from sglang.srt.runtime_context import get_platform
+
+        w2_meta = self.layer.humming_metas["w2"]
+        if (
+            get_platform().is_sm90
+            and humming_gemm_type == HummingGemmType.INDEXED
+            and not envs.SGLANG_HUMMING_USE_F16_ACCUM.get()
+            and w2_meta.a_dtype == dtypes.float8e4m3
+            and w2_meta.b_dtype == dtypes.float4e2m1
+            and w2_meta.shape_k <= 1024
+            and w2_meta.shape_k % 128 == 0
+            and w2_meta.shape_n % 256 == 0
+        ):
+            fast_w2_cfg = {
+                "mma_type": "wgmma",
+                "block_shape": [8, 256, 128],
+                "warp_shape": [8, 32, 128],
+                "num_stages": 3,
+                "num_ctas_per_sm": 3,
+                "use_stream_k": False,
+                "use_warp_spec": False,
+                "use_tma": False,
+            }
+            tail_cfgs = [
+                [max(lo, 1024), hi, cfg]
+                for lo, hi, cfg in w2_tuning_config
+                if hi > 1024
+            ]
+            w2_tuning_config = [[0, 1024, fast_w2_cfg]] + tail_cfgs
         self.humming_gemm_configs[humming_gemm_type.value] = {
             "compute_config": compute_config,
             "w13_tuning_config": w13_tuning_config,
@@ -362,6 +402,9 @@ class HummingRunnerCore(MoeRunnerCore):
         return buffers
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        if self.post_silu_limit is not None:
+            _silu_and_mul_clamp(inputs, outputs, self.post_silu_limit)
+            return
         if self.activation == "silu" and self.swiglu_limit is not None:
             from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
                 act_and_mul_triton,
@@ -446,7 +489,8 @@ class HummingRunnerCore(MoeRunnerCore):
         groups = intermediate // 128
         num_threads = intermediate // 8
         use_fused_masked_act_quant = (
-            w2_meta.a_dtype == dtypes.float8e4m3
+            self.post_silu_limit is None
+            and w2_meta.a_dtype == dtypes.float8e4m3
             and w2_meta.input_quant_mode == InputQuantizationMode.DynamicGroup
             and w2_meta.as_dtype == dtypes.float32
             and w2_meta.input_scale_group_size == 128
@@ -489,6 +533,63 @@ class HummingRunnerCore(MoeRunnerCore):
         return self._prepare_input(
             inputs=buffers["activation_output"],
             quanted_input=buffers.get("quanted_down_input"),
+            sublayer_name="w2",
+        )
+
+    def _activate_and_prepare_w2_input(
+        self,
+        buffers: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        w2_meta = self.layer.humming_metas["w2"]
+        gate_up_out = buffers["gate_up_output"]
+        quanted_down = buffers.get("quanted_down_input")
+        if (
+            quanted_down is not None
+            and self.post_silu_limit is None
+            and w2_meta.a_dtype == dtypes.float8e4m3
+            and w2_meta.input_quant_mode == InputQuantizationMode.DynamicGroup
+            and w2_meta.as_dtype == dtypes.float32
+            and w2_meta.input_scale_group_size == 128
+            and self._get_hadamard_block_size("w2") <= 1
+            and self.activation == "silu"
+            and gate_up_out.dtype == torch.bfloat16
+            and (gate_up_out.shape[-1] // 2) % 128 == 0
+        ):
+            from sglang.kernels.ops.quantization.per_token_group_quant import (
+                per_token_group_quant,
+            )
+
+            # gate_up_output and quanted_down_input share workspace slot 0;
+            # allocate a non-aliasing FP8 buffer for the fused read+write.
+            down_q = torch.empty_like(quanted_down)
+            down_scale = torch.empty(
+                (gate_up_out.shape[0], (gate_up_out.shape[-1] // 2) // 128),
+                dtype=torch.float32,
+                device=gate_up_out.device,
+            )
+            inputs, input_scale = per_token_group_quant(
+                gate_up_out,
+                down_q,
+                down_scale,
+                group_size=128,
+                scale_ue8m0=False,
+                fuse_silu_and_mul=True,
+                silu_and_mul_mode="legacy"
+                if self.swiglu_limit is not None
+                else "dense",
+                swiglu_limit=(
+                    float(self.swiglu_limit) if self.swiglu_limit is not None else 0.0
+                ),
+            )
+            return inputs, input_scale, None
+
+        self.apply_activation(
+            inputs=gate_up_out,
+            outputs=buffers["activation_output"],
+        )
+        return self._prepare_input(
+            inputs=buffers["activation_output"],
+            quanted_input=quanted_down,
             sublayer_name="w2",
         )
 
@@ -606,15 +707,8 @@ class HummingRunnerCore(MoeRunnerCore):
             **moe_kwargs1,
         )
 
-        self.apply_activation(
-            inputs=buffers["gate_up_output"],
-            outputs=buffers["activation_output"],
-        )
-
-        inputs, input_scale, input_scale_2 = self._prepare_input(
-            inputs=buffers["activation_output"],
-            quanted_input=buffers.get("quanted_down_input"),
-            sublayer_name="w2",
+        inputs, input_scale, input_scale_2 = self._activate_and_prepare_w2_input(
+            buffers
         )
 
         HummingMethod.forward_layer(
@@ -701,15 +795,8 @@ class HummingRunnerCore(MoeRunnerCore):
             sublayer_name="w13",
         )
 
-        self.apply_activation(
-            inputs=buffers["gate_up_output"],
-            outputs=buffers["activation_output"],
-        )
-
-        inputs, input_scale, input_scale_2 = self._prepare_input(
-            inputs=buffers["activation_output"],
-            quanted_input=buffers.get("quanted_down_input"),
-            sublayer_name="w2",
+        inputs, input_scale, input_scale_2 = self._activate_and_prepare_w2_input(
+            buffers
         )
 
         HummingMethod.forward_layer(

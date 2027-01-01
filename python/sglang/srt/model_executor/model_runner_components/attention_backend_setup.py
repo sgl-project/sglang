@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.attention_registry import (
     attn_backend_wrapper,
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import init_cublas
 
@@ -104,6 +105,7 @@ def configure_aux_hidden_state_capture(
         configure_megakernel_aux(model, dflash_target_layer_ids)
 
 
+@mark_stage(Stage.BACKENDS)
 def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
     """Init attention kernel backend."""
     from sglang.srt.configs.model_config import AttentionArch
