@@ -490,11 +490,7 @@ def _flux2_swiglu_impl(x: torch.Tensor, out: Optional[torch.Tensor]) -> torch.Te
     if (
         can_fuse
         and not verified
-        and getattr(
-            torch.get_device_module(x.device),
-            "is_current_stream_capturing",
-            lambda: False,
-        )()
+        and torch.get_device_module(x.device).is_current_stream_capturing()
     ):
         return F.silu(x[..., :half]) * x[..., half:]
     if can_fuse:
