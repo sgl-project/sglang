@@ -361,7 +361,7 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
             "sglang.multimodal_gen.runtime.layers.attention.backends."
             "subblock_sparse_attn.SubBlockSparseAttentionBackend",
         )
-        load_sm100.assert_called_once_with()
+        load_sm100.assert_called_once_with(require_sm103=True)
 
     def test_rejects_unsupported_compute_capability(self):
         device = torch.device("cuda:0")
@@ -381,6 +381,7 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             attention_backend_config={"compute_mode": compute_mode},
             performance_mode="speed",
             ring_degree=1,
+            kv_gather_degree=1,
             resolve_component_attention_backend=lambda *_names: (
                 AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
                 "transformer",
@@ -480,6 +481,7 @@ class TestSubBlockSparseAttentionModalities(CustomTestCase):
             attention_backend="fa",
             performance_mode="speed",
             ring_degree=2,
+            kv_gather_degree=1,
             resolve_component_attention_backend=lambda *_names: (
                 AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
                 "transformer",
