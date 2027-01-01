@@ -105,6 +105,7 @@ def _make_backend_and_batch(
         out_cache_loc=torch.arange(total_q + num_padded_rows, dtype=torch.int32),
         extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
         extend_seq_lens_cpu=list(extend_lens),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
         seq_lens_cpu=seq_lens,
         req_pool_indices=torch.tensor(req_indices, dtype=torch.int32),
     )
