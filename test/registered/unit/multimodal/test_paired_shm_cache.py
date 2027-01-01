@@ -113,7 +113,6 @@ def _gloo_worker(rank: int, port: int, dirs, batches_b, exp_b, rq, ev, oq):
         par = SimpleNamespace(
             attn_dp_enabled=False, tp_size=2, tp_group=SimpleNamespace(cpu_group=grp)
         )
-        srv = SimpleNamespace(skip_tokenizer_init=False)
 
         def count_bar(*a, **kw):
             calls[0] += 1
@@ -121,7 +120,6 @@ def _gloo_worker(rank: int, port: int, dirs, batches_b, exp_b, rq, ev, oq):
 
         with (
             patch.object(mm_utils, "_get_is_default_transport", return_value=False),
-            patch.object(mm_utils, "get_serving", return_value=srv),
             patch.object(mm_utils, "get_mm_shm_receiver_cache", return_value=rc),
             patch.object(mm_processor_mod, "get_parallel", return_value=par),
             patch.object(mm_processor_mod, "barrier", side_effect=count_bar),
@@ -174,10 +172,8 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
 
     @contextmanager
     def _mm_shm_env(self, rc=None):
-        srv = SimpleNamespace(skip_tokenizer_init=False)
         with (
             patch.object(mm_utils, "_get_is_default_transport", return_value=False),
-            patch.object(mm_utils, "get_serving", return_value=srv),
             self._statvfs(),
         ):
             if rc is not None:

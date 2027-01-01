@@ -375,7 +375,7 @@ class Serving(msgspec.Struct):
     ] = 0.002
     enable_tokenizer_batch_encode: A[
         bool,
-        "Enable batch tokenization for improved performance when processing multiple text inputs. Do not use with image inputs, pre-tokenized input_ids, or input_embeds.",
+        "Enable batch tokenization for text inputs. Batches containing multimodal inputs are processed per request. Do not use with pre-tokenized input_ids or input_embeds.",
     ] = False
     disable_tokenizer_batch_decode: A[
         bool, "Disable batch decoding when decoding multiple completions."

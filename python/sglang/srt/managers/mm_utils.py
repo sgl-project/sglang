@@ -59,11 +59,7 @@ from sglang.srt.multimodal.transport.paired_shm_cache import (
     get_mm_shm_receiver_cache,
     make_feature_cache_key,
 )
-from sglang.srt.runtime_context import (
-    get_disagg,
-    get_server_args,
-    get_serving,
-)
+from sglang.srt.runtime_context import get_disagg, get_server_args
 from sglang.srt.utils import (
     assert_int64_array,
     flatten_nested_list,
@@ -75,8 +71,6 @@ logger = logging.getLogger(__name__)
 
 _GPU_FEATURE_BUFFER: Optional[torch.Tensor] = None
 _BUFFER_OFFSET = 0
-
-_is_default_tensor_transport = None
 
 
 def init_feature_buffer(device):
@@ -1724,10 +1718,7 @@ class ShmPointerMMData:
 
 
 def _get_is_default_transport():
-    global _is_default_tensor_transport
-    if _is_default_tensor_transport is None:
-        _is_default_tensor_transport = determine_tensor_transport_mode() == "default"
-    return _is_default_tensor_transport
+    return determine_tensor_transport_mode() == "default"
 
 
 _ANY_SHM_HANDLE_TYPES = (ShmPointerMMData, CachedShmFeatureRef)
@@ -1795,6 +1786,8 @@ def try_wrap_shm(
     use_pwrite: bool = False,
 ) -> Optional[ShmPointerMMData]:
     """The tensor's segment, or None when shared memory cannot be allocated."""
+    if tensor.numel() == 0:
+        return None
     try:
         pointer = ShmPointerMMData(
             tensor, precomputed_hash=precomputed_hash, use_pwrite=use_pwrite
@@ -1904,7 +1897,7 @@ def _wrap_model_specific_data(item, wrap_one: _WrapOne) -> None:
 
 
 def _uses_shm_transport() -> bool:
-    return not (_get_is_default_transport() or get_serving().skip_tokenizer_init)
+    return not _get_is_default_transport()
 
 
 def _wraps_model_specific_data(mm_inputs) -> bool:
@@ -2296,7 +2289,7 @@ def unwrap_shm_features(obj):
     Restore ShmPointerMMData and CachedShmFeatureRef wrappers back into tensors.
     Handles both single requests and batch requests.
     """
-    if _get_is_default_transport() or get_serving().skip_tokenizer_init:
+    if not _uses_shm_transport():
         return obj
     # Handle batch requests
     if isinstance(obj, BaseBatchReq):
@@ -2315,7 +2308,7 @@ def unwrap_shm_mm_inputs(mm_inputs):
     """Restore the SHM handles of one request's processed multimodal inputs into
     tensors: ``unwrap_shm_features``'s step for a generate request, and the
     whole of it for a request type of a caller's own that carries such inputs."""
-    if _get_is_default_transport() or get_serving().skip_tokenizer_init:
+    if not _uses_shm_transport():
         return mm_inputs
     protected_keys = _collect_cached_ref_keys(mm_inputs)
     for item in mm_inputs.mm_items:

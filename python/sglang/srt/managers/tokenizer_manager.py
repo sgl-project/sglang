@@ -1085,7 +1085,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Write multimodal features to /dev/shm off the event loop, under a byte budget."""
         use_shm = (
             self.mm_processor is not None
-            and not get_serving().skip_tokenizer_init
             and determine_tensor_transport_mode() != "default"
         )
         self.shm_feature_writer = (
@@ -2970,20 +2969,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Handle batch tokenization for text inputs only."""
         logger.debug(f"Starting batch tokenization for {batch_size} text requests")
 
-        # A request-scoped token budget applies after processor expansion, so
-        # budgeted multimodal embeddings take the per-request path.
-        if any(
-            isinstance(obj[i], EmbeddingReqInput)
-            and obj[i].embedding_truncate is not None
-            and obj[i].contains_mm_input()
-            for i in range(batch_size)
-        ):
-            return await self._tokenize_batch_requests(
-                obj[i] for i in range(batch_size)
-            )
-
-        # If batch does not have text nothing to tokenize
-        # so lets construct the return object
         if not self._batch_has_text(batch_size, obj):
             # All requests already have input_ids, no need to tokenize
             return await self._tokenize_batch_requests(
@@ -3043,14 +3028,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         logger.debug(f"Completed batch processing for {batch_size} requests")
         return tokenized_objs
 
+    @staticmethod
     def _validate_batch_tokenization_constraints(
-        self, batch_size: int, obj: Union[GenerateReqInput, EmbeddingReqInput]
+        batch_size: int, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> None:
         """Validate constraints for batch tokenization processing."""
         for i in range(batch_size):
-            if self.is_generation and obj[i].contains_mm_input():
+            if obj[i].contains_mm_input():
                 raise ValueError(
-                    "For multimodal input processing do not set `enable_tokenizer_batch_encode`."
+                    "Batch tokenization does not support multimodal inputs."
                 )
             if obj[i].input_ids is not None:
                 raise ValueError(
@@ -3065,28 +3051,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, batch_size: int, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> bool:
         """Check if any request in the batch contains text input."""
-        for i in range(batch_size):
-            if obj[i].text:
-                return True
-            elif self.is_generation and obj[i].contains_mm_input():
-                return True
-
-        return False
+        return any(obj[i].text for i in range(batch_size))
 
     def _should_use_batch_tokenization(self, batch_size, requests) -> bool:
-        """Return True if we should run the tokenizer in batch mode.
-
-        Current policy:
-        - Respect explicit server flag `enable_tokenizer_batch_encode`.
-        - Or, if no request has text or multimodal input (all use pre-tokenized input_ids or input_embeds), batch the requests without tokenization.
-        - Batch tokenization does not support DP attention yet, and it will make everything goes to the first rank currently
-        """
-        return batch_size > 0 and (
-            get_serving().enable_tokenizer_batch_encode
-            or (
-                (not get_parallel().attn_dp_enabled)
-                and (not self._batch_has_text(batch_size, requests))
-            )
+        # Multimodal requests need per-request SHM admission and cleanup.
+        if batch_size <= 0 or requests.contains_mm_input():
+            return False
+        return get_serving().enable_tokenizer_batch_encode or (
+            not get_parallel().attn_dp_enabled
+            and not self._batch_has_text(batch_size, requests)
         )
 
     async def _send_with_disconnect_monitor(
@@ -3277,7 +3250,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ipc_name = self.tokenizer_ipc_name
         tracked = [rid for rid in rids if rid]
         if ipc_name is None or not tracked:
-            return None, None, lambda: None
+            return None, None, lambda undispatched=(): None
         active = False
 
         def on_wait_start() -> None:
@@ -3289,21 +3262,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
         def on_wait_end(admitted: bool) -> None:
-            nonlocal active
-            if active and not admitted:
-                active = False
-                for rid in tracked:
-                    self._dispatch_to_scheduler(
-                        ShmWaiterTrackReq(
-                            rid=rid, http_worker_ipc=ipc_name, active=False
-                        )
-                    )
+            if not admitted:
+                clear_tracked()
 
-        def clear_tracked() -> None:
+        def clear_tracked(undispatched: Iterable[str] = tracked) -> None:
             nonlocal active
             if active:
                 active = False
-                for rid in tracked:
+                for rid in undispatched:
                     self._dispatch_to_scheduler(
                         ShmWaiterTrackReq(
                             rid=rid, http_worker_ipc=ipc_name, active=False
@@ -4200,7 +4166,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 self._cancel_cuda_ipc_features(
                                     [tok for _, tok, _ in batch_items[consumed:]]
                                 )
-                                clear_tracked_waiter()
+                            # The router sees only children that reached dispatch.
+                            clear_tracked_waiter(
+                                tok.rid
+                                for _, tok, state in batch_items
+                                if not state.dispatched
+                            )
             else:
                 # Sequential tokenization and processing
                 use_colocated_blocker = envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
@@ -4345,6 +4316,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     samples.append((tmp_obj, tokenized_obj, state))
                 sample_requests.append(samples)
 
+            # The original requests would pin the pixel buffers after SHM dispatch.
+            del tokenized_objs
             for initial_rid, initial_state in initial_req_states.items():
                 if self.rid_to_state.get(initial_rid) is initial_state:
                     del self.rid_to_state[initial_rid]

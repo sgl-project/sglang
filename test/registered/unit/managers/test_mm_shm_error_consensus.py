@@ -393,14 +393,11 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         from sglang.srt.managers import mm_utils
 
         self.mm_utils = mm_utils
-        self._saved_default = mm_utils._is_default_tensor_transport
         self._pointers = []
         self.addCleanup(self._restore)
-        mm_utils._is_default_tensor_transport = False
-        self.enterContext(get_context().override_server_args(skip_tokenizer_init=False))
+        self.enterContext(get_context().override_server_args(nnodes=1))
 
     def _restore(self):
-        self.mm_utils._is_default_tensor_transport = self._saved_default
         for pointer in self._pointers:
             try:
                 pointer.close_and_unlink()
@@ -594,10 +591,6 @@ class TestShmRequestFailureConsensus(CustomTestCase):
             patch(
                 "sglang.srt.managers.mm_utils._get_is_default_transport",
                 return_value=False,
-            ),
-            patch(
-                "sglang.srt.managers.mm_utils.get_serving",
-                return_value=SimpleNamespace(skip_tokenizer_init=False),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.mm_request_processor.get_parallel",

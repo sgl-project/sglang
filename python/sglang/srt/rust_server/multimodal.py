@@ -594,9 +594,8 @@ class RustMmProcessor:
     def _use_feature_shm(self) -> bool:
         """Whether to park feature buffers in POSIX shm rather than inline.
 
-        On exactly when the drained request is broadcast across TP ranks *and*
-        the receiver's ``unwrap_shm_features`` will materialize the stubs (its
-        gates: non-default tensor transport, no ``skip_tokenizer_init``).
+        The Python receiver materializes SHM stubs on local transports.
+        The Rust sender also requires TP broadcast and tokenizer initialization.
 
         Inline, the whole ~20 MB/image buffer rides ``broadcast_pyobj`` serially
         on the scheduler loop, so ranks 1..n start the TP-sharded ViT ~30 ms

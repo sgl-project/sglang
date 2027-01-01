@@ -34,6 +34,7 @@ from sglang.srt.managers.io_struct import (
     BatchStrOutput,
     BlockReqInput,
     BlockReqType,
+    EmbeddingReqInput,
     GenerateReqInput,
     RequestOutputStats,
     TokenizedEmbeddingReqInput,
@@ -64,6 +65,7 @@ from sglang.srt.observability.req_time_stats import (
     APIServerReqTimeStats,
     RequestStage,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -71,14 +73,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 @pytest.fixture(autouse=True)
 def _shm_transport():
-    with (
-        patch.object(mm_utils, "_get_is_default_transport", return_value=False),
-        patch.object(
-            mm_utils,
-            "get_serving",
-            return_value=SimpleNamespace(skip_tokenizer_init=False),
-        ),
-    ):
+    with get_context().override_server_args(nnodes=1, skip_tokenizer_init=True):
         yield
 
 
@@ -1277,6 +1272,7 @@ def _tm_runtime_context(
 ):
     overrides = {
         "get_serving": SimpleNamespace(
+            skip_tokenizer_init=True,
             tokenizer_worker_num=tokenizer_worker_num,
             enable_strict_thinking=False,
             enable_tokenizer_batch_encode=False,
@@ -1299,7 +1295,7 @@ def _tm_runtime_context(
         yield
 
 
-def _full_manager(budget_bytes: int, *, feature_bytes: int = 64):
+def _full_manager(budget_bytes: int | None = None, *, feature_bytes: int = 64):
     manager = _manager()
     shrink_ready = asyncio.Event()
     shrink_ready.set()
@@ -1329,7 +1325,11 @@ def _full_manager(budget_bytes: int, *, feature_bytes: int = 64):
         auto_create_handle_loop=Mock(),
         _validate_and_resolve_lora=AsyncMock(),
         config_value=Mock(return_value="v0"),
-        shm_feature_writer=ShmFeatureWriter(budget_bytes=budget_bytes),
+        shm_feature_writer=(
+            ShmFeatureWriter(budget_bytes=budget_bytes)
+            if budget_bytes is not None
+            else None
+        ),
     )
 
     async def default_tokenize(sub):
@@ -1365,16 +1365,15 @@ def _writer_ctx(
     *,
     full: bool = False,
     feature_bytes: int = 64,
-    fake_shm: bool = False,
+    fake_shm: bool | None = None,
     on_create=None,
     **runtime_kw,
 ):
     created = []
     if full:
-        manager, fake_shm = (
-            _full_manager(budget_bytes, feature_bytes=feature_bytes),
-            True,
-        )
+        manager = _full_manager(budget_bytes, feature_bytes=feature_bytes)
+        if fake_shm is None:
+            fake_shm = True
     else:
         manager = _manager()
         manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=budget_bytes)
@@ -1892,18 +1891,182 @@ def test_pwrite_posix_segment_handles_scalar_bf16_and_short_write():
 
 def test_init_shm_feature_writer_skips_inactive_transport():
     manager = _manager()
+    manager.init_shm_feature_writer()
+    assert manager.shm_feature_writer is None
     manager.mm_processor = object()
-    for skip_tok, transport in ((True, "cuda_ipc"), (False, "default")):
-        with patch.multiple(
-            tokenizer_manager,
-            get_serving=lambda s=skip_tok: SimpleNamespace(
-                skip_tokenizer_init=s, tokenizer_worker_num=1
+    with get_context().override_server_args(nnodes=2, skip_tokenizer_init=False):
+        manager.init_shm_feature_writer()
+        assert manager.shm_feature_writer is None
+
+
+@pytest.mark.parametrize("generate", [True, False])
+@_async_test
+async def test_skip_tokenizer_shm_round_trip_follows_topology(generate):
+    """The writer and receiver must agree after every topology change."""
+    manager = _full_manager()
+    manager.mm_processor = SimpleNamespace(cudaipc_mmfeature_pool=None)
+    source = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    for nnodes in (1, 2, 1):
+        with (
+            get_context().override_server_args(
+                nnodes=nnodes,
+                skip_tokenizer_init=True,
+                mm_feature_shm_budget_mb=1,
+                _model_config=SimpleNamespace(is_multimodal=True),
             ),
-            get_mm=lambda: SimpleNamespace(mm_feature_shm_budget_mb=256),
-            determine_tensor_transport_mode=lambda *_, t=transport, **__: t,
+            ExitStack() as cleanup,
         ):
             manager.init_shm_feature_writer()
-            assert manager.shm_feature_writer is None
+            writer = manager.shm_feature_writer
+            if writer is not None:
+                cleanup.callback(writer.shutdown)
+            assert (writer is not None) == (nnodes == 1)
+            if generate:
+                req = await manager._tokenize_one_request(
+                    GenerateReqInput(rid="request", input_ids=[1], sampling_params={})
+                )
+                req.mm_inputs.mm_items[0].feature = source
+            else:
+                req = _request(source)
+            cleanup.callback(mm_utils.discard_shm_features, req)
+            wire = []
+            manager.send_to_scheduler = SimpleNamespace(
+                send=lambda data, flags: wire.append(data)
+            )
+            request_type = GenerateReqInput if generate else EmbeddingReqInput
+            manager._init_req_state(request_type(rid=req.rid, input_ids=[1]))
+            state = manager.rid_to_state[req.rid]
+            cleanup.callback(state.release_shm_feature_lease)
+            await manager._send_one_request(req)
+            received = io_struct.msgpack_decode(wire[0])
+            received.decode_ipc_fields()
+            feature = received.mm_inputs.mm_items[0].feature
+            if nnodes == 1:
+                assert isinstance(feature, ShmPointerMMData)
+                assert writer.budget.held_bytes == source.nbytes
+            else:
+                assert isinstance(feature, torch.Tensor)
+            mm_utils.unwrap_shm_features(received)
+            assert torch.equal(received.mm_inputs.mm_items[0].feature, source)
+            manager._handle_abort_req(io_struct.AbortReq(rid=req.rid))
+            assert not manager.rid_to_state
+            if writer is not None:
+                assert writer.budget.held_bytes == 0
+
+
+@pytest.mark.parametrize("failure", ["encode", "cancel"])
+@_async_test
+async def test_skip_tokenizer_failed_dispatch_releases_shm_and_rid(failure):
+    """An unsent request must return its segment, admission bytes and RID."""
+    with (
+        _writer_ctx(64, full=True, fake_shm=False) as (manager, writer, _),
+        patch.object(io_struct, "_USE_PICKLE_IPC", False),
+    ):
+        pointers = []
+        encode = TokenizedGenerateReqInput.encode_ipc_fields
+
+        def encode_request(req):
+            pointers.append(req.mm_inputs.mm_items[0].feature)
+            if failure == "encode":
+                raise TypeError("encode failed")
+            encode(req)
+
+        pending = asyncio.get_running_loop().create_future()
+        manager._dispatch_to_scheduler = lambda _: pending
+        with patch.object(
+            TokenizedGenerateReqInput, "encode_ipc_fields", encode_request
+        ):
+            task = _spawn_gen(manager, "failed", text=None, input_ids=[1])
+            if failure == "encode":
+                with pytest.raises(TypeError, match="encode failed"):
+                    await task
+            else:
+                await _wait_until(lambda: pointers)
+                assert writer.budget.held_bytes == 64
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        assert not manager.rid_to_state and writer.budget.held_bytes == 0
+        assert len(pointers) == 1
+        assert not os.path.exists(f"/dev/shm/{pointers[0].shm_name}")
+
+
+@_async_test
+async def test_dp_rejection_releases_shm_and_routes_abort_to_owner():
+    """Only the owning worker can retire the rejected RID and release its lease."""
+    from sglang.srt.managers.data_parallel_controller import DataParallelController
+
+    with (
+        _writer_ctx(64, full=True, fake_shm=False, tokenizer_worker_num=2) as (
+            manager,
+            writer,
+            _,
+        ),
+        patch.object(io_struct, "_USE_PICKLE_IPC", False),
+    ):
+        manager.tokenizer_ipc_name = "owner"
+        requests, aborts = [], []
+        manager.send_to_scheduler = SimpleNamespace(
+            send=lambda data, flags: requests.append(io_struct.msgpack_decode(data))
+        )
+        controller = SimpleNamespace(
+            send_to_tokenizer=SimpleNamespace(
+                send=lambda data, flags: aborts.append(io_struct.msgpack_decode(data))
+            )
+        )
+        task = _spawn_gen(manager, "rejected", text=None, input_ids=[1])
+        await _wait_until(lambda: requests)
+        req = requests[0]
+        pointer = req.mm_inputs.mm_items[0].feature
+        try:
+            assert writer.budget.held_bytes == 64
+            DataParallelController._abort_undispatchable(controller, req, "no worker")
+            assert not os.path.exists(f"/dev/shm/{pointer.shm_name}")
+            assert aborts[0].http_worker_ipc == "owner"
+            manager._handle_abort_req(aborts[0])
+            result = await asyncio.wait_for(task, 2)
+            assert result["meta_info"]["finish_reason"]["type"] == "abort"
+            assert not manager.rid_to_state and writer.budget.held_bytes == 0
+        finally:
+            pointer.close_and_unlink()
+
+
+@pytest.mark.parametrize("request_type", [GenerateReqInput, EmbeddingReqInput])
+@pytest.mark.parametrize("batch_encode", [False, True])
+def test_multimodal_batch_uses_per_request_dispatch(request_type, batch_encode):
+    """One image must route the whole batch through per-request SHM admission."""
+    manager = _manager()
+    manager.is_generation = request_type is GenerateReqInput
+    with get_context().override_server_args(
+        enable_tokenizer_batch_encode=batch_encode, skip_tokenizer_init=not batch_encode
+    ):
+        inputs = {"text": ["a", "b"]} if batch_encode else {"input_ids": [[1], [2]]}
+        batch = request_type(**inputs)
+        batch.normalize_batch_and_arguments()
+        assert manager._should_use_batch_tokenization(2, batch)
+        multimodal = request_type(**inputs, image_data=[[], ["image"]])
+        multimodal.normalize_batch_and_arguments()
+        assert not manager._should_use_batch_tokenization(2, multimodal)
+
+
+@pytest.mark.parametrize("count", [1, 5])
+@_async_test
+async def test_shm_writer_preserves_empty_features(count):
+    """Empty tensors must stay inline without shifting the following SHM handles."""
+    source = [torch.empty(0, 3), *[torch.tensor([i]) for i in range(count)]]
+    req = _request(list(source))
+    with _writer_ctx() as (_, writer, _), ExitStack() as cleanup:
+        handles = []
+        cleanup.callback(mm_utils.discard_shm_features, req)
+        lease = await writer.write(req, pending_handles=handles)
+        cleanup.callback(lease.release)
+        assert len(handles) == count
+        assert lease.nbytes == sum(t.nbytes for t in source)
+        received = pickle.loads(pickle.dumps(req))
+        mm_utils.unwrap_shm_features(received)
+        actual = received.mm_inputs.mm_items[0].feature
+        assert len(actual) == len(source)
+        assert all(torch.equal(a, b) for a, b in zip(actual, source))
 
 
 @_async_test
@@ -2364,6 +2527,67 @@ async def test_shm_budget_enforces_max_queued_requests_and_waiting_timeout():
         assert writer.budget.held_bytes == 0
 
 
+async def _drain_router(router, to_router, sched_sent):
+    async def recv(_):
+        if not to_router:
+            raise StopAsyncIteration
+        return to_router.pop(0)
+
+    async def async_send(_, obj):
+        sched_sent.append(obj)
+
+    with patch.multiple(
+        multi_tokenizer_mixin,
+        async_sock_recv=recv,
+        async_sock_send=async_send,
+        sock_send=lambda _, obj, flags=0: sched_sent.append(obj),
+    ):
+        try:
+            await router.router_worker_obj()
+        except StopAsyncIteration:
+            pass
+
+
+@_async_test
+async def test_colocated_partial_abort_unregisters_only_skipped_child():
+    """A skipped child must leave the router even when its sibling is admitted."""
+    with (
+        _writer_ctx(128, full=True, tokenizer_worker_num=2) as (manager, writer, _),
+        envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(True),
+    ):
+        router = _router(object(), object())
+        manager.tokenizer_ipc_name = "owner"
+        to_router, sent = [], []
+        manager._dispatch_to_scheduler = to_router.append
+        held = await writer.budget.acquire(128)
+        batch = GenerateReqInput(
+            input_ids=[[1], [2]], image_data=[["a"], ["b"]], rid=["a", "b"]
+        )
+        task = asyncio.create_task(anext(manager.generate_request(batch)))
+        try:
+            await _wait_until(lambda: writer.budget.live_waiter_count() == 2)
+            await _drain_router(router, to_router, sent)
+            assert router._shm_waiter_workers == {"a": "owner", "b": "owner"}
+            manager.abort_request(rid="a")
+            assert writer.budget.live_waiter_count() == 2
+        finally:
+            held.release()
+        await _wait_until(
+            lambda: any(isinstance(r, TokenizedGenerateReqInput) for r in to_router)
+        )
+        await _drain_router(router, to_router, sent)
+        assert [r.rid for r in sent if isinstance(r, TokenizedGenerateReqInput)] == [
+            "b"
+        ]
+        assert not router._shm_waiter_workers
+        assert writer.budget.held_bytes == 64
+        await _deliver_batch_output(manager, "b", "ok", True)
+        aborted, completed = await asyncio.wait_for(task, 2)
+        assert aborted["meta_info"]["finish_reason"]["type"] == "abort"
+        assert completed["text"] == "ok"
+        assert not manager.rid_to_state and writer.budget.held_bytes == 0
+
+
 @_async_test
 async def test_multi_tokenizer_cross_worker_abort_wakes_waiter_past_pending_abort_ttl():
     """With 2 workers, /abort_request (single rid or abort_all) on worker B wakes
@@ -2390,24 +2614,7 @@ async def test_multi_tokenizer_cross_worker_abort_wakes_waiter_past_pending_abor
         )
 
         async def drain():
-            async def recv(_):
-                if not to_router:
-                    raise StopAsyncIteration
-                return to_router.pop(0)
-
-            async def async_send(_, obj):
-                sched_sent.append(obj)
-
-            with patch.multiple(
-                multi_tokenizer_mixin,
-                async_sock_recv=recv,
-                async_sock_send=async_send,
-                sock_send=lambda _, obj, flags=0: sched_sent.append(obj),
-            ):
-                try:
-                    await router.router_worker_obj()
-                except StopAsyncIteration:
-                    pass
+            await _drain_router(router, to_router, sched_sent)
 
         async def queue_on_a(rid):
             held = await w_a.budget.acquire(64)
@@ -2489,6 +2696,54 @@ async def test_multi_tokenizer_cross_worker_abort_wakes_waiter_past_pending_abor
         ] == "abort"
         held2.release()
         assert w_a.budget.held_bytes == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@_async_test
+async def test_parallel_sampling_releases_pixels_under_one_sample_budget(stream):
+    """Warmup and both samples must finish while only one feature fits."""
+    with _writer_ctx(64, full=True, fake_shm=False) as (manager, writer, _):
+        tokenize = manager._tokenize_one_request
+        pixels, sent = [], []
+
+        async def capture_pixels(sub):
+            req = await tokenize(sub)
+            pixels.append(weakref.ref(req.mm_inputs.mm_items[0].feature))
+            return req
+
+        manager._tokenize_one_request = capture_pixels
+        manager._dispatch_to_scheduler = sent.append
+        req = GenerateReqInput(
+            input_ids=[1], image_data=["image"], stream=stream, sampling_params={"n": 2}
+        )
+
+        async def collect():
+            return [out async for out in manager.generate_request(req)]
+
+        task = asyncio.create_task(collect())
+        try:
+            for index in range(3):
+                await _wait_until(lambda: len(sent) > index or task.done())
+                if task.done():
+                    await task
+                assert len(sent) == index + 1
+                packet = sent[index]
+                assert (packet.sampling_params.max_new_tokens == 0) == (index == 0)
+                assert writer.budget.held_bytes == 64
+                assert isinstance(
+                    packet.mm_inputs.mm_items[0].feature, ShmPointerMMData
+                )
+                mm_utils.discard_shm_features(packet)
+                if index == 2:
+                    assert len(pixels) == 1 and pixels[0]() is None
+                await _deliver_batch_output(manager, packet.rid, str(index), True)
+            outputs = await asyncio.wait_for(task, 2)
+            samples = outputs if stream else outputs[0]
+            assert sorted(item["text"] for item in samples) == ["1", "2"]
+            assert not manager.rid_to_state and writer.budget.held_bytes == 0
+        finally:
+            for packet in sent:
+                mm_utils.discard_shm_features(packet)
 
 
 @_async_test
