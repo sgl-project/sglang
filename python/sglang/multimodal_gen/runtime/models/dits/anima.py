@@ -260,6 +260,9 @@ def _can_pass_silu_to_norm(norm) -> bool:
         type(norm) is AnimaAdaLayerNorm
         and type(norm).forward is _DEFAULT_ANIMA_NORM_FORWARD
         and "forward" not in vars(norm)
+        and norm._compiled_call_impl is None
+        and not norm._forward_pre_hooks
+        and not norm._forward_hooks
     )
 
 
@@ -491,17 +494,14 @@ def _residual_then_norm(
         or torch.is_grad_enabled()
         or norm.training
         or not current_arch().is_sm_at_least(10)
-        or type(norm) is not AnimaAdaLayerNorm
+        or not _can_pass_silu_to_norm(norm)
         or not is_plain_layer_norm(norm.norm, 2048)
         or nn.modules.module._global_forward_pre_hooks
         or nn.modules.module._global_forward_hooks
-        or any(
-            "forward" in vars(module)
-            or module._compiled_call_impl is not None
-            or module._forward_pre_hooks
-            or module._forward_hooks
-            for module in (norm, norm.norm)
-        )
+        or "forward" in vars(norm.norm)
+        or norm.norm._compiled_call_impl is not None
+        or norm.norm._forward_pre_hooks
+        or norm.norm._forward_hooks
     ):
         return eager()
     projected = values
@@ -630,6 +630,9 @@ class AnimaTransformerBlock(nn.Module):
             attn_mask_meta=attn_mask_meta,
             modulations=modulations,
         )
+
+
+_DEFAULT_ANIMA_BLOCK_FORWARD = AnimaTransformerBlock.forward
 
 
 class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -891,14 +894,12 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             timestep.to(hidden_states.dtype) / 1000, hidden_states.dtype
         )
         modulations = self._step_modulations(timestep, embedded_timestep, temb)
-        silu_embedded_timestep = (
-            torch.nn.functional.silu(embedded_timestep) if modulations is None else None
-        )
         can_defer_cross_block = (
             not torch.compiler.is_compiling()
             and not torch.is_grad_enabled()
             and not self.layerwise_offload_managers
             and current_arch().is_sm_at_least(10)
+            and AnimaTransformerBlock.forward is _DEFAULT_ANIMA_BLOCK_FORWARD
             and not nn.modules.module._global_forward_pre_hooks
             and not nn.modules.module._global_forward_hooks
             and all(
@@ -909,6 +910,11 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 and not block._forward_hooks
                 for block in self.transformer_blocks
             )
+        )
+        silu_embedded_timestep = (
+            torch.nn.functional.silu(embedded_timestep)
+            if can_defer_cross_block and modulations is None
+            else None
         )
         pending_ff = None
         for i, block in enumerate(self.transformer_blocks):
@@ -952,12 +958,6 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         else:
             kw = {} if out_mod is None else {"values": out_mod}
-            if (
-                out_mod is None
-                and silu_embedded_timestep is not None
-                and _can_pass_silu_to_norm(self.norm_out)
-            ):
-                kw["silu_embedded_timestep"] = silu_embedded_timestep
             hidden_states = self.norm_out(hidden_states, embedded_timestep, temb, **kw)
         hidden_states = self.proj_out(hidden_states)[0]
         hidden_states = gather_seq(hidden_states, shard.orig_len)
