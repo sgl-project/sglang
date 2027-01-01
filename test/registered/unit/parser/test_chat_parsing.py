@@ -1380,6 +1380,39 @@ class ConstrainedToolBodyTest(CustomTestCase):
                     self.assertEqual(self._calls(template, chunks, True), [("f", value)])
 
 
+class TemplateFieldValidationTest(CustomTestCase):
+    """Malformed checkpoint response-template options fail at load time instead of
+    raising AttributeError mid-response or silently changing field semantics."""
+
+    def test_field_option_types_are_validated_at_load(self):
+        cases = [
+            ({"content_args": None}, "content_args"),
+            ({"content_args": ["x"]}, "content_args"),
+            ({"content": ["text"]}, "content"),
+            ({"repeats": "false"}, "repeats"),
+            ({"optional": "false"}, "optional"),
+        ]
+        for options, field_name in cases:
+            with self.subTest(options=options):
+                spec = {
+                    "start_anchor": "<assistant>",
+                    "fields": {"content": {"open": "<a>", "close": "</a>", **options}},
+                }
+                with self.assertRaisesRegex(ValueError, field_name):
+                    load_response_template(spec)
+
+    def test_anchor_patterns_must_be_strings(self):
+        fields = {
+            "open_pattern": {"open_pattern": 1, "close": "</a>"},
+            "close_pattern": {"open": "<a>", "close_pattern": 1},
+        }
+        for key, field in fields.items():
+            with self.subTest(key=key):
+                spec = {"start_anchor": "<assistant>", "fields": {"content": field}}
+                with self.assertRaisesRegex(ValueError, key):
+                    load_response_template(spec)
+
+
 if __name__ == "__main__":
     unittest.main()
 # fmt: on
