@@ -471,6 +471,11 @@ def generate_by_folder_section(data: dict) -> str:
     return "\n".join(lines)
 
 
+def is_nightly_suite(tests: list[CIRegistry]) -> bool:
+    enabled = [t for t in tests if not t.disabled]
+    return any(t.nightly for t in (enabled or tests))
+
+
 def generate_by_gpu_count_section(data: dict) -> str:
     """Generate the 'All Tests by GPU Count' section.
 
@@ -520,7 +525,7 @@ def generate_by_gpu_count_section(data: dict) -> str:
                 s_disabled = sum(1 for t in suite_tests if t.disabled)
                 s_enabled = len(suite_tests) - s_disabled
                 s_est_time = sum(t.est_time for t in suite_tests if not t.disabled)
-                is_nightly = any(t.nightly for t in suite_tests if not t.disabled)
+                is_nightly = is_nightly_suite(suite_tests)
                 suite_type = "Nightly" if is_nightly else "Per-Commit"
                 lines.append(
                     f"| {suite} | {s_enabled} | {s_disabled} | "
@@ -565,7 +570,7 @@ def generate_by_suite_section(data: dict) -> str:
             s_enabled = sum(1 for t in suite_tests if not t.disabled)
             s_disabled = sum(1 for t in suite_tests if t.disabled)
             s_est_time = sum(t.est_time for t in suite_tests if not t.disabled)
-            is_nightly = any(t.nightly for t in suite_tests if not t.disabled)
+            is_nightly = is_nightly_suite(suite_tests)
 
             suite_type = "Nightly" if is_nightly else "Per-Commit"
             lines.append("<details>")
@@ -698,7 +703,7 @@ def generate_json_report(tests: list[CIRegistry]) -> str:
 
         for suite in sorted(backend_suites.keys()):
             suite_tests = backend_suites[suite]
-            is_nightly = any(t.nightly for t in suite_tests if not t.disabled)
+            is_nightly = is_nightly_suite(suite_tests)
 
             data["tests_by_suite"][backend]["suites"][suite] = {
                 "total": len(suite_tests),
