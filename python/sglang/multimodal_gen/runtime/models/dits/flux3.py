@@ -48,6 +48,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_fp8_rowwise,
     can_use_fused_inplace_qknorm_rope,
     can_use_fused_packed_swiglu_fp8_rowwise,
+    can_use_packed_silu_mul_bitexact_npu,
     fp8_rowwise,
     fused_inplace_qknorm_rope,
     fused_packed_silu_mul_bitexact,
@@ -166,7 +167,10 @@ def _norm_modulate(
 def _swiglu(packed: torch.Tensor) -> torch.Tensor:
     """``silu(gate) * value`` of a packed ``[gate | value]`` projection."""
     gate, value = packed.chunk(2, dim=-1)
-    if not _fast_path_allowed(packed):
+    can_fuse = _fast_path_allowed(packed) or (
+        packed.device.type == "npu" and can_use_packed_silu_mul_bitexact_npu(packed)
+    )
+    if not can_fuse:
         return F.silu(gate) * value
     return _SWIGLU.run(
         lambda: fused_packed_silu_mul_bitexact(packed),

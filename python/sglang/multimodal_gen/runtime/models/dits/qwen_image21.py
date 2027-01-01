@@ -12,6 +12,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
     can_use_qwen21_gated_resnorm,
+    can_use_silu_mul_bitexact_npu,
     can_use_xpu_layernorm_modulate,
     fused_complex_rope,
     fused_layernorm_modulate,
@@ -114,6 +115,7 @@ if _is_npu:
 
 _ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 complex RoPE")
 _SILU_MUL_FUSION = BitExactFusionGate("Qwen-Image 2.1 SiLU-mul")
+_NPU_TRITON_SILU_MUL_FUSION = BitExactFusionGate("Qwen-Image 2.1 NPU Triton SiLU-mul")
 _XPU_MODULATION_FUSION = BitExactFusionGate(
     "Qwen-Image 2.1 XPU LayerNorm modulation", per_signature=True
 )
@@ -635,11 +637,22 @@ class QwenImage21FeedForward(nn.Module):
         elif (
             _is_npu
             and _npu_silu_mul is not None
+            and not _SILU_MUL_FUSION.disabled
             and gate.is_npu
             and gate.dtype is torch.bfloat16
         ):
             hidden = _SILU_MUL_FUSION.run(
                 lambda: _npu_silu_mul(gate, value),
+                lambda: nn.functional.silu(gate) * value,
+                logger=logger,
+            )
+        elif (
+            _is_npu
+            and gate.device.type == "npu"
+            and can_use_silu_mul_bitexact_npu(gate, value)
+        ):
+            hidden = _NPU_TRITON_SILU_MUL_FUSION.run(
+                lambda: fused_silu_mul_bitexact(gate, value),
                 lambda: nn.functional.silu(gate) * value,
                 logger=logger,
             )

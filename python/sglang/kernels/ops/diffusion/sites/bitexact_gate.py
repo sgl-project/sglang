@@ -227,6 +227,13 @@ def _can_verify_now() -> bool:
         return False
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         return False
+    npu = getattr(torch, "npu", None)
+    if (
+        npu is not None
+        and npu.is_available()
+        and getattr(npu, "is_current_stream_capturing", lambda: False)()
+    ):
+        return False
     return not (torch.xpu.is_available() and torch.xpu.is_current_stream_capturing())
 
 

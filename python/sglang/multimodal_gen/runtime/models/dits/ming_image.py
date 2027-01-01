@@ -10,6 +10,7 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     can_use_rmsnorm_cast_before_weight,
     can_use_rmsnorm_cast_before_weight_scale,
+    can_use_packed_silu_mul_bitexact_npu,
     fused_packed_silu_mul_bitexact,
     rmsnorm_cast_before_weight_bitexact,
     rmsnorm_cast_before_weight_scale_bitexact,
@@ -137,7 +138,7 @@ class MingSiluAndMul(nn.Module):
             and x.stride(0) == x.shape[1] * x.stride(1)
             and x.shape[-1] % 2 == 0
             and x.numel() > 0
-        )
+        ) or (x.device.type == "npu" and can_use_packed_silu_mul_bitexact_npu(x))
         if not can_fuse:
             return _eager_silu_and_mul(x)
 
