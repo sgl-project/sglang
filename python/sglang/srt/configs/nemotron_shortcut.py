@@ -30,6 +30,7 @@ from typing import Optional
 
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.linear_attn_model_registry import (
     LinearAttnModelSpec,
     register_linear_attn_model,
@@ -181,6 +182,39 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     return None
 
 
+# The SDSA indexer's key formats, `sdsa_indexer_dtype` in the text config.
+SDSA_INDEXER_DTYPES = ("bf16", "nvfp4")
+
+
+def resolve_sdsa_indexer_dtype(
+    text_config: PretrainedConfig, k_proj_quantized: bool
+) -> str:
+    """Resolve the text config's `sdsa_indexer_dtype` in place. "auto" (the
+    default) gives NVFP4 index keys when the checkpoint quantizes the indexer's
+    k_proj, and BF16 if not. The model resolves it when it builds its indexers,
+    before the KV pool is sized."""
+    dtype = text_config.to_dict().get("sdsa_indexer_dtype", "auto")
+    if dtype == "auto":
+        dtype = "nvfp4" if k_proj_quantized else "bf16"
+    if dtype not in SDSA_INDEXER_DTYPES:
+        raise ValueError(
+            f"sdsa_indexer_dtype must be auto or one of {SDSA_INDEXER_DTYPES}, "
+            f"got {dtype!r}"
+        )
+    text_config.sdsa_indexer_dtype = dtype
+    return dtype
+
+
+def sdsa_index_dtype(hf_config: PretrainedConfig) -> str:
+    """The SDSA index keys' format: one of SDSA_INDEXER_DTYPES."""
+    dtype = hf_config.get_text_config().sdsa_indexer_dtype
+    if dtype not in SDSA_INDEXER_DTYPES:
+        raise RuntimeError(
+            f"sdsa_indexer_dtype is resolved when the model is built, got {dtype!r}"
+        )
+    return dtype
+
+
 def uses_sparse_mqa(hf_config: PretrainedConfig) -> bool:
     return isinstance(hf_config, PretrainedConfig) and is_mistral_large_5_text_config(
         hf_config.get_text_config()
@@ -232,4 +266,9 @@ register_linear_attn_model(
         support_mamba_cache=True,
         support_mamba_cache_extra_buffer=True,
     )
+)
+
+# Deep-copy: the target's ModelConfig may share this hf_config object.
+register_draft_model_arch(
+    "Nemotron4ForConditionalGeneration", MTP_ARCH, deepcopy_config=True
 )

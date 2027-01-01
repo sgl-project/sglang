@@ -139,14 +139,16 @@ def _fake(qkv, cos, sin, eps: float = 1e-5):
 def flux3_video_qknorm_rope(
     qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, eps: float = 1e-5
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if not can_use_flux3_video_qknorm_rope(qkv, cos, sin):
-        raise ValueError("unsupported FLUX 3 video QK-norm + RoPE input")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (qkv, cos, sin)):
+        raise ValueError("FLUX 3 video QK-norm + RoPE has no backward")
     return _launch(qkv, cos, sin, eps)
 
 
-# Grad mode is not part of a launch signature. Validate it before replay.
+# Grad mode is not part of a launch signature, so the public op checks it first.
 @replay_launches
 def _launch(qkv, cos, sin, eps):
+    if not can_use_flux3_video_qknorm_rope(qkv, cos, sin):
+        raise ValueError("unsupported FLUX 3 video QK-norm + RoPE input")
     q, k, v = _fake(qkv, cos, sin)
     rows = q.numel() // 64
     with torch.cuda.device(qkv.device):

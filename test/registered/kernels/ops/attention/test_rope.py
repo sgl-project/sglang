@@ -244,6 +244,25 @@ def test_rope(
     triton.testing.assert_close(k_fi, k_jit, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("head_size", [64, 96])
+def test_linear_rope_offsets(head_size: int) -> None:
+    """Tokens at the same position must use their own scaling factor's cache."""
+    from sglang.srt.layers.rotary_embedding.base import LinearScalingRotaryEmbedding
+
+    rope = LinearScalingRotaryEmbedding(
+        head_size, head_size, 64, ROPE_BASE, True, [1.0, 2.0], DTYPE
+    ).to(DEVICE)
+    positions = torch.tensor([2, 2], device=DEVICE)
+    offsets = torch.tensor([0, rope.scaling_factor_to_offset[2.0]], device=DEVICE)
+    q = torch.zeros(2, head_size, device=DEVICE, dtype=DTYPE)
+    q[:, 0] = 1
+    k = q.clone()
+
+    expected = rope.forward_native(positions, q, k, offsets=offsets)
+    actual = rope.forward_cuda(positions, q, k, offsets=offsets)
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_rope_position_dtypes(dtype: torch.dtype) -> None:
     """Ensure both int32 and int64 position tensors work correctly."""
