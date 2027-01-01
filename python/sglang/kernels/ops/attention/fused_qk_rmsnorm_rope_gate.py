@@ -21,23 +21,6 @@ except Exception:  # noqa: BLE001
     libdevice = None
 
 
-def _pdl_supported() -> bool:
-    """Check if Programmatic Dependent Launch is supported (NVIDIA SM >= 90)."""
-    if not torch.cuda.is_available():
-        return False
-    if getattr(torch.version, "hip", None) is not None:
-        # PDL (gdc_launch_dependents) is NVIDIA Hopper+ only; ROCm has no equivalent.
-        return False
-    try:
-        major, _ = torch.cuda.get_device_capability()
-        return major >= 9
-    except Exception:
-        return False
-
-
-_ENABLE_PDL = _pdl_supported()
-
-
 def _decompose_pass_blocks(head_dim: int, rotary_dim: int) -> Tuple[int, int, bool]:
     """Split pass-through tail [rotary_dim, head_dim) into up to two aligned pow2 chunks.
 
@@ -92,6 +75,7 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     ENABLE_PDL: tl.constexpr,
     WEIGHT_SHIFT: tl.constexpr = 1.0,
     EXPLICIT_ROPE_FMA: tl.constexpr = False,
+    COPY_GATE: tl.constexpr = True,
 ):
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -165,7 +149,7 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     tl.store(out_base + HALF_ROTARY + rot_offs, second, mask=rot_mask)
 
     # Gate copy (Q heads only)
-    if HAS_GATE and not is_k:
+    if HAS_GATE and COPY_GATE and not is_k:
         gate_in = in_base + HEAD_DIM
         gate_out = gate_out_ptr + token * stride_gate_t + local_head * HEAD_DIM
         g = tl.load(gate_in + head_offs, mask=head_mask, other=0.0)
@@ -213,6 +197,7 @@ def _fused_qk_rmsnorm_rope_gate_2d_kernel(
     EPS: tl.constexpr,
     FP16: tl.constexpr,
     HAS_GATE: tl.constexpr,
+    COPY_GATE: tl.constexpr,
     MROPE: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
     WEIGHT_SHIFT: tl.constexpr = 1.0,
@@ -365,7 +350,7 @@ def _fused_qk_rmsnorm_rope_gate_2d_kernel(
                     ).to(tl.float32)
                 q_ss = q_ss + tl.sum(qxp2 * qxp2, axis=1)
 
-            if HAS_GATE:
+            if HAS_GATE and COPY_GATE:
                 if Q_DIVISIBLE and HEAD_EXACT:
                     g = tl.load(q_in_base + HEAD_DIM + head_offs[None, :])
                 else:
@@ -417,7 +402,7 @@ def _fused_qk_rmsnorm_rope_gate_2d_kernel(
                     mask=q_rmask,
                 )
 
-            if HAS_GATE:
+            if HAS_GATE and COPY_GATE:
                 gate_ptrs = (
                     gate_out_ptr
                     + token * stride_gate_t
@@ -548,6 +533,7 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     rotary_dim: int,
     has_gate: bool = True,
     mrope_axis_map: Optional[torch.Tensor] = None,
+    copy_gate: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave.
 
@@ -559,6 +545,8 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         positions: [T] token positions, or [3, T] mrope rows (temporal, height, width)
         mrope_axis_map: [rotary_dim // 2] — the axis owning each rotary lane, from
             MRotaryEmbedding
+        copy_gate: if False, the returned gate is a [T, num_q_heads, head_dim]
+            strided view of q_gate instead of a contiguous copy
     """
     assert positions.dim() in (1, 2), f"want [T] or [3, T], got {positions.shape}"
     mrope = positions.dim() == 2
@@ -576,41 +564,65 @@ def fused_qk_gemma_rmsnorm_rope_gate(
 
     q_out = torch.empty(T, q_size, dtype=q_gate.dtype, device=q_gate.device)
     k_out = torch.empty(T, kv_size, dtype=k.dtype, device=k.device)
-    gate_out = (
-        torch.empty(T, num_q_heads, head_dim, dtype=q_gate.dtype, device=q_gate.device)
-        if has_gate
-        else q_out
-    )
+    gate_out = None
+    if has_gate:
+        gate_out = (
+            q_gate.new_empty((T, num_q_heads, head_dim))
+            if copy_gate
+            else q_gate.unflatten(-1, (num_q_heads, 2 * head_dim))[..., head_dim:]
+        )
     if T == 0:
-        return q_out, k_out, gate_out if has_gate else None
+        return q_out, k_out, gate_out
 
     half_rotary = rotary_dim // 2
     head_block = triton.next_power_of_2(head_dim)
     rot_half_block = triton.next_power_of_2(half_rotary)
-    pass1_block, pass2_block, pass1_masked = _decompose_pass_blocks(
-        head_dim, rotary_dim
-    )
+    if torch.version.cuda is None:
+        # Keep the single-wavefront ROCm kernel for each (token, head).
+        kernel = _fused_qk_rmsnorm_rope_gate_kernel
+        grid = (T, num_q_heads + num_kv_heads)
+        launch = dict(
+            HAS_PASS=rotary_dim < head_dim, num_warps=1 if torch.version.hip else 4
+        )
+    else:
+        pass1_block, pass2_block, pass1_masked = _decompose_pass_blocks(
+            head_dim, rotary_dim
+        )
 
-    large_masked_pass = pass1_masked and pass1_block >= 512
-    elem_budget = 1024 if large_masked_pass else 2048
-    max_block_h = max(1, elem_budget // head_block)
-    block_h = min(8, max_block_h, triton.next_power_of_2(num_q_heads))
-    iters = (
-        2 if (T >= 256 and num_q_heads >= 2 * block_h and not large_masked_pass) else 1
-    )
-    chunk_h = block_h * iters
-    q_blocks_per_tok = triton.cdiv(num_q_heads, chunk_h)
-    total_blocks = T * q_blocks_per_tok + triton.cdiv(T * num_kv_heads, chunk_h)
-    num_warps = 4 if block_h >= 4 else 2
-
+        large_masked_pass = pass1_masked and pass1_block >= 512
+        elem_budget = 1024 if large_masked_pass else 2048
+        max_block_h = max(1, elem_budget // head_block)
+        block_h = min(8, max_block_h, triton.next_power_of_2(num_q_heads))
+        iters = (
+            2
+            if (T >= 256 and num_q_heads >= 2 * block_h and not large_masked_pass)
+            else 1
+        )
+        chunk_h = block_h * iters
+        q_blocks_per_tok = triton.cdiv(num_q_heads, chunk_h)
+        total_blocks = T * q_blocks_per_tok + triton.cdiv(T * num_kv_heads, chunk_h)
+        kernel = _fused_qk_rmsnorm_rope_gate_2d_kernel
+        grid = (total_blocks,)
+        launch = dict(
+            T=T,
+            PASS1_BLOCK=pass1_block,
+            PASS2_BLOCK=pass2_block,
+            PASS1_MASKED=pass1_masked,
+            BLOCK_H=block_h,
+            ITERS=iters,
+            Q_BLOCKS_PER_TOK=q_blocks_per_tok,
+            num_warps=4 if block_h >= 4 else 2,
+        )
     use_pdl = current_arch().supports_pdl
-    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
-    _fused_qk_rmsnorm_rope_gate_2d_kernel[(total_blocks,)](
+    if use_pdl:
+        launch["launch_pdl"] = True
+    gate_arg = gate_out if has_gate and copy_gate else q_out
+    kernel[grid](
         q_gate,
         k,
         q_out,
         k_out,
-        gate_out,
+        gate_arg,
         q_weight,
         k_weight,
         cos_sin_cache,
@@ -620,10 +632,9 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         k.stride(0),
         q_out.stride(0),
         k_out.stride(0),
-        gate_out.stride(0),
+        gate_arg.stride(0),
         cos_sin_cache.stride(0),
         positions.stride(0),
-        T,
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
@@ -631,19 +642,12 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         HALF_ROTARY=half_rotary,
         HEAD_BLOCK=head_block,
         ROT_HALF_BLOCK=rot_half_block,
-        PASS1_BLOCK=pass1_block,
-        PASS2_BLOCK=pass2_block,
-        PASS1_MASKED=pass1_masked,
-        BLOCK_H=block_h,
-        ITERS=iters,
-        Q_BLOCKS_PER_TOK=q_blocks_per_tok,
         EPS=eps,
         FP16=q_gate.dtype == torch.float16,
         HAS_GATE=has_gate,
         MROPE=mrope,
         ENABLE_PDL=use_pdl,
-        num_warps=num_warps,
-        **pdl_kwargs,
+        COPY_GATE=copy_gate,
+        **launch,
     )
-
-    return q_out, k_out, gate_out if has_gate else None
+    return q_out, k_out, gate_out

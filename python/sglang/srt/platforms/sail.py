@@ -46,6 +46,17 @@ class SailSRTPlatform(SailDeviceMixin, SRTPlatform):
         piecewise_graph=True,
         supports_pynccl=True,
         supports_flashinfer=True,
+        supported_speculative_algorithms=frozenset(
+            {
+                "EAGLE",
+                "EAGLE3",
+                "STANDALONE",
+                "FROZEN_KV_MTP",
+                "NGRAM",
+                "DFLASH",
+                "DSPARK",
+            }
+        ),
     )
 
     def get_default_kda_prefill_backend(self):

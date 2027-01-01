@@ -14,13 +14,11 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import (
-    CONTENT_HASH_PREFIX,
     build_artifact_key,
     build_processor_fingerprint,
-    parse_content_hash,
+    derive_artifact_feature_identity,
     snapshot_media,
 )
-from sglang.srt.multimodal.cache.digest import media_identity
 from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.utils import is_hip
@@ -49,14 +47,12 @@ def kimi_image_identity(
     checkpoint_retry: bool = False,
 ) -> bytes:
     """Bind a full source/config digest to the image's token grid."""
-    digest = parse_content_hash(content_config_digest)
-    if digest is None:
-        raise ValueError("Kimi image identity requires a content digest")
     grid = tuple(int(dim) for dim in grid_thw)
-    return media_identity(
-        bytes.fromhex(digest[len(CONTENT_HASH_PREFIX) :]),
+    return derive_artifact_feature_identity(
+        content_config_digest,
         modality="image",
-        metadata=("checkpoint-resize", grid) if checkpoint_retry else grid,
+        metadata=grid,
+        variant="checkpoint-resize" if checkpoint_retry else None,
     )
 
 
@@ -84,6 +80,7 @@ class KimiGridMMDataMixin:
 
     # Opt-in: processors whose image spans use full identities and wide pads.
     uses_wide_image_identity = False
+    apply_exif_orientation: bool = True
 
     @classmethod
     def _load_single_item(cls, data, modality, *args, **kwargs):
@@ -95,7 +92,9 @@ class KimiGridMMDataMixin:
         ):
             return super()._load_single_item(data, modality, *args, **kwargs)
         # hash the bytes already on the host, before nvJPEG creates a GPU tensor
-        snapshot = snapshot_media(data)
+        snapshot = snapshot_media(
+            data, apply_exif_orientation=cls.apply_exif_orientation
+        )
         with decoding_admitted_media(snapshot.data):
             image = super()._load_single_item(snapshot.data, modality, *args, **kwargs)
         return KimiLoadedImage(image, snapshot.content_digest)
@@ -132,7 +131,9 @@ class KimiGridMMDataMixin:
         return build_artifact_key(
             media.content_digest
             if isinstance(media, KimiLoadedImage)
-            else snapshot_media(media).content_digest,
+            else snapshot_media(
+                media, apply_exif_orientation=self.apply_exif_orientation
+            ).content_digest,
             modality="image",
             processor_fingerprint=self._kimi_config_fingerprint(),
         )

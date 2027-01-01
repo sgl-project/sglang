@@ -208,6 +208,7 @@ class TestWaitingHealthCheckAck(CustomTestCase):
         s.schedule_planner = SimpleNamespace(
             poll_storage_prefetches=lambda waiting: None, calc_priority=calc_priority
         )
+        s.schedule_planner.needs_consensus_clock = False
         return s, ranked
 
     def test_each_admission_entry_point_acknowledges_waiting_probes(self):

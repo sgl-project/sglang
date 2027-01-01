@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -361,6 +362,52 @@ class FlashInferAttnBackend(AttentionBackend):
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
 
+    dispatch_reason: Optional[WrapperDispatch] = None
+    draft_sink_tokens: int = 0
+    draft_suffix_tokens: int = 0
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        if sub_pool not in (IdSpaceKind.FULL, IdSpaceKind.SLIDING_WINDOW):
+            return None
+        dispatch_reason = getattr(self, "dispatch_reason", None)
+        if dispatch_reason is WrapperDispatch.CROSS_ATTENTION:
+            return None
+        window = sub_pool == IdSpaceKind.SLIDING_WINDOW
+        if window and dispatch_reason is not WrapperDispatch.SLIDING_WINDOW:
+            return None
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        wrappers = (
+            meta.decode_wrappers
+            if isinstance(meta, DecodeMetadata)
+            else meta.prefill_wrappers
+        )
+        if not wrappers or (window and len(wrappers) < 2):
+            return None
+        # The wrapper may have copied the input into graph-owned storage.
+        wrapper = wrappers[0 if window else -1]
+        if wrapper is None:
+            return None
+        ids = getattr(wrapper, "_paged_kv_indices_buf", None)
+        indptr = getattr(wrapper, "_paged_kv_indptr_buf", None)
+        if ids is None or indptr is None:
+            return None
+        # Crop starts are temporary. The wrapper's live indptr survives replay.
+        # A ragged prefill handles the queries outside its paged prefix.
+        origin = None
+        if window:
+            prefix_only = not isinstance(meta, DecodeMetadata) and meta.use_ragged
+            origin = "prefix_end" if prefix_only else "query_end"
+        return PhysicalRows.packed(
+            ids,
+            indptr,
+            stores=meta.swa_out_cache_loc if window else None,
+            origin=origin,
+            sink_tokens=0 if window else self.draft_sink_tokens,
+            suffix_tokens=0 if window else self.draft_suffix_tokens,
+        )
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -479,7 +526,11 @@ class FlashInferAttnBackend(AttentionBackend):
         )
         self.prefill_split_tile_size = None
         self.decode_split_tile_size = None
-        self.disable_cuda_graph_kv_split = False
+        # FA2 uses a minimum KV chunk of 128 tokens. If every replay fits
+        # in one chunk, the graph can skip the split-KV merge.
+        self.disable_cuda_graph_kv_split = (
+            self.decode_use_tensor_cores and self.max_kv_len <= 128
+        )
         if self.enable_deterministic:
             self.decode_use_tensor_cores = True
             self.prefill_split_tile_size = (
@@ -935,7 +986,10 @@ class FlashInferAttnBackend(AttentionBackend):
                 "disable SGLANG_RAGGED_VERIFY_MODE for this configuration."
             )
 
-        if in_capture:
+        # Full prefill runs eager consumers around the captured body. Rebind
+        # its wrappers even after an intervening eager launch changed metadata.
+        bind_metadata = in_capture or forward_mode.is_extend_or_draft_extend_or_mixed()
+        if bind_metadata:
             num_tokens = forward_batch.positions.numel()
             self._prepare_cuda_graph_metadata(bs, num_tokens, forward_mode, spec_info)
 
@@ -1018,6 +1072,9 @@ class FlashInferAttnBackend(AttentionBackend):
             # above, so install it only after that first plan has run.
             for w in self.decode_cuda_graph_metadata[bs]:
                 w.begin_forward = partial(fast_decode_plan, w)
+                # Rewritten in place each replay. Keep it pageable: FlashInfer's
+                # fallback planner copies it to the device with non_blocking=True.
+                w._sglang_host_kv_indptr = torch.zeros(bs + 1, dtype=torch.int32)
 
         if (
             in_capture
@@ -1037,7 +1094,8 @@ class FlashInferAttnBackend(AttentionBackend):
             in_capture
             and forward_mode.is_target_verify()
             and spec_info is not None
-            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and spec_info.spec_input_type
+            in (SpecInputType.DFLASH_VERIFY, SpecInputType.CLOVER_VERIFY)
             and getattr(spec_info, "custom_mask", None) is None
             and self.prefill_backend == "fa2"
             # Host-rebuilt layout only matches full attention (single wrapper);
@@ -1094,7 +1152,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 swa_out_cache_loc[:n].copy_(
                     self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
                 )
-            if in_capture:
+            if bind_metadata:
                 self.forward_metadata.swa_out_cache_loc = swa_out_cache_loc[:n]
 
     def _prepare_dequant_workspace_metadata_for_extend(
@@ -2084,18 +2142,6 @@ class FlashInferIndicesUpdaterDecode:
             kv_last_index = kv_indptr[-1]
             kv_indices[:kv_last_index] = self._swa_space.ids(kv_indices[:kv_last_index])
 
-        global global_override_indptr_cpu
-        locally_override = False
-        if (
-            not window_rail
-            and seq_lens_cpu is not None
-            and global_override_indptr_cpu is None
-        ):
-            locally_override = True
-            global_override_indptr_cpu = torch.empty_like(kv_indptr, device="cpu")
-            global_override_indptr_cpu[0] = 0
-            global_override_indptr_cpu[1 : bs + 1] = torch.cumsum(seq_lens_cpu, dim=0)
-
         # Check if this specific wrapper's begin_forward has been replaced with fast_decode_plan
         # by checking if it's a partial function with fast_decode_plan as the func
         wrapper_uses_fast_decode_plan = (
@@ -2104,7 +2150,17 @@ class FlashInferIndicesUpdaterDecode:
         )
 
         if wrapper_uses_fast_decode_plan:
-            # When begin_forward is replaced with fast_decode_plan, pass global_override_indptr_cpu
+            # Only fast_decode_plan reads a host indptr; the regular plan() takes kv_indptr.
+            if window_rail:
+                indptr_cpu = global_override_window_indptr_cpu
+            elif global_override_indptr_cpu is not None:
+                # A multi-step draft step: its backend staged the whole step's host indptr.
+                indptr_cpu = global_override_indptr_cpu
+            elif seq_lens_cpu is not None:
+                indptr_cpu = wrapper._sglang_host_kv_indptr[: bs + 1]
+                torch.cumsum(seq_lens_cpu, dim=0, dtype=torch.int32, out=indptr_cpu[1:])
+            else:
+                indptr_cpu = None
             wrapper.begin_forward(
                 kv_indptr,
                 kv_indices,
@@ -2120,14 +2176,9 @@ class FlashInferIndicesUpdaterDecode:
                 disable_split_kv=(
                     disable_split_kv if disable_split_kv is not None else False
                 ),
-                global_override_indptr_cpu=(
-                    global_override_window_indptr_cpu
-                    if window_rail
-                    else global_override_indptr_cpu
-                ),
+                global_override_indptr_cpu=indptr_cpu,
             )
         else:
-            # When using original begin_forward, don't pass global_override_indptr_cpu
             wrapper.begin_forward(
                 kv_indptr,
                 kv_indices,
@@ -2144,9 +2195,6 @@ class FlashInferIndicesUpdaterDecode:
                     disable_split_kv if disable_split_kv is not None else False
                 ),
             )
-
-        if locally_override:
-            global_override_indptr_cpu = None
 
 
 class FlashInferIndicesUpdaterPrefill:
@@ -2809,6 +2857,10 @@ class FlashInferMultiStepDraftBackend:
         self.draft_window_size, self.draft_sink_size = resolve_draft_decode_window(
             model_runner
         )
+        if self.draft_window_size:
+            for step, backend in enumerate(self.attn_backends):
+                backend.draft_sink_tokens = self.draft_sink_size
+                backend.draft_suffix_tokens = self.draft_window_size + step
         self.runner_ids = model_runner.runner_ids
 
     def _step_writes(self, forward_batch, step: int):
@@ -3075,33 +3127,14 @@ def should_use_tensor_core(
     num_attention_heads: int,
     num_kv_heads: int,
 ) -> bool:
-    """
-    Determine whether to use tensor cores for attention computation.
-
-    Args:
-        kv_cache_dtype: Data type of the KV cache
-        num_attention_heads: Number of attention heads
-        num_kv_heads: Number of key/value heads
-
-    Returns:
-        bool: Whether to use tensor cores
-    """
-    forced = envs.SGLANG_FLASHINFER_USE_TENSOR_CORE.get()
-    if forced is not None:
-        return forced
-
-    # Try to use _grouped_size_compiled_for_decode_kernels if available
-    # This is for flashinfer <=0.1.6. Otherwise, there is an accuracy bug
+    """Use the compiled group sizes on older FlashInfer builds, then GQA and KV dtype."""
+    # FlashInfer <= 0.1.6 needs this check for correctness.
     try:
         from flashinfer.decode import _grouped_size_compiled_for_decode_kernels
 
-        if not _grouped_size_compiled_for_decode_kernels(
-            num_attention_heads,
-            num_kv_heads,
-        ):
-            return True
-        else:
-            return False
+        return not _grouped_size_compiled_for_decode_kernels(
+            num_attention_heads, num_kv_heads
+        )
     except (ImportError, AttributeError):
         pass
 

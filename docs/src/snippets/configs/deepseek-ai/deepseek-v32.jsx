@@ -280,7 +280,7 @@ export const config = (() => {
       '--device npu'
     ];
 
-    const launch = ['python3 -m sglang.launch_server', ...[...commonFlags, ...roleFlags, ...tailFlags].map(f => `  ${f}`)];
+    const launch = ['sglang serve', ...[...commonFlags, ...roleFlags, ...tailFlags].map(f => `  ${f}`)];
     return [...header, ...roleEnv, ''].join('\n') + '\n' + launch.join(' \\\n');
   };
 
