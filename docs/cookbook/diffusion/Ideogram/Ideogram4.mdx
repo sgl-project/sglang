@@ -184,10 +184,10 @@ For FP8 `TP=2`, replace the model ID with `ideogram-ai/Ideogram-4.6-dev-fp8` and
 
 #### Four- and eight-GPU scaling (2D Ulysses × K/V-Gather)
 
-Ideogram 4.6 dev's DiT has **18 attention heads**, so pure Ulysses (`--ulysses-degree 4` or `8`) cannot divide 18 on 4 or 8 GPUs, and Ring SP (`--ring-degree > 1`) is not supported on Ideogram's masked attention path. For 4- or 8-GPU deployments of `Ideogram-4.6-dev` and `Ideogram-4.6-dev-fp8` (including multi-image editing with longer joint sequences), the deployment picker above exposes 2D `Ulysses × K/V-Gather` and hybrid `TP × K/V-Gather` layouts (currently **unverified / unmeasured**):
+Ideogram 4.6 dev's DiT has **18 attention heads**: `--tp-size` must divide 18 (e.g. `1` or `2`), whereas explicit `--ulysses-degree 4` or `8` runs via head padding (padding 18 heads to 20 or 24 and trimming on return) with extra communication and compute overhead, and Ring SP (`--ring-degree > 1`) is not supported on Ideogram's masked attention path. To avoid head-padding overhead on 4- or 8-GPU deployments of `Ideogram-4.6-dev` and `Ideogram-4.6-dev-fp8` (including multi-image editing with longer joint sequences), the deployment picker above defaults to 2D `Ulysses × K/V-Gather` and hybrid `TP × K/V-Gather` layouts (currently **unverified / unmeasured**):
 
 - **4 GPUs (datacenter NVLink)**: `U2×K2` (`--num-gpus 4 --ulysses-degree 2 --kv-gather-degree 2`, also auto-factored from `--sp-degree 4` since `gcd(18, 4) = 2`).
-- **4 GPUs (memory-constrained / 32 GB cards)**: `T2×K2` (`--num-gpus 4 --tp-size 2 --kv-gather-degree 2`), sharding DiT weights across 2 TP ranks while keeping `TP × Ulysses = 2` dividing 18.
+- **4 GPUs (memory-constrained / 32 GB cards)**: `T2×K2` (`--num-gpus 4 --tp-size 2 --kv-gather-degree 2`), sharding DiT weights across 2 TP ranks (`18 % 2 = 0`) without Ulysses head padding.
 - **8 GPUs (datacenter NVLink)**: `U2×K4` (`--num-gpus 8 --ulysses-degree 2 --kv-gather-degree 4`, also auto-factored from `--sp-degree 8`), or `T2×K4` (`--tp-size 2 --kv-gather-degree 4`).
 
 See [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism) for how 2D `Ulysses × K/V-Gather` works and when each split fits best.
@@ -303,7 +303,7 @@ HF_TOKEN=$HF_TOKEN sglang serve \
   --port 30010
 ```
 
-Replace the model ID with `fal/ideogram-v4-fast` to use the same layouts for Fast. TP2 and Ulysses/SP2 are the validated configurations; Ring SP is not supported on Ideogram's masked attention path. Ideogram 4 and 4.6 dev have 18 attention heads, so any TP × Ulysses product must divide 18. For 4- or 8-GPU sequence parallelism where 18 is not divisible by 4 or 8, SGLang supports 2D `Ulysses × K/V-Gather` (`--ulysses-degree 2 --kv-gather-degree 2` on 4 GPUs and `--ulysses-degree 2 --kv-gather-degree 4` on 8 GPUs, also auto-factored from `--sp-degree 4` / `8`; unvalidated on Ideogram 4 — see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
+Replace the model ID with `fal/ideogram-v4-fast` to use the same layouts for Fast. TP2 and Ulysses/SP2 are the validated configurations; Ring SP is not supported on Ideogram's masked attention path. Ideogram 4 and 4.6 dev have 18 attention heads, so `--tp-size` must divide 18, while explicit `--ulysses-degree 4` or `8` pads heads (18 to 20 or 24). To avoid head-padding overhead on 4- or 8-GPU sequence parallelism, SGLang prefers 2D `Ulysses × K/V-Gather` (`--ulysses-degree 2 --kv-gather-degree 2` on 4 GPUs and `--ulysses-degree 2 --kv-gather-degree 4` on 8 GPUs, auto-factored from `--sp-degree 4` / `8`; unvalidated on Ideogram 4 — see [Sequence Parallelism](/docs/sglang-diffusion/sequence_parallelism)).
 
 ### Layerwise offload
 

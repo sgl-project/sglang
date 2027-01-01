@@ -800,11 +800,19 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.equal(rtx5090t2k2.verified, false);
   assert.deepEqual(rtx5090t2k2.builder.topology, { tp_size: 2, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 2 });
   assert.ok(rtx5090t2k2.flags.includes("--component-residency all=resident"));
-  // Reject non-dividing TP*Ulysses and unsupported Ring SP on Ideogram's masked attention path.
+  // Explicit padded Ulysses (18 -> 20 heads) is allowed with a warning; non-dividing TP and Ring SP are rejected.
+  const paddedU4 = resolve(ideogram, {
+    hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
+    topology_mode: "manual", tp_size: 1, ulysses_degree: 4, ring_degree: 1, kv_gather_degree: 1,
+  });
+  assert.deepEqual(paddedU4.builder.errors, []);
+  assert.equal(paddedU4.verified, false);
+  assert.ok(paddedU4.flags.includes("--ulysses-degree 4"));
+  assert.ok(paddedU4.builder.warnings.some((w) => w.includes("pads 18 TP-local attention heads to 20")));
   assert.ok(
     resolve(ideogram, {
       hw: "h200", gpus_per_node: 4, checkpoint: "dev46",
-      topology_mode: "manual", tp_size: 1, ulysses_degree: 4, ring_degree: 1, kv_gather_degree: 1,
+      topology_mode: "manual", tp_size: 4, ulysses_degree: 1, ring_degree: 1, kv_gather_degree: 1,
     }).builder.errors.length,
   );
   assert.ok(

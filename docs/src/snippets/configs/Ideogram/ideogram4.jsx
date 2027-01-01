@@ -79,6 +79,13 @@ export const config = (() => {
       warnings.push(
         "Floating-point Fast inference bypasses its intended NVFP4 path and may degrade quality; use Instant for local inference.",
       );
+    const localHeads = 18 % t.tp_size === 0 ? 18 / t.tp_size : 0;
+    if (isDev46MultiGpu(s) && localHeads > 0 && t.ulysses_degree > 1 && localHeads % t.ulysses_degree !== 0) {
+      const padded = Math.ceil(localHeads / t.ulysses_degree) * t.ulysses_degree;
+      warnings.push(
+        `Ulysses ${t.ulysses_degree} pads ${localHeads} TP-local attention heads to ${padded}; prefer U2×K2/K4 or T2×K2/K4 to avoid head-padding overhead.`,
+      );
+    }
     if (s.hw === "rtx5090" && (t.ulysses_degree > 1 || t.kv_gather_degree > 1))
       warnings.push(
         "On PCIe-only RTX 5090 systems without NVLink, sequence-parallel collectives add transfer overhead; prefer TP=2 on 2 GPUs and benchmark 4/8-GPU T2×K2/K4 on your interconnect.",
@@ -209,8 +216,8 @@ export const config = (() => {
           if (tp * u * r * kv !== count) {
             errors.push(`TP (${tp}) × Ulysses (${u}) × Ring (${r}) × K/V-Gather (${kv}) must equal ${count} GPU${count === 1 ? "" : "s"}.`);
           }
-          if (18 % (tp * u) !== 0) {
-            errors.push("Ideogram 4.6 dev has 18 attention heads; TP × Ulysses must divide 18 (e.g. U2×K2 or T2×K2 on 4 GPUs, U2×K4 on 8 GPUs).");
+          if (18 % tp !== 0) {
+            errors.push("Ideogram 4.6 dev has 18 attention heads; TP must divide 18 (e.g. TP 1 or TP 2; prefer U2×K2 or T2×K2 on 4 GPUs and U2×K4 on 8 GPUs).");
           }
           return errors;
         },

@@ -1768,6 +1768,11 @@ def test_ideogram46_sp_sequence_sharding_matches_single_rank_and_rejects_ring(re
 
     with (
         _global_server_args(kv_args),
+        patch.object(
+            torch.cuda,
+            "is_current_stream_capturing",
+            side_effect=AssertionError("CPU SP must not query CUDA stream capture"),
+        ),
         patch.object(ideogram_mod, "model_parallel_is_initialized", return_value=True),
         patch.object(ideogram_mod, "get_sp_world_size", return_value=sp_size),
         patch.object(ideogram_mod, "get_ring_parallel_world_size", return_value=1),

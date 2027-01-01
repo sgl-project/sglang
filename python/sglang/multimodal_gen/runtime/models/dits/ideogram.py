@@ -72,6 +72,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils import is_device_stream_capturing
 
 _is_cuda = current_platform.is_cuda()
 
@@ -194,7 +195,7 @@ def _is_all_valid_mask(
     if (
         isinstance(attn_mask_meta, DynamicVarlenMaskMeta)
         or is_in_breakable_cuda_graph()
-        or torch.cuda.is_current_stream_capturing()
+        or is_device_stream_capturing(attn_mask.device)
         or torch.compiler.is_compiling()
     ):
         return False
