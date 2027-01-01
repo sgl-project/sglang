@@ -33,6 +33,7 @@ struct SiluMulQuantVarlenParams {
   uint32_t num_tokens;
   uint32_t num_experts;
   uint32_t max_rows;  // num_tokens * topk; rows past it are left unwritten
+  bool mn_major_fp32;
 };
 
 constexpr uint32_t kMaxExperts = 256;
@@ -131,6 +132,9 @@ silu_mul_quant_varlen_row(const SiluMulQuantVarlenParams& params, const uint32_t
       return base + expert_id * num_groups * params.num_tokens + (work_id / 4u) * (params.num_tokens * 4u) +
              token_id * 4u + (work_id % 4u);
     } else {
+      if (params.mn_major_fp32) {
+        return params.output_scale + (expert_id * num_groups + work_id) * params.num_tokens + token_id;
+      }
       return params.output_scale + offset * num_groups + work_id;
     }
   }();
@@ -301,10 +305,18 @@ struct SiluAndMulMaskedPostQuantKernel {
         .with_device(device)
         .verify(output);
     if (!transposed) {
-      TensorMatcher({E, T, G})  //
+      auto SE = SymbolicSize{"scale stride E"};
+      auto ST = SymbolicSize{"scale stride T"};
+      auto SG = SymbolicSize{"scale stride G"};
+      TensorMatcher({E, T, G})  // FP32: contiguous [E,T,G] or [E,G,T].transpose(1,2)
+          .with_strides({SE, ST, SG})
           .with_dtype<fp32_t>()
           .with_device(device)
           .verify(output_scale);
+      RuntimeCheck(
+          output_scale.is_contiguous() ||
+              (SE.unwrap() == T.unwrap() * G.unwrap() && ST.unwrap() == 1 && SG.unwrap() == T.unwrap()),
+          "expected contiguous or MN-major FP32 scales");
     } else {
       RuntimeCheck(kScaleUE8M0, "transposed layout only supports scale_ue8m0=true");
       auto G_ = SymbolicSize{"G // 4"};
@@ -339,6 +351,7 @@ struct SiluAndMulMaskedPostQuantKernel {
         .num_tokens = num_tokens,
         .num_experts = num_experts,
         .max_rows = num_tokens * topk,
+        .mn_major_fp32 = !transposed && !output_scale.is_contiguous(),
     };
 
     const auto num_threads = static_cast<uint32_t>(hidden_dim / 8);
