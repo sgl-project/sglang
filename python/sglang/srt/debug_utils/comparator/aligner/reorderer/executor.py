@@ -3,6 +3,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.debug_utils.comparator.aligner.reorderer.types import (
+    InterleaveToNaturalParams,
     ReordererPlan,
     ZigzagToNaturalParams,
     ZigzagToNaturalThdParams,
@@ -35,6 +36,13 @@ def execute_reorderer_plan(
         dim: int = resolve_dim_by_name(tensors[0], plan.params.dim_name)
         return [
             _reorder_zigzag_to_natural(tensor, dim=dim, cp_size=plan.params.cp_size)
+            for tensor in tensors
+        ]
+
+    if isinstance(plan.params, InterleaveToNaturalParams):
+        dim: int = resolve_dim_by_name(tensors[0], plan.params.dim_name)
+        return [
+            _reorder_interleave_to_natural(tensor, dim=dim, cp_size=plan.params.cp_size)
             for tensor in tensors
         ]
 
@@ -97,6 +105,49 @@ def _reorder_zigzag_to_natural(
         num_chunks - 2 * i - 1 for i in range(cp_size)
     ]
     result: torch.Tensor = torch.cat([chunks[i] for i in order], dim=dim)
+
+    if names[0] is not None:
+        result = apply_dim_names(result, list(names))
+    return result
+
+
+def _reorder_interleave_to_natural(
+    tensor: torch.Tensor, *, dim: int, cp_size: int
+) -> torch.Tensor:
+    """Undo CP interleave sharding, restoring natural token order.
+
+    In interleave CP (see ``sglang.srt.layers.cp.interleave``), global token
+    ``g`` is assigned to rank ``g % cp_size`` at local index ``g // cp_size``.
+    After rank-order concatenation along ``dim`` (length ``N``), rank ``i``
+    holds global positions ``i, i + cp_size, ... < N``. This handles divisible
+    shards, evenly-padded physical shards (valid tokens pack at ``[:L]`` with
+    padding trailing at ``[L:]``), and non-divisible tight shards (first
+    ``N % cp_size`` ranks hold one extra token each).
+    """
+    if cp_size <= 0:
+        raise ValueError(f"cp_size must be > 0, got {cp_size}")
+
+    names: tuple[Optional[str], ...] = get_dim_names(tensor)
+    stripped: torch.Tensor = without_dim_names(tensor)
+
+    total: int = stripped.shape[dim]
+    if total == 0 or cp_size == 1:
+        result: torch.Tensor = stripped.clone()
+    else:
+        positions: torch.Tensor = torch.cat(
+            [
+                torch.arange(
+                    i,
+                    max(i, total),
+                    cp_size,
+                    dtype=torch.long,
+                    device=stripped.device,
+                )
+                for i in range(cp_size)
+            ]
+        )
+        order: torch.Tensor = torch.argsort(positions)
+        result = stripped.index_select(dim, order)
 
     if names[0] is not None:
         result = apply_dim_names(result, list(names))

@@ -290,6 +290,53 @@ class TestComputeUnsharderPlan:
         assert len(plans) == 1
         assert plans[0].axis == ParallelAxis.CP
 
+    def test_ordering_interleave_accepted(self) -> None:
+        dim_specs = parse_dims("s[cp:interleave]").dims
+        parallel_infos = [
+            {ParallelAxis.CP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
+        ]
+        plans = compute_unsharder_plan(dim_specs, parallel_infos)
+        assert len(plans) == 1
+        assert plans[0].axis == ParallelAxis.CP
+        assert isinstance(plans[0].params, ConcatParams)
+
+    def test_thd_interleave_uses_plain_concat_even_with_seq_lens(self) -> None:
+        """t[cp:interleave] and t[attn_cp:interleave] use ConcatParams, not CpThdConcatParams."""
+        for dims_str, axis in [
+            ("t[cp:interleave] h", ParallelAxis.CP),
+            ("t[attn_cp:interleave] h", ParallelAxis.ATTN_CP),
+        ]:
+            dim_specs = parse_dims(dims_str).dims
+            parallel_infos = [
+                {axis: AxisInfo(axis_rank=i, axis_size=4)} for i in range(4)
+            ]
+            # Non-divisible seq_lens must not fail (interleave shards globally, not per-seq).
+            plans = compute_unsharder_plan(
+                dim_specs, parallel_infos, thd_global_seq_lens=[7, 3]
+            )
+            assert len(plans) == 1
+            assert plans[0].axis == axis
+            assert isinstance(plans[0].params, ConcatParams)
+            assert plans[0].params.dim_name == "t"
+
+    def test_thd_attn_cp_zigzag_uses_thd_concat(self) -> None:
+        """t[attn_cp:zigzag] with thd_global_seq_lens uses CpThdConcatParams."""
+        from sglang.srt.debug_utils.comparator.aligner.unsharder.types import (
+            CpThdConcatParams,
+        )
+
+        dim_specs = parse_dims("t[attn_cp:zigzag] h").dims
+        parallel_infos = [
+            {ParallelAxis.ATTN_CP: AxisInfo(axis_rank=i, axis_size=2)} for i in range(2)
+        ]
+        plans = compute_unsharder_plan(
+            dim_specs, parallel_infos, thd_global_seq_lens=[100, 64]
+        )
+        assert len(plans) == 1
+        assert plans[0].axis == ParallelAxis.ATTN_CP
+        assert isinstance(plans[0].params, CpThdConcatParams)
+        assert plans[0].params.seq_lens_per_rank == [50, 32]
+
     def test_ordering_natural_accepted(self) -> None:
         dim_specs = parse_dims("s[cp:natural]").dims
         parallel_infos = [

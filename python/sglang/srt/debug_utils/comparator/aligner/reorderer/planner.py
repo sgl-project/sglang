@@ -1,6 +1,7 @@
 from typing import Optional
 
 from sglang.srt.debug_utils.comparator.aligner.reorderer.types import (
+    InterleaveToNaturalParams,
     ReordererPlan,
     ZigzagToNaturalParams,
     ZigzagToNaturalThdParams,
@@ -14,7 +15,7 @@ from sglang.srt.debug_utils.comparator.dims_spec import (
     ParallelAxis,
 )
 
-_ALLOWED_ZIGZAG_DIM_NAMES: set[str] = {SEQ_DIM_NAME, TOKEN_DIM_NAME}
+_ALLOWED_REORDER_DIM_NAMES: set[str] = {SEQ_DIM_NAME, TOKEN_DIM_NAME}
 
 
 def compute_reorderer_plans(
@@ -30,21 +31,29 @@ def compute_reorderer_plans(
             if modifier.ordering is None or modifier.ordering == Ordering.NATURAL:
                 continue
 
-            if spec.name not in _ALLOWED_ZIGZAG_DIM_NAMES:
-                raise ValueError(
-                    f"Zigzag ordering is only supported on sequence dims "
-                    f"(dim name must be one of "
-                    f"{sorted(_ALLOWED_ZIGZAG_DIM_NAMES)}), "
-                    f"but got dim name {spec.name!r} in {spec}"
-                )
-
-            if modifier.ordering != Ordering.ZIGZAG:
+            if modifier.ordering not in (Ordering.ZIGZAG, Ordering.INTERLEAVE):
                 raise ValueError(
                     f"Unsupported ordering {modifier.ordering!r} for dim {spec.name!r}"
                 )
+
+            if spec.name not in _ALLOWED_REORDER_DIM_NAMES:
+                raise ValueError(
+                    f"{modifier.ordering.value.capitalize()} ordering is only supported on sequence dims "
+                    f"(dim name must be one of "
+                    f"{sorted(_ALLOWED_REORDER_DIM_NAMES)}), "
+                    f"but got dim name {spec.name!r} in {spec}"
+                )
+
+            if modifier.axis not in parallel_infos[0]:
+                continue
             axis_size: int = parallel_infos[0][modifier.axis].axis_size
 
-            if spec.name == TOKEN_DIM_NAME:
+            if modifier.ordering == Ordering.INTERLEAVE:
+                params = InterleaveToNaturalParams(
+                    dim_name=spec.name,
+                    cp_size=axis_size,
+                )
+            elif spec.name == TOKEN_DIM_NAME:
                 if thd_global_seq_lens is None:
                     raise ValueError(
                         "thd_global_seq_lens is required for zigzag reorder on 't' dimension"
@@ -59,7 +68,7 @@ def compute_reorderer_plans(
             else:
                 raise ValueError(
                     f"Unsupported zigzag dim name {spec.name!r}, "
-                    f"expected one of {sorted(_ALLOWED_ZIGZAG_DIM_NAMES)}"
+                    f"expected one of {sorted(_ALLOWED_REORDER_DIM_NAMES)}"
                 )
 
             plans.append(ReordererPlan(params=params))

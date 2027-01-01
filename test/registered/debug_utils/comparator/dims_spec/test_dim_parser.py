@@ -28,6 +28,9 @@ class TestParseDim:
     def test_all_parallel_axes(self) -> None:
         assert parse_dim("a[tp]").parallel_modifiers[0].axis == ParallelAxis.TP
         assert parse_dim("a[cp]").parallel_modifiers[0].axis == ParallelAxis.CP
+        assert (
+            parse_dim("a[attn_cp]").parallel_modifiers[0].axis == ParallelAxis.ATTN_CP
+        )
         assert parse_dim("a[ep]").parallel_modifiers[0].axis == ParallelAxis.EP
         assert parse_dim("a[sp]").parallel_modifiers[0].axis == ParallelAxis.SP
 
@@ -35,6 +38,13 @@ class TestParseDim:
         assert (
             parse_dim("s[cp:zigzag]").parallel_modifiers[0].ordering == Ordering.ZIGZAG
         )
+        assert (
+            parse_dim("s[cp:interleave]").parallel_modifiers[0].ordering
+            == Ordering.INTERLEAVE
+        )
+        assert parse_dim("t[attn_cp:interleave]").parallel_modifiers[
+            0
+        ] == ParallelModifier(axis=ParallelAxis.ATTN_CP, ordering=Ordering.INTERLEAVE)
         assert (
             parse_dim("s[cp:natural]").parallel_modifiers[0].ordering
             == Ordering.NATURAL
@@ -84,6 +94,8 @@ class TestParseDim:
     def test_multiple_ordering_raises(self) -> None:
         with pytest.raises(ValueError, match="Multiple ordering"):
             parse_dim("s[cp:zigzag+natural]")
+        with pytest.raises(ValueError, match="Multiple ordering"):
+            parse_dim("s[cp:zigzag+interleave]")
 
     def test_multiple_reduction_raises(self) -> None:
         with pytest.raises(ValueError, match="Multiple reduction"):

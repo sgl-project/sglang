@@ -13,7 +13,7 @@ from sglang.srt.debug_utils.comparator.dims_spec.types import (
 
 
 def _parse_modifier_token(modifier_token: str, dim_token: str) -> ParallelModifier:
-    """Parse 'sp', 'cp:zigzag', 'tp:partial', or 'cp:zigzag+partial' → ParallelModifier.
+    """Parse 'sp', 'cp:zigzag', 'cp:interleave', 'tp:partial', or 'cp:zigzag+partial' → ParallelModifier.
 
     Format: ``axis`` or ``axis:qual`` or ``axis:qual+qual``.
     Colon separates axis from qualifiers; ``+`` separates multiple qualifiers.

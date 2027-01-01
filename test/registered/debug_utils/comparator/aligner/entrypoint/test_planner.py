@@ -14,10 +14,12 @@ from sglang.srt.debug_utils.comparator.aligner.entrypoint.types import (
     AlignerPlan,
 )
 from sglang.srt.debug_utils.comparator.aligner.reorderer.types import (
+    InterleaveToNaturalParams,
     ReordererPlan,
     ZigzagToNaturalThdParams,
 )
 from sglang.srt.debug_utils.comparator.aligner.unsharder.types import (
+    ConcatParams,
     CpThdConcatParams,
     UnsharderPlan,
 )
@@ -101,6 +103,29 @@ class TestComputePerStepSubPlans:
         ]
         assert len(unsharder_plans) >= 1
         assert len(reorderer_plans) >= 1
+
+    def test_interleave_returns_concat_and_reorderer_plans(self) -> None:
+        result: list[AlignerPerStepSubPlan] = compute_per_step_sub_plans(
+            metas=[
+                _make_meta(
+                    dims="t[attn_cp:interleave] h",
+                    extra_parallel_info={"attn_cp_rank": 0, "attn_cp_size": 2},
+                ),
+                _make_meta(
+                    dims="t[attn_cp:interleave] h",
+                    extra_parallel_info={"attn_cp_rank": 1, "attn_cp_size": 2},
+                ),
+            ],
+            thd_global_seq_lens=[7, 3],
+        )
+        unsharder_plans = [p for p in result if isinstance(p, UnsharderPlan)]
+        reorderer_plans = [p for p in result if isinstance(p, ReordererPlan)]
+        assert len(unsharder_plans) == 1
+        assert isinstance(unsharder_plans[0].params, ConcatParams)
+        assert len(reorderer_plans) == 1
+        assert reorderer_plans[0].params == InterleaveToNaturalParams(
+            dim_name="t", cp_size=2
+        )
 
 
 class TestComputePerStepPlans:
