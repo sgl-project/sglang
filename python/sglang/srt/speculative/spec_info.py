@@ -498,10 +498,6 @@ class SpecInputType(IntEnum):
     UNO_STATE = auto()
     UNO_DRAFT = auto()
     UNO_VERIFY = auto()
-    # Carried between rounds under PP: the tree the last stage drafted, which
-    # every stage rebuilds its verify input from. Neither a draft nor a verify
-    # input -- no forward ever runs on it.
-    PP_SPEC_RELAY = auto()
     CLOVER_DRAFT = auto()
     CLOVER_VERIFY = auto()
 
@@ -521,11 +517,10 @@ class SpecInput(ABC):
     # assigning None there would overwrite the constructor's custom_mask.
     custom_mask: Optional[torch.Tensor] = None
 
-    # DSA MTP IndexShare seed relay: readable on any SpecInput; only the
-    # EAGLE-family inputs override them. Class-level defaults, same rationale
-    # as custom_mask.
+    # Optional relay fields; only EAGLE-family inputs populate them.
+    # Class-level defaults, same rationale as custom_mask.
+    draft_probs: Optional[torch.Tensor] = None
     dsa_topk_indices: Optional[torch.Tensor] = None
-    future_dsa_topk_indices_available: bool = False
     dsa_seed_topk_capture: Optional[torch.Tensor] = None
 
     # A multi-step draft's per-step sliding-window read rail; only the
