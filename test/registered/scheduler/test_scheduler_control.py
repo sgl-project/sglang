@@ -9,7 +9,11 @@ import requests
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kits.abort_timeout_kit import AbortAllMixin, WaitingTimeoutMixin
+from sglang.test.kits.abort_timeout_kit import (
+    _REQUEST_TIMEOUT,
+    AbortAllMixin,
+    WaitingTimeoutMixin,
+)
 from sglang.test.kits.pause_generation_kit import PauseResumeInPlaceMixin
 from sglang.test.test_utils import (
     ADMIN_HEADERS_FOR_TEST,
@@ -332,6 +336,49 @@ class TestAbortWithWaitingTimeout(WaitingTimeoutMixin, CustomTestCase):
     @classmethod
     def tearDownClass(cls):
         kill_process_tree(cls.process.pid)
+
+    def test_waiting_timeout_keeps_queued_stub_error(self):
+        """A queued intake rejection must answer with its own error, not the
+        waiting-timeout poll's 503: intake deliberately queues requests that
+        already carry a finish (e.g. an out-of-range logprob_start_len), and
+        the poll must not re-abort those stubs."""
+        with ThreadPoolExecutor(1) as executor:
+            # Occupy the single running slot so the stub below stays queued.
+            long_future = executor.submit(
+                requests.post,
+                self.base_url + "/generate",
+                json={
+                    "text": "Today is ",
+                    "sampling_params": {
+                        "temperature": 0,
+                        "max_new_tokens": 512,
+                        "ignore_eos": True,
+                    },
+                },
+                timeout=_REQUEST_TIMEOUT,
+            )
+            time.sleep(2)
+
+            response = requests.post(
+                self.base_url + "/generate",
+                json={
+                    "text": "Today is ",
+                    "sampling_params": {
+                        "temperature": 0,
+                        "max_new_tokens": 8,
+                        "logprob_start_len": 1000,
+                    },
+                    "return_logprob": True,
+                },
+                timeout=_REQUEST_TIMEOUT,
+            )
+            result = response.json()
+            self.assertEqual(result["object"], "error")
+            self.assertEqual(result["code"], 400)
+            self.assertIn("logprob_start_len", result["message"])
+
+            long_future.result(timeout=_REQUEST_TIMEOUT)
+        self.assertIsNone(self.process.poll())
 
 
 class TestAbortWithRunningTimeout(CustomTestCase):
