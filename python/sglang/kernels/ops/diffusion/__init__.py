@@ -654,7 +654,7 @@ _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
 _register(
     "fused_linear_swiglu",
     KernelBackend.CUTE_DSL,
-    spec.CUDA_SM10X,
+    spec.CUDA_SM90_ONLY | spec.CUDA_SM10X | spec.CUDA_SM12X,
     op="linear_swiglu",
 )
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")

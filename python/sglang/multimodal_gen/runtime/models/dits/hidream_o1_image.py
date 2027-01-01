@@ -15,7 +15,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_SWIGLU,
     BitExactFusionGate,
+    can_use_linear_swiglu,
+    fused_linear_swiglu,
     tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
@@ -146,10 +149,27 @@ class HiDreamO1MLP(nn.Module):
             prefix=f"{prefix}.down_proj",
         )
         self.act_fn = SiluAndMul()
+        FUSED_LINEAR_SWIGLU.mark(self, "gate_up_proj")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x, _ = self.gate_up_proj(x)
-        x = self.act_fn(x)
+        if (
+            type(self.act_fn) is SiluAndMul
+            and FUSED_LINEAR_SWIGLU.is_enabled(self)
+            and can_use_linear_swiglu(self.gate_up_proj, x)
+        ):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base = (
+                self.gate_up_proj.base_layer
+                if isinstance(self.gate_up_proj, BaseLayerWithLoRA)
+                else self.gate_up_proj
+            )
+            x = fused_linear_swiglu(x, base.weight)
+        else:
+            x, _ = self.gate_up_proj(x)
+            x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
 
