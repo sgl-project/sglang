@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.moe_lora import standalone_output_allocation
 from sglang.test.kits.moe_lora_down_b_kit import (
     _HIDDEN,
@@ -27,6 +27,7 @@ from sglang.test.kits.moe_lora_down_b_kit import (
 # H100 only: the shipped SM100 plan table selects no fold row (overrides and
 # the default table still can).
 register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 cuda_only = pytest.mark.skipif(
@@ -187,14 +188,18 @@ def test_into_base_matches_the_standalone_downb_plus_post_reorder(
             "down_rows": down_rows,
         }.items()
     }
-    aligned = build_route(
-        gpu["token_lora_mapping"],
-        group_ids=gpu["topk_ids"],
-        groups_per_slot=num_experts,
-        max_loras=_SLOTS,
-        block_size=16,
-        view=RouteViewKind.ALIGNED,
-    )
+
+    def aligned_route(slots):
+        return build_route(
+            slots,
+            group_ids=gpu["topk_ids"],
+            groups_per_slot=num_experts,
+            max_loras=_SLOTS,
+            block_size=16,
+            view=RouteViewKind.ALIGNED,
+        )
+
+    aligned = aligned_route(gpu["token_lora_mapping"])
 
     # In the shipped path, down-B writes the LoRA delta to its own buffer.
     # post_reorder then reads that buffer and the unchanged base rows.
@@ -219,17 +224,21 @@ def test_into_base_matches_the_standalone_downb_plus_post_reorder(
         lora_delta=lora_delta.view(num_tokens, top_k, _HIDDEN),
     )
 
+    def scatter_into_base(routing):
+        scattered = gpu["down_rows"].clone()
+        invoke_down_b_into_base(
+            down_rows=scattered,
+            pair_to_row=gpu["pair_to_row"],
+            bridge=gpu["bridge"],
+            b_down=gpu["b_down"],
+            routing=routing,
+            config=_DOWN_B_CONFIG,
+        )
+        return scattered
+
     # In the scatter path, the same tiling adds the delta into a copy of the
     # base rows. post_reorder then runs with no delta buffer.
-    scattered = gpu["down_rows"].clone()
-    invoke_down_b_into_base(
-        down_rows=scattered,
-        pair_to_row=gpu["pair_to_row"],
-        bridge=gpu["bridge"],
-        b_down=gpu["b_down"],
-        routing=aligned,
-        config=_DOWN_B_CONFIG,
-    )
+    scattered = scatter_into_base(aligned)
     output = torch.empty_like(reference)
     _post_reorder(
         scattered, output, gpu["pair_to_row"], gpu["topk_ids"], gpu["topk_weights"]
@@ -263,23 +272,8 @@ def test_into_base_matches_the_standalone_downb_plus_post_reorder(
 
     # With base-only traffic, the kernel must not change any base row.
     base_slots = torch.full_like(gpu["token_lora_mapping"], -1)
-    aligned_base = build_route(
-        base_slots,
-        group_ids=gpu["topk_ids"],
-        groups_per_slot=num_experts,
-        max_loras=_SLOTS,
-        block_size=16,
-        view=RouteViewKind.ALIGNED,
-    )
-    scattered_base = gpu["down_rows"].clone()
-    invoke_down_b_into_base(
-        down_rows=scattered_base,
-        pair_to_row=gpu["pair_to_row"],
-        bridge=gpu["bridge"],
-        b_down=gpu["b_down"],
-        routing=aligned_base,
-        config=_DOWN_B_CONFIG,
-    )
+    aligned_base = aligned_route(base_slots)
+    scattered_base = scatter_into_base(aligned_base)
     assert torch.equal(scattered_base, gpu["down_rows"])
     # The active routing must change the rows.
     assert (scattered - gpu["down_rows"]).abs().max().item() > 1e-3
@@ -320,28 +314,25 @@ def test_into_base_pipeline_replays_correctly_in_a_real_cuda_graph(
     output = captured.hidden_states
     output_ptr = output.data_ptr()
 
-    graph.replay()
-    torch.cuda.synchronize(device)
-    reference = _run_once(reference_runner, gpu, token_lora_mapping).hidden_states
-    torch.testing.assert_close(output, reference, **_INTO_BASE_TOLERANCE)
+    def check_replay(*, check_pointer=True):
+        graph.replay()
+        torch.cuda.synchronize(device)
+        if check_pointer:
+            assert output.data_ptr() == output_ptr
+        reference = _run_once(reference_runner, gpu, token_lora_mapping).hidden_states
+        torch.testing.assert_close(output, reference, **_INTO_BASE_TOLERANCE)
+
+    check_replay(check_pointer=False)
 
     # Replay 2: every token in the batch becomes base-only.
     token_lora_mapping.fill_(-1)
-    graph.replay()
-    torch.cuda.synchronize(device)
-    assert output.data_ptr() == output_ptr
-    reference = _run_once(reference_runner, gpu, token_lora_mapping).hidden_states
-    torch.testing.assert_close(output, reference, **_INTO_BASE_TOLERANCE)
+    check_replay()
 
     # Replay 3: new routing and new activations arrive in the same buffers.
     gpu["topk_ids"].copy_(gpu["topk_ids"].flip(dims=(1,)))
     gpu["hidden_states"].copy_((gpu["hidden_states"].float() * 1.5).to(torch.bfloat16))
     token_lora_mapping.copy_(_token_lora_mapping("mixed", num_tokens).to(device))
-    graph.replay()
-    torch.cuda.synchronize(device)
-    assert output.data_ptr() == output_ptr
-    reference = _run_once(reference_runner, gpu, token_lora_mapping).hidden_states
-    torch.testing.assert_close(output, reference, **_INTO_BASE_TOLERANCE)
+    check_replay()
 
     assert "down_b:delta" not in _workspace_buffer_names(into_base_runner)
 

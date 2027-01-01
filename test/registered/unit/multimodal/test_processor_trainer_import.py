@@ -48,6 +48,7 @@ def test_trainer_uses_shared_pools_without_inference_imports():
             "sglang.srt.server_args",
             "sglang.srt.multimodal.processors.base_processor",
             "sglang.srt.multimodal.processors.qwen_vl",
+            "sglang.srt.multimodal.processors.glm4v",
             "sglang.srt.hardware_backend.npu",
             "sgl_kernel",
             "flashinfer",
@@ -66,7 +67,12 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         from sglang.srt.multimodal.token_space_mm_process.processor import TokenSpaceProcessor
         from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
         from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import QwenTokenSpaceProcessStrategy
+        from sglang.srt.multimodal.token_space_mm_process import registry
         from sglang.srt.multimodal.media_io import ImageData
+
+        registry.register_token_space_models()
+        assert "Glm5NextForConditionalGeneration" in registry.TOKEN_SPACE_STRATEGY_MAPPING
+        assert "Glm5NextForConditionalGeneration" in registry.TOKEN_SPACE_SERVING_SPEC_MAPPING
 
         import torch
         from PIL import Image
@@ -102,12 +108,13 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         # HF may probe torch_npu availability during import; processing must not import it.
         forbidden += ("torch_npu",)
 
+        # Count construction through the base initializer, including media-aware pools.
         # A strategy has no resource lifecycle; only its processor may create pools.
         with (
             patch.object(
                 MultimodalProcessorMixin, "_initialize_processor", side_effect=AssertionError,
             ),
-            patch.object(concurrent.futures, "ThreadPoolExecutor", side_effect=AssertionError),
+            patch.object(concurrent.futures.ThreadPoolExecutor, "__init__", side_effect=AssertionError),
             patch.object(concurrent.futures, "ProcessPoolExecutor", side_effect=AssertionError),
         ):
             strategy = QwenTokenSpaceProcessStrategy(Qwen3VLConfig(), hf_processor)
@@ -124,8 +131,8 @@ def test_trainer_uses_shared_pools_without_inference_imports():
         for options, expected_workers in worker_cases:
             with (
                 patch.object(
-                    concurrent.futures, "ThreadPoolExecutor",
-                    wraps=concurrent.futures.ThreadPoolExecutor,
+                    concurrent.futures.ThreadPoolExecutor, "__init__", autospec=True,
+                    side_effect=concurrent.futures.ThreadPoolExecutor.__init__,
                 ) as thread_pool,
                 patch.object(
                     concurrent.futures, "ProcessPoolExecutor",
@@ -136,7 +143,7 @@ def test_trainer_uses_shared_pools_without_inference_imports():
                     QwenTokenSpaceProcessStrategy
                 )(Qwen3VLConfig(), hf_processor, **options)
             try:
-                assert thread_pool.call_count == 1 + (expected_workers > 1), options
+                assert thread_pool.call_count == 2 + (expected_workers > 1), options
                 assert cpu_pool.call_count == 0, options
                 assert configured.mm_processor_worker_num == expected_workers, options
                 executor = configured.mm_processor_executor
@@ -230,12 +237,13 @@ def test_trainer_uses_shared_pools_without_inference_imports():
             )
         finally:
             processor.shutdown()
-        try:
-            processor.io_executor.submit(sum, [2, 3])
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("Processor shutdown left an executor running")
+        for executor in (processor.io_executor, processor.video_preprocess_executor):
+            try:
+                executor.submit(sum, [2, 3])
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Processor shutdown left an executor running")
         """
     )
     completed = subprocess.run(

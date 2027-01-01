@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
+    _INTEL_XPU_MAX_Q_GROUP_SIZE,
     attention_backends_of,
     mamba_extra_buffer_of,
     model_config_of,
@@ -23,6 +24,7 @@ from sglang.srt.arg_groups.overrides import (
     _deterministic_aiter_prefill_page_size,
     _deterministic_allreduce_fusion_disable,
     _deterministic_attention_backend,
+    _deterministic_moe_runner_backend,
     _deterministic_rocm_rccl_check,
     _deterministic_sampling_backend,
     _fa4_page_constraint,
@@ -31,17 +33,21 @@ from sglang.srt.arg_groups.overrides import (
     _mla_backend_page_constraints,
     _mla_kv_cache_dtype_checks,
     declare_resolution,
+    max_speculative_num_draft_tokens,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.platform_hook import (
+    handle_mlu_attention_backend_compatibility,
+    handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
+    handle_xpu_attention_backend_compatibility,
 )
 from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -49,27 +55,9 @@ from sglang.srt.utils.common import (
 logger = logging.getLogger(__name__)
 
 
-# Largest GQA group DISPATCH_DECODE instantiates in sgl-kernel-xpu flash_attention.cpp.
-XPU_DECODE_MAX_Q_GROUP_SIZE = 16
-
-
-def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
+def _check_dcp_kv_head_layout(model_config: Any, tp_size: int, dcp_size: int) -> None:
     from sglang.srt.configs.model_config import is_qwen3_5
 
-    view = resolved_view(server_args)
-    tp_size, dcp_size = view.tp_size, view.dcp_size
-    if set(attention_backends_of(view)) != {"intel_xpu"}:
-        raise ValueError(
-            "--dcp-size > 1 on Intel XPU needs --attention-backend intel_xpu."
-        )
-    if use_mla_backend(server_args):
-        raise ValueError("--dcp-size > 1 is not supported for MLA models on Intel XPU.")
-    # Other ranks' rows are written at -1, which only store_cache_xpu skips; unequal
-    # K/V widths fall back to an indexed write that would hit the last slot.
-    if model_config.v_head_dim != model_config.head_dim:
-        raise ValueError("--dcp-size > 1 on Intel XPU needs equal K and V head dims.")
-    if tp_size % dcp_size != 0:
-        raise ValueError(f"--dcp-size {dcp_size} must divide --tp-size {tp_size}.")
     # Every rank of a DCP group must hold the same KV heads: qwen3_5 shards qkv that
     # way, other models only when kv_heads <= tp / dcp. Otherwise KV silently corrupts.
     kv_head_layout_supported = is_qwen3_5(model_config.hf_config) or (
@@ -78,23 +66,147 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     )
     if not kv_head_layout_supported:
         raise ValueError(
-            f"--dcp-size {dcp_size} at --tp-size {tp_size} needs each rank to hold "
+            f"--dcp-size {dcp_size} over {tp_size} TP ranks needs each rank to hold "
             f"its DCP group's KV heads, which "
-            f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
-            "--dcp-size."
+            f"{(model_config.hf_config.architectures or [None])[0]} does not. Use a "
+            "smaller --dcp-size."
         )
 
-    attn_tp_size = tp_size // view.attn_cp_size
+
+# MAX_HEADS in sgl-kernel-xpu's flash_mla_decode.
+XPU_MLA_DECODE_MAX_HEADS = 128
+
+# Dense architectures served by DeepseekV2AttentionMLA.
+XPU_DCP_MLA_ARCHS = ("DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM")
+
+# DSA architectures that run DeepseekV2ForCausalLM's decoder layers unmodified.
+XPU_DCP_DSA_ARCHS = (
+    "DeepseekV3ForCausalLM",
+    "DeepseekV32ForCausalLM",
+    "GlmMoeDsaForCausalLM",
+)
+
+
+def _check_xpu_dcp_mla(
+    view: Any, model_config: Any, attn_tp_size: int, dcp_size: int
+) -> None:
+    """DCP admission for an absorbed-MLA model on the intel_xpu backend.
+
+    The KV-head checks above do not apply: MLA has one latent KV head, which TP
+    replicates on every rank, so a DCP group never spans distinct KV heads.
+    """
+    # Only DeepseekV2AttentionMLA gathers Q and the prefix latent across the DCP
+    # group; other MLA attention classes would attend one rank's shard alone.
+    arch = (model_config.hf_config.architectures or [None])[0]
+    if arch not in XPU_DCP_MLA_ARCHS:
+        raise ValueError(
+            f"--dcp-size > 1 is not supported for {arch} on Intel XPU: its MLA "
+            "attention has no decode-context-parallel path."
+        )
+    if view.disable_chunked_prefix_cache:
+        raise ValueError(
+            "--dcp-size > 1 with an MLA model on Intel XPU needs the chunked "
+            "prefix cache: it is what gathers the DCP-sharded prefix latent so "
+            "each rank can attend the whole sequence during prefill. Drop "
+            "--disable-chunked-prefix-cache."
+        )
+    # The model all-gathers Q across the group before the decode kernel sees it.
+    gathered_heads = (
+        max(1, model_config.get_max_num_attention_heads() // attn_tp_size) * dcp_size
+    )
+    if gathered_heads > XPU_MLA_DECODE_MAX_HEADS:
+        raise ValueError(
+            f"--dcp-size {dcp_size} gives the intel_xpu MLA decode kernel "
+            f"{gathered_heads} all-gathered query heads, above the "
+            f"{XPU_MLA_DECODE_MAX_HEADS} it is built for. Use a smaller "
+            "--dcp-size or a larger --tp-size."
+        )
+
+
+def _check_xpu_dcp_dsa(view: Any, model_config: Any) -> None:
+    """DCP admission for a sparse-attention (DSA) MLA model on Intel XPU.
+
+    Prefill and decode both merge per-rank partials over owned top-k slots, so
+    neither the chunked prefix cache nor the dense decode head limit applies.
+    """
+    # Only DeepseekV2AttentionMLA gathers Q across the DCP group and merges the
+    # partials; DSA models with their own attention or decoder layers do not,
+    # and Kimi-K3.1 shards the index-K cache these partials need replicated.
+    arch = (model_config.hf_config.architectures or [None])[0]
+    if arch not in XPU_DCP_DSA_ARCHS:
+        raise ValueError(
+            f"--dcp-size > 1 is not supported for {arch} on Intel XPU: its sparse "
+            "attention has no decode-context-parallel path."
+        )
+    dsa_backends = {view.dsa_prefill_backend, view.dsa_decode_backend}
+    if dsa_backends != {"intel_xpu"}:
+        raise ValueError(
+            "--dcp-size > 1 with a DSA model on Intel XPU needs "
+            "--dsa-prefill-backend and --dsa-decode-backend intel_xpu, got "
+            f"{view.dsa_prefill_backend} and {view.dsa_decode_backend}."
+        )
+    if view.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+        raise ValueError(
+            "--dcp-size > 1 with a DSA model on Intel XPU needs a bfloat16 KV "
+            f"cache, got --kv-cache-dtype {view.kv_cache_dtype}: the sparse MLA "
+            "kernel reads bfloat16 only."
+        )
+    # A DSA model never builds XPUAttentionBackend, so the capture refusal in
+    # its _assert_dcp_supported never runs; refuse it here instead.
+    captured = [
+        phase
+        for phase in Phase.ALL
+        if view.cuda_graph_config[phase].backend != Backend.DISABLED
+    ]
+    if captured:
+        raise ValueError(
+            "--dcp-size > 1 with a DSA model on Intel XPU needs graph capture "
+            f"off, but it is enabled for {', '.join(captured)}: the per-forward "
+            "DCP metadata is built only on the eager path, so a replayed graph "
+            f"would attend one rank's shard. Pass --cuda-graph-backend-{captured[0]}"
+            " disabled."
+        )
+
+
+def _check_xpu_dcp_mha(
+    view: Any, model_config: Any, tp_size: int, dcp_size: int, attn_tp_size: int
+) -> None:
+    """DCP admission for a model whose KV heads TP shards."""
+    # Other ranks' rows are written at -1, which only store_cache_xpu skips; unequal
+    # K/V widths fall back to an indexed write that would hit the last slot.
+    if model_config.v_head_dim != model_config.head_dim:
+        raise ValueError("--dcp-size > 1 on Intel XPU needs equal K and V head dims.")
+    _check_dcp_kv_head_layout(model_config, tp_size, dcp_size)
+
     q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
     kv_heads = max(1, model_config.get_num_kv_heads(attn_tp_size, dcp_size))
     q_group = q_heads * dcp_size // kv_heads
-    if q_group > XPU_DECODE_MAX_Q_GROUP_SIZE:
+    if q_group > _INTEL_XPU_MAX_Q_GROUP_SIZE:
         raise ValueError(
             f"--dcp-size {dcp_size} gives the intel_xpu decode kernel a GQA group of "
-            f"{q_group}, above the {XPU_DECODE_MAX_Q_GROUP_SIZE} it is built for. Use "
+            f"{q_group}, above the {_INTEL_XPU_MAX_Q_GROUP_SIZE} it is built for. Use "
             "a smaller --dcp-size or a larger --tp-size."
         )
 
+
+def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    view = resolved_view(server_args)
+    tp_size, dcp_size = view.tp_size, view.dcp_size
+    # A DSA model resolves to the dsa backend, which runs intel_xpu kernels
+    # behind --dsa-prefill-backend / --dsa-decode-backend.
+    is_dsa = is_deepseek_dsa(model_config.hf_config)
+    backend = "dsa" if is_dsa else "intel_xpu"
+    if set(attention_backends_of(view)) != {backend}:
+        raise ValueError(
+            f"--dcp-size > 1 on Intel XPU needs --attention-backend {backend}."
+        )
+    if tp_size % dcp_size != 0:
+        raise ValueError(f"--dcp-size {dcp_size} must divide --tp-size {tp_size}.")
+
+    # Attention-architecture independent: these hold for MHA and MLA alike, so
+    # they must precede the per-architecture split below.
     if view.speculative_algorithm is not None:
         raise ValueError(
             "--dcp-size > 1 with speculative decoding is not supported on Intel XPU."
@@ -109,6 +221,30 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
             "--dcp-size > 1 is not supported on Intel XPU for encoder-decoder models."
         )
 
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=tp_size, attn_cp_size=view.attn_cp_size, attn_dp_size=view.attn_dp_size
+    )
+    if is_dsa:
+        # The dsa backend is outside handle_xpu_attention_backend_compatibility,
+        # so drop the default decode graph here; an explicit one is refused.
+        if (
+            view.cuda_graph_config.decode.backend != Backend.DISABLED
+            and (Phase.DECODE, "backend") not in server_args._cuda_graph_config_locked
+        ):
+            declare_resolution(
+                server_args,
+                "_check_xpu_dcp",
+                cuda_graph_config=with_phase(
+                    view.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                ),
+            )
+            view = resolved_view(server_args)
+        _check_xpu_dcp_dsa(view, model_config)
+    elif use_mla_backend(server_args):
+        _check_xpu_dcp_mla(view, model_config, attn_tp_size, dcp_size)
+    else:
+        _check_xpu_dcp_mha(view, model_config, tp_size, dcp_size, attn_tp_size)
+
 
 def handle_attention_backend_compatibility(server_args: Any):
 
@@ -122,6 +258,8 @@ def handle_attention_backend_compatibility(server_args: Any):
     # Split-backend override + default fill.
     run_post_process_pass(server_args, _attention_backend_default)
 
+    handle_mlu_attention_backend_compatibility(server_args)
+    handle_mlu_graph_backend_compatibility(server_args)
     handle_sail_attention_backend_compatibility(server_args)
 
     # Torch native and flex attention backends
@@ -240,38 +378,22 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "requires SM100 (trtllm-gen context kernel): the SM90/SM120 "
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
+        if decode_backend == "trtllm_mha" and cfg.dcp_size > 1:
+            # Only plain decode merges the per-rank LSE; trtllm-gen (SM100) returns it.
+            if (
+                prefill_backend == "trtllm_mha"
+                or cfg.speculative_algorithm is not None
+                or not get_platform().is_sm100
+            ):
+                raise ValueError(
+                    "--dcp-size > 1 with the TRTLLM MHA decode backend needs SM100, "
+                    "a separate prefill backend (e.g. --prefill-attention-backend "
+                    "triton) and no speculative decoding."
+                )
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
 
     run_post_process_pass(server_args, _fa4_page_constraint)
-
-    # AMD platforms backends
-    if resolved_view(server_args).attention_backend == "aiter":
-        if model_config.context_len > 8192:
-            # Check whether the operator supplied a memory fraction using
-            # the raw input snapshot; resolution may have filled the value in.
-            explicit_mem_fraction = (
-                getattr(server_args, "_raw_input", None) or {}
-            ).get("mem_fraction_static") is not None
-            if (
-                explicit_mem_fraction
-                and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
-            ):
-                logger.warning(
-                    "attention_backend=aiter with context_len=%d (>8192) normally "
-                    "scales mem_fraction_static by 0.85 to reserve non-static "
-                    "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
-                    "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
-                    "is left for attention workspace and CUDA graphs.",
-                    model_config.context_len,
-                    cfg.mem_fraction_static,
-                )
-            else:
-                declare_resolution(
-                    server_args,
-                    "_handle_attention_backend_compatibility",
-                    mem_fraction_static=cfg.mem_fraction_static * 0.85,
-                )
 
     # Other platforms backends
     run_post_process_pass(server_args, _attention_backend_platform_fallbacks)
@@ -284,27 +406,147 @@ def handle_attention_backend_compatibility(server_args: Any):
         _check_xpu_dcp(server_args, model_config)
 
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
+    handle_xpu_attention_backend_compatibility(server_args)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
+
+
+def ssm_state_dtype(server_args: Any) -> str:
+    """The SSM state dtype the model's linear-attention pool is built with:
+    ``--mamba-ssm-dtype``, else ``linear_state_dtype``.
+    """
+    import torch
+
+    from sglang.srt.configs.hybrid_arch import linear_state_dtype
+
+    cfg = resolving_view(server_args)
+    if cfg.mamba_ssm_dtype is not None:
+        return cfg.mamba_ssm_dtype
+    dtype = linear_state_dtype(model_config_of(server_args))
+    return {
+        torch.float32: "float32",
+        torch.bfloat16: "bfloat16",
+        torch.float16: "float16",
+    }[dtype]
+
+
+def _uses_kda_backend(server_args: Any) -> bool:
+    """Whether the model builds ``KDAAttnBackend`` (Kimi-Linear, Bailing KDA,
+    GLM-5-Next), using the same classification as backend construction."""
+    from sglang.srt.configs.hybrid_arch import glm5_next_config, kimi_linear_config
+
+    model_config = model_config_of(server_args)
+    return (
+        kimi_linear_config(model_config) is not None
+        or glm5_next_config(model_config) is not None
+    )
+
+
+def _handle_npu_gdn_speculative_ssm_dtype(cfg: Any, server_args: Any) -> None:
+    """Ensure GDN speculative verify on Ascend NPU uses bfloat16 SSM states.
+
+    ``AscendGDNAttnBackend`` routes target verification through
+    ``recurrent_gated_delta_rule``, which requires ``bfloat16`` for both the
+    persistent and intermediate SSM states across supported Ascend generations.
+    Default ``mamba_ssm_dtype`` to ``bfloat16`` when the user did not
+    explicitly request an incompatible dtype, and fail fast otherwise.
+    """
+    if not get_platform().is_npu:
+        return
+    algo = (cfg.speculative_algorithm or "").upper()
+    if not algo or algo == "NONE":
+        return
+
+    from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
+
+    model_config = model_config_of(server_args)
+    hf_config = getattr(model_config, "hf_config", None)
+    if hf_config is None or not hasattr(hf_config, "get_text_config"):
+        return
+    gdn_config = hybrid_gdn_config(model_config)
+    if gdn_config is None:
+        return
+
+    if cfg.mamba_ssm_dtype is not None:
+        if cfg.mamba_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "GDN speculative decoding on Ascend NPU requires "
+                "--mamba-ssm-dtype bfloat16 (recurrent_gated_delta_rule only "
+                f"supports bfloat16 SSM states), got {cfg.mamba_ssm_dtype!r}."
+            )
+        return
+
+    env_ssm_dtype = envs.SGLANG_MAMBA_SSM_DTYPE.get()
+    if env_ssm_dtype:
+        if env_ssm_dtype != "bfloat16":
+            raise ValueError(
+                "GDN speculative decoding on Ascend NPU requires "
+                "bfloat16 SSM states (recurrent_gated_delta_rule only "
+                f"supports bfloat16), got SGLANG_MAMBA_SSM_DTYPE={env_ssm_dtype!r}. "
+                "Pass --mamba-ssm-dtype bfloat16 or set "
+                "SGLANG_MAMBA_SSM_DTYPE=bfloat16."
+            )
+        return
+
+    if ssm_state_dtype(server_args) == "bfloat16":
+        return
+
+    checkpoint_dtype = getattr(gdn_config, "mamba_ssm_dtype", None)
+    if checkpoint_dtype is not None:
+        logger.warning(
+            "Checkpoint configures mamba_ssm_dtype=%r, which is not "
+            "supported by Ascend NPU GDN speculative verify "
+            "(recurrent_gated_delta_rule requires bfloat16); "
+            "using --mamba-ssm-dtype bfloat16 instead.",
+            checkpoint_dtype,
+        )
+    else:
+        logger.info(
+            "Ascend NPU detected with GDN speculative decoding; "
+            "defaulting --mamba-ssm-dtype to bfloat16 "
+            "(recurrent_gated_delta_rule requires bfloat16 SSM states)."
+        )
+    declare_resolution(
+        server_args,
+        "_handle_linear_attn_backend",
+        mamba_ssm_dtype="bfloat16",
+    )
 
 
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
 
+    # ReplaySSM-spec builds a float32 state unless --mamba-ssm-dtype picks
+    # one; settle it before the defaults and checks below read the dtype.
+    if cfg.enable_linear_replayssm_spec and cfg.mamba_ssm_dtype is None:
+        logger.info(
+            "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
+            "float32 (cached replay uses compensated checkpoint "
+            "projection and materialization)."
+        )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            mamba_ssm_dtype="float32",
+        )
+
+    _handle_npu_gdn_speculative_ssm_dtype(cfg, server_args)
+
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
     # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
+    # ReplaySSM decodes on Triton (or Helion), so no default overrides it.
     # Fixed in FlashInfer v0.6.7: flashinfer-ai/flashinfer#2810
     if (
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
+        and not cfg.enable_linear_replayssm
         and get_platform().is_sm100
         and cfg.mamba_ssm_dtype == "bfloat16"
-        # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
-        # as a free int64, so it reads the page-major/unified envelope-strided
-        # state correctly — the unified-memory skip is no longer needed (the
-        # page-major gate now allows flashinfer for linear-attn decode).
+        # FlashInfer's recurrent_kda computes slot offsets in 32 bits, which a
+        # unified-memory state view (strided by the whole entry) can overflow.
+        and not (cfg.enable_unified_memory and _uses_kda_backend(server_args))
     ):
         declare_resolution(
             server_args,
@@ -342,21 +584,53 @@ def handle_linear_attn_backend(server_args: Any):
             "(FlashKDA stays on prefill)."
         )
 
+    # FlyDSL also shares the choice list but has only a GDN prefill kernel.
+    if decode == "flydsl" or cfg.linear_attn_verify_backend == "flydsl":
+        raise ValueError(
+            "FlyDSL supports linear-attention prefill only. Use "
+            "--linear-attn-prefill-backend flydsl and keep decode/verify on triton."
+        )
+
     if (
         decode == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-decode-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     verify = cfg.linear_attn_verify_backend
     if verify is None and decode == "flashinfer":
         verify = "flashinfer"
+    if (
+        cfg.enable_linear_replayssm_spec
+        and verify == "flashinfer"
+        and _uses_kda_backend(server_args)
+    ):
+        if cfg.linear_attn_verify_backend == "flashinfer":
+            raise ValueError(
+                "--enable-linear-replayssm-spec with KDA cannot use "
+                "--linear-attn-verify-backend flashinfer: FlashInfer KDA "
+                "verify does not write ReplaySSM rings and requires "
+                "intermediate_ssm. Use --linear-attn-verify-backend triton "
+                "or nv_cutedsl (FlashInfer decode is still supported)."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            linear_attn_verify_backend="triton",
+        )
+        verify = "triton"
+        logger.info(
+            "--enable-linear-replayssm-spec with KDA does not support the "
+            "FlashInfer verify kernel; falling back "
+            "--linear-attn-verify-backend to triton. FlashInfer decode is "
+            "unchanged."
+        )
     if (
         pp_spec_stable_rows_enabled()
         and verify == "flashinfer"
@@ -376,14 +650,14 @@ def handle_linear_attn_backend(server_args: Any):
         )
     if (
         verify == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-verify-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     # SM100+ FlashInfer GDN prefill requires CUDA 13+ (CuTe DSL kernel)
@@ -458,7 +732,15 @@ def handle_linear_attn_backend(server_args: Any):
     # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
     # same length and folds via its own fused verify ring-write +
     # commit_kda_replayssm_after_verify.
-    if cfg.enable_linear_replayssm_spec:
+    if cfg.enable_linear_replayssm_spec and verify == "aiter":
+        raise ValueError(
+            "--enable-linear-replayssm-spec verifies through its own "
+            "ReplaySSM kernels and cannot use "
+            "--linear-attn-verify-backend aiter."
+        )
+    if cfg.enable_linear_replayssm_spec and _is_mamba2_ssd_model(server_args):
+        _validate_mamba2_replayssm_spec(cfg, server_args)
+    elif cfg.enable_linear_replayssm_spec:
         if cfg.speculative_eagle_topk not in (None, 1):
             raise ValueError(
                 "--enable-linear-replayssm-spec requires a linear draft chain "
@@ -466,12 +748,6 @@ def handle_linear_attn_backend(server_args: Any):
                 "kernel uses a strictly-lower causal mask and is invalid for "
                 "EAGLE tree verify. Got "
                 f"--speculative-eagle-topk={cfg.speculative_eagle_topk!r}."
-            )
-        if verify == "aiter":
-            raise ValueError(
-                "--enable-linear-replayssm-spec verifies through its own "
-                "ReplaySSM kernels and cannot use "
-                "--linear-attn-verify-backend aiter."
             )
         if decode not in ("triton", "flashinfer"):
             raise ValueError(
@@ -520,24 +796,106 @@ def handle_linear_attn_backend(server_args: Any):
                 "with incompatible cursor protocols (per-decode-forward vs "
                 "per-verify-commit advance)."
             )
-        if cfg.mamba_ssm_dtype is None:
-            logger.info(
-                "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
-                "float32 (cached replay uses compensated checkpoint "
-                "projection and materialization)."
-            )
-            declare_resolution(
-                server_args,
-                "_handle_linear_attn_backend",
-                mamba_ssm_dtype="float32",
-            )
-        elif cfg.mamba_ssm_dtype != "float32":
+        if cfg.mamba_ssm_dtype != "float32":
             logger.warning(
                 "--enable-linear-replayssm-spec with --mamba-ssm-dtype=%s: the "
                 "compact checkpoint is materialized after each accepted "
                 "verify window; validate long-sequence accuracy and throughput.",
                 cfg.mamba_ssm_dtype,
             )
+
+
+def _is_mamba2_ssd_model(server_args: Any) -> bool:
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+    return isinstance(mamba2_config(model_config_of(server_args)), NemotronHConfig)
+
+
+def _validate_mamba2_replayssm_spec(cfg: Any, server_args: Any) -> None:
+    import torch
+
+    from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+        MAX_DRAFT_TOKENS as MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS,
+    )
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    if cfg.speculative_algorithm is None:
+        raise ValueError(
+            "--enable-linear-replayssm-spec requires --speculative-algorithm."
+        )
+    if cfg.speculative_eagle_topk not in (None, 1):
+        raise ValueError(
+            "--enable-linear-replayssm-spec requires a linear draft chain "
+            "(--speculative-eagle-topk in {None, 1}), got "
+            f"{cfg.speculative_eagle_topk!r}."
+        )
+    if not get_platform().is_cuda:
+        raise ValueError("--enable-linear-replayssm-spec for Mamba2 requires CUDA.")
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    model_config = model_config_of(server_args)
+    config = mamba2_config(model_config)
+    conv_dtype = mamba2_state_dtype(config).conv
+    if model_config.dtype != torch.bfloat16 or conv_dtype != torch.bfloat16:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 requires BF16 activations "
+            f"and conv state, got --dtype {model_config.dtype} and "
+            f"SGLANG_MAMBA_CONV_DTYPE {conv_dtype}."
+        )
+    if getattr(config, "num_nextn_predict_layers", 0) and "mamba" in (
+        config.mtp_layers_block_type or []
+    ):
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support MTP "
+            "draft layers with Mamba mixers yet."
+        )
+    if pp_spec_stable_rows_enabled():
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "SGLANG_ENABLE_PP_SPEC yet."
+        )
+    if cfg.mamba_backend != "flashinfer":
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 runs FlashInfer's "
+            "checkpointing SSU; pass --mamba-backend flashinfer, got "
+            f"{cfg.mamba_backend!r}."
+        )
+    if cfg.enable_mamba_cache_stochastic_rounding:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "--enable-mamba-cache-stochastic-rounding yet."
+        )
+    max_draft_tokens = max_speculative_num_draft_tokens(server_args)
+    if (max_draft_tokens or 0) > MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 supports at most "
+            f"{MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS} draft tokens, got "
+            f"{max_draft_tokens}."
+        )
+    if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 requires "
+            "SGLANG_RAGGED_VERIFY_MODE=static."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "--enable-unified-memory yet."
+        )
+    if cfg.disaggregation_mode == "prefill":
+        raise ValueError(
+            "--enable-linear-replayssm-spec is not supported on a PD prefill server."
+        )
+    if cfg.enable_linear_replayssm:
+        raise ValueError(
+            "--enable-linear-replayssm-spec and --enable-linear-replayssm are "
+            "mutually exclusive."
+        )
 
 
 def handle_multi_item_scoring(server_args: Any):
@@ -624,11 +982,24 @@ def handle_deterministic_inference(server_args: Any):
                 enable_aiter_allreduce_fusion=False,
             )
 
+        # A mixed batch runs its decode tokens through the prefill (extend) kernels,
+        # so a decode step's result would depend on whether a prefill shares the batch.
+        if cfg.enable_mixed_chunk:
+            logger.warning(
+                "Disable --enable-mixed-chunk because deterministic inference is enabled."
+            )
+            declare_resolution(
+                server_args,
+                "_handle_deterministic_inference",
+                enable_mixed_chunk=False,
+            )
+
         # Moved to the resolution pipeline (arg_groups/overrides.py:
         # _deterministic_allreduce_fusion_disable), invoked here at its
         # legacy slot.
 
         run_post_process_pass(server_args, _deterministic_allreduce_fusion_disable)
+        run_post_process_pass(server_args, _deterministic_moe_runner_backend)
 
         # The forced-pytorch sampling write and the attention backend
         # fill/validation moved to the resolution pipeline
@@ -645,6 +1016,7 @@ def handle_deterministic_inference(server_args: Any):
                     "DeepseekV3ForCausalLM",
                     "DeepseekV32ForCausalLM",
                     "MistralLarge3ForCausalLM",
+                    "MistralLarge4ForCausalLM",
                     "PixtralForConditionalGeneration",
                     "GlmMoeDsaForCausalLM",
                     "Glm4MoeLiteForCausalLM",
@@ -657,8 +1029,14 @@ def handle_deterministic_inference(server_args: Any):
         run_post_process_pass(server_args, _deterministic_attention_backend)
 
         attention_backend = resolved_view(server_args).attention_backend
+        radix_supported = (
+            attention_backend in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
+        )
         if is_deepseek_model:
-            if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+            # dsa reaches this point only in the configuration the check above
+            # accepted; it runs without the radix cache (turned off below), because
+            # an extend from a cached prefix is not yet verified to match a cold one.
+            if not radix_supported and attention_backend != "dsa":
                 raise ValueError(
                     f"Currently only {RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND} attention backends are supported for deterministic inference with absorbed-MLA models. But you're using {attention_backend}."
                 )
@@ -670,7 +1048,7 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        if not radix_supported:
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,

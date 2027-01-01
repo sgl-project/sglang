@@ -3,11 +3,13 @@ title: Qwen-Image
 description: "Deploy Qwen-Image with SGLang - community contribution guide for Qwen's image generation model."
 metatags:
     description: "Deploy Qwen-Image with SGLang - community contribution guide for Qwen's image generation model."
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["bilingual typography", "complex layouts", "NVFP4"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "bilingual typography", "complex layouts", "NVFP4"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>bilingual typography</span><span>complex layouts</span><span>NVFP4</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Qwen/qwen-image.jsx';
@@ -27,6 +29,9 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) is a 20B text-to-image model built for strong prompt following and precise rendering of English and Chinese text. It is especially useful for posters, signs, diagrams, and dense layouts where typography and spatial relationships matter as much as general image quality.
 
 This page covers generation rather than editing: use Qwen-Image-Edit when an existing image, subject identity, or untouched region must be preserved. The full checkpoint is memory-heavy, while the validated ModelOpt NVFP4 release provides a supported low-precision deployment option with an expected quality tradeoff.
+
+For the pre-quantized checkpoint, use `nvidia/Qwen-Image-NVFP4` and check
+the [quantization requirements](/docs/sglang-diffusion/quantization).
 
 ## 3. Model Deployment
 
@@ -283,6 +288,21 @@ Use `--lora-path` at startup or the [LoRA management API](/docs/sglang-diffusion
 - [`flymy-ai/qwen-image-realism-lora`](https://huggingface.co/flymy-ai/qwen-image-realism-lora)
 - [`prithivMLmods/Qwen-Image-HeadshotX`](https://huggingface.co/prithivMLmods/Qwen-Image-HeadshotX)
 - [`starsfriday/Qwen-Image-EVA-LoRA`](https://huggingface.co/starsfriday/Qwen-Image-EVA-LoRA)
+
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Qwen/Qwen-Image-2512 \
+  --transformer-weights-path unsloth/Qwen-Image-2512-GGUF/qwen-image-2512-Q4_K_M.gguf \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 1024x1024: `Q4_K_M` (12.4 GiB, a per-tensor mix of Q2_K to Q8_0) runs with the DiT resident at a 20.9 GB peak, 29.6 dB PSNR against BF16 with the same seed.
 
 ## 5. Benchmark
 

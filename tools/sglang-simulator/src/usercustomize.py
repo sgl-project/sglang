@@ -2,10 +2,23 @@
 
 import os
 
-if (
-    os.environ.get("SGLANG_SIMULATOR_BOOTSTRAP") == "1"
-    and os.environ.get("SGLANG_USE_CPU_ENGINE") == "1"
-):
+
+def _is_cpu_engine_enabled() -> bool:
+    if os.environ.get("SGLANG_USE_CPU_ENGINE") == "1":
+        return True
+    if os.environ.get("SGLANG_PLATFORM"):
+        return False
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    try:
+        # Must match [project].name in python/pyproject_cpu.toml.
+        distribution("sglang-cpu")
+    except PackageNotFoundError:
+        return False
+    return True
+
+
+if os.environ.get("SGLANG_SIMULATOR_BOOTSTRAP") == "1" and _is_cpu_engine_enabled():
     import torch
 
     # Some model-specific import-time checks probe the target GPU even though
