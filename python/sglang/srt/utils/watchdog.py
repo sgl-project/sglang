@@ -104,6 +104,23 @@ class _WatchdogNoop(Watchdog):
     pass
 
 
+def _update_watchdog_window(
+    *,
+    active: bool,
+    counter: int,
+    last_counter: int,
+    last_time: float,
+    now: float,
+    timeout: float,
+) -> tuple[int, float, bool]:
+    # A disabled watchdog is paused; idle time must not count toward the next stall.
+    if not active:
+        return last_counter, now, False
+    if counter != last_counter:
+        return counter, now, False
+    return last_counter, last_time, now > last_time + timeout
+
+
 class WatchdogRaw:
     def __init__(
         self,
@@ -148,14 +165,19 @@ class WatchdogRaw:
 
         while True:
             current = time.perf_counter()
-            if self.is_active():
-                current_counter = self.get_counter()
-                if watchdog_last_counter == current_counter:
-                    if current > watchdog_last_time + self.watchdog_timeout:
-                        break
-                else:
-                    watchdog_last_counter = current_counter
-                    watchdog_last_time = current
+            active = self.is_active()
+            watchdog_last_counter, watchdog_last_time, timed_out = (
+                _update_watchdog_window(
+                    active=active,
+                    counter=self.get_counter() if active else 0,
+                    last_counter=watchdog_last_counter,
+                    last_time=watchdog_last_time,
+                    now=current,
+                    timeout=self.watchdog_timeout,
+                )
+            )
+            if timed_out:
+                break
             time.sleep(self.watchdog_timeout / 2)
 
         if self.dump_info is not None and (info_msg := self.dump_info()):
