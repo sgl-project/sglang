@@ -658,13 +658,18 @@ class FusedKVMaterializeHelper:
             else int(positions.max().item())
         )
         cos_sin_cache = self._ensure_rope_cache(max_position)
-        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
-        assert self._proj_workspace is not None
+        # Follow materialize(): a later eager prefill may replace the workspace
+        # while captured decode graphs still use their original output addresses.
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            proj_out_2d = None
+        else:
+            self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+            assert self._proj_workspace is not None
+            proj_out_2d = self._proj_workspace[:total_ctx]
 
-        proj_out_2d = self._proj_workspace[:total_ctx]
         if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
             proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
-        elif self._mm_out_supported:
+        elif self._mm_out_supported and proj_out_2d is not None:
             try:
                 torch.mm(ctx_hidden, self.flat_kv_weight.t(), out=proj_out_2d)
             except Exception:

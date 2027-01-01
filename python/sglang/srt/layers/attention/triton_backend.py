@@ -973,6 +973,7 @@ class TritonAttnBackend(AttentionBackend):
         if (
             self.verify_reads_window_kv_only
             and self.mla_dcp_window_verify is None
+            and self.gqa_draft_kv_ring_hip is None
             and len(self.window_lengths) == 1
             and 0 < bs <= 128
             and seq_lens.is_cuda
