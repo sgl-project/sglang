@@ -91,6 +91,9 @@ jobs:
       - name: Test PR early-failure cancellation
         run: node --test .github/scripts/cancel-pr-test.test.cjs
 
+      - name: Test stuck fork-PR run recovery
+        run: node --test .github/scripts/recover-stuck-fork-runs.test.cjs
+
       - name: Test stage waits
         run: node --test .github/actions/wait-for-jobs/action.test.cjs
 

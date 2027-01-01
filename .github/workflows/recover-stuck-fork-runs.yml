@@ -1,0 +1,57 @@
+name: Recover Stuck Fork PR Runs
+# Detects approved fork-PR pull_request runs (including Lint) that stay queued
+# with zero jobs (see #58941). Attempts cancel + rerun, falling back to a single
+# deduplicated PR comment if GitHub refuses to rerun the cancelled run.
+# Safe: runs main's code and reads only API metadata, never PR code or artifacts.
+
+on:
+  schedule:
+    - cron: "15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Detect stuck runs without cancelling, rerunning, or commenting"
+        type: boolean
+        default: false
+      min_queued_minutes:
+        description: "Minimum minutes a zero-job run must be queued after run_started_at"
+        type: string
+        default: "30"
+
+permissions:
+  actions: write
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: recover-stuck-fork-runs
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    if: github.repository == 'sgl-project/sglang'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Detect and recover stuck fork PR runs
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { recoverStuckForkRuns } = require(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/recover-stuck-fork-runs.cjs`
+            );
+            const dryRun = ${{ inputs.dry_run || false }};
+            const minQueuedMinutes = Number(${{ toJSON(inputs.min_queued_minutes || '30') }});
+            await recoverStuckForkRuns({
+              github,
+              context,
+              core,
+              dryRun,
+              minQueuedMinutes: Number.isFinite(minQueuedMinutes) && minQueuedMinutes > 0 ? minQueuedMinutes : 30,
+            });
