@@ -2467,6 +2467,7 @@ def load_magi2_base_dit(
                     [e._gptq_int4 if gptq else e._blackwell_fp4 for e in experts],
                     expert_files=reader.expert_files,
                     heads=shard.num_heads if headwise else 1,
+                    resident_budget_bytes=envs.SGLANG_MAGI2_PREFETCH_RESIDENT_BUDGET,
                 )
                 logger.info(
                     "[magi2] enabled expert prefetch (tier=%s, EP=%d, granularity=%s)",
