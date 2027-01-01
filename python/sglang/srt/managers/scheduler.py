@@ -5988,6 +5988,7 @@ class Scheduler(
         adder = self._create_prefill_adder(
             running_batch=running_batch,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
+            coalesce_budget=coalesce_budget,
         )
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -6115,6 +6116,7 @@ class Scheduler(
         *,
         running_batch: ScheduleBatch,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+        coalesce_budget: int = 0,
     ) -> PrefillAdder:
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
