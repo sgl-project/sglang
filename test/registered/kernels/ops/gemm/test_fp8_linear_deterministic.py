@@ -24,6 +24,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
@@ -112,8 +113,8 @@ def test_apply_fp8_linear_dynamic_per_token_is_batch_invariant(
         full_out, qinput, weight, x_scale, weight_scale, bias=bias
     )
 
-    # Test single-row, block_m boundary transitions (16, 17, 128, 129), and shuffled order.
-    for slice_m in (1, 7, 16, 17, 32, 64, 128, 129):
+    # Cover both sides of the row-tile boundaries.
+    for slice_m in (1, 7, 16, 17, 32, 33, 64, 65, 127, 128, 129):
         sub_out = apply_fp8_linear(
             input=full_x[:slice_m].contiguous(),
             weight=weight,
@@ -167,7 +168,7 @@ def test_apply_fp8_linear_static_per_tensor_is_batch_invariant(
         _assert_close_to_fp32_reference(
             full_out, qinput, weight, x_scale, weight_scale, bias=bias
         )
-        for slice_m in (1, 16, 17, 128, 129):
+        for slice_m in (1, 16, 17, 32, 33, 64, 65, 127, 128, 129):
             sub_out = fn(full_x[:slice_m].contiguous())
             torch.testing.assert_close(sub_out, full_out[:slice_m], rtol=0, atol=0)
 
