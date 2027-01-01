@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 import msgspec
 import torch
 
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    is_unrecoverable_device_error,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
@@ -83,6 +86,7 @@ class _BoundedCaptureCache:
         self.name = name
         self.max_entries = max(0, int(max_entries))
         self.evict_on_miss = evict_on_miss
+        self.sync_device_on_release: torch.device | None = None
         self.entries: OrderedDict[Any, Any] = OrderedDict()
         self.hits = 0
         self.misses = 0
@@ -113,8 +117,8 @@ class _BoundedCaptureCache:
         )
 
     def _evict_lru(self) -> None:
-        evicted_signature, evicted = self.entries.popitem(last=False)
-        self._release(evicted)
+        evicted_signature = next(iter(self.entries))
+        self.discard(evicted_signature)
         self.evictions += 1
         logger.debug(
             "Evicted VLA %s CUDA graph for signature %s (entries=%d/%d)",
@@ -137,9 +141,7 @@ class _BoundedCaptureCache:
         if self.max_entries == 0 or not self.can_admit(signature):
             self._release(entry)
             return False
-        previous = self.entries.pop(signature, None)
-        if previous is not None:
-            self._release(previous)
+        self.discard(signature)
         self.entries[signature] = entry
         self.captures += 1
 
@@ -147,12 +149,20 @@ class _BoundedCaptureCache:
             self._evict_lru()
         return True
 
-    def discard(self, signature: Any) -> None:
+    def discard(self, signature: Any, error: Exception | None = None) -> None:
+        if self.sync_device_on_release is not None:
+            # A failed eviction can surface a device error before the new key exists.
+            if error is not None and is_unrecoverable_device_error(error):
+                raise error
+            if signature in self.entries:
+                torch.cuda.synchronize(self.sync_device_on_release)
         entry = self.entries.pop(signature, None)
         if entry is not None:
             self._release(entry)
 
     def clear(self) -> None:
+        if self.sync_device_on_release is not None and self.entries:
+            torch.cuda.synchronize(self.sync_device_on_release)
         for entry in self.entries.values():
             self._release(entry)
         self.entries.clear()
@@ -226,6 +236,10 @@ class VLAPrefixGraphRunner:
         self._disabled_signatures: set[VLAPrefixGraphSignature] = set()
         self._capture_stream: torch.cuda.Stream | None = None
         self._graph_pool: Any = None
+        # A provider returns a stable owner of capture_stream and graph_pool,
+        # or None when this invocation must run eagerly.
+        self.capture_context: Callable[[], Any] | None = None
+        self.clone_output = False
 
     def cache_info(self) -> VLAGraphCacheInfo:
         return self._cache.info()
@@ -239,31 +253,32 @@ class VLAPrefixGraphRunner:
         signature: VLAPrefixGraphSignature,
         step_fn: Callable[[tuple[torch.Tensor, ...]], PrefixContext],
         inputs: tuple[torch.Tensor, ...],
+        context=None,
     ) -> _CapturedPrefixGraph:
         static_inputs = tuple(tensor.detach().clone() for tensor in inputs)
         device_module = torch.get_device_module(inputs[0].device)
-        if self._capture_stream is None:
-            self._capture_stream = device_module.Stream(device=inputs[0].device)
-        if self._graph_pool is None:
-            self._graph_pool = get_or_create_global_graph_memory_pool(device_module)
-            set_graph_pool_id(self._graph_pool)
+        if context is not None:
+            stream, pool = context.capture_stream, context.graph_pool
+        else:
+            if self._capture_stream is None:
+                self._capture_stream = device_module.Stream(device=inputs[0].device)
+            if self._graph_pool is None:
+                self._graph_pool = get_or_create_global_graph_memory_pool(device_module)
+                set_graph_pool_id(self._graph_pool)
+            stream, pool = self._capture_stream, self._graph_pool
 
         device_module.synchronize()
-        with device_module.stream(self._capture_stream), torch.inference_mode():
+        with device_module.stream(stream), torch.inference_mode():
             step_fn(static_inputs)
-        self._capture_stream.synchronize()
+        stream.synchronize()
 
         graph = torch.cuda.CUDAGraph()
         with (
-            device_module.graph(
-                cuda_graph=graph,
-                pool=self._graph_pool,
-                stream=self._capture_stream,
-            ),
+            device_module.graph(cuda_graph=graph, pool=pool, stream=stream),
             torch.inference_mode(),
         ):
             static_output = step_fn(static_inputs)
-        self._capture_stream.synchronize()
+        stream.synchronize()
         static_output.layout["mutable_graph_output"] = True
 
         captured = _CapturedPrefixGraph(
@@ -285,6 +300,15 @@ class VLAPrefixGraphRunner:
         step_fn: Callable[[tuple[torch.Tensor, ...]], PrefixContext],
         inputs: tuple[torch.Tensor, ...],
     ) -> PrefixContext:
+        context = None
+        if self.capture_context is not None:
+            context = self.capture_context()
+            if context is None:
+                return step_fn(inputs)
+            # Captured kernels retain their execution context across replays.
+            signature = replace(
+                signature, static_layout=(*signature.static_layout, context)
+            )
         if (
             not self.enabled
             or signature in self._disabled_signatures
@@ -299,7 +323,7 @@ class VLAPrefixGraphRunner:
         try:
             if captured is None:
                 self._cache.prepare_admission(signature)
-                captured = self._capture(signature, step_fn, inputs)
+                captured = self._capture(signature, step_fn, inputs, context)
                 self._cache.put(signature, captured)
             else:
                 for static_input, current_input in zip(
@@ -307,13 +331,18 @@ class VLAPrefixGraphRunner:
                 ):
                     static_input.copy_(current_input)
             captured.graph.replay()
+            if self.clone_output:
+                # A consumer may still read this batch's K/V during the next replay.
+                owned = _clone_prefix_context(captured.static_output)
+                owned.layout.pop("mutable_graph_output")
+                return owned
             torch.get_device_module(inputs[0].device).current_stream(
                 device=inputs[0].device
             ).synchronize()
             return captured.static_output
-        except Exception:
+        except Exception as exc:
+            self._cache.discard(signature, exc)
             self._disabled_signatures.add(signature)
-            self._cache.discard(signature)
             self._cache.mark_failure()
             logger.warning(
                 "VLA prefix CUDA graph disabled for signature %s",
@@ -486,9 +515,9 @@ class VLADenoiseGraphRunner:
                 captured.static_timestep.copy_(timestep)
                 captured.graph.replay()
             return captured.static_output
-        except Exception:
+        except Exception as exc:
+            self._cache.discard(signature, exc)
             self._disabled_signatures.add(signature)
-            self._cache.discard(signature)
             self._cache.mark_failure()
             logger.warning(
                 "VLA denoise CUDA graph disabled for signature %s",
@@ -581,9 +610,9 @@ class VLATensorGraphRunner:
                 static.copy_(value)
             captured.graph.replay()
             return captured.static_outputs
-        except Exception:
+        except Exception as exc:
+            self._cache.discard(signature, exc)
             self._disabled_signatures.add(signature)
-            self._cache.discard(signature)
             self._cache.mark_failure()
             logger.warning(
                 "VLA %s CUDA graph disabled for signature %s",

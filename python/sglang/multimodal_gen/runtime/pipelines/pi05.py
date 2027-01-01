@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
@@ -11,6 +13,7 @@ from sglang.multimodal_gen.runtime.models.vlas import Pi05PolicyModel
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.pi05_preprocess import (
     Pi05Preprocessor,
 )
@@ -19,12 +22,27 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAActionPostprocessStage,
     VLAObservationPreprocessStage,
     VLAPrefixEncodingStage,
+    vla_options,
+    vla_state,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.vla.overlap import resolve_stage_timings
 from sglang.multimodal_gen.runtime.vla.prefix_cache import VLAPrefixCacheManager
 
 logger = init_logger(__name__)
+
+
+def finish_vla_action_output(batch: Req, output: OutputBatch) -> None:
+    """Materialize a pinned action chunk after the batch's copy event has completed."""
+    started = time.perf_counter()
+    payload = output.output[0]
+    actions = payload["actions"].numpy()
+    output_format = str(vla_options(batch).get("output_format") or "list").lower()
+    payload["actions"] = actions if output_format == "numpy" else actions.tolist()
+    if "timings" in payload:
+        resolve_stage_timings(vla_state(batch), payload["timings"])
+        payload["timings"]["postprocess_ms"] += (time.perf_counter() - started) * 1000
 
 
 class Pi05Pipeline(ComposedPipelineBase):
@@ -110,6 +128,31 @@ class Pi05Pipeline(ComposedPipelineBase):
         self.preprocessor = Pi05Preprocessor(pipeline_config)
         self.prefix_cache = VLAPrefixCacheManager(
             max_entries=pipeline_config.prefix_cache_max_entries
+        )
+
+    def build_batch_overlap(self, scheduler, local_rank: int, gpus_per_replica: int):
+        if not scheduler.server_args.pipeline_config.enable_context_action_overlap:
+            return None
+
+        from sglang.multimodal_gen.runtime.managers.scheduler_components.vla_overlap_scheduler import (
+            VLAOverlapScheduler,
+        )
+
+        return VLAOverlapScheduler.create(
+            scheduler,
+            local_rank,
+            gpus_per_replica,
+            first_stage_sms={
+                ("NVIDIA A100-SXM4-80GB", 108): 104,
+                ("NVIDIA H200 NVL", 132): 132,
+                ("NVIDIA B300 SXM6 AC", 148): 144,
+                ("NVIDIA RTX PRO 6000 Blackwell Server Edition", 188): 176,
+            },
+            can_overlap=lambda req: (
+                "vla" in (req.extra or {})
+                and req.extra["vla"].get("rtc_guidance") is None
+            ),
+            finish=finish_vla_action_output,
         )
 
     def create_pipeline_stages(self, server_args: ServerArgs):

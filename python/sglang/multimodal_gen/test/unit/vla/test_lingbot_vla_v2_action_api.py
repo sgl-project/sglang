@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
@@ -26,6 +27,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.l
 from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAObservationPreprocessStage,
 )
+from sglang.multimodal_gen.runtime.vla.overlap import batch_overlap
 
 
 class ExampleTokenizer:
@@ -54,18 +56,22 @@ def make_processor(robotwin):
     return LingBotVLA2Processor(qwen, robotwin=robotwin)
 
 
-def test_grouped_robotwin_requests_keep_their_own_actions_and_format():
+@pytest.mark.parametrize("overlap", [False, True])
+def test_grouped_robotwin_requests_keep_their_own_actions_and_format(overlap):
     processor = make_processor(True)
     model = Mock()
-    canonical = torch.stack([torch.full((50, 55), v) for v in (-0.5, 0.5)])
-    model.predict_grouped.return_value = canonical
+    canonical = torch.stack([torch.full((50, 55), v) for v in (-0.5, -0.25, 0.5, 0.25)])
+    # A premature decode of a pending host copy would read invalid values.
+    pending = torch.full_like(canonical, torch.nan) if overlap else canonical
+    model.predict_grouped.side_effect = [pending[::2], pending[1::2]]
     requests = [
         SimpleNamespace(
             extra={
                 "vla": {
                     "observation": {},
                     "observation_batch": i,
-                    "options": {"output_format": fmt, "return_timing": False},
+                    "options": {"output_format": fmt, "return_timing": True},
+                    "timings": {"preprocess_ms": 1.0},
                 }
             },
             request_id=str(i),
@@ -83,17 +89,24 @@ def test_grouped_robotwin_requests_keep_their_own_actions_and_format():
             )
         )
     ]
-    result = LingBotActionStage(model, processor).run_grouped_requests(requests, None)
+    stage = LingBotActionStage(model, processor)
+    with batch_overlap(None, None) if overlap else nullcontext():
+        result = stage.run_grouped_requests(requests, None)
+    if overlap:
+        pending.copy_(canonical)
     assert model.predict_grouped.call_args_list == [
         call(ids, [None, None], ids, 10, quality=quality, enable_cuda_graph=True)
         for ids, quality in (([0, 2], "high"), ([1, 3], "lossless"))
     ]
-    for i, output in enumerate(result):
+    for i, (req, output) in enumerate(zip(requests, result, strict=True)):
+        if overlap:
+            stage.finish(req, output)
         row = output.output[0]
         assert row["request_id"] == str(i)
         assert isinstance(row["actions"], (list, np.ndarray)[i // 2])
+        assert row["timings"]["policy_ms"] >= 1.0
         np.testing.assert_array_equal(
-            row["actions"], processor.decode(canonical[i // 2]).numpy()
+            row["actions"], processor.decode(canonical[i]).numpy()
         )
 
 

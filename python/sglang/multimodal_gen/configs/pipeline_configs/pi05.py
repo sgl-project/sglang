@@ -50,6 +50,7 @@ class Pi05PipelineConfig(PipelineConfig):
 
     # Experimental eager completion-boundary execution; scheduler opt-in.
     enable_segmented_actions: bool = False
+    enable_context_action_overlap: bool = False
 
     enable_global_prefix_cache: bool = False
     enable_prefix_cuda_graph: bool = True
@@ -104,7 +105,7 @@ class Pi05PipelineConfig(PipelineConfig):
     )
 
     def __post_init__(self) -> None:
-        self._validate_cuda_graph_config()
+        self._validate_execution_config()
         self._validate_int8_config()
 
     def _validate_int8_config(self) -> None:
@@ -120,7 +121,12 @@ class Pi05PipelineConfig(PipelineConfig):
         if self.int8_components and self.fp8_components:
             raise ValueError("int8_components and fp8_components are exclusive")
 
-    def _validate_cuda_graph_config(self) -> None:
+    def _validate_execution_config(self) -> None:
+        if self.enable_context_action_overlap and self.enable_segmented_actions:
+            raise ValueError(
+                "enable_context_action_overlap and enable_segmented_actions "
+                "are mutually exclusive"
+            )
         try:
             buckets = list(self.prompt_token_buckets)
         except TypeError as exc:
@@ -213,7 +219,7 @@ class Pi05PipelineConfig(PipelineConfig):
 
     def check_pipeline_config(self) -> None:
         super().check_pipeline_config()
-        self._validate_cuda_graph_config()
+        self._validate_execution_config()
         if self.enable_segmented_actions and self.offload_action_expert_after_denoise:
             raise ValueError(
                 "Segmented actions do not support per-request action offload"

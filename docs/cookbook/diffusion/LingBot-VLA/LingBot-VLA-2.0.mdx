@@ -66,6 +66,8 @@ For a single eager request, set `runtime.cuda_graph` to `false` in the HTTP requ
 
 Each API request carries one observation. For a single robot, keep the default batch size of one. For independent clients, set `--batching-max-size 4` to let compatible requests share one prefix forward and one batched denoising loop. Ten-step batches of two and four can capture their own action graphs on first use, consuming extra GPU memory only when used. Other grouped sizes run eagerly. Grouped calls do not replace the single-observation graph. Batch shape can affect floating-point results; validate action quality on your workload before enabling batching.
 
+Set `enable_context_action_overlap` to `true` in the pipeline config to encode the next batch while predicting actions for the current batch. This option is off by default and requires a monolithic replica on one NVIDIA GPU with CUDA Green Context support.
+
 ## 3. Request actions
 
 Send RGB frames as integers in `[0, 255]` or floats in `[0, 1]`. SGLang uses the input dtype to preserve dark integer frames. Robbyant's reference server infers the range from the brightest pixel after resizing, which can brighten those frames.
