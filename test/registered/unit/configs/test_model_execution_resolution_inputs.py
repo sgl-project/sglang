@@ -239,26 +239,18 @@ class TestQuantConfigProbeKeepsTheLoadConfig(CustomTestCase):
             modelopt_quant=None,
             _is_already_quantized=lambda: False,
         )
-        for load_format, extra, loader_cls in (
-            (
-                LoadFormat.PRESHARDED,
-                {"presharded_path": "/presharded/target"},
-                loader.PreshardedModelLoader,
-            ),
-        ):
-            with self.subTest(load_format=load_format):
-                load_config = LoadConfig(
-                    load_format=load_format, model_loader_extra_config=extra
-                )
-                with mock.patch.object(
-                    loader, "_get_quantization_config", return_value=None
-                ):
-                    loader.model_build_quant_config(model_config, load_config)
-                self.assertEqual(load_config.load_format, load_format)
-                self.assertEqual(load_config.model_loader_extra_config, extra)
-                self.assertIsInstance(
-                    loader.get_model_loader(load_config, model_config), loader_cls
-                )
+        extra = {"presharded_path": "/presharded/target"}
+        load_config = LoadConfig(
+            load_format=LoadFormat.PRESHARDED, model_loader_extra_config=extra
+        )
+        with mock.patch.object(loader, "_get_quantization_config", return_value=None):
+            loader.model_build_quant_config(model_config, load_config)
+        self.assertEqual(load_config.load_format, LoadFormat.PRESHARDED)
+        self.assertEqual(load_config.model_loader_extra_config, extra)
+        self.assertIsInstance(
+            loader.get_model_loader(load_config, model_config),
+            loader.PreshardedModelLoader,
+        )
 
 
 if __name__ == "__main__":

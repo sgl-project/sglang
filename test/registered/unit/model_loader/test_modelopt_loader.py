@@ -38,7 +38,6 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     built_quant_config,
-    get_model_loader,
 )
 from sglang.srt.model_loader.weight_utils import (
     _modelopt_quant_section,
@@ -327,27 +326,6 @@ class TestModelOptFp4LoaderSelection(CustomTestCase):
 
                 self.assertEqual(config.get_name(), "modelopt_fp4")
                 self.assertEqual(config.is_checkpoint_nvfp4_serialized, is_serialized)
-
-    def test_unquantized_modelopt_fp4_rejects_offline_workflows(self):
-        model_config = SimpleNamespace(
-            quantization="modelopt_fp4",
-            hf_config=PretrainedConfig(),
-            _is_already_quantized=lambda: False,
-        )
-
-        # Online conversion runs through the regular per-layer weight loaders.
-        online_loader = get_model_loader(LoadConfig(), model_config)
-        self.assertIsInstance(online_loader, DefaultModelLoader)
-
-        for option in (
-            "modelopt_checkpoint_restore_path",
-            "modelopt_checkpoint_save_path",
-            "modelopt_export_path",
-        ):
-            with self.subTest(option=option):
-                load_config = LoadConfig(**{option: "/tmp/modelopt"})
-                with self.assertRaisesRegex(ValueError, "In-loader ModelOpt"):
-                    get_model_loader(load_config, model_config)
 
 
 class TestModelOptMixedPrecisionConfig(CustomTestCase):

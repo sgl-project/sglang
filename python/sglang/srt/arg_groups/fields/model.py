@@ -89,19 +89,11 @@ class Model(msgspec.Struct):
             '"safetensors" will load the weights in the safetensors format. '
             '"instanttensor" will load Safetensors weights using '
             "InstantTensor's high-performance distributed loader. "
-            '"npcache" will load the weights in pytorch format and store '
-            "a numpy cache to speed up the loading. "
             '"dummy" will initialize the weights with random values, '
             "which is mainly for profiling."
             '"gguf" will load the weights in the gguf format. '
-            '"expert_pack" is experimental and loads only the validated '
-            "DeepSeek-V4-Flash-0731 MXFP4 or text-only Kimi-K3 Q2_K GGUF "
-            "model with routed experts stored in an SSD expert pack. "
             '"bitsandbytes" will load the weights using bitsandbytes '
             "quantization."
-            '"layered" loads weights layer by layer so that one can quantize a '
-            "layer before loading another to make the peak memory envelope "
-            "smaller."
             '"presharded" performs a normal first-time load (with quantization), '
             "then dumps a per-rank/per-tensor sharded checkpoint with content "
             "deduplication into "

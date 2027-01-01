@@ -3,7 +3,6 @@ import os
 import tempfile
 import unittest
 from contextlib import nullcontext
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -356,50 +355,27 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     )
                     self.assertIsInstance(loader, expected_loader)
 
-    def test_shard_selection_preserves_modelopt_workflows(self):
-        """Raw sources need calibration; processed shards do not, even with export."""
-        from transformers import PretrainedConfig
-
-        from sglang.srt.configs.model_config import ModelConfig
-
-        with tempfile.TemporaryDirectory() as directory:
-            config = ModelConfig.__new__(ModelConfig)
-            config.model_path = directory
-            config.revision = None
-            config.quantization = "modelopt_fp8"
-            for serialized, workflow, (load_format, shard_loader) in product(
-                (False, True),
-                (
-                    None,
-                    "modelopt_export_path",
-                    "modelopt_checkpoint_restore_path",
-                    "modelopt_checkpoint_save_path",
-                ),
-                _shard_loaders(),
-            ):
-                with self.subTest(
-                    serialized=serialized, workflow=workflow, format=load_format
+    def test_shard_formats_reject_in_loader_modelopt_workflows(self):
+        """A raw source or a checkpoint workflow must fail, not load as shards."""
+        for quantized, workflow in (
+            (False, None),
+            (True, "modelopt_checkpoint_restore_path"),
+            (True, "modelopt_checkpoint_save_path"),
+            (True, "modelopt_export_path"),
+        ):
+            model_config = SimpleNamespace(
+                quantization="modelopt_fp8",
+                _is_already_quantized=lambda quantized=quantized: quantized,
+            )
+            kwargs = {workflow: "/modelopt"} if workflow else {}
+            for load_format, _ in _shard_loaders():
+                with (
+                    self.subTest(workflow=workflow, load_format=load_format),
+                    self.assertRaisesRegex(ValueError, "In-loader ModelOpt"),
                 ):
-                    # Use the real checkpoint-metadata detector, not a boolean stub.
-                    config.hf_config = PretrainedConfig()
-                    if serialized:
-                        config.hf_config.quantization_config = {
-                            "quant_method": "modelopt",
-                            "quant_algo": "FP8",
-                        }
-                    kwargs = (
-                        {workflow: os.path.join(directory, "out")} if workflow else {}
+                    loader_mod.get_model_loader(
+                        LoadConfig(load_format=load_format, **kwargs), model_config
                     )
-                    if serialized and not workflow:
-                        loader = loader_mod.get_model_loader(
-                            LoadConfig(load_format=load_format, **kwargs), config
-                        )
-                        self.assertIsInstance(loader, shard_loader)
-                    else:
-                        with self.assertRaisesRegex(ValueError, "removed"):
-                            loader_mod.get_model_loader(
-                                LoadConfig(load_format=load_format, **kwargs), config
-                            )
 
     def test_nested_metadata_matches_quant_config_loading(self):
         """Text-only quant metadata must not send processed shards to calibration."""
@@ -456,26 +432,22 @@ class TestModelOptLoaderSelection(CustomTestCase):
             config.model_path = "test-org/fp8-model"
             config.quantization = "modelopt_fp8"
             config.hf_config = PretrainedConfig()
-            for revision, serialized in (
-                (commit, True),
-                ("fp8-export", True),
-                (None, False),
-            ):
+            for revision in (commit, "fp8-export"):
                 config.revision = revision
-                parsed = config._parse_quant_hf_config()
-                self.assertEqual(parsed is not None, serialized)
+                self.assertIsNotNone(config._parse_quant_hf_config())
                 for load_format, shard_loader in _shard_loaders():
                     with self.subTest(revision=revision, load_format=load_format):
-                        if serialized:
-                            loader = loader_mod.get_model_loader(
-                                LoadConfig(load_format=load_format), config
-                            )
-                            self.assertIsInstance(loader, shard_loader)
-                        else:
-                            with self.assertRaisesRegex(ValueError, "removed"):
-                                loader_mod.get_model_loader(
-                                    LoadConfig(load_format=load_format), config
-                                )
+                        loader = loader_mod.get_model_loader(
+                            LoadConfig(load_format=load_format), config
+                        )
+                        self.assertIsInstance(loader, shard_loader)
+
+            config.revision = None
+            self.assertIsNone(config._parse_quant_hf_config())
+            with self.assertRaisesRegex(ValueError, "In-loader ModelOpt"):
+                loader_mod.get_model_loader(
+                    LoadConfig(load_format=LoadFormat.SHARDED_STATE), config
+                )
 
             # A cache miss online must ask the Hub about the same revision too.
             config.revision = "remote-export"
@@ -494,25 +466,6 @@ class TestModelOptLoaderSelection(CustomTestCase):
                         LoadConfig(load_format=LoadFormat.SHARDED_STATE), config
                     ),
                     loader_mod.ShardedStateLoader,
-                )
-
-    def test_every_modelopt_quantization_selects_the_default_loader(self):
-        """Without an explicit shard format, pre-quantized ModelOpt uses DefaultModelLoader."""
-        for quantization in (
-            "modelopt",
-            "modelopt_fp8",
-            "modelopt_fp4",
-            "modelopt_mixed",
-        ):
-            with self.subTest(quantization=quantization):
-                model_config = SimpleNamespace(
-                    quantization=quantization,
-                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
-                    _is_already_quantized=lambda: True,
-                )
-                self.assertIsInstance(
-                    loader_mod.get_model_loader(LoadConfig(), model_config),
-                    DefaultModelLoader,
                 )
 
 

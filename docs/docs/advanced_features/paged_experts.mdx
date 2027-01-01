@@ -94,7 +94,7 @@ Breakable prefill graphs run the paged MoE layers as eager breaks.
   checkpoint and revision as the target. Set an explicit resident count, speculative top-k
   of one, and a fixed draft width. The target and draft expert weights must fit in pinned
   host memory. An explicit `--paged-experts-host-memory-gb` budget covers both models.
-- **Load formats:** `--load-format auto` (the default), `safetensors`, `pt`, `npcache`,
+- **Load formats:** `--load-format auto` (the default), `safetensors`, `pt`,
   `mistral`, `fastsafetensors`, `instanttensor` and `runai_streamer`. The others are rejected
   at startup: `dummy` has no real weights, `gguf` holds GGUF-quantized experts, and the rest
   load the weights without Paged Experts' loader and post-load step.
@@ -257,7 +257,7 @@ location once.
   versions (the model's directory), and per layer its format and MoE runner, its tensors and
   the content of the source files that repack the experts (the layer's file). A change to how
   the experts are loaded reaches every expert, so the checked groups catch it without a new
-  key. The cache needs the default loader (`--load-format auto`, `safetensors`, `pt`, `npcache`,
+  key. The cache needs the default loader (`--load-format auto`, `safetensors`, `pt`,
   `mistral`, `fastsafetensors`, `instanttensor`), which reports the files it read.
 - **One set per model.** Writing a file under a new key first removes the model's directories
   under other keys and the layer's file under another layer key, also to make the space for
@@ -356,10 +356,6 @@ the sliding-window pool and fail the start. `--max-running-requests 1` reserves 
 - **Checkpoints:** the tier needs the experts' loads as views of mapped safetensors files, one
   tensor per expert (`--load-format auto`, `safetensors` or `mistral`): checkpoints that stack all
   experts in one tensor (gpt-oss) are refused.
-
-Expert packs (`--load-format expert_pack`) are a different SSD tier: prebuilt packs for
-specific models, read from SSD into a GPU cache. The disk tier needs no preparation; it serves
-checkpoints that load as mapped safetensors with one tensor per expert.
 
 ## Choosing K
 

@@ -15,11 +15,7 @@ LOAD_FORMAT_CHOICES = [
     "sharded_state",
     "presharded",
     "gguf",
-    # Experimental and intentionally narrow: expert_pack is validated only for
-    # DeepSeek-V4-Flash-0731 MXFP4 GGUF (MXFP4 experts, FP8 dense weights)
-    # and KIMI-K3-MXP4-DERISKED-Q2_K-*.gguf (Q2_K gate/up, Q3_K down weights):
-    # https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF
-    # https://huggingface.co/Blackfrost-AI/KIMI-K3-Q2_K-GGUF-ABLITERATED
+    # Removed, like npcache and layered: get_model_loader explains the error.
     "expert_pack",
     "bitsandbytes",
     "mistral",

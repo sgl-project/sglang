@@ -413,9 +413,6 @@ class Envs:
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
-    # Fallback for the expert_pack load format when --model-loader-extra-config
-    # carries no pack_path.
-    SGLANG_EXPERT_PACK_PATH = EnvStr(None)
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
@@ -3191,6 +3188,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_ENABLE_UOCR_CROP_PREFETCH": _DeprecatedEnv(
         note="Set SGLANG_UOCR_CROP_PREFETCH_MAX_MB=0 to stage crops inline."
+    ),
+    "SGLANG_EXPERT_PACK_PATH": _DeprecatedEnv(
+        note="--load-format expert_pack was removed."
     ),
     "SGLANG_MINICPM_FORCE_DENSE": _DeprecatedEnv(
         note="Select a dense --attention-backend directly. Use flashinfer instead "

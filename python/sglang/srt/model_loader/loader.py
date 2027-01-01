@@ -502,7 +502,6 @@ _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
             LoadFormat.MISTRAL,
             LoadFormat.FLASH_RL,
             LoadFormat.PRESHARDED,
-            LoadFormat.LAYERED,
         }
     ),
     "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),

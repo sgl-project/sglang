@@ -4,7 +4,7 @@ Pre-commit hook: diff-ratchet rejecting newly added bare `print()` calls in
 core runtime code under `python/sglang/srt/`.
 
 Interactive CLI demos (`entrypoints/ollama/`), debug utilities (`debug_utils/`),
-offline weight packers (`model_loader/expert_pack/`), benchmark/test files, and
+benchmark/test files, and
 `if __name__ == "__main__":` blocks are excluded. Totals over the touched files
 are compared against the base commit so moves and file splits stay neutral while
 existing debt cannot grow.
@@ -25,7 +25,6 @@ SCAN_PREFIX = "python/sglang/srt/"
 EXCLUDED_PREFIXES = (
     "python/sglang/srt/debug_utils/",
     "python/sglang/srt/entrypoints/ollama/",
-    "python/sglang/srt/model_loader/expert_pack/",
 )
 
 

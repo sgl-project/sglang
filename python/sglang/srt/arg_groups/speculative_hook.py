@@ -1261,8 +1261,7 @@ _TARGET_DOWNLOAD_DEFAULT_REVISIONS = {
 
 def _target_download_default_revision(server_args: ServerArgs) -> Optional[str]:
     """These hooks keep a local --model-path as it is, so their declaration
-    changes the path only for a repo ID. Later hooks, for example expert_pack,
-    can change the path again."""
+    changes the path only for a repo ID. Later hooks can change the path again."""
     model_path = (getattr(server_args, "_raw_input", None) or {}).get(
         "model_path", server_args.model_path
     )

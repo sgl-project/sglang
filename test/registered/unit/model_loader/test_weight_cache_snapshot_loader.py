@@ -1242,31 +1242,17 @@ class TestWeightSnapshotLoader(CustomTestCase):
             )
 
     def test_modelopt_reader_skips_matching_unquantized_snapshot(self):
-        with self.subTest(case="legacy_modelopt_quant"):
-            with self.assertRaisesRegex(ValueError, "In-loader ModelOpt calibration"):
-                self._read(
-                    model_config=_model_config(modelopt_quant="fp8"),
-                    load_config=_load_config(),
-                )
-            agree = msgspec.msgpack.decode(self.sync.calls[0].agree, type=PreLoadAgree)
-            self.assertFalse(agree.eligible)
-            self.assertEqual(self.transport.fetches, 0)
-
-        with (
-            self.subTest(case="modelopt_config_quant"),
-            mock.patch.object(
-                loader_mod.DefaultModelLoader, "load_model", _load_tiny_model
-            ),
+        with mock.patch.object(
+            loader_mod.DefaultModelLoader, "load_model", _load_tiny_model
         ):
             model = self._read(
-                model_config=_model_config(),
-                load_config=_load_config(modelopt_config=ModelOptConfig(quant="fp8")),
+                load_config=_load_config(modelopt_config=ModelOptConfig(quant="fp8"))
             )
-            agree = msgspec.msgpack.decode(self.sync.calls[0].agree, type=PreLoadAgree)
-            self.assertFalse(agree.eligible)
-            self.assertEqual(self.transport.fetches, 0)
-            self.assertIs(self.loader.origin, snapshot_loader.WeightsOrigin.RAW)
-            self.assertTrue(model.post_processed)
+        agree = msgspec.msgpack.decode(self.sync.calls[0].agree, type=PreLoadAgree)
+        self.assertFalse(agree.eligible)
+        self.assertEqual(self.transport.fetches, 0)
+        self.assertIs(self.loader.origin, snapshot_loader.WeightsOrigin.RAW)
+        self.assertTrue(model.post_processed)
 
     def test_reader_installs_without_post_processing(self):
         model = self._read(zero_copy=True)
