@@ -45,6 +45,20 @@ class TestParallelConsumers(CustomTestCase):
                 self.assertEqual((list(pp_range), list(tp_range)), (pp, tp))
                 self.assertEqual((pp_per_node, tp_per_node), (1, 2))
 
+    def test_multiple_pipeline_stages_per_node(self):
+        self._publish(tp_size=2, pp_size=4, nnodes=2)
+        for node_rank, stages in enumerate(([0, 1], [2, 3])):
+            pp, tp, _, _ = _calculate_rank_ranges(node_rank)
+            self.assertEqual((list(pp), list(tp)), (stages, [0, 1]))
+
+    def test_reject_uneven_pipeline_placement(self):
+        """A divisible world size can still leave a stage missing or out of range."""
+        for tp, pp, nodes in ((2, 3, 2), (8, 3, 4)):
+            with self.subTest(tp=tp, pp=pp, nodes=nodes):
+                self._publish(tp_size=tp, pp_size=pp, nnodes=nodes)
+                with self.assertRaisesRegex(ValueError, "--pp-size.*--nnodes"):
+                    _calculate_rank_ranges(node_rank=0)
+
     def test_logits_reassembly_uses_the_active_tp_scope(self):
         self._publish(tp_size=4)
         source = torch.arange(24).reshape(8, 3)
