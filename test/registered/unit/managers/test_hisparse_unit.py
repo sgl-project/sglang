@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -866,6 +866,21 @@ class TestHiSparseUnit(unittest.TestCase):
             hisparse_coordinator=self.coordinator,
         )
 
+        from sglang.srt.mem_cache.decode_prealloc import (
+            DecodePreallocator,
+            binds_window_tails,
+        )
+
+        queue.preallocator = DecodePreallocator(
+            self.req_to_token_pool,
+            self.allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            hisparse=self.coordinator,
+            bind_window_tails=binds_window_tails(
+                queue.token_to_kv_pool, self.allocator
+            ),
+        )
         host_indices = queue._pre_alloc(req)
         self.assertEqual(host_indices.numel(), fill_len)
         self.assertTrue(torch.all(host_indices >= 0))
@@ -953,6 +968,65 @@ class TestHiSparseUnit(unittest.TestCase):
             self._cleanup_req(req, kv_locs[i], logical_only=is_long)
 
         self._assert_sizes_restored(initial, "batch_multiple")
+
+    def test_spec_hooks_noop_when_spec_swap_disabled(self):
+        """Speculative verify/commit hooks must leave KV mappings untouched when spec_swap is disabled."""
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        initial = self._get_initial_sizes()
+        self.assertFalse(self.coordinator.spec_swap.enabled)
+
+        fill_len = max(self.page_size, 64)
+        req = _make_req("spec-disabled", list(range(fill_len)))
+        self._alloc_req_slot(req)
+        kv_loc = self._alloc_kv(req, fill_len)
+        self.coordinator.alloc_device_buffer(req)
+
+        verify_len = max(self.page_size, 4)
+        verify_loc = self.allocator.alloc_extend(
+            prefix_lens=torch.tensor([fill_len], dtype=torch.int64, device=DEVICE),
+            prefix_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
+            seq_lens=torch.tensor(
+                [fill_len + verify_len], dtype=torch.int64, device=DEVICE
+            ),
+            seq_lens_cpu=torch.tensor([fill_len + verify_len], dtype=torch.int64),
+            last_loc=kv_loc[-1:],
+            extend_num_tokens=verify_len,
+        )
+        self.assertIsNotNone(verify_loc)
+
+        mapping = self.allocator.full_to_hisparse_device_index_mapping
+        expected_verify = mapping[verify_loc].clone()
+        expected_buf = self.coordinator.req_to_device_buffer[
+            req.kv.req_pool_idx
+        ].clone()
+        self.assertTrue(torch.all(expected_verify > 0))
+
+        batch = SimpleNamespace(
+            reqs=[req],
+            req_pool_indices=torch.tensor([req.kv.req_pool_idx], device=DEVICE),
+            out_cache_loc=verify_loc[:4],
+            seq_lens=torch.tensor([fill_len], device=DEVICE),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+        self.coordinator.prepare_spec_verify(batch)
+        self.coordinator.commit_spec_accept_tokens(
+            batch, torch.tensor([[0, 1, -1, -1]], device=DEVICE)
+        )
+        self.coordinator.commit_spec_accept_lens(
+            batch, torch.tensor([2], device=DEVICE)
+        )
+        self.assertTrue(torch.equal(mapping[verify_loc], expected_verify))
+        self.assertTrue(
+            torch.equal(
+                self.coordinator.req_to_device_buffer[req.kv.req_pool_idx],
+                expected_buf,
+            )
+        )
+
+        self.allocator.free(verify_loc)
+        self._cleanup_req(req, kv_loc)
+        self._assert_sizes_restored(initial, "spec_hooks_disabled")
 
 
 class TestDSV4HiSparseEagerBackup(unittest.TestCase):

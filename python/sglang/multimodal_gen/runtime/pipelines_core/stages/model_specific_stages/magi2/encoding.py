@@ -12,6 +12,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     get_sp_group,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -29,6 +30,42 @@ _CANVAS_COLOR = (255, 255, 255)
 
 FIGURE_ONE = "<Figure 1>"
 _REFERENCE_HINT = f"The first frame refers to {FIGURE_ONE}"
+
+
+def make_rank_error_payload(
+    exc: BaseException, *, rank: int | None = None
+) -> dict[str, object]:
+    """Serialize a rank-local failure with OOM classification for cross-rank abort."""
+    from sglang.multimodal_gen.runtime.utils.device_errors import (
+        is_out_of_memory_error,
+    )
+
+    prefix = f"rank {rank}: " if rank is not None else ""
+    return {"error": f"{prefix}{exc}", "oom": is_out_of_memory_error(exc)}
+
+
+def raise_rank_error_payload(payload: dict[str, object], *, context: str) -> None:
+    """Re-raise a broadcast rank failure preserving OOM fatality."""
+    message = f"{context}: {payload['error']}"
+    if payload.get("oom"):
+        raise torch.OutOfMemoryError(message)
+    raise RuntimeError(message)
+
+
+def broadcast_rank0_tensor_dict(group, compute, *, context: str):
+    """Run ``compute`` on rank 0, broadcast the result, and propagate errors/OOMs."""
+    payload = None
+    if group.rank_in_group == 0:
+        try:
+            payload = compute()
+        except Exception as exc:
+            if group.world_size > 1:
+                group.broadcast_tensor_dict(make_rank_error_payload(exc))
+            raise
+    payload = group.broadcast_tensor_dict(payload)
+    if isinstance(payload, dict) and "error" in payload:
+        raise_rank_error_payload(payload, context=context)
+    return payload
 
 
 def resize_pad(image: Image.Image, *, height: int, width: int) -> Image.Image:
@@ -163,6 +200,7 @@ class Magi2TextEncodingStage(PipelineStage):
                 component_name="text_encoder", module=self.text_encoder
             ),
             torch.no_grad(),
+            set_forward_context(current_timestep=0, attn_metadata=None),
         ):
             output = self.text_encoder(**tokens, output_hidden_states=True)
 
@@ -172,25 +210,39 @@ class Magi2TextEncodingStage(PipelineStage):
         return [hidden[row, : int(length)] for row, length in enumerate(lengths)]
 
     def _encode_and_share(self, prompts: list[str]) -> list[torch.Tensor]:
-        """The forward stays on the CPU: staging the encoder to a card costs more than it saves, and spikes on the resident DiTs."""
+        """Only the source rank runs the encoder; residency streams its layers onto that rank's GPU."""
         sp_group = get_sp_group()
         is_src = sp_group.rank_in_group == 0
         device = get_local_torch_device()
 
         embeds: list[torch.Tensor] | None = None
+        err_payload: dict[str, object] | None = None
         if is_src:
-            embeds = [
-                embed.to(device)
-                for embed in self._encode(prompts, device=torch.device("cpu"))
-            ]
+            try:
+                embeds = self._encode(prompts, device=device)
+            except Exception as exc:
+                if sp_group.world_size == 1:
+                    raise
+                err_payload = make_rank_error_payload(exc)
 
         if sp_group.world_size == 1:
+            assert embeds is not None
             return embeds
 
         # Shapes travel first: branches are trimmed, so ranks cannot infer them.
         meta = sp_group.broadcast_object(
-            [(tuple(e.shape), e.dtype) for e in embeds] if is_src else None
+            err_payload
+            if err_payload is not None
+            else (
+                [(tuple(e.shape), e.dtype) for e in embeds]
+                if is_src and embeds is not None
+                else None
+            )
         )
+        if isinstance(meta, dict) and "error" in meta:
+            raise_rank_error_payload(
+                meta, context="MAGI-2 text encoding failed on rank 0"
+            )
         if not is_src:
             embeds = [
                 torch.empty(shape, dtype=dtype, device=device) for shape, dtype in meta
@@ -212,6 +264,9 @@ class Magi2TextEncodingStage(PipelineStage):
                 self._negative_embeds = self._encode_and_share([negative])
                 self._negative_prompt = negative
             batch.negative_prompt_embeds = list(self._negative_embeds)
+        else:
+            # No negative prompt is encoded, whatever guidance scale the request carries.
+            batch.do_classifier_free_guidance = False
 
         counts = batch.extra["magi2_ref_patch_counts"]
         if counts:
@@ -341,7 +396,8 @@ def _condition_images(batch: Req) -> list[Image.Image]:
         if isinstance(candidate, Image.Image):
             images.append(candidate)
         elif isinstance(candidate, str):
-            images.append(Image.open(candidate))
+            with Image.open(candidate) as img:
+                images.append(img.convert("RGB"))
         else:
             raise TypeError(
                 "MAGI-2 needs conditioning images as paths or PIL images, not "

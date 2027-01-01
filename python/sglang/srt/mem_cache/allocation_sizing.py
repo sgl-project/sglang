@@ -1,11 +1,5 @@
 from __future__ import annotations
 
-import functools
-import logging
-from typing import TYPE_CHECKING, List
-
-from sglang.srt.environ import envs
-from sglang.srt.mem_cache.capacity import tokens_fit
 from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
@@ -13,10 +7,8 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 
-if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
-
-logger = logging.getLogger(__name__)
+# "ahead" is a count of tokens past kv_committed_len; *_lens and row_width are
+# positions in the req_to_token row.
 
 
 def get_mamba_tracking_slots(
@@ -26,6 +18,13 @@ def get_mamba_tracking_slots(
     if not extra_buffer:
         return 0
     if lazy:
+        # A lazy boundary needs a second logical position even though it
+        # takes only one physical slot at admission. Only overlap provides it.
+        if not overlap:
+            raise ValueError(
+                "extra_buffer_lazy requires overlap scheduling. "
+                "Use extra_buffer without overlap."
+            )
         return 1
     return 2 if overlap else 1
 
@@ -36,130 +35,139 @@ def get_alloc_page_size() -> int:
     return get_schedule().page_size * get_parallel().attn_dcp_size
 
 
-def get_spec_decode_reserve() -> int:
-    """KV length a speculative decode allocation runs ahead of kv_committed_len:
-    twice one step's write, a double buffer for the overlap-mode commit lag.
-
-    Reads the bags: adaptive speculative decoding moves the step count and the
-    draft-token bound after publish, and this runs per decode batch.
-    """
-    spec = get_spec()
-    spec_steps = spec.speculative_num_steps or 1
-    spec_topk = spec.speculative_eagle_topk or 1
-    spec_tokens = max_speculative_num_draft_tokens()
-    page_size = get_alloc_page_size()
+def decode_ahead_for_config(
+    *,
+    alloc_page_size: int,
+    speculative_algorithm: str | None,
+    speculative_num_steps: int | None = None,
+    speculative_eagle_topk: int | None = None,
+    max_draft_tokens: int | None = None,
+) -> int:
+    """Pure decode-ahead calculation shared by runtime pools and pre-publish sizing."""
+    if speculative_algorithm is None:
+        return 1
+    spec_steps = speculative_num_steps or 1
+    spec_topk = speculative_eagle_topk or 1
 
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    spec_algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    spec_algo = SpeculativeAlgorithm.from_string(speculative_algorithm)
     if spec_algo.is_uno():
-        if spec_tokens is None:
+        if max_draft_tokens is None:
             raise RuntimeError("UNO requires speculative_num_draft_tokens")
         # UNO retains an additional clean-root position beside Q/F draft slots.
-        write_len = spec_tokens + 1
-    elif page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
+        write_len = max_draft_tokens + 1
+    elif alloc_page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
         # A decode step writes max(topk * num_steps, num_draft_tokens).
-        write_len = max(spec_steps * spec_topk, spec_tokens)
+        write_len = max(spec_steps * spec_topk, max_draft_tokens)
     else:
         # spec v2 tree (page>1, topk>1): worst-case page-aligned footprint per
         # topk branch is ceil((page_size-1 + num_steps) / page) pages, each branch
         # duplicated -- reserve for all topk branches.
         num_new_pages_per_topk = (
-            (page_size - 1) + spec_steps + page_size - 1
-        ) // page_size
-        write_len = max(num_new_pages_per_topk * page_size * spec_topk, spec_tokens)
+            (alloc_page_size - 1) + spec_steps + alloc_page_size - 1
+        ) // alloc_page_size
+        write_len = max(
+            num_new_pages_per_topk * alloc_page_size * spec_topk, max_draft_tokens
+        )
     return 2 * write_len
 
 
-def spec_decode_alloc_lens(reqs, *, page_size: int):
-    """Whole-page speculative decode alloc lens: nxt rounds kv_committed_len +
-    get_spec_decode_reserve() up to a page so allocated == recorded (unaligned tails
-    leak at ps>1)."""
-    reserve = get_spec_decode_reserve()
-    cur_kv_lens = [0] * len(reqs)
-    nxt_kv_lens = [0] * len(reqs)
-    num_needed_tokens = 0
-    for i, r in enumerate(reqs):
-        cur = r.kv.kv_allocated_len
-        nxt = max(
-            cur,
-            (r.kv.kv_committed_len + reserve + page_size - 1) // page_size * page_size,
-        )
-        cur_kv_lens[i] = cur
-        nxt_kv_lens[i] = nxt
-        num_needed_tokens += nxt - cur
-    return cur_kv_lens, nxt_kv_lens, num_needed_tokens
+def get_decode_ahead() -> int:
+    """Tokens a decode allocation runs ahead of kv_committed_len, before page
+    rounding: one for a non-speculative step, twice one step's write for a
+    speculative one (a double buffer for the overlap-mode commit lag).
 
-
-def get_spec_decode_reach(page_size: int) -> int:
-    """Upper bound of nxt - kv_committed_len in spec_decode_alloc_lens."""
-    return get_spec_decode_reserve() + page_size - 1
-
-
-@functools.cache
-def _spec_decode_headroom_pages(hisparse: bool) -> int:
-    pages = envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.get()
-    if pages <= 0:
-        return 0
-    if hisparse:
-        if envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.is_set():
-            logger.warning(
-                "SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES is ignored under HiSparse."
-            )
-        return 0
-    return min(pages, 8)
-
-
-def add_spec_decode_headroom_pages(
-    batch: ScheduleBatch,
-    nxt_kv_lens: List[int],
-    num_needed_tokens: int,
-) -> tuple[List[int], int]:
-    """On a step that allocates anyway, extend every request to the configured
-    pages beyond its page-aligned need in the same allocation."""
-    page_size = batch.token_to_kv_pool_allocator.page_size
-    if num_needed_tokens == 0 or page_size == 1:
-        return nxt_kv_lens, num_needed_tokens
-    pages = _spec_decode_headroom_pages(batch.hisparse_coordinator is not None)
-    if pages == 0:
-        return nxt_kv_lens, num_needed_tokens
-    row_cap = batch.req_to_token_pool.row_width // page_size * page_size
-    reserve = get_spec_decode_reserve()
-    lens = list(nxt_kv_lens)
-    extra = 0
-    for i, req in enumerate(batch.reqs):
-        need = req.kv.kv_committed_len + reserve
-        target = min(
-            row_cap,
-            (need + page_size - 1) // page_size * page_size + pages * page_size,
-        )
-        if target > lens[i]:
-            extra += target - lens[i]
-            lens[i] = target
-    if extra == 0:
-        return nxt_kv_lens, num_needed_tokens
-    # Paged extend evicts up to needed + bs pages; stay clear of that demand.
-    if not tokens_fit(
-        batch.token_to_kv_pool_allocator,
-        num_needed_tokens + len(lens) * page_size + 4 * extra,
-    ):
-        return nxt_kv_lens, num_needed_tokens
-    return lens, num_needed_tokens + extra
-
-
-def get_req_to_token_headroom() -> int:
-    """req_to_token row columns past the model context length, which admission
-    keeps the committed length within: the furthest one decode step writes past it.
-
-    A non-speculative step writes one slot per request, and a paged allocator
-    keeps the rest of that page off the row. Derived from the same bag leaves as
-    the pools beside the row, so the two agree after a post-publish override.
+    Reads the bags because adaptive speculative decoding changes the step count
+    after publish.
     """
-    if get_spec().speculative_algorithm is None:
+    spec = get_spec()
+    if spec.speculative_algorithm is None:
         return 1
-    return get_spec_decode_reach(get_alloc_page_size())
+    return decode_ahead_for_config(
+        alloc_page_size=get_alloc_page_size(),
+        speculative_algorithm=spec.speculative_algorithm,
+        speculative_num_steps=spec.speculative_num_steps,
+        speculative_eagle_topk=spec.speculative_eagle_topk,
+        max_draft_tokens=max_speculative_num_draft_tokens(),
+    )
+
+
+def decode_alloc_targets(reqs, *, page_size: int):
+    """Per-request decode alloc targets, rounded up to a whole page (an
+    unaligned tail leaks at page_size > 1). Returns (allocated_lens,
+    target_lens, num_new_tokens); a non-speculative step allocates only one
+    slot, so its demand is the page-aligned allocated..target gap, not
+    num_new_tokens."""
+    ahead = get_decode_ahead()
+    allocated_lens = [0] * len(reqs)
+    target_lens = [0] * len(reqs)
+    num_new_tokens = 0
+    for i, r in enumerate(reqs):
+        allocated = r.kv.kv_allocated_len
+        target = max(
+            allocated,
+            (r.kv.kv_committed_len + ahead + page_size - 1) // page_size * page_size,
+        )
+        allocated_lens[i] = allocated
+        target_lens[i] = target
+        num_new_tokens += target - allocated
+    return allocated_lens, target_lens, num_new_tokens
+
+
+def get_max_decode_ahead(page_size: int) -> int:
+    """Upper bound of target - kv_committed_len in decode_alloc_targets."""
+    return get_decode_ahead() + page_size - 1
+
+
+def spec_decode_headroom_pages() -> int:
+    """Pages a DFlash-family decode step takes past its page-aligned need when
+    the pool has room (SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES, at most 8)."""
+    from sglang.srt.environ import envs
+
+    return min(max(envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES.get(), 0), 8)
+
+
+def get_spec_decode_headroom(page_size: int) -> int:
+    """Rows a request can hold past `get_max_decode_ahead(page_size)`: the
+    headroom pages of the speculative algorithms that take them."""
+    spec = get_spec()
+    if spec.speculative_algorithm is None or page_size == 1:
+        return 0
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    if not algorithm.is_dflash_family():
+        return 0
+    return spec_decode_headroom_pages() * page_size
+
+
+def req_to_token_row_width(
+    context_len: int,
+    *,
+    page_size: int,
+    attn_dcp_size: int = 1,
+    speculative_algorithm: str | None = None,
+    speculative_num_steps: int | None = None,
+    speculative_eagle_topk: int | None = None,
+    max_draft_tokens: int | None = None,
+) -> int:
+    """Pre-publish counterpart of :func:`get_req_to_token_row_width`."""
+    alloc_page_size = page_size * attn_dcp_size
+    ahead = decode_ahead_for_config(
+        alloc_page_size=alloc_page_size,
+        speculative_algorithm=speculative_algorithm,
+        speculative_num_steps=speculative_num_steps,
+        speculative_eagle_topk=speculative_eagle_topk,
+        max_draft_tokens=max_draft_tokens,
+    )
+    return context_len + ahead + alloc_page_size - 1
 
 
 def get_req_to_token_row_width(context_len: int) -> int:
-    """The req_to_token row width for a model context of context_len."""
-    return context_len + get_req_to_token_headroom()
+    """Row width for a model context: admission keeps the committed length
+    within context_len, and the columns past it cover the furthest
+    decode_alloc_targets reaches. Reads the same bag leaves as the pools beside
+    the row, so the two agree after a post-publish override.
+    """
+    return context_len + get_max_decode_ahead(get_alloc_page_size())

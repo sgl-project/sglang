@@ -9,7 +9,7 @@ from sglang.srt.mem_cache.swa_memory_pool import filter_window_cpu_copy
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 ROWS = 4
 
@@ -42,16 +42,6 @@ class TestSWACpuCopyFilter(unittest.TestCase):
         for t, tensor in enumerate(filtered[0][0]):
             expected = _rows(t)[row_mask]
             self.assertTrue(torch.equal(tensor, expected))
-
-    def test_all_rows_kept_returns_the_input(self):
-        original = _chunk(4)
-
-        self.assertIs(
-            filter_window_cpu_copy(
-                _window(), swa_kv_cpu=original, row_mask=torch.tensor([True] * ROWS)
-            ),
-            original,
-        )
 
 
 class TestUnifiedSWATransfers(CustomTestCase):

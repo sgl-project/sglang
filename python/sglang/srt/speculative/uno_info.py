@@ -1,13 +1,22 @@
 from dataclasses import dataclass, field
-from typing import ClassVar, List, Optional
+from typing import ClassVar, Optional
 
 import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
-from sglang.srt.mem_cache.allocation_sizing import spec_decode_alloc_lens
+from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
+
+
+def resolve_uno_forward_width() -> int:
+    # Linear UNO stores F in speculative_num_draft_tokens; tree UNO uses steps + 1.
+    spec = get_spec()
+    if int(spec.speculative_eagle_topk or 1) > 1:
+        return int(spec.speculative_num_steps) + 1
+    return int(spec.speculative_num_draft_tokens)
 
 
 @dataclass
@@ -28,9 +37,6 @@ class UnoDraftInput(SpecInput):
     topk_p: ClassVar[Optional[torch.Tensor]] = None
     topk_index: ClassVar[Optional[torch.Tensor]] = None
     hidden_states: ClassVar[Optional[torch.Tensor]] = None
-
-    # Filled by the scheduler after an overlapped dispatch.
-    future_indices: Optional[torch.Tensor] = None
 
     # Host-side upper bound for the allocator mapping prepared for this step.
     reserved_seq_lens_cpu: Optional[torch.Tensor] = None
@@ -82,19 +88,6 @@ class UnoDraftInput(SpecInput):
         if batch_size == 0:
             return
 
-        if self.future_indices is None:
-            if self.bonus_tokens.numel() != batch_size:
-                raise RuntimeError("UNO seed count does not match decode batch size.")
-
-            if self.new_seq_lens.numel() != batch_size:
-                raise RuntimeError(
-                    "UNO frontier count does not match decode batch size."
-                )
-        elif self.future_indices.numel() != batch_size:
-            raise RuntimeError(
-                "UNO future-index count does not match decode batch size."
-            )
-
         committed_lengths: list[int] = []
 
         max_top_k = 1
@@ -126,17 +119,17 @@ class UnoDraftInput(SpecInput):
         self.max_top_k = max_top_k
         self.uniform_top_k_value = uniform_top_k_value if uniform_top_k else None
 
-        current_lengths, next_lengths, num_needed_tokens = spec_decode_alloc_lens(
+        allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
             batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
         )
 
         current_cpu = torch.tensor(
-            current_lengths,
+            allocated_lens,
             dtype=torch.int32,
             device="cpu",
         )
         next_cpu = torch.tensor(
-            next_lengths,
+            target_lens,
             dtype=torch.int32,
             device="cpu",
         )
@@ -158,7 +151,7 @@ class UnoDraftInput(SpecInput):
             cur_kv_lens_cpu=current_cpu,
             nxt_kv_lens=next_device,
             nxt_kv_lens_cpu=next_cpu,
-            num_needed_tokens=num_needed_tokens,
+            num_needed_tokens=num_new_tokens,
             batch=batch,
         )
 
@@ -172,55 +165,7 @@ class UnoDraftInput(SpecInput):
         )
         batch.seq_lens_sum = sum(committed_lengths)
         self.reserved_seq_lens_cpu = next_cpu
-        self.reserved_seq_lens_sum = sum(next_lengths)
-
-    def filter_batch(
-        self,
-        new_indices: torch.Tensor,
-        new_indices_cpu: Optional[List[int]] = None,
-    ) -> None:
-        if self.reserved_seq_lens_cpu is not None:
-            host_indices = (
-                new_indices_cpu if new_indices_cpu is not None else new_indices.cpu()
-            )
-            self.reserved_seq_lens_cpu = self.reserved_seq_lens_cpu[host_indices]
-            self.reserved_seq_lens_sum = int(self.reserved_seq_lens_cpu.sum().item())
-
-        if self.future_indices is not None:
-            self.future_indices = self.future_indices[new_indices]
-            return
-
-        self.bonus_tokens = self.bonus_tokens[new_indices]
-        self.new_seq_lens = self.new_seq_lens[new_indices]
-
-    def merge_batch(self, other: "UnoDraftInput") -> None:
-        if not isinstance(other, UnoDraftInput):
-            raise TypeError(f"Cannot merge UnoDraftInput with {type(other).__name__}.")
-
-        if self.forward_width != other.forward_width:
-            raise RuntimeError("Cannot merge UNO states with different forward widths.")
-
-        self_has_reservation = self.reserved_seq_lens_cpu is not None
-        other_has_reservation = other.reserved_seq_lens_cpu is not None
-        if self_has_reservation != other_has_reservation:
-            raise RuntimeError("Cannot merge prepared and unprepared UNO states.")
-
-        if self_has_reservation:
-            self.reserved_seq_lens_cpu = torch.cat(
-                (
-                    self.reserved_seq_lens_cpu,
-                    other.reserved_seq_lens_cpu,
-                )
-            )
-            self.reserved_seq_lens_sum = int(self.reserved_seq_lens_cpu.sum().item())
-
-        if self.future_indices is not None:
-            assert other.future_indices is not None
-            self.future_indices = torch.cat((self.future_indices, other.future_indices))
-            return
-
-        self.bonus_tokens = torch.cat((self.bonus_tokens, other.bonus_tokens))
-        self.new_seq_lens = torch.cat((self.new_seq_lens, other.new_seq_lens))
+        self.reserved_seq_lens_sum = sum(target_lens)
 
 
 @dataclass

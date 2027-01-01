@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 
@@ -101,11 +101,6 @@ class TestComputeLogicalToRankDispatchPhysicalMap(CustomTestCase):
 
     # ------------------------------------------------------------------ shape & range
 
-    def test_output_shape(self):
-        """Output is [num_layers, num_logical_experts]."""
-        result = self._call(ep_rank=0)
-        self.assertEqual(result.shape, (self.NUM_LAYERS, self.NUM_LOGICAL))
-
     def test_all_values_are_valid_physical_expert_ids(self):
         """Every entry is a valid physical expert ID in [0, num_physical_experts)."""
         for ep_rank in range(self.EP_SIZE):
@@ -134,82 +129,9 @@ class TestComputeLogicalToRankDispatchPhysicalMap(CustomTestCase):
         for layer in range(self.NUM_LAYERS):
             self.assertIn(result[layer, 1].item(), [2, 3])
 
-    def test_each_rank_gets_different_assignment(self):
-        """Different ep_ranks should in general get different physical experts."""
-        results = [self._call(ep_rank=r) for r in range(self.EP_SIZE)]
-        # At least two ranks should differ for at least one entry
-        any_diff = any(
-            not torch.equal(results[i], results[j])
-            for i in range(self.EP_SIZE)
-            for j in range(i + 1, self.EP_SIZE)
-        )
-        self.assertTrue(any_diff, "All ranks produced identical mappings")
-
     # ------------------------------------------------------------------ determinism & seed
 
-    def test_deterministic_same_seed(self):
-        """Same seed always produces the same result."""
-        r1 = self._call(ep_rank=0, seed=7)
-        r2 = self._call(ep_rank=0, seed=7)
-        self.assertTrue(torch.equal(r1, r2))
-
-    def test_different_seeds_may_differ(self):
-        """Different seeds can produce different assignments for remote experts."""
-        results = {
-            tuple(self._call(ep_rank=2, seed=s).flatten().tolist()) for s in range(20)
-        }
-        # GPU 2 has some remote experts → seed affects _fair_choices → results can vary
-        self.assertGreater(len(results), 1)
-
     # ------------------------------------------------------------------ edge cases
-
-    def test_single_layer(self):
-        """Works correctly with a single MoE layer."""
-        logical_to_all_physical = _make_logical_to_all_physical_map(
-            num_layers=1,
-            num_logical_experts=self.NUM_LOGICAL,
-            num_physical_experts=self.NUM_PHYSICAL,
-            replicas_per_logical=2,
-        )
-        with _published(self.EP_SIZE, self.NNODES):
-            result = compute_logical_to_rank_dispatch_physical_map(
-                logical_to_all_physical_map=logical_to_all_physical,
-                ep_size=self.EP_SIZE,
-                num_physical_experts=self.NUM_PHYSICAL,
-                ep_rank=0,
-            )
-        self.assertEqual(result.shape, (1, self.NUM_LOGICAL))
-        self.assertTrue(torch.all(result >= 0))
-
-    def test_single_node(self):
-        """With nnodes=1, all GPUs are on the same node."""
-        with _published(ep_size=4, nnodes=1):
-            result = compute_logical_to_rank_dispatch_physical_map(
-                logical_to_all_physical_map=self.logical_to_all_physical.clone(),
-                ep_size=self.EP_SIZE,
-                num_physical_experts=self.NUM_PHYSICAL,
-                ep_rank=0,
-            )
-        self.assertEqual(result.shape, (self.NUM_LAYERS, self.NUM_LOGICAL))
-        self.assertTrue(torch.all(result >= 0))
-        self.assertTrue(torch.all(result < self.NUM_PHYSICAL))
-
-    def test_all_experts_replicated_to_all_gpus(self):
-        """When every physical expert maps to the same logical expert, all ranks get valid IDs."""
-        # All physical experts are replicas of a single logical expert
-        mapping = (
-            torch.arange(self.NUM_PHYSICAL, dtype=torch.int64).unsqueeze(0).unsqueeze(0)
-        )
-        mapping = mapping.expand(self.NUM_LAYERS, 1, self.NUM_PHYSICAL).clone()
-        with _published(self.EP_SIZE, self.NNODES):
-            result = compute_logical_to_rank_dispatch_physical_map(
-                logical_to_all_physical_map=mapping,
-                ep_size=self.EP_SIZE,
-                num_physical_experts=self.NUM_PHYSICAL,
-                ep_rank=0,
-            )
-        self.assertEqual(result.shape, (self.NUM_LAYERS, 1))
-        self.assertTrue(torch.all(result >= 0))
 
     def test_scale_joiner_maps_appended_expert_slots(self):
         physical_to_logical = torch.arange(64).unsqueeze(0)

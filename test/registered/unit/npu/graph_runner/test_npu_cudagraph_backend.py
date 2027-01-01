@@ -1,19 +1,26 @@
 """CPU unit tests for the NPU CUDA-graph backend's Python orchestration."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as mod
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+    _target_graph_pool_scope,
+)
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
@@ -23,6 +30,7 @@ def _device_module_stub():
         current_device=mock.Mock(return_value=3),
         synchronize=mock.Mock(),
         set_device=mock.Mock(),
+        graph_pool_handle=object,
         Event=mock.Mock(),
     )
 
@@ -56,7 +64,7 @@ def _make_eagle_draft_runner(
     runner.raw_bs = raw_bs
     runner.bs = bs
     runner.model_runner = SimpleNamespace(
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 architectures=architectures, index_topk=index_topk
@@ -75,7 +83,7 @@ def _make_decode_runner(raw_bs=2, bs=2):
     runner.bs = bs
     runner.captured_req_width = 1
     runner.model_runner = SimpleNamespace(
-        kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
+        modelslim_cache_layout=None,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])
         ),
@@ -90,7 +98,122 @@ def _make_decode_runner(raw_bs=2, bs=2):
     return runner
 
 
-class TestNPUCudaGraphBackend(unittest.TestCase):
+class TestDSparkGraphPool(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.stream = object()
+        self.target = self._backend(False)
+        self.draft = self._backend(True)
+        draft_runner = self.draft._decode_runner
+        draft_runner.stream = self.stream
+        draft_runner.backend = self.draft
+        draft_runner.model_runner.decode_cuda_graph_runner = draft_runner
+        with self.draft.capture_session(self.stream):
+            pass
+
+    def _pool_scope(self, target, verify_mode="static"):
+        return (
+            _target_graph_pool_scope(
+                device="npu",
+                capture_decode_cuda_graph=True,
+                verify_mode=verify_mode,
+                draft_model_runner=self.draft._decode_runner.model_runner,
+                target_model_runner=target._decode_runner.model_runner,
+            )
+            or nullcontext()
+        )
+
+    def _backend(self, is_draft):
+        runner = SimpleNamespace(
+            device_module=_device_module_stub(),
+            model_runner=SimpleNamespace(is_draft_worker=is_draft),
+            capture_forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+        backend, _ = _make_backend(runner)
+        backend._memory_saver_adapter = mod.TorchMemorySaverAdapter.create(enable=False)
+        self.addCleanup(backend.cleanup)
+        return backend
+
+    def test_scoped_pair_and_replay_order(self):
+        other = self._backend(False)
+        with (
+            envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.override(True),
+            self._pool_scope(self.target),
+            self.target.capture_session(self.stream),
+            other.capture_session(self.stream),
+        ):
+            self.assertIs(self.draft._pool, self.target._pool)
+            self.assertIsNot(other._pool, self.target._pool)
+        self.assertIsNone(get_forward().npu_dspark_graph_pair)
+        self.assertIsNotNone(self.target._replay_order)
+        self.assertIs(self.draft._replay_order, self.target._replay_order)
+
+        # A stream switch must order both directions, including the next step.
+        waits = []
+        draft_stream = SimpleNamespace(wait_stream=lambda s: waits.append(("D", s)))
+        target_stream = SimpleNamespace(wait_stream=lambda s: waits.append(("T", s)))
+        self.draft._device_module.current_stream = lambda: draft_stream
+        self.target._device_module.current_stream = lambda: target_stream
+        for backend in (self.draft, self.target, self.target, self.draft):
+            with backend.replay_session():
+                pass
+        self.assertEqual(waits, [("T", draft_stream), ("D", target_stream)])
+
+    def test_disabled_or_incompatible_capture_keeps_private_pool(self):
+        for case in (
+            "disabled",
+            "compact",
+            "mid_fold",
+            "device",
+            "stream",
+            "memory_saver",
+        ):
+            target = self._backend(False)
+            verify_mode = "compact" if case == "compact" else "static"
+            if case == "device":
+                target._device_id += 1
+            if case == "memory_saver":
+                target._memory_saver_adapter = SimpleNamespace(enabled=True)
+            with (
+                self.subTest(case=case),
+                envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.override(case != "disabled"),
+                envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.override(case == "mid_fold"),
+                self._pool_scope(target, verify_mode),
+                target.capture_session(object() if case == "stream" else self.stream),
+            ):
+                self.assertIsNot(target._pool, self.draft._pool)
+
+    def test_failed_capture_does_not_publish_pool_to_retry(self):
+        """A retry on another stream must not reuse a failed capture's shared pool."""
+        key = ShapeKey(size=2)
+        with (
+            mock.patch.dict("sys.modules", torch_npu=mock.Mock()),
+            mock.patch.object(torch, "npu", create=True),
+            envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.override(True),
+            self.assertRaisesRegex(RuntimeError, "capture failed"),
+            self._pool_scope(self.target),
+            self.target.capture_session(self.stream),
+        ):
+            self.assertIs(self.draft._pool, self.target._pool)
+            self.target.capture_one(key, lambda: "partial")
+            self.assertTrue(self.target.can_run(None, key))
+            raise RuntimeError("capture failed")
+        self.assertIsNone(get_forward().npu_dspark_graph_pair)
+        self.assertIsNone(self.target._capture_stream)
+        self.assertIsNone(self.target._pool)
+        self.assertIsNone(self.target._replay_order)
+        self.assertIsNone(self.draft._replay_order)
+        self.assertFalse(self.target.can_run(None, key))
+        self.assertNotIn(key, self.target._outputs)
+
+        with self.target.capture_session(object()):
+            self.assertIsNotNone(self.target._pool)
+            self.assertIsNot(self.draft._pool, self.target._pool)
+        self.assertIsNone(self.target._replay_order)
+        self.assertIsNone(self.draft._replay_order)
+
+
+class TestNPUCudaGraphBackend(CustomTestCase):
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()
         graph = mock.Mock()
@@ -181,7 +304,8 @@ class TestNPUCudaGraphBackend(unittest.TestCase):
             shape_key,
             SimpleNamespace(
                 forward_mode=SimpleNamespace(
-                    is_target_verify=mock.Mock(return_value=False)
+                    is_target_verify=mock.Mock(return_value=False),
+                    is_idle=mock.Mock(return_value=False),
                 ),
                 seq_lens_cpu=torch.tensor([5, 3]),
             ),

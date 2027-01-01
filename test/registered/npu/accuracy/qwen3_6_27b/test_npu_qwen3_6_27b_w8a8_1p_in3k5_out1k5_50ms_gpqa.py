@@ -35,6 +35,7 @@ QWEN3_6_27B_3K5_1K5_ENVS = {
     "SGLANG_SET_CPU_AFFINITY": "1",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "0",
     "ASCEND_USE_FIA": "1",
+    "GDN_ATTN_BACKEND_TRITON": "1",
 }
 
 QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
@@ -65,11 +66,7 @@ QWEN3_6_27B_3K5_1K5_OTHER_ARGS = [
     2,
     8,
     16,
-    32,
-    40,
-    45,
-    50,
-    54,
+    24,
     "--enable-multimodal",
     "--quantization",
     "modelslim",
@@ -102,14 +99,15 @@ class TestNPUQwen3_6_27B_1P_In3k5_Out1k5_gpqa(TestNpuAccuracyTestCaseBase):
     envs = QWEN3_6_27B_3K5_1K5_ENVS
     other_args = QWEN3_6_27B_3K5_1K5_OTHER_ARGS
     max_retries = 2
-    accuracy = 0.878
+    # Accuracy metric referenced from https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8
+    accuracy = 0.854
     datasets = ["gpqa_diamond"]
     few_shot_num = 0
-    # Smaller eval batches keep pinned host memory spikes low.
-    eval_batch_size = 8
+    eval_batch_size = 16
     generation_config = {
-        "max_tokens": 81920,
-        "temperature": 0,
+        "max_tokens": 131072,
+        "temperature": 1,
+        "top_p": 0.95,
         "extra_body": {
             "chat_template_kwargs": {"enable_thinking": True},
         },

@@ -2,7 +2,7 @@
 
 ``SGLANG_JIT_DISABLE_FAST_MATH`` drops nvcc's ``--use_fast_math`` and
 ``-use_fast_math`` from a CUDA build the way the HIP path always has. The build
-is intercepted at ``BuildSpec``, before ninja or the cache see it, so the flags
+is intercepted at ``ninja.generate``, before ninja or the cache see it, so the flags
 asserted on are exactly the ones that would have reached the compiler.
 """
 
@@ -61,16 +61,16 @@ def _cuda_cflags(monkeypatch, *, hip: bool, extra: List[str] | None) -> Tuple[st
     monkeypatch.setattr(
         loader,
         "get_default_target_flags",
-        lambda arch: [arch.jit_flag, "-std=c++20"],
+        lambda arch, *, with_device=False: [arch.jit_flag, "-std=c++20"],
     )
     monkeypatch.delenv("SGLANG_JIT_LOG_RESOURCE_USAGE", raising=False)
     monkeypatch.delenv("SGLANG_JIT_ENABLE_LINEINFO", raising=False)
     monkeypatch.delenv("SGLANG_JIT_DEBUG_TRACE", raising=False)
 
-    def record(**kwargs):
-        raise _Intercepted(kwargs["cuda_cflags"])
+    def record(spec):
+        raise _Intercepted(spec.cuda_cflags)
 
-    monkeypatch.setattr(loader, "BuildSpec", record)
+    monkeypatch.setattr(loader.ninja, "generate", record)
     with pytest.raises(_Intercepted) as caught:
         loader.load_jit("fast_math_probe", extra_cuda_cflags=extra)
     return caught.value.args[0]

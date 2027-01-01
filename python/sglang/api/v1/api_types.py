@@ -1473,6 +1473,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, frozen=True):
     beam_width: Optional[int] = None
     watermark: Optional[WatermarkRequestConfig] = None
     choice: List[str] = []
+    use_remaining_context: Optional[bool] = None
+    ignore_stop_in_reasoning: Optional[bool] = False
+    stop_token_ids_only: Optional[bool] = False
 
     @classmethod
     def from_json_value(cls, value: Any) -> "SamplingParams":
@@ -1543,6 +1546,8 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     routed_experts_start_len: int = 0
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
+    encoder_handoff: Optional[Any] = None
+    initial_reasoning_state: Optional[str] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -1726,6 +1731,19 @@ class GenerateStreamError(msgspec.Struct, kw_only=True, frozen=True):
     def to_json_value(self) -> Dict[str, Any]:
         """Encode to a JSON-ready value (json.dumps-compatible)."""
         return encode_GenerateStreamError(self)
+
+
+class PrefillStarted(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.PrefillStarted: JSON object (unknown keys ignored)."""
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "PrefillStarted":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_PrefillStarted(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_PrefillStarted(self)
 
 
 class MediaRef(msgspec.Struct, kw_only=True, frozen=True):
@@ -3108,8 +3126,8 @@ class OpenAiClassifyData(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.OpenAiClassifyData: JSON object (unknown keys ignored)."""
 
     index: int = 0
-    label: str = ""
-    probs: List[float] = []
+    label: Optional[StringOrList] = None
+    probs: Optional[OpenAiClassifyProbabilities] = None
     num_classes: int = 0
 
     @classmethod
@@ -4274,6 +4292,7 @@ class GetServerInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     skip_tokenizer_init: bool = False
     num_reserved_tokens: int = 0
     instance_id: str = ""
+    proto_version: str = ""
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetServerInfoResponse":
@@ -4308,6 +4327,8 @@ class DeploymentInfo(msgspec.Struct, kw_only=True, frozen=True):
     hicache_host_total_tokens: Optional[int] = None
     kv_event_sources: List[KvEventSource] = []
     node_listeners: List[NodeRustListener] = []
+    grpc_kv_events_block_size: Optional[int] = None
+    disaggregation_decode_allocation_policy: Optional[str] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "DeploymentInfo":
@@ -4500,6 +4521,12 @@ OpenAiEmbeddingVector = Union[DoubleList, str]
 
 # sglang.api.v1.OpenAiClassifyInput: JSON: the value's shape picks the arm.
 OpenAiClassifyInput = Union[str, StringList, TokenIds]
+
+# sglang.api.v1.OpenAiClassifyProbabilityRows: JSON bare array.
+OpenAiClassifyProbabilityRows = List[DoubleList]
+
+# sglang.api.v1.OpenAiClassifyProbabilities: JSON: the value's shape picks the arm.
+OpenAiClassifyProbabilities = Union[DoubleList, OpenAiClassifyProbabilityRows]
 
 # sglang.api.v1.OpenAiScoreQuery: JSON: the value's shape picks the arm.
 OpenAiScoreQuery = Union[str, TokenIds]
@@ -6847,7 +6874,7 @@ def encode_FinishReason(v: FinishReason) -> Any:
     raise TypeError(f"FinishReason: unsupported value {type(v).__name__}")
 
 
-_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice",)
+_FIELDS_SamplingParams = ("max_new_tokens", "stop", "stop_token_ids", "stop_regex", "temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_new_tokens", "n", "json_schema", "regex", "ebnf", "structural_tag", "ignore_eos", "skip_special_tokens", "spaces_between_special_tokens", "no_stop_trim", "stream_interval", "logit_bias", "sampling_seed", "custom_params", "beam_width", "watermark", "choice", "use_remaining_context", "ignore_stop_in_reasoning", "stop_token_ids_only",)
 
 
 def decode_SamplingParams(value: Any) -> SamplingParams:
@@ -6910,6 +6937,12 @@ def decode_SamplingParams(value: Any) -> SamplingParams:
             kw["watermark"] = None if x is None else decode_WatermarkRequestConfig(x)
         elif key == "choice":
             kw["choice"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
+        elif key == "use_remaining_context":
+            kw["use_remaining_context"] = None if x is None else _expect_bool(x, expected="a boolean")
+        elif key == "ignore_stop_in_reasoning":
+            kw["ignore_stop_in_reasoning"] = False if x is None else _expect_bool(x, expected="a boolean")
+        elif key == "stop_token_ids_only":
+            kw["stop_token_ids_only"] = False if x is None else _expect_bool(x, expected="a boolean")
         else:
             raise _unknown_field(key, fields=_FIELDS_SamplingParams)
     return SamplingParams(**kw)
@@ -6972,6 +7005,12 @@ def encode_SamplingParams(v: SamplingParams) -> Dict[str, Any]:
         d["watermark"] = encode_WatermarkRequestConfig(v.watermark)
     if v.choice:
         d["choice"] = list(v.choice)
+    if v.use_remaining_context is not None:
+        d["use_remaining_context"] = v.use_remaining_context
+    if v.ignore_stop_in_reasoning is not None:
+        d["ignore_stop_in_reasoning"] = v.ignore_stop_in_reasoning
+    if v.stop_token_ids_only is not None:
+        d["stop_token_ids_only"] = v.stop_token_ids_only
     return d
 
 
@@ -7086,6 +7125,10 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["return_sampling_mask"] = None if x is None else decode_BoolOrList(x)
         elif key == "modalities":
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
+        elif key == "encoder_handoff":
+            kw["encoder_handoff"] = x
+        elif key == "initial_reasoning_state":
+            kw["initial_reasoning_state"] = None if x is None else _expect_str(x, expected="a string")
     return GenerateRequest(**kw)
 
 
@@ -7167,6 +7210,10 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["return_sampling_mask"] = encode_BoolOrList(v.return_sampling_mask)
     if v.modalities is not None:
         d["modalities"] = encode_OptionalStringList(v.modalities)
+    if v.encoder_handoff is not None:
+        d["encoder_handoff"] = v.encoder_handoff
+    if v.initial_reasoning_state is not None:
+        d["initial_reasoning_state"] = v.initial_reasoning_state
     return d
 
 
@@ -7522,6 +7569,16 @@ def encode_GenerateStreamError(v: GenerateStreamError) -> Dict[str, Any]:
         d["error"] = encode_ErrorBody(v.error)
     if v.index is not None:
         d["index"] = v.index
+    return d
+
+
+def decode_PrefillStarted(value: Any) -> PrefillStarted:
+    m = _expect_map(value, expected="struct PrefillStarted")
+    return PrefillStarted()
+
+
+def encode_PrefillStarted(v: PrefillStarted) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
     return d
 
 
@@ -10296,6 +10353,34 @@ def encode_OpenAiClassifyRequest(v: OpenAiClassifyRequest) -> Dict[str, Any]:
     return d
 
 
+def decode_OpenAiClassifyProbabilityRows(value: Any) -> OpenAiClassifyProbabilityRows:
+    return [decode_DoubleList(e) for e in _expect_seq(value, expected="a sequence")]
+
+
+def encode_OpenAiClassifyProbabilityRows(v: OpenAiClassifyProbabilityRows) -> List[Any]:
+    return [encode_DoubleList(e) for e in v]
+
+
+def decode_OpenAiClassifyProbabilities(value: Any) -> OpenAiClassifyProbabilities:
+    if isinstance(value, list):
+        if not value:
+            return decode_DoubleList(value)
+        if _is_int(value[0]) or _is_number(value[0]):
+            return decode_DoubleList(value)
+        if isinstance(value[0], list):
+            return decode_OpenAiClassifyProbabilityRows(value)
+        raise _invalid_type(value, expected="one of the OpenAiClassifyProbabilities list shapes")
+    raise _invalid_type(value, expected="one of the OpenAiClassifyProbabilities shapes")
+
+
+def encode_OpenAiClassifyProbabilities(v: OpenAiClassifyProbabilities) -> Any:
+    if isinstance(v, list) and (not v or _is_int(v[0]) or _is_number(v[0])):
+        return encode_DoubleList(v)
+    if isinstance(v, list) and bool(v) and (isinstance(v[0], list)):
+        return encode_OpenAiClassifyProbabilityRows(v)
+    return v
+
+
 def decode_OpenAiClassifyData(value: Any) -> OpenAiClassifyData:
     m = _expect_map(value, expected="struct OpenAiClassifyData")
     kw: Dict[str, Any] = {}
@@ -10303,9 +10388,9 @@ def decode_OpenAiClassifyData(value: Any) -> OpenAiClassifyData:
         if key == "index":
             kw["index"] = _expect_int(x, expected="i64")
         elif key == "label":
-            kw["label"] = _expect_str(x, expected="a string")
+            kw["label"] = None if x is None else decode_StringOrList(x)
         elif key == "probs":
-            kw["probs"] = [] if x is None else [_expect_float(e, expected="f64") for e in _expect_seq(x, expected="a sequence")]
+            kw["probs"] = None if x is None else decode_OpenAiClassifyProbabilities(x)
         elif key == "num_classes":
             kw["num_classes"] = _expect_int(x, expected="i64")
     return OpenAiClassifyData(**kw)
@@ -10314,9 +10399,10 @@ def decode_OpenAiClassifyData(value: Any) -> OpenAiClassifyData:
 def encode_OpenAiClassifyData(v: OpenAiClassifyData) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["index"] = v.index
-    d["label"] = v.label
-    if v.probs:
-        d["probs"] = [float(e) for e in v.probs]
+    if v.label is not None:
+        d["label"] = encode_StringOrList(v.label)
+    if v.probs is not None:
+        d["probs"] = encode_OpenAiClassifyProbabilities(v.probs)
     d["num_classes"] = v.num_classes
     return d
 
@@ -12130,6 +12216,8 @@ def decode_GetServerInfoResponse(value: Any) -> GetServerInfoResponse:
             kw["num_reserved_tokens"] = _expect_uint(x, expected="u64")
         elif key == "instance_id":
             kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "proto_version":
+            kw["proto_version"] = _expect_str(x, expected="a string")
     return GetServerInfoResponse(**kw)
 
 
@@ -12154,6 +12242,7 @@ def encode_GetServerInfoResponse(v: GetServerInfoResponse) -> Dict[str, Any]:
     d["skip_tokenizer_init"] = v.skip_tokenizer_init
     d["num_reserved_tokens"] = v.num_reserved_tokens
     d["instance_id"] = v.instance_id
+    d["proto_version"] = v.proto_version
     return d
 
 
@@ -12201,6 +12290,10 @@ def decode_DeploymentInfo(value: Any) -> DeploymentInfo:
             kw["kv_event_sources"] = [] if x is None else [decode_KvEventSource(e) for e in _expect_seq(x, expected="a sequence")]
         elif key == "node_listeners":
             kw["node_listeners"] = [] if x is None else [decode_NodeRustListener(e) for e in _expect_seq(x, expected="a sequence")]
+        elif key == "grpc_kv_events_block_size":
+            kw["grpc_kv_events_block_size"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "disaggregation_decode_allocation_policy":
+            kw["disaggregation_decode_allocation_policy"] = None if x is None else _expect_str(x, expected="a string")
     return DeploymentInfo(**kw)
 
 
@@ -12237,6 +12330,10 @@ def encode_DeploymentInfo(v: DeploymentInfo) -> Dict[str, Any]:
         d["kv_event_sources"] = [encode_KvEventSource(e) for e in v.kv_event_sources]
     if v.node_listeners:
         d["node_listeners"] = [encode_NodeRustListener(e) for e in v.node_listeners]
+    if v.grpc_kv_events_block_size is not None:
+        d["grpc_kv_events_block_size"] = v.grpc_kv_events_block_size
+    if v.disaggregation_decode_allocation_policy is not None:
+        d["disaggregation_decode_allocation_policy"] = v.disaggregation_decode_allocation_policy
     return d
 
 
