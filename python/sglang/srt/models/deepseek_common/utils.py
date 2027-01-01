@@ -156,12 +156,17 @@ def is_wint4afp8_or_wint4a16_config(
 
     if not isinstance(quant_config, CompressedTensorsConfig):
         return False
-    linear_scheme = quant_config.target_scheme_map.get("Linear", {})
-    weight_quant = linear_scheme.get("weights")
-    input_quant = linear_scheme.get("input_activations")
-    return quant_config._is_wint4afp8(
-        weight_quant, input_quant
-    ) or quant_config._is_wint4abf16(weight_quant, input_quant)
+    for scheme in quant_config.target_scheme_map.values():
+        if not scheme:
+            continue
+        weight_quant = scheme.get("weights")
+        input_quant = scheme.get("input_activations")
+        scheme_format = scheme.get("format")
+        if quant_config._is_wint4afp8(
+            weight_quant, input_quant, scheme_format
+        ) or quant_config._is_wint4abf16(weight_quant, input_quant, scheme_format):
+            return True
+    return False
 
 
 # Formats whose qweight / qzeros / scales put the output dim last

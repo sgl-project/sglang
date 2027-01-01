@@ -110,7 +110,9 @@ class TestEngramDPExchangeInPrefillGraph(CustomTestCase):
             self.assertEqual(recv.shape, incoming.shape)
             recv.copy_(incoming)
 
-        tp_group = SimpleNamespace(device_group=object(), all_to_all_single=exchange)
+        tp_group = SimpleNamespace(
+            device_group=object(), rank_in_group=rank, all_to_all_single=exchange
+        )
         parallel = SimpleNamespace(tp_group=tp_group, tp_rank=rank, attn_dp_rank=rank)
         with (
             mock.patch.object(engram_module, "get_parallel", return_value=parallel),

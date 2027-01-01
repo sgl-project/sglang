@@ -136,7 +136,7 @@ class Step3p5AMultiTokenPredictor(nn.Module):
 # Chain-style multi-layer MTP (standard Step-3.5 Flash design):
 # each MTP layer consumes the hidden states produced by the preceding MTP layer,
 # while layer-0 consumes the hidden states from the target model.
-# The chain propagation is driven by MultiLayerEagleDraftWorker via the
+# The chain propagation is driven by MultiLayerEagleWorkerV2 via the
 # ``chain_mtp_hidden_states`` flag: between speculative steps it overwrites
 # ``forward_batch.spec_info.hidden_states`` (and the CUDA-graph hidden_states
 # buffer in the draft-extend graph) with the previous layer's

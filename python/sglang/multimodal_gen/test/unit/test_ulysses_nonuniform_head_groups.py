@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -218,12 +219,11 @@ def test_sm100_world2_caps_high_head_auto_groups_and_preserves_other_shapes_and_
 
 
 def test_serialize_group_attention_defaults_sm100_and_respects_override():
-    from sglang.multimodal_gen import envs
+    env_var = "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN"
+    unset_env = {k: v for k, v in os.environ.items() if k != env_var}
 
     with (
-        mock.patch.object(
-            envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", None
-        ),
+        mock.patch.dict(os.environ, unset_env, clear=True),
         mock.patch.object(torch.cuda, "is_available", return_value=True),
         mock.patch.object(torch.cuda, "current_device", return_value=0),
     ):
@@ -239,9 +239,7 @@ def test_serialize_group_attention_defaults_sm100_and_respects_override():
 
     for override in (False, True):
         with (
-            mock.patch.object(
-                envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", override
-            ),
+            mock.patch.dict(os.environ, {env_var: "1" if override else "0"}),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
             mock.patch.object(torch.cuda, "current_device", return_value=0),
             mock.patch.object(
@@ -632,7 +630,23 @@ def _run_cpu_multirank_pipeline(
         except BaseException as exc:
             errors.append(exc)
 
+    orig_empty = torch.empty
+    into = mode == "attend_into" and not squeeze and not any(replicated)
+    target_shape = (
+        batch,
+        plan.total_shard_rows() if into else plan.out_rows,
+        heads[0],
+        head_dim,
+    )
+
+    def track_output(*shape, **kwargs):
+        out = orig_empty(*shape, **kwargs)
+        if out.shape == target_shape:
+            tls.main_stream._log.append(("alloc_output", current_stream().name))
+        return out
+
     with (
+        mock.patch.object(torch, "empty", track_output),
         mock.patch.object(ipc_a2a_multi, "copy_head_groups", _cpu_copy_head_groups),
         mock.patch.object(torch.cuda, "current_stream", side_effect=current_stream),
         mock.patch.object(torch.cuda, "stream", side_effect=use_stream),
@@ -662,6 +676,19 @@ def _run_cpu_multirank_pipeline(
             expected = expected[0]
         assert torch.equal(got, expected), f"rank {rank} mismatch in mode={mode}"
         assert seen_group_heads[rank] == list(group_sizes)
+        # Every group stream's ready event on main must cover output allocation.
+        log = stream_logs[rank]
+        alloc_idxs = [i for i, e in enumerate(log) if e == ("alloc_output", "main")]
+        assert len(alloc_idxs) == 1, (
+            f"rank {rank} expected 1 output alloc, got {alloc_idxs}"
+        )
+        for g in range(plan.groups):
+            ready = next(
+                e[2]
+                for e in log
+                if e[:2] == ("wait_event", f"group{g}") and e[2].stream_name == "main"
+            )
+            assert alloc_idxs[0] < log.index(("record_event", "main", ready))
     return stream_logs
 
 
@@ -848,8 +875,8 @@ def _init_heterogeneous_states(
         ),
         mock.patch.object(ipc_a2a_multi.dist, "get_world_size", return_value=world),
         mock.patch.object(
-            ipc_a2a_multi.dist,
-            "all_gather_object",
+            ipc_a2a_multi,
+            "gather_values",
             side_effect=fake_all_gather_object,
         ),
         mock.patch.object(ipc_a2a_multi.dist, "all_reduce"),
@@ -919,9 +946,9 @@ def _run_heterogeneous_group_planning(
 
     with (
         mock.patch.object(
-            ipc_a2a_multi.dist,
-            "all_gather_object",
-            side_effect=AssertionError("must not call all_gather_object during _plan"),
+            ipc_a2a_multi,
+            "gather_values",
+            side_effect=AssertionError("must not call gather_values during _plan"),
         ),
         mock.patch.object(
             ipc_a2a_multi,

@@ -36,14 +36,15 @@ if is_xpu():
 
 else:
     from sglang.kernels.ops.kvcache.hisparse import (
+        SPEC_SWAP_MAX_OCCURRENCES,
+        SPEC_SWAP_MAX_STEPS,
         HiSparseSpecState,
+        _spec_copy_workspace_bytes,
         copy_cache_planned_mla,
         load_blocks_to_device_buffer_mha,
         load_cache_to_device_buffer_dsv4_mla,
         load_cache_to_device_buffer_mla,
         load_cache_to_device_buffer_spec_mla,
-        SPEC_SWAP_MAX_OCCURRENCES,
-        SPEC_SWAP_MAX_STEPS,
     )
 
 from sglang.srt.configs.model_config import (
@@ -63,6 +64,7 @@ from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
 )
+from sglang.srt.mem_cache.l2_transfer import l2_transfer_stream_block_quota
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
     KVCache,
@@ -72,7 +74,11 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_parallel,
+    reserve_side_stream_sms,
+)
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
@@ -99,15 +105,12 @@ class HiSparseTokenStats(NamedTuple):
     host_token_usage: float
 
 
-def resolve_shared_index_layers(
-    *,
-    hf_text_config,
-) -> Optional[List[bool]]:
+def resolve_shared_index_layers(*, hf_text_config) -> Optional[List[bool]]:
     """Per-layer "reuses the previous layer's top-k index" pattern, or None.
 
     Mirrors DeepseekV2AttentionMLA's skip_topk derivation (index_topk_pattern /
     index_topk_freq / cli_factor); None when the model has no sharing or the
-    prefetch cannot run (pipeline parallelism or the kill-switch).
+    prefetch conflicts with shared KV layers or pipeline parallelism.
     """
     if not is_deepseek_dsa(hf_text_config):
         return None
@@ -137,12 +140,6 @@ def resolve_shared_index_layers(
         logger.warning(
             "HiSparse shared-index prefetch is unsupported under pipeline "
             "parallelism; falling back to synchronous swap-in."
-        )
-        return None
-    if envs.SGLANG_DISABLE_HISPARSE_PREFETCH.get():
-        logger.info(
-            "HiSparse shared-index prefetch disabled via "
-            "SGLANG_DISABLE_HISPARSE_PREFETCH; using synchronous swap-in."
         )
         return None
     return pattern
@@ -281,12 +278,21 @@ class HiSparseSpecSwapManager:
             dtype=torch.int32,
             device=coordinator.device,
         )
+        copy_capacity = min(SPEC_SWAP_MAX_OCCURRENCES, self._scratch_state.size(1) // 5)
+        # One buffer for every layer. Sized for the full request pool so a
+        # later, larger batch cannot free a pointer captured in a CUDA graph.
+        self._copy_workspace = torch.empty(
+            _spec_copy_workspace_bytes(max_num_req_slots, copy_capacity),
+            dtype=torch.uint8,
+            device=coordinator.device,
+        )
         self.states = tuple(
             HiSparseSpecState(
                 cache_index=self._cache_index[layer_id],
                 cache_policy=self._cache_policy[layer_id],
                 scratch_locs=self.req_to_scratch[layer_id],
                 scratch_state=self._scratch_state,
+                copy_workspace=self._copy_workspace,
             )
             for layer_id in range(layer_num)
         )
@@ -740,6 +746,7 @@ class HiSparseCoordinator:
         )
 
         self.write_staging_stream = device_module.Stream()
+        self._register_staging_side_stream_sms()
         self.decode_backup_stream = device_module.Stream()
         self.ack_staging_queue = IndexedReqList(
             ListKind.HISPARSE_STAGING, req_of=lambda x: x.req
@@ -853,6 +860,7 @@ class HiSparseCoordinator:
         self._prefetch_copy_blocks = 4
         max_group_size = max(len(g) for g in self._prefetch_groups.values())
         self.prefetch_stream = device_module.Stream()
+        self._register_prefetch_side_stream_sms()
         self._prefetch_events = [device_module.Event() for _ in range(max_group_size)]
         # Plan recorded by the current anchor, replayed by its skip layers. One
         # buffer set suffices: the last skip layer's event wait orders the next
@@ -878,6 +886,39 @@ class HiSparseCoordinator:
             sum(self._is_shared_index_layer),
             layer_num,
         )
+
+    @staticmethod
+    def _register_staging_side_stream_sms() -> None:
+        """Reserve SMs for ``write_staging_stream`` when staging overlaps forward.
+
+        Only non-PD serving admits prefilled requests via
+        ``admit_request_into_staging`` (async kernel D2H backup overlapping
+        subsequent steps). PD decode skips staging (``admit_request_direct``),
+        PD prefill does not run staging, and ``ModelRunner`` waits for
+        ``decode_backup_stream`` before graph replay.
+        """
+        try:
+            disagg_mode = get_disagg().disaggregation_mode
+        except ValueError:
+            disagg_mode = "null"
+        if disagg_mode == "null":
+            reserve_side_stream_sms(
+                "hisparse_staging",
+                l2_transfer_stream_block_quota("kernel", is_load=False),
+            )
+
+    def _register_prefetch_side_stream_sms(self) -> None:
+        """Reserve SMs for ``prefetch_stream`` unless steady-state PD prefill."""
+        try:
+            disagg = get_disagg()
+            is_steady_prefill = (
+                disagg.disaggregation_mode == "prefill"
+                and not disagg.enable_pd_role_switch
+            )
+        except ValueError:
+            is_steady_prefill = False
+        if not is_steady_prefill:
+            reserve_side_stream_sms("hisparse_prefetch", self._prefetch_copy_blocks)
 
     def set_decode_producer_stream(self, stream) -> None:
         self.decode_producer_stream = stream
