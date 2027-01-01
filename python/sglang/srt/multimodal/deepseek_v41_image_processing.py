@@ -118,7 +118,7 @@ def plan_image_grid(width: int, height: int, args):
 
 def to_rgb(image: Image.Image) -> Image.Image:
     """The same RGB conversion for every preprocessing backend."""
-    return image.convert("RGB")
+    return image if image.mode == "RGB" else image.convert("RGB")
 
 
 def patchify_image(image, args):
@@ -199,12 +199,17 @@ def patchify_image_rust(image, args, *, resize_patchify):
 
 def prepare_image_gpu(image, args):
     pixels, plan, lh, lw = prepare_image(image, args)
-    return torch.from_numpy(pixels).permute(2, 0, 1).contiguous(), plan, lh, lw
+    # Preserve the contiguous PIL layout until the device-side dtype conversion.
+    plan["hwc"] = True
+    return torch.from_numpy(pixels), plan, lh, lw
 
 
 def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
     """Resize, pad, normalize and patchify on the input tensor's device."""
-    x = pixels.unsqueeze(0).float()
+    # Plans without a layout flag carry CHW pixels.
+    if plan.get("hwc", False):
+        pixels = pixels.permute(2, 0, 1)
+    x = pixels.unsqueeze(0).to(torch.float32, memory_format=torch.contiguous_format)
     target = (plan["resize_h"], plan["resize_w"])
     # PIL resizes separably, rounding and clamping to uint8 after each pass;
     # fusing the two passes into one float resize diverges on high-contrast images.
