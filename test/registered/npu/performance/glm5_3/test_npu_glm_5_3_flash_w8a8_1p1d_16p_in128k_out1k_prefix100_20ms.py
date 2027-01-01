@@ -37,13 +37,11 @@ MOONCAKE_ENVS = {
 # "GLM5.3-FLASH-1P1D" page.
 GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-    "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1200",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1200",
-    "TORCH_TRANSFER_TO_NPU": "1",
     "TORCHINDUCTOR_NPU_BACKEND": "ascendc",
 }
 
@@ -62,8 +60,6 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ENVS = {
     "HCCL_BUFFSIZE": "512",
     "DEEPEP_HCCL_BUFFSIZE": "512",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "32",
-    "SGLANG_ENABLE_SPEC_V2": "1",
-    "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW": "1",
     "SGLANG_NPU_USE_MULTI_STREAM": "1",
     "TASK_QUEUE_ENABLE": "0",
     "HCCL_IF_BASE_PORT": "61010",
@@ -124,6 +120,10 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ARGS = [
     # interval must be a multiple of 512 to land on the radix grid.
     "--mamba-track-interval",
     512,
+    "--reasoning-parser",
+    "glm45",
+    "--tool-call-parser",
+    "glm47",
 ]
 
 # Prefill uses tp=4 x pp=4 with attn-dp=2 on 16 cards, and ascend_ops
@@ -188,8 +188,6 @@ GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "prefill_envs": GLM_5_3_FLASH_PD_SEP_PREFILL_ENVS,
     "decode_envs": GLM_5_3_FLASH_PD_SEP_DECODE_ENVS,
     "router_args": [
-        "--policy",
-        "round_robin",
         "--request-timeout-secs",
         7200,
         "--retry-max-attempts",

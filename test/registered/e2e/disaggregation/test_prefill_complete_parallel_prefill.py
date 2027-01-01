@@ -3,13 +3,15 @@ GPUs: pipeline parallelism, or attention DP with expert parallelism."""
 
 import unittest
 
+import requests
+
 # A module import, so the single-GPU classes are not collected again here.
 import test_prefill_complete_allocation as single_gpu
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import DEFAULT_MLA_MODEL_NAME_FOR_TEST
 
-register_cuda_ci(est_time=420, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=600, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class _PipelineParallelPrefill:
@@ -49,11 +51,66 @@ class _AllocationCases:
 class TestPrefillCompletePipelineParallelPrefill(
     _AllocationCases, _PipelineParallelPrefill, single_gpu._PrefillCompleteServer
 ):
-    pass
+    def test_unknown_registration_keeps_the_ring_results_tokens(self):
+        """Decode registers only after prefill completes, so with
+        SGLANG_ENABLE_PP_PD_LOCAL_RESULT on (the default) both requests keep the
+        output ring, and decode generates the same tokens with or without logprobs."""
+        prompt = "Explain how a compiler works. " * 120
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": prompt,
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": 32,
+                    "ignore_eos": True,
+                },
+            },
+            timeout=120,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["text"], self.generate(prompt)["text"])
 
 
 class TestPrefillCompleteDpAttentionPrefill(
     _AllocationCases, _DpAttentionPrefill, single_gpu._PrefillCompleteServer
+):
+    pass
+
+
+class TestJustInTimePipelineParallelPrefill(
+    _AllocationCases, _PipelineParallelPrefill, single_gpu._PrefillCompleteServer
+):
+    policy = "just_in_time"
+
+
+class TestJustInTimeDpAttentionPrefill(
+    _AllocationCases, _DpAttentionPrefill, single_gpu._PrefillCompleteServer
+):
+    policy = "just_in_time"
+
+
+class _MidPrefillDestination:
+    """Alone on its server: with no handshake measured yet, readiness goes out
+    at the request's first chunk, so decode's destination lands mid-prefill.
+    After earlier requests it goes out about one handshake before the end."""
+
+    policy = "just_in_time"
+
+    _cases = single_gpu.TestJustInTimeAllocation
+    test_destination_lands_mid_prefill_and_output_matches = (
+        _cases.test_destination_lands_mid_prefill_and_output_matches
+    )
+
+
+class TestJustInTimeMidPrefillPipelineParallelPrefill(
+    _MidPrefillDestination, _PipelineParallelPrefill, single_gpu._PrefillCompleteServer
+):
+    pass
+
+
+class TestJustInTimeMidPrefillDpAttentionPrefill(
+    _MidPrefillDestination, _DpAttentionPrefill, single_gpu._PrefillCompleteServer
 ):
     pass
 

@@ -189,9 +189,13 @@ class TestCPUFp8QuantOps(CustomTestCase):
         self.assertEqual(layer.bias.dtype, torch.float32)
         out = scheme.apply_weights(layer, x, layer.bias)
 
-        unpacked = torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu(
-            x, weight, weight_scale, bias.float(), x.dtype, False
+        register_fake_ops(tp_size=1)
+        compiled_mm = torch.compile(
+            torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu,
+            backend="eager",
+            fullgraph=True,
         )
+        unpacked = compiled_mm(x, weight, weight_scale, bias.float(), x.dtype, False)
         torch.testing.assert_close(out, unpacked)
         ref = x.float() @ (weight.float() * weight_scale).t() + bias.float()
         torch.testing.assert_close(out.float(), ref, atol=0.1, rtol=0.05)

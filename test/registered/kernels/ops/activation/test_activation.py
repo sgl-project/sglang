@@ -10,6 +10,7 @@ from sglang.kernels.ops.activation.activation import (
     relu2,
     run_activation,
     silu_and_mul_with_activation_rounding,
+    silu_and_mul_with_fp32_gate,
 )
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -58,6 +59,18 @@ def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
     if dtype == torch.float32:
         return 1e-4, 1e-4
     return 1e-2, 1e-2
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA activation kernel")
+def test_silu_and_mul_fp32_gate_rounds_only_the_final_product() -> None:
+    # Exercise every BF16 gate, including signed zeros, subnormals and NaNs.
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.int16)
+    gate = bits.view(torch.bfloat16).reshape(2, 32, 1024)
+    up = gate.flip(-1)
+    packed = torch.cat((gate, up), dim=-1)
+    expected = (F.silu(gate.float()) * up.float()).to(gate.dtype)
+    actual = silu_and_mul_with_fp32_gate(packed)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("op_name", OPS)
@@ -269,6 +282,18 @@ def test_relu2_out_param(dtype: torch.dtype, shape: tuple[int, ...]) -> None:
     expected = F.relu(x.float()).pow(2).to(dtype=dtype)
     atol, rtol = _tolerances(dtype)
     torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("fast_math", [True, False])
+def test_relu2_preserves_nan(fast_math: bool) -> None:
+    """ReLU2 must propagate NaN while mapping negative infinity to zero."""
+    x = torch.tensor(
+        [[float("nan"), -float("inf"), -2.0, 0.0, 2.0, float("inf")] + [1.0] * 10],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    expected = F.relu(x).square()
+    torch.testing.assert_close(relu2(x, fast_math=fast_math), expected, equal_nan=True)
 
 
 def test_relu2_negative_inputs_zeroed() -> None:

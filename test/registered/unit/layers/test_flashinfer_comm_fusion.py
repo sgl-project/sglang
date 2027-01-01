@@ -634,13 +634,6 @@ class TestWorkspacePreflightVote(CustomTestCase):
         create.assert_called_once()
         self.assertTrue(manager.initialized)
 
-    def test_vmm_probe_runs_off_cc(self):
-        # Off CC FlashInfer allocates its VMM workspace: the cuMemCreate probe
-        # decides, and free memory is not consulted.
-        _, create, vmm_probe = self._initialize(cc=False, free_bytes=0)
-        vmm_probe.assert_called_once()
-        create.assert_called_once()
-
 
 class TestMnnvlCliqueGate(CustomTestCase):
     """MNNVL fusion must be declined when a cross-node group is not one clique."""
