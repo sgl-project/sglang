@@ -257,6 +257,34 @@ def _maybe_dequantize_fp8(
     return full_tensor
 
 
+def _cast_device_tensor_as_read(
+    meta_sd: dict[str, torch.Tensor],
+) -> Callable[[str, torch.Tensor], torch.Tensor]:
+    """Cast a checkpoint tensor that was read onto a device to its parameter's dtype.
+
+    The checkpoint is collected in full before it is assigned. One stored wider
+    than the model runs (fp32 on disk, bf16 parameters) would stay on the device
+    in the file dtype until every cast copy exists: file size plus model size at
+    the peak. Cast here, each source tensor is released as the next one is read.
+    Host tensors keep their file mapping and are cast when they are moved.
+    """
+
+    def cast(target_param_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        target = meta_sd.get(target_param_name)
+        if (
+            target is None
+            or tensor.device.type == "cpu"
+            or tensor.dtype == target.dtype
+            or tensor.dtype in rank_local_checkpoint.QUANTIZED_DTYPES
+            or target.dtype in rank_local_checkpoint.QUANTIZED_DTYPES
+            or not (tensor.dtype.is_floating_point and target.dtype.is_floating_point)
+        ):
+            return tensor
+        return tensor.to(target.dtype)
+
+    return cast
+
+
 def _move_to_device_preserving_meta(model: nn.Module, device: torch.device) -> None:
     # Buffers absent from the checkpoint (e.g. cosmos3's RoPE inv_freq) are
     # still on the meta device here and .to() cannot copy out of meta; leave
@@ -798,6 +826,7 @@ def load_model_from_full_model_state_dict(
             param_names_mapping,
             valid_target_names=set(meta_sd.keys()),
             fused_tensor_factory=(None if host_spill is None else host_spill.tensor),
+            cast=_cast_device_tensor_as_read(meta_sd),
         )  # type: ignore
         if host_spill is not None:
             for name, tensor in custom_param_sd.items():
@@ -807,9 +836,20 @@ def load_model_from_full_model_state_dict(
         custom_param_sd, reverse_param_names_mapping = preconverted_state_dict
 
     if stream is None:
-        # All ranks must process the same keys in the same order.
+        # All ranks must process the same keys in the same order. A source leaves the
+        # dict as it is read, so a parameter filled by a copy does not hold both.
+        # FP8 scales stay, since dequantization looks them up by name.
         entries = (
-            (name, custom_param_sd[name], None) for name in sorted(custom_param_sd)
+            (
+                name,
+                (
+                    custom_param_sd[name]
+                    if name.endswith(".weight_scale")
+                    else custom_param_sd.pop(name)
+                ),
+                None,
+            )
+            for name in sorted(custom_param_sd)
         )
 
     sharded_sd = {}
