@@ -436,6 +436,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Apply model-capability constraints after backend selection.
     run_hook(handle_model_capability_adjustments, server_args)
 
+    # Reads the final attention, KV cache, parallel and speculative settings.
+    from sglang.srt.arg_groups.gfx1250_mla_hook import handle_gfx1250_mla_defaults
+
+    run_hook(handle_gfx1250_mla_defaults, server_args)
+
     # needs the resolved CUDA-graph, attention-backend and speculative settings
     from sglang.srt.kernel_plugins.amd.binding import handle_monokernel
     from sglang.srt.kernel_plugins.nvidia.binding import (
