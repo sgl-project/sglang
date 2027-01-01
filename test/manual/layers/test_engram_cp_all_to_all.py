@@ -214,15 +214,19 @@ def main():
         embed.lookup = "all_to_all"
         equal(a, cp_lookup(embed, ids, batch, (1, 1, 0)))
         checks += 1
-        # Use production metadata and padding: physical counts become uniform,
-        # so the fallback must not rely only on uneven counts or the <64 guard.
         strategy = InterleaveCPStrategy(world)
-        for total in [128 * world - 1, 129 * world]:
+        for total, use_a2a in [
+            (64 * world - 1, False),
+            (1023, False),
+            (max(1024, 64 * world) + 1, True),
+            (1025 * world, True),  # Equal logical lengths still need padding.
+            (2048 * world - 1, True),  # Only the last rank needs padding at CP4/8.
+            (8193, True),
+        ]:
             metadata = strategy.build_metadata(total, [total])
-            logical = list(metadata.per_rank_actual_token)
             pad_logical_token_to_physical(metadata)
             counts = metadata.per_rank_actual_token
-            assert min(logical) >= 64
+            logical = metadata.per_rank_logical_token
             assert counts == [counts[0]] * world == metadata.max_rank_len
             assert sum(counts) > metadata.total_seq_lens == total
             batch = SimpleNamespace(
@@ -237,10 +241,11 @@ def main():
             embed.lookup = "all_reduce"
             expected = embed(ids, batch, cp_all_tokens=True)
             embed.lookup = "all_to_all"
-            assert not embed._cp_all_to_all_enabled(batch)
-            actual = cp_lookup(embed, ids, batch, (1, 1, 0))
+            actual = cp_lookup(embed, ids, batch, (1, int(not use_a2a), int(use_a2a)))
             equal(actual, expected)
             equal(actual, ref_table[ids.cpu()].to(device))
+            metadata.per_rank_logical_token = None
+            assert not embed._cp_all_to_all_enabled(batch)
             checks += 1
         # Real graph capture takes the old collective; changed replay inputs
         # must not reuse stale lookup results or enter the eager A2A path.

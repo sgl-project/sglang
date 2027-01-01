@@ -57,6 +57,7 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 from sglang.srt.distributed.parallel_state import GroupCoordinator, inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -1551,6 +1552,10 @@ class EngramTableBackend(Protocol):
         """indices [..., n_hash_cols] -> bf16 [..., n_hash_cols, head_dim]."""
 
 
+# Conservative cutoff from CP4/CP8 benchmarks with the extra padding copy.
+_MIN_PADDED_CP_TOKENS = 1024
+
+
 class EngramEmbedding(nn.Module):
     """One layer's hash table with e8m0 block scales, dequantized on lookup: fp8
     e4m3 rows, or with `mxfp4` E2M1 pairs [rows, dim // 2] as the checkpoint
@@ -1586,7 +1591,8 @@ class EngramEmbedding(nn.Module):
         # Engram.forward reads it before every lookup; the offload route never
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
-        config = resolve_engram_config(len(column_bounds) - 1)
+        columns = len(column_bounds) - 1
+        config = resolve_engram_config(columns)
         if config.lookup == EngramLookup.ALL_GATHER and mxfp4:
             # The all-gather payload holds fp8 rows of dim bytes.
             raise ValueError(
@@ -1617,7 +1623,8 @@ class EngramEmbedding(nn.Module):
         self._sort_host_reads = False
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
-        self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+        self._cols_per_rank = cols_per_rank(columns, self.tp_size)
+        self._lookup_bytes_per_token = columns * dim * torch.bfloat16.itemsize
         if config.replication == EngramReplication.GROUP_SHARDS:
             self.peer = _GroupShards(
                 num_embeddings,
@@ -1888,6 +1895,13 @@ class EngramEmbedding(nn.Module):
                     parallel.attn_cp_group,
                     parallel.attn_cp_rank,
                 )
+                metadata = forward_batch.attn_cp_metadata
+                if local_rows * self.tp_size > metadata.total_seq_lens:
+                    valid = metadata.per_rank_logical_token[parallel.attn_cp_rank]
+                    if valid < local_rows:
+                        # Every padding ID is 0, and only shard 0 owns row 0.
+                        tail = out.view(local_rows, self.tp_size, -1)[valid:]
+                        tail[:, 1:].copy_(tail[0, 0])
                 # The old SUM adds +0 from unowned shards, normalizing -0.
                 out.add_(0)
                 return out.view(*indices.shape, self.dim)
@@ -1904,11 +1918,7 @@ class EngramEmbedding(nn.Module):
         return self._lookup(indices)
 
     def _cp_all_to_all_enabled(self, batch: Optional[ForwardBatch]) -> bool:
-        """Uniform, unpadded eager CP whose rank order matches the table shards.
-
-        CP pads hash rows with zeros rather than valid per-column IDs. Keep those
-        batches on the original lookup, using metadata shared by every CP rank.
-        """
+        # Every rank must choose the same collective, even ranks without padding.
         parallel = get_parallel()
         if (
             self.lookup != EngramLookup.ALL_TO_ALL
@@ -1929,7 +1939,8 @@ class EngramEmbedding(nn.Module):
         metadata = batch.attn_cp_metadata
         counts = metadata.per_rank_actual_token
         padded = metadata.max_rank_len
-        return (
+        total = metadata.total_seq_lens
+        if not (
             counts is not None
             and padded is not None
             and len(counts) == self.tp_size
@@ -1938,9 +1949,25 @@ class EngramEmbedding(nn.Module):
             and counts[0] >= 64
             and all(n == counts[0] for n in counts)
             and list(padded) == list(counts)
-            and sum(counts) == metadata.total_seq_lens
-            and sum(batch.extend_seq_lens_cpu) == metadata.total_seq_lens
-        )
+            and sum(batch.extend_seq_lens_cpu) == total
+        ):
+            return False
+        physical = counts[0] * self.tp_size
+        if physical == total:
+            return True
+        if not _MIN_PADDED_CP_TOKENS <= total < physical:
+            return False
+        if not isinstance(metadata, InterleaveContextParallelMetadata):
+            return False
+        # Custom AllReduce can preserve -0 where the all-to-all path adds +0.
+        ca = parallel.tp_group.ca_comm
+        if ca is not None and not ca.disabled:
+            if physical * self._lookup_bytes_per_token <= ca.max_size:
+                return False
+        base, extra = divmod(total, self.tp_size)
+        return base >= 64 and metadata.per_rank_logical_token == [
+            base + (rank < extra) for rank in range(self.tp_size)
+        ]
 
     def dequant_staged(
         self,

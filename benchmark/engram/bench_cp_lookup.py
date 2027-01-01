@@ -101,7 +101,7 @@ def main():
     strategy = InterleaveCPStrategy(world)
     cp, tp = get_parallel().attn_cp_group, get_parallel().tp_group
     cases = [(n, False) for n in (16, 32, 48, 64, 96, 128, 256, 1024, 2048)]
-    for n, tail in [*cases, (2048, True)]:
+    for n, tail in [*cases, (64, True), (128, True), (2048, True)]:
         torch.manual_seed(420 + n)
         total = n * world - int(tail)
         metadata = strategy.build_metadata(total, [total])
@@ -162,7 +162,8 @@ def main():
                 patch.object(tp, "all_reduce", wraps=tp.all_reduce) as ar,
             ):
                 run()
-            use_a2a = mode == "all_to_all" and not padded and (force or n >= 64)
+            eligible = min(logical) >= 64 and (not padded or total >= 1024)
+            use_a2a = mode == "all_to_all" and (force or eligible)
             assert (ag.call_count, ar.call_count, a2a.call_count) == (
                 1,
                 int(not use_a2a),
@@ -170,7 +171,7 @@ def main():
             )
             fallback_reason = None
             if mode == "all_to_all" and not use_a2a:
-                fallback_reason = "cp_padding" if padded else "below_64_rows"
+                fallback_reason = "short_padded_batch" if padded else "below_64_rows"
             paths[mode] = dict(
                 requested_lookup=mode,
                 effective_lookup="all_to_all" if use_a2a else "all_reduce",
