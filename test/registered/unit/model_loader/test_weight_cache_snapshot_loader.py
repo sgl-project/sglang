@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import msgspec
+import requests
 import torch
 from torch import nn
 from transformers import PretrainedConfig
@@ -18,7 +19,7 @@ import sglang.srt.model_loader.utils as loader_utils
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadConfig, LoadFormat
 from sglang.srt.configs.modelopt_config import ModelOptConfig
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, get_serving
 from sglang.srt.weight_cache import (
     config,
     load_diff,
@@ -622,6 +623,27 @@ class TestWeightSnapshotLoader(CustomTestCase):
             )
         return source
 
+    def test_peer_loopback_credentials_bypass_proxies(self):
+        """A proxy must never receive the local seed's bearer token."""
+
+        def send(adapter, request, *, proxies, **kwargs):
+            self.assertEqual(request.headers["Authorization"], "Bearer test-key")
+            self.assertFalse(requests.utils.select_proxy(request.url, proxies))
+            response = requests.Response()
+            response.status_code = 404
+            return response
+
+        with (
+            get_serving().override(admin_api_key="test-key"),
+            mock.patch.dict(
+                os.environ, {"HTTP_PROXY": "http://proxy.invalid"}, clear=True
+            ),
+            mock.patch.object(requests.adapters.HTTPAdapter, "send", send),
+        ):
+            source = self._discover_peer(_ByteCopyEngine(), _spec(tp_size=1))
+            with self.assertRaisesRegex(RuntimeError, "no compatible snapshot"):
+                source.validate_fallback(spec=None, device_config=_CPU)
+
     def test_peer_rejects_incompatible_mooncake_seed(self):
         """Reject a different backend or unsafe remote ranges before transfer."""
         engine = _ByteCopyEngine()
@@ -630,7 +652,7 @@ class TestWeightSnapshotLoader(CustomTestCase):
         manifest = _manifest(
             spec_digest=tag, storages={"proj": StorageMeta(nbytes=4, device="cpu")}
         )
-        with mock.patch.object(peer_mod, "_read") as read:
+        with mock.patch.object(peer_mod, "read_seed_metadata") as read:
             read.return_value = msgspec.msgpack.encode(("nccl", manifest.version))
             with self.assertRaisesRegex(
                 ValueError, "Seed uses nccl, requested transfer_engine"
@@ -707,7 +729,7 @@ class TestWeightSnapshotLoader(CustomTestCase):
 
         with (
             contextlib.closing(publisher.get_export_transport()) as export,
-            mock.patch.object(peer_mod, "_read", read),
+            mock.patch.object(peer_mod, "read_seed_metadata", read),
         ):
             manifest = _manifest(spec_digest=tag, storages=metadata)
             regions = export.publish(storages=storages, storages_meta=metadata)
@@ -734,11 +756,21 @@ class TestWeightSnapshotLoader(CustomTestCase):
             self.assertEqual({k: v.tolist() for k, v in copied.items()}, expected)
 
             found, reader = source.lookup(tag=tag, version=version, device_config=_CPU)
-            registry = msgspec.structs.replace(registry, version="restarted")
-            with contextlib.closing(reader):
+
+            def restart_during_registration(ptr, size):
+                nonlocal registry
+                registry = msgspec.structs.replace(registry, version="restarted")
+                return _ByteCopyEngine.register_memory(engine, ptr, size)
+
+            with (
+                mock.patch.object(
+                    engine, "register_memory", restart_during_registration
+                ),
+                contextlib.closing(reader),
+            ):
                 with self.assertRaisesRegex(RuntimeError, "snapshot changed"):
                     reader.fetch(manifest=found, device=_CPU.device, storage=None)
-                self.assertEqual(engine.registered, seed_regions)
+            self.assertEqual(engine.registered, seed_regions)
         self.assertFalse(engine.registered)
 
     def test_peer_hit_can_publish_to_store_and_reload_without_raw_weights(self):
