@@ -74,7 +74,11 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
                 "the W4A16 CuTe DSL grouped GEMM runs on SM100; this device is "
                 f"sm{capability[0]}{capability[1]}. Use --moe-runner-backend lora_marlin."
             )
-        from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import _run_grouped_gemm
+        from flashinfer.cute_dsl.utils import get_max_active_clusters
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_w4a16 import (
+            _run_grouped_gemm,
+            _uses_dynamic_scheduler,
+        )
         from flashinfer.fused_moe.cute_dsl.moe_utils import get_max_num_tiles, moe_sort
         from flashinfer.tllm_enums import (
             DEFAULT_SWIGLU_ALPHA,
@@ -87,6 +91,8 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         self._get_max_num_tiles = get_max_num_tiles
         self._moe_sort = moe_sort
         self._run_grouped_gemm = _run_grouped_gemm
+        self._uses_dynamic_scheduler = _uses_dynamic_scheduler
+        self._get_max_active_clusters = get_max_active_clusters
         self._stage_kwargs = dict(
             num_local_experts=quant_info.num_local_experts,
             activation_type=None,
@@ -142,7 +148,9 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
                     )
 
     def _warm(self, tactic: GemmTactic) -> None:
-        """Compile both stages and load their modules with zero-tile launches."""
+        """Compile both stages and load their modules with zero-tile launches. FlashInfer
+        runs multi-wave launches on its dynamic tile scheduler, a separate kernel, so each
+        stage also compiles that one where this tactic can reach it."""
         device = self._w13.device
         row_tile = tactic[0][1]
         zeros = torch.zeros((row_tile,), dtype=torch.int32, device=device)
@@ -162,18 +170,67 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         gateup = torch.empty(
             self.gateup_out_shape(state), dtype=torch.bfloat16, device=device
         )
-        self.gateup(state, gateup)
         act = torch.zeros(
             self.act_out_shape(state), dtype=torch.bfloat16, device=device
         )
-        self.down(
-            state,
-            act,
-            torch.empty(
-                self.down_out_shape(state), dtype=torch.bfloat16, device=device
+        down = torch.empty(
+            self.down_out_shape(state), dtype=torch.bfloat16, device=device
+        )
+        stages = (
+            (self._w13, self._sf_w13, self._alpha13, state.hidden_states, gateup, True),
+            (self._w2, self._sf_w2, self._alpha2, act, down, False),
+        )
+        for weight, scales, alpha, rows_in, out, gather in stages:
+            for dynamic in (False, True):
+                if dynamic and not self._reaches_dynamic_scheduler(
+                    weight, tactic, gather=gather
+                ):
+                    continue
+                self._launch(
+                    state,
+                    weight,
+                    scales,
+                    alpha,
+                    rows_in,
+                    out,
+                    gather=gather,
+                    use_dynamic_scheduler=dynamic,
+                )
+        torch.cuda.synchronize(device)
+
+    def _reaches_dynamic_scheduler(
+        self, weight: torch.Tensor, tactic: GemmTactic, *, gather: bool
+    ) -> bool:
+        """Whether FlashInfer picks its dynamic scheduler for this stage at the largest
+        batch the tactic serves; the choice only turns on as batches grow."""
+        experts, top_k = self.quant_info.num_local_experts, self.quant_info.top_k
+        row_tile = tactic[0][1]
+        max_rows = next(rung[0] for rung in _TILE_LADDER if rung[1] == row_tile)
+        # The most tokens whose expected rows per expert stay on this rung; the last
+        # rung takes any batch, which a large one stands for.
+        tokens = max_rows * experts // top_k if max_rows is not None else 1 << 20
+        tiles = self._get_max_num_tiles(tokens, top_k, experts, row_tile)
+        cluster = tactic[1]
+        return self._uses_dynamic_scheduler(
+            m=int(weight.shape[1]),
+            n=tiles * row_tile,
+            k=int(weight.shape[2]) * 2,
+            num_tokens=tokens if gather else None,
+            tactic=tactic,
+            max_active_clusters=self._get_max_active_clusters(
+                cluster[0] * cluster[1], weight.device
             ),
         )
-        torch.cuda.synchronize(device)
+
+    def _tiling(self, num_tokens: int, top_k: int) -> tuple[GemmTactic, int]:
+        """The tactic and its tile capacity for any routing of the pairs."""
+        experts = self.quant_info.num_local_experts
+        tactic = tactic_for(expected_rows_per_expert(num_tokens * top_k, experts))
+        return tactic, self._get_max_num_tiles(num_tokens, top_k, experts, tactic[0][1])
+
+    def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
+        tactic, tiles = self._tiling(num_tokens, top_k)
+        return (tiles * tactic[0][1],)
 
     def prepare(
         self,
@@ -185,9 +242,8 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         num_tokens = int(hidden_states.shape[0])
         num_pairs = topk_ids.numel()
         experts = self.quant_info.num_local_experts
-        tactic = tactic_for(expected_rows_per_expert(num_pairs, experts))
+        tactic, tiles = self._tiling(num_tokens, top_k)
         row_tile = tactic[0][1]
-        tiles = self._get_max_num_tiles(num_tokens, top_k, experts, row_tile)
         rows = tiles * row_tile
         device = hidden_states.device
 
@@ -250,6 +306,7 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         out: torch.Tensor,
         *,
         gather: bool,
+        use_dynamic_scheduler: bool | None = None,
     ) -> None:
         if row_state.rows == 0:
             return
@@ -266,6 +323,8 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
             tactic=row_state.tactic,
             gather_input=gather,
             gather_top_k=row_state.top_k if gather else 1,
+            # None: FlashInfer's choice, the dynamic scheduler on multi-wave launches.
+            use_dynamic_scheduler=use_dynamic_scheduler,
             **self._stage_kwargs,
         )
 
