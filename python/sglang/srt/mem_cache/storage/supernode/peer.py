@@ -851,7 +851,8 @@ def create_peer_tier(
     - Nested ``peer`` dict:
       - ``enabled=False`` or ``backend in ("none", "disabled")`` -> ``None``.
       - ``backend="default"`` (or omitted) -> generic :class:`PeerTier` backed by
-        :func:`create_peer_transport` (``nvlink_ipc``, ``nvlink_fabric``, or ``dynamic``).
+        :func:`create_peer_transport` (``nvlink_ipc``, ``nvlink_fabric``, ``mori_xgmi``,
+        ``mori_fabric``, or ``dynamic``).
       - ``backend="dynamic"`` -> custom :class:`PeerTier` subclass via
         ``peer_module_path`` + ``peer_class`` when replacing the control plane too.
     """

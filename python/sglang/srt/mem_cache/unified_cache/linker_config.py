@@ -111,23 +111,30 @@ def parse_supernode_fallbacks(config: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def _dynamic_requires_fabric(config: dict[str, Any]) -> bool:
+def _dynamic_requires_fabric(config: dict[str, Any], transport: str) -> bool:
     if not isinstance(config, dict):
         raise ValueError("Dynamic linker or peer config must be a JSON object")
     # Accept the original plugin option while callers migrate to use_fabric_backend.
-    if config.get("use_fabric_backend", config.get("fixed_fabric_pool")) is True:
+    if (
+        transport == "nvlink_fabric"
+        and config.get("use_fabric_backend", config.get("fixed_fabric_pool")) is True
+    ):
         return True
     return (
         isinstance(config.get("transport"), (str, dict))
-        and peer_transport_backend(config) == "nvlink_fabric"
+        and peer_transport_backend(config) == transport
     )
 
 
-def _linker_requires_fabric(backend: str, config: dict[str, Any]) -> bool:
+def _linker_requires_fabric(
+    backend: str, config: dict[str, Any], transport: str
+) -> bool:
     if not isinstance(config, dict):
         raise ValueError("Linker config must be a JSON object")
     if backend == "dynamic":
-        return _dynamic_requires_fabric(config.get("linker_extra_config", config))
+        return _dynamic_requires_fabric(
+            config.get("linker_extra_config", config), transport
+        )
     if backend != "supernode":
         return False
 
@@ -136,22 +143,32 @@ def _linker_requires_fabric(backend: str, config: dict[str, Any]) -> bool:
         peer_backend, options = peer
         if peer_backend == "dynamic":
             # A custom peer receives only its nested config.
-            if _dynamic_requires_fabric(options.get("config", {})):
+            if _dynamic_requires_fabric(options.get("config", {}), transport):
                 return True
-        elif peer_transport_backend(options) == "nvlink_fabric":
+        elif peer_transport_backend(options) == transport:
             return True
 
     return any(
-        _linker_requires_fabric(spec.get("backend"), spec.get("config") or {})
+        _linker_requires_fabric(
+            spec.get("backend"), spec.get("config") or {}, transport
+        )
         for spec in parse_supernode_fallbacks(config)
+    )
+
+
+def _requires_fabric_transport(memory_config, transport: str) -> bool:
+    if not memory_config.enable_unified_cache_external_linker:
+        return False
+    config = memory_config.unified_cache_external_linker_config
+    return _linker_requires_fabric(
+        memory_config.unified_cache_external_linker_backend, config or {}, transport
     )
 
 
 def requires_fabric_backend(memory_config) -> bool:
     """Does any enabled linker need exportable CUDA FABRIC handles for local KV?"""
-    if not memory_config.enable_unified_cache_external_linker:
-        return False
-    config = memory_config.unified_cache_external_linker_config
-    return _linker_requires_fabric(
-        memory_config.unified_cache_external_linker_backend, config or {}
-    )
+    return _requires_fabric_transport(memory_config, "nvlink_fabric")
+
+
+def requires_mori_fabric_pool(memory_config) -> bool:
+    return _requires_fabric_transport(memory_config, "mori_fabric")
