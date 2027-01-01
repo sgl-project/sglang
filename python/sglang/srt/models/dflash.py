@@ -1940,7 +1940,10 @@ class DFlashDraftModel(nn.Module):
             for i, layer in enumerate(self.layers):
                 if isinstance(layer.mlp, DraftMoE):
                     loaded_params.update(
-                        name for name, _ in layer.mlp.named_parameters(prefix=f"layers.{i}.mlp")
+                        name
+                        for name, _ in layer.mlp.named_parameters(
+                            prefix=f"layers.{i}.mlp"
+                        )
                     )
             missing = {
                 name for name in params_dict if not name.startswith("lm_head.")
