@@ -773,7 +773,8 @@ template <
     bool RecordMissPlan,
     bool USE_PDL,
     bool LateBoundHostBase,
-    int WORKSPACE_CAPACITY>
+    int WORKSPACE_CAPACITY,
+    bool SkipIO>
 __global__ void load_cache_to_device_buffer_spec_commit_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ top_k_device_locs,
@@ -1060,9 +1061,11 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
             miss_dst_out[bid * plan_stride + miss_idx] = dst_loc;
           }
         }
-        const auto src_k = host_base + src_loc * host_row_bytes;
-        auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(dst_loc) * ITEM_SIZE_BYTES;
-        transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+        if constexpr (!SkipIO) {
+          const auto src_k = host_base + src_loc * host_row_bytes;
+          auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(dst_loc) * ITEM_SIZE_BYTES;
+          transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+        }
       }
       copy_mask &= ~(static_cast<BallotMask>(1) << owner_lane);
     }
@@ -1498,7 +1501,8 @@ template <
     bool USE_PDL,
     bool PassThroughDeviceLocs = false,
     bool LateBoundHostBase = false,
-    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K>
+    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K,
+    bool SkipIO = false>
 void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView top_k_tokens,
     tvm::ffi::TensorView device_buffer_tokens,
@@ -1715,22 +1719,10 @@ void load_cache_to_device_buffer_spec(
     commit_stream = overlap->stream;
   }
 #endif
-  if constexpr (ITEM_SIZE_BYTES % 16 == 0) {
+  if constexpr (!SkipIO) {
+    constexpr bool vectorized = ITEM_SIZE_BYTES % 16 == 0;
     LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
-        spec_bucketed_copy<true>,
-        host_cache_k.data_ptr(),
-        host_binding_ptr,
-        device_buffer_k.data_ptr(),
-        sorted_src,
-        sorted_dst,
-        copy_offsets,
-        static_cast<int>(bs),
-        WORKSPACE_CAPACITY,
-        copy_buckets,
-        static_cast<int64_t>(ITEM_SIZE_BYTES));
-  } else {
-    LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
-        spec_bucketed_copy<false>,
+        spec_bucketed_copy<vectorized>,
         host_cache_k.data_ptr(),
         host_binding_ptr,
         device_buffer_k.data_ptr(),
@@ -1753,7 +1745,8 @@ void load_cache_to_device_buffer_spec(
           RecordMissPlan,
           USE_PDL,
           LateBoundHostBase,
-          WORKSPACE_CAPACITY>,
+          WORKSPACE_CAPACITY,
+          SkipIO>,
       static_cast<const int32_t*>(top_k_tokens.data_ptr()),
       static_cast<int32_t*>(top_k_device_locs.data_ptr()),
       static_cast<int32_t*>(device_buffer_tokens.data_ptr()),

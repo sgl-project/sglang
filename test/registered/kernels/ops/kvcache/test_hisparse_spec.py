@@ -136,6 +136,7 @@ def _run_swap(
     miss_src: torch.Tensor | None = None,
     miss_dst: torch.Tensor | None = None,
     miss_count: torch.Tensor | None = None,
+    skip_io: bool = False,
 ) -> torch.Tensor:
     if out is None:
         out = torch.full_like(top_k_tokens, -1)
@@ -161,6 +162,7 @@ def _run_swap(
         miss_src=miss_src,
         miss_dst=miss_dst,
         miss_count=miss_count,
+        skip_io=skip_io,
     )
     return out
 
@@ -458,7 +460,13 @@ class TestHiSparseSpec(CustomTestCase):
             with self.subTest(num_steps=num_steps, top_k=top_k):
                 self._check_full_union_overflow(num_steps, top_k)
 
-    def _check_full_union_overflow(self, num_steps: int, top_k: int) -> None:
+    def test_skip_io_preserves_overflow_plan_without_copying_kv(self) -> None:
+        # Half the misses use the bucketed copy and half overflow into commit.
+        self._check_full_union_overflow(4, 2048, skip_io=True)
+
+    def _check_full_union_overflow(
+        self, num_steps: int, top_k: int, *, skip_io: bool = False
+    ) -> None:
         total_occurrences = num_steps * top_k
         state = _make_state(
             scratch_size=round_up(total_occurrences - HOT_SIZE, PAGE_SIZE),
@@ -477,6 +485,8 @@ class TestHiSparseSpec(CustomTestCase):
             (1, total_occurrences), -1, dtype=torch.int32, device=DEVICE
         )
         miss_count = torch.full((1,), -1, dtype=torch.int32, device=DEVICE)
+        if skip_io:
+            before = state.device_buffer.clone()
         out = _run_swap(
             top_k_tokens=top_k_tokens,
             seq_lens=seq_lens,
@@ -484,10 +494,17 @@ class TestHiSparseSpec(CustomTestCase):
             miss_src=miss_src,
             miss_dst=miss_dst,
             miss_count=miss_count,
+            skip_io=skip_io,
         )
         torch.cuda.synchronize()
 
-        _assert_output_matches_tokens(state, out, top_k_tokens)
+        if skip_io:
+            torch.testing.assert_close(state.device_buffer, before)
+            torch.testing.assert_close(
+                miss_dst.gather(1, miss_src.argsort()), out.flatten(1)
+            )
+        else:
+            _assert_output_matches_tokens(state, out, top_k_tokens)
         self.assertEqual(torch.unique(out).numel(), total_occurrences)
         self.assertEqual(
             int(state.swap_state.scratch_state[0, 0].item()), total_occurrences

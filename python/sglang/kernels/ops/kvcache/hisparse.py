@@ -121,6 +121,7 @@ def _jit_spec_module(
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
     workspace_capacity: int | None = None,
+    skip_io: bool = False,
 ) -> Module:
     template_args = make_cpp_args(
         block_size,
@@ -133,6 +134,7 @@ def _jit_spec_module(
         pass_through_device_locs,
         late_bound_host_base,
         workspace_capacity if workspace_capacity is not None else num_steps * num_top_k,
+        skip_io,
     )
     return load_jit(
         "hisparse_spec",
@@ -170,11 +172,14 @@ def load_cache_to_device_buffer_spec_mla(
     miss_count: torch.Tensor | None = None,
     device_locs: torch.Tensor | None = None,
     host_binding: torch.Tensor | None = None,
+    skip_io: bool = False,
 ) -> None:
     """Resolve all speculative steps and swap unique misses.
 
     Gather claims each unique miss. A 6-CTA kernel then copies those rows in
     host-address order, and commit installs them into the hot buffer.
+    For timing only, ``skip_io`` preserves planning and cache updates but
+    leaves the KV bytes untouched.
 
     Optional miss-plan outputs use the same protocol as the single-step HiSparse
     kernel, so shared-index layers can replay only the Host-to-GPU copies with
@@ -280,6 +285,7 @@ def load_cache_to_device_buffer_spec_mla(
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
         workspace_capacity,
+        skip_io,
     )
     empty_device = torch.empty(0, device=device_buffer.device)
 

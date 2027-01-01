@@ -583,6 +583,7 @@ class HiSparseSpecSwapManager:
             seq_lens=compressed_seq_lens,
             state=self.states[layer_id],
             num_real_reqs=coordinator.num_real_reqs,
+            skip_io=coordinator.skip_io,
             **plan,
         )
         return top_k_indices
