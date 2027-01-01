@@ -146,7 +146,7 @@ class TestMambaLazyFullPoolKL(MambaCacheKLMixin, DefaultServerBase):
 
 
 class TestMambaBranchTailKL(MambaCacheKLMixin, DefaultServerBase):
-    """A one-token response after a prefix fork must leave its tail reusable."""
+    """Check level-2 reuse after a prefix fork or a decode boundary."""
 
     model = "Qwen/Qwen3.5-0.8B"
     ignore_eos = True
@@ -181,6 +181,35 @@ class TestMambaBranchTailKL(MambaCacheKLMixin, DefaultServerBase):
         "--random-seed",
         "42",
     ]
+
+    def test_retry_and_continuation_after_decode_boundary(self):
+        config = AutoConfig.from_pretrained(self.model)
+        self.vocab_ids = list(range(config.get_text_config().vocab_size))
+        rng = random.Random(0)
+        # Prefill tracks 960. Two output tokens cross the decode boundary at 1024.
+        prompt = [rng.randrange(1000, 20000) for _ in range(1023)]
+        for case, expected in (("retry", 960), ("continuation", 1024)):
+            with self.subTest(case=case):
+                # The retry can create a branch checkpoint and mask a later miss.
+                self._flush_cache()
+                first = self._generate(prompt, 2)
+                self.assertEqual(first["meta_info"]["cached_tokens"], 0)
+                probe = prompt if case == "retry" else prompt + first["output_ids"]
+                warm = self._generate(probe, 1, score=True)
+                cached = warm["meta_info"]["cached_tokens"]
+                self.assertEqual(cached, expected)
+
+                self._flush_cache()
+                cold = self._generate(probe, 1, score=True)
+                self.assertEqual(cold["meta_info"]["cached_tokens"], 0)
+                cold_logprobs = self._distribution(cold)
+                warm_logprobs = self._distribution(warm)
+                kl = float(
+                    np.sum(np.exp(cold_logprobs) * (cold_logprobs - warm_logprobs))
+                )
+                print(f"{case}: cached_tokens={cached}, KL(cold || warm)={kl:.9g}")
+                self.assertGreaterEqual(kl, -1e-12)
+                self.assertLess(kl, 3e-3, f"{case} changed the next-token distribution")
 
     def test_branch_tail_reuse(self):
         config = AutoConfig.from_pretrained(self.model)
