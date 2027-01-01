@@ -103,7 +103,16 @@ class TestLiteTopkRowChunks(CustomTestCase):
 
         with mock.patch.object(dsa_indexer, "fp8_indexer_topk", fake_topk):
             indexer._run_sampled_prefill_topk(
-                q, weights, kv, rows, rows + num_kv, metadata, out, row_lo=0
+                q,
+                weights,
+                kv,
+                rows,
+                rows + num_kv,
+                metadata,
+                out,
+                row_lo=0,
+                layer_id=0,
+                capturing=False,
             )
         self.assertTrue(torch.equal(out[:, 0], rows))
 

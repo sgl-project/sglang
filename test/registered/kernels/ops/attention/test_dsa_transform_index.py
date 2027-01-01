@@ -308,9 +308,41 @@ class TestDSATransformIndex(CustomTestCase):
                     page_table_is_expanded=page_table_is_expanded,
                 )
 
+    def test_packed_rows_keep_positions_across_page_boundaries(self):
+        rows = torch.tensor([1, 0, 1], dtype=torch.int32, device=self.device)
+        positions = self._make_topk(3, 128, KPOOL_TOPK).int()
+        original = positions.clone()
+        pages = torch.tensor([[3, 7], [9, 15]], dtype=torch.int32, device=self.device)
+        offsets = torch.arange(64, dtype=torch.int32, device=self.device)
+        slots_by_token = (pages[:, :, None] * 64 + offsets).reshape(2, 128)
+        expected = slots_by_token[rows[:, None], original]
+        expected[original == -1] = -1
+        for page_size, table in ((1, slots_by_token), (64, pages)):
+            with self.subTest(page_size=page_size):
+                slots = transform_index_page_table_decode(
+                    table, positions, page_size=page_size, row_to_batch=rows
+                )
+                self.assertTrue(torch.equal(slots, expected))
+                self.assertTrue(torch.equal(positions, original))
+
     def test_decode_fast_correctness_and_strides(self):
         self._check_decode_case(17, 8192, provide_result=True)
         self._check_decode_case(17, 8192, zero_row_stride=True)
+
+    def test_decode_reuses_kernel_as_context_grows(self):
+        for width, kernel in (
+            (TOPK, transform_index_module.transform_index_page_table_decode_kernel),
+            (
+                KPOOL_TOPK,
+                transform_index_module.transform_index_page_table_decode_tiled_kernel,
+            ),
+        ):
+            with self.subTest(width=width):
+                self._check_decode_case(3, 4096, topk_width=width)
+                cache = kernel.device_caches[torch.cuda.current_device()][0]
+                count = len(cache)
+                self._check_decode_case(3, 4160, topk_width=width)
+                self.assertEqual(len(cache), count)
 
     def test_decode_fast_extreme_shapes(self):
         self._check_decode_case(8192, 4096)
