@@ -399,7 +399,7 @@ try:
     # move torch.cpu._is_amx_tile_supported() from cpu_has_amx_support
     # to support torch compile
     is_amx_tile_supported = torch.cpu._is_amx_tile_supported()
-except:
+except Exception:
     is_amx_tile_supported = False
 
 
@@ -1499,14 +1499,16 @@ def set_cuda_arch():
         )
 
 
-@lru_cache(maxsize=1)
-def is_gfx95_supported():
-    """Whether the device is an AMD gfx95 GPU (the MX-capable ROCm arch).
+@lru_cache(maxsize=None)
+def is_gfx95_supported(device_index: int = 0):
+    """Whether GPU ``device_index`` is an AMD gfx95 GPU (the MX-capable ROCm arch).
 
-    False on every non-HIP build, so callers do not need their own is_hip().
+    A node may mix architectures, so code that runs on a worker's GPU passes its
+    index; the result is cached per index. False on every non-HIP build, so
+    callers do not need their own is_hip().
     """
     if is_hip():
-        gcn_arch = torch.cuda.get_device_properties(0).gcnArchName
+        gcn_arch = torch.cuda.get_device_properties(device_index).gcnArchName
         return any(gfx in gcn_arch for gfx in ["gfx95"])
     else:
         return False

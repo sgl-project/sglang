@@ -1755,7 +1755,7 @@ class AscendAttnBackend(AttentionBackend):
         elif (
             forward_mode.is_target_verify()
             and self._is_dspark_target
-            and not self.dense_mlp_dcp_target
+            and not self.dense_mla_dcp_target
         ):
             # DSA DCP target workers need to update their KV lengths in place
             # before replay, so capture a mutable buffer.

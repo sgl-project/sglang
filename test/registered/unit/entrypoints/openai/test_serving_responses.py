@@ -90,7 +90,6 @@ def test_glm45_skipped_think_response_and_stream(constrained):
     output = serving._make_response_output_items(
         request,
         "answer",
-        serving.tokenizer_manager.tokenizer,
         require_reasoning=True,
         finish_reason=terminal["meta_info"]["finish_reason"],
     )
@@ -635,6 +634,36 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 {"role": "assistant", "content": "done", "phase": "final_answer"},
             ],
         )
+
+    def test_ergo_stop_across_reasoning_and_content(self):
+        """A matched stop must disappear from both fields, even across chunks."""
+        from sglang.srt.tokenizer.ergo_tokenizer import ErgoControlProtocol
+
+        protocol = ErgoControlProtocol(
+            open_id=99,
+            close_id=100,
+            reasoning_open_id=1,
+            reasoning_close_id=2,
+            function_open_id=3,
+            function_close_id=4,
+        )
+        pieces = {5: "Done.", 6: "\n", 2: "", 7: "Answer", 8: ":"}
+        tok = SimpleNamespace(
+            control_protocol=protocol,
+            eos_token_id=101,
+            decode=lambda ids: "".join(pieces[i] for i in ids),
+        )
+        ids = [5, 6, protocol.reasoning_close_id, 7, 8]
+        stop = "\nAnswer:"
+        for split in range(len(ids)):
+            with self.subTest(split=split):
+                parser = serving_ergo.ErgoOutputParser(
+                    tok, starts_in_reasoning=True, parse_tool_calls=False, stop=[stop]
+                )
+                first = parser.feed(ids[:split])
+                last = parser.finish(ids[split:], {"type": "stop", "matched": stop})
+                self.assertEqual(first.reasoning + last.reasoning, "Done.")
+                self.assertEqual(first.content + last.content, "")
 
     def test_replay_preserves_post_tool_text_and_ergo_order(self):
         ks = "open close reasoning_open reasoning_close function_open function_close"

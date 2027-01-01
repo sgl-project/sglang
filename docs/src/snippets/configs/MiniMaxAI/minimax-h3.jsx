@@ -45,15 +45,108 @@ const CONSUMER_SINGLE = [
 ];
 const CONSUMER_VRAM_16_PLUS = [...CONSUMER_16G, ...CONSUMER_24G, ...CONSUMER_32G];
 const CONSUMER_AMPERE = ["rtx3060", "rtx3090"];
+const SM120_GEFORCE_AND_GB10 = [
+  "rtx5090",
+  "rtx5080",
+  "rtx5070ti",
+  "rtx5070",
+  "dgx-spark",
+];
+const CONSUMER_VRAM_GB = Object.fromEntries([
+  ...CONSUMER_12G.map((hw) => [hw, 12]),
+  ...CONSUMER_16G.map((hw) => [hw, 16]),
+  ...CONSUMER_24G.map((hw) => [hw, 24]),
+  ...CONSUMER_32G.map((hw) => [hw, 32]),
+  ...WORKSTATION_48G.map((hw) => [hw, 48]),
+  ...WORKSTATION_96G.map((hw) => [hw, 96]),
+  ...UNIFIED_128G.map((hw) => [hw, 128]),
+]);
 
-// The consumer recipes below are single-card. The 5090 is the one consumer
-// card with a verified two-card recipe (TP2, twenty resident layers -- half a
-// layer per GPU), so a two-card selection keeps the generic offload path.
+function worldSizeOf(s) {
+  return Number(s.nodes) * Number(s.gpus_per_node);
+}
+
+// Single-card consumer/workstation/unified recipes use the measured single-GPU
+// offload profiles below. Multi-GPU consumer/workstation deployments shard with
+// TP across cards and switch to resident or DiT-resident placement once VRAM fits.
 function consumerSingleCard(s) {
-  return (
-    CONSUMER_SINGLE.includes(s.hw)
-    && !(CONSUMER_32G.includes(s.hw) && Number(s.gpus_per_node) > 1)
-  );
+  return CONSUMER_SINGLE.includes(s.hw) && worldSizeOf(s) === 1;
+}
+
+// Minimum single-node TP degree for all-resident BF16 serving with auto online
+// AdaLN (~37.53 / TP + 2.3 GiB DiT + 46.18 / TP GiB text encoder + ~10.4 GiB VAEs).
+function minTpForConsumerResident(hw) {
+  const vram = CONSUMER_VRAM_GB[hw] || 0;
+  if (vram >= 96) return 2;
+  if (vram >= 48) return 4;
+  if (vram >= 24) return 8;
+  return Infinity;
+}
+
+function canBeResident(s) {
+  if (s.hw === "b70") return false;
+  if (!CONSUMER_SINGLE.includes(s.hw)) return true;
+  if (UNIFIED_128G.includes(s.hw)) return worldSizeOf(s) >= 2;
+  return Number(s.gpus_per_node) >= minTpForConsumerResident(s.hw);
+}
+
+function defaultConsumerMultiGpuPlacement(s) {
+  const vram = CONSUMER_VRAM_GB[s.hw] || 0;
+  const perNode = Number(s.gpus_per_node);
+  if (UNIFIED_128G.includes(s.hw)) return worldSizeOf(s) >= 2 ? "resident" : "offload";
+  if (vram >= 96 && perNode >= 2) return "resident";
+  if (vram >= 48 && perNode >= 4) return "resident";
+  if (vram >= 32 && perNode >= 8) return "resident";
+  // On 8x 24 GB (192 GB), all-resident BF16 weights (~23.2 GiB/GPU with auto
+  // online AdaLN) are tight against 24 GB; keep Auto on DiT-resident offload
+  // while leaving Resident explicitly selectable.
+  return "offload";
+}
+
+function effectiveTpOf(s) {
+  return s.topology_mode === "manual"
+    ? Number(s.tp_size)
+    : config.commandBuilder.resource.autoTopology(s).tp_size;
+}
+
+function multiGpuOffloadFlags(s) {
+  if (UNIFIED_128G.includes(s.hw)) return unified128Flags();
+  // Preserve the exact verified 2x RTX 5090 and Intel Arc Pro B70 recipes.
+  if (s.hw === "b70" || (s.hw === "rtx5090" && worldSizeOf(s) === 2)) {
+    return [
+      "--performance-mode memory",
+      "--layerwise-offload-components dit,text_encoder,vae",
+      "--dit-layerwise-resident-layers 20",
+    ];
+  }
+  const tp = Math.max(1, effectiveTpOf(s));
+  const vram = CONSUMER_VRAM_GB[s.hw] || 80;
+  // When the TP-sharded DiT (with auto online AdaLN: 37.53 / TP + 2.3 GiB)
+  // fits cleanly on GPU with activation headroom, keep the DiT out of layerwise
+  // offload and stream only text_encoder + fp16-pinned video_vae=36.
+  const shardedDitGb = 37.53 / tp + 2.3;
+  if (shardedDitGb <= vram - 8) {
+    return [
+      "--performance-mode memory",
+      "--layerwise-offload-components text_encoder,vae",
+      "--layerwise-resident-layers video_vae=36",
+    ];
+  }
+  // Otherwise stream DiT layers too, keeping video_vae=36 armed for fast decode
+  // and capping resident DiT layers to stay safely within each card's VRAM.
+  const flags = [
+    "--performance-mode memory",
+    "--layerwise-offload-components dit,text_encoder,vae",
+    "--layerwise-resident-layers video_vae=36",
+  ];
+  let residentLayers = 0;
+  if (vram >= 24 && tp >= 2) residentLayers = 10;
+  else if (vram >= 16 && tp >= 4) residentLayers = 12;
+  else if (vram >= 12 && tp >= 8) residentLayers = 16;
+  if (residentLayers > 0) {
+    flags.push(`--dit-layerwise-resident-layers ${residentLayers}`);
+  }
+  return flags;
 }
 
 function consumerFlags(s) {
@@ -114,6 +207,20 @@ function workstation96Flags() {
 }
 
 function consumerHints(s) {
+  if (UNIFIED_128G.includes(s.hw)) {
+    return [
+      "verified on DGX Spark at 480P: ~12.1 s per denoise step steady-state, ~40 s decode, ~12 min per warm request -- with no flags at all; adding the discrete-GPU offload flags measured 2.1x slower on the same box",
+      "the text encoder runs ~5.5 min per request and does not warm up: it is steady-state compute on this chip, not a stall -- budget for it",
+      "expect ~12 min of server load before the first request; the first request itself runs at full speed (no JIT tax was measured)",
+      "step times sit above the discrete-GPU rows because the GB10's ~273 GB/s memory bandwidth is the denoise ceiling, not the placement",
+    ];
+  }
+  if (WORKSTATION_96G.includes(s.hw)) {
+    return [
+      "derived recipe, not yet verified: 96 GB holds the whole 61.7 GB DiT resident, so only the text encoder and VAEs stream -- expect near-datacenter step times rather than the offload figures above",
+      "run with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -- keeping fragmentation low preserves decode headroom",
+    ];
+  }
   const hints = [];
   const bigHost = s.host_ram === "ram96";
   const midHost = s.host_ram === "ram64";
@@ -144,17 +251,6 @@ function consumerHints(s) {
   }
   if (CONSUMER_AMPERE.includes(s.hw)) {
     hints.push("the recipe and its memory behavior are tier-exact for this card; the step times above were measured on 40-series compute, and Ampere lands above them");
-  }
-  if (UNIFIED_128G.includes(s.hw)) {
-    return [
-      "verified on DGX Spark at 480P: ~12.1 s per denoise step steady-state, ~40 s decode, ~12 min per warm request -- with no flags at all; adding the discrete-GPU offload flags measured 2.1x slower on the same box",
-      "the text encoder runs ~5.5 min per request and does not warm up: it is steady-state compute on this chip, not a stall -- budget for it",
-      "expect ~12 min of server load before the first request; the first request itself runs at full speed (no JIT tax was measured)",
-      "step times sit above the discrete-GPU rows because the GB10's ~273 GB/s memory bandwidth is the denoise ceiling, not the placement",
-    ];
-  }
-  if (WORKSTATION_96G.includes(s.hw)) {
-    hints.push("derived recipe, not yet verified: 96 GB holds the whole 61.7 GB DiT resident, so only the text encoder and VAEs stream -- expect near-datacenter step times rather than the offload figures above");
   }
   if (WORKSTATION_48G.includes(s.hw)) {
     hints.push("derived recipe, not yet verified: 48 GB holds forty of the fifty DiT layers; the figures above are the 24 GB tier's and this card should land well under them");
@@ -233,7 +329,7 @@ return {
       description: "System memory decides where the DiT weights wait between steps: pinned when they fit, on the checkpoint mapping when they do not.",
       default: "ram32",
       showWhen: (s) =>
-        CONSUMER_SINGLE.includes(s.hw) && !UNIFIED_128G.includes(s.hw),
+        consumerSingleCard(s) && !UNIFIED_128G.includes(s.hw) && !WORKSTATION_96G.includes(s.hw),
       options: [
         { id: "ram32", label: "32 GB" },
         { id: "ram64", label: "48-64 GB" },
@@ -338,13 +434,14 @@ return {
             const recipe = config.commandBuilder.resource.verifiedRecipes.find((entry) =>
               entry.hw === s.hw && entry.nodes === Number(s.nodes)
               && entry.gpus_per_node === Number(s.gpus_per_node));
-            const placement = recipe?.placement || (s.hw === "b70" || CONSUMER_SINGLE.includes(s.hw) ? "offload" : "resident");
+            const placement = recipe?.placement
+              || (s.hw === "b70"
+                ? "offload"
+                : CONSUMER_SINGLE.includes(s.hw)
+                  ? defaultConsumerMultiGpuPlacement(s)
+                  : "resident");
             if (placement === "fsdp") return ["--performance-mode speed", "--use-fsdp-inference true"];
-            return placement === "offload" ? [
-                "--performance-mode memory",
-                "--layerwise-offload-components dit,text_encoder,vae",
-                "--dit-layerwise-resident-layers 20",
-              ] : ["--performance-mode speed"];
+            return placement === "offload" ? multiGpuOffloadFlags(s) : ["--performance-mode speed"];
           },
           hints: (s) => (consumerSingleCard(s) ? consumerHints(s) : []),
           description: "Use the recommended placement for the selected hardware and resource shape.",
@@ -353,9 +450,9 @@ return {
           id: "resident",
           label: "Resident",
           flags: ["--performance-mode speed"],
-          disabled: (s) => CONSUMER_SINGLE.includes(s.hw) || (s.hw === "b70"),
-          disableReason: "The 61.7 GB DiT cannot be resident on a single consumer card.",
-          recommendedWhen: (s) => s.hw !== "b70" && !CONSUMER_SINGLE.includes(s.hw),
+          disabled: (s) => !canBeResident(s),
+          disableReason: "The full BF16 pipeline (61.7 GB DiT + 46.2 GB encoder + VAEs) exceeds this GPU configuration's resident VRAM; use Layerwise offload or add GPUs to shard with TP.",
+          recommendedWhen: (s) => s.hw !== "b70" && (!CONSUMER_SINGLE.includes(s.hw) || defaultConsumerMultiGpuPlacement(s) === "resident"),
           description: "Lowest-latency path when the full pipeline fits in aggregate GPU memory.",
         },
         {
@@ -369,19 +466,12 @@ return {
         {
           id: "offload",
           label: "Layerwise offload",
-          flags: (s) => {
-            if (consumerSingleCard(s)) return consumerFlags(s);
-            return [
-              "--performance-mode memory",
-              "--layerwise-offload-components dit,text_encoder,vae",
-              "--dit-layerwise-resident-layers 20",
-            ];
-          },
+          flags: (s) => (consumerSingleCard(s) ? consumerFlags(s) : multiGpuOffloadFlags(s)),
           hints: (s) => (consumerSingleCard(s) ? consumerHints(s) : []),
-          soft: (s) => s.hw !== "b70" && !CONSUMER_SINGLE.includes(s.hw),
-          softReason: "Tuned and verified on the consumer cards. It runs on the datacenter GPUs too, where a resident recipe is simply faster.",
-          recommendedWhen: (s) => s.hw === "b70" || CONSUMER_SINGLE.includes(s.hw),
-          description: "Capacity-first PCIe path. It is substantially slower than a resident datacenter recipe.",
+          soft: (s) => s.hw !== "b70" && !consumerSingleCard(s) && !(s.hw === "rtx5090" && worldSizeOf(s) === 2),
+          softReason: "Tuned and verified on single consumer cards and 2× RTX 5090. Multi-GPU consumer/workstation and datacenter offload recipes are unverified.",
+          recommendedWhen: (s) => s.hw === "b70" || (CONSUMER_SINGLE.includes(s.hw) && defaultConsumerMultiGpuPlacement(s) === "offload"),
+          description: "Capacity-first PCIe path. Streams only the components that do not fit on GPU and arms all 36 fp16 video VAE blocks during decode.",
         },
       ],
     },
@@ -470,9 +560,7 @@ return {
           id: "dp",
           label: "Data parallel",
           flags: ["--encoder-parallel dp"],
-          disabled: (s) => s.hw === "xeon" || CONSUMER_SINGLE.includes(s.hw) || (s.topology_mode === "manual"
-            ? Number(s.tp_size)
-            : config.commandBuilder.resource.autoTopology(s).tp_size) > 1,
+          disabled: (s) => s.hw === "xeon" || consumerSingleCard(s) || effectiveTpOf(s) > 1,
           disableReason: "Encoder DP requires TP1 and a multi-GPU DP group; TP > 1 and the single-card consumer recipes do not qualify.",
           soft: (s) => s.nodes > 1,
           softReason: "Runs across nodes, but the measured 1.9× encode speedup comes from a single-node 2× H100 run; cross-node encoder DP is unverified.",
@@ -669,9 +757,11 @@ return {
       ],
       autoTopology: (s) => {
         const recipes = config.commandBuilder.resource.verifiedRecipes;
+        const nodes = Number(s.nodes);
+        const perNode = Number(s.gpus_per_node);
         const exact = recipes.find((recipe) => recipe.hw === s.hw
-          && recipe.nodes === Number(s.nodes)
-          && recipe.gpus_per_node === Number(s.gpus_per_node)
+          && recipe.nodes === nodes
+          && recipe.gpus_per_node === perNode
           && (s.placement === "auto" || recipe.placement === s.placement));
         if (exact) {
           return {
@@ -680,10 +770,20 @@ return {
             ring_degree: exact.ring_degree,
           };
         }
+        // FSDP already shards weights across GPUs, so keep TP=1 and scale Ulysses.
+        if (s.placement !== "fsdp" && CONSUMER_SINGLE.includes(s.hw) && !UNIFIED_128G.includes(s.hw) && [2, 4, 8].includes(perNode)) {
+          const vram = CONSUMER_VRAM_GB[s.hw] || 0;
+          const targetTp = vram >= 96 ? 2 : vram >= 48 ? Math.min(4, perNode) : Math.min(8, perNode);
+          return {
+            tp_size: targetTp,
+            ulysses_degree: perNode / targetTp,
+            ring_degree: nodes,
+          };
+        }
         return {
           tp_size: 1,
-          ulysses_degree: Number(s.gpus_per_node),
-          ring_degree: Number(s.nodes),
+          ulysses_degree: perNode,
+          ring_degree: nodes,
         };
       },
       validateTopology: (s, topology) => {
@@ -742,15 +842,25 @@ return {
         && entry.ring_degree === topology.ring_degree);
       const resolvedPlacement = s.placement === "auto"
         ? (automaticRecipe?.placement
-          || (s.hw === "b70" || CONSUMER_SINGLE.includes(s.hw) ? "offload" : "resident"))
+          || (s.hw === "b70"
+            ? "offload"
+            : CONSUMER_SINGLE.includes(s.hw)
+              ? defaultConsumerMultiGpuPlacement(s)
+              : "resident"))
         : s.placement;
+      if (resolvedPlacement === "resident" && !canBeResident(s)) {
+        errors.push("The full BF16 pipeline (61.7 GB DiT + 46.2 GB encoder + VAEs) exceeds this GPU configuration's resident VRAM; choose Layerwise offload or add GPUs to shard with TP.");
+      }
       const coverageWarnings = [];
       if (resolvedPlacement === "offload" && s.hw !== "b70"
         && !CONSUMER_SINGLE.includes(s.hw)) {
         coverageWarnings.push("Layerwise offload is tuned and verified on consumer cards; on this hardware it runs unverified and a resident recipe is faster.");
       }
-      if (CONSUMER_SINGLE.includes(s.hw) && s.host_ram === "ram64") {
+      if (consumerSingleCard(s) && !UNIFIED_128G.includes(s.hw) && !WORKSTATION_96G.includes(s.hw) && s.host_ram === "ram64") {
         coverageWarnings.push("48-64 GB hosts sit between the measured 32 GB and 96 GB points and have not been through their own verification round.");
+      }
+      if (resolvedPlacement === "resident" && CONSUMER_24G.includes(s.hw) && Number(s.gpus_per_node) >= 8) {
+        coverageWarnings.push("On 8× 24 GB cards, all-resident BF16 weights (~23.2 GiB/GPU with auto online AdaLN) sit close to the 24 GB cap; use 480p, Online FP8, or Layerwise offload (text_encoder + video_vae=36) for 768p activation headroom.");
       }
       if (resolvedPlacement === "fsdp" && (s.nodes !== 1 || !["b200", "b300", "h200", "h100"].includes(s.hw))) {
         coverageWarnings.push("FSDP outside the single-node NVIDIA recipes runs unverified.");
@@ -827,11 +937,15 @@ return {
       let automaticAttention = "FlashAttention (auto)";
       if (["mi300x", "mi355x"].includes(s.hw)) {
         automaticAttention = "AITER (auto)";
+      } else if (s.hw === "b70") {
+        automaticAttention = "XPU Attention (auto)";
       } else if (topology.ring_degree === 1 && ["b200", "gb200"].includes(s.hw)) {
         automaticAttention = "FlashInfer cute-dsl (main) / cuDNN / FA (auto)";
       } else if (topology.ring_degree === 1 && ["b300", "gb300"].includes(s.hw)) {
         automaticAttention = "Dynamic cuDNN / FA (auto)";
-      } else if (topology.ring_degree === 1 && ["rtx5090", "rtx4090"].includes(s.hw)) {
+      } else if (topology.ring_degree === 1 && s.hw === "rtxpro6000") {
+        automaticAttention = "Dynamic cuDNN / SDPA (auto)";
+      } else if (topology.ring_degree === 1 && SM120_GEFORCE_AND_GB10.includes(s.hw)) {
         automaticAttention = "Torch SDPA (auto)";
       }
 

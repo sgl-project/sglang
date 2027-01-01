@@ -1,0 +1,93 @@
+# Live Update development interfaces
+
+A trial answers two questions. What would the engine have to rebuild for an edit?
+Which ranks actually ran the edited code? A plan answers the first question.
+The second needs a probe during a workload.
+
+## Layout
+
+- [src/](src/) contains the Python package.
+- [rules/](rules/) is reserved for future agent guidance.
+
+## Preview an edit
+
+A trial driver calls the host's [Checker](src/checker.py) to preview an edit
+and sends the result to a [Reporter](src/reporter.py). Pass the full replacement
+text for each path relative to `python/sglang`, or `None` to delete a file.
+
+```python
+from sglang_live_update.checker import Checker
+from sglang_live_update.reporter import Reporter
+
+
+def preview(checker: Checker, reporter: Reporter, source: str):
+    reply = checker.check({"srt/models/qwen3.py": source})
+    reporter.report_plan(reply)
+    return reply
+```
+
+Check `reply.success` and inspect `reply.plan` when present. Editing
+`Qwen3ForCausalLM.forward` can require graph recapture. Editing a weight loader in the
+same file can require a worker restart with `reload_weights=True`.
+A preview leaves the running revision untouched.
+
+After the candidate is running, drive a workload through the target and
+report the revision that actually ran. For example, if only rank 0 hit the
+probe in a two-rank trial, the driver calls
+
+```python
+reporter.report_coverage(
+    revision=candidate_digest,
+    target="srt/models/qwen3.py::Qwen3ForCausalLM.forward",
+    expected_ranks=(0, 1),
+    observed_ranks=(0,),
+)
+```
+
+Use `()` for measured zero hits and `None` when the probe was unavailable.
+A hit during graph capture does not establish that the workload replayed
+the graph. Check output correctness and restoration separately.
+
+## How a preview is built
+
+1. [SourceTree](src/source_tree.py) pins the active digest
+   and stages a private view. [FileChange](src/plan.py) pairs
+   the old and new text for each path.
+2. [diff_source](src/differ.py) identifies changed definitions,
+   import bindings and edits that cannot be swapped. [KernelFamily](src/kernels.py)
+   identifies the owner of a kernel source or header.
+3. [Monitor](src/monitor.py) controls when each process observes calls.
+   [records.py](src/records.py) loads and checks the resulting records.
+   Each `StageRecord` maps `<file>::<qualname>` to observed stages. Record the
+   active `base_digest`, `capability_epoch` and lifecycle `API_VERSION` as
+   `api_version` when collecting evidence. Pass the engine's current digest
+   and epoch to `has_complete_coverage` even if the process has not restarted.
+   Missing records and monitoring gaps
+   must remain visible to the planner.
+4. [plan](src/plan.py) matches definitions to those records,
+   checks the process roster and uses [stage defaults](src/stage_defaults.py)
+   for unobserved symbols. The [reply](src/transactions.py) carries
+   the required action, independent resource flags and diagnostics.
+
+## Scope and checks
+
+Source parsing and record loading are available here. The definitions of
+`diff_source`, `default_stage`, `unobserved_stage` and `plan` specify the API
+for follow-up implementations. The checker, reporter and workload are supplied
+by the host and trial driver.
+
+The `checker`, `reporter`, `monitor` and `scheduler` modules use only the
+standard library.
+The typed records use `msgspec` and the [engine contracts](../../python/sglang/srt/live_update/)
+from [#63419](https://github.com/sgl-project/sglang/pull/63419) or its
+[decorator alternative](https://github.com/sgl-project/sglang/pull/63452).
+The engine owns lifecycle markers, resource definitions, HTTP types and the
+scheduling loop. The tool defines [RankScheduler](src/scheduler.py) for
+coordinating updates across ranks. A preview never calls the rank adapter.
+
+With a compatible SGLang checkout installed, install the package in editable
+mode from the repository root (mapping `src/` to `sglang_live_update`):
+
+```bash
+python -m pip install -e tools/sglang-live-update
+```

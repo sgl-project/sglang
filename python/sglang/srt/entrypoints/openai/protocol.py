@@ -82,7 +82,7 @@ from sglang.srt.sampling.sampling_params import (
 
 try:
     from xgrammar import StructuralTag
-except:
+except ImportError:
     StructuralTag = Any
 
 if TYPE_CHECKING:
