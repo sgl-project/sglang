@@ -186,7 +186,10 @@ class BenchArgs:
             "--batch-size",
             type=int,
             default=1,
-            help="Batch size per generation call (currently only bs=1 is supported)",
+            help=(
+                "Prompts per serial group and maximum warmup prompts. "
+                "Each prompt uses a separate generate call."
+            ),
         )
 
         parser.add_argument(
@@ -437,8 +440,10 @@ def throughput_test(
     configure_logger(server_args=server_args)
     logger.info("Starting offline throughput benchmark...")
 
-    engine = initialize_engine(server_args)
-    bench_args.task_name = str(engine.server_args.pipeline_config.task_type)
+    if bench_args.batch_size <= 0:
+        raise ValueError("--batch-size must be positive")
+    if not bench_args.request_manifest and bench_args.num_prompts <= 0:
+        raise ValueError("--num-prompts must be positive for a dataset")
 
     if bench_args.request_manifest and bench_args.random_request_config:
         raise ValueError(
@@ -453,6 +458,9 @@ def throughput_test(
         raise ValueError(
             "bench_offline_throughput currently supports only --num-outputs-per-prompt 1"
         )
+
+    engine = initialize_engine(server_args)
+    bench_args.task_name = str(engine.server_args.pipeline_config.task_type)
 
     manifest: Optional[LoadedRequestManifest] = None
     if bench_args.request_manifest:
@@ -509,6 +517,13 @@ def throughput_test(
             defaults.update(params)
             params.clear()
             params.update(defaults)
+
+    for request_id, params in zip(all_request_ids, all_sampling_params):
+        if params["num_outputs_per_prompt"] != 1:
+            raise ValueError(
+                f"Request {request_id!r} requires num_outputs_per_prompt=1 "
+                "for bench_offline_throughput"
+            )
 
     if bench_args.save_output_dir:
         output_dir = Path(bench_args.save_output_dir).expanduser().resolve()
