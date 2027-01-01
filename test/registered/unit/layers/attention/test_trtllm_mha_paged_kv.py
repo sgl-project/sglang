@@ -628,6 +628,7 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
         backend.uses_trtllm_gen_native_fp4 = False
         backend.prefill_uses_native_fp4 = False
         backend.decode_uses_native_fp4 = False
+        backend.is_nvfp4_kvcache = False
         backend.is_xqa_impl = False
         backend.use_fmha_v2 = False
         backend.data_type = torch.float32
