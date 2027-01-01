@@ -346,6 +346,9 @@ def _gl_w4a16_small_m_kernel(
     B_L: gl.constexpr = gl.DotOperandLayout(1, W, 16)
     G: gl.constexpr = K // GROUP
     CG: gl.constexpr = 4
+    # Groups this item covers beyond whole CG-group chunks: 0, or 2 (SPLIT == 1 only)
+    # handled by the two-group tail below.
+    REM: gl.constexpr = (G // SPLIT) % CG
     s32_ptr = s_ptr.to(gl.pointer_type(gl.int32), bitcast=True)
     rn = gl.arange(0, BN, layout=gl.SliceLayout(1, WL))
     wk = gl.arange(0, 16, layout=gl.SliceLayout(0, WL))
@@ -395,7 +398,7 @@ def _gl_w4a16_small_m_kernel(
             w3 = w1
             s3 = s1
         acc = gl.zeros([BN, 16], gl.float32, layout=W)
-        for c in range(g0, g1, CG):
+        for c in range(g0, g1 - REM, CG):
             bi = ((c - g0) // CG) % 2
             # the next chunk's activations go to registers first and to the other LDS
             # buffer after this chunk's math (the last chunk reloads itself)
@@ -424,6 +427,45 @@ def _gl_w4a16_small_m_kernel(
                 B_L,
             )
             _stage(x_n, x_sm.index(1 - bi), xs_sm.index(1 - bi))
+
+        if REM == 2:
+            # Two-group tail (e.g. down_proj K = 11008 -> 86 groups): groups g1 - 2 and
+            # g1 - 1 share one scale word. Rows 32..63 of the chunk repeat group g1 - 1 so
+            # the load stays in bounds; _group only reads the first 32 rows.
+            x_tail = gl.load(
+                x_ptr
+                + gl.minimum(xr % 16, M - 1)[:, None] * K
+                + (g1 - 2 + gl.minimum(xr // 16, 1))[:, None] * GROUP
+                + xk[None, :]
+            )
+            _stage(x_tail, x_sm.index(0), xs_sm.index(0))
+            st = gl.load(s_ptrs + (g1 - 2) // 2)
+            wt0 = gl.load(w_ptrs + (g1 - 2) * 16)
+            wt1 = gl.load(w_ptrs + (g1 - 1) * 16)
+            acc = _group(
+                wt0,
+                (st << 16).to(gl.float32, bitcast=True),
+                x_sm.index(0).slice(0, 16, dim=0),
+                xs_sm.index(0).slice(0, 16).load(gl.SliceLayout(0, W)),
+                acc,
+                BN,
+                NCH,
+                W,
+                A_L,
+                B_L,
+            )
+            acc = _group(
+                wt1,
+                (st & -65536).to(gl.float32, bitcast=True),
+                x_sm.index(0).slice(16, 16, dim=0),
+                xs_sm.index(0).slice(16, 16).load(gl.SliceLayout(0, W)),
+                acc,
+                BN,
+                NCH,
+                W,
+                A_L,
+                B_L,
+            )
 
         o_ptrs = out_ptr + om[None, :] * N + sn[:, None]
         o_mask = (om < M)[None, :]
@@ -497,12 +539,18 @@ def pick_config(n: int, k: int):
 
 
 def supports(n: int, k: int) -> bool:
-    """Whether ``w4a16_gemm_small_m`` takes an ``[n, k]`` weight with its default config."""
+    """Whether ``w4a16_small_m_gemm`` takes an ``[n, k]`` weight with its default config."""
     tn, num_warps, split, _, _, _ = pick_config(n, k)
+    groups = k // 128
     return (
         k % 128 == 0
         and n % (16 * num_warps * tn) == 0
-        and (k // 128) % (4 * split) == 0
+        and (
+            groups % (4 * split) == 0
+            # A two-group tail needs at least one full chunk so the entry prefetch
+            # (groups g0..g0+3) stays in bounds.
+            or (split == 1 and groups >= 6 and groups % 4 == 2)
+        )
     )
 
 
@@ -550,7 +598,15 @@ def w4a16_small_m_gemm(
         depth or d_depth,
     )
     bn = 16 * num_warps * tn
-    assert m <= 16 and n % bn == 0 and (k // GROUP_SIZE) % (4 * split) == 0, (
+    groups = k // GROUP_SIZE
+    assert (
+        m <= 16
+        and n % bn == 0
+        and (
+            groups % (4 * split) == 0
+            or (split == 1 and groups >= 6 and groups % 4 == 2)
+        )
+    ), (
         m,
         n,
         k,
