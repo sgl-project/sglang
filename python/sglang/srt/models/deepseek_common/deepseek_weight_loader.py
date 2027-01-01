@@ -848,6 +848,10 @@ class DeepseekV2WeightLoaderMixin:
                 )
             else:
                 w = self_attn.kv_b_proj.weight
+                if getattr(w, "_w8a8_fp8_transposed", False):
+                    # Rebuild MLA tensors from [out, in], while the linear kernel
+                    # keeps its postprocessed [in, out] Parameter.
+                    w = w.t()
 
             # NOTE(HandH1998): Since `bmm_fp8` only supports per-tensor scale, we have to requantize `self_attn.kv_b_proj`.
             # This may affect the accuracy of fp8 model.

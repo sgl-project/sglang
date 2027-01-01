@@ -142,6 +142,10 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
             layer.weight_scale = Parameter(weight_scale, requires_grad=False)
             layer.input_scale = None
 
+        # MLA may read this Parameter again after quantization postprocessing.
+        # Track the kernel layout explicitly, including square/contiguous weights.
+        layer.weight._w8a8_fp8_transposed = True
+
     def create_weights(
         self,
         layer: torch.nn.Module,
