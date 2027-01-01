@@ -1,6 +1,8 @@
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
+#include "vec_pack.h"
+#include "workspace.h"
 
 namespace {
 
@@ -15,11 +17,12 @@ namespace {
 #if defined(CPU_CAPABILITY_AVX512)
 // key: from [N, 32] to [32/2, N, 2]
 // val: from [N, 32] to [N/2, 32, 2]
-template <typename scalar_t, typename index_t>
+template <typename scalar_t, typename packed_t, typename index_t>
 inline void pack_vnni_Nx32(
     scalar_t* __restrict__ dst0,
     scalar_t* __restrict__ dst1,
-    const scalar_t* __restrict__ src,
+    const packed_t* __restrict__ src,
+    const float* __restrict__ src_scale,
     const index_t* __restrict__ ind,
     int N,
     int ld_src,
@@ -29,7 +32,7 @@ inline void pack_vnni_Nx32(
   __m512i vinputs[16];
   int n = 0;
   for (; n < N; ++n) {
-    vinputs[n] = _mm512_loadu_si512(src + ind[n] * ld_src);
+    mm512_load_vec(src, src_scale, ld_src, ind[n], 32, vinputs[n]);
   }
   // padding with zero to avoid uninitialized vectors
   for (; n < 16; ++n) {
@@ -65,11 +68,12 @@ inline void pack_vnni_Nx32(
 //  * for   key: from [N, K/2, 2] to [K/2, N, 2]
 //  * for value: from [N/2, 2, Kv] to [N/2, Kv, 2]
 //
-template <typename scalar_t, typename index_t>
+template <typename scalar_t, typename packed_t, typename index_t>
 void pack_vnni(
     scalar_t* __restrict__ dst0,
     scalar_t* __restrict__ dst1,
-    const scalar_t* __restrict__ src,
+    const packed_t* __restrict__ src,
+    const float* __restrict__ src_scale,
     const index_t* __restrict__ ind,
     int N,
     int K,
@@ -86,10 +90,11 @@ void pack_vnni(
     for (int kb = 0; kb < KB; ++kb) {
       // handle 16x512bits each block
       int nb_size = std::min(N - nb * 16, 16);
-      pack_vnni_Nx32<scalar_t, index_t>(
+      pack_vnni_Nx32<scalar_t, packed_t, index_t>(
           /*    dst0 */ dst0 + ((kb * 32) >> 1) * ld_dst0 * 2 + nb * 16 * 2,
           /*    dst1 */ dst1 + ((nb * 16) >> 1) * ld_dst1 * 2 + kb * 32 * 2,
           /*     src */ src + kb * 32,
+          /* src_scale */ src_scale,
           /*     ind */ ind + nb * 16,
           /*       N */ nb_size,
           /*  ld_src */ ld_src,
@@ -101,9 +106,10 @@ void pack_vnni(
 #else
   for (int n = 0; n < N; ++n) {
     index_t index = ind[n];
+    float scale = src_scale != nullptr ? src_scale[0] : 1.0f;
     for (int k = 0; k < K / 2; ++k) {
       for (int d = 0; d < 2; ++d) {
-        dst0[k * ld_dst0 * 2 + n * 2 + d] = src[index * ld_src + k * 2 + d];
+        dst0[k * ld_dst0 * 2 + n * 2 + d] = src[index * ld_src + k * 2 + d] * scale;
       }
     }
   }
@@ -111,15 +117,18 @@ void pack_vnni(
   for (int n = 0; n < (N >> 1) * 2; n += 2) {
     index_t index0 = ind[n + 0];
     index_t index1 = ind[n + 1];
+    float scale0 = src_scale != nullptr ? src_scale[0] : 1.0f;
+    float scale1 = src_scale != nullptr ? src_scale[0] : 1.0f;
     for (int k = 0; k < Kv; ++k) {
-      dst1[(n >> 1) * ld_dst1 * 2 + k * 2 + 0] = src[index0 * ld_src + k];
-      dst1[(n >> 1) * ld_dst1 * 2 + k * 2 + 1] = src[index1 * ld_src + k];
+      dst1[(n >> 1) * ld_dst1 * 2 + k * 2 + 0] = src[index0 * ld_src + k] * scale0;
+      dst1[(n >> 1) * ld_dst1 * 2 + k * 2 + 1] = src[index1 * ld_src + k] * scale1;
     }
   }
   if (N % 2 != 0) {
     index_t index = ind[N - 1];
+    float scale = src_scale != nullptr ? src_scale[0] : 1.0f;
     for (int k = 0; k < Kv; ++k) {
-      dst1[(N >> 1) * ld_dst1 * 2 + k * 2 + 0] = src[index * ld_src + k];
+      dst1[(N >> 1) * ld_dst1 * 2 + k * 2 + 0] = src[index * ld_src + k] * scale;
       dst1[(N >> 1) * ld_dst1 * 2 + k * 2 + 1] = 0;
     }
   }
@@ -138,6 +147,13 @@ inline void fill_stub(scalar_t* __restrict__ out, float val, int64_t size) {
   }
   if (size - d > 0) {
     data_vec.store(out + d, size - d);
+  }
+}
+
+template <typename scalar_t, typename packed_t>
+inline void copy_stub(scalar_t* __restrict__ out, const packed_t* __restrict__ src, int64_t size) {
+  for (int64_t i = 0; i < size; ++i) {
+    out[i] = static_cast<scalar_t>(src[i]);
   }
 }
 
@@ -200,11 +216,12 @@ inline void copy_stub(scalar_t* __restrict__ out, const float* __restrict__ inpu
 //   B : [N, K] indexed
 //   C : [M, N]
 //
-template <typename scalar_t, typename index_t, int BLOCK_M, int BLOCK_N>
+template <typename scalar_t, typename packed_t, typename index_t, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nt {
   static inline void apply(
       const scalar_t* __restrict__ A,
-      const scalar_t* __restrict__ B,
+      const packed_t* __restrict__ B,
+      const float* __restrict__ B_scale,
       float* __restrict__ C,
       const index_t* __restrict__ indices,
       float scale,
@@ -217,9 +234,11 @@ struct tinygemm_kernel_nt {
       for (int64_t n = 0; n < BLOCK_N; ++n) {
         float sum = 0.f;
         int64_t b_idx = indices[n];
+        float b_scale = B_scale != nullptr ? B_scale[0] : 1.0f;
+        float new_scale = scale * b_scale;
         TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
         for (int64_t k = 0; k < K; ++k) {
-          sum += scale * static_cast<float>(A[m * lda + k]) * static_cast<float>(B[b_idx * ldb + k]);
+          sum += new_scale * static_cast<float>(A[m * lda + k]) * static_cast<float>(B[b_idx * ldb + k]);
         }
         C[m * ldc + n] = sum;
       }
@@ -229,10 +248,11 @@ struct tinygemm_kernel_nt {
 
 #if defined(CPU_CAPABILITY_AVX512)
 template <typename index_t, int BLOCK_M, int BLOCK_N>
-struct tinygemm_kernel_nt<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
+struct tinygemm_kernel_nt<at::BFloat16, at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
   static inline void apply(
       const at::BFloat16* __restrict__ A,
       const at::BFloat16* __restrict__ B,
+      const float* __restrict__ B_scale,
       float* __restrict__ C,
       const index_t* __restrict__ indices,
       float scale,
@@ -249,6 +269,13 @@ struct tinygemm_kernel_nt<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
     __m512 vc[ROWS * COLS];
     __m512 vscale = _mm512_set1_ps(scale);
 
+    const at::BFloat16* b_ptrs[COLS];
+    Unroll<COLS>{}([&](auto col) {
+      int64_t b_idx = indices[col];
+      TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
+      b_ptrs[col] = B + b_idx * ldb;
+    });
+
     auto loadc = [&](auto i) { vc[i] = _mm512_setzero_ps(); };
     Unroll<ROWS * COLS>{}(loadc);
 
@@ -262,12 +289,9 @@ struct tinygemm_kernel_nt<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
       }
       if constexpr (row == 0) {
         if constexpr (col + 1 < COLS) {
-          int64_t b_idx_prefetch = indices[col + 1];
-          _mm_prefetch(B + b_idx_prefetch * ldb + k, _MM_HINT_T0);
+          _mm_prefetch(b_ptrs[col + 1] + k, _MM_HINT_T0);
         }
-        int64_t b_idx = indices[col];
-        TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
-        vb[col] = (__m512bh)(_mm512_loadu_si512(B + b_idx * ldb + k));
+        vb[col] = (__m512bh)(_mm512_loadu_si512(b_ptrs[col] + k));
       }
       vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
     };
@@ -281,9 +305,7 @@ struct tinygemm_kernel_nt<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
         va = (__m512bh)(_mm512_maskz_loadu_epi16(mask, A + row * lda + k));
       }
       if constexpr (row == 0) {
-        int64_t b_idx = indices[col];
-        TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
-        vb[col] = (__m512bh)(_mm512_maskz_loadu_epi16(mask, B + b_idx * ldb + k));
+        vb[col] = (__m512bh)(_mm512_maskz_loadu_epi16(mask, b_ptrs[col] + k));
       }
       vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
     };
@@ -306,14 +328,97 @@ struct tinygemm_kernel_nt<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
     Unroll<ROWS * COLS>{}(storec);
   }
 };
-#endif
 
-#if defined(CPU_CAPABILITY_AVX512)
 template <typename index_t, int BLOCK_M, int BLOCK_N>
-struct tinygemm_kernel_nt<at::Half, index_t, BLOCK_M, BLOCK_N> {
+struct tinygemm_kernel_nt<at::BFloat16, at::Float8_e4m3fn, index_t, BLOCK_M, BLOCK_N> {
+  static inline void apply(
+      const at::BFloat16* __restrict__ A,
+      const at::Float8_e4m3fn* __restrict__ B,
+      const float* __restrict__ B_scale,
+      float* __restrict__ C,
+      const index_t* __restrict__ indices,
+      float scale,
+      int64_t lda,
+      int64_t ldb,
+      int64_t ldc,
+      int64_t K,
+      int64_t max_tokens) {
+    constexpr int ROWS = BLOCK_M;
+    constexpr int COLS = BLOCK_N;
+
+    __m512bh va;
+    __m512bh vb[COLS];
+    __m512 vc[ROWS * COLS];
+    __m512 vscales[COLS];
+
+    auto loadc = [&](auto i) { vc[i] = _mm512_setzero_ps(); };
+    Unroll<ROWS * COLS>{}(loadc);
+
+    // for main loop
+    auto compute = [&](auto i, int64_t k) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+
+      if constexpr (col == 0) {
+        va = (__m512bh)(_mm512_loadu_si512(A + row * lda + k));
+      }
+      if constexpr (row == 0) {
+        if constexpr (col + 1 < COLS) {
+          int64_t b_idx_prefetch = indices[col + 1];
+          _mm_prefetch(B + b_idx_prefetch * ldb + k, _MM_HINT_T0);
+        }
+        int64_t b_idx = indices[col];
+        TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
+        __m256i s8 = _mm256_loadu_si256((__m256i const*)(B + b_idx * ldb + k));
+        vb[col] = CVT_FP8_TO_BF16(s8);
+        vscales[col] = _mm512_mul_ps(_mm512_set1_ps(B_scale[0] * scale), vexp);
+      }
+      vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
+    };
+
+    // for remainder
+    auto compute2 = [&](auto i, int64_t k, __mmask32 mask) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+
+      if constexpr (col == 0) {
+        va = (__m512bh)(_mm512_maskz_loadu_epi16(mask, A + row * lda + k));
+      }
+      if constexpr (row == 0) {
+        int64_t b_idx = indices[col];
+        TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
+        __m256i s8 = _mm256_maskz_loadu_epi8(mask, B + b_idx * ldb + k);
+        vb[col] = CVT_FP8_TO_BF16(s8);
+        vscales[col] = _mm512_mul_ps(_mm512_set1_ps(B_scale[0] * scale), vexp);
+      }
+      vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
+    };
+
+    int64_t k = 0;
+    for (; k <= K - 32; k += 32) {
+      Unroll<ROWS * COLS>{}(compute, k);
+    }
+    int64_t count = K - k;
+    if (count > 0) {
+      __mmask32 mask = (1ULL << count) - 1;
+      Unroll<ROWS * COLS>{}(compute2, k, mask);
+    }
+
+    auto storec = [&](auto i) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+      C[row * ldc + col] = _mm512_reduce_add_ps(_mm512_mul_ps(vc[i], vscales[col]));
+    };
+    Unroll<ROWS * COLS>{}(storec);
+  }
+};
+
+template <typename index_t, int BLOCK_M, int BLOCK_N>
+struct tinygemm_kernel_nt<at::Half, at::Half, index_t, BLOCK_M, BLOCK_N> {
   static inline void apply(
       const at::Half* __restrict__ A,
       const at::Half* __restrict__ B,
+      const float* __restrict__ B_scale,
       float* __restrict__ C,
       const index_t* __restrict__ indices,
       float scale,
@@ -395,9 +500,19 @@ struct tinygemm_kernel_nt<at::Half, index_t, BLOCK_M, BLOCK_N> {
 };
 #endif
 
-#define LAUNCH_TINYGEMM_KERNEL_NT(MB_SIZE, NB_SIZE)               \
-  tinygemm_kernel_nt<scalar_t, index_t, MB_SIZE, NB_SIZE>::apply( \
-      A + mb_start * lda, B, C + mb_start * ldc + nb_start, indices + nb_start, scale, lda, ldb, ldc, K, max_tokens);
+#define LAUNCH_TINYGEMM_KERNEL_NT(MB_SIZE, NB_SIZE)                         \
+  tinygemm_kernel_nt<scalar_t, packed_t, index_t, MB_SIZE, NB_SIZE>::apply( \
+      A + mb_start * lda,                                                   \
+      B,                                                                    \
+      B_scale,                                                              \
+      C + mb_start * ldc + nb_start,                                        \
+      indices + nb_start,                                                   \
+      scale,                                                                \
+      lda,                                                                  \
+      ldb,                                                                  \
+      ldc,                                                                  \
+      K,                                                                    \
+      max_tokens);
 
 // this is used when N isn't multiple of 16,
 // N corresponds to `head_size_v` which should be 16x
@@ -405,6 +520,7 @@ template <typename scalar_t, typename index_t>
 inline void tinygemm_kernel_nn_scalar(
     const float* __restrict__ A,
     const scalar_t* __restrict__ B,
+    const float* __restrict__ B_scale,
     float* __restrict__ C,
     const index_t* __restrict__ indices,
     const float* __restrict__ scale,
@@ -420,8 +536,9 @@ inline void tinygemm_kernel_nn_scalar(
       C[m * ldc + n] *= scale[m];
       for (int64_t k = 0; k < K; ++k) {
         int64_t b_idx = indices[k];
+        float b_scale = B_scale != nullptr ? B_scale[0] : 1.0f;
         TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
-        C[m * ldc + n] += A[m * lda + k] * static_cast<float>(B[b_idx * ldb + n]);
+        C[m * ldc + n] += A[m * lda + k] * static_cast<float>(B[b_idx * ldb + n]) * b_scale;
       }
     }
   }
@@ -437,6 +554,7 @@ struct tinygemm_kernel_nn {
   static inline void apply(
       const float* __restrict__ A,
       const scalar_t* __restrict__ B,
+      const float* __restrict__ B_scale,
       float* __restrict__ C,
       const index_t* __restrict__ indices,
       const float* __restrict__ scale,
@@ -445,7 +563,7 @@ struct tinygemm_kernel_nn {
       int64_t ldc,
       int64_t K,
       int64_t max_tokens) {
-    tinygemm_kernel_nn_scalar(A, B, C, indices, scale, BLOCK_M, BLOCK_N, K, lda, ldb, ldc, max_tokens);
+    tinygemm_kernel_nn_scalar(A, B, B_scale, C, indices, scale, BLOCK_M, BLOCK_N, K, lda, ldb, ldc, max_tokens);
   }
 };
 
@@ -455,6 +573,93 @@ struct tinygemm_kernel_nn<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
   static inline void apply(
       const float* __restrict__ A,
       const at::BFloat16* __restrict__ B,
+      const float* __restrict__ B_scale,
+      float* __restrict__ C,
+      const index_t* __restrict__ indices,
+      const float* __restrict__ scale,
+      int64_t lda,
+      int64_t ldb,
+      int64_t ldc,
+      int64_t K,
+      int64_t max_tokens) {
+    constexpr int ROWS = BLOCK_M;
+    constexpr int COLS = BLOCK_N / 16;
+
+    __m512 va;
+    __m512 vb[COLS];
+    __m512 vc[ROWS * COLS];
+    __m512 vscale;
+
+    auto loadc = [&](auto i) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+      if constexpr (col == 0) {
+        vscale = _mm512_set1_ps(scale[row]);
+      }
+#pragma GCC diagnostic pop
+      if (scale[row] == 0.f) {
+        vc[i] = _mm512_setzero_ps();
+      } else {
+        vc[i] = _mm512_mul_ps(_mm512_loadu_ps(C + row * ldc + col * 16), vscale);
+      }
+    };
+    Unroll<ROWS * COLS>{}(loadc);
+
+    auto compute = [&](auto i, int64_t k, const at::BFloat16* b_row, const at::BFloat16* b_pf_row) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+
+      if constexpr (col == 0) {
+        va = _mm512_set1_ps(A[row * lda + k]);
+      }
+      if constexpr (row == 0) {
+        if constexpr (COLS % 2 == 0) {
+          if constexpr (col % 2 == 0) {
+            if (b_pf_row != nullptr) {
+              _mm_prefetch(b_pf_row + col * 16, _MM_HINT_T0);
+            }
+            __m512i b16 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b_row + col * 16));
+            vb[col + 0] = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(b16, 0));
+            vb[col + 1] = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(b16, 1));
+          }
+        } else {
+          if (b_pf_row != nullptr) {
+            _mm_prefetch(b_pf_row + col * 16, _MM_HINT_T0);
+          }
+          __m256i b16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_row + col * 16));
+          vb[col] = CVT_BF16_TO_FP32(b16);
+        }
+      }
+      vc[i] = _mm512_fmadd_ps(va, vb[col], vc[i]);
+    };
+
+    constexpr int64_t kPrefetchDist = 4;
+    for (int64_t k = 0; k < K; ++k) {
+      const int64_t b_idx = indices[k];
+      TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
+      const at::BFloat16* b_row = B + b_idx * ldb;
+      const at::BFloat16* b_pf_row =
+          (k + kPrefetchDist < K) ? (B + static_cast<int64_t>(indices[k + kPrefetchDist]) * ldb) : nullptr;
+      Unroll<ROWS * COLS>{}(compute, k, b_row, b_pf_row);
+    }
+
+    auto storec = [&](auto i) {
+      constexpr int row = i / COLS;
+      constexpr int col = i % COLS;
+      _mm512_storeu_ps(C + row * ldc + col * 16, vc[i]);
+    };
+    Unroll<ROWS * COLS>{}(storec);
+  }
+};
+
+template <typename index_t, int BLOCK_M, int BLOCK_N>
+struct tinygemm_kernel_nn<at::Float8_e4m3fn, index_t, BLOCK_M, BLOCK_N> {
+  static inline void apply(
+      const float* __restrict__ A,
+      const at::Float8_e4m3fn* __restrict__ B,
+      const float* __restrict__ B_scale,
       float* __restrict__ C,
       const index_t* __restrict__ indices,
       const float* __restrict__ scale,
@@ -504,13 +709,20 @@ struct tinygemm_kernel_nn<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
         // for COLS = 1, 3, 5, 7 use 256 bit load
         if constexpr (COLS % 2 == 0) {
           if constexpr (col % 2 == 0) {
-            __m512i b16 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(B + b_idx * ldb + col * 16));
-            vb[col + 0] = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(b16, 0));
-            vb[col + 1] = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(b16, 1));
+            const __m512 b_scale = _mm512_mul_ps(_mm512_set1_ps(B_scale[0]), vexp);
+            __m256i s8 = _mm256_loadu_si256((__m256i const*)(B + b_idx * ldb + col * 16));
+            __m512bh bf16 = CVT_FP8_TO_BF16(s8);
+            __m512 f_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16, 0));
+            __m512 f_hi = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16, 1));
+            vb[col + 0] = _mm512_mul_ps(f_lo, b_scale);
+            vb[col + 1] = _mm512_mul_ps(f_hi, b_scale);
           }
         } else {
-          __m256i b16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + b_idx * ldb + col * 16));
-          vb[col] = CVT_BF16_TO_FP32(b16);
+          const __m512 b_scale = _mm512_mul_ps(_mm512_set1_ps(B_scale[0]), vexp);
+          __m256i s8 = _mm256_loadu_si256((__m256i const*)(B + b_idx * ldb + col * 16));
+          __m512bh bf16 = CVT_FP8_TO_BF16(s8);
+          __m512 f_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16, 0));
+          vb[col] = _mm512_mul_ps(f_lo, b_scale);
         }
       }
       vc[i] = _mm512_fmadd_ps(va, vb[col], vc[i]);
@@ -528,14 +740,13 @@ struct tinygemm_kernel_nn<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
     Unroll<ROWS * COLS>{}(storec);
   }
 };
-#endif
 
-#if defined(CPU_CAPABILITY_AVX512)
 template <typename index_t, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn<at::Half, index_t, BLOCK_M, BLOCK_N> {
   static inline void apply(
       const float* __restrict__ A,
       const at::Half* __restrict__ B,
+      const float* __restrict__ B_scale,
       float* __restrict__ C,
       const index_t* __restrict__ indices,
       const float* __restrict__ scale,
@@ -615,6 +826,7 @@ struct tinygemm_kernel_nn<at::Half, index_t, BLOCK_M, BLOCK_N> {
   tinygemm_kernel_nn<scalar_t, index_t, MB_SIZE, NB_SIZE>::apply( \
       A + mb_start * lda,                                         \
       B + nb_start,                                               \
+      B_scale,                                                    \
       C + mb_start * ldc + nb_start,                              \
       indices,                                                    \
       scale + mb_start,                                           \
@@ -624,10 +836,11 @@ struct tinygemm_kernel_nn<at::Half, index_t, BLOCK_M, BLOCK_N> {
       K,                                                          \
       max_tokens);
 
-template <typename scalar_t, typename index_t>
+template <typename scalar_t, typename packed_t, typename index_t>
 void index_gemm_kernel_nt(
     const scalar_t* __restrict__ A,
-    const scalar_t* __restrict__ B,
+    const packed_t* __restrict__ B,
+    const float* __restrict__ B_scale,
     float* __restrict__ C,
     const index_t* __restrict__ indices,
     float scale,
@@ -782,6 +995,7 @@ template <typename scalar_t, typename index_t>
 void index_gemm_kernel_nn(
     const float* __restrict__ A,
     const scalar_t* __restrict__ B,
+    const float* __restrict__ B_scale,
     float* __restrict__ C,
     const index_t* __restrict__ indices,
     float* __restrict__ scale,
@@ -794,7 +1008,7 @@ void index_gemm_kernel_nn(
     int64_t max_tokens) {
   constexpr int kVecSize = 16;
   if ((N & (kVecSize - 1)) != 0) {
-    tinygemm_kernel_nn_scalar(A, B, C, indices, scale, M, N, K, lda, ldb, ldc, max_tokens);
+    tinygemm_kernel_nn_scalar(A, B, B_scale, C, indices, scale, M, N, K, lda, ldb, ldc, max_tokens);
     return;
   }
 
@@ -835,6 +1049,48 @@ void index_gemm_kernel_nn(
           break;
         default:
           TORCH_CHECK(false, "Unexpected block size, 1x", "nb_size");
+      }
+    }
+    return;
+  }
+
+  // pattern: 2-8-16
+  if (M == 2) {
+    constexpr int64_t BLOCK_N = 8 * kVecSize;
+    const int64_t NB = div_up(N, BLOCK_N);
+    int64_t mb_start = 0;
+
+    for (int64_t nb = 0; nb < NB; ++nb) {
+      int64_t nb_start = nb * BLOCK_N;
+      int64_t nb_size = std::min(BLOCK_N, N - nb_start);
+
+      switch (nb_size >> 4) {
+        case 1:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 16);
+          break;
+        case 2:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 32);
+          break;
+        case 3:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 48);
+          break;
+        case 4:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 64);
+          break;
+        case 5:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 80);
+          break;
+        case 6:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 96);
+          break;
+        case 7:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 112);
+          break;
+        case 8:
+          LAUNCH_TINYGEMM_KERNEL_NN(2, 128);
+          break;
+        default:
+          TORCH_CHECK(false, "Unexpected block size, 2x", nb_size);
       }
     }
     return;
@@ -936,12 +1192,14 @@ void index_gemm_kernel_nn(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename packed_t>
 void decode_set_kv_buffer(
-    scalar_t* __restrict__ k_buffer,
-    scalar_t* __restrict__ v_buffer,
+    packed_t* __restrict__ k_buffer,
+    packed_t* __restrict__ v_buffer,
     const scalar_t* __restrict__ key,
     const scalar_t* __restrict__ value,
+    float k_buf_scale,
+    float v_buf_scale,
     const int64_t* __restrict__ loc,
     int64_t batches,
     int64_t num_heads_kv,
@@ -956,19 +1214,35 @@ void decode_set_kv_buffer(
     int64_t nv_strideN,
     int64_t nv_strideH,
     bool is_mla) {
-  at::parallel_for(0, batches * num_heads_kv, 0, [&](int64_t begin, int64_t end) {
+  const int64_t total_kv_work = batches * num_heads_kv;
+  const int64_t elems_per_head = head_size + (is_mla ? 0 : head_size_v);
+  // Run small KV updates (<= 32 KB) single-threaded to avoid OpenMP overhead.
+  const int64_t threshold = div_up<int64_t>(16384, std::max<int64_t>(1, elems_per_head));
+  parallel_for(total_kv_work, threshold, [&](int64_t begin, int64_t end) {
     int64_t bs{0}, head_kv_id{0};
     data_index_init(begin, bs, batches, head_kv_id, num_heads_kv);
 
     for (int64_t i = begin; i < end; i++) {
       int64_t loc_val = loc[bs];
-      scalar_t* k_buffer_ptr = k_buffer + loc_val * k_strideN + head_kv_id * k_strideH;
+      packed_t* k_buffer_ptr = k_buffer + loc_val * k_strideN + head_kv_id * k_strideH;
       const scalar_t* new_key_ptr = key + bs * nk_strideN + head_kv_id * nk_strideH;
-      copy_stub<scalar_t>(k_buffer_ptr, new_key_ptr, head_size);
+      if constexpr (std::is_same_v<packed_t, at::Float8_e4m3fn>) {
+        for (int64_t d = 0; d < head_size; ++d) {
+          k_buffer_ptr[d] = static_cast<packed_t>(static_cast<float>(new_key_ptr[d]) / k_buf_scale);
+        }
+      } else {
+        copy_stub(k_buffer_ptr, new_key_ptr, head_size);
+      }
       if (!is_mla) {
-        scalar_t* v_buffer_ptr = v_buffer + loc_val * v_strideN + head_kv_id * v_strideH;
+        packed_t* v_buffer_ptr = v_buffer + loc_val * v_strideN + head_kv_id * v_strideH;
         const scalar_t* new_value_ptr = value + bs * nv_strideN + head_kv_id * nv_strideH;
-        copy_stub<scalar_t>(v_buffer_ptr, new_value_ptr, head_size_v);
+        if constexpr (std::is_same_v<packed_t, at::Float8_e4m3fn>) {
+          for (int64_t d = 0; d < head_size_v; ++d) {
+            v_buffer_ptr[d] = static_cast<packed_t>(static_cast<float>(new_value_ptr[d]) / v_buf_scale);
+          }
+        } else {
+          copy_stub(v_buffer_ptr, new_value_ptr, head_size_v);
+        }
       }
 
       // move to the next index
@@ -988,61 +1262,112 @@ void decode_accumulate_kv_splits(
     int64_t num_kv_splits,
     int64_t l_stride1,
     int64_t l_stride2,
-    bool has_sink) {
+    bool has_sink,
+    const float* __restrict__ split_ml = nullptr) {
   using Vec = at::vec::Vectorized<float>;
 
-  // parallel on [batches, num_heads]
+  // split_ml: [batches, num_heads, num_kv_splits, 2] storing {m_s, l_s} for unnormalized splits;
+  // nullptr falls back to lse in attn_logits[..., head_size_v] (MHA / MLA).
   at::parallel_for(0, batches * num_heads, 0, [&](int64_t begin, int64_t end) {
     int64_t bi{0}, ni{0};
     data_index_init(begin, bi, batches, ni, num_heads);
-    // NB: here we use logits[b][h][0] as acc, since
-    // for the first kv split (kv_id == 0):
-    //   m_delta = std::exp(-inf) = 0
-    //   e_logic = std::exp(0) = 1
-    //   acc = acc * m_delta + tv * e_logic = tv
+    std::vector<float> weights_heap;
+    alignas(64) float weights_stack[64];
+    float* weights = weights_stack;
+    if (num_kv_splits > 64) {
+      weights_heap.resize(num_kv_splits);
+      weights = weights_heap.data();
+    }
+
     for (int64_t i = begin; i < end; ++i) {
       float* __restrict__ acc = attn_logits + i * l_stride1;
 
+      float m_prime = -std::numeric_limits<float>::infinity();
       float s_prime = 0.f;
-      float m_prime = -std::numeric_limits<scalar_t>::infinity();
-
-      // update acc with from each kv_split
-      for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
-        float* __restrict__ tv = acc + kv_id * l_stride2;
-        const float tlogic = (acc + kv_id * l_stride2)[head_size_v];
-
-        float m_i = std::max(tlogic, m_prime);
-        float m_delta = std::exp(m_prime - m_i);
-        float e_logic = std::exp(tlogic - m_i);
-        if (kv_id != 0) {
-          at::vec::map2<float>(
-              [m_delta, e_logic](Vec x, Vec y) { return x * Vec(m_delta) + y * Vec(e_logic); },
-              acc,
-              acc,
-              tv,
-              head_size_v);
+      if (split_ml != nullptr) {
+        const float* __restrict__ ml = split_ml + i * num_kv_splits * 2;
+        for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+          const float m_s = ml[kv_id * 2 + 0];
+          if (m_s > m_prime) {
+            m_prime = m_s;
+          }
         }
-
-        s_prime = s_prime * m_delta + e_logic;
-        m_prime = m_i;
+        for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+          const float m_s = ml[kv_id * 2 + 0];
+          const float l_s = ml[kv_id * 2 + 1];
+          const float e_s = (l_s == 0.f) ? 0.f : std::exp(m_s - m_prime);
+          weights[kv_id] = e_s;
+          s_prime += l_s * e_s;
+        }
+      } else {
+        for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+          const float tlogic = (acc + kv_id * l_stride2)[head_size_v];
+          if (tlogic > m_prime) {
+            m_prime = tlogic;
+          }
+        }
+        for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+          const float tlogic = (acc + kv_id * l_stride2)[head_size_v];
+          const float w = (tlogic == -std::numeric_limits<float>::infinity()) ? 0.f : std::exp(tlogic - m_prime);
+          weights[kv_id] = w;
+          s_prime += w;
+        }
       }
       if (has_sink) {
-        s_prime += std::exp(sinks_ptr[ni] - m_prime);
+        s_prime += std::exp(static_cast<float>(sinks_ptr[ni]) - m_prime);
       }
-      copy_stub<scalar_t>(output + i * head_size_v, acc, 1 / s_prime, head_size_v);
-      // move to the next index
+      const float inv_s = s_prime > 0.f ? 1.f / s_prime : 0.f;
+      for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+        weights[kv_id] *= inv_s;
+      }
+
+      // Single-pass weighted accumulation across active splits directly into output.
+      int64_t d = 0;
+#if defined(CPU_CAPABILITY_AVX512)
+      for (; d <= head_size_v - 32; d += 32) {
+        __m512 v0 = _mm512_setzero_ps();
+        __m512 v1 = _mm512_setzero_ps();
+        for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+          const float w = weights[kv_id];
+          if (w == 0.f) {
+            continue;
+          }
+          const __m512 vw = _mm512_set1_ps(w);
+          const float* tv = acc + kv_id * l_stride2 + d;
+          v0 = _mm512_fmadd_ps(_mm512_loadu_ps(tv), vw, v0);
+          v1 = _mm512_fmadd_ps(_mm512_loadu_ps(tv + 16), vw, v1);
+        }
+        if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+          _mm512_storeu_si512(output + i * head_size_v + d, (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+        } else {
+          convert_from_float_ext<scalar_t>(Vec(v0), Vec(v1)).store(output + i * head_size_v + d);
+        }
+      }
+#endif
+      for (; d < head_size_v; ++d) {
+        float sum = 0.f;
+        for (int64_t kv_id = 0; kv_id < num_kv_splits; ++kv_id) {
+          const float w = weights[kv_id];
+          if (w != 0.f) {
+            sum += w * (acc + kv_id * l_stride2)[d];
+          }
+        }
+        output[i * head_size_v + d] = static_cast<scalar_t>(sum);
+      }
       data_index_step(bi, batches, ni, num_heads);
     }
   });
 }
 
-template <typename scalar_t, typename index_t, int64_t BLOCK_N>
+template <typename scalar_t, typename packed_t, typename index_t, int64_t BLOCK_N>
 void decode_attention_kernel_impl(
     scalar_t* __restrict__ output,
     float* __restrict__ attn_logits,
     const scalar_t* __restrict__ query,
-    const scalar_t* __restrict__ k_buffer,
-    const scalar_t* __restrict__ v_buffer,
+    const packed_t* __restrict__ k_buffer,
+    const packed_t* __restrict__ v_buffer,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
     const index_t* __restrict__ req_to_token,
     const int64_t* __restrict__ req_pool_indices,
     const int64_t* __restrict__ seq_lens,
@@ -1117,9 +1442,10 @@ void decode_attention_kernel_impl(
         int64_t n_size = std::min(BLOCK_N, kv_end - n);
 
         // calculate s_i <- scale * Q @ K
-        index_gemm_kernel_nt<scalar_t, index_t>(
+        index_gemm_kernel_nt<scalar_t, packed_t, index_t>(
             /* A   */ q_ptr,
             /* B   */ k_buffer + head_id * k_strideH,
+            /* B_scale */ k_scale,
             /* C   */ s_i,
             /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
             /* scl */ sm_scale,
@@ -1157,9 +1483,10 @@ void decode_attention_kernel_impl(
         m_prime = m_i;
 
         // calculate V' <- s_delta @ V + V' * m_delta
-        index_gemm_kernel_nn<scalar_t, index_t>(
+        index_gemm_kernel_nn<packed_t, index_t>(
             /* A   */ s_delta,
             /* B   */ v_buffer + head_id * v_strideH,
+            /* B_scale */ v_scale,
             /* C   */ v_prime,
             /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
             /* scl */ &m_delta,
@@ -1191,13 +1518,15 @@ void decode_attention_kernel_impl(
       output, attn_logits, sinks, batches, num_heads, head_size_v, num_kv_splits, l_stride1, l_stride2, has_sink);
 }  // MHA
 
-template <typename scalar_t, typename index_t, int64_t BLOCK_N>
+template <typename scalar_t, typename packed_t, typename index_t, int64_t BLOCK_N>
 void decode_attention_mla_kernel_impl(
     scalar_t* __restrict__ output,
     float* __restrict__ attn_logits,
     const scalar_t* __restrict__ query,
-    const scalar_t* __restrict__ k_buffer,
-    const scalar_t* __restrict__ v_buffer,
+    const packed_t* __restrict__ k_buffer,
+    const packed_t* __restrict__ v_buffer,
+    const float* __restrict__ k_buf_scale,
+    const float* __restrict__ v_buf_scale,
     const index_t* __restrict__ req_to_token,
     const int64_t* __restrict__ req_pool_indices,
     const int64_t* __restrict__ seq_lens,
@@ -1289,10 +1618,11 @@ void decode_attention_mla_kernel_impl(
         const int64_t padded_n_size = div_up(int(n_size), TILE_K) * TILE_K;
 
         // get key and pack
-        pack_vnni<scalar_t, index_t>(
+        pack_vnni<scalar_t, packed_t, index_t>(
             /*    dst0 */ Btmp0,
             /*    dst1 */ Btmp1,
             /*     src */ k_buffer + /* head_kv_id */ 0 * k_strideH,
+            /* src_scale */ k_buf_scale,
             /*     ind */ req_to_token + req_pool_id * max_context_len + n,
             /*       N */ n_size,
             /*       K */ head_size,
@@ -1389,13 +1719,38 @@ void decode_attention_mla_kernel_impl(
       output, attn_logits, sinks, batches, num_heads, head_size_v, num_kv_splits, l_stride1, l_stride2, has_sink);
 }  // MLA
 
-template <typename scalar_t, typename index_t, int64_t BLOCK_N>
+// Pick KV splits to saturate threads and minimize slowest-thread wave imbalance.
+inline int64_t choose_decode_kv_splits(int64_t base_tasks, int64_t max_eff_seq_len, int64_t num_threads) {
+  constexpr int64_t kMinTokensPerSplit = 32;
+  constexpr int64_t kMaxAutoSplits = 64;
+  if (base_tasks <= 0 || max_eff_seq_len <= kMinTokensPerSplit) {
+    return 1;
+  }
+  const int64_t max_splits = std::clamp<int64_t>(max_eff_seq_len / kMinTokensPerSplit, 1, kMaxAutoSplits);
+  int64_t best_s = 1;
+  int64_t best_cost = std::numeric_limits<int64_t>::max();
+  for (int64_t s = 1; s <= max_splits; ++s) {
+    const int64_t waves = div_up(base_tasks * s, num_threads);
+    const int64_t tok_per_split = div_up(max_eff_seq_len, s);
+    // Slowest-thread token work + small reduction/setup penalty per split & wave.
+    const int64_t cost = waves * (tok_per_split + 2) + 4 * s;
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_s = s;
+    }
+  }
+  return best_s;
+}
+
+template <typename scalar_t, typename packed_t, typename index_t, int64_t BLOCK_N>
 void decode_attention_grouped_kernel_impl(
     scalar_t* __restrict__ output,
     float* __restrict__ attn_logits,
     const scalar_t* __restrict__ query,
-    const scalar_t* __restrict__ k_buffer,
-    const scalar_t* __restrict__ v_buffer,
+    const packed_t* __restrict__ k_buffer,
+    const packed_t* __restrict__ v_buffer,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
     const index_t* __restrict__ req_to_token,
     const int64_t* __restrict__ req_pool_indices,
     const int64_t* __restrict__ seq_lens,
@@ -1424,28 +1779,54 @@ void decode_attention_grouped_kernel_impl(
     bool has_sink) {
   using Vec = at::vec::Vectorized<float>;
 
-  // block length for heads
-  // we parallel on [batches, divup(num_heads, BLOCK_H), num_kv_splits]
-  // use smaller BLOCK_H when batches is small to utilize all cores
+  int64_t max_eff_seq_len = 0;
+  for (int64_t bs = 0; bs < batches; ++bs) {
+    int64_t sl = is_cross_attn ? encoder_lens[bs] : seq_lens[bs];
+    if (sliding_window_size > 0 && sl > sliding_window_size) {
+      sl = sliding_window_size;
+    }
+    if (sl > max_eff_seq_len) {
+      max_eff_seq_len = sl;
+    }
+  }
+
+  // Keep full GQA group together when Split-KV alone has enough tokens to saturate cores.
   constexpr int64_t kBLOCK_H = 16;
-  const int64_t BLOCK_H = std::min(4 * batches, kBLOCK_H);
+  const int64_t BLOCK_H = (max_eff_seq_len >= 256) ? kBLOCK_H : std::min(4 * batches, kBLOCK_H);
+
+  const int64_t num_groups = num_heads / num_heads_kv;
+  const int64_t num_blocks = div_up(num_groups, BLOCK_H);
+  const int64_t base_tasks = batches * num_heads_kv * num_blocks;
+  const int64_t actual_splits = choose_decode_kv_splits(base_tasks, max_eff_seq_len, at::get_num_threads());
+
+  cpu::Workspace ws;
+  const bool need_ws_logits = actual_splits > num_kv_splits;
+  const size_t off_logits =
+      need_ws_logits ? ws.reserve<float>(batches * num_heads * actual_splits * (head_size_v + 1)) : 0;
+  const size_t off_ml = (actual_splits > 1) ? ws.reserve<float>(batches * num_heads * actual_splits * 2) : 0;
+  if (need_ws_logits || actual_splits > 1) {
+    ws.allocate();
+  }
+  float* logits_ptr = need_ws_logits ? ws.ptr<float>(off_logits) : attn_logits;
+  float* split_ml_ptr = (actual_splits > 1) ? ws.ptr<float>(off_ml) : nullptr;
 
   // strides
-  const int64_t l_stride0 = num_heads * num_kv_splits * (head_size_v + 1);
-  const int64_t l_stride1 = num_kv_splits * (head_size_v + 1);
+  const int64_t l_stride0 = num_heads * actual_splits * (head_size_v + 1);
+  const int64_t l_stride1 = actual_splits * (head_size_v + 1);
   const int64_t l_stride2 = head_size_v + 1;
 
   const bool has_logit_cap = logit_cap > 0;
   float rlogit_cap = has_logit_cap ? 1 / logit_cap : 0.f;
+#if defined(CPU_CAPABILITY_AVX512)
+  const bool skip_v_zero_init = std::is_same_v<packed_t, at::BFloat16> && ((head_size_v & 15) == 0);
+#else
+  const bool skip_v_zero_init = false;
+#endif
 
-  // partition the heads into blocks for parallel
-  const int64_t num_groups = num_heads / num_heads_kv;
-  const int64_t num_blocks = div_up(num_groups, BLOCK_H);
-
-  // parallel on [batches, num_heads_kv, num_blocks, num_kv_splits]
-  at::parallel_for(0, batches * num_heads_kv * num_blocks * num_kv_splits, 0, [&](int64_t begin, int64_t end) {
+  // parallel on [batches, num_heads_kv, num_blocks, actual_splits]
+  at::parallel_for(0, base_tasks * actual_splits, 0, [&](int64_t begin, int64_t end) {
     int64_t bs{0}, head_kv_id{0}, block_id{0}, kv_id{0};
-    data_index_init(begin, bs, batches, head_kv_id, num_heads_kv, block_id, num_blocks, kv_id, num_kv_splits);
+    data_index_init(begin, bs, batches, head_kv_id, num_heads_kv, block_id, num_blocks, kv_id, actual_splits);
 
     alignas(64) float s_i[BLOCK_H * BLOCK_N];
     float* __restrict__ s_delta = s_i;
@@ -1471,17 +1852,19 @@ void decode_attention_grouped_kernel_impl(
         kv_offset = seq_len_kv - sliding_window_size;
         seq_len_kv = sliding_window_size;
       }
-      const int64_t SPLIT_SIZE = div_up(seq_len_kv, num_kv_splits);
+      const int64_t SPLIT_SIZE = div_up(seq_len_kv, actual_splits);
       const int64_t kv_start = kv_id * SPLIT_SIZE;
       const int64_t kv_end = std::min(kv_start + SPLIT_SIZE, seq_len_kv);
 
-      fill_stub(s_prime, 0.f, BLOCK_H);
-      fill_stub(m_prime, -std::numeric_limits<float>::infinity(), BLOCK_H);
+      fill_stub(s_prime, 0.f, h_size);
+      fill_stub(m_prime, -std::numeric_limits<float>::infinity(), h_size);
 
-      // get v_prime, and init to zero
-      float* __restrict__ v_prime = attn_logits + bs * l_stride0 + h_start * l_stride1 + kv_id * l_stride2;
-      for (int64_t h = 0; h < h_size; ++h) {
-        fill_stub(v_prime + h * l_stride1, 0.f, head_size_v);
+      // get v_prime; BF16 tinygemm_kernel_nn zeroes vc on m_delta == 0 (first block).
+      float* __restrict__ v_prime = logits_ptr + bs * l_stride0 + h_start * l_stride1 + kv_id * l_stride2;
+      if (!skip_v_zero_init) {
+        for (int64_t h = 0; h < h_size; ++h) {
+          fill_stub(v_prime + h * l_stride1, 0.f, head_size_v);
+        }
       }
 
       // loop over K and V sequence with BLOCK_N
@@ -1489,9 +1872,10 @@ void decode_attention_grouped_kernel_impl(
         int64_t n_size = std::min(BLOCK_N, kv_end - n);
 
         // calculate Q @ K
-        index_gemm_kernel_nt<scalar_t, index_t>(
+        index_gemm_kernel_nt<scalar_t, packed_t, index_t>(
             /* A   */ q_ptr,
             /* B   */ k_buffer + head_kv_id * k_strideH,
+            /* B_scale */ k_scale,
             /* C   */ s_i,
             /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
             /* scl */ sm_scale,
@@ -1513,29 +1897,52 @@ void decode_attention_grouped_kernel_impl(
 
         // update the sm_scale coefficients
         for (int64_t h = 0; h < h_size; ++h) {
-          // m_i: max value per row
-          float m_i = at::vec::reduce_all<float>(
-              [](Vec& x, Vec& y) { return at::vec::maximum(x, y); }, s_i + h * BLOCK_N, n_size);
-          m_i = std::max(m_i, m_prime[h]);
+          float* __restrict__ s_row = s_i + h * BLOCK_N;
+          float m_i = m_prime[h];
+          float row_sum = 0.f;
+#if defined(CPU_CAPABILITY_AVX512)
+          __m512 vmax = _mm512_set1_ps(m_i);
+          int64_t j = 0;
+          for (; j <= n_size - 16; j += 16) {
+            vmax = _mm512_max_ps(vmax, _mm512_loadu_ps(s_row + j));
+          }
+          if (j < n_size) {
+            const __mmask16 mask = static_cast<__mmask16>((1ULL << (n_size - j)) - 1);
+            vmax = _mm512_mask_max_ps(vmax, mask, vmax, _mm512_maskz_loadu_ps(mask, s_row + j));
+          }
+          m_i = _mm512_reduce_max_ps(vmax);
 
-          // m_delta <- exp(m' - m_i)
-          m_delta[h] = std::exp(m_prime[h] - m_i);
-
-          // s_delta <- exp(s_i - m_i)
-          at::vec::map<float>(
-              [m_i](Vec x) { return (x - Vec(m_i)).exp_u20(); }, s_delta + h * BLOCK_N, s_i + h * BLOCK_N, n_size);
-
-          // s' <- s' * m_delta + sum(s_delta)
-          s_prime[h] *= m_delta[h];
-          s_prime[h] += at::vec::reduce_all<float>([](Vec& x, Vec& y) { return x + y; }, s_delta + h * BLOCK_N, n_size);
-
+          const __m512 vmi = _mm512_set1_ps(m_i);
+          __m512 vsum = _mm512_setzero_ps();
+          j = 0;
+          for (; j <= n_size - 16; j += 16) {
+            __m512 ve = _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(s_row + j), vmi));
+            _mm512_storeu_ps(s_row + j, ve);
+            vsum = _mm512_add_ps(vsum, ve);
+          }
+          if (j < n_size) {
+            const __mmask16 mask = static_cast<__mmask16>((1ULL << (n_size - j)) - 1);
+            __m512 ve = _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(mask, s_row + j), vmi));
+            _mm512_mask_storeu_ps(s_row + j, mask, ve);
+            vsum = _mm512_mask_add_ps(vsum, mask, vsum, ve);
+          }
+          row_sum = _mm512_reduce_add_ps(vsum);
+#else
+          m_i = std::max(
+              m_i, at::vec::reduce_all<float>([](Vec& x, Vec& y) { return at::vec::maximum(x, y); }, s_row, n_size));
+          at::vec::map<float>([m_i](Vec x) { return (x - Vec(m_i)).exp_u20(); }, s_row, s_row, n_size);
+          row_sum = at::vec::reduce_all<float>([](Vec& x, Vec& y) { return x + y; }, s_row, n_size);
+#endif
+          m_delta[h] = (n == kv_start) ? 0.f : ((m_i == m_prime[h]) ? 1.f : std::exp(m_prime[h] - m_i));
+          s_prime[h] = s_prime[h] * m_delta[h] + row_sum;
           m_prime[h] = m_i;
         }
 
         // calculate V' <- s_delta @ V + V' * m_delta
-        index_gemm_kernel_nn<scalar_t, index_t>(
+        index_gemm_kernel_nn<packed_t, index_t>(
             /* A   */ s_delta,
             /* B   */ v_buffer + head_kv_id * v_strideH,
+            /* B_scale */ v_scale,
             /* C   */ v_prime,
             /* ind */ req_to_token + req_pool_id * max_context_len + n + kv_offset,
             /* scl */ m_delta,
@@ -1548,27 +1955,52 @@ void decode_attention_grouped_kernel_impl(
             /* mtt */ max_total_num_tokens);
       }  // loop with KV blocks
 
-      // only update v' when kv_split_size > 0
-      if (kv_end > kv_start) {
+      if (actual_splits == 1) {
         for (int64_t h = 0; h < h_size; ++h) {
-          float s = 1 / s_prime[h];
-          at::vec::map<float>(
-              [s](Vec out) { return out * Vec(s); }, v_prime + h * l_stride1, v_prime + h * l_stride1, head_size_v);
-          (v_prime + h * l_stride1)[head_size_v] = m_prime[h] + std::log(s_prime[h]);
+          scalar_t* out_ptr = output + (bs * num_heads + h_start + h) * head_size_v;
+          if (kv_end <= kv_start) {
+            fill_stub(out_ptr, 0.f, head_size_v);
+          } else {
+            float sp = s_prime[h];
+            if (has_sink) {
+              sp += std::exp(static_cast<float>(sinks[h_start + h]) - m_prime[h]);
+            }
+            const float inv_s = sp > 0.f ? 1.f / sp : 0.f;
+            copy_stub<scalar_t>(out_ptr, v_prime + h * l_stride1, inv_s, head_size_v);
+          }
         }
       } else {
         for (int64_t h = 0; h < h_size; ++h) {
-          (v_prime + h * l_stride1)[head_size_v] = -std::numeric_limits<float>::infinity();
+          float* ml_dst = split_ml_ptr + ((bs * num_heads + h_start + h) * actual_splits + kv_id) * 2;
+          if (kv_end > kv_start) {
+            ml_dst[0] = m_prime[h];
+            ml_dst[1] = s_prime[h];
+          } else {
+            ml_dst[0] = -std::numeric_limits<float>::infinity();
+            ml_dst[1] = 0.f;
+          }
         }
       }
 
       // move to the next index
-      data_index_step(bs, batches, head_kv_id, num_heads_kv, block_id, num_blocks, kv_id, num_kv_splits);
+      data_index_step(bs, batches, head_kv_id, num_heads_kv, block_id, num_blocks, kv_id, actual_splits);
     }
   });
 
-  decode_accumulate_kv_splits(
-      output, attn_logits, sinks, batches, num_heads, head_size_v, num_kv_splits, l_stride1, l_stride2, has_sink);
+  if (actual_splits > 1) {
+    decode_accumulate_kv_splits(
+        output,
+        logits_ptr,
+        sinks,
+        batches,
+        num_heads,
+        head_size_v,
+        actual_splits,
+        l_stride1,
+        l_stride2,
+        has_sink,
+        split_ml_ptr);
+  }
 }  // GQA/MQA
 
 }  // anonymous namespace
@@ -1587,6 +2019,8 @@ void decode_attention_cpu(
     at::Tensor& query,
     at::Tensor& k_buffer,
     at::Tensor& v_buffer,
+    double k_buf_scale,
+    double v_buf_scale,
     at::Tensor& output,
     const std::optional<at::Tensor>& key,
     const std::optional<at::Tensor>& value,
@@ -1653,13 +2087,19 @@ void decode_attention_cpu(
   void* v_buffer_data = v_buffer.data_ptr();
   const bool is_mla = (k_buffer_data == v_buffer_data) && (num_heads_kv == 1) && (head_size == head_size_v + 64);
 
+  auto kv_dtype = k_buffer.scalar_type();
+  if (kv_dtype == at::ScalarType::Float8_e4m3fn) {
+    TORCH_CHECK(v_buffer.scalar_type() == kv_dtype, "k_buffer and v_buffer should have the same dtype");
+    TORCH_CHECK(k_buf_scale > 0.0 && v_buf_scale > 0.0, "Float8 kv_buffer requires positive static scales");
+    TORCH_CHECK(!is_mla, "Float8 kv_buffer is only supported for MHA on CPU");
+  }
+
   // block length for k_buffer and v_buffer
   constexpr int BLOCK_N = 256;
 
   // buffer for packing k_cache and v_cache
   int num_threads = at::get_num_threads();
   int64_t size_per_thread = is_mla ? BLOCK_N * head_size + BLOCK_N * head_size_v : 0;
-  auto buffer = at::empty({num_threads, size_per_thread}, k_buffer.options());
   bool has_encoder_lens = encoder_lens.has_value();
   // Since encoder_lens is not used when it is None, encoder_lens_t can be initialized as any tensor of int64_t dtype.
   at::Tensor encoder_lens_t = seq_lens;
@@ -1668,147 +2108,166 @@ void decode_attention_cpu(
     CHECK_EQ(encoder_lens_t.size(0), num_seqs);
   }
   bool has_sink = sinks.has_value();
-  at::Tensor sinks_tensor = has_sink ? sinks.value() : at::empty({num_heads}, query.options());
-  CHECK_DIM(1, sinks_tensor);
-  CHECK_EQ(sinks_tensor.size(0), num_heads);
+  float k_buf_scale_float = static_cast<float>(k_buf_scale);
+  float v_buf_scale_float = static_cast<float>(v_buf_scale);
+  const float* k_buf_scale_ptr = kv_dtype == at::ScalarType::Float8_e4m3fn ? &k_buf_scale_float : nullptr;
+  const float* v_buf_scale_ptr = kv_dtype == at::ScalarType::Float8_e4m3fn ? &v_buf_scale_float : nullptr;
+  if (has_sink) {
+    CHECK_DIM(1, sinks.value());
+    CHECK_EQ(sinks.value().size(0), num_heads);
+  }
   AT_DISPATCH_REDUCED_FLOATING_TYPES(query.scalar_type(), "decode_attention_kernel", [&] {
+    const scalar_t* sinks_ptr = has_sink ? sinks.value().data_ptr<scalar_t>() : nullptr;
     AT_DISPATCH_INDEX_TYPES(index_dtype, "decode_attention_indices", [&] {
-      if (key.has_value()) {
-        TORCH_CHECK(value.has_value(), "key and value should have values at the same time")
-        CHECK_EQ(loc.numel(), num_seqs);
-        auto key_tensor = key.value();
-        auto value_tensor = value.value();
-        // for MLA, key and value shares the same storage and value could be non-contiguous
-        CHECK_LAST_DIM_CONTIGUOUS_INPUT(key_tensor);
-        CHECK_LAST_DIM_CONTIGUOUS_INPUT(value_tensor);
-        CHECK_DIM(3, key_tensor);
-        CHECK_DIM(3, value_tensor);
-        // strides for new key and value
-        int64_t nk_strideN = key_tensor.stride(0);
-        int64_t nk_strideH = key_tensor.stride(1);
-        int64_t nv_strideN = value_tensor.stride(0);
-        int64_t nv_strideH = value_tensor.stride(1);
-        // update the kv buffer
-        decode_set_kv_buffer(
-            (scalar_t*)k_buffer_data,
-            (scalar_t*)v_buffer_data,
-            key_tensor.data_ptr<scalar_t>(),
-            value_tensor.data_ptr<scalar_t>(),
-            loc.data_ptr<int64_t>(),
-            num_seqs,
-            num_heads_kv,
-            head_size,
-            head_size_v,
-            k_strideN,
-            k_strideH,
-            v_strideN,
-            v_strideH,
-            nk_strideN,
-            nk_strideH,
-            nv_strideN,
-            nv_strideH,
-            is_mla);
-      }
+      CPU_DISPATCH_PACKED_TYPES(k_buffer.scalar_type(), "decode_attention_packed_types", [&] {
+        if (key.has_value()) {
+          TORCH_CHECK(value.has_value(), "key and value should have values at the same time")
+          CHECK_EQ(loc.numel(), num_seqs);
+          auto key_tensor = key.value();
+          auto value_tensor = value.value();
+          // for MLA, key and value shares the same storage and value could be non-contiguous
+          CHECK_LAST_DIM_CONTIGUOUS_INPUT(key_tensor);
+          CHECK_LAST_DIM_CONTIGUOUS_INPUT(value_tensor);
+          CHECK_DIM(3, key_tensor);
+          CHECK_DIM(3, value_tensor);
+          // strides for new key and value
+          int64_t nk_strideN = key_tensor.stride(0);
+          int64_t nk_strideH = key_tensor.stride(1);
+          int64_t nv_strideN = value_tensor.stride(0);
+          int64_t nv_strideH = value_tensor.stride(1);
+          // update the kv buffer
+          decode_set_kv_buffer(
+              (packed_t*)k_buffer_data,
+              (packed_t*)v_buffer_data,
+              key_tensor.data_ptr<scalar_t>(),
+              value_tensor.data_ptr<scalar_t>(),
+              k_buf_scale_float,
+              v_buf_scale_float,
+              loc.data_ptr<int64_t>(),
+              num_seqs,
+              num_heads_kv,
+              head_size,
+              head_size_v,
+              k_strideN,
+              k_strideH,
+              v_strideN,
+              v_strideH,
+              nk_strideN,
+              nk_strideH,
+              nv_strideN,
+              nv_strideH,
+              is_mla);
+        }
 
-      if (num_heads == num_heads_kv) {
-        // MHA
-        decode_attention_kernel_impl<scalar_t, index_t, BLOCK_N>(
-            output.data_ptr<scalar_t>(),
-            attn_logits.data_ptr<float>(),
-            query.data_ptr<scalar_t>(),
-            (const scalar_t*)k_buffer_data,
-            (const scalar_t*)v_buffer_data,
-            req_to_token.data_ptr<index_t>(),
-            req_pool_indices.data_ptr<int64_t>(),
-            seq_lens.data_ptr<int64_t>(),
-            encoder_lens_t.data_ptr<int64_t>(),
-            sinks_tensor.data_ptr<scalar_t>(),
-            num_seqs,
-            num_heads,
-            head_size,
-            head_size_v,
-            num_kv_splits,
-            q_strideM,
-            q_strideH,
-            k_strideN,
-            k_strideH,
-            v_strideN,
-            v_strideH,
-            sm_scale,
-            logit_cap,
-            max_num_reqs,
-            max_context_len,
-            max_total_num_tokens,
-            sliding_window_size,
-            is_cross_attn,
-            has_encoder_lens,
-            has_sink);
-      } else if (is_mla) {
-        // MLA
-        decode_attention_mla_kernel_impl<scalar_t, index_t, BLOCK_N>(
-            output.data_ptr<scalar_t>(),
-            attn_logits.data_ptr<float>(),
-            query.data_ptr<scalar_t>(),
-            (const scalar_t*)k_buffer_data,
-            (const scalar_t*)v_buffer_data,
-            req_to_token.data_ptr<index_t>(),
-            req_pool_indices.data_ptr<int64_t>(),
-            seq_lens.data_ptr<int64_t>(),
-            buffer.data_ptr<scalar_t>(),
-            sinks_tensor.data_ptr<scalar_t>(),
-            num_seqs,
-            num_heads,
-            head_size,
-            head_size_v,
-            num_kv_splits,
-            q_strideM,
-            q_strideH,
-            k_strideN,
-            k_strideH,
-            v_strideN,
-            v_strideH,
-            sm_scale,
-            logit_cap,
-            max_num_reqs,
-            max_context_len,
-            max_total_num_tokens,
-            size_per_thread,
-            has_sink);
-      } else {
-        // GQA/MQA
-        decode_attention_grouped_kernel_impl<scalar_t, index_t, BLOCK_N>(
-            output.data_ptr<scalar_t>(),
-            attn_logits.data_ptr<float>(),
-            query.data_ptr<scalar_t>(),
-            (const scalar_t*)k_buffer_data,
-            (const scalar_t*)v_buffer_data,
-            req_to_token.data_ptr<index_t>(),
-            req_pool_indices.data_ptr<int64_t>(),
-            seq_lens.data_ptr<int64_t>(),
-            encoder_lens_t.data_ptr<int64_t>(),
-            sinks_tensor.data_ptr<scalar_t>(),
-            num_seqs,
-            num_heads,
-            num_heads_kv,
-            head_size,
-            head_size_v,
-            num_kv_splits,
-            q_strideM,
-            q_strideH,
-            k_strideN,
-            k_strideH,
-            v_strideN,
-            v_strideH,
-            sm_scale,
-            logit_cap,
-            max_num_reqs,
-            max_context_len,
-            max_total_num_tokens,
-            sliding_window_size,
-            is_cross_attn,
-            has_encoder_lens,
-            has_sink);
-      }
+        if (num_heads == num_heads_kv) {
+          // MHA
+          decode_attention_kernel_impl<scalar_t, packed_t, index_t, BLOCK_N>(
+              output.data_ptr<scalar_t>(),
+              attn_logits.data_ptr<float>(),
+              query.data_ptr<scalar_t>(),
+              (const packed_t*)k_buffer_data,
+              (const packed_t*)v_buffer_data,
+              k_buf_scale_ptr,
+              v_buf_scale_ptr,
+              req_to_token.data_ptr<index_t>(),
+              req_pool_indices.data_ptr<int64_t>(),
+              seq_lens.data_ptr<int64_t>(),
+              encoder_lens_t.data_ptr<int64_t>(),
+              sinks_ptr,
+              num_seqs,
+              num_heads,
+              head_size,
+              head_size_v,
+              num_kv_splits,
+              q_strideM,
+              q_strideH,
+              k_strideN,
+              k_strideH,
+              v_strideN,
+              v_strideH,
+              sm_scale,
+              logit_cap,
+              max_num_reqs,
+              max_context_len,
+              max_total_num_tokens,
+              sliding_window_size,
+              is_cross_attn,
+              has_encoder_lens,
+              has_sink);
+        } else if (is_mla) {
+          // MLA
+          TORCH_CHECK(key.has_value() && value.has_value(), "MLA requires key and value tensors");
+          cpu::Workspace ws;
+          scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
+          decode_attention_mla_kernel_impl<scalar_t, packed_t, index_t, BLOCK_N>(
+              output.data_ptr<scalar_t>(),
+              attn_logits.data_ptr<float>(),
+              query.data_ptr<scalar_t>(),
+              (const packed_t*)k_buffer_data,
+              (const packed_t*)v_buffer_data,
+              k_buf_scale_ptr,
+              v_buf_scale_ptr,
+              req_to_token.data_ptr<index_t>(),
+              req_pool_indices.data_ptr<int64_t>(),
+              seq_lens.data_ptr<int64_t>(),
+              buffer,
+              sinks_ptr,
+              num_seqs,
+              num_heads,
+              head_size,
+              head_size_v,
+              num_kv_splits,
+              q_strideM,
+              q_strideH,
+              k_strideN,
+              k_strideH,
+              v_strideN,
+              v_strideH,
+              sm_scale,
+              logit_cap,
+              max_num_reqs,
+              max_context_len,
+              max_total_num_tokens,
+              size_per_thread,
+              has_sink);
+        } else {
+          // GQA/MQA
+          decode_attention_grouped_kernel_impl<scalar_t, packed_t, index_t, BLOCK_N>(
+              output.data_ptr<scalar_t>(),
+              attn_logits.data_ptr<float>(),
+              query.data_ptr<scalar_t>(),
+              (const packed_t*)k_buffer_data,
+              (const packed_t*)v_buffer_data,
+              k_buf_scale_ptr,
+              v_buf_scale_ptr,
+              req_to_token.data_ptr<index_t>(),
+              req_pool_indices.data_ptr<int64_t>(),
+              seq_lens.data_ptr<int64_t>(),
+              encoder_lens_t.data_ptr<int64_t>(),
+              sinks_ptr,
+              num_seqs,
+              num_heads,
+              num_heads_kv,
+              head_size,
+              head_size_v,
+              num_kv_splits,
+              q_strideM,
+              q_strideH,
+              k_strideN,
+              k_strideH,
+              v_strideN,
+              v_strideH,
+              sm_scale,
+              logit_cap,
+              max_num_reqs,
+              max_context_len,
+              max_total_num_tokens,
+              sliding_window_size,
+              is_cross_attn,
+              has_encoder_lens,
+              has_sink);
+        }
+      });
     });
   });
 }

@@ -1,8 +1,10 @@
 import unittest
+from unittest import mock
 
 import torch
 
-from sglang.kernels.ops.attention.dsa_metadata import (
+from sglang.kernels.ops.attention.dsa import metadata as dsa_metadata
+from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
     fused_dsa_target_verify_metadata,
@@ -10,8 +12,8 @@ from sglang.kernels.ops.attention.dsa_metadata import (
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-large")
-register_amd_ci(est_time=15, stage="stage-b", runner_config="1-gpu-large-amd")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-large-amd")
 
 
 def _cu_seqlens(seqlens: torch.Tensor) -> torch.Tensor:
@@ -27,10 +29,12 @@ def _dsa_seqlens(seqlens: torch.Tensor, topk: int) -> torch.Tensor:
     )
 
 
-def _real_page_table(page_table_1: torch.Tensor, real_page_size: int) -> torch.Tensor:
-    if real_page_size == 1:
+def _real_page_table(
+    page_table_1: torch.Tensor, physical_page_size: int
+) -> torch.Tensor:
+    if physical_page_size == 1:
         return page_table_1
-    return page_table_1[:, ::real_page_size] // real_page_size
+    return page_table_1[:, ::physical_page_size] // physical_page_size
 
 
 def _make_req_to_token(
@@ -59,7 +63,7 @@ class TestDSAMetadataKernels(CustomTestCase):
         *,
         max_len: int,
         dsa_index_topk: int,
-        real_page_size: int,
+        physical_page_size: int,
     ):
         bs = len(seq_lens_values)
         pool_size = max(bs + 3, 8)
@@ -74,11 +78,11 @@ class TestDSAMetadataKernels(CustomTestCase):
         dsa_cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
         real_page_table = (
             torch.empty(
-                (bs, (max_len + real_page_size - 1) // real_page_size),
+                (bs, (max_len + physical_page_size - 1) // physical_page_size),
                 dtype=torch.int32,
                 device=self.device,
             )
-            if real_page_size > 1
+            if physical_page_size > 1
             else page_table_1
         )
 
@@ -95,7 +99,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             bs=bs,
             max_len=max_len,
             dsa_index_topk=dsa_index_topk,
-            real_page_size=real_page_size,
+            physical_page_size=physical_page_size,
         )
 
         expected_cache = seq_lens.to(torch.int32)
@@ -120,13 +124,13 @@ class TestDSAMetadataKernels(CustomTestCase):
         _assert_equal(
             dsa_cu_seqlens_k, _cu_seqlens(expected_dsa), "decode dsa_cu_seqlens_k"
         )
-        if real_page_size > 1:
+        if physical_page_size > 1:
             real_width = real_page_table.shape[1]
             real_cols = torch.arange(real_width, dtype=torch.int32, device=self.device)
             real_live_mask = (
-                real_cols.view(1, -1) * real_page_size
+                real_cols.view(1, -1) * physical_page_size
             ) < expected_cache.view(-1, 1)
-            expected_real = _real_page_table(expected_page_table, real_page_size)
+            expected_real = _real_page_table(expected_page_table, physical_page_size)
             _assert_equal(
                 real_page_table[real_live_mask],
                 expected_real[real_live_mask],
@@ -139,7 +143,7 @@ class TestDSAMetadataKernels(CustomTestCase):
         *,
         max_seqlen_k: int,
         dsa_index_topk: int,
-        real_page_size: int,
+        physical_page_size: int,
         next_n: int,
         fill_ctx_lens: bool,
     ):
@@ -168,12 +172,12 @@ class TestDSAMetadataKernels(CustomTestCase):
             torch.empty(
                 (
                     expanded_size,
-                    (max_seqlen_k + real_page_size - 1) // real_page_size,
+                    (max_seqlen_k + physical_page_size - 1) // physical_page_size,
                 ),
                 dtype=torch.int32,
                 device=self.device,
             )
-            if real_page_size > 1
+            if physical_page_size > 1
             else page_table_1
         )
         paged_mqa_ctx_lens_2d = (
@@ -196,7 +200,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             bs=bs,
             max_seqlen_k=max_seqlen_k,
             dsa_index_topk=dsa_index_topk,
-            real_page_size=real_page_size,
+            physical_page_size=physical_page_size,
             next_n=next_n,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,
         )
@@ -231,13 +235,13 @@ class TestDSAMetadataKernels(CustomTestCase):
         _assert_equal(
             dsa_cu_seqlens_k, _cu_seqlens(expected_dsa), "target dsa_cu_seqlens_k"
         )
-        if real_page_size > 1:
+        if physical_page_size > 1:
             real_width = real_page_table.shape[1]
             real_cols = torch.arange(real_width, dtype=torch.int32, device=self.device)
             real_live_mask = (
-                real_cols.view(1, -1) * real_page_size
+                real_cols.view(1, -1) * physical_page_size
             ) < row_kv_lens.view(-1, 1)
-            expected_real = _real_page_table(expected_page_table, real_page_size)
+            expected_real = _real_page_table(expected_page_table, physical_page_size)
             _assert_equal(
                 real_page_table[real_live_mask],
                 expected_real[real_live_mask],
@@ -256,7 +260,7 @@ class TestDSAMetadataKernels(CustomTestCase):
         *,
         max_seqlen_k: int,
         dsa_index_topk: int,
-        real_page_size: int,
+        physical_page_size: int,
         max_extend_len: int,
         max_total_len: int,
         static_extend_len: bool,
@@ -287,11 +291,14 @@ class TestDSAMetadataKernels(CustomTestCase):
         )
         real_page_table = (
             torch.empty(
-                (max_total_len, (max_seqlen_k + real_page_size - 1) // real_page_size),
+                (
+                    max_total_len,
+                    (max_seqlen_k + physical_page_size - 1) // physical_page_size,
+                ),
                 dtype=torch.int32,
                 device=self.device,
             )
-            if real_page_size > 1
+            if physical_page_size > 1
             else page_table_1
         )
 
@@ -311,7 +318,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             total_len=total_len,
             max_seqlen_k=max_seqlen_k,
             dsa_index_topk=dsa_index_topk,
-            real_page_size=real_page_size,
+            physical_page_size=physical_page_size,
             max_extend_len=max_extend_len,
             max_total_len=max_total_len,
             static_extend_len=static_extend_len,
@@ -365,14 +372,14 @@ class TestDSAMetadataKernels(CustomTestCase):
             _cu_seqlens(expected_dsa),
             "draft dsa_cu_seqlens_k",
         )
-        if real_page_size > 1:
-            # Real-page column real_col maps to source column real_col*real_page_size.
+        if physical_page_size > 1:
+            # Real-page column real_col maps to source column real_col*physical_page_size.
             real_width = real_page_table.shape[1]
             real_cols = torch.arange(real_width, dtype=torch.int32, device=self.device)
             real_live_mask = (
-                real_cols.view(1, -1) * real_page_size
+                real_cols.view(1, -1) * physical_page_size
             ) < row_kv_lens.view(-1, 1)
-            expected_real = _real_page_table(expected_page_table, real_page_size)
+            expected_real = _real_page_table(expected_page_table, physical_page_size)
             _assert_equal(
                 real_page_table[:total_len][real_live_mask],
                 expected_real[real_live_mask],
@@ -380,27 +387,39 @@ class TestDSAMetadataKernels(CustomTestCase):
             )
 
     def test_decode_matches_eager_reference(self):
-        for real_page_size in (1, 64):
-            with self.subTest(real_page_size=real_page_size):
+        for physical_page_size in (1, 64):
+            with self.subTest(physical_page_size=physical_page_size):
                 self._check_decode(
                     [1, 7, 65, 513],
                     max_len=769,
                     dsa_index_topk=64,
-                    real_page_size=real_page_size,
+                    physical_page_size=physical_page_size,
                 )
 
     def test_target_verify_matches_eager_reference(self):
-        for real_page_size, fill_ctx_lens in ((1, False), (64, True)):
+        for physical_page_size, fill_ctx_lens in ((1, False), (64, True)):
             with self.subTest(
-                real_page_size=real_page_size, fill_ctx_lens=fill_ctx_lens
+                physical_page_size=physical_page_size, fill_ctx_lens=fill_ctx_lens
             ):
                 self._check_target_verify(
                     [5, 63, 128],
                     max_seqlen_k=257,
                     dsa_index_topk=64,
-                    real_page_size=real_page_size,
+                    physical_page_size=physical_page_size,
                     next_n=4,
                     fill_ctx_lens=fill_ctx_lens,
+                )
+
+    def test_target_verify_long_context_and_dcp_pages(self):
+        for page_size in (1, 64, 512):
+            with self.subTest(page_size=page_size):
+                self._check_target_verify(
+                    [0, 8193, 1048576 - 8],
+                    max_seqlen_k=1048576,
+                    dsa_index_topk=2048,
+                    physical_page_size=page_size,
+                    next_n=8,
+                    fill_ctx_lens=True,
                 )
 
     def test_draft_extend_static_width_matches_eager_reference(self):
@@ -409,7 +428,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             [4, 4, 4],
             max_seqlen_k=193,
             dsa_index_topk=64,
-            real_page_size=1,
+            physical_page_size=1,
             max_extend_len=4,
             max_total_len=12,
             static_extend_len=True,
@@ -423,7 +442,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             [3, 5, 2],
             max_seqlen_k=193,
             dsa_index_topk=64,
-            real_page_size=64,
+            physical_page_size=64,
             max_extend_len=5,
             max_total_len=10,
             static_extend_len=False,
@@ -435,7 +454,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             [3, 5, 2],
             max_seqlen_k=193,
             dsa_index_topk=64,
-            real_page_size=64,
+            physical_page_size=64,
             max_extend_len=5,
             max_total_len=16,
             static_extend_len=False,
@@ -446,13 +465,13 @@ class TestDSAMetadataKernels(CustomTestCase):
             [],
             max_len=8,
             dsa_index_topk=64,
-            real_page_size=64,
+            physical_page_size=64,
         )
         self._check_target_verify(
             [],
             max_seqlen_k=8,
             dsa_index_topk=64,
-            real_page_size=64,
+            physical_page_size=64,
             next_n=4,
             fill_ctx_lens=True,
         )
@@ -461,10 +480,23 @@ class TestDSAMetadataKernels(CustomTestCase):
             [],
             max_seqlen_k=8,
             dsa_index_topk=64,
-            real_page_size=64,
+            physical_page_size=64,
             max_extend_len=1,
             max_total_len=0,
             static_extend_len=True,
+        )
+
+    def test_target_verify_programs_stride_over_row_blocks(self):
+        """Few programs per row (48 requests x 8 draft rows) over many live
+        column blocks of varying length, as in a large-batch verify."""
+        seq_lens = (torch.arange(48, dtype=torch.int64) * 677 % 30000 + 1).tolist()
+        self._check_target_verify(
+            seq_lens,
+            max_seqlen_k=32768,
+            dsa_index_topk=2048,
+            physical_page_size=512,
+            next_n=8,
+            fill_ctx_lens=False,
         )
 
     def test_large_shape_coverage(self):
@@ -473,13 +505,13 @@ class TestDSAMetadataKernels(CustomTestCase):
             [1_000_000, 999_983],
             max_len=max_len,
             dsa_index_topk=4096,
-            real_page_size=64,
+            physical_page_size=64,
         )
         self._check_target_verify(
             [1_000_000],
             max_seqlen_k=max_len,
             dsa_index_topk=4096,
-            real_page_size=64,
+            physical_page_size=64,
             next_n=2,
             fill_ctx_lens=True,
         )
@@ -488,7 +520,7 @@ class TestDSAMetadataKernels(CustomTestCase):
             [4],
             max_seqlen_k=max_len,
             dsa_index_topk=4096,
-            real_page_size=64,
+            physical_page_size=64,
             max_extend_len=4,
             max_total_len=4,
             static_extend_len=True,
@@ -501,13 +533,13 @@ class TestDSAMetadataKernels(CustomTestCase):
             seq_lens,
             max_len=1,
             dsa_index_topk=64,
-            real_page_size=1,
+            physical_page_size=1,
         )
         self._check_target_verify(
             seq_lens,
             max_seqlen_k=1,
             dsa_index_topk=64,
-            real_page_size=1,
+            physical_page_size=1,
             next_n=1,
             fill_ctx_lens=False,
         )
@@ -516,11 +548,154 @@ class TestDSAMetadataKernels(CustomTestCase):
             [1] * bs,
             max_seqlen_k=1,
             dsa_index_topk=64,
-            real_page_size=1,
+            physical_page_size=1,
             max_extend_len=1,
             max_total_len=bs,
             static_extend_len=True,
         )
+
+    def _bounded_vs_unbounded(self, launch, buffers, kernel, splits=None):
+        """Run ``launch`` on copies of ``buffers`` filled with one sentinel, first with
+        one program per column block (no cap on programs per row), then with the bounded
+        grid: the device's own cap, or ``splits`` programs per row when given. Checks
+        the grids and returns the two output dicts."""
+        grids, outs = [], []
+
+        class _GridSpy:
+            def __getitem__(self, grid):
+                grids.append(grid[0])
+                return kernel[grid]
+
+        with mock.patch.object(dsa_metadata, kernel.__name__, _GridSpy()):
+            for bounded in (False, True):
+                bufs = {k: v.clone().fill_(-7) for k, v in buffers.items()}
+                if bounded and splits is None:
+                    launch(bufs)
+                elif bounded:
+                    with mock.patch.object(
+                        dsa_metadata,
+                        "_bounded_splits",
+                        lambda rows, num_col_blocks: splits,
+                    ):
+                        launch(bufs)
+                else:
+                    with mock.patch.object(
+                        dsa_metadata,
+                        "_bounded_splits",
+                        lambda rows, num_col_blocks: num_col_blocks,
+                    ):
+                        launch(bufs)
+                outs.append(bufs)
+        self.assertEqual(len(grids), 2)
+        if splits is None:
+            self.assertGreaterEqual(grids[0], grids[1])
+        else:
+            # Equal grids would make the comparison vacuous.
+            self.assertGreater(grids[0], grids[1])
+        return outs
+
+    def test_bounded_grid_writes_the_same_cells(self):
+        """The bounded grid caps programs per row and strides each over its row's live
+        blocks: every output cell, stale tails included, must equal the
+        one-program-per-block grid's, in decode and draft extend. The rows of a
+        65536-wide table hold up to 512 blocks. The device's own cap may cover them on a
+        large GPU, so a fixed cap of 37 programs per row, which binds everywhere and
+        leaves uneven strides, runs as well."""
+        bs, width, page = 64, 65536, 64
+        lens = [0, 1, 127, 128, 129, 4095, 4096, 65535, 65536, 30001, 513, 64]
+        seq_lens_values = [
+            lens[i % len(lens)] if i < len(lens) else (i * 977) % width + 1
+            for i in range(bs)
+        ]
+        seq_lens = torch.tensor(seq_lens_values, dtype=torch.int64, device=self.device)
+        req_pool_indices = (
+            torch.arange(bs, dtype=torch.int64, device=self.device) * 2 + 1
+        )
+        req_to_token = _make_req_to_token(2 * bs + 2, width, self.device)
+        i32 = dict(dtype=torch.int32, device=self.device)
+
+        for wide in (False, True):
+            buffers = dict(
+                cache_seqlens=torch.empty(bs, **i32),
+                cu_seqlens_k=torch.empty(bs + 1, **i32),
+                dsa_cache_seqlens=torch.empty(bs, **i32),
+                dsa_cu_seqlens_k=torch.empty(bs + 1, **i32),
+                real_page_table=torch.empty((bs, width // page), **i32),
+            )
+            if wide:
+                buffers["page_table_1"] = torch.empty((bs, width), **i32)
+
+            def decode(b):
+                fused_dsa_decode_metadata(
+                    seq_lens=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    page_table_1=b.get("page_table_1"),
+                    bs=bs,
+                    max_len=width,
+                    dsa_index_topk=2048,
+                    physical_page_size=page,
+                    **{k: v for k, v in b.items() if k != "page_table_1"},
+                )
+
+            for splits in (None, 37):
+                ref, out = self._bounded_vs_unbounded(
+                    decode,
+                    buffers,
+                    dsa_metadata._fused_dsa_decode_metadata_kernel,
+                    splits,
+                )
+                for k in ref:
+                    _assert_equal(
+                        out[k], ref[k], f"decode {k} (wide={wide}, splits={splits})"
+                    )
+
+        next_n = 7
+        rows = bs * next_n
+        extend_seq_lens = torch.full((bs,), next_n, **i32)
+        for wide in (False, True):
+            buffers = dict(
+                cache_seqlens=torch.empty(bs, **i32),
+                cu_seqlens_k=torch.empty(bs + 1, **i32),
+                seqlens_expanded=torch.empty(rows, **i32),
+                dsa_cache_seqlens=torch.empty(rows, **i32),
+                dsa_cu_seqlens_k=torch.empty(rows + 1, **i32),
+                real_page_table=torch.empty((rows, width // page), **i32),
+            )
+            if wide:
+                buffers["page_table_1"] = torch.empty((rows, width), **i32)
+
+            def draft_extend(b):
+                fused_dsa_draft_extend_metadata(
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    page_table_1=b.get("page_table_1"),
+                    bs=bs,
+                    total_len=rows,
+                    max_seqlen_k=width,
+                    dsa_index_topk=2048,
+                    physical_page_size=page,
+                    max_extend_len=next_n,
+                    max_total_len=rows,
+                    static_extend_len=True,
+                    **{k: v for k, v in b.items() if k != "page_table_1"},
+                )
+
+            for splits in (None, 37):
+                ref, out = self._bounded_vs_unbounded(
+                    draft_extend,
+                    buffers,
+                    dsa_metadata._fused_dsa_draft_extend_metadata_kernel,
+                    splits,
+                )
+                for k in ref:
+                    _assert_equal(
+                        out[k],
+                        ref[k],
+                        f"draft extend {k} (wide={wide}, splits={splits})",
+                    )
 
 
 if __name__ == "__main__":

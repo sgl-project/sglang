@@ -6,11 +6,11 @@ via its Understanding (UND) pathway, and the Generation (GEN) pathway
 cross-attends to the cached UND K/V at each denoising step.
 """
 
-import os
-
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3 import (
     Cosmos3DecodingStage,
     Cosmos3DenoisingStage,
@@ -25,7 +25,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-class Cosmos3Pipeline(ComposedPipelineBase):
+class Cosmos3Pipeline(LoRAPipeline, ComposedPipelineBase):
     """Cosmos3 diffusion pipeline shared by T2V, I2V, and T2I.
 
     Text is tokenized and embedded directly inside the transformer; there is
@@ -73,9 +73,7 @@ class Cosmos3Pipeline(ComposedPipelineBase):
         scheduler = self.get_module("scheduler")
         sound_tokenizer = self.get_module("sound_tokenizer")
 
-        guardrails_disabled = (
-            os.environ.get("SGLANG_DISABLE_COSMOS3_GUARDRAILS", "0") == "1"
-        )
+        guardrails_disabled = envs.SGLANG_DISABLE_COSMOS3_GUARDRAILS
         guardrails_on = False
         if not guardrails_disabled:
             from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_guardrails import (
@@ -99,7 +97,11 @@ class Cosmos3Pipeline(ComposedPipelineBase):
             self.add_stage(Cosmos3TextGuardrailStage())
         self.add_stage(Cosmos3LatentPreparationStage(vae, transformer))
         self.add_stage(Cosmos3TimestepPreparationStage(scheduler))
-        self.add_stage(Cosmos3DenoisingStage(transformer, scheduler, server_args))
+        self.add_stage(
+            Cosmos3DenoisingStage(
+                transformer, scheduler, server_args=server_args, vae=vae
+            )
+        )
         self.add_stage(
             Cosmos3DecodingStage(
                 vae, guardrails=guardrails_on, sound_tokenizer=sound_tokenizer

@@ -2,53 +2,44 @@
 
 import json
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.poolside_v1_detector import PoolsideV1Detector
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
 
 
 class TestPoolsideV1Detector(CustomTestCase):
     def setUp(self):
         self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "location": {"type": "string"},
-                            "count": {"type": "integer"},
-                            "options": {"type": "object"},
-                        },
-                        "required": ["location"],
+            function_tool(
+                name="get_weather",
+                description="Get weather",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "count": {"type": "integer"},
+                        "options": {"type": "object"},
                     },
-                ),
+                    "required": ["location"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Search",
-                    parameters={
-                        "type": "object",
-                        "properties": {"query": {"type": "string"}},
-                        "required": ["query"],
-                    },
-                ),
+            function_tool(
+                name="search",
+                description="Search",
+                parameters={
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
             ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="now",
-                    description="Current time",
-                    parameters={"type": "object", "properties": {}},
-                ),
+            function_tool(
+                name="now",
+                description="Current time",
+                parameters={"type": "object", "properties": {}},
             ),
         ]
         self.detector = PoolsideV1Detector()
@@ -154,9 +145,7 @@ class TestPoolsideV1Detector(CustomTestCase):
         in-flight call, matching the old closing-tag-anchored regex behavior.
         Without the truncated-call filter in detect_and_parse, streaming-as-
         primitive surfaced a tool call with parameters="{}" on this input."""
-        text = (
-            "<tool_call>get_weather\n<arg_key>location</arg_key>\n" "<arg_value>San Fr"
-        )
+        text = "<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>San Fr"
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertEqual(
             len(result.calls), 0, "truncated mid-arg_value must yield 0 calls"
@@ -185,16 +174,13 @@ class TestPoolsideV1Detector(CustomTestCase):
         raw string (which then matches the underlying schema-string-typed
         treatment)."""
         tools_with_obj = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather",
-                    parameters={
-                        "type": "object",
-                        "properties": {"options": {"type": "object"}},
-                    },
-                ),
+            function_tool(
+                name="get_weather",
+                description="Get weather",
+                parameters={
+                    "type": "object",
+                    "properties": {"options": {"type": "object"}},
+                },
             )
         ]
         detector = PoolsideV1Detector()

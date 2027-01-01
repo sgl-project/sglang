@@ -72,7 +72,6 @@ def post_process_tools_description(
 
 
 class ToolServer(ABC):
-
     @abstractmethod
     def has_tool(self, tool_name: str):
         pass
@@ -86,7 +85,6 @@ class ToolServer(ABC):
 
 
 class MCPToolServer(ToolServer):
-
     def __init__(self):
         self.harmony_tool_descriptions = {}
 
@@ -143,7 +141,6 @@ class MCPToolServer(ToolServer):
 
 
 class DemoToolServer(ToolServer):
-
     def __init__(self, *, enable_python: bool = True):
         from sglang.srt.entrypoints.tool import (
             HarmonyBrowserTool,
@@ -179,9 +176,8 @@ class DemoToolServer(ToolServer):
 
     async def aclose(self):
         browser = self.tools.get("browser")
-        exa_client = getattr(browser, "exa_client", None) if browser else None
-        if exa_client is not None:
-            await exa_client.close()
+        if browser is not None:
+            await browser.client.close()
 
 
 class NativeToolServer(DemoToolServer):

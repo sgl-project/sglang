@@ -6,17 +6,17 @@
 # FlashAttentionForwardSm80 and overrides the SMEM capacity check accordingly.
 
 import cutlass
-import cutlass.utils as utils_basic
+from cutlass.cutlass_dsl import Arch
 
-from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd import (
-    FlashAttentionForwardSm80,
-)
+from sglang.kernels.ops.attention.flash_attn.cute.compat import get_smem_capacity_in_bytes
+from sglang.kernels.ops.attention.flash_attn.cute.flash_fwd import FlashAttentionForwardSm80
 
 
 class FlashAttentionForwardSm120(FlashAttentionForwardSm80):
-    # Keep arch = 80 to use CpAsync code paths (no TMA for output).
-    # The compilation target is determined by the GPU at compile time, not this field.
-    arch = 80
+    def __init__(self, *args, **kwargs):
+        """Force SM80 code paths while the DSL still targets the resident SM120 GPU."""
+        super().__init__(*args, **kwargs)
+        self.arch = Arch.sm_80
 
     @staticmethod
     def can_implement(
@@ -49,13 +49,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardSm80):
         smem_usage_K = tile_n * head_dim * num_stages * 2
         smem_usage_V = tile_n * head_dim_v * num_stages * 2
         smem_usage_QV = (
-            (smem_usage_Q + smem_usage_V)
-            if not Q_in_regs
-            else max(smem_usage_Q, smem_usage_V)
+            (smem_usage_Q + smem_usage_V) if not Q_in_regs else max(smem_usage_Q, smem_usage_V)
         )
         smem_usage = smem_usage_QV + smem_usage_K
         # SM120 has 99 KB shared memory (vs 163 KB on SM80)
-        smem_capacity = utils_basic.get_smem_capacity_in_bytes("sm_120")
+        smem_capacity = get_smem_capacity_in_bytes("sm_120")
         if smem_usage > smem_capacity:
             return False
         if (tile_m * 2) % num_threads != 0:

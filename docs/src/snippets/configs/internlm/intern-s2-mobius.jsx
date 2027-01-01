@@ -4,14 +4,18 @@
 export const config = {
   modelName: "Intern-S2-Mobius",
 
-  supportedHardware: ["h200", "b200"],
+  supportedHardware: ["h200", "b200", "xeon"],
+  hardware: [
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+  ],
+  runModes: (s) => s.hw === "xeon" ? ["python"] : ["python", "docker"],
 
-  // Single released checkpoint — no variant axis.
   variants: [
-    { id: "default", label: "Intern-S2-Mobius", subtitle: "Mobius-v0 · BF16" },
+    { id: "default", label: "Intern-S2-Mobius", subtitle: "Mobius-v0" },
   ],
   quantizations: [
     { id: "bf16", label: "BF16" },
+    { id: "fp8", label: "FP8" },
   ],
   strategies: [
     { id: "low-latency",     label: "Low-Latency"     },
@@ -23,6 +27,7 @@ export const config = {
 
   modelNames: {
     "default|bf16": "internlm/Intern-S2-Mobius",
+    "default|fp8": "internlm/Intern-S2-Mobius-FP8",
   },
 
   placeholders: {
@@ -36,10 +41,10 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -50,12 +55,12 @@ export const config = {
   --warmup-requests 8 --flush-cache`,
     accuracy: {
       gsm8k_pct:
-`# To install sgl-eval: pip install git+https://github.com/sgl-project/sgl-eval
+`# To install sgl-eval: pip install sgl-eval
 sgl-eval run gsm8k \\
   --base-url http://{{CURL_HOST}}:{{CURL_PORT}}/v1 \\
   --num-threads 32`,
       gpqa_pct:
-`# To install sgl-eval: pip install git+https://github.com/sgl-project/sgl-eval
+`# To install sgl-eval: pip install sgl-eval
 sgl-eval run gpqa \\
   --base-url http://{{CURL_HOST}}:{{CURL_PORT}}/v1 \\
   --num-threads 16`,
@@ -83,8 +88,8 @@ sgl-eval run gpqa \\
   ],
 
   dockerImages: {
-    h200: "lmsysorg/sglang:dev",
-    b200: "lmsysorg/sglang:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {
@@ -92,8 +97,11 @@ sgl-eval run gpqa \\
   },
 
   playgroundFeatures: {
+    normalizeDeltas: (deltas, derived, base) =>
+      base.hw === "xeon" ? { parsers: deltas.parsers } : deltas,
     // ----- Card: "Attention Parallelism" -----
     attention: {
+      showWhen: (base) => base.hw !== "xeon",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2, 4, 8] },
         { id: "cp", label: "CP", values: [null, 1, 2, 4] },
@@ -105,9 +113,7 @@ sgl-eval run gpqa \\
     // — models/interns2_mobius.py), so EP has nothing to shard. The runtime enforces
     // that: server_args._handle_model_specific_adjustments raises for this arch on
     // `--ep-size != 1` (and `--pp-size != 1`), so an EP chip would emit a command
-    // that cannot start. `--moe-a2a-backend deepep` is out for the same reason, and
-    // arg_groups/overrides.py pins moe_runner_backend to triton_kernel as the only
-    // runner validated for the 2,560-expert bank.
+    // that cannot start. `--moe-a2a-backend deepep` is out for the same reason.
 
     // ----- Card: "Parsers" -----
     parsers: {
@@ -119,6 +125,7 @@ sgl-eval run gpqa \\
 
     // ----- Card: "Speculative Decoding" -----  MTP (NEXTN) is the cook-worthy preset.
     speculative: {
+      showWhen: (base) => base.hw !== "xeon",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off (greedy)" },
@@ -175,6 +182,46 @@ sgl-eval run gpqa \\
         "--port {{PORT}}",
       ],
     },
+    {
+      match: { hw: "h200", variant: "default", quant: "fp8", strategy: "low-latency", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 1",
+        "--mem-fraction-static 0.6",
+        "--context-length 262144",
+        "--reasoning-parser qwen3",
+        "--moe-runner-backend deep_gemm",
+        "--disable-prefill-cuda-graph",
+        "--cuda-graph-max-bs-decode 16",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "h200", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 1",
+        "--mem-fraction-static 0.6",
+        "--context-length 262144",
+        "--reasoning-parser qwen3",
+        "--moe-runner-backend deep_gemm",
+        "--disable-prefill-cuda-graph",
+        "--cuda-graph-max-bs-decode 16",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     // ==== B200, 2 GPUs, BF16, low-latency (MTP NEXTN on) — INFERRED from H200 ====
     {
       match: { hw: "b200", variant: "default", quant: "bf16", strategy: "low-latency", nodes: "single" },
@@ -206,6 +253,62 @@ sgl-eval run gpqa \\
         "--tp 1",
         "--mem-fraction-static 0.8",
         "--context-length 262144",
+        "--reasoning-parser qwen3",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "b200", variant: "default", quant: "fp8", strategy: "low-latency", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 1",
+        "--mem-fraction-static 0.6",
+        "--context-length 262144",
+        "--reasoning-parser qwen3",
+        "--moe-runner-backend deep_gemm",
+        "--disable-prefill-cuda-graph",
+        "--cuda-graph-max-bs-decode 16",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "b200", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 1",
+        "--mem-fraction-static 0.6",
+        "--context-length 262144",
+        "--reasoning-parser qwen3",
+        "--moe-runner-backend deep_gemm",
+        "--disable-prefill-cuda-graph",
+        "--cuda-graph-max-bs-decode 16",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
         "--reasoning-parser qwen3",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",

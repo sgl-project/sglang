@@ -34,54 +34,24 @@ def frozen_kv_target_view(
 ):
     """Build attention metadata against committed target-prefix geometry.
 
-    Swaps ``draft_attn_backend.token_to_kv_pool`` to the frozen target pool
-    so any helper that reads ``get_token_to_kv_pool()`` during metadata init
-    sees the frozen target pool. Pool refs are derived from
-    ``get_attn_backend().token_to_kv_pool`` — the single backend-attribute
-    swap is seen by both readers (``get_token_to_kv_pool()`` and the
-    backend's own ``self.token_to_kv_pool``).
+    Clears ``forward_batch.spec_info`` while metadata is initialized so the
+    backend prepares regular decode metadata against the borrowed target KV
+    pool.
     """
     if kv_context is None:
         raise RuntimeError(
             "Frozen-KV MTP target view called before the model was bound; "
             "bind the frozen KV context first."
         )
+    assert draft_attn_backend.token_to_kv_pool is kv_context.target_token_to_kv_pool, (
+        "Frozen-KV MTP draft attention backend must borrow the target KV pool."
+    )
     saved_spec_info = forward_batch.spec_info
     forward_batch.spec_info = None
-    saved_backend_pool = draft_attn_backend.token_to_kv_pool
-    draft_attn_backend.token_to_kv_pool = kv_context.target_token_to_kv_pool
     try:
         yield
     finally:
         forward_batch.spec_info = saved_spec_info
-        draft_attn_backend.token_to_kv_pool = saved_backend_pool
-
-
-@contextmanager
-def target_kv_pool_view(
-    forward_batch: ForwardBatch,
-    kv_context: FrozenKVMTPContext,
-    draft_attn_backend: AttentionBackend,
-):
-    """Run the draft model's forward with the target's frozen KV pool.
-
-    Swaps ``draft_attn_backend.token_to_kv_pool`` to the frozen target pool.
-    The single backend-attribute swap is seen by both readers —
-    ``get_token_to_kv_pool()`` (because it resolves through
-    ``get_attn_backend()``) and the backend's own ``self.token_to_kv_pool``
-    reads (because ``self is draft_attn_backend``).
-    """
-    if kv_context is None:
-        raise RuntimeError(
-            "Frozen-KV MTP target KV pool view called before the model was bound; "
-            "bind the frozen KV context first."
-        )
-    saved_backend_pool = draft_attn_backend.token_to_kv_pool
-    draft_attn_backend.token_to_kv_pool = kv_context.target_token_to_kv_pool
-    try:
-        yield
-    finally:
-        draft_attn_backend.token_to_kv_pool = saved_backend_pool
 
 
 def set_frozen_kv_positions(forward_batch: ForwardBatch, topk: int) -> None:
@@ -129,9 +99,11 @@ def expand_for_topk_draft(forward_batch: ForwardBatch, topk: int) -> None:
 
     positions = torch.clamp(forward_batch.seq_lens - 1, min=0).to(torch.int64)
     forward_batch.positions = positions
-    forward_batch.num_token_non_padded_cpu = positions.numel()
-    if forward_batch.num_token_non_padded is not None:
-        forward_batch.num_token_non_padded.fill_(positions.numel())
+    forward_batch.global_num_token_non_padded_cpu = positions.numel()
+    # Bump the GLOBAL scalar; the LOCAL count is derived from it when the draft
+    # forward localizes (eager prep / graph replay).
+    if forward_batch.global_num_token_non_padded is not None:
+        forward_batch.global_num_token_non_padded.fill_(positions.numel())
     if (
         forward_batch.mrope_positions is not None
         and forward_batch.mrope_positions.shape[-1] * topk == positions.numel()

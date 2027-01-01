@@ -3,22 +3,24 @@ import sys
 import pytest
 import torch
 from sgl_kernel.kvcacheio import (
+    transfer_embedding_ranges_direct,
     transfer_kv_all_layer,
     transfer_kv_all_layer_direct_lf_pf,
     transfer_kv_all_layer_lf_ph,
     transfer_kv_all_layer_mla,
+    transfer_kv_all_layer_mla_lf_pf,
     transfer_kv_direct,
     transfer_kv_per_layer,
     transfer_kv_per_layer_direct_pf_lf,
     transfer_kv_per_layer_mla,
 )
 
-from sglang.srt.utils import get_cuda_version, is_hip
+from sglang.srt.utils import get_cuda_version, is_hip, is_sail
 
-# Skip entire module on CUDA 13.x — segfaults in transfer_kv kernel.
+# The CUDA 13 transfer_kv crash does not affect the SAIL backend.
 # Reference failure: https://github.com/sgl-project/sglang/actions/runs/24600433057/job/71938317621?pr=23119
 pytestmark = pytest.mark.skipif(
-    get_cuda_version()[0] >= 13,
+    get_cuda_version()[0] >= 13 and not is_sail(),
     reason="test_kvcacheio segfaults on CUDA 13.x (sgl-kernel bug)",
 )
 
@@ -66,6 +68,65 @@ def ref_copy_with_indices_page_head(
                 dst_pool[layer_id][dst_indices[i]][head_id] = src_pool[
                     src_indices[i] // page_size
                 ][head_id][src_indices[i] % page_size][layer_id].to(dst_pool.device)
+
+
+def ref_copy_embedding_ranges(src, dst, src_starts, dst_starts, lengths):
+    for src_start, dst_start, length in zip(src_starts, dst_starts, lengths):
+        dst[dst_start : dst_start + length].copy_(
+            src[src_start : src_start + length], non_blocking=True
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(is_hip(), reason="This test covers the CUDA batch-copy op")
+@pytest.mark.parametrize("direction", ["h2d", "d2h"])
+def test_transfer_embedding_ranges_direct(direction: str):
+    dtype = torch.bfloat16
+    embedding_dim = 37
+    page_size = 4
+    fragmented_starts = [1, 11, 23]
+    contiguous_starts = [2, 6, 10]
+    lengths = [page_size, page_size, 2]
+    host_rows = 28
+    device_rows = 16
+
+    host_values = torch.arange(host_rows * embedding_dim, dtype=torch.float32).reshape(
+        host_rows, embedding_dim
+    )
+    device_values = torch.arange(
+        device_rows * embedding_dim, dtype=torch.float32
+    ).reshape(device_rows, embedding_dim)
+
+    if direction == "h2d":
+        src = host_values.to(dtype).pin_memory()
+        direct_dst = torch.full(
+            (device_rows, embedding_dim), -1, dtype=dtype, device="cuda"
+        )
+        reference_dst = torch.full_like(direct_dst, -1)
+        src_starts, dst_starts = fragmented_starts, contiguous_starts
+    else:
+        src = device_values.to(dtype).to("cuda")
+        direct_dst = torch.full(
+            (host_rows, embedding_dim), -1, dtype=dtype, pin_memory=True
+        )
+        reference_dst = torch.full(
+            (host_rows, embedding_dim), -1, dtype=dtype, pin_memory=True
+        )
+        src_starts, dst_starts = contiguous_starts, fragmented_starts
+
+    torch.cuda.synchronize()
+    copy_stream = torch.cuda.Stream()
+    assert copy_stream.cuda_stream != torch.cuda.default_stream().cuda_stream
+    with torch.cuda.stream(copy_stream):
+        ref_copy_embedding_ranges(src, reference_dst, src_starts, dst_starts, lengths)
+        transfer_embedding_ranges_direct(
+            src, direct_dst, src_starts, dst_starts, lengths
+        )
+        completion_event = torch.cuda.Event()
+        completion_event.record(copy_stream)
+
+    completion_event.synchronize()
+    torch.testing.assert_close(direct_dst, reference_dst)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -709,6 +770,64 @@ def test_transfer_kv_page_head(
         torch.testing.assert_close(dst_k_pool_kernel, dst_k_pool_ref)
         torch.testing.assert_close(dst_v_pool_kernel, dst_v_pool_ref)
     torch.set_default_dtype(original_dtype)
+
+
+@pytest.mark.parametrize("block_quota", [None, 1, 2, 16])
+def test_transfer_kv_all_layer_mla_lf_pf_block_quota(block_quota):
+    """
+    The all-layer MLA LF->PF copy writes exactly the target host rows for any
+    block quota, including the default one.
+    """
+    device = "cuda"
+    torch.cuda.manual_seed(42)
+    num_layers, item_bytes, total_items, num_items = 4, 576, 4096, 512
+
+    src_layers = [
+        torch.randint(
+            0, 256, (total_items, item_bytes), dtype=torch.uint8, device=device
+        )
+        for _ in range(num_layers)
+    ]
+    src_layers_device = torch.tensor(
+        [layer.data_ptr() for layer in src_layers], dtype=torch.uint64, device=device
+    )
+    dst_layout_dim = num_layers * item_bytes
+    dst = torch.zeros(total_items, dst_layout_dim, dtype=torch.uint8).pin_memory()
+    src_indices = torch.randperm(total_items, device=device)[:num_items]
+    dst_indices = torch.randperm(total_items, device=device)[:num_items]
+
+    kwargs = {} if block_quota is None else {"block_quota": block_quota}
+    transfer_kv_all_layer_mla_lf_pf(
+        src_layers_device,
+        dst,
+        src_indices,
+        dst_indices,
+        item_size=item_bytes,
+        dst_layout_dim=dst_layout_dim,
+        num_layers=num_layers,
+        **kwargs,
+    )
+    torch.cuda.synchronize()
+
+    expected = torch.cat([layer[src_indices] for layer in src_layers], dim=1).cpu()
+    torch.testing.assert_close(dst[dst_indices.cpu()], expected)
+    untouched = torch.ones(total_items, dtype=torch.bool)
+    untouched[dst_indices.cpu()] = False
+    assert not dst[untouched].any()
+
+
+@pytest.mark.parametrize("override", ["0", "-4", "abc"])
+def test_default_mla_block_quota_ignores_invalid_override(override, monkeypatch):
+    """A zero, negative or non-integer SGLANG_HICACHE_BLOCK_QUOTA must fall back to
+    the platform default; the launcher divides by the quota."""
+    from sgl_kernel.kvcacheio import _default_mla_block_quota
+
+    monkeypatch.delenv("SGLANG_HICACHE_BLOCK_QUOTA", raising=False)
+    default = _default_mla_block_quota()
+    monkeypatch.setenv("SGLANG_HICACHE_BLOCK_QUOTA", override)
+    assert _default_mla_block_quota() == default
+    monkeypatch.setenv("SGLANG_HICACHE_BLOCK_QUOTA", "8")
+    assert _default_mla_block_quota() == 8
 
 
 if __name__ == "__main__":

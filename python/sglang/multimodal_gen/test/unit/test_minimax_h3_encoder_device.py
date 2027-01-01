@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -12,12 +13,9 @@ from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
 class TestMiniMaxH3EncoderDevice(unittest.TestCase):
     """`device` must name the compute side, not the parameter storage side.
 
-    `--text-encoder-cpu-offload` loads this encoder under an FSDP CPU offload
-    policy: the sharded parameters sit on CPU and are all-gathered to the
-    accelerator for the forward. Reporting the parameter device there sent
-    `encode_ids` to build `input_ids`/`attention_mask`/`position_ids` on CPU
-    while the forward ran on the accelerator, and the rope matmul died with
-    "Expected all tensors to be on the same device ... mat2 is on cpu".
+    Component offload stores parameters on CPU between uses. Input construction
+    must still target the accelerator selected for the forward rather than infer
+    the compute device from an offloaded parameter.
     """
 
     def _encoder_with_param_on(self, device: torch.device) -> MiniMaxH3Qwen3VLEncoder:
@@ -48,6 +46,40 @@ class TestMiniMaxH3EncoderDevice(unittest.TestCase):
             minimax_h3_qwen3vl, "get_local_torch_device", return_value=cpu
         ):
             self.assertEqual(encoder.device, cpu)
+
+    def test_vision_attention_kernels_are_built_once_on_the_compute_device(self):
+        encoder = self._encoder_with_param_on(torch.device("cpu"))
+        visual = mock.Mock(dtype=torch.bfloat16, device=torch.device("cpu"))
+        visual.patch_embed = SimpleNamespace(
+            in_channels=3, temporal_patch_size=2, patch_size=16
+        )
+        encoder.model = SimpleNamespace(visual=visual)
+
+        # CPU-offloaded tower: nothing to build yet
+        with mock.patch.object(
+            minimax_h3_qwen3vl,
+            "get_local_torch_device",
+            return_value=torch.device("cuda", 0),
+        ):
+            encoder.build_vision_attention_kernels()
+        visual.assert_not_called()
+
+        with mock.patch.object(
+            minimax_h3_qwen3vl, "get_local_torch_device", return_value=visual.device
+        ):
+            encoder.build_vision_attention_kernels()
+            encoder.build_vision_attention_kernels()
+        shapes = [
+            (tuple(call.args[0].shape), call.kwargs["grid_thw"].tolist())
+            for call in visual.call_args_list
+        ]
+        self.assertEqual(
+            shapes,
+            [
+                ((t * h * w, 1536), [[t, h, w]])
+                for t, h, w in minimax_h3_qwen3vl._VISION_ATTENTION_KERNEL_GRIDS
+            ],
+        )
 
 
 if __name__ == "__main__":

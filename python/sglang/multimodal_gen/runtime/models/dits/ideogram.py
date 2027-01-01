@@ -7,31 +7,36 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.kernels.ops.diffusion.bitexact_gate import (
+from sglang.kernels.ops.diffusion import (
+    FUSED_GATE_RMSNORM,
     BitExactFusionGate,
-    tensors_equal,
-)
-from sglang.kernels.ops.diffusion.fused_gate_rmsnorm import (
-    fused_gate_rmsnorm_active,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
-    mark_fused_gate_rmsnorm_site,
-)
-from sglang.kernels.ops.diffusion.triton.rope_rotate_half_bitexact import (
     fused_rope_rotate_half_bitexact,
-)
-from sglang.kernels.ops.diffusion.triton.silu_mul_bitexact import (
-    can_use_fused_silu_mul,
     fused_silu_mul_bitexact,
+    modulate_scale_shift,
+    residual_gate_add,
+    tensors_equal,
 )
 from sglang.multimodal_gen.configs.models.dits.ideogram import Ideogram4DiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
+    get_sp_world_size,
     get_tp_world_size,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ring_parallel_world_size,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
+    SpShard,
+    build_shard_plan,
+    gather_seq,
+    tail_attn_meta,
+)
 from sglang.multimodal_gen.runtime.layers.attention import (
+    DynamicVarlenMaskMeta,
     USPAttention,
     build_varlen_mask_meta,
 )
@@ -54,49 +59,32 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     Qwen3VLTextRotaryEmbedding,
     qwen3_apply_rotary_pos_emb,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.utils import is_device_stream_capturing
+
+_is_cuda = current_platform.is_cuda()
 
 logger = init_logger(__name__)
 
 OUTPUT_IMAGE_INDICATOR = 2
 LLM_TOKEN_INDICATOR = 3
+INPUT_IMAGE_LATENT_INDICATOR = 5
 
 _IDEOGRAM_ROPE = BitExactFusionGate("Ideogram fused RoPE")
 _IDEOGRAM_SWIGLU = BitExactFusionGate("Ideogram fused SiLU-mul")
-
-
-def _can_use_fused_rope(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> bool:
-    # cos/sin are full-span (B, S, 1, D) rows broadcast over heads.
-    expected = (q.shape[0], q.shape[1], 1, q.shape[-1])
-    return (
-        q.dtype is torch.bfloat16
-        and k.dtype is torch.bfloat16
-        and q.is_cuda
-        and q.dim() == 4
-        and q.is_contiguous()
-        and k.shape == q.shape
-        and k.is_contiguous()
-        and k.device == q.device
-        and cos.dtype is torch.bfloat16
-        and sin.dtype is torch.bfloat16
-        and cos.device == q.device
-        and sin.device == q.device
-        and cos.shape == expected
-        and sin.shape == expected
-        and cos.is_contiguous()
-        and sin.is_contiguous()
-        and q.shape[-1] % 2 == 0
-    )
+_IDEOGRAM_ZERO_SHIFTS: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
 
 
 def _ideogram_rope(
@@ -113,59 +101,32 @@ def _ideogram_rope(
     equals the eager ``round(round(q1*cos1) - round(q2*sin1))`` exactly), so
     it mounts by default with first-call self-verification.
     """
-    verified = _IDEOGRAM_ROPE.verified
     if (
-        not _IDEOGRAM_ROPE.disabled
-        and _can_use_fused_rope(q, k, cos, sin)
-        and (verified or _IDEOGRAM_ROPE.can_attempt_once())
+        q.is_cuda
+        and q.dtype is torch.bfloat16
+        and q.is_contiguous()
+        and k.is_contiguous()
     ):
-        try:
-            cos_rows = cos.reshape(-1, cos.shape[-1])
-            sin_rows = sin.reshape(-1, sin.shape[-1])
-            q_fused = fused_rope_rotate_half_bitexact(q, cos_rows, sin_rows)
-            k_fused = fused_rope_rotate_half_bitexact(k, cos_rows, sin_rows)
-        except Exception as exc:
-            _IDEOGRAM_ROPE.on_exception(exc, logger=logger)
-        else:
-            if verified:
-                return q_fused, k_fused
-            return _IDEOGRAM_ROPE.accept_or_fallback(
-                (q_fused, k_fused),
-                qwen3_apply_rotary_pos_emb(q, k, cos, sin),
-                equal=tensors_equal,
-                logger=logger,
-                mismatch_msg=(
-                    "Ideogram fused RoPE fast path is not bit-exact on this "
-                    "platform; falling back to eager"
-                ),
-            )
+        return _IDEOGRAM_ROPE.run(
+            lambda: (
+                fused_rope_rotate_half_bitexact(q, cos, sin),
+                fused_rope_rotate_half_bitexact(k, cos, sin),
+            ),
+            lambda: qwen3_apply_rotary_pos_emb(q, k, cos, sin),
+            equal=tensors_equal,
+            logger=logger,
+        )
     return qwen3_apply_rotary_pos_emb(q, k, cos, sin)
 
 
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``silu(a) * b`` in one kernel, bit-exact vs the eager pair."""
-    verified = _IDEOGRAM_SWIGLU.verified
-    if (
-        not _IDEOGRAM_SWIGLU.disabled
-        and can_use_fused_silu_mul(a, b)
-        and (verified or _IDEOGRAM_SWIGLU.can_attempt_once())
-    ):
-        try:
-            out = fused_silu_mul_bitexact(a, b)
-        except Exception as exc:
-            _IDEOGRAM_SWIGLU.on_exception(exc, logger=logger)
-        else:
-            if verified:
-                return out
-            return _IDEOGRAM_SWIGLU.accept_or_fallback(
-                out,
-                F.silu(a) * b,
-                logger=logger,
-                mismatch_msg=(
-                    "Ideogram fused SiLU-mul fast path is not bit-exact on "
-                    "this platform; falling back to eager"
-                ),
-            )
+    if _is_cuda and a.is_cuda and a.dtype is torch.bfloat16:
+        return _IDEOGRAM_SWIGLU.run(
+            lambda: fused_silu_mul_bitexact(a, b),
+            lambda: F.silu(a) * b,
+            logger=logger,
+        )
     return F.silu(a) * b
 
 
@@ -201,6 +162,132 @@ class Ideogram4RowParallelLinear(RowParallelLinear):
 
 def _tp_size() -> int:
     return get_tp_world_size() if model_parallel_is_initialized() else 1
+
+
+def _sp_size() -> int:
+    return get_sp_world_size() if model_parallel_is_initialized() else 1
+
+
+def _slice_and_pad_sp_shard(
+    tensor: torch.Tensor,
+    shard: SpShard,
+    *,
+    pad_value: float | bool = 0,
+) -> torch.Tensor:
+    start = shard.sp_rank * shard.local_len
+    orig_len = tensor.shape[1]
+    if start >= orig_len:
+        shape = (tensor.shape[0], shard.local_len, *tensor.shape[2:])
+        return tensor.new_full(shape, pad_value)
+    end = min(start + shard.local_len, orig_len)
+    chunk = tensor.narrow(1, start, end - start)
+    pad_right = shard.local_len - (end - start)
+    if pad_right > 0:
+        pads = [0, 0] * (tensor.dim() - 2) + [0, pad_right]
+        chunk = F.pad(chunk, pads, value=pad_value)
+    return chunk.contiguous()
+
+
+def _is_all_valid_mask(
+    attn_mask: torch.Tensor,
+    attn_mask_meta: dict | DynamicVarlenMaskMeta | None,
+) -> bool:
+    if (
+        isinstance(attn_mask_meta, DynamicVarlenMaskMeta)
+        or is_in_breakable_cuda_graph()
+        or is_device_stream_capturing(attn_mask.device)
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        isinstance(attn_mask_meta, dict)
+        and "indices" in attn_mask_meta
+        and "inv_indices" in attn_mask_meta
+        and attn_mask_meta["inv_indices"].shape[0] == attn_mask.numel()
+    ):
+        return attn_mask_meta["indices"].shape[0] == attn_mask.numel()
+    return bool(attn_mask.all().item())
+
+
+def _shard_sp_inputs(
+    *,
+    x: torch.Tensor,
+    llm_cond: torch.Tensor,
+    indicator: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    attn_mask_meta: dict | DynamicVarlenMaskMeta | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    dict | DynamicVarlenMaskMeta | None,
+    SpShard,
+]:
+    if get_ring_parallel_world_size() > 1:
+        raise NotImplementedError(
+            "Ideogram 4/4.6 sequence parallelism does not support ring_degree > 1 "
+            "on its masked attention path; use --ulysses-degree and/or "
+            "--kv-gather-degree (or --sp-degree) instead."
+        )
+    shard = build_shard_plan(x.shape[1])
+    x_local = _slice_and_pad_sp_shard(x, shard)
+    llm_cond_local = _slice_and_pad_sp_shard(llm_cond, shard)
+    indicator_local = _slice_and_pad_sp_shard(indicator, shard)
+    position_ids_local = _slice_and_pad_sp_shard(position_ids, shard)
+
+    if _is_all_valid_mask(attn_mask, attn_mask_meta):
+        if shard.num_pad == 0:
+            return (
+                x_local,
+                llm_cond_local,
+                indicator_local,
+                position_ids_local,
+                None,
+                None,
+                shard,
+            )
+        if shard.num_pad <= shard.local_len:
+            return (
+                x_local,
+                llm_cond_local,
+                indicator_local,
+                position_ids_local,
+                None,
+                tail_attn_meta(shard, x.shape[0], x.device),
+                shard,
+            )
+
+    local_mask = _slice_and_pad_sp_shard(
+        attn_mask.to(dtype=torch.bool), shard, pad_value=False
+    )
+    if isinstance(attn_mask_meta, DynamicVarlenMaskMeta):
+        local_meta: dict | DynamicVarlenMaskMeta = attn_mask_meta
+    elif is_in_breakable_cuda_graph():
+        # Rebuild varlen and K/V-gather mask caches per BCG replay.
+        local_meta = DynamicVarlenMaskMeta()
+    else:
+        local_meta = {}
+    return (
+        x_local,
+        llm_cond_local,
+        indicator_local,
+        position_ids_local,
+        local_mask,
+        local_meta,
+        shard,
+    )
+
+
+@eager_on_graph(
+    output_factory=lambda local, orig_len: local.new_empty(
+        (local.shape[0], orig_len, *local.shape[2:])
+    )
+)
+def _gather_sp_sequence_bcg(local: torch.Tensor, orig_len: int) -> torch.Tensor:
+    return gather_seq(local, orig_len, dim=1)
 
 
 def _linear(
@@ -348,6 +435,7 @@ class Ideogram4Attention(nn.Module):
         self.norm_k = Ideogram4RMSNorm(self.head_dim, eps=eps)
         self.attn = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=num_heads,
             head_size=self.head_dim,
             dropout_rate=0,
             softmax_scale=None,
@@ -424,7 +512,7 @@ def _norm_scale(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``RMSNorm(x) * (1 + scale)``, fused for ``quality="high"`` batches."""
+    """``RMSNorm(x) * (1 + scale)``, fused at high quality."""
     if enable_fused:
         y = fused_rmsnorm_scale(
             x,
@@ -434,6 +522,20 @@ def _norm_scale(
         )
         if y is not None:
             return y
+    if (
+        not torch.compiler.is_compiling()
+        and x.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and x.dim() == 3
+        and scale.shape == (x.shape[0], 1, x.shape[-1])
+        and x.shape[0] == 1
+    ):
+        key = (x.device, x.dtype, x.shape[-1])
+        zero_shift = _IDEOGRAM_ZERO_SHIFTS.get(key)
+        if zero_shift is None:
+            zero_shift = torch.zeros(1, x.shape[-1], device=x.device, dtype=x.dtype)
+            _IDEOGRAM_ZERO_SHIFTS[key] = zero_shift
+        return modulate_scale_shift(norm(x), scale.squeeze(1), zero_shift)
     return norm(x) * (1.0 + scale)
 
 
@@ -444,7 +546,7 @@ def _gate_residual(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``residual + tanh(gate) * RMSNorm(x)``, fused for ``quality="high"``."""
+    """``residual + tanh(gate) * RMSNorm(x)``, fused at high quality."""
     if enable_fused:
         y = fused_rmsnorm_tanh_residual(
             x,
@@ -455,7 +557,15 @@ def _gate_residual(
         )
         if y is not None:
             return y
-    return residual + torch.tanh(gate) * norm(x)
+    normed = norm(x)
+    tanh_gate = torch.tanh(gate)
+    if (
+        not torch.compiler.is_compiling()
+        and x.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return residual_gate_add(residual, normed, tanh_gate)
+    return residual + tanh_gate * normed
 
 
 class Ideogram4TransformerBlock(nn.Module):
@@ -492,11 +602,11 @@ class Ideogram4TransformerBlock(nn.Module):
         self.ffn_norm1 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.attention_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.ffn_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
-        # quality="high" fusion sites: each RMSNorm modulate/gate chain
+        # high-tier fusion sites: each RMSNorm modulate/gate chain
         # collapses into one Triton kernel (Z-Image bf16-native suite). Off by
         # default (bit-exact reference path); mounted per batch by the
         # denoising stage.
-        mark_fused_gate_rmsnorm_site(
+        FUSED_GATE_RMSNORM.mark(
             self, ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
         )
         self.adaln_modulation = _linear(
@@ -513,7 +623,7 @@ class Ideogram4TransformerBlock(nn.Module):
             adaln_input
         ).chunk(4, dim=-1)
         enable_fused = (
-            fused_gate_rmsnorm_active(self) and not torch.compiler.is_compiling()
+            FUSED_GATE_RMSNORM.is_enabled(self) and not torch.compiler.is_compiling()
         )
         attn_out = self.attention(
             _norm_scale(x, scale_msa, self.attention_norm1, enable_fused),
@@ -620,6 +730,7 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
         AttentionBackendEnum.TORCH_SDPA,
+        AttentionBackendEnum.AMX_ATTN,
     }
     param_names_mapping = Ideogram4DiTConfig().arch_config.param_names_mapping
     reverse_param_names_mapping = {}
@@ -634,6 +745,9 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         super().__init__(config, hf_config, **kwargs)
         cfg = self.config
         use_weight_only_fp8_linears = config.use_weight_only_fp8_linears
+        self._use_model_dtype_for_rope = config.use_model_dtype_for_rope and (
+            quant_config is None or quant_config.get_name() == "bitsandbytes"
+        )
         hidden_size = cfg.num_attention_heads * cfg.attention_head_dim
         self.hidden_size = hidden_size
         self.num_attention_heads = cfg.num_attention_heads
@@ -702,66 +816,113 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         )
 
     def post_load_weights(self) -> None:
-        if not self.rotary_emb.inv_freq.is_meta:
-            return
-        cfg = self.config
-        inv_freq = 1.0 / (
-            cfg.rope_theta
-            ** (
-                torch.arange(
-                    0,
-                    cfg.attention_head_dim,
-                    2,
-                    dtype=torch.float32,
-                    device=self.input_proj.weight.device,
+        inv_freq = self.rotary_emb.inv_freq
+        if inv_freq.is_meta:
+            cfg = self.config
+            inv_freq = 1.0 / (
+                cfg.rope_theta
+                ** (
+                    torch.arange(
+                        0,
+                        cfg.attention_head_dim,
+                        2,
+                        dtype=torch.float32,
+                        device=self.embed_image_indicator.weight.device,
+                    )
+                    / cfg.attention_head_dim
                 )
-                / cfg.attention_head_dim
             )
-        )
+        if self._use_model_dtype_for_rope:
+            # At image positions starting at 65536, rounding before the
+            # position product changes the phase, even though RoPE runs in FP32.
+            inv_freq = inv_freq.to(self.embed_image_indicator.weight.dtype)
         self.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def project_llm_features(
+        self, llm_features: torch.Tensor, indicator: torch.Tensor
+    ) -> torch.Tensor:
+        """Masked LLM conditioning added to every token; constant within a request."""
+        param_dtype = self.embed_image_indicator.weight.dtype
+        llm_token_mask = (
+            (
+                indicator[:, : llm_features.shape[1]].to(torch.long)
+                == LLM_TOKEN_INDICATOR
+            )
+            .to(param_dtype)
+            .unsqueeze(-1)
+        )
+        llm_features = llm_features.to(param_dtype) * llm_token_mask
+        llm_features = self.llm_cond_proj(self.llm_cond_norm(llm_features))
+        projected = llm_features * llm_token_mask
+        if projected.shape[1] != indicator.shape[1]:
+            projected = F.pad(
+                projected, (0, 0, 0, indicator.shape[1] - projected.shape[1])
+            )
+        return projected
 
     def forward(
         self,
         *,
-        llm_features: torch.Tensor,
         x: torch.Tensor,
         t: torch.Tensor,
         position_ids: torch.Tensor,
         segment_ids: torch.Tensor,
         indicator: torch.Tensor,
+        llm_features: torch.Tensor | None = None,
+        llm_cond: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
         attn_mask_meta: dict | None = None,
         **kwargs,
     ) -> torch.Tensor:
+        # llm_cond: project_llm_features output, which callers may compute once
+        if llm_cond is None:
+            llm_cond = self.project_llm_features(llm_features, indicator)
+        if attn_mask is None:
+            attn_mask = segment_ids > 0
+        shard = None
+        if _sp_size() > 1:
+            (
+                x,
+                llm_cond,
+                indicator,
+                position_ids,
+                attn_mask,
+                attn_mask_meta,
+                shard,
+            ) = _shard_sp_inputs(
+                x=x,
+                llm_cond=llm_cond,
+                indicator=indicator,
+                position_ids=position_ids,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+            )
         param_dtype = self.embed_image_indicator.weight.dtype
         x = x.to(param_dtype)
         t = t.to(param_dtype)
-        llm_features = llm_features.to(param_dtype)
         indicator = indicator.to(torch.long)
-        llm_token_mask = (indicator == LLM_TOKEN_INDICATOR).to(x.dtype).unsqueeze(-1)
         output_image_mask = (
             (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
         )
-        llm_features = llm_features * llm_token_mask
         x = x * output_image_mask
         x = self.input_proj(x) * output_image_mask
         t_cond = self.t_embedding(t)
         if t.dim() == 1:
             t_cond = t_cond.unsqueeze(1)
         adaln_input = F.silu(self.adaln_proj(t_cond))
-        llm_features = self.llm_cond_proj(self.llm_cond_norm(llm_features))
-        llm_features = llm_features * llm_token_mask
-        h = x + llm_features
+        h = x + llm_cond
         h = h + self.embed_image_indicator(
             (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long)
         )
+        if hasattr(self, "reference_latent_indicator"):
+            h = h + self.reference_latent_indicator(
+                (indicator == INPUT_IMAGE_LATENT_INDICATOR).long()
+            )
         cos, sin = self.rotary_emb(h, position_ids)
         cos = cos.unsqueeze(2)
         sin = sin.unsqueeze(2)
         # ideogram uses -1 padding; varlen meta enables fa packed attention
-        if attn_mask is None:
-            attn_mask = segment_ids > 0
-        if attn_mask_meta is None:
+        if shard is None and attn_mask_meta is None:
             attn_mask_meta = build_varlen_mask_meta(attn_mask)
         for layer in self.layers:
             h = layer(
@@ -772,7 +933,66 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
             )
-        return self.final_layer(h, c=adaln_input).to(torch.float32)
+        out = self.final_layer(h, c=adaln_input)
+        if shard is not None:
+            out = (
+                _gather_sp_sequence_bcg(out, shard.orig_len)
+                if is_in_breakable_cuda_graph()
+                else gather_seq(out, shard.orig_len, dim=1)
+            )
+        return out.to(torch.float32)
 
 
-EntryClass = Ideogram4Transformer2DModel
+class Ideogram46Transformer2DModel(Ideogram4Transformer2DModel):
+    _fsdp_forward_methods = ("project_conditioning",)
+
+    def project_conditioning(self, llm_features, indicator, ref_latents=None):
+        conditioning = self.project_llm_features(llm_features, indicator)
+        if ref_latents is not None:
+            start = llm_features.shape[1]
+            conditioning[:, start : start + ref_latents.shape[1]] = (
+                self.ref_latent_proj(ref_latents.to(conditioning.dtype))
+            )
+        return conditioning
+
+    @staticmethod
+    def resolve_checkpoint_quantization(weight_files):
+        from safetensors import safe_open
+
+        from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
+            BitsAndBytesConfig,
+        )
+
+        keys = set()
+        for path in weight_files:
+            with safe_open(path, framework="pt", device="cpu") as shard:
+                keys.update(shard.keys())
+        suffix = ".weight.quant_state.bitsandbytes__nf4"
+        if not any(key.endswith(suffix) for key in keys):
+            return None
+        # The NF4 export retains each block's AdaLN projection in BF16.
+        skip = sorted(
+            key.removesuffix(".weight")
+            for key in keys
+            if key.endswith(".adaln_modulation.weight")
+            and key.removesuffix(".weight") + suffix not in keys
+        )
+        return BitsAndBytesConfig(
+            bnb_4bit_compute_dtype="bfloat16",
+            bnb_4bit_quant_type="nf4",
+            llm_int8_skip_modules=skip,
+        )
+
+    def __init__(self, config, hf_config, quant_config=None, **kwargs):
+        super().__init__(config, hf_config, quant_config=quant_config, **kwargs)
+        self.ref_latent_proj = _linear(
+            hf_config["ref_in_channels"],
+            self.hidden_size,
+            quant_config=quant_config,
+            prefix="ref_latent_proj",
+            use_weight_only_fp8_linears=config.use_weight_only_fp8_linears,
+        )
+        self.reference_latent_indicator = nn.Embedding(2, self.hidden_size)
+
+
+EntryClass = [Ideogram4Transformer2DModel, Ideogram46Transformer2DModel]

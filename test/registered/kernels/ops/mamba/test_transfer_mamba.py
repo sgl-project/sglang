@@ -12,11 +12,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.mem_cache.memory_pool_host import MambaPoolHost
+from sglang.kernels.ops.mamba.transfer_mamba import (
+    transfer_kv_mamba_lf_pf,
+    transfer_kv_mamba_pf_lf,
+)
+from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
+from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=10, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="Mamba transfer kernel tests require CUDA."
@@ -88,6 +94,10 @@ def make_host_pool(dtype, layout):
     # Device pointers (needed for backup kernel path)
     device_pool = make_device_pool(dtype)
     host.device_pool = device_pool
+    host.buffer_info = MambaStateBufferInfo(
+        temporal=device_pool.mamba_cache.temporal,
+        conv=tuple(device_pool.mamba_cache.conv),
+    )
     host.temporal_device_ptrs = torch.tensor(
         [device_pool.mamba_cache.temporal[i].data_ptr() for i in range(NUM_LAYERS)],
         dtype=torch.uint64,
@@ -343,6 +353,176 @@ def test_mamba_kernel_full_indices(dtype, layout):
         )
     torch.cuda.synchronize()
     assert_device_matches_host(host, device_pool, host_indices, load_indices)
+
+
+@pytest.mark.parametrize(
+    "layout,io_backend",
+    [
+        ("page_first", "kernel"),
+        ("page_first_direct", "kernel"),
+        ("page_first_direct", "direct"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["dense", "strided", "conv_only"])
+def test_captured_mamba_state_round_trip(layout, io_backend, kind):
+    """Transfer must preserve checkpoint bytes without reading the device pool.
+
+    Unified state is strided and short-conv-only models have no temporal payload.
+    Both still carry registered extra checkpoint rows through the same restore.
+    """
+    pool = object.__new__(MambaPool)
+    pool.mamba_layer_ids = [7, 11]
+    if kind == "strided":
+        temporal = torch.empty(6, 2, 64, device=DEVICE).transpose(0, 1)
+        conv = torch.empty(6, 2, 64, 4, device=DEVICE).transpose(0, 1)
+    else:
+        width = 0 if kind == "conv_only" else 64
+        temporal = torch.empty(2, 6, width, device=DEVICE)
+        conv = torch.empty(2, 6, 64, 4, device=DEVICE)
+    extra = torch.arange(6 * 8, device=DEVICE).reshape(6, 8)
+    sibling = SimpleNamespace(
+        iter_transfer_state_entries=lambda: iter((("extra", extra, None, None),))
+    )
+    pool._slot_siblings = (sibling,)
+    pool.mamba_cache = MambaPool.State(conv=[conv], temporal=temporal)
+    (info,) = pool.get_device_pool_infos()
+    info.buffer_info.validate(layer_ids=info.layer_ids)
+    host = MambaPoolHost(
+        info.buffer_info,
+        host_to_device_ratio=2,
+        host_size=0,
+        device_capacity=6,
+        layout=layout,
+    )
+    try:
+        assert host.size == 13
+        del pool.mamba_cache
+        del pool._slot_siblings
+        assert host.device_pool is None
+
+        index_device = "cpu" if io_backend == "direct" else DEVICE
+        device_indices = torch.tensor([1, 4], device=index_device)
+        host_indices = torch.tensor(
+            [0, 2], device="cpu" if io_backend == "direct" else DEVICE
+        )
+        buffers = (temporal, conv)
+        for buffer in buffers:
+            buffer.copy_(
+                torch.arange(buffer.numel(), device=DEVICE).reshape(buffer.shape)
+            )
+        expected = [buffer[:, device_indices].clone() for buffer in buffers]
+        extra_expected = extra[device_indices].clone()
+        # Controllers run transfers on a dedicated stream. CUDA batch copies
+        # reject the legacy default stream used by ordinary tensor operations.
+        transfer_stream = torch.cuda.Stream()
+        transfer_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(transfer_stream):
+            host.backup_from_device_all_layer(
+                pool, host_indices, device_indices, io_backend
+            )
+        transfer_stream.synchronize()
+        for buffer in buffers:
+            buffer.zero_()
+        extra.zero_()
+        transfer_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(transfer_stream):
+            for layer in range(2):
+                host.load_to_device_per_layer(
+                    pool, host_indices, device_indices, layer, io_backend
+                )
+        transfer_stream.synchronize()
+        for buffer, original in zip(buffers, expected):
+            assert torch.equal(buffer[:, device_indices], original)
+            assert not torch.count_nonzero(buffer[:, [0, 2, 3, 5]])
+        assert torch.equal(extra[device_indices], extra_expected)
+        assert not torch.count_nonzero(extra[[0, 2, 3, 5]])
+    finally:
+        host.destroy()
+
+
+@pytest.mark.parametrize("num_items", [1, 9])
+@pytest.mark.parametrize("item_size", [1024, 40000, 98304, 3 << 19])
+def test_mamba_kernel_moves_whole_items(item_size, num_items):
+    """Both legs copy every byte of items smaller than, unaligned to and larger
+    than the load's 64 KiB work unit, for slot counts that do not divide the
+    CTA quota, and leave the other slots untouched."""
+    num_slots, num_layers = 12, 2
+    layers = torch.randint(
+        0, 256, (num_layers, num_slots, item_size), dtype=torch.uint8, device=DEVICE
+    )
+    host = torch.zeros(num_slots, num_layers * item_size, dtype=torch.uint8)
+    host = host.pin_memory()
+    dev_idx = torch.randperm(num_slots, device=DEVICE)[:num_items]
+    host_idx = torch.randperm(num_slots, device=DEVICE)[:num_items]
+    transfer_kv_mamba_lf_pf(
+        src_ptrs=torch.tensor(
+            [layer.data_ptr() for layer in layers], dtype=torch.uint64, device=DEVICE
+        ),
+        dst=host,
+        src_indices=dev_idx,
+        dst_indices=host_idx,
+        item_size=item_size,
+        dst_layout_dim=num_layers * item_size,
+        num_layers=num_layers,
+    )
+    torch.cuda.synchronize()
+    rows = host.view(num_slots, num_layers, item_size)
+    host_kept = torch.ones(num_slots, dtype=torch.bool)
+    host_kept[host_idx.cpu()] = False
+    assert torch.equal(
+        rows[host_idx.cpu()].transpose(0, 1).to(DEVICE), layers[:, dev_idx]
+    )
+    assert not torch.count_nonzero(rows[host_kept])
+
+    loaded = torch.zeros_like(layers)
+    for layer_id in range(num_layers):
+        transfer_kv_mamba_pf_lf(
+            src=host,
+            dst=loaded[layer_id],
+            src_indices=host_idx,
+            dst_indices=dev_idx,
+            layer_id=layer_id,
+            item_size=item_size,
+            src_layout_dim=num_layers * item_size,
+        )
+    torch.cuda.synchronize()
+    dev_kept = torch.ones(num_slots, dtype=torch.bool, device=DEVICE)
+    dev_kept[dev_idx] = False
+    assert torch.equal(loaded[:, dev_idx], layers[:, dev_idx])
+    assert not torch.count_nonzero(loaded[:, dev_kept])
+
+
+def test_slot_side_states_take_the_transfer_kernel():
+    """Side-state rows (a slot axis, no layer axis) move through the transfer kernel
+    on both legs and match a gather; 7-byte rows keep the blocking copy."""
+    states = [
+        torch.randn(6, 5, 8, device=DEVICE).bfloat16(),
+        torch.randint(0, 1 << 20, (6, 2), device=DEVICE),
+        torch.randint(0, 255, (6, 7), device=DEVICE, dtype=torch.uint8),
+    ]
+    host = MambaPoolHost.__new__(MambaPoolHost)
+    host.slot_state_device_tensors = states
+    host.slot_state_buffers = [
+        torch.zeros((8,) + tuple(s.shape[1:]), dtype=s.dtype).pin_memory()
+        for s in states
+    ]
+    host._init_slot_state_device_ptrs()
+    dev_idx, host_idx = torch.tensor([4, 1], device=DEVICE), torch.tensor([7, 0])
+    host._transfer_slot_states(host_idx, dev_idx, to_device=False)
+    torch.cuda.synchronize()
+    on_cuda = torch.version.hip is None
+    fits = [p is not None for p in host.slot_state_device_ptrs]
+    assert fits == [on_cuda, on_cuda, False]
+    for state, buf in zip(states, host.slot_state_buffers):
+        assert torch.equal(buf[[7, 0]], state[[4, 1]].cpu())
+    host.slot_state_device_tensors = [torch.zeros_like(s) for s in states]
+    host._init_slot_state_device_ptrs()
+    host._transfer_slot_states(
+        host_idx, torch.tensor([2, 5], device=DEVICE), to_device=True
+    )
+    torch.cuda.synchronize()
+    for target, state in zip(host.slot_state_device_tensors, states):
+        assert torch.equal(target[[2, 5]], state[[4, 1]])
 
 
 if __name__ == "__main__":

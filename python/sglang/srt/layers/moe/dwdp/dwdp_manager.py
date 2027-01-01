@@ -12,6 +12,7 @@ from torch import nn
 from sglang.srt.layers.moe.dwdp.layout import (
     DwdpExpertLayout,
     build_layer_weight_specs,
+    collect_moe_layers,
     lookup_owner,
 )
 from sglang.srt.layers.moe.dwdp.transport import DWDPTransport
@@ -33,7 +34,7 @@ _EXPERT_WEIGHT_NAMES = (
 
 class DwdpManager:
     def __init__(self, server_args: ServerArgs):
-        self.dwdp_size = server_args.dwdp_size
+        self.dwdp_size = get_parallel().dwdp_size
         self.dwdp_rank = get_parallel().tp_rank
         self.device_id = torch.cuda.current_device()
         self.layout: Optional[DwdpExpertLayout] = None
@@ -45,7 +46,7 @@ class DwdpManager:
         if self._weight_manager is not None:
             return
 
-        moe_layers = self._collect_moe_layers(model)
+        moe_layers = collect_moe_layers(model)
         if not moe_layers:
             raise RuntimeError(
                 f"DWDP is enabled but no FusedMoE layers were found in "
@@ -142,18 +143,6 @@ class DwdpManager:
         if self._weight_manager is not None:
             self._weight_manager.release()
             self._weight_manager = None
-
-    @staticmethod
-    def _collect_moe_layers(model: nn.Module) -> List[Tuple[int, FusedMoE]]:
-        decoder = model.model if hasattr(model, "model") else model
-        moe_layers = []
-        for layer_idx, layer in enumerate(decoder.layers):
-            experts = next(
-                (m for m in layer.modules() if isinstance(m, FusedMoE)), None
-            )
-            if experts is not None:
-                moe_layers.append((layer_idx, experts))
-        return moe_layers
 
     def _fill_edge_bytes(
         self,
