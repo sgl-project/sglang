@@ -13,6 +13,7 @@ from sglang.srt.managers.overlap_utils import (
     CONFIDENCE_RELAY_RING_LAG,
     ConfidenceRelay,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -45,6 +46,7 @@ def test_npu_compact_verify_leaves_replay_metadata_to_graph_loader():
     executor.target_worker = target
     executor.verify_epilogue = None
     executor.verify_num_draft_tokens = 9
+    executor._verify_backend_self_adds_seq_lens_cache = False
     executor._target_is_dsv41 = False
     layout = RaggedVerifyLayout.from_verify_lens_device(
         verify_lens=torch.tensor([3]), graph_num_tokens=8
@@ -99,7 +101,8 @@ def test_confidence_relay_lag_generation_and_source_fence():
         stream=lambda s: nullcontext(), current_stream=Mock(return_value=stream)
     )
     batch = SimpleNamespace(
-        spec_info=SimpleNamespace(future_indices=torch.tensor([1])),
+        forward_mode=ForwardMode.DECODE,
+        req_pool_indices=torch.tensor([1]),
         req_pool_indices_cpu=torch.tensor([1]),
     )
     with patch("torch.get_device_module", return_value=module):
@@ -126,6 +129,7 @@ def test_ragged_verify_keeps_existing_cpu_length_contract():
         dspark_verify.TargetVerifyExecutor
     )
     executor.verify_num_draft_tokens = 8
+    executor._verify_backend_self_adds_seq_lens_cache = False
     executor._forward_prepared_verify = Mock(return_value="launched")
     prefix = torch.tensor([7, 15])
     batch = SimpleNamespace(seq_lens_cpu=prefix, seq_lens_sum=22)
@@ -169,7 +173,8 @@ def test_future_map_resolves_cpu_seq_lens(
     indices = torch.tensor([1])
     mixed_indices = torch.tensor([3])
     batch = SimpleNamespace(
-        spec_info=SimpleNamespace(future_indices=indices),
+        forward_mode=ForwardMode.DECODE,
+        req_pool_indices=indices,
         req_pool_indices_cpu=indices,
         mix_running_indices=mixed_indices,
         mix_running_indices_cpu=mixed_indices,

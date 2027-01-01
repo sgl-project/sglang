@@ -157,7 +157,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                             tree_cache=cache,
                             token_to_kv_pool_allocator=allocator,
                             running_batch=None,
-                            new_token_ratio=1.0,
+                            estimator=DecodeTokenEstimator.fixed(1.0),
                             rem_input_tokens=64,
                             rem_chunk_tokens=chunk_limit,
                         )
@@ -250,7 +250,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 running_batch=None,
-                new_token_ratio=1.0,
+                estimator=DecodeTokenEstimator.fixed(1.0),
                 rem_input_tokens=64,
                 rem_chunk_tokens=None,
             )
@@ -288,7 +288,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 running_batch=None,
-                new_token_ratio=1.0,
+                estimator=DecodeTokenEstimator.fixed(1.0),
                 rem_input_tokens=64,
                 rem_chunk_tokens=None,
             )
@@ -705,8 +705,11 @@ class _SpecRequest:
         batch.req_pool_indices = torch.tensor([self.req.kv.req_pool_idx])
         batch.seq_lens = torch.tensor([device_seq_len])
         batch.spec_algorithm = SpeculativeAlgorithm.DFLASH
-        batch.spec_info = SimpleNamespace(prepare_for_decode=lambda batch: None)
-        batch.prepare_for_decode()
+        with patch(
+            "sglang.srt.speculative.spec_utils.spec_prepare_for_decode",
+            lambda batch: None,
+        ):
+            batch.prepare_for_decode()
         with Scheduler._forward_isolation(self.scheduler, batch, overlap=self.overlap):
             prepare_mamba_track_for_verify(batch)
             self.commit(batch, accept_len)
