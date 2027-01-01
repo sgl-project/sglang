@@ -160,7 +160,19 @@ class DecodeKVCacheOffloadManager:
         return {ListKind.PD_OFFLOADING: self.offloading_reqs}
 
     def release_host_resources(self) -> None:
-        self.decode_host_mem_pool.destroy()
+        # Stop storage backup workers and drain in-flight D2H offload copies
+        # before releasing host buffers. If a storage worker fails to stop,
+        # let the error propagate so the buffers stay alive.
+        if self.cache_controller is not None:
+            self.cache_controller._stop_storage_threads()
+            while self.cache_controller.ack_write_queue:
+                ack = self.cache_controller.ack_write_queue.pop(0)
+                ack.finish_event.synchronize()
+        self.ongoing_offload.clear()
+        self.ongoing_backup.clear()
+        self.offload_inflight.clear()
+        if self.decode_host_mem_pool is not None:
+            self.decode_host_mem_pool.destroy()
 
     def _mark_offload_started(self, req: Req):
         self.offload_inflight[req] = self.offload_inflight.get(req, 0) + 1

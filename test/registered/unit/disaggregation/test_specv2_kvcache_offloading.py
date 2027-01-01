@@ -322,6 +322,64 @@ class TestUncommittedAbortOffload(CustomTestCase):
                 self.assertTrue(torch.equal(freed[0], torch.arange(20)))
                 self.assertIsNone(req.kv.req_pool_idx)
 
+    def test_release_host_resources_stops_storage_and_drains_d2h_before_destroy(self):
+        """Shutdown must stop storage workers and synchronize pending D2H copies
+        before destroying the decode host pool."""
+        manager, _ = _make_manager(pool_size=8, page_size=2)
+        events = []
+
+        class _RecordingEvent:
+            def __init__(self, label: str):
+                self._label = label
+
+            def synchronize(self):
+                events.append(self._label)
+
+        req = _make_mock_req(0, 4, 4)
+        manager.ongoing_offload[1] = (req, [], [], 0.0, ())
+        manager.ongoing_backup[1] = (req.rid, [], 0.0, ())
+        manager.offload_inflight[req] = 1
+        manager.cache_controller = SimpleNamespace(
+            _stop_storage_threads=lambda: events.append("stop_storage"),
+            ack_write_queue=[
+                HiCacheAck(None, _RecordingEvent("sync_1"), [1]),
+                HiCacheAck(None, _RecordingEvent("sync_2"), [2]),
+            ],
+        )
+        manager.decode_host_mem_pool = SimpleNamespace(
+            destroy=lambda: events.append("destroy")
+        )
+
+        manager.release_host_resources()
+
+        self.assertEqual(events, ["stop_storage", "sync_1", "sync_2", "destroy"])
+        self.assertEqual(manager.cache_controller.ack_write_queue, [])
+        self.assertEqual(manager.ongoing_offload, {})
+        self.assertEqual(manager.ongoing_backup, {})
+        self.assertEqual(len(manager.offload_inflight), 0)
+
+    def test_release_host_resources_retains_pool_when_storage_threads_fail_to_stop(
+        self,
+    ):
+        """Host pool must not be destroyed if storage workers remain alive."""
+        manager, _ = _make_manager(pool_size=8, page_size=2)
+        destroyed = []
+
+        def _fail_stop():
+            raise RuntimeError("storage worker did not exit")
+
+        manager.cache_controller = SimpleNamespace(
+            _stop_storage_threads=_fail_stop,
+            ack_write_queue=[HiCacheAck(None, _FinishedEvent(), [1])],
+        )
+        manager.decode_host_mem_pool = SimpleNamespace(
+            destroy=lambda: destroyed.append(True)
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "storage worker did not exit"):
+            manager.release_host_resources()
+        self.assertEqual(destroyed, [])
+
 
 if __name__ == "__main__":
     unittest.main()
