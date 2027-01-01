@@ -9,6 +9,8 @@ precedence, and on gfx942 compare tuned and default outputs across MiniMax's
 prefills for GLM-5.4.
 """
 
+from __future__ import annotations
+
 import sys
 import unittest
 from contextlib import contextmanager
