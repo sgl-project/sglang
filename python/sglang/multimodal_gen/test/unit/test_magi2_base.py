@@ -4553,3 +4553,28 @@ def test_direct_ep_pinned_graph_allocations_released_on_eviction():
         gc.collect()
         assert len(exch._pinned_graph_allocations) == 0
         assert ref_r32() is None
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+def test_cuda_moe_workspace_reuse_and_clear():
+    """Verify per-(device, stream) CUDA MoE workspace reuse and release."""
+    from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+        _MOE_WORKSPACES,
+        _get_moe_workspace,
+        clear_moe_workspace,
+    )
+
+    dev = torch.device("cuda")
+    clear_moe_workspace()
+    try:
+        ws1 = _get_moe_workspace(dev)
+        ws1["probe"] = torch.empty((16,), dtype=torch.int32, device=dev)
+        ws2 = _get_moe_workspace(dev)
+        assert ws1 is ws2 and "probe" in ws2
+        clear_moe_workspace()
+        assert len(_MOE_WORKSPACES) == 0
+    finally:
+        clear_moe_workspace()

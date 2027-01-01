@@ -64,17 +64,17 @@ _HOST_TAG = int.from_bytes(
     signed=True,
 )
 
-# Per-(device, stream) reusable scratch dicts for ROCm/HIP MoE grouped GEMMs and
-# SDMA send staging. Strictly bounded to 1 live copy per stream (single-head
+# Per-(device, stream) reusable scratch dicts for CUDA/HIP MoE grouped GEMMs and
+# ROCm SDMA send staging. Strictly bounded to 1 live copy per stream (single-head
 # intermediate + single x-sized staging buffer), never shared across streams or
-# during stream capture, eliminating 54-260 GB/step of HIP allocator churn.
-_HIP_MOE_WORKSPACES: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+# during stream capture / BCG, eliminating tens of GB/step of allocator churn.
+_MOE_WORKSPACES: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
 _HIP_SDMA_SEND_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
 _HIP_SDMA_SEND_IN_USE: set[tuple[int, int]] = set()
 _HIP_SDMA_MOE_ACTIVE: set[tuple[int, int]] = set()
 
 
-def _hip_stream_key(device: torch.device) -> tuple[int, int]:
+def _stream_key(device: torch.device) -> tuple[int, int]:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     return idx, int(torch.cuda.current_stream(idx).cuda_stream)
 
@@ -96,10 +96,10 @@ def _active_graph_owner() -> object | None:
     return recorder.cuda_graph if recorder is not None else None
 
 
-def _get_hip_moe_workspace(device: torch.device) -> dict[str, torch.Tensor]:
+def _get_moe_workspace(device: torch.device) -> dict[str, torch.Tensor]:
     if _is_graph_mode():
         return {}
-    return _HIP_MOE_WORKSPACES.setdefault(_hip_stream_key(device), {})
+    return _MOE_WORKSPACES.setdefault(_stream_key(device), {})
 
 
 @contextmanager
@@ -114,7 +114,7 @@ def _lease_hip_sdma_send_scratch(device: torch.device, numel: int, dtype: torch.
     if _is_graph_mode():
         yield torch.empty((numel,), dtype=dtype, device=device)
         return
-    key = _hip_stream_key(device)
+    key = _stream_key(device)
     if key in _HIP_SDMA_SEND_IN_USE:
         yield torch.empty((numel,), dtype=dtype, device=device)
         return
@@ -131,12 +131,12 @@ def _lease_hip_sdma_send_scratch(device: torch.device, numel: int, dtype: torch.
 
 def _retire_hip_sdma_send_scratch(device: torch.device) -> None:
     """Drop the cached send-scratch entry so an unconfirmed SDMA buffer is never reused."""
-    _HIP_SDMA_SEND_SCRATCH.pop(_hip_stream_key(device), None)
+    _HIP_SDMA_SEND_SCRATCH.pop(_stream_key(device), None)
 
 
-def clear_hip_moe_workspace() -> None:
-    """Release reusable ROCm/HIP MoE workspaces and SDMA send staging buffers."""
-    _HIP_MOE_WORKSPACES.clear()
+def clear_moe_workspace() -> None:
+    """Release reusable CUDA/HIP MoE workspaces and SDMA send staging buffers."""
+    _MOE_WORKSPACES.clear()
     _HIP_SDMA_SEND_SCRATCH.clear()
     _HIP_SDMA_SEND_IN_USE.clear()
     _HIP_SDMA_MOE_ACTIVE.clear()
@@ -1255,6 +1255,7 @@ class Magi2MultiHeadExperts(nn.Module):
                 kernel_args = dict(
                     sm90=True, tanh=get_forward_context().current_timestep >= 3
                 )
+            workspace = _get_moe_workspace(tokens.device)
             for head in range(heads):
                 rows = slice(head * experts, (head + 1) * experts)
                 magi2_moe_sm103_fp8_ranked(
@@ -1265,6 +1266,7 @@ class Magi2MultiHeadExperts(nn.Module):
                     topk_weights[head],
                     *(t[rows] for t in fp8),
                     out=out[head::heads],
+                    workspace=workspace,
                     **kernel_args,
                 )
             return out
@@ -1272,12 +1274,12 @@ class Magi2MultiHeadExperts(nn.Module):
         is_sm10 = is_cuda_sm(10, tokens.device)
         is_rocm = is_hip()
         # Each local head finishes its combine on this stream before the next
-        # head scatters. On ROCm/HIP, reuse a per-stream workspace across layers
-        # (halving peak intermediate HBM vs combined-head launch, zero CPU sync).
+        # head scatters. Reuse a per-(device, stream) workspace across layers
+        # in eager/Cache-DiT modes (returns {} inside CUDA/HIP graph capture).
         workspace = (
-            _get_hip_moe_workspace(tokens.device)
-            if is_rocm
-            else ({} if (is_cuda_sm(9, tokens.device) or is_sm10) else None)
+            _get_moe_workspace(tokens.device)
+            if (is_rocm or is_cuda_sm(9, tokens.device) or is_sm10)
+            else None
         )
         # Blackwell needs counts for the small-expert cuBLAS fallback only in
         # strict lossless mode; quality="high" and CUDA graph capture stay
@@ -1435,10 +1437,8 @@ class Magi2MultiHeadExperts(nn.Module):
         use_w4a16_tail: bool = False,
     ):
         """Run all heads on flattened token-major rows."""
-        from sglang.kernels.ops.diffusion.common.platform import is_hip
-
         backend = self._ranked_backend()
-        workspace = _get_hip_moe_workspace(tokens.device) if is_hip() else None
+        workspace = _get_moe_workspace(tokens.device) if tokens.is_cuda else None
         if tail_ranges is not None:
             tail_ranges = tuple(
                 (lo * self.num_heads, hi * self.num_heads) for lo, hi in tail_ranges
@@ -1754,7 +1754,7 @@ class Magi2MultiHeadMoE(nn.Module):
             self.experts._fp8_cache.clear()
         if self.direct_ep is not None:
             self.direct_ep.release_graph_allocations()
-        clear_hip_moe_workspace()
+        clear_moe_workspace()
 
     def use_grouped_base(self, x: torch.Tensor) -> bool:
         """Keep exact requests on the reference per-expert path."""
@@ -2198,7 +2198,7 @@ class Magi2MultiHeadMoE(nn.Module):
 
         if len(x) == 0 or not sdma_a2a_ready(self.ep_group, opt_in=True):
             return None
-        stream_key = _hip_stream_key(x.device)
+        stream_key = _stream_key(x.device)
         if stream_key in _HIP_SDMA_MOE_ACTIVE:
             return None
 
@@ -2309,7 +2309,7 @@ class Magi2MultiHeadMoE(nn.Module):
             if slot_c is None:
                 return None
             kernel = _ranked_kernel(backend)
-            ws = _get_hip_moe_workspace(x.device)
+            ws = _get_moe_workspace(x.device)
             experts = self.experts.num_experts_per_head
             bypass_mode = self._nonvideo_bypass_mode()
             eff_tail = (
@@ -2693,7 +2693,7 @@ class Magi2MultiHeadMoE(nn.Module):
             )
             and self.experts.fp32_combine
         ):
-            ws = _get_hip_moe_workspace(owned.device)
+            ws = _get_moe_workspace(owned.device)
             routed_base = self.router.route_base_ranked(
                 owned, fast_fp8_tier=True, workspace=ws
             )
