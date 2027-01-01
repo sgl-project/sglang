@@ -18,6 +18,7 @@ from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -37,6 +38,7 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     backend = SimpleNamespace(
         forward_metadata=metadata,
         _trtllm_fused_q=False,
+        _trtllm_prefill_shard_q=False,
         kv_cache_dtype=torch.bfloat16,
         kv_layers=_routed(
             SimpleNamespace(get_key_buffer=lambda _layer_id: torch.zeros((24, 3)))
@@ -69,7 +71,53 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     return backend
 
 
+def _shard_q_backend(metadata=None, *, dsa_index_topk=2048):
+    return _trtllm_backend(
+        metadata,
+        dsa_index_topk=dsa_index_topk,
+        _trtllm_prefill_shard_q=True,
+        _prims_ts_prefill_shard_q=False,
+        use_mha=False,
+    )
+
+
 class TestDSABackendDPPadding(CustomTestCase):
+    @patch("torch.cuda.is_current_stream_capturing", return_value=False)
+    @patch("sglang.srt.layers.attention.dsa_backend.is_cp_active", return_value=False)
+    def test_small_prefill_skips_shard_q_checks(self, cp_active, capturing):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=511,
+            seq_lens_cpu=torch.tensor([32768]),
+            mm_input_embeds=None,
+            contains_image_inputs=lambda: self.fail("unexpected image scan"),
+        )
+        buf = torch.zeros((511, 4), dtype=torch.bfloat16)
+        self._trtllm_attn_out(buf, extend_len=511, prefill_batch=batch)
+        cp_active.assert_not_called()
+        capturing.assert_not_called()
+
+    def test_idle_graph_skips_shard_q_planning(self):
+        """Graph padding can give an idle attention group a full extend batch."""
+        backend = _shard_q_backend()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=0,
+            seq_lens_cpu=torch.tensor([1024]),
+            spec_info=None,
+        )
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.is_cp_active",
+                return_value=False,
+            ),
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        ):
+            bounds = DeepseekSparseAttnBackend._prefill_shard_q_bounds(
+                backend, batch, [1024]
+            )
+        self.assertEqual(bounds, {})
+
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
             patch(
@@ -181,7 +229,7 @@ class TestDSABackendDPPadding(CustomTestCase):
             hisparse_coordinator=None,
             dsa_index_kpool=1,
             forward_metadata=SimpleNamespace(
-                max_seq_len_k=64, dcp_gathered_prefill=False
+                max_seq_len_k=64, dcp_gathered_prefill=False, kv_page_bounds=None
             ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
@@ -245,6 +293,7 @@ class TestDSABackendDPPadding(CustomTestCase):
         bs=1,
         extend_len=4,
         kernel_heads=None,
+        prefill_batch=None,
     ):
         """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
         writes into out= when given, as the kernel does. Returns the result and the out= it
@@ -257,7 +306,19 @@ class TestDSABackendDPPadding(CustomTestCase):
             cu_seqlens_q=torch.arange(0, real_rows + 1, extend_len, dtype=torch.int32),
             max_seq_len_k=12,
         )
-        backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        if prefill_batch is None:
+            backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        else:
+            backend = _shard_q_backend(metadata, dsa_index_topk=2)
+            backend._shard_q_group = lambda: self.fail("unexpected ShardQ group lookup")
+            plan = DeepseekSparseAttnBackend._prefill_shard_q_bounds(
+                backend, prefill_batch, [extend_len] * bs
+            )
+            self.assertNotIn("shard_q_bounds", plan)
+            self.assertTrue(plan["skip_trtllm_shard_q"])
+            metadata.__dict__.update(plan)
+            prefill_batch.mm_inputs = None
+            prefill_batch._attn_output = attn_output
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
         )
@@ -315,15 +376,43 @@ class TestDSABackendDPPadding(CustomTestCase):
                 k=torch.empty((real_rows, 1, 2)),
                 v=torch.empty((real_rows, 1, 2)),
                 layer=layer,
-                forward_batch=SimpleNamespace(
-                    forward_mode=mode, _attn_output=attn_output
-                ),
+                forward_batch=prefill_batch
+                or SimpleNamespace(forward_mode=mode, _attn_output=attn_output),
                 seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
                 save_kv_cache=False,
                 topk_indices=torch.zeros((real_rows, 2), dtype=torch.int32),
                 is_prefill=is_prefill,
             )
         return SimpleNamespace(output=output, out=captured["out"])
+
+    @patch("torch.cuda.is_current_stream_capturing", return_value=False)
+    @patch("sglang.srt.layers.attention.dsa_backend.is_cp_active", return_value=False)
+    def test_image_prefill_stays_replicated_after_embedding(self, *_):
+        """Image inputs are consumed before attention can decide to exchange rows."""
+        image = SimpleNamespace(contains_image_inputs=lambda: True)
+        for inputs in ([image], [None, image], [None]):
+            with self.subTest(inputs=inputs):
+                rows = len(inputs) * 1024
+                lens = torch.full((len(inputs),), 1024)
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=len(inputs),
+                    input_ids=torch.zeros(rows, dtype=torch.long),
+                    req_pool_indices=torch.arange(len(inputs)),
+                    seq_lens=lens,
+                    seq_lens_cpu=lens,
+                    out_cache_loc=torch.arange(rows),
+                    seq_lens_sum=rows,
+                    global_num_token_non_padded_cpu=rows,
+                    mm_inputs=inputs if any(inputs) else None,
+                    mm_input_embeds=None if any(inputs) else torch.zeros(rows, 4),
+                )
+                buf = torch.zeros((rows, 4), dtype=torch.bfloat16)
+                run = self._trtllm_attn_out(
+                    buf, bs=len(inputs), extend_len=1024, prefill_batch=batch
+                )
+                self.assertEqual(run.output.data_ptr(), buf.data_ptr())
+                self.assertTrue(torch.all(buf == 1))
 
     def test_trtllm_prefill_writes_into_the_attention_output(self):
         """An exactly matching bf16 output buffer is trtllm-gen's out=, so the eager
@@ -360,112 +449,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 self.assertIsNone(run.out)
                 if buf is not None:
                     self.assertTrue(torch.all(buf == 0))
-
-    def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
-        metadata = SimpleNamespace(
-            cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
-            page_table_1=torch.zeros((2, 12), dtype=torch.int32),
-            max_seq_len_k=12,
-        )
-        backend = _trtllm_backend(metadata, dsa_index_topk=2)
-
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=2,
-            head_dim=3,
-            k_scale_float=None,
-            scaling=1.0,
-        )
-        forward_batch = SimpleNamespace()
-        q = torch.arange(4 * 2 * 3, dtype=torch.float32).view(4, 2, 3)
-        topk_indices = torch.arange(4 * 2, dtype=torch.int32).view(4, 2)
-        seq_lens = None
-        if per_token_seq_lens:
-            metadata.cache_seqlens_int32 = torch.tensor([12], dtype=torch.int32)
-            seq_lens = torch.tensor([9, 10, 11, 12], dtype=torch.int32)
-            backend.use_fused_topk = True
-            backend._get_fused_topk_page_table = lambda indices: indices
-        elif is_prefill:
-            # The CP graph bridge has removed padded Q rows; metadata was
-            # planned for the physical shard before entering the eager break.
-            q = q[:2]
-            topk_indices = topk_indices[:2]
-            metadata.cache_seqlens_int32 = torch.tensor(
-                [8, 12, 0, 0], dtype=torch.int32
-            )
-            backend.use_fused_topk = True
-            backend._get_fused_topk_page_table = lambda indices: indices
-
-        flashinfer = ModuleType("flashinfer")
-        flashinfer_decode = ModuleType("flashinfer.decode")
-        captured = {}
-
-        def fake_decode(**kwargs):
-            captured.update(kwargs)
-            rows = kwargs["query"].shape[0]
-            return torch.ones((rows, 1, 2, 2), dtype=torch.bfloat16)
-
-        flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = fake_decode
-        flashinfer.decode = flashinfer_decode
-
-        def fake_transform(*, page_table, topk_indices, page_size):
-            self.assertEqual(page_table.shape[0], 2)
-            self.assertEqual(topk_indices.shape[0], 2)
-            self.assertEqual(page_size, 1)
-            return torch.zeros((2, 2), dtype=torch.int32)
-
-        with (
-            patch.dict(
-                "sys.modules",
-                {
-                    "flashinfer": flashinfer,
-                    "flashinfer.decode": flashinfer_decode,
-                },
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_decode",
-                side_effect=fake_transform,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.dsa_use_prefill_cp",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.grow_multi_ctas_kv_counter_buffer_if_needed",
-                return_value=None,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend."
-                "dsa_cache_seqlens_may_be_padded",
-                return_value=is_prefill and not per_token_seq_lens,
-            ),
-        ):
-            output = DeepseekSparseAttnBackend._forward_trtllm(
-                backend,
-                q=q,
-                k=torch.empty((4, 1, 2)),
-                v=torch.empty((4, 1, 2)),
-                layer=layer,
-                forward_batch=forward_batch,
-                seq_lens=(
-                    metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
-                ),
-                save_kv_cache=False,
-                topk_indices=topk_indices,
-                is_prefill=is_prefill,
-            )
-
-        if per_token_seq_lens:
-            self.assertEqual(captured["query"].shape, (4, 1, 2, 3))
-            self.assertEqual(captured["seq_lens"].tolist(), [9, 10, 11, 12])
-            self.assertEqual(output.shape, (4, 1, 2, 2))
-            self.assertTrue(torch.all(output == 1))
-            return
-        self.assertEqual(captured["query"].shape, (2, 1, 2, 3))
-        self.assertEqual(captured["seq_lens"].tolist(), [8, 12])
-        self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))
-        self.assertTrue(torch.all(output[:2] == 1))
-        self.assertTrue(torch.all(output[2:] == 0))
 
 
 class TestDSADeterministicPrefillPath(CustomTestCase):

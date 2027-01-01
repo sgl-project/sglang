@@ -1,6 +1,6 @@
-import dataclasses
 import unittest
 
+import msgspec
 import torch
 
 from sglang.srt.sampling.custom_logit_processor import apply_custom_logit_processor
@@ -69,9 +69,14 @@ class TestApplyCustomLogitProcessorCUDA(CustomTestCase):
             return logits.float() + 0.1
 
         info = self._make_info()
-        info.custom_logit_processors = [
-            dataclasses.replace(info.custom_logit_processors[0], processor=processor)
-        ]
+        info = msgspec.structs.replace(
+            info,
+            custom_logit_processors=[
+                msgspec.structs.replace(
+                    info.custom_logit_processors[0], processor=processor
+                )
+            ],
+        )
         for width in (1, 3):
             with self.subTest(width=width):
                 logits = torch.zeros(3 * width, 4, dtype=torch.bfloat16, device="cuda")

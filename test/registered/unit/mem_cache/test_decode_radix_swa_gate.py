@@ -8,7 +8,7 @@ gate stays.
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.mem_cache.kv_cache_builder import swa_gates_tree_prefix_match
+from sglang.srt.mem_cache.tree_cache_builder import swa_gates_tree_prefix_match
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

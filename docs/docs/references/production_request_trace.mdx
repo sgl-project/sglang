@@ -33,7 +33,7 @@ This section explains how to configure the request tracing and export the trace 
     export SGLANG_OTLP_EXPORTER_SCHEDULE_DELAY_MILLIS=500
     export SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE=64
     # start the prefill and decode server
-    python -m sglang.launch_server --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other option>
+    sglang serve --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other option>
     ```
 
     Replace `0.0.0.0:4317` with the actual endpoint of the OpenTelemetry collector. If you launched the openTelemetry collector with tracing_compose.yaml, the default receiving port is 4317, published on `127.0.0.1` only; publish it on another address if SGLang runs elsewhere.
@@ -59,7 +59,7 @@ This section explains how to configure the request tracing and export the trace 
     ```
     **At startup** — set `SGLANG_TRACE_LEVEL` before launching the server:
     ```bash Command
-    SGLANG_TRACE_LEVEL=2 python -m sglang.launch_server --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
+    SGLANG_TRACE_LEVEL=2 sglang serve --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
     ```
 
     By default, level `3` traces a `decode_loop` slice for every decode step. To reduce the span volume of long generations, set `SGLANG_TRACE_DECODE_MAX_STEPS=N` before server startup to trace only the first `N` decode steps of each request (e.g. `10`; `0` disables them; the default `-1` traces every step). Decode `schedule` events use the number of completed steps at scheduling time. With overlapping steps, their count can differ slightly from the number of `decode_loop` spans. Prefill and prebuilt scheduling events, metrics, and other spans are unchanged. Retraction does not reset the per-request budget. A step normally produces one token, but speculative decoding can accept multiple tokens per step; the prefill token does not consume this budget.
@@ -87,7 +87,7 @@ When batch sizes are large, synchronous OTel span creation can degrade inference
 
 **Enable async tracing:**
 ```bash
-SGLANG_TRACE_ASYNC=1 python -m sglang.launch_server --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
+SGLANG_TRACE_ASYNC=1 sglang serve --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
 ```
 
 **How it works:**

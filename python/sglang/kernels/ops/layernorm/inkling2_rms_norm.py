@@ -1,5 +1,5 @@
 import math
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from typing import Type
 
 import cutlass
@@ -7,7 +7,10 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, const_expr
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+from sglang.kernels.ops.attention.flash_attn.cute import utils as _fa_cute_utils
 from sglang.kernels.ops.attention.flash_attn.cute.utils import predicate_k
+from sglang.kernels.ops.layernorm import inkling2_cute_utils as _inkling2_cute_utils
 from sglang.kernels.ops.layernorm.inkling2_cute_utils import (
     BASE_ALIGN,
     as_norm_rows,
@@ -233,10 +236,35 @@ class RMSNormFwd:
             copy_n(tXrY, tXgY)
 
 
+@lru_cache(maxsize=None)
+def _get_rms_norm_aot_cache():
+    return get_jit_cache(
+        "inkling2_rms_norm",
+        source_paths=(
+            __file__,
+            _inkling2_cute_utils.__file__,
+            _fa_cute_utils.__file__,
+        ),
+        enable_tvm_ffi=True,
+    )
+
+
 @cache
 def _compile_norm(
     x_dtype, weight_dtype, output_dtype, pre_weight_dtype, width, x_layout, preload
 ):
+    aot_cache = _get_rms_norm_aot_cache()
+    disk_key = (
+        x_dtype.__name__,
+        None if weight_dtype is None else weight_dtype.__name__,
+        output_dtype.__name__,
+        None if pre_weight_dtype is None else pre_weight_dtype.__name__,
+        width,
+        x_layout,
+        preload,
+    )
+    if disk_key in aot_cache:
+        return aot_cache[disk_key]
     kernel = RMSNormFwd(
         width,
         has_pre_affine=pre_weight_dtype is not None,
@@ -262,7 +290,7 @@ def _compile_norm(
         math.gcd(width, 16 // (output_dtype.width // 8)),
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    return cute.compile(
+    compiled = cute.compile(
         kernel,
         x,
         weight(weight_dtype),
@@ -272,6 +300,8 @@ def _compile_norm(
         stream,
         options="--enable-tvm-ffi",
     )
+    aot_cache[disk_key] = compiled
+    return compiled
 
 
 def rms_norm(x, weight, eps, *, pre_weight=None, output_dtype=None, out=None):
