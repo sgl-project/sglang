@@ -220,6 +220,7 @@ def _batch(extend_lens, prefix_lens, track, track_slots):
         mamba_track_seqlens=torch.tensor(track_lens, device="cuda"),
         mamba_prefill_track_mask_cpu=mask,
         mamba_track_seqlens_cpu=track_lens,
+        mamba_readonly_ssm_indices=None,
     )
 
     def aligned_lens():
