@@ -258,6 +258,7 @@ mod tests {
             supports_inline_system: false,
             prefill_answers_alone: false,
             media_url_policy: None,
+            modality_support: Default::default(),
             server_info_missing: false,
         };
         Worker::with_cb_config(spec, None, profile)

@@ -16,7 +16,11 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+if torch.version.cuda is not None or torch.version.hip is not None:
+    from triton.language.extra.cuda import libdevice
+else:
+    libdevice = None
 
 _IS_HIP = torch.version.hip is not None
 

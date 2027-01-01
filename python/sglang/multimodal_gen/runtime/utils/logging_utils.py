@@ -126,6 +126,8 @@ def _log_process_aware(
     **kwargs: Any,
 ) -> None:
     """Helper function to log a message if the process rank matches the criteria."""
+    if not logger_self.isEnabledFor(level):
+        return
     is_main_process = get_is_main_process()
     is_local_main_process = get_is_local_main_process()
     should_log = (
