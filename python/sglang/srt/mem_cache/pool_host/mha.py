@@ -4,6 +4,7 @@ import logging
 import threading
 from typing import Sequence
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
@@ -195,6 +196,29 @@ def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
     if info.buffers.layout != KVBufferLayout.HND:
         return buffer
     return buffer.view(-1, buffer.shape[1], buffer.shape[3])
+
+
+def _direct_page_ranges(src, dst, page_size, host_rows, device_rows, boundaries):
+    """Validate full physical pages before any unordered range copies."""
+    if src.size == 0 or src.shape != dst.shape or src.ndim != 1 or src.size % page_size:
+        return None
+    offsets = np.arange(page_size)
+    for rows, capacity in ((src, host_rows), (dst, device_rows)):
+        pages = rows.reshape(-1, page_size)
+        starts = pages[:, 0]
+        if (
+            starts.min() < 0
+            or starts.max() > capacity - page_size
+            or (starts % page_size).any()
+            or not np.array_equal(pages, starts[:, None] + offsets)
+        ):
+            return None
+    x, y = src[::page_size], dst[::page_size]
+    if (np.diff(x) <= 0).any() or np.unique(y).size != y.size:
+        return None
+    starts = np.concatenate(([0], np.flatnonzero(boundaries) + 1))
+    lengths = np.diff(np.append(starts, x.size)) * page_size
+    return x[starts].tolist(), y[starts].tolist(), lengths.tolist()
 
 
 class MHATokenToKVPoolHost(HostKVCache):
@@ -559,6 +583,123 @@ class MHATokenToKVPoolHost(HostKVCache):
             element_size,
         )
         return quota
+
+    def make_host_to_device_layer_loader(self):
+        fallback = super().make_host_to_device_layer_loader()
+        if (
+            not _is_cuda
+            or type(self) is not MHATokenToKVPoolHost
+            or self.io_backend != "direct"
+            or self.layout != "layer_first"
+            or self.page_size != 64
+            or self.dtype != torch.bfloat16
+            or self.element_dim != 512
+            or self.target_layer_num != self.layer_num
+            or self._buffer_infos[0].buffers.layout != KVBufferLayout.NHD
+            or not self.pin_memory
+        ):
+            return fallback
+        try:
+            from sgl_kernel.kvcacheio import transfer_embedding_ranges_direct
+
+            _ = torch.ops.sgl_kernel.transfer_embedding_ranges_direct.default
+        except (ImportError, AttributeError):
+            return fallback
+
+        # L2TransferEngine binds a separate loader after translating each
+        # transfer. Keep the plan local even when transfers share a pool.
+        prepared = False
+        plan = None
+
+        def load(
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend,
+            *,
+            is_draft=False,
+        ):
+            nonlocal prepared, plan
+            if not prepared:
+                prepared = True
+                if io_backend == "direct" and not is_draft:
+                    plan = self._direct_load_plan(host_indices, device_indices)
+            if plan is None or io_backend != "direct" or is_draft:
+                return fallback(
+                    device_pool,
+                    host_indices,
+                    device_indices,
+                    layer_id,
+                    io_backend,
+                    is_draft=is_draft,
+                )
+            if not 0 <= layer_id < self.target_layer_num:
+                return
+            for h, g in (
+                (self.k_buffer[layer_id], self.device_k_buffers[layer_id]),
+                (self.v_buffer[layer_id], self.device_v_buffers[layer_id]),
+            ):
+                transfer_embedding_ranges_direct(h.flatten(1), g.flatten(1), *plan)
+
+        return load
+
+    def _direct_load_plan(self, src, dst):
+        page = self.page_size
+        # Avoid the validation and submission overhead for short run lists.
+        min_runs = 32
+        if (
+            src.numel() < min_runs * page
+            or src.numel() % page
+            or src.ndim != 1
+            or src.shape != dst.shape
+        ):
+            return None
+        for ids in (src, dst):
+            if (
+                ids.device.type != "cpu"
+                or ids.dtype != torch.int64
+                or not ids.is_contiguous()
+                or ids.is_neg()
+            ):
+                return None
+
+        # Page starts can rule out the batched path without inspecting every
+        # buffer. Reuse the mask only after the full page validation below.
+        src, dst = src.numpy(), dst.numpy()
+        x, y = src[::page], dst[::page]
+        boundaries = (x[1:] - x[:-1] != page) | (y[1:] - y[:-1] != page)
+        if np.count_nonzero(boundaries) + 1 < min_runs:
+            return None
+        k, v = self.k_buffer, self.v_buffer
+        if k.shape != v.shape or k.shape[0] != self.layer_num:
+            return None
+        for host in (k, v):
+            if (
+                host.device.type != "cpu"
+                or not host.is_pinned()
+                or not host.is_contiguous()
+                or host.dtype != self.dtype
+                or host.data_ptr() % 16
+                or host[0].flatten(1).size(1) != self.element_dim
+            ):
+                return None
+        buffers = self.device_k_buffers + self.device_v_buffers
+        if len(buffers) != 2 * self.layer_num:
+            return None
+        for buf in buffers:
+            if (
+                not buf.is_cuda
+                or buf.device != buffers[0].device
+                or not buf.is_contiguous()
+                or buf.dtype != self.dtype
+                or buf.data_ptr() % 16
+                or buf.flatten(1).size(1) != self.element_dim
+            ):
+                return None
+        return _direct_page_ranges(
+            src, dst, page, k.size(1), min(b.size(0) for b in buffers), boundaries
+        )
 
     def load_to_device_per_layer(
         self,
