@@ -2,16 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{Context, Result};
-use dynamo_tokenizers::{
-    create_tokenizer_from_file, create_tokenizer_from_file_with_options, traits,
-    traits::DecodeResult, CacheTokenUsage, CachedTokenizer, EncodeSegment, Encoding,
-    FastTikTokenTokenizer, FastTokenizer, TokenIdType, Tokenizer, TokenizerOptions,
-};
+use sglang_processor::dynamo_tokenizers::{traits, CacheTokenUsage, CachedTokenizer, Tokenizer};
+use sglang_processor::{PromptAffixes, TokenizerBackend as ProcessorBackend};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::stats::{EncodeBackend, L1Counters, L1State, TokenizerStats};
+use super::stats::{L1Counters, L1State, TokenizerStats};
 use crate::config::{TokenizerBackend, TokenizerConfig};
 
 /// Load a local tokenizer file or Hugging Face repo with the default HF, uncached encoder.
@@ -41,59 +38,7 @@ fn resolve(source: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("downloaded tokenizer path is not valid UTF-8"))
 }
 
-/// Tokenizer classes whose BOS SGLang restores from `add_bos_token`
-/// (`_fix_v5_add_bos_eos_token`), rebuilding their post-processor without EOS.
-const BOS_FLAG_CLASSES: [&str; 7] = [
-    "LlamaTokenizer",
-    "LlamaTokenizerFast",
-    "CodeLlamaTokenizer",
-    "CodeLlamaTokenizerFast",
-    "GemmaTokenizer",
-    "GemmaTokenizerFast",
-    "CohereTokenizerFast",
-];
-
-/// Whether SGLang keeps tokenizer.json's normalizer: transformers v5 rebuilds these
-/// classes with its own, and `_fix_v5_tokenizer_components` restores only the pre-tokenizer.
-fn engine_keeps_normalizer(class: &str, normalizer: &serde_json::Value) -> bool {
-    let steps = match &normalizer["normalizers"] {
-        serde_json::Value::Array(steps) => steps.as_slice(),
-        _ if normalizer.is_null() => &[],
-        _ => std::slice::from_ref(normalizer),
-    };
-    let gemma =
-        serde_json::json!({"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"});
-    match class.trim_end_matches("Fast") {
-        "LlamaTokenizer" => steps.is_empty(),
-        "XLMRobertaTokenizer" => steps.iter().all(|step| step["type"] == "Precompiled"),
-        "GemmaTokenizer" => *steps == [gemma],
-        // Rewritten for infilling; unverified.
-        "CodeLlamaTokenizer" => false,
-        _ => true,
-    }
-}
-
-/// Special tokens SGLang's `tokenizer(text)` puts around a prompt and [`encode`] leaves out.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct PromptAffixes {
-    pub prefix: Vec<u32>,
-    pub suffix: Vec<u32>,
-    /// EOS that SGLang appends to an EmbeddingGemma prompt not already ending in it.
-    pub eos: Option<u32>,
-}
-
-impl PromptAffixes {
-    /// [`encode`]'s `ids` as the engine tokenizes the same text.
-    pub fn apply(&self, ids: &[u32]) -> Vec<u32> {
-        let mut ids = [self.prefix.as_slice(), ids, &self.suffix].concat();
-        if let Some(eos) = self.eos.filter(|&eos| ids.last() != Some(&eos)) {
-            ids.push(eos);
-        }
-        ids
-    }
-}
-
-/// BOS per `add_bos_token` (default true) for [`BOS_FLAG_CLASSES`], else the
+/// BOS per `add_bos_token` (default true) for v4 BOS-flag classes, else the
 /// tokenizer.json post-processor's, and EmbeddingGemma's EOS. Tiktoken models add
 /// none. Errs when the router cannot reproduce the engine's tokens.
 pub fn prompt_affixes(source: &str, files: &ModelFiles) -> Result<PromptAffixes> {
@@ -107,68 +52,22 @@ pub fn prompt_affixes(source: &str, files: &ModelFiles) -> Result<PromptAffixes>
     let config = files
         .json("tokenizer_config.json")?
         .context("no tokenizer_config.json beside the tokenizer")?;
-    let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
-    let class = config["tokenizer_class"].as_str().unwrap_or_default();
-    anyhow::ensure!(
-        engine_keeps_normalizer(class, &file["normalizer"]),
-        "transformers replaces the {class} normalizer"
-    );
-    let plain = create_tokenizer_from_file(&path)?;
-    let ids = |t: &dyn traits::Tokenizer, text: &str| -> Result<Vec<u32>> {
-        Ok(t.encode(text)?.into_token_ids())
-    };
-    let special = |key: &str| -> Result<Option<u32>> {
-        let Some(token) = config[key].as_str().or(config[key]["content"].as_str()) else {
-            return Ok(None);
-        };
-        match ids(plain.as_ref(), token)?.as_slice() {
-            [id] => Ok(Some(*id)),
-            _ => anyhow::bail!("{key} {token:?} is not a single token"),
-        }
-    };
-    // SGLang's `is_embedding_gemma`, whose `_tokenize_texts` ends each prompt with EOS.
-    files.ensure_downloaded("config.json")?;
-    let model = files.json("config.json")?.unwrap_or_default();
-    let embedding_gemma =
-        model["model_type"] == "gemma3_text" && model["use_bidirectional_attention"] == true;
-    let eos = embedding_gemma
-        .then(|| special("eos_token")?.context("EmbeddingGemma declares no eos_token"))
-        .transpose()?;
-    if BOS_FLAG_CLASSES.contains(&class) {
-        let add_bos = config["add_bos_token"].as_bool().unwrap_or(true);
-        let bos = add_bos
-            .then(|| special("bos_token")?.context("add_bos_token is set without a bos_token"))
-            .transpose()?;
-        let prefix = bos.into_iter().collect();
-        return Ok(PromptAffixes {
-            prefix,
-            suffix: Vec::new(),
-            eos,
-        });
-    }
-    let options = TokenizerOptions {
-        add_special_tokens: true,
-    };
-    let full = ids(
-        create_tokenizer_from_file_with_options(&path, options)?.as_ref(),
-        "a",
-    )?;
-    let bare = ids(plain.as_ref(), "a")?;
-    anyhow::ensure!(!bare.is_empty(), "the tokenizer drops the probe text");
-    let start = full
-        .windows(bare.len())
-        .position(|window| window == bare)
-        .context("the post-processor rewrites the prompt")?;
-    let (prefix, suffix) = (full[..start].to_vec(), full[start + bare.len()..].to_vec());
-    Ok(PromptAffixes {
-        prefix,
-        suffix,
-        eos,
+    sglang_processor::prompt_affixes(Path::new(&path), &config, || {
+        files
+            .ensure_downloaded("config.json")
+            .and_then(|()| files.json("config.json"))
+            .map_err(|e| format!("{e:#}"))
     })
+    .map_err(anyhow::Error::msg)
 }
 
 fn build(path: &str, cfg: TokenizerConfig) -> Result<(Arc<Tokenizer>, Arc<TokenizerStats>)> {
-    let (inner, backend) = encoder(path, cfg.backend)?;
+    let backend = match cfg.backend {
+        TokenizerBackend::Hf => ProcessorBackend::HuggingFace,
+        TokenizerBackend::Fast => ProcessorBackend::Fastokens,
+    };
+    let (inner, backend) =
+        sglang_processor::load_encoder(path, backend).map_err(anyhow::Error::msg)?;
     let l1 = Arc::new(L1Counters::default());
     let (tokenizer, l1_state) = if cfg.l1_cache_mb == 0 {
         (Tokenizer::from(inner), L1State::Off)
@@ -214,105 +113,6 @@ fn with_l1(
                 .encoded_tokens
                 .fetch_add(u.uncached_tokens as u64, Ordering::Relaxed);
         })))
-}
-
-/// fastokens over a tiktoken model, with tiktoken-rs for the one input fastokens
-/// encodes differently from the engine: U+017F (long s) right after an apostrophe,
-/// which tiktoken's `(?i:'s)` case-folds into the contraction and fastokens' scanner
-/// does not. Every other input encodes on fastokens.
-struct GuardedFastTiktoken {
-    fast: FastTikTokenTokenizer,
-    reference: Arc<dyn traits::Tokenizer>,
-}
-
-/// UTF-8 of U+017F.
-const LONG_S: [u8; 2] = [0xC5, 0xBF];
-
-fn has_long_s(text: &str) -> bool {
-    text.as_bytes().windows(2).any(|w| w == LONG_S)
-}
-
-impl traits::Encoder for GuardedFastTiktoken {
-    fn encode(&self, input: &str) -> Result<Encoding> {
-        if has_long_s(input) {
-            self.reference.encode(input)
-        } else {
-            self.fast.encode(input)
-        }
-    }
-
-    fn encode_batch(&self, inputs: &[&str]) -> Result<Vec<Encoding>> {
-        inputs.iter().map(|input| self.encode(input)).collect()
-    }
-
-    fn encode_segments(&self, segments: &[EncodeSegment<'_>]) -> Result<Encoding> {
-        if segments.iter().any(|segment| has_long_s(segment.text)) {
-            self.reference.encode_segments(segments)
-        } else {
-            self.fast.encode_segments(segments)
-        }
-    }
-}
-
-impl traits::Decoder for GuardedFastTiktoken {
-    fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<DecodeResult> {
-        self.fast.decode(token_ids, skip_special_tokens)
-    }
-}
-
-impl traits::Tokenizer for GuardedFastTiktoken {
-    fn validate_prefix_cache(&self) -> Result<()> {
-        self.fast.validate_prefix_cache()
-    }
-
-    fn token_to_id(&self, token: &str) -> Result<Option<TokenIdType>> {
-        self.fast.token_to_id(token)
-    }
-
-    fn special_token_ids(&self) -> Result<Vec<TokenIdType>> {
-        self.fast.special_token_ids()
-    }
-
-    fn num_special_tokens_added(&self) -> Result<usize> {
-        self.fast.num_special_tokens_added()
-    }
-}
-
-/// Build the encoder for `backend`; `fast` falls back to the default backend for the
-/// file type when fastokens cannot load it.
-fn encoder(
-    path: &str,
-    backend: TokenizerBackend,
-) -> Result<(Arc<dyn traits::Tokenizer>, EncodeBackend)> {
-    if !path.ends_with(".json") {
-        let reference = create_tokenizer_from_file(path)?;
-        if backend != TokenizerBackend::Fast {
-            return Ok((reference, EncodeBackend::Tiktoken));
-        }
-        return match FastTikTokenTokenizer::from_file_auto(path) {
-            Ok(fast) => Ok((
-                Arc::new(GuardedFastTiktoken { fast, reference }),
-                EncodeBackend::FastTiktoken,
-            )),
-            Err(e) => {
-                tracing::warn!(path, error = %format!("{e:#}"),
-                    "fastokens cannot load this tiktoken model; encoding on tiktoken");
-                Ok((reference, EncodeBackend::Tiktoken))
-            }
-        };
-    }
-    if backend == TokenizerBackend::Fast {
-        match FastTokenizer::from_file(path) {
-            Ok(t) => return Ok((Arc::new(t), EncodeBackend::Fast)),
-            Err(e) => tracing::warn!(path, error = %format!("{e:#}"),
-                "fastokens cannot load this tokenizer; encoding on hf"),
-        }
-        return Ok((
-            create_tokenizer_from_file(path)?,
-            EncodeBackend::FastFallbackHf,
-        ));
-    }
-    Ok((create_tokenizer_from_file(path)?, EncodeBackend::Hf))
 }
 
 /// L1 matches literal spellings, so only unconditional, non-overlapping added tokens
@@ -651,31 +451,6 @@ pub fn encode(t: &Tokenizer, text: &str) -> Result<Vec<u32>> {
     Ok(enc.into_token_ids())
 }
 
-/// Decode token ids to a complete UTF-8 string.
-///
-/// Non-streaming callers (e.g. `/v1/detokenize`) get the full result either way:
-/// - `DecodeResult::Complete(s)` — the token sequence ends on a codepoint boundary.
-/// - `DecodeResult::Partial(s)` — the token sequence ends mid-codepoint; `s` ends
-///   in U+FFFD. We return `s` as-is so the client sees the closest-possible string.
-///
-/// Streaming callers should NOT use this; they should consume `DecodeResult`
-/// directly and withhold the trailing U+FFFD until the next decode produces a
-/// `Complete` result.
-pub fn decode_complete(t: &Tokenizer, ids: &[u32], skip_special: bool) -> Result<String> {
-    let res = t.decode(ids, skip_special).context("decode")?;
-    Ok(match res {
-        DecodeResult::Complete(s) => s,
-        DecodeResult::Partial(s) => {
-            tracing::debug!(
-                n_tokens = ids.len(),
-                trailing_bytes = s.len(),
-                "decode_complete: tokenizer returned Partial for non-streaming call"
-            );
-            s
-        }
-    })
-}
-
 #[cfg(test)]
 mod model_files_tests {
     use super::ModelFiles;
@@ -716,113 +491,9 @@ mod model_files_tests {
 }
 
 #[cfg(test)]
-mod prompt_affix_tests {
-    use super::{prompt_affixes, ModelFiles, PromptAffixes};
-    use anyhow::Result;
-    use serde_json::{json, Value};
-
-    /// `prompt_affixes` of the tiny tokenizer with `normalizer`, next to `config`
-    /// (unless null) and the `model` config.
-    fn affixes(
-        normalizer: Value,
-        post_processor: Value,
-        config: Value,
-        model: Value,
-    ) -> Result<PromptAffixes> {
-        let mut data: Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
-        data["normalizer"] = normalizer;
-        data["post_processor"] = post_processor;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tokenizer.json");
-        std::fs::write(&path, data.to_string()).unwrap();
-        if !config.is_null() {
-            std::fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
-        }
-        std::fs::write(dir.path().join("config.json"), model.to_string()).unwrap();
-        let path = path.to_str().unwrap();
-        prompt_affixes(path, &ModelFiles::open(path))
-    }
-
-    #[test]
-    fn matches_the_engines_special_tokens() {
-        let template = json!({"type": "TemplateProcessing",
-            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
-            "single": [
-            {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
-            {"Sequence": {"id": "A", "type_id": 0}}],
-            "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});
-        let llama = json!({"tokenizer_class": "LlamaTokenizerFast", "bos_token": "<|endoftext|>"});
-        let mut no_bos = llama.clone();
-        no_bos["add_bos_token"] = false.into();
-        let embedding_gemma =
-            json!({"model_type": "gemma3_text", "use_bidirectional_attention": true});
-        let eos = json!({"eos_token": {"content": "<|endoftext|>"}});
-        assert!(affixes(Value::Null, Value::Null, json!({}), embedding_gemma.clone()).is_err());
-        for (post_processor, config, model, prefix, eos) in [
-            (Value::Null, json!({}), json!({}), vec![], None),
-            (template.clone(), json!({}), json!({}), vec![256], None),
-            // SGLang adds BOS by `add_bos_token`, ignoring the post-processor.
-            (Value::Null, llama, json!({}), vec![256], None),
-            (template, no_bos, json!({}), vec![], None),
-            (Value::Null, eos, embedding_gemma, vec![], Some(256)),
-        ] {
-            let affixes = affixes(Value::Null, post_processor, config, model).unwrap();
-            let suffix = vec![];
-            assert_eq!(
-                affixes,
-                PromptAffixes {
-                    prefix,
-                    suffix,
-                    eos
-                }
-            );
-        }
-        // Without the config or its BOS, the engine's special tokens are unknown.
-        let unknown_bos = json!({"tokenizer_class": "LlamaTokenizerFast"});
-        for config in [Value::Null, unknown_bos] {
-            assert!(affixes(Value::Null, Value::Null, config, json!({})).is_err());
-        }
-    }
-
-    #[test]
-    fn refuses_normalizers_the_engine_replaces() {
-        let legacy = json!({"type": "Sequence", "normalizers": [
-            {"type": "Prepend", "prepend": "\u{2581}"},
-            {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}]});
-        let collapse = json!({"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "});
-        for (class, normalizer, kept) in [
-            ("LlamaTokenizerFast", legacy.clone(), false),
-            ("PreTrainedTokenizerFast", legacy, true),
-            ("XLMRobertaTokenizer", collapse, false),
-            (
-                "GemmaTokenizer",
-                json!({"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}),
-                true,
-            ),
-        ] {
-            let config = json!({"tokenizer_class": class, "add_bos_token": false});
-            let affixes = affixes(normalizer, Value::Null, config, json!({}));
-            assert_eq!(affixes.is_ok(), kept, "{class}");
-        }
-    }
-
-    #[test]
-    fn embedding_gemma_eos_ends_the_prompt_once() {
-        let affixes = PromptAffixes {
-            eos: Some(1),
-            ..Default::default()
-        };
-        assert_eq!(
-            (affixes.apply(&[7]), affixes.apply(&[7, 1])),
-            (vec![7, 1], vec![7, 1])
-        );
-    }
-}
-
-#[cfg(test)]
 mod cache_tests {
     use super::*;
+    use crate::tokenizer::stats::EncodeBackend;
     use serde_json::{json, Value};
 
     fn added(content: &str) -> Value {

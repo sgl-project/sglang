@@ -3914,7 +3914,6 @@ dependencies = [
  "criterion",
  "dashmap",
  "dirs 5.0.1",
- "dynamo-tokenizers",
  "flate2",
  "futures",
  "hf-hub",

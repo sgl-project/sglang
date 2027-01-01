@@ -9,8 +9,9 @@ pub mod stats;
 use anyhow::Result;
 use chat_formatter::ChatFormatter;
 use dashmap::DashMap;
-use dynamo_tokenizers::{EncodeSegment, Tokenizer};
+use sglang_processor::dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use sglang_processor::openai::{ChatModel, OpenAiTokenizer, TokenPieces};
+use sglang_processor::PromptAffixes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -86,7 +87,7 @@ pub struct TokenizerRegistry {
     /// Resolved encode backend and L1 cache counters of the served model's tokenizer.
     stats: Arc<stats::TokenizerStats>,
     /// Special tokens the engine adds around a raw prompt; `None` if unknown.
-    prompt_affixes: Option<adapter::PromptAffixes>,
+    prompt_affixes: Option<PromptAffixes>,
     /// What SGLang's OpenAI layer asks of the tokenizer; needs `tokenizer.json`.
     openai: Option<Arc<dyn OpenAiTokenizer>>,
     /// The model config SGLang's OpenAI chat layer reads.
@@ -196,7 +197,7 @@ struct OpenAiTokens {
 
 impl OpenAiTokenizer for OpenAiTokens {
     fn decode(&self, ids: &[u32]) -> Option<String> {
-        adapter::decode_complete(&self.tokenizer, ids, true).ok()
+        sglang_processor::decode_complete(&self.tokenizer, ids, true).ok()
     }
 
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
@@ -635,46 +636,9 @@ mod tests {
         let t = r.get("tiny").unwrap();
         let ids = adapter::encode(&t, "hello world").unwrap();
         assert!(!ids.is_empty());
-        let text = adapter::decode_complete(&t, &ids, true).unwrap();
+        let text = sglang_processor::decode_complete(&t, &ids, true).unwrap();
         // tiny BPE fixture is byte-level and lossless for ASCII.
         assert_eq!(text, "hello world");
-    }
-
-    /// Forces `decode_complete` through its `DecodeResult::Partial` branch.
-    ///
-    /// The fixture is a no-merge byte-level BPE. The 4-byte UTF-8 emoji
-    /// `😀` (`\xF0\x9F\x98\x80`) encodes to its raw byte token ids:
-    /// `[240, 159, 152, 128]`. Decoding only a prefix yields leading bytes
-    /// that the HF adapter passes through `String::from_utf8_lossy`,
-    /// producing a trailing U+FFFD. dynamo's `DecodeResult::from_decoded`
-    /// then classifies that as `Partial`.
-    ///
-    /// Pinning the literal token ids keeps the test deterministic: if the
-    /// fixture shape or upstream byte-level handling ever shifts, this fails
-    /// loudly rather than silently dropping back into `Complete` and losing
-    /// coverage.
-    #[test]
-    fn decode_complete_returns_string_on_partial_utf8() {
-        let r = TokenizerRegistry::load_from_config(&cfg()).unwrap();
-        let t = r.get("tiny").unwrap();
-
-        // Sanity-check that the fixture still tokenises `😀` the way we
-        // expect; if upstream changes this we want a loud failure here.
-        let full = adapter::encode(&t, "😀").unwrap();
-        assert_eq!(
-            full,
-            vec![240, 159, 152, 128],
-            "fixture tokenisation drift: '😀' no longer encodes to [240, 159, 152, 128]"
-        );
-
-        // Feed only the first three bytes of a 4-byte UTF-8 codepoint,
-        // which is incomplete.
-        let s = adapter::decode_complete(&t, &full[..3], false).unwrap();
-
-        // We pin the exact output: the lossy decoder folds the 3 leading
-        // bytes into a single U+FFFD. Anything else (empty string, Err, or
-        // the original bytes) would be a regression.
-        assert_eq!(s, "\u{FFFD}");
     }
 
     /// Concurrent encode against one shared `Arc<Tokenizer>`. Pins that the

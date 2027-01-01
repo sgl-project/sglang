@@ -2671,7 +2671,7 @@ mod tests {
     #[test]
     fn forwarding_scope_checks_worker_encoder_template_and_default_kwargs() {
         let tokenizers = Arc::new(TokenizerRegistry::default());
-        let affixes = crate::tokenizer::adapter::PromptAffixes::default();
+        let affixes = sglang_processor::PromptAffixes::default();
         let formatter = crate::tokenizer::chat_formatter::ChatFormatter::from_tokenizer_config(
             json!({"chat_template": "{{ messages[0].content }}"}),
             None,

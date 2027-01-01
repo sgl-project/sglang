@@ -11,10 +11,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
-use sglang_processor::dynamo_tokenizers::DecodeResult;
 use sglang_processor::{
     ChatFormatter, ChatFormatterOptions, DynamoTokenizer, PreparedChat, TemplateError,
-    extract_images, extract_videos, resolve_tokenizer_file, select_chat_formatter,
+    decode_complete, extract_images, extract_videos, resolve_tokenizer_file, select_chat_formatter,
 };
 
 // Keep this binary single-test so clearing process env vars runs with no
@@ -289,13 +288,8 @@ fn check_case(
     let ids = prepared.encode(tokenizer).map_err(|e| e.to_string())?;
     if case["prompt_source"] == "decoded_ids" {
         let tokens: Vec<_> = ids.iter().map(|&id| id as u32).collect();
-        let text = match tokenizer
-            .tokenizer()
-            .decode(&tokens, false)
-            .map_err(|error| error.to_string())?
-        {
-            DecodeResult::Complete(text) | DecodeResult::Partial(text) => text,
-        };
+        let text = decode_complete(tokenizer.tokenizer(), &tokens, false)
+            .map_err(|error| error.to_string())?;
         if text != case["prompt"] {
             return Err("decoded view of recipe IDs differs".into());
         }

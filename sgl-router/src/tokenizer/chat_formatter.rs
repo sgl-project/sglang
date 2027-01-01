@@ -12,11 +12,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use serde_json::Value as JsonValue;
+use sglang_processor::dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use sglang_processor::{
     select_chat_formatter, ChatFormatter as ProcessorFormatter, ChatFormatterOptions,
-    ProcessorError, TemplateError, TextTokenizer,
+    ProcessorError, PromptAffixes, TemplateError, TextTokenizer,
 };
 
 pub type ChatTemplateKwargs = HashMap<String, JsonValue>;
@@ -32,7 +32,7 @@ pub struct ChatFormatter {
     worker_defaults: ChatTemplateKwargs,
     /// The special tokens the tokenizer adds around a text, which SGLang keeps on
     /// a separately encoded continuation prefix; `None` adds none.
-    prompt_affixes: Option<super::adapter::PromptAffixes>,
+    prompt_affixes: Option<PromptAffixes>,
     /// DeepSeek-V4 / V4.1 prompts encode with the router's tokenizer; see
     /// [`Self::with_router_tokenizer`].
     router_encodes_segments: bool,
@@ -207,7 +207,7 @@ impl ChatFormatter {
     }
 
     /// The tokenizer's own special tokens around a text (`adapter::prompt_affixes`).
-    pub fn with_prompt_affixes(mut self, affixes: Option<&super::adapter::PromptAffixes>) -> Self {
+    pub fn with_prompt_affixes(mut self, affixes: Option<&PromptAffixes>) -> Self {
         self.prompt_affixes = affixes.cloned();
         self
     }
@@ -1379,7 +1379,7 @@ mod tests {
         // A tokenizer that adds BOS itself keeps the prefix's own: SGLang encodes
         // `[BOS, BOS, b]` and drops only the first.
         let bos = super::super::adapter::encode(&tokenizer, "<|endoftext|>").unwrap();
-        let affixes = super::super::adapter::PromptAffixes {
+        let affixes = PromptAffixes {
             prefix: bos.clone(),
             ..Default::default()
         };

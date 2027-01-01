@@ -11,12 +11,12 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::{Map, Value};
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
-use sglang_processor::DynamoTokenizer;
-use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
+use sglang_processor::dynamo_tokenizers::Tokenizer;
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
     Reply, TokenPieces, lower_chat_value,
 };
+use sglang_processor::{DynamoTokenizer, decode_complete};
 
 use super::super::request_headers::apply_header_overrides;
 use super::pd_routing::HintRoute;
@@ -47,9 +47,7 @@ struct LogprobPieces {
 
 impl OpenAiTokenizer for LogprobPieces {
     fn decode(&self, ids: &[u32]) -> Option<String> {
-        match self.tokenizer.decode(ids, true).ok()? {
-            DecodeResult::Complete(text) | DecodeResult::Partial(text) => Some(text),
-        }
+        decode_complete(&self.tokenizer, ids, true).ok()
     }
 
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
