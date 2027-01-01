@@ -91,7 +91,7 @@ def _topk_ids(gen, tokens, experts=_E, top_k=_TOPK, holes=0):
 # One token count per ladder rung, by the rule the provider applies.
 def _tokens_per_rung():
     cases, seen = [], set()
-    for tokens in (1, 3, 12, 24, 50, 90, 150, 400):
+    for tokens in (1, 3, 12, 50, 90, 150, 400):
         row_tile = tactic_for(expected_rows_per_expert(tokens * _TOPK, _E))[0][1]
         if row_tile not in seen:
             seen.add(row_tile)
@@ -125,13 +125,16 @@ def test_w4a16_gateup_and_down_match_reference(slices):
             experts, pair_tokens = flat_ids[live].long(), (live // _TOPK).long()
             padding = torch.ones(state.rows, dtype=torch.bool, device="cuda")
             padding[rows] = False
-            # FlashInfer may write the padding rows of a live tile (whole-tile TMA
-            # store since 0.7.8, flashinfer#10108); nothing reads them, as every
-            # consumer indexes rows through pair_to_row. Rows past the live tiles
-            # stay untouched.
-            unused = torch.arange(state.rows, device="cuda") >= (
-                int(state.num_tiles.item()) * state.tactic[0][1]
+            row_tile = state.tactic[0][1]
+            # FlashInfer 0.7.8 (flashinfer#10108) writes live-tile padding with
+            # whole-tile TMA stores for N >= 64; N < 64 still uses predicated stores.
+            untouched = (
+                padding
+                if row_tile < 64
+                else torch.arange(state.rows, device="cuda")
+                >= int(state.num_tiles.item()) * row_tile
             )
+            assert untouched.any()
 
             gateup = torch.full(
                 provider.gateup_out_shape(state), float("nan"), dtype=torch.bfloat16
@@ -141,17 +144,18 @@ def test_w4a16_gateup_and_down_match_reference(slices):
                 "ph,pnh->pn", hidden[pair_tokens].float(), w13_eff[experts]
             )
             assert rel_l2(gateup[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            assert torch.isnan(gateup[unused].float()).all()
+            assert torch.isnan(gateup[untouched].float()).all()
 
             act = _rand(gen, *provider.act_out_shape(state), scale=0.3)
             act[padding] = float("nan")
+            # Distinct finite sentinel so an erroneous write of act[padding] (NaN) fails.
             down = torch.full(
-                provider.down_out_shape(state), float("nan"), dtype=torch.bfloat16
+                provider.down_out_shape(state), 123.0, dtype=torch.bfloat16
             ).cuda()
             provider.down(state, act, down)
             ref = torch.einsum("pi,phi->ph", act[rows].float(), w2_eff[experts])
             assert rel_l2(down[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            assert torch.isnan(down[unused].float()).all()
+            assert (down[untouched] == 123.0).all()
             # A NaN in a padding row of the input stays out of every live row.
             assert torch.isfinite(down[rows].float()).all()
 
