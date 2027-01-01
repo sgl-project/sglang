@@ -15,6 +15,7 @@ from sglang.srt.hardware_backend.mlu.attention.base_backend import MLUAttentionB
 from sglang.srt.hardware_backend.mlu.attention.metadata import ForwardMetadata
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
 from sglang.srt.hardware_backend.mlu.memory_pool import MLUMLATokenToKVPool
+from sglang.srt.model_executor.cuda_graph_buffer_registry import same_tensor_view
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -26,6 +27,36 @@ if TYPE_CHECKING:
 class MLAForwardMetadata(ForwardMetadata):
     # Physical token slots in packed prefill request order, shared across layers.
     prefill_kv_indices: torch.Tensor | None = None
+    # The Indexer and main MLA path consume the same active token rows.
+    rope_positions: tuple[torch.Tensor, torch.Tensor] | None = None
+    slot_mapping: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def get_rope_positions(
+        self, positions: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor:
+        self.rope_positions = _int32_prefix(self.rope_positions, positions, num_tokens)
+        return self.rope_positions[1]
+
+    def get_slot_mapping(
+        self, out_cache_loc: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor:
+        self.slot_mapping = _int32_prefix(self.slot_mapping, out_cache_loc, num_tokens)
+        return self.slot_mapping[1]
+
+
+def _int32_prefix(
+    cached: tuple[torch.Tensor, torch.Tensor] | None,
+    source: torch.Tensor,
+    num_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if cached is not None and cached[1].shape[0] == num_tokens:
+        previous = cached[0]
+        # BCG can wrap the same active rows in separate Storage objects per layer.
+        if previous is source or same_tensor_view(
+            previous[:num_tokens], source[:num_tokens]
+        ):
+            return cached
+    return source, source[:num_tokens].to(torch.int32).contiguous()
 
 
 class MLUMhaChunkKVRunner:
@@ -136,6 +167,13 @@ class MLUMLABackend(MLUAttentionBackend):
             TOKEN_BLOCK_PARALLEL=True,
         )
 
+    def init_forward_metadata_in_graph(self, forward_batch: "ForwardBatch") -> None:
+        super().init_forward_metadata_in_graph(forward_batch)
+        if forward_batch.forward_mode.is_decode():
+            # Capture conversions from static inputs instead of retaining warmup values.
+            self.forward_metadata.rope_positions = None
+            self.forward_metadata.slot_mapping = None
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -149,9 +187,10 @@ class MLUMLABackend(MLUAttentionBackend):
         validate_attention(layer, kwargs.get("sinks"))
         return_lse = kwargs.get("return_lse", False)
         if save_kv_cache:
-            self.token_to_kv_pool.set_kv_buffer(
-                layer, forward_batch.out_cache_loc, k, None
-            )
+            loc = forward_batch.out_cache_loc
+            if not self.is_draft_worker:
+                loc = self.forward_metadata.get_slot_mapping(loc, k.shape[0])
+            self.token_to_kv_pool.set_kv_buffer(layer, loc, k, None)
         return self._forward_mla_decode(q, layer, return_lse=return_lse)
 
     def forward_extend(

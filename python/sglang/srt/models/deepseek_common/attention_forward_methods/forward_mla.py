@@ -59,6 +59,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_gfx95_supported,
     _is_hip,
+    _is_mlu,
     _is_musa,
     _is_sail,
     _is_xpu,
@@ -79,6 +80,9 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
 )
+
+if _is_mlu:
+    from sglang.srt.hardware_backend.mlu.attention.mla_backend import MLUMLABackend
 
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
@@ -591,6 +595,12 @@ class DeepseekMLAForwardMixin:
         Overrides that transform ``q`` must set ``needs_unfused_mla_qkv``.
         MLA_ROCM and fused rotary paths bypass this hook.
         """
+        if _is_mlu and forward_batch.forward_mode.is_decode():
+            backend = get_attn_backend().resolve(forward_batch.forward_mode)
+            if isinstance(backend, MLUMLABackend) and not backend.is_draft_worker:
+                positions = backend.forward_metadata.get_rope_positions(
+                    positions, positions.shape[0]
+                )
         q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
         return q, q_pe, k, k_pe
 
