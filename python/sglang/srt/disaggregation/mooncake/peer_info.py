@@ -4,16 +4,21 @@ produce and consume these; handlers never see frames."""
 
 from __future__ import annotations
 
-import dataclasses
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 
+from sglang.srt.disaggregation.common.peer import PeerLayout
 from sglang.srt.disaggregation.common.staging_handler import (
-    StagingRegisterInfo,
     StagingTransferInfo,
+)
+from sglang.srt.disaggregation.mooncake.buffers import (
+    PEER_STAGING_KEY,
+    BufferKeys,
+    MooncakeBufferDesc,
+    MooncakeBufferKey,
 )
 
 
@@ -33,36 +38,29 @@ class TransferInfo(msgspec.Struct):
     staging: Optional[StagingTransferInfo] = None
 
 
-@dataclasses.dataclass
-class KVArgsRegisterInfo:
+class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
+    """A REGISTER decoded from either wire version, before local layout checks."""
+
     endpoint: str
     dst_port: int
-    mooncake_session_id: str
-    dst_kv_ptrs: list[int]
-    dst_aux_ptrs: list[int]
-    dst_state_data_ptrs: List[List[int]]  # parallel to state_types (same below)
-    dst_tp_rank: int
-    dst_attn_tp_size: int
-    dst_kv_item_len: int
-    # for mamba state different tp slice transfer
-    dst_state_item_lens: List[List[int]]
-    dst_state_dim_per_tensor: List[List[int]]
-    dst_kv_layer_ids: List[int]
-    dst_state_layer_ids: List[List[int]]
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    requires_dcp_relayout: bool = False
-    dcp_token_item_lens: Optional[List[int]] = None
-    dst_draft_rows_dcp_collapsed: bool = False
-    dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
-    staging_base_ptr: int = 0
-    staging_total_size: int = 0
-    dst_aux_item_lens: Optional[List[int]] = None
-    staging: Optional[StagingRegisterInfo] = None
-    # The receiver's registered draft-entry count. None when the peer predates
-    # the field; a PP>1 sender stage without a draft runner cannot derive the
-    # host-backed/device-only boundary from its own registration.
-    num_draft_entries: Optional[int] = None
-    # Decode with a radix cache reuses draft KV beyond the sliding window;
-    # a decode that does not say otherwise gets every draft page.
-    dst_needs_full_draft_kv: bool = True
+    keys: BufferKeys
+    desc: MooncakeBufferDesc
+    layout: PeerLayout
+
+    @property
+    def addr(self) -> Tuple[str, int]:
+        return (self.endpoint, self.dst_port)
+
+    @property
+    def session_id(self) -> str:
+        return self.desc.session_id
+
+    @property
+    def has_staging(self) -> bool:
+        return self.layout.staging_total_size > 0
+
+    @property
+    def export_keys(self) -> List[MooncakeBufferKey]:
+        """One key per base in desc, in the same order: KV, aux, each state
+        type's, then the staging ring when the decode has one."""
+        return self.keys.flat() + ([PEER_STAGING_KEY] if self.has_staging else [])

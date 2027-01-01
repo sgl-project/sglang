@@ -100,14 +100,21 @@ def pyspy_dump_schedulers(scheduler_only=False):
     for pid in pids:
         for attempt, native_flag in enumerate(["--native", ""]):
             try:
-                cmd = f"py-spy dump {native_flag} --pid {pid}".strip()
+                args = [
+                    "py-spy",
+                    "dump",
+                    *([native_flag] if native_flag else []),
+                    "--pid",
+                    str(pid),
+                ]
+                cmd = " ".join(args)
                 result = subprocess.run(
-                    cmd, shell=True, capture_output=True, text=True, check=True
+                    args, capture_output=True, text=True, check=True
                 )
                 logger.error(f"Pyspy dump for PID {pid} ({cmd}):\n{result.stdout}")
                 break
-            except subprocess.CalledProcessError as e:
-                logger.error(f"Pyspy failed ({cmd}). Error: {e.stderr}")
+            except (subprocess.CalledProcessError, OSError) as e:
+                logger.error(f"Pyspy failed ({cmd}). Error: {getattr(e, 'stderr', e)}")
                 if attempt == 1:
                     logger.error(f"All pyspy dump attempts failed for PID {pid}.")
 

@@ -3,10 +3,12 @@ from __future__ import annotations
 import uuid
 from typing import ClassVar, Literal, Optional
 
+from sglang.srt.environ import envs
 from sglang.srt.kv_canary.config import CanaryMode
 from sglang.test.kv_canary.mode_config import _MODE_CONFIGS, _ModeConfig
 from sglang.test.kv_canary.utils import build_canary_server_args, post_parallel_generate
 from sglang.test.kv_canary.violation_assert_mixin import CanaryViolationAssertMixin
+from sglang.test.kv_canary.violation_log_utils import protected_tokens_by_runner
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
@@ -17,12 +19,15 @@ _SHORT_PROMPT_BODY = ("The quick brown fox jumps over the lazy dog. " * 8).strip
 class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
     capture_per_side_logs = True
 
-    model_mode: ClassVar[Literal["mha", "swa", "dsv4"]]
+    model_mode: ClassVar[
+        Literal["mha", "swa", "hybrid_linear", "mla_mock", "eagle_mock"]
+    ]
     kv_canary_mode: ClassVar[CanaryMode] = CanaryMode.LOG
+    # The servers warm up: a decode's warmup request arrives over a fake
+    # transfer, and its rows must check clean.
     extra_server_args: ClassVar[tuple[str, ...]] = (
         "--kv-canary-real-data",
         "partial",
-        "--skip-server-warmup",
     )
 
     _cfg: ClassVar[Optional[_ModeConfig]] = None
@@ -40,20 +45,43 @@ class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
         )
         cls.extra_prefill_args = list(canary_args)
         cls.extra_decode_args = list(canary_args)
-        if cls.model_mode == "swa":
-            # SWA mode uses google/gemma-4-E2B-it, whose forward does a
-            # ``positions += 1`` in-place. canary's WRITE/VERIFY require
-            # forward_batch.positions to stay 0-indexed, so flip the gemma
-            # path to out-of-place shift for these tests.
-            cls.extra_prefill_env = {
-                **cls.extra_prefill_env,
-                "SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION": "1",
-            }
-            cls.extra_decode_env = {
-                **cls.extra_decode_env,
-                "SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION": "1",
-            }
-        cls.launch_all()
+        # A short transfer may fit in one prefill forward.
+        with envs.SGLANG_KV_CANARY_STATS_PRINT_EVERY_N_STEPS.override(1):
+            cls.launch_all()
+
+    def assert_clean_transfer(self, *, distinct_prompts: bool = False) -> list[dict]:
+        sides = ("prefill", "decode")
+        runners = (
+            ("target", "draft") if self.model_mode == "eagle_mock" else ("target",)
+        )
+
+        def counts_by_rank(side: Literal["prefill", "decode"]):
+            log = self._captured_log_text(side)
+            size = self.prefill_tp_size if side == "prefill" else self.decode_tp_size
+            # Single-rank servers omit the TP prefix.
+            return [
+                protected_tokens_by_runner(log, tp_rank=rank if size > 1 else None)
+                for rank in range(size)
+            ]
+
+        before = {side: counts_by_rank(side) for side in sides}
+        results = self.send_parallel_short_requests(
+            n=4, distinct_prompts=distinct_prompts
+        )
+        # Stats arrive one forward late. Flush the test batch even when all
+        # prompts fit in one prefill, and exclude the pending warmup sample.
+        self.send_parallel_short_requests(n=1, max_new_tokens=2, distinct_prompts=True)
+        for side in sides:
+            self.assert_no_violation(side=side)
+            for rank, counts in enumerate(counts_by_rank(side)):
+                for runner in runners:
+                    start = len(before[side][rank].get(runner, ()))
+                    samples = counts.get(runner, [])[start:]
+                    self.assertTrue(
+                        len(samples) >= 2 and samples[-1] > samples[0],
+                        f"{side} TP{rank} {runner} protected tokens did not increase: {samples}",
+                    )
+        return results
 
     def send_parallel_short_requests(
         self,
@@ -77,9 +105,9 @@ class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
             prompts=prompts,
             max_new_tokens=max_new_tokens,
             timeout=timeout,
-            # Greedy gemma-4-E2B-it can stop at its first token on these prompts,
-            # leaving D no decode forward to verify the transferred KV on.
-            ignore_eos=self.model_mode == "swa",
+            # Greedy gemma-4-E2B-it, like a dummy-weight mock, can stop at its
+            # first token, leaving D no decode forward to verify the KV on.
+            ignore_eos=self.model_mode in ("swa", "mla_mock", "eagle_mock"),
         )
         if assert_all_success:
             for result in results:

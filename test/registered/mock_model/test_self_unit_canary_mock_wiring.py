@@ -11,7 +11,11 @@ from sglang.srt.kv_canary.token_oracle.sampler import install_oracle_sampler
 from sglang.srt.model_executor.forward_batch_info import _stable_hash_str_to_i64
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.mock_model.utils import mock_model_server_args, mock_model_server_env
+from sglang.test.mock_model.utils import (
+    MockModelBenchResult,
+    mock_model_server_args,
+    mock_model_server_env,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="extra-a", runner_config="1-gpu-small")
@@ -26,6 +30,7 @@ class _StubForwardBatch:
     forward_mode: ForwardMode
     extend_seq_lens: object
     rids_int: torch.Tensor
+    global_num_token_non_padded_cpu: int | None = None
     bootstrap_room_ids_int: torch.Tensor | None = None
     spec_info: object | None = None
     seq_lens: torch.Tensor | None = None
@@ -155,6 +160,7 @@ class TestFillExpectedInputs(CustomTestCase):
             positions=torch.tensor([0, 1, 2, 0], dtype=torch.int64),
             req_pool_indices=torch.tensor([5, 7], dtype=torch.int64),
             forward_mode=ForwardMode.EXTEND,
+            global_num_token_non_padded_cpu=4,
             extend_seq_lens=torch.tensor([3, 1], dtype=torch.int64),
             rids_int=torch.tensor([hashed_a, hashed_b], dtype=torch.int64),
         )
@@ -206,6 +212,28 @@ class TestFillExpectedInputs(CustomTestCase):
 
 
 class TestMockModelServerLaunchHelpers(CustomTestCase):
+    def test_canary_requires_progress_for_each_runner_during_traffic(self) -> None:
+        """Warmup and target activity cannot cover a stalled draft."""
+
+        def log(runner, *counts):
+            return "".join(
+                f"[canary] runner={runner} step={step} protected_tokens={count}\n"
+                for step, count in enumerate(counts, 1)
+            )
+
+        warmup = log("draft", 2)
+        for samples in ((7,), (7, 7)):
+            result = MockModelBenchResult(
+                result={},
+                stdout=log("target", 5, 9),
+                stderr=warmup + log("draft", *samples),
+                server_return_code=None,
+                workload_start=(0, len(warmup)),
+            )
+            result.assert_canary_checked()
+            with self.assertRaisesRegex(AssertionError, "draft"):
+                result.assert_canary_checked(("target", "draft"))
+
     def test_mock_model_server_args_adds_canary_defaults(self) -> None:
         """Verify mock model launch args include KV canary defaults before user args."""
         args = mock_model_server_args("--tp", "2")
