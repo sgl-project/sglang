@@ -281,31 +281,11 @@ Only the 256 routed experts are quantized in MXFP4 and MXFP8 checkpoints; attent
 - **Equal TP and EP.** `ErgoMoEFeedForward` normalizes each expert output before summing routes across experts, so `--ep-size` must equal `--tp-size`.
 - **Shared-expert sharding (`--shared-experts-tp-size <attention TP size>`).** Shards the 15.75 GiB BF16 shared expert across the attention-TP group (freeing ~13.8 GiB/GPU at TP8 and ~8 GiB/GPU at TP2) and fuses the shared-expert reduction with the routed all-reduce during decode.
 - **FP32 LM head (`--enable-fp32-lm-head`).** Computes output logits in FP32 across the 262,144-token vocabulary.
-- **Quantizing from BF16.** If you start from [`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16) or a custom BF16 fine-tune, you can quantize routed experts to MXFP8 on load with `--quantization mxfp8`, or convert offline once for faster startup:
+- **Quantizing from BF16.** If you start from [`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16) or a custom BF16 fine-tune, you can quantize routed experts to MXFP8 on load with `--quantization mxfp8`. SGLang does not ship an offline Ergo checkpoint converter. For the released model, avoid quantization at startup by selecting the published MXFP4 (`Amazon-FMR/Ergo`) or MXFP8 (`Amazon-FMR/Ergo-mxfp8`) checkpoint in Deployment. List the available Cookbook recipes with:
 
-<Accordion title="Convert a local BF16 checkpoint to static MXFP4 or MXFP8">
-
-```bash Single-GPU conversion
-python3 -m sglang.quantize_ergo_checkpoint \
-  ./Ergo-bf16 \
-  ./Ergo-mxfp4 \
-  --quantization mxfp4
+```bash Command
+sglang list Ergo
 ```
-
-Pass `--quantization mxfp8` for static MXFP8. To parallelize across multiple GPUs, pass `--worker-id` and `--num-workers`:
-
-```bash Multi-GPU conversion (4 GPUs)
-for wid in 0 1 2 3; do
-  CUDA_VISIBLE_DEVICES=$wid python3 -m sglang.quantize_ergo_checkpoint \
-    ./Ergo-bf16 \
-    ./Ergo-mxfp4 \
-    --quantization mxfp4 \
-    --worker-id "$wid" --num-workers 4 &
-done
-wait
-```
-
-</Accordion>
 
 ### MoE dispatch and runner choices
 
