@@ -413,6 +413,8 @@ class LayerwiseOffloadManager:
         total_bytes = 0
         parameter_filter = getattr(self.model, "layerwise_parameter_filter", None)
         for name, tensor in self.model.named_parameters():
+            if name.endswith(LORA_ADAPTER_PARAM_SUFFIXES):
+                continue
             if parameter_filter is not None and not parameter_filter(name):
                 continue
             layer_idx = self._match_layer_idx(name)
@@ -666,6 +668,8 @@ class LayerwiseOffloadManager:
         layer_groups: Dict[int, Dict[torch.dtype, List[Tuple[str, torch.Tensor]]]] = {}
         parameter_filter = getattr(self.model, "layerwise_parameter_filter", None)
         for name, tensor in self.model.named_parameters():
+            if name.endswith(LORA_ADAPTER_PARAM_SUFFIXES):
+                continue
             if parameter_filter is not None and not parameter_filter(name):
                 continue
             layer_idx = self._match_layer_idx(name)
@@ -963,6 +967,8 @@ class LayerwiseOffloadManager:
     @torch.compiler.disable
     def _initialize_mps_cpu_weights(self) -> None:
         for name, tensor in self.model.named_parameters():
+            if name.endswith(LORA_ADAPTER_PARAM_SUFFIXES):
+                continue
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
@@ -2411,6 +2417,9 @@ def capture_layerwise_offload(model: torch.nn.Module, stream):
             manager.release_all()
             manager._graph_capture_keepalive = None
             manager.copy_stream = copy_stream
+
+
+LORA_ADAPTER_PARAM_SUFFIXES = (".lora_A", ".lora_B", ".lora_output_offset")
 
 
 def is_offload_placeholder(tensor: torch.Tensor) -> bool:

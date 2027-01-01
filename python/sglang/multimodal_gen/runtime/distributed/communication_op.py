@@ -4,14 +4,124 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/distributed/communication_op.py
 
+from collections.abc import Sequence
+
 import torch
 import torch.distributed as dist
 
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    GroupCoordinator,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_sp_group,
     get_tp_group,
 )
+
+
+def _resolve_process_group(
+    group: GroupCoordinator | dist.ProcessGroup | None,
+) -> dist.ProcessGroup | None:
+    if isinstance(group, GroupCoordinator):
+        return group.device_group
+    return group
+
+
+def _normalize_dim(tensor: torch.Tensor, dim: int) -> int:
+    if not (-tensor.dim() <= dim < tensor.dim()):
+        raise IndexError(
+            f"Invalid dim ({dim}) for tensor with shape {tuple(tensor.shape)}"
+        )
+    return dim if dim >= 0 else dim + tensor.dim()
+
+
+def sequence_counts(
+    total: int, group: GroupCoordinator | dist.ProcessGroup | None
+) -> tuple[int, ...]:
+    pg = _resolve_process_group(group)
+    size = dist.get_world_size(pg) if pg is not None else 1
+    return tuple((total + size - 1 - rank) // size for rank in range(size))
+
+
+def split_sequence(
+    value: torch.Tensor,
+    group: GroupCoordinator | dist.ProcessGroup | None,
+    dim: int = 0,
+) -> torch.Tensor:
+    pg = _resolve_process_group(group)
+    if pg is None:
+        return value
+    dim = _normalize_dim(value, dim)
+    counts = sequence_counts(value.shape[dim], pg)
+    rank = dist.get_rank(pg)
+    return value.narrow(dim, sum(counts[:rank]), counts[rank]).contiguous()
+
+
+def gather_sequence(
+    value: torch.Tensor,
+    counts: Sequence[int],
+    group: GroupCoordinator | dist.ProcessGroup | None,
+    dim: int = 0,
+) -> torch.Tensor:
+    pg = _resolve_process_group(group)
+    if pg is None or sum(counts) == 0:
+        return value
+    dim = _normalize_dim(value, dim)
+    world_size = len(counts)
+    if world_size == 1:
+        return value
+    width = max(counts)
+    if dim != 0:
+        value = value.movedim(dim, 0)
+    if min(counts) == width:
+        gathered = value.new_empty((world_size * width, *value.shape[1:]))
+        dist.all_gather_into_tensor(gathered, value.contiguous(), group=pg)
+    else:
+        padded = value.new_zeros((width, *value.shape[1:]))
+        if value.shape[0] > 0:
+            padded[: value.shape[0]] = value
+        raw = value.new_empty((world_size * width, *value.shape[1:]))
+        dist.all_gather_into_tensor(raw, padded, group=pg)
+        gathered = torch.cat(
+            [
+                raw[rank * width : rank * width + count]
+                for rank, count in enumerate(counts)
+            ],
+            dim=0,
+        )
+    return gathered if dim == 0 else gathered.movedim(0, dim).contiguous()
+
+
+def reduce_scatter_sequence(
+    value: torch.Tensor,
+    counts: Sequence[int],
+    group: GroupCoordinator | dist.ProcessGroup | None,
+    dim: int = 0,
+) -> torch.Tensor:
+    pg = _resolve_process_group(group)
+    if pg is None or sum(counts) == 0:
+        return value
+    dim = _normalize_dim(value, dim)
+    world_size = len(counts)
+    if world_size == 1:
+        return value
+    width = max(counts)
+    if dim != 0:
+        value = value.movedim(dim, 0)
+    if min(counts) == width:
+        output = value.new_empty((width, *value.shape[1:]))
+        dist.reduce_scatter_tensor(output, value.contiguous(), group=pg)
+    else:
+        padded = value.new_zeros((world_size, width, *value.shape[1:]))
+        start = 0
+        for rank, count in enumerate(counts):
+            if count > 0:
+                padded[rank, :count] = value[start : start + count]
+            start += count
+        output = value.new_empty((width, *value.shape[1:]))
+        dist.reduce_scatter_tensor(output, padded.flatten(0, 1).contiguous(), group=pg)
+        output = output[: counts[dist.get_rank(pg)]]
+    return output if dim == 0 else output.movedim(0, dim).contiguous()
 
 
 def tensor_model_parallel_all_reduce(

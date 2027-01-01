@@ -132,6 +132,30 @@ def test_v2_jit_matches_torch(
     _check_quant(x, x_q, x_s, scale_ue8m0, fuse_silu_and_mul)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_v2_jit_large_dense_ue8m0_and_nan_clamp_parity(dtype):
+    """Exercise >= 16384 groups (Blackwell persistent 256-bit path) and verify NaN lower-bound parity."""
+    torch.manual_seed(17)
+    x = torch.randn((512, 4096), device="cuda", dtype=dtype)
+    x_q, x_s = _alloc(x.shape, scale_ue8m0=True)
+    per_token_group_quant_8bit_v2(
+        x, x_q, x_s, G, scale_ue8m0=True, fuse_silu_and_mul=False
+    )
+    torch.cuda.synchronize()
+    _check_quant(x, x_q, x_s, packed=True, fused=False)
+
+    # NaN in a finite group must clamp through fminf(fmaxf(nan, MIN), MAX) -> -fp8_max.
+    x_nan = x.clone()
+    x_nan[0, 0] = float("nan")
+    x_nan[0, 1:G] = 1.0
+    x_q_nan, x_s_nan = _alloc(x_nan.shape, scale_ue8m0=True)
+    per_token_group_quant_8bit_v2(
+        x_nan, x_q_nan, x_s_nan, G, scale_ue8m0=True, fuse_silu_and_mul=False
+    )
+    torch.cuda.synchronize()
+    assert x_q_nan[0, 0].float().item() == -float(fp8_max)
+
+
 @pytest.mark.parametrize("pow2", [False, True])
 def test_dense_fused_row_major(pow2):
     x = _input((7, 2048), torch.float16, True)
