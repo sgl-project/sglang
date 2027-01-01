@@ -732,8 +732,11 @@ def _run_draft_extend_for_prefill(
         probs, topk_p, topk_index = sample_draft_proposal(
             logits_output.next_token_logits,
             batch.sampling_info.temperatures,
-            # Greedy argmax is free in the fused kernel; the stock chain would add a full-vocab one.
-            batch.sampling_info.top_ks if use_fused_draft_sample else None,
+            # A greedy row proposes its argmax, as at every later draft step. The argmax
+            # is free in the fused kernel; the stock chain pays it only for such batches.
+            batch.sampling_info.top_ks
+            if use_fused_draft_sample or batch.sampling_info.facts.any_greedy
+            else None,
             sampling_seeds=batch.sampling_info.sampling_seeds,
             positions=batch.seq_lens,
             fused=use_fused_draft_sample,

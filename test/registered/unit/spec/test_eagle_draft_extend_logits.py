@@ -1,11 +1,17 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative import eagle_draft_extend
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -89,6 +95,64 @@ class TestEagleDraftExtendLogitsPruning(unittest.TestCase):
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
         torch.testing.assert_close(actual, pack_aux_hidden_states(aux_hidden_states))
+
+
+class TestEagleDraftExtendPrefillProposal(CustomTestCase):
+    def test_greedy_rows_propose_the_argmax_after_prefill(self):
+        """Under rejection sampling a greedy row (top_k 1) proposes its argmax as
+        the first draft token after a prefill; a sampled row keeps sampling."""
+        rows, vocab = 4, 256
+        torch.manual_seed(0)
+        # Nearly flat, so a sampled draw rarely lands on the argmax.
+        argmax = torch.tensor([3, 5, 7, 11])
+        logits = torch.zeros(rows, vocab)
+        logits[torch.arange(rows), argmax] = 0.01
+        top_ks = torch.tensor([1, 1, 50, 1], dtype=torch.int32)
+        batch = SimpleNamespace(
+            seq_lens=torch.full((rows,), 16),
+            sampling_info=SimpleNamespace(
+                temperatures=torch.ones(rows, 1),
+                top_ks=top_ks,
+                sampling_seeds=None,
+                facts=SamplingFacts.from_top_ks(
+                    1, 50, need_top_p=False, need_min_p=False
+                ),
+            ),
+        )
+        draft_output = SimpleNamespace(next_token_logits=logits, hidden_states=None)
+        draft_runner = SimpleNamespace(
+            canary_manager=None,
+            forward=lambda _: SimpleNamespace(logits_output=draft_output),
+        )
+        with (
+            patch.object(
+                eagle_draft_extend.ForwardBatch,
+                "init_new",
+                return_value=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+            ),
+            patch.object(
+                eagle_draft_extend,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_use_rejection_sampling=True),
+            ),
+        ):
+            draft = eagle_draft_extend._run_draft_extend_for_prefill(
+                batch,
+                draft_runner=draft_runner,
+                target_hidden_states=torch.zeros(rows, 8),
+                next_token_ids=torch.zeros(rows, dtype=torch.int64),
+                speculative_algorithm=SpeculativeAlgorithm.EAGLE,
+                topk=1,
+                use_fused_draft_sample=False,
+                mm_input_embeds=None,
+            )
+
+        greedy = top_ks <= 1
+        torch.testing.assert_close(draft.topk_index[greedy, 0], argmax[greedy])
+        self.assertNotEqual(draft.topk_index[2, 0].item(), argmax[2].item())
+        torch.testing.assert_close(
+            draft.topk_p, draft.draft_probs.gather(1, draft.topk_index)
+        )
 
 
 if __name__ == "__main__":
