@@ -3887,9 +3887,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
             template_response_format = self._template_response_format(request)
             if template_response_format is not None:
-                extra_template_kwargs["response_format"] = escape_media_tokens(
-                    template_response_format, quoted_media_tokens
-                )
+                extra_template_kwargs["response_format"] = template_response_format
             extra_template_kwargs.update(template_kwargs)
             uses_image_placeholders = uses_mistral_common_image_placeholders(
                 uses_mistral_common=self._uses_mistral_common_tokenizer,

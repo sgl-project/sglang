@@ -5674,6 +5674,44 @@ class TestQuotedMediaTokens(CustomTestCase):
                 self.assertIn(self.MARKER, prompt)
                 self.assertNotIn("<| ", prompt)
 
+    def test_duplicate_escaped_dict_keys_are_a_client_error(self):
+        """Keys that become equal after escaping must not silently collapse."""
+        keys = (self.PAD, "<| image_pad |>")
+        messages = [self._user("look", self.IMAGE_PART)]
+        for ordered in (keys, tuple(reversed(keys))):
+            with self.subTest(keys=ordered):
+                chat = self._chat(self.OPENAI_TEMPLATE)
+                chat.tokenizer_manager.model_config.is_multimodal = True
+                tools = [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "edit",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    key: {"type": "string"} for key in ordered
+                                },
+                            },
+                        },
+                    }
+                ]
+                request = ChatCompletionRequest(
+                    model="x", messages=messages, tools=tools
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "duplicate dict key.*<\\| image_pad \\|>"
+                ):
+                    chat._apply_jinja_template(request, tools, is_multimodal=True)
+                response = get_or_create_event_loop().run_until_complete(
+                    chat.handle_request(request, Mock(headers={}))
+                )
+                self.assertEqual(response.status_code, HTTPStatus.BAD_REQUEST)
+                error = json.loads(response.body)
+                self.assertEqual(error["type"], "BadRequest")
+                self.assertIn("duplicate dict key", error["message"])
+                chat.tokenizer_manager.generate_request.assert_not_called()
+
 
 class TestStreamNullFieldsOutsideK3(CustomTestCase):
     def test_reasoning_content_key_kept(self):

@@ -31,7 +31,19 @@ def escape_media_tokens(value: Any, tokens: Sequence[str]) -> Any:
         if isinstance(node, list):
             return [escape(item) for item in node]
         if isinstance(node, dict):
-            return {escape(key): escape(item) for key, item in node.items()}
+            escaped_dict = {}
+            original_keys = {}
+            for key, item in node.items():
+                escaped_key = escape(key)
+                if escaped_key in escaped_dict:
+                    raise ValueError(
+                        "Escaping media tokens creates a duplicate dict key "
+                        f"{escaped_key!r} from {original_keys[escaped_key]!r} "
+                        f"and {key!r}"
+                    )
+                escaped_dict[escaped_key] = escape(item)
+                original_keys[escaped_key] = key
+            return escaped_dict
         return node
 
     return escape(value)
