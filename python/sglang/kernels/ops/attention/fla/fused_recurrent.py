@@ -889,7 +889,7 @@ def fused_recurrent_gated_delta_rule(
     else:
         assert scale > 0, "scale must be positive"
     if beta is None:
-        beta = torch.ones_like(q[..., 0])
+        beta = q.new_ones(v.shape[:-1])
     o, final_state = FusedRecurrentFunction.apply(
         q,
         k,
@@ -1295,7 +1295,7 @@ def fused_recurrent_gated_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
     if beta is None:
-        beta = torch.ones_like(q[..., 0])
+        beta = q.new_ones(v.shape[:-1])
     if initial_state_source is not None and not has_packed_slots(initial_state_source):
         if not disable_state_update:
             raise ValueError(
