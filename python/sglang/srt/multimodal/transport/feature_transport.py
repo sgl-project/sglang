@@ -72,6 +72,11 @@ class MultimodalFeatureTransport:
                     )
         return self.cudaipc_mmfeature_pool
 
+    def shutdown(self) -> None:
+        if self.cudaipc_mmfeature_pool is not None:
+            self.cudaipc_mmfeature_pool.shutdown()
+            self.cudaipc_mmfeature_pool = None
+
     def device_feature_budget_bytes(self) -> int:
         """Bytes of GPU features this worker's transport pool holds at once."""
         if not self.keep_mm_features_on_device:
