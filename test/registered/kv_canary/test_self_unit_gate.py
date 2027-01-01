@@ -975,7 +975,10 @@ class TestServingGate(CustomTestCase):
             with (
                 self.subTest(mode=mode),
                 get_context().override_server_args(kv_canary=mode) as args,
-                mock.patch("sglang.srt.managers.scheduler.use_mlx", return_value=True),
+                mock.patch(
+                    "sglang.srt.managers.scheduler_components.target_worker.use_mlx",
+                    return_value=True,
+                ),
                 self.assertRaisesRegex(ValueError, "MLX"),
             ):
                 sched.server_args = args
