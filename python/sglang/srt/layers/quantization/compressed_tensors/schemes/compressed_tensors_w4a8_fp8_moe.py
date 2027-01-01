@@ -141,6 +141,14 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
     ):
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+        if get_moe_runner_backend().is_flashinfer_cutlass():
+            raise ValueError(
+                "FlashInfer W4AFP8 supports native w4afp8 checkpoints with static "
+                "activation scales, not compressed-tensors W4AFP8. "
+                "Use --moe-runner-backend cutlass for this checkpoint."
+            )
 
         if (
             hidden_size % self.group_size != 0

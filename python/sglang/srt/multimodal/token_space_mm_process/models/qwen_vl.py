@@ -24,6 +24,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     qwen3_vl_video_gpu_chunks,
     qwen3_vl_video_gpu_resize_frames,
     qwen3_vl_video_pixel_limits,
+    qwen_video_frame_timestamps,
     resize_qwen3_vl_video_frames,
     sample_qwen3_vl_video,
 )
@@ -552,7 +553,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
                     continue
                 metadata = media_features["video_metadata"][index]
                 frame_count, height, width = grid.tolist()
-                timestamps = _frame_timestamps(
+                timestamps = qwen_video_frame_timestamps(
                     frame_indices=metadata.frames_indices,
                     fps=metadata.fps,
                     temporal_patch_size=self.mm_token_expansion_params[
@@ -642,17 +643,6 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         if mrope_positions.ndim == 3:
             mrope_positions = mrope_positions.squeeze(1)
         return mrope_positions, mrope_position_delta
-
-
-def _frame_timestamps(*, frame_indices, fps, temporal_patch_size):
-    """Seconds per temporal patch: the mean of its first and last frame."""
-    frame_indices = list(frame_indices)
-    frame_indices += [frame_indices[-1]] * (-len(frame_indices) % temporal_patch_size)
-    timestamps = [index / fps for index in frame_indices]
-    return [
-        (timestamps[start] + timestamps[start + temporal_patch_size - 1]) / 2
-        for start in range(0, len(timestamps), temporal_patch_size)
-    ]
 
 
 def _runs_on_cuda(frames, device) -> bool:

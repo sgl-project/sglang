@@ -458,7 +458,7 @@ export const Qwen38MambaRatioCalculator = () => {
             <div style={{ color: colors.muted, fontSize: "11px" }}>
               Balanced ratio (pinned into the commands above)
             </div>
-            <div style={{ fontSize: "26px", fontWeight: 700, lineHeight: 1.15, marginTop: "2px" }}>{ratioStr}</div>
+            <div style={{ fontSize: "26px", fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>{ratioStr}</div>
             {baseValid && baseRatioStr !== ratioStr ? (
               <div style={{ color: colors.muted, fontSize: "11px", fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>
                 Deploy command (without Playground overrides): {baseRatioStr}
