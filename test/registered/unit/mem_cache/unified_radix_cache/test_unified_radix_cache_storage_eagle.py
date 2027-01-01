@@ -87,7 +87,7 @@ class TestUnifiedRadixCacheEagleHiCacheStorageKey(
                 self.prefetch_args = None
                 self.write_policy = "write_through"
 
-            def prefetch_rate_limited(self):
+            def prefetch_rate_limited(self, need_tokens: int = 0):
                 return False
 
             def get_prefetch_submission(self, rid):

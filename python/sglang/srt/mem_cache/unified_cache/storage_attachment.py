@@ -494,6 +494,8 @@ class StorageAttachment:
 
         for handle in list(cache._storage_prefetch_hit_remaining_by_reqid):
             cache.discard_storage_prefetch_accounting(handle)
+        for handle in list(getattr(cache, "_prefetched_host_pins", ())):
+            cache._release_prefetched_host_pin(handle)
         cache.prefetch_loaded_tokens_by_reqid.clear()
         cache.prefetch_loaded_storage_start_by_reqid.clear()
         if cache._heals_storage_swa_gap:

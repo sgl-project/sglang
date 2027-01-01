@@ -804,5 +804,51 @@ class TestUncachedBatchExists(HiCacheFileLRUTestBase):
             self.assertEqual(b.batch_exists_v2([]).kv_hit_pages, 0)
 
 
+class TestHiCacheFileZeroCopyAndParallelIO(HiCacheFileLRUTestBase):
+    def test_batch_v1_roundtrip_reuses_unpinned_tls_scratch_and_closes_executor(self):
+        num_pages, page_size, page_bytes = 16, 4, 256
+        cfg = _make_config(extra_config={"io_workers": 4, "max_size": 0})
+        storage_dir = os.path.join(self.tmpdir, "parallel_v1")
+        os.makedirs(storage_dir, exist_ok=True)
+        backend = HiCacheFile(cfg, file_path=storage_dir)
+
+        data = torch.arange(num_pages * page_bytes, dtype=torch.uint8).reshape(
+            num_pages, page_bytes
+        )
+        dummy_calls = 0
+
+        def get_dummy():
+            nonlocal dummy_calls
+            dummy_calls += 1
+            return torch.zeros(page_bytes, dtype=torch.uint8)
+
+        pool = SimpleNamespace(
+            page_size=page_size,
+            get_data_page=lambda offset, flat=True: data[offset // page_size].clone(),
+            get_dummy_flat_data_page=get_dummy,
+            set_from_flat_data_page=lambda offset, page: data[
+                offset // page_size
+            ].copy_(page),
+        )
+        backend.register_mem_pool_host(pool)
+        self.assertEqual(dummy_calls, 1)
+
+        keys = [f"k{i}" for i in range(num_pages)]
+        indices = torch.arange(num_pages * page_size, dtype=torch.int64)
+        self.assertEqual(backend.batch_set_v1(keys, indices), [True] * num_pages)
+
+        expected = data.clone()
+        data.zero_()
+        self.assertEqual(backend.batch_get_v1(keys, indices), [True] * num_pages)
+        # Runtime reads must reuse thread-local unpinned scratch buffers instead
+        # of calling get_dummy_flat_data_page() on every page.
+        self.assertEqual(dummy_calls, 1)
+        torch.testing.assert_close(data, expected)
+
+        self.assertIsNotNone(backend._io_executor)
+        backend.close()
+        self.assertIsNone(backend._io_executor)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

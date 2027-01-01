@@ -1040,13 +1040,19 @@ class HybridCacheController(BaseHiCacheController):
         ]
         return domain.can_fit_many_then(domain_requests, (), empty=empty)
 
-    def prefetch_rate_limited(self) -> bool:
+    def prefetch_rate_limited(self, need_tokens: int = 0) -> bool:
         if self.host_memory_mode == "buffer_only" and uses_shared_host_layout(
             self.mem_pool_host.anchor_entry.host_pool
         ):
             # Shared-arena occupancy includes the Full and SWA byte footprint.
+            if self.prefetch_tokens_occupied <= 0:
+                return False
+            if need_tokens > 0:
+                return (
+                    self.prefetch_tokens_occupied + need_tokens
+                ) > self.prefetch_capacity_limit
             return self.prefetch_tokens_occupied >= self.prefetch_capacity_limit
-        return super().prefetch_rate_limited()
+        return super().prefetch_rate_limited(need_tokens)
 
     def alloc_prefetch_host_buffers(
         self,

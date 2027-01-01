@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
 
@@ -9,6 +9,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
     from sglang.srt.mem_cache.radix_cache import RadixKey
 
 
@@ -17,6 +18,9 @@ class _StoragePrefetchRetry:
     immediate: bool
     storage_hit_end: Optional[int] = None
     due_step: Optional[int] = None
+    rate_limited: bool = False
+    requested_tokens: int = 0
+    handle: Optional[CacheRequestHandle] = None
 
 
 class StoragePrefetchRetries:
@@ -33,6 +37,63 @@ class StoragePrefetchRetries:
 
     def refetch(self, req_id: str, storage_hit_end: Optional[int] = None) -> None:
         self._pending[req_id] = _StoragePrefetchRetry(True, storage_hit_end)
+
+    def poll_rate_limited(
+        self,
+        req_id: str,
+        storage_hit_end: Optional[int] = None,
+        requested_tokens: int = 0,
+        handle: Optional[CacheRequestHandle] = None,
+    ) -> None:
+        # Never queried L3 yet; must not be cancelled at queue head or bypassed
+        # as "prefetch ready" while waiting for a prefetch quota slot.
+        self._pending[req_id] = _StoragePrefetchRetry(
+            True,
+            storage_hit_end,
+            rate_limited=True,
+            requested_tokens=requested_tokens,
+            handle=handle,
+        )
+
+    def is_rate_limited(self, req_id: str) -> bool:
+        retry = self._pending.get(req_id)
+        return retry is not None and retry.rate_limited
+
+    def rate_limited_requested_tokens(self, req_id: str) -> int:
+        retry = self._pending.get(req_id)
+        return (
+            retry.requested_tokens if (retry is not None and retry.rate_limited) else 0
+        )
+
+    def has_rate_limited(self) -> bool:
+        return any(retry.rate_limited for retry in self._pending.values())
+
+    def rate_limited_handles(self) -> list[CacheRequestHandle]:
+        return [
+            retry.handle
+            for retry in self._pending.values()
+            if retry.rate_limited and retry.handle is not None
+        ]
+
+    def pop_next_rate_limited(
+        self,
+        waiting_queue: list[Req],
+        can_issue: Callable[[int], bool],
+        attempted: Optional[set[str]] = None,
+    ) -> Optional[tuple[Req, Optional[int]]]:
+        if not waiting_queue or not self._pending:
+            return None
+        for req in waiting_queue:
+            if attempted is not None and req.rid in attempted:
+                continue
+            retry = self._pending.get(req.rid)
+            if retry is None or not retry.rate_limited:
+                continue
+            if not can_issue(retry.requested_tokens):
+                return None
+            self.cancel(req.rid)
+            return (req, retry.storage_hit_end)
+        return None
 
     def cancel(self, req_id: str) -> None:
         self._pending.pop(req_id, None)
@@ -60,7 +121,7 @@ class StoragePrefetchRetries:
         ready = []
         for req in waiting_queue:
             retry = self._pending.get(req.rid)
-            if retry is None:
+            if retry is None or retry.rate_limited:
                 continue
             if req.storage_prefetch_retry_attempts >= max_attempts:
                 self.cancel(req.rid)

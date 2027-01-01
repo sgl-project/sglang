@@ -86,6 +86,7 @@ def _staged_fixture(full_match=2):
     cache.enable_storage_metrics = False
     cache.storage_metrics_collector = None
     cache.ongoing_prefetch = {}
+    cache._prefetched_host_pins = {}
     cache._prefetch_outcome_stats = defaultdict(int)
     # Backup-retry state reset() sets; read by the tick of #47626 (inert here).
     cache._host_capacity_backup_retries = {}
@@ -111,7 +112,7 @@ def _staged_fixture(full_match=2):
     cc.get_hash_str = get_hash_str
     cc.prefetch_queue = Queue()
     cc.prefetch_tokens_occupied = 6
-    cc.prefetch_rate_limited = lambda: False
+    cc.prefetch_rate_limited = lambda need_tokens=0: False
     cc.load = Mock(return_value=None)
     cc.storage_backend = Mock()
     cc.storage_backend.batch_exists.return_value = 0
@@ -789,7 +790,7 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         cache, _, req = _staged_fixture()
         cache.host_memory_mode = "cache"
         cache.buffer_pipeline = None
-        cache.cache_controller.prefetch_rate_limited = lambda: True
+        cache.cache_controller.prefetch_rate_limited = lambda need_tokens=0: True
         tokens = array("q", range(10))
         cache.prefetch_from_storage(
             req.cache_request_handle,
@@ -800,9 +801,96 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         )
         self.assertEqual(cache.ongoing_prefetch, {})
         retries = cache.storage_prefetch_retries
-        self.assertEqual(retries.pop_ready([head, req], 2, 8), [])
-        self.assertEqual(retries.pop_ready([head, req], 2, 8), [])
-        self.assertEqual(retries.pop_ready([head, req], 2, 8), [(req, 10)])
+        # Rate-limited requests are gated behind quota, not cancelled at queue
+        # head or released via speculative poll_miss retries.
+        self.assertTrue(retries.is_rate_limited(req.rid))
+        self.assertTrue(cache.has_ongoing_prefetch(req.cache_request_handle))
+        self.assertEqual(retries.pop_ready([req, head], 2, 8), [])
+        self.assertTrue(retries.is_rate_limited(req.rid))
+        self.assertIsNone(retries.pop_next_rate_limited([head, req], lambda _: False))
+        self.assertEqual(
+            retries.pop_next_rate_limited([head, req], lambda need: need <= 8),
+            (req, 10),
+        )
+        self.assertFalse(retries.is_rate_limited(req.rid))
+
+    def test_prefetch_rate_limited_respects_need_tokens_and_avoids_starvation(self):
+        cache, _, _ = _staged_fixture()
+        cc = cache.cache_controller
+        cc.host_memory_mode = "cache"
+        cc.prefetch_capacity_limit = 100
+        cc.prefetch_tokens_occupied = 0
+        # A single request larger than the cap is allowed when idle.
+        self.assertFalse(HybridCacheController.prefetch_rate_limited(cc, 160))
+        cc.prefetch_tokens_occupied = 60
+        # Overshooting the cap is blocked while a fitting request passes.
+        self.assertTrue(HybridCacheController.prefetch_rate_limited(cc, 60))
+        self.assertFalse(HybridCacheController.prefetch_rate_limited(cc, 40))
+        self.assertFalse(HybridCacheController.prefetch_rate_limited(cc))
+        cc.prefetch_tokens_occupied = 100
+        self.assertTrue(HybridCacheController.prefetch_rate_limited(cc))
+
+    def test_rate_limited_cache_mode_gates_wait_complete_and_timeout_vote(self):
+        cache, _, req = _staged_fixture()
+        cache.host_memory_mode = "cache"
+        cache.buffer_pipeline = None
+        cache.pp_rank = 0
+        cache.prefetch_timeout_base = 1.0
+        cache.prefetch_timeout_per_page = 0.25
+        cache.cache_controller.prefetch_rate_limited = lambda need_tokens=0: True
+        cache.cache_controller.pp_prefetch_decisions = {}
+        _arm_tick(cache)
+        reduces = []
+        cache._all_reduce = lambda tensor, op: reduces.append((tensor.tolist(), op))
+
+        tokens = array("q", range(10))
+        handle = req.cache_request_handle
+        cache.prefetch_from_storage(
+            handle, 0, tokens[2:], matched_prefix_tokens=tokens[:2], storage_hit_end=10
+        )
+
+        cache.prefetch_stop_policy = "wait_complete"
+        self.assertFalse(cache.check_prefetch_progress(handle))
+
+        cache.prefetch_stop_policy = "timeout"
+        with patch("time.perf_counter", return_value=100.0):
+            self.assertFalse(cache.check_prefetch_progress(handle))
+            cache.check_hicache_events()
+        self.assertEqual(reduces[-1][0], [0])
+        with patch("time.perf_counter", return_value=200.0):
+            # Local clock alone never expires without the rank-synced tick vote.
+            self.assertFalse(cache.check_prefetch_progress(handle))
+            cache.check_hicache_events()
+            self.assertEqual(reduces[-1][0], [1])
+            self.assertTrue(cache.check_prefetch_progress(handle))
+        self.assertFalse(cache.storage_prefetch_retries.is_rate_limited(handle.rid))
+
+    def test_cache_mode_prefetched_host_pin_released_on_admission_and_discard(self):
+        cache, _, req = _staged_fixture()
+        cache.host_memory_mode = "cache"
+        cache.buffer_pipeline = None
+        cache.queued_backups = {}
+        cache.ongoing_write_through = {}
+        cache.ongoing_load_back = {}
+        cache.ongoing_backup = {}
+        cache.dec_host_lock_ref = Mock()
+        handle = req.cache_request_handle
+        cache.cache_controller.prefetch_tokens_occupied = 32
+        cache._prefetched_host_pins[handle] = (7, "lock-token", 32)
+        self.assertTrue(cache.transfers_in_flight())
+
+        cache.finish_storage_prefetch_admission(
+            handle, fulfilled_tokens=32, reason=None
+        )
+        cache.dec_host_lock_ref.assert_called_once_with(7, "lock-token")
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
+        self.assertFalse(cache.transfers_in_flight())
+
+        cache.cache_controller.prefetch_tokens_occupied = 16
+        cache._prefetched_host_pins[handle] = (9, "lock-token-2", 16)
+        cache.discard_storage_prefetch_accounting(handle)
+        cache.dec_host_lock_ref.assert_called_with(9, "lock-token-2")
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
 
     def test_staged_hold_drops_after_bounded_admission_deferrals(self):
         """A hold that cannot be materialized after max_staged_admission_defers

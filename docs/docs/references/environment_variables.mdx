@@ -323,6 +323,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | `SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE` | Max size for HiCache file-backend LRU eviction (accepts SI/IEC suffixes; `0` disables eviction). | Not set (eviction off) |
 | `SGLANG_HICACHE_FILE_BACKEND_EVICTION_RATIO` | Target fraction to evict down to when the file-backend max size is reached. | `0.9` |
 | `SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE` | Minimum free space to keep on the file-backend volume (accepts SI/IEC suffixes). | `0` |
+| `SGLANG_HICACHE_FILE_IO_WORKERS` | Worker threads for parallel page reads and writes in `HiCacheFile` (`1` disables pooling). | `8` |
 | `SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR` | Storage directory for the HiCache NIXL backend. | Not set |
 
 

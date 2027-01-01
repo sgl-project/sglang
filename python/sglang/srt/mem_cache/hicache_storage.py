@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
@@ -1160,6 +1161,23 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
         )
+        # Per-pool (shape, dtype) captured once at registration so runtime reads
+        # reuse unpinned thread-local scratch buffers instead of calling
+        # get_dummy_flat_data_page() (torch.zeros(..., pin_memory=True) -> cudaHostAlloc).
+        self._pool_page_specs: dict[str, tuple[torch.Size, torch.dtype]] = {}
+        self._read_tls = threading.local()
+        workers_raw = (storage_config.extra_config or {}).get("io_workers")
+        if workers_raw is None:
+            workers_raw = envs.SGLANG_HICACHE_FILE_IO_WORKERS.get()
+        self._io_workers = max(1, int(workers_raw))
+        self._io_executor: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(
+                max_workers=self._io_workers,
+                thread_name_prefix=f"hicache_file_io_tp{tp_rank}",
+            )
+            if self._io_workers > 1
+            else None
+        )
 
     def _validate_unified_page_bytes(self, page_bytes: int) -> None:
         if self._unified_chunk_spans is not None:
@@ -1169,31 +1187,60 @@ class HiCacheFile(HiCacheStorage):
                     f"Unified chunk spans cover {expected} bytes, but the page has {page_bytes}."
                 )
 
+    def _cache_pool_page_spec(self, pool_name, host_pool: HostKVCache) -> torch.Tensor:
+        dummy = host_pool.get_dummy_flat_data_page()
+        self._pool_page_specs[pool_name] = (dummy.shape, dummy.dtype)
+        return dummy
+
+    def _get_read_scratch(self, pool_name, host_pool: HostKVCache) -> torch.Tensor:
+        spec = self._pool_page_specs.get(pool_name)
+        if spec is None:
+            dummy = self._cache_pool_page_spec(pool_name, host_pool)
+            spec = (dummy.shape, dummy.dtype)
+        bufs = getattr(self._read_tls, "bufs", None)
+        if bufs is None:
+            bufs = {}
+            self._read_tls.bufs = bufs
+        key = (pool_name, spec)
+        buf = bufs.get(key)
+        if buf is None:
+            shape, dtype = spec
+            buf = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=False)
+            bufs[key] = buf
+        return buf
+
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
+        if not hasattr(self, "registered_pools"):
+            self.registered_pools = {}
+        self.registered_pools[PoolName.KV] = mem_pool_host
         if self._unified_pool_plans is not None:
-            self._validate_pool_page_bytes(
-                PoolName.KV, mem_pool_host.get_dummy_flat_data_page()
-            )
-        elif self._unified_chunk_spans is not None:
-            self._validate_unified_page_bytes(
-                mem_pool_host.page_unified_layout.bytes_per_page
-            )
+            dummy = self._cache_pool_page_spec(PoolName.KV, mem_pool_host)
+            self._validate_pool_page_bytes(PoolName.KV, dummy)
+        else:
+            if hasattr(mem_pool_host, "get_dummy_flat_data_page"):
+                self._cache_pool_page_spec(PoolName.KV, mem_pool_host)
+            if self._unified_chunk_spans is not None:
+                self._validate_unified_page_bytes(
+                    mem_pool_host.page_unified_layout.bytes_per_page
+                )
         super().register_mem_pool_host(mem_pool_host)
 
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         if self._unified_pool_plans is not None:
-            self._validate_pool_page_bytes(
-                host_pool_name, host_pool.get_dummy_flat_data_page()
-            )
-        elif self._unified_suffixes is not None:
-            if host_pool_name != PoolName.KV:
-                raise NotImplementedError(
-                    "Unified file storage does not support sidecar pools."
-                )
-            if self._unified_chunk_spans is not None:
-                self._validate_unified_page_bytes(
-                    host_pool.page_unified_layout.bytes_per_page
-                )
+            dummy = self._cache_pool_page_spec(host_pool_name, host_pool)
+            self._validate_pool_page_bytes(host_pool_name, dummy)
+        else:
+            if hasattr(host_pool, "get_dummy_flat_data_page"):
+                self._cache_pool_page_spec(host_pool_name, host_pool)
+            if self._unified_suffixes is not None:
+                if host_pool_name != PoolName.KV:
+                    raise NotImplementedError(
+                        "Unified file storage does not support sidecar pools."
+                    )
+                if self._unified_chunk_spans is not None:
+                    self._validate_unified_page_bytes(
+                        host_pool.page_unified_layout.bytes_per_page
+                    )
         super().register_mem_host_pool_v2(host_pool, host_pool_name)
 
     def _validate_pool_page_bytes(self, name: str, page: torch.Tensor) -> None:
@@ -1358,7 +1405,15 @@ class HiCacheFile(HiCacheStorage):
             reserved = True
 
             tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
-            value.contiguous().view(dtype=torch.uint8).numpy().tofile(tmp_path)
+            raw = memoryview(value.contiguous().view(dtype=torch.uint8).numpy())
+            with open(tmp_path, "wb", buffering=0) as f:
+                written = 0
+                total = raw.nbytes
+                while written < total:
+                    n = f.write(raw[written:])
+                    if not n:
+                        raise IOError(f"Short write for {suffixed}")
+                    written += n
             os.replace(tmp_path, tensor_path)
             self._evictor.commit(suffixed)
             if self.metadata_cache is not None:
@@ -1520,13 +1575,12 @@ class HiCacheFile(HiCacheStorage):
 
     def _read_page(self, pool_name: str, key: str, host_pool, page_offset: int) -> bool:
         """Read one page from storage into host_pool at page_offset."""
+        scratch = self._get_read_scratch(pool_name, host_pool)
         if self._unified_pool_plans is not None:
-            data_page = self._get_page(
-                key, host_pool.get_dummy_flat_data_page(), pool_name
-            )
+            data_page = self._get_page(key, scratch, pool_name)
         else:
             storage_key = self._log_key(pool_name, key)
-            data_page = self.get(storage_key, host_pool.get_dummy_flat_data_page())
+            data_page = self.get(storage_key, scratch)
         if data_page is None:
             return False
         host_pool.set_from_flat_data_page(page_offset, data_page)
@@ -1544,6 +1598,7 @@ class HiCacheFile(HiCacheStorage):
 
     def _batch_io_v2(self, transfers: List[PoolTransfer], op_fn):
         results: dict[str, List[bool]] = {}
+        tasks: list[tuple[str, int, str, Any, int]] = []
         for transfer in transfers:
             host_pool = self.registered_pools[transfer.name]
             keys = transfer.keys or []
@@ -1562,11 +1617,59 @@ class HiCacheFile(HiCacheStorage):
                 results[transfer.name] = [False] * len(keys)
                 continue
 
-            results[transfer.name] = [
-                op_fn(transfer.name, key, host_pool, host_indices[i * page_size].item())
-                for i, key in enumerate(keys)
+            results[transfer.name] = [False] * len(keys)
+            if not keys:
+                continue
+            offsets = host_indices[::page_size].tolist()
+            for i, (key, offset) in enumerate(zip(keys, offsets)):
+                tasks.append((transfer.name, i, key, host_pool, int(offset)))
+
+        if not tasks:
+            return results
+
+        if self._io_executor is not None and len(tasks) > 1:
+            num_workers = min(self._io_workers, len(tasks))
+            chunk_size = (len(tasks) + num_workers - 1) // num_workers
+
+            def _run_chunk(chunk):
+                return [
+                    (t_name, idx, op_fn(t_name, key, hp, off))
+                    for t_name, idx, key, hp, off in chunk
+                ]
+
+            futures = [
+                self._io_executor.submit(_run_chunk, tasks[s : s + chunk_size])
+                for s in range(0, len(tasks), chunk_size)
             ]
+            for fut in futures:
+                for t_name, idx, ok in fut.result():
+                    results[t_name][idx] = ok
+        else:
+            for t_name, idx, key, hp, off in tasks:
+                results[t_name][idx] = op_fn(t_name, key, hp, off)
         return results
+
+    def batch_get_v1(
+        self,
+        keys: List[str],
+        host_indices: torch.Tensor,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
+        return self.batch_get_v2(
+            [PoolTransfer(name=PoolName.KV, keys=keys, host_indices=host_indices)],
+            extra_info=extra_info,
+        )[PoolName.KV]
+
+    def batch_set_v1(
+        self,
+        keys: List[str],
+        host_indices: torch.Tensor,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
+        return self.batch_set_v2(
+            [PoolTransfer(name=PoolName.KV, keys=keys, host_indices=host_indices)],
+            extra_info=extra_info,
+        )[PoolName.KV]
 
     def batch_get_v2(
         self,
@@ -1581,6 +1684,11 @@ class HiCacheFile(HiCacheStorage):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> dict[str, List[bool]]:
         return self._batch_io_v2(transfers, self._write_page)
+
+    def close(self) -> None:
+        if self._io_executor is not None:
+            self._io_executor.shutdown(wait=True)
+            self._io_executor = None
 
     def clear(self) -> bool:
         try:
