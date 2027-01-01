@@ -1116,8 +1116,10 @@ class ServerArgs(DisaggServerArgsMixin):
         if (self.direct_gpu_weight_loading and self.dit_cpu_offload is None) or (
             self.use_fsdp_inference
             and self.num_gpus > 1
-            # with data parallelism the FSDP mesh would span the replicas
-            and self.dp_size == 1
+            # FSDP shards across same-(dp, pp, tp) ranks; keep component offload
+            # only when no redundant intra-replica ranks remain to shard over.
+            and self.num_gpus // max(1, self.dp_size)
+            > (self.tp_size or 1) * max(1, self.pp_size)
             and self.dit_cpu_offload is None
             # a GGUF or pre-quantized override may not support FSDP
             and self.transformer_weights_path is None
@@ -1873,27 +1875,6 @@ class ServerArgs(DisaggServerArgsMixin):
             # CPU platform reuse num_gpus to represent num cpu numa nodes as devices
             self.num_gpus = self.tp_size
 
-        hsdp_replicate_explicit = self.is_arg_explicitly_set("hsdp_replicate_dim")
-        hsdp_shard_explicit = self.is_arg_explicitly_set("hsdp_shard_dim")
-        if (
-            self.dp_size > 1
-            and not hsdp_replicate_explicit
-            and not hsdp_shard_explicit
-            and self.num_gpus % self.dp_size == 0
-        ):
-            # Keep FSDP sharding strictly within each DP replica by default.
-            self.hsdp_replicate_dim = self.dp_size
-            self.hsdp_shard_dim = self.num_gpus // self.dp_size
-        elif self.hsdp_shard_dim is None:
-            if (
-                hsdp_replicate_explicit
-                and self.hsdp_replicate_dim > 0
-                and self.num_gpus % self.hsdp_replicate_dim == 0
-            ):
-                self.hsdp_shard_dim = self.num_gpus // self.hsdp_replicate_dim
-            else:
-                self.hsdp_shard_dim = self.num_gpus
-
         resolved = self._resolve_cfg_and_sp_degrees()
         self.enable_cfg_parallel = resolved.enable_cfg_parallel
         self.cfg_parallel_degree = resolved.cfg_parallel_degree
@@ -1984,6 +1965,53 @@ class ServerArgs(DisaggServerArgsMixin):
         if current_platform.is_cpu():
             # On CPU, the number of GPUs is determined by the TP and SP degrees.
             self.num_gpus = self.tp_size * self.sp_degree
+
+        fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
+        if self.hsdp_shard_dim is None:
+            if (
+                self.use_fsdp_inference
+                and self.dp_size > 1
+                and self.hsdp_replicate_dim > 1
+            ):
+                raise ValueError(
+                    "With --dp-size > 1, --hsdp-replicate-dim is scoped within "
+                    "each DP replica's non-TP domain (sp_degree * "
+                    f"cfg_parallel_degree = {fsdp_domain_size}) rather than "
+                    f"across global DP replicas (got dp_size={self.dp_size}, "
+                    f"hsdp_replicate_dim={self.hsdp_replicate_dim}). Omit "
+                    "--hsdp-replicate-dim to default to hsdp_replicate_dim=1, "
+                    f"hsdp_shard_dim={fsdp_domain_size}, or pass "
+                    "--hsdp-shard-dim explicitly to confirm intra-replica HSDP."
+                )
+            fsdp_bound = (
+                fsdp_domain_size
+                if self.tp_size > 1 or self.dp_size > 1 or self.pp_size > 1
+                else self.num_gpus
+            )
+            if (
+                self.hsdp_replicate_dim > 1
+                and fsdp_bound % self.hsdp_replicate_dim == 0
+            ):
+                self.hsdp_shard_dim = fsdp_bound // self.hsdp_replicate_dim
+            else:
+                self.hsdp_shard_dim = fsdp_bound
+
+        if (
+            self.use_fsdp_inference
+            and self.tp_size > 1
+            and fsdp_domain_size == 1
+            and not self.is_arg_explicitly_set("use_fsdp_inference")
+        ):
+            logger.warning(
+                "Disabling automatic use_fsdp_inference because no intra-replica "
+                "non-TP ranks remain to shard over (tp_size=%d, dp_size=%d, "
+                "sp_degree=%d, cfg_parallel_degree=%d).",
+                self.tp_size,
+                self.dp_size,
+                self.sp_degree,
+                self.cfg_parallel_degree,
+            )
+            self.use_fsdp_inference = False
 
     def _dit_arch_config(self):
         dit_config = getattr(self.pipeline_config, "dit_config", None)
@@ -2960,13 +2988,20 @@ class ServerArgs(DisaggServerArgsMixin):
             "--hsdp-replicate-dim",
             type=int,
             default=ServerArgs.hsdp_replicate_dim,
-            help="The data parallelism size.",
+            help=(
+                "HSDP replicate dimension (scoped within each DP replica's "
+                "non-TP domain when --dp-size, --tp-size, or --pp-size > 1)."
+            ),
         )
         parser.add_argument(
             "--hsdp-shard-dim",
             type=int,
             default=None,
-            help="The data parallelism shards. Defaults to num_gpus if not specified.",
+            help=(
+                "HSDP shard dimension. Defaults to the non-TP intra-replica "
+                "domain (or num_gpus when dp=tp=pp=1) divided by "
+                "--hsdp-replicate-dim."
+            ),
         )
         parser.add_argument(
             "--dist-timeout",
@@ -4726,24 +4761,6 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"num_gpus ({self.num_gpus}) must be >= and divisible by sp_degree ({self.sp_degree})"
             )
 
-        if (
-            self.hsdp_replicate_dim < 1
-            or self.hsdp_replicate_dim > self.num_gpus
-            or self.num_gpus % self.hsdp_replicate_dim != 0
-        ):
-            raise ValueError(
-                f"num_gpus ({self.num_gpus}) must be >= and divisible by hsdp_replicate_dim ({self.hsdp_replicate_dim})"
-            )
-
-        if (
-            self.hsdp_shard_dim < 1
-            or self.hsdp_shard_dim > self.num_gpus
-            or self.num_gpus % self.hsdp_shard_dim != 0
-        ):
-            raise ValueError(
-                f"num_gpus ({self.num_gpus}) must be >= and divisible by hsdp_shard_dim ({self.hsdp_shard_dim})"
-            )
-
         if self.dp_size < 1:
             raise ValueError("--dp-size must be a natural number")
 
@@ -4752,34 +4769,45 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"num_gpus ({self.num_gpus}) must be divisible by dp_size ({self.dp_size})"
             )
 
-        if self.use_fsdp_inference and self.tp_size > 1:
-            if self.is_arg_explicitly_set("use_fsdp_inference"):
-                raise ValueError(
-                    "--use-fsdp-inference cannot be combined with --tp-size > 1 "
-                    "yet because the flat HSDP mesh would span tensor-parallel "
-                    "shards; disable --use-fsdp-inference or set --tp-size 1."
-                )
-            logger.warning(
-                "--tp-size=%d is set, automatically disabling use_fsdp_inference "
-                "because the flat HSDP mesh would span tensor-parallel shards.",
-                self.tp_size,
+        fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
+        scoped_fsdp = self.tp_size > 1 or self.dp_size > 1 or self.pp_size > 1
+        if (
+            scoped_fsdp
+            and self.use_fsdp_inference
+            and self.tp_size > 1
+            and fsdp_domain_size == 1
+        ):
+            raise ValueError(
+                "--use-fsdp-inference cannot shard across --tp-size "
+                "boundaries and requires sp_degree * cfg_parallel_degree > 1 "
+                f"(got tp_size={self.tp_size}, dp_size={self.dp_size}, "
+                f"sp_degree={self.sp_degree}, "
+                f"cfg_parallel_degree={self.cfg_parallel_degree})"
             )
-            self.use_fsdp_inference = False
 
-        if self.use_fsdp_inference:
-            if self.hsdp_replicate_dim * self.hsdp_shard_dim != self.num_gpus:
+        fsdp_bound = fsdp_domain_size if scoped_fsdp else self.num_gpus
+        bound_label = (
+            f"FSDP domain size (sp_degree * cfg_parallel_degree = {fsdp_bound})"
+            if scoped_fsdp
+            else f"num_gpus ({fsdp_bound})"
+        )
+        for dim_name, dim_value in (
+            ("hsdp_replicate_dim", self.hsdp_replicate_dim),
+            ("hsdp_shard_dim", self.hsdp_shard_dim),
+        ):
+            if dim_value < 1 or dim_value > fsdp_bound or fsdp_bound % dim_value != 0:
                 raise ValueError(
-                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
-                    f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
-                    f"num_gpus ({self.num_gpus}) when --use-fsdp-inference is enabled"
+                    f"{bound_label} must be >= and divisible by {dim_name} ({dim_value})"
                 )
-            if self.hsdp_replicate_dim % self.dp_size != 0:
-                raise ValueError(
-                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) must be "
-                    f"divisible by dp_size ({self.dp_size}) when "
-                    "--use-fsdp-inference is enabled so FSDP does not shard "
-                    "across data-parallel replicas"
-                )
+        if (
+            self.use_fsdp_inference
+            and self.hsdp_replicate_dim * self.hsdp_shard_dim != fsdp_bound
+        ):
+            raise ValueError(
+                f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
+                f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
+                f"{bound_label} when --use-fsdp-inference is enabled"
+            )
 
         if self.dp_size > 1 and self.disagg_role != RoleType.MONOLITHIC:
             raise ValueError(
