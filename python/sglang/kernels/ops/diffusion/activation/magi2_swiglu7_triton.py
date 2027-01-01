@@ -4,7 +4,7 @@
 Computes ``g = clamp(gate, max=limit); u = clamp(up, -limit, limit);``
 ``out = (g * sigmoid(alpha * g) * (u + 1)).to(x.dtype)`` in FP32 in a single
 pass over ``x [..., 2 * F]``, avoiding the full FP32 intermediate allocations of
-eager ``_swiglu``. Portable across CUDA and ROCm (HIP).
+eager ``_swiglu``. Portable across CUDA, ROCm (HIP), and Ascend NPU.
 """
 
 from __future__ import annotations
@@ -12,7 +12,61 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+if torch.version.cuda is not None or torch.version.hip is not None:
+    from triton.language.extra.cuda import libdevice
+else:
+    libdevice = None
+
+_NPU_VECTORCORE_CACHE: dict[int, int] = {}
+
+
+def _npu_num_vectorcore(device_index: int) -> int:
+    cached = _NPU_VECTORCORE_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    try:
+        import triton.runtime.driver as driver
+
+        props = driver.active.utils.get_device_properties(device_index)
+        val = max(1, int(props.get("num_vectorcore", 48)))
+        _NPU_VECTORCORE_CACHE[device_index] = val
+        return val
+    except Exception:
+        return 48
+
+
+@triton.jit(do_not_specialize=["rows", "F", "num_programs"])
+def _magi2_swiglu7_contiguous_npu_kernel(
+    x_ptr,
+    out_ptr,
+    rows,
+    F,
+    alpha,
+    limit,
+    num_programs,
+    BLOCK_N: tl.constexpr,
+    TILES_PER_ROW: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    total_tiles = rows.to(tl.int64) * TILES_PER_ROW
+    F64 = F.to(tl.int64)
+    col_step = tl.arange(0, BLOCK_N)
+    tile_idx = pid
+    while tile_idx < total_tiles:
+        row = tile_idx // TILES_PER_ROW
+        tile = (tile_idx % TILES_PER_ROW).to(tl.int32)
+        cols = tile * BLOCK_N + col_step
+        mask = cols < F
+        base_x = x_ptr + row * (2 * F64)
+        gate = tl.load(base_x + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(base_x + F64 + cols, mask=mask, other=0.0).to(tl.float32)
+        gate = tl.minimum(gate, limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+        sig = 1.0 / (1.0 + tl.exp(-(alpha * gate)))
+        y = gate * sig * (up + 1.0)
+        tl.store(out_ptr + row * F64 + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
+        tile_idx += num_programs
 
 
 @triton.jit(do_not_specialize=["rows", "F"])
@@ -68,6 +122,35 @@ def magi2_swiglu7_contiguous(
     out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
     rows = out.numel() // half if half > 0 else 0
     if rows == 0 or half == 0:
+        return out
+
+    if x.device.type == "npu":
+        if x.dtype == torch.float32:
+            block_n = 2048 if half >= 2048 else max(16, triton.next_power_of_2(half))
+        else:
+            block_n = (
+                4096
+                if half >= 4096
+                else max(16, min(2048, triton.next_power_of_2(half)))
+            )
+        tiles_per_row = triton.cdiv(half, block_n)
+        total_tiles = rows * tiles_per_row
+        dev_idx = (
+            x.device.index if x.device.index is not None else torch.npu.current_device()
+        )
+        num_programs = min(_npu_num_vectorcore(dev_idx) * 8, total_tiles, 65535)
+        with torch.npu.device(dev_idx):
+            _magi2_swiglu7_contiguous_npu_kernel[(num_programs,)](
+                x,
+                out,
+                rows,
+                half,
+                float(alpha),
+                float(limit),
+                num_programs,
+                BLOCK_N=block_n,
+                TILES_PER_ROW=tiles_per_row,
+            )
         return out
 
     block_n = 2048 if half >= 2048 else min(1024, triton.next_power_of_2(half))

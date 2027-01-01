@@ -505,7 +505,15 @@ def _linear(in_dim, out_dim, modalities=1):
 def _swiglu(x):
     # Contiguous halves in dense, shared and modality-specific projections.
     if (
-        x.is_cuda
+        (
+            x.is_cuda
+            or (
+                magi2_npu.is_npu_tensor(x)
+                and _npu_dit_triton_available()
+                and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and x.shape[-1] % 2 == 0
+            )
+        )
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and request_allows("lossless")
@@ -707,6 +715,26 @@ def _pre_norm(norm, x, ids):
             eps=norm.eps,
             out_dtype=x.dtype,
         )
+    if (
+        magi2_npu.is_npu_tensor(x)
+        and _npu_dit_triton_available()
+        and x.ndim in (2, 3)
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and request_allows("high")
+        and (ids is None or ids.device == x.device)
+    ):
+        from sglang.kernels.ops.diffusion import magi2_modality_rmsnorm
+
+        return magi2_modality_rmsnorm(
+            x,
+            norm.weight,
+            ids,
+            num_modality=norm.num_modality,
+            eps=norm.eps,
+            out_dtype=x.dtype,
+        )
     if magi2_npu.is_npu_tensor(x) and len(x) > 4096 and not torch.is_grad_enabled():
         # Bound the FP32 square, normalization and modality weight gather.
         out = torch.empty_like(x)
@@ -878,6 +906,13 @@ def _npu_triton_available():
     from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
     return is_ascend_950() and find_spec("triton") is not None
+
+
+@lru_cache(maxsize=1)
+def _npu_dit_triton_available():
+    from importlib.util import find_spec
+
+    return find_spec("triton") is not None
 
 
 class _HyperConnection(nn.Module):
@@ -1068,16 +1103,18 @@ class _HyperConnection(nn.Module):
                 mix = mix / (mix.sum(-1, keepdim=True) + 1e-12)
         triton_mix = (
             npu_mhc
-            and _npu_triton_available()
+            and _npu_dit_triton_available()
             and streams.dtype == torch.bfloat16
             and streams.shape[-1] == 6144
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
             and request_allows("high")
         )
         if triton_mix:
             from sglang.kernels.ops.diffusion.modulate.magi2_mhc_triton import (
                 _launch_pre_mix_1d,
-                _mhc_pre_mix_rmsnorm_1pass_kernel,
                 magi2_mhc_post_mix,
+                magi2_mhc_pre_mix_rmsnorm_npu,
             )
 
             x = streams.new_empty((len(streams), streams.shape[-1]))
@@ -1089,24 +1126,22 @@ class _HyperConnection(nn.Module):
                 and norm.weight.is_contiguous()
                 and (
                     norm.num_modality == 1
-                    or (ids is not None and ids.numel() in (1, len(streams)))
+                    or (
+                        ids is not None
+                        and ids.device == streams.device
+                        and ids.numel() in (1, len(streams))
+                    )
                 )
             )
             if fuse_norm:
-                _mhc_pre_mix_rmsnorm_1pass_kernel[(len(streams),)](
-                    streams.contiguous(),
-                    pre_weight.contiguous(),
+                magi2_mhc_pre_mix_rmsnorm_npu(
+                    streams,
+                    pre_weight,
                     norm.weight,
-                    ids.contiguous() if norm.num_modality > 1 else streams,
-                    x,
-                    len(streams),
-                    float(norm.eps),
-                    C=6144,
-                    NUM_STREAM=4,
-                    BLOCK_C=8192,
-                    NUM_MODALITY=norm.num_modality,
-                    IDS_SCALAR=ids is not None and ids.numel() == 1,
-                    num_warps=8,
+                    ids if norm.num_modality > 1 else None,
+                    num_modality=norm.num_modality,
+                    eps=float(norm.eps),
+                    out=x,
                 )
                 logger.info_once(
                     "[magi2] fused mHC pre-mix and branch RMSNorm executed"

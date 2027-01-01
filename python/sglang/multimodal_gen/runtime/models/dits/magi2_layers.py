@@ -383,7 +383,15 @@ class Magi2ModalityRMSNorm(nn.Module):
                 )[0].to(dtype)
             return out
         if (
-            x.is_cuda
+            (
+                x.is_cuda
+                or (
+                    current_platform.is_npu()
+                    and x.device.type == "npu"
+                    and _TRITON_AVAILABLE
+                    and (modality_ids is None or modality_ids.device == x.device)
+                )
+            )
             and x.ndim in (2, 3)
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
