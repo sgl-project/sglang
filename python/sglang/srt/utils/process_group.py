@@ -15,7 +15,10 @@
 
 from __future__ import annotations
 
+import functools
+import os
 import pickle
+from importlib.metadata import entry_points
 from typing import Any, Optional
 
 import numpy as np
@@ -187,6 +190,35 @@ def point_to_point_pyobj(
     return []
 
 
+def _engine_nccl_backend(backend: Any) -> Any:
+    """The NCCL implementation sglang workers run, for a group that joins them.
+
+    sglang workers default to legacy NCCL (``TORCH_DIST_USE_NCCL2=0``, set before
+    they import torch). A trainer process has usually imported torch without it,
+    so under Torch 2.15 its ``"nccl"`` resolves to nccl2, and an nccl2 rank and a
+    legacy rank never finish initializing a group together: the weight-update
+    group hangs. Name the legacy implementation explicitly unless nccl2 was opted
+    into, so both sides match whatever each process imported.
+    """
+    if (
+        isinstance(backend, str)
+        and backend.lower() == "nccl"
+        and os.environ.get("TORCH_DIST_USE_NCCL2", "0") == "0"
+        and _has_legacy_nccl_backend()
+    ):
+        return "nccl-legacy"
+    return backend
+
+
+@functools.lru_cache(maxsize=None)
+def _has_legacy_nccl_backend() -> bool:
+    # Torch 2.15+ registers "nccl-legacy" through an entry point on first use.
+    return any(
+        ep.name == "nccl-legacy"
+        for ep in entry_points(group="torch.distributed.backends")
+    )
+
+
 # Copy from pytorch and OpenRLHF to allow creating multiple main groups.
 # https://github.com/pytorch/pytorch/blob/main/torch/distributed/distributed_c10d.py
 # https://github.com/OpenRLHF/OpenRLHF/blob/main/openrlhf/utils/distributed_util.py
@@ -221,7 +253,7 @@ def init_custom_process_group(
         init_method = "env://"
 
     if backend:
-        backend = Backend(backend)
+        backend = Backend(_engine_nccl_backend(backend))
     else:
         backend = Backend("undefined")
 
