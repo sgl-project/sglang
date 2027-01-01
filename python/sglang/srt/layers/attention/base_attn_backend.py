@@ -171,6 +171,15 @@ class AttentionBackend(ABC):
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
 
+    def get_fused_kv_store_target(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return 2D slot-row ``(k_cache, v_cache, cache_loc)`` when a fused op may store KV."""
+        return None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 

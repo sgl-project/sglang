@@ -347,6 +347,7 @@ register_cuda_fused_op(
     "attention.muse_spark_qk_norm_rope_store",
     "sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store:FusedQKNorm",
     KernelBackend.TRITON,
+    KernelBackend.JIT,
     KernelBackend.HELION,
 )
 # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.

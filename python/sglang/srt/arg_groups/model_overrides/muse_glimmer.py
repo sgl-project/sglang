@@ -113,16 +113,21 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
         if cfg.fp4_gemm_runner_backend == "auto":
             return {"fp4_gemm_runner_backend": "marlin"}
         return {}
+    if cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None:
+        return {}
+
+    overrides: dict[str, Any] = {}
+    if cfg.enable_fused_qk_norm_rope is None:
+        overrides["enable_fused_qk_norm_rope"] = True
+
     if (
-        cfg.enable_deterministic_inference
-        or cfg.rl_on_policy_target is not None
-        or not is_attention_backend_not_set(cfg)
+        not is_attention_backend_not_set(cfg)
         or cfg.enable_mis
         or (cfg.speculative_algorithm or "").upper() == "DSPARK"
         or _uses_page_tree_spec(cfg)
         or not _has_fa4_runtime_deps()
     ):
-        return {}
+        return overrides
 
     compute_dtype = model_config_of(server_args).dtype
     if not _kv_dtype_matches_compute(
@@ -132,7 +137,7 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
         model_path=cfg.model_path,
         revision=cfg.revision,
     ):
-        return {}
+        return overrides
 
     if cfg.speculative_draft_attention_backend in (None, "fa4"):
         if cfg.speculative_draft_model_path is not None:
@@ -142,7 +147,7 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
 
             draft_hf_config = _load_draft_hf_config(cfg)
             if draft_hf_config is None:
-                return {}
+                return overrides
             draft_dtype = _get_and_verify_dtype(
                 get_hf_text_config(draft_hf_config), cfg.dtype
             )
@@ -153,7 +158,7 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
                 model_path=cfg.speculative_draft_model_path,
                 revision=cfg.speculative_draft_model_revision,
             ):
-                return {}
+                return overrides
         elif cfg.speculative_draft_kv_cache_dtype is not None:
             if not _kv_dtype_matches_compute(
                 cfg.speculative_draft_kv_cache_dtype,
@@ -162,7 +167,8 @@ def _muse_glimmer_sm120_overrides(server_args: Any, hf_config: Any) -> dict:
                 model_path=cfg.model_path,
                 revision=cfg.revision,
             ):
-                return {}
+                return overrides
 
     logger.info("Use fa4 as the attention backend on SM120 for Muse Glimmer")
-    return {"attention_backend": "fa4"}
+    overrides["attention_backend"] = "fa4"
+    return overrides
