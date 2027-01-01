@@ -863,7 +863,7 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
                     architecture, base_module._BIDIRECTIONAL_IMAGE_BLOCK_ARCHS
                 )
                 self.assertEqual(
-                    gemma4_module._gemma4_default_attention_backend(
+                    gemma4_module._gemma4_builtin_default_attention_backend(
                         architecture == "DiffusionGemmaForBlockDiffusion"
                     ),
                     "triton",
