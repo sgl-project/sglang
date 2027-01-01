@@ -333,14 +333,14 @@ class DotsToolDetector(BaseFormatDetector):
             )
             self.streamed_args_for_tool[self.current_tool_id] += argument_diff
 
-    def flush_pending_normal_text(self) -> str:
+    def finish(self, tools: list[Tool]) -> StreamingParseResult:
         """Flush a partial opening marker as plain text at end of stream."""
         if not self._buffer or self.bot_token in self._buffer:
-            return ""
+            return StreamingParseResult()
 
         normal_text = self._buffer.replace(self.eot_token, "")
         self._buffer = ""
-        return normal_text
+        return StreamingParseResult(normal_text=normal_text)
 
     def supports_structural_tag(self) -> bool:
         return False
