@@ -722,10 +722,14 @@ def maybe_load_fsdp_model(
             )
         weight_load_plan = replace(weight_load_plan, may_read_in_parallel=False)
     rehearsal = None
-    if (
-        weight_load_plan.load_full_state_dict_on_device
-        or weight_load_plan.may_read_in_parallel
-    ) and weights_iterator is None:
+    # The other readers of a direct load use neither the plan nor the dtypes.
+    if weights_iterator is None and (
+        weight_load_plan.may_read_in_parallel
+        or (
+            weight_load_plan.load_full_state_dict_on_device
+            and envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+        )
+    ):
         if preprocess_loaded_state_dict is not None:
             rehearsal = rehearse_preprocessing(
                 preprocess_loaded_state_dict, weight_dir_list, loaded_keys_filter
