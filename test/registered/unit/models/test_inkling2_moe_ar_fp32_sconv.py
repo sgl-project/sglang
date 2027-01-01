@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
 from sglang.srt.layers import flashinfer_comm_fusion
 from sglang.srt.models.inkling_common import inkling2_moe_aiter as moe_aiter
 from sglang.srt.models.inkling_common import inkling2_sconv
@@ -320,6 +321,36 @@ def test_reduce_defers_to_epilogue(env, name, rows, fused, combine, deferred):
     else:
         assert type(out) is not moe_aiter.PendingRows
         assert not getattr(out, "pending_reduce", False)
+
+
+# flag, rows, combine -> the route: the opt-in BF16 combine (SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE) takes combined
+# output only, so rows for the routed epilogue keep this module's routes with the flag on too
+FLAG_CASES = [
+    ("on, combined", True, 48, True, "bf16 combine"),
+    ("on, routed", True, 48, False, "deferred"),
+    ("on, routed, below the fused rows", True, 32, False, "fp32 custom"),
+    ("off, combined", False, 48, True, "fp32 custom"),
+]
+
+
+@pytest.mark.parametrize(
+    "name, flag, rows, combine, route", FLAG_CASES, ids=[c[0] for c in FLAG_CASES]
+)
+def test_bf16_combine_flag_and_routes(
+    env, monkeypatch, name, flag, rows, combine, route
+):
+    ca = _CustomAllreduce()
+    group, _ = env(ca)
+    monkeypatch.setattr(moe_aiter, "is_gfx95_supported", lambda: True)
+    x = _rows(rows)
+    with envs.SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE.override(flag):
+        out = moe_aiter._reduce(_experts(), x, rows, combine, torch.bfloat16)
+    assert group.all_reduced == []
+    if route == "deferred":
+        assert type(out) is moe_aiter.PendingRows and ca.calls == []
+    else:
+        asked = None if route == "bf16 combine" else torch.float32
+        assert len(ca.calls) == 1 and ca.calls[0][0] is x and ca.calls[0][1] is asked
 
 
 def test_reduce_without_ep_leaves_rows():
