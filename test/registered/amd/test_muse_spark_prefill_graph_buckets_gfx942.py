@@ -125,8 +125,8 @@ class TestMuseSparkPrefillGraphBucketsGfx942(CustomTestCase):
         )
 
         launched = 0
-        # One TP4 rank's attention output projection, and the MoE unpooler.
-        for n, k in ((HIDDEN, 2048), (HIDDEN, POOLED)):
+        # One TP4 and one TP8 rank's attention output projection, and the MoE unpooler.
+        for n, k in ((HIDDEN, 2048), (HIDDEN, 1024), (HIDDEN, POOLED)):
             weight = self.rand(n, k, scale=0.02)
             for m in MUSE_SPARK_GFX942_PREFILL_GRAPH_TOKENS:
                 x = self.rand(m, k)
