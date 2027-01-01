@@ -1,6 +1,6 @@
-"""AscendOps routing policy for the shared BF16 MegaGate kernel."""
+"""AscendOps routing policy for the BF16 MegaGate on NPU."""
 
-from functools import lru_cache
+import logging
 
 import torch
 
@@ -17,7 +17,9 @@ from sglang.srt.layers.moe.topk import (
     capture_routed_experts_if_allowed,
     routing_simulation_enabled,
 )
-from sglang.srt.runtime_context import get_exec, get_forward
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
+
+logger = logging.getLogger(__name__)
 
 # Fused and regular prefill must agree on visual routing across the row limit.
 try:
@@ -28,34 +30,19 @@ except ModuleNotFoundError as exc:
     get_image_mask = None
 
 
-# DeepGEMM-Ascend layout::kNumMaxTokens is independent of workspace capacity.
 _MEGA_GATE_MAX_TOKENS = 1 << 20
 
 
-@lru_cache(maxsize=1)
-def _kernel_available() -> bool:
+def mega_gate_supported(moe) -> bool:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-    if not is_npu_arch35():
-        return False
-    try:
-        from deep_gemm import bf16_mega_gate
-    except ImportError:
-        return False
-    return callable(bf16_mega_gate)
-
-
-def mega_gate_supported(moe) -> bool:
-    return mega_gate.mega_gate_config_supported(moe) and _kernel_available()
+    return is_npu_arch35() and mega_gate.mega_gate_config_supported(moe)
 
 
 def _route_slots(moe, provider, rows, dispatch_info):
     if provider is None:
         return None
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm != "static":
-        return None
-    # Capture, simulation and recording need the staged routes.
-    if not moe.is_hash and routing_simulation_enabled():
         return None
     if mega_gate.captures_routed_experts(moe):
         return None
@@ -108,6 +95,9 @@ def try_mega_gate(
         moe, hidden_states, forward_batch, max_rows=_MEGA_GATE_MAX_TOKENS
     ):
         return None
+    # The ordinary NPU router already applies the simulated expert assignment.
+    if not moe.is_hash and routing_simulation_enabled():
+        return None
     rows = hidden_states.shape[0]
     provider = getattr(moe.experts.dispatcher, "fused_experts", None)
     limit = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
@@ -137,18 +127,45 @@ def try_mega_gate(
     if bound is not None:
         valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
     out = _route_slots(moe, provider, rows, dispatch_info)
-    # AscendOps can scale at combine even when the gate writes directly.
-    weights, ids = mega_gate.compute_mega_gate(
-        moe,
-        hidden_states,
-        input_ids,
-        bound=bound,
-        dispatch_info=dispatch_info,
-        valid=valid,
-        image=image,
-        scale_in_gate=moe.routed_scaling_factor_fused_in_topk,
-        out=out,
+    to_physical_map = logical_count = None
+    if out is not None and dispatch_info is not None:
+        to_physical_map, logical_count = mega_gate.physical_dispatch_maps(dispatch_info)
+
+    fixed = hash_ids = None
+    if moe.is_hash:
+        hash_ids = mega_gate.hash_topk_ids(moe, input_ids, rows, valid)
+        fixed = torch.ones(rows, dtype=torch.bool, device=hidden_states.device)
+
+    # Direct writes can still defer the routed scale to Combine.
+    scale = (
+        moe.routed_scaling_factor if moe.routed_scaling_factor_fused_in_topk else 1.0
     )
+    try:
+        from sgl_kernel_npu.operators.moe import bf16_mega_gate
+
+        ids, weights = bf16_mega_gate(
+            hidden_states,
+            moe.gate.weight,
+            moe.config.num_experts_per_tok,
+            routed_scaling_factor=float(scale),
+            ep_rank=get_parallel().moe_ep_rank,
+            bias=moe.gate.e_score_correction_bias,
+            image_bias=moe.gate.e_score_correction_bias_vl
+            if image is not None
+            else None,
+            image_token_mask=image,
+            mask=valid,
+            fix_routing_mask=fixed,
+            unmapped_topk_idx=hash_ids,
+            to_physical_map=to_physical_map,
+            logical_count=logical_count,
+            out=out,
+        )
+    except ImportError as exc:
+        # Older wheels lack the operator. Its optional backend also loads lazily.
+        moe.mega_gate_supported = False
+        logger.warning_once("MegaGate unavailable, using regular routing: %s", str(exc))
+        return None
     if out is None:
         ids = _finalize_ids(moe, ids, valid, dispatch_info, provider)
     # Checkpoint hash routes may repeat expert IDs.

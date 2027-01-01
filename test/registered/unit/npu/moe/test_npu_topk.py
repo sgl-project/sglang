@@ -63,7 +63,7 @@ def _softmax_result():
 class TestMegaGateDirectSlots(CustomTestCase):
     def test_direct_slots_preserve_routed_scaling(self):
         """Writing into provider slots must not scale routed weights twice."""
-        from sglang.srt.hardware_backend.npu.moe.mega_gate import try_mega_gate
+        from sglang.srt.hardware_backend.npu.moe import mega_gate as npu_gate
         from sglang.srt.layers.moe import mega_gate
 
         slots = (torch.empty(2, 2, dtype=torch.int64), torch.empty(2, 2))
@@ -90,20 +90,20 @@ class TestMegaGateDirectSlots(CustomTestCase):
             ids, weights = out
             ids.copy_(torch.arange(k))
             weights.fill_(routed_scaling_factor / k)
-            return weights, ids
+            return ids, weights
 
         hidden = torch.ones(2, 256, dtype=torch.bfloat16)
         with (
             get_context().override_server_args(expert_distribution_recorder_mode=None),
             patch.object(mega_gate, "should_use_mega_gate", return_value=True),
             patch.object(
-                mega_gate, "get_parallel", return_value=SimpleNamespace(moe_ep_rank=0)
+                npu_gate, "get_parallel", return_value=SimpleNamespace(moe_ep_rank=0)
             ),
-            patch.object(mega_gate, "bf16_mega_gate", gate),
+            patch("sgl_kernel_npu.operators.moe.bf16_mega_gate", gate, create=True),
         ):
             for fused in (False, True):
                 moe.routed_scaling_factor_fused_in_topk = fused
-                routing = try_mega_gate(moe, hidden, None, None)
+                routing = npu_gate.try_mega_gate(moe, hidden, None, None)
                 self.assertEqual(routing.topk_ids.data_ptr(), slots[0].data_ptr())
                 self.assertEqual(routing.topk_weights.data_ptr(), slots[1].data_ptr())
                 expected = 2.5 if fused else 1.0
