@@ -944,6 +944,17 @@ def _decode_grouped_att_m_fwd(
         # Keep the same tiles, split boundaries and warps. Overlap the next
         # indirect KV reads with the current block's dot products.
         num_stages = 4 if tune_gqa else 1
+    elif (
+        not has_mla
+        and batch <= 4
+        and kv_group_num >= 4
+        and Lk == Lv == 128
+        and q.dtype == k_buffer.dtype == v_buffer.dtype == torch.bfloat16
+    ):
+        # Pipeline indirect KV loads without changing the tiles or FP32 reduction order.
+        arch = current_arch()
+        if arch.is_sm(10, 0) or arch.is_sm(10, 3):
+            num_stages = 5
 
     if tune_mla:
         # num_warps reorders the fp32 accumulation, so whoever declined the batch-wide
