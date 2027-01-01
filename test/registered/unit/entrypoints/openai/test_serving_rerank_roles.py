@@ -2,9 +2,14 @@
 
 import asyncio
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
-from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
+from sglang.srt.configs.embedding_model_spec import (
+    RerankInputFormat,
+    resolve_embedding_model_spec,
+)
 from sglang.srt.entrypoints.openai.protocol import V1RerankReqInput
 from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -221,6 +226,65 @@ class TestServingRerankTemplateRoles(CustomTestCase):
         prompts = self._prompts(template, request)
 
         self.assertIn("<Instruct>: Any instruction<Query>", prompts[0])
+
+    def test_dict_chat_template_falls_back_to_cross_encoder(self):
+        """A tokenizer with a dict chat_template must route to the cross-encoder path instead of raising AttributeError."""
+
+        class _CrossEncoderTM(_DummyTokenizerManager):
+            model_config = SimpleNamespace(
+                is_generation=False,
+                model_path="BAAI/bge-reranker-v2-m3",
+                embedding_model_spec=_DummyModelConfig.embedding_model_spec,
+            )
+
+            async def generate_request(self, adapted_request, raw_request):
+                yield [{"embedding": [0.25]}, {"embedding": [0.8]}]
+
+        tm = _CrossEncoderTM(
+            {"default": "{% for m in messages %}{{ m.content }}{% endfor %}"}, []
+        )
+        tm.tokenizer.encode.return_value = [1]
+        handler = OpenAIServingRerank(tm)
+        request = V1RerankReqInput(query="capital", documents=["London", "Paris"])
+        adapted, _ = handler._convert_to_internal_request(request)
+        responses = asyncio.run(
+            handler._handle_non_streaming_request(adapted, request, Mock())
+        )
+        self.assertEqual([r.index for r in responses], [1, 0])
+        self.assertEqual([r.score for r in responses], [0.8, 0.25])
+
+    def test_query_document_chat_keeps_embedding_path_in_non_streaming_handler(self):
+        """A QUERY_DOCUMENT_CHAT reranker must execute its adapted EmbeddingReqInput even if chat_template matches Qwen3 heuristics."""
+
+        class _QueryDocChatTM(_DummyTokenizerManager):
+            def __init__(self):
+                super().__init__(QWEN3_RERANKER_CHECKPOINT_TEMPLATE, [])
+                self.tokenizer.encode.return_value = [1]
+                self.tokenizer.apply_chat_template.side_effect = (
+                    lambda messages, **_kw: (
+                        f"{messages[0]['content']}|{messages[1]['content']}"
+                    )
+                )
+                self.model_config = SimpleNamespace(
+                    is_generation=False,
+                    model_path="nvidia/nemotron-reranker",
+                    embedding_model_spec=replace(
+                        _DummyModelConfig.embedding_model_spec,
+                        rerank_input_format=RerankInputFormat.QUERY_DOCUMENT_CHAT,
+                    ),
+                )
+
+            async def generate_request(self, adapted_request, raw_request):
+                yield [{"embedding": [0.9]}, {"embedding": [0.1]}]
+
+        handler = OpenAIServingRerank(_QueryDocChatTM())
+        request = V1RerankReqInput(query="q", documents=["d1", "d2"])
+        adapted, _ = handler._convert_to_internal_request(request)
+        responses = asyncio.run(
+            handler._handle_non_streaming_request(adapted, request, Mock())
+        )
+        self.assertEqual([r.index for r in responses], [0, 1])
+        self.assertEqual([r.score for r in responses], [0.9, 0.1])
 
 
 if __name__ == "__main__":
