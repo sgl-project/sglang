@@ -11,6 +11,7 @@ from array import array
 from types import SimpleNamespace
 from unittest import mock
 
+import fastapi
 import msgspec.msgpack
 import zmq
 import zmq.asyncio
@@ -527,6 +528,94 @@ def _generation(num_tokens, routed_dp_rank, embeds=False):
         stream=False,
         routed_dp_rank=routed_dp_rank,
     )
+
+
+class _FakeLoadsTokenizerManager:
+    metrics_collector = None
+
+    def __init__(self, loads):
+        self.loads = loads
+
+    async def get_loads(self, include=None, dp_rank=None):
+        return [
+            load for load in self.loads if dp_rank is None or load.dp_rank == dp_rank
+        ]
+
+
+class TestUnknownIncludeSection(CustomTestCase):
+    """An unknown `include` section is a client error, not a server error.
+
+    ``LoadSnapshot.to_dict`` was the only place that rejected a section name,
+    and ``get_loads`` never reads ``include``, so the check ran after the route
+    and the ``ValueError`` escaped as HTTP 500. It also could not fire at all
+    when ``all`` was present or when no snapshot was read. The handler now
+    validates the query itself, matching the Rust frontend of this endpoint.
+    """
+
+    def setUp(self):
+        from sglang.srt.entrypoints.v1_loads import get_loads
+        from sglang.srt.runtime_context import get_context
+
+        self.get_loads = get_loads
+        self.get_context = get_context
+
+    def _run(self, manager, **kwargs):
+        with self.get_context().override_server_args(
+            tp_size=1, dp_size=1, pp_size=1, attn_dp_size=1
+        ):
+            return asyncio.run(self.get_loads(tokenizer_manager=manager, **kwargs))
+
+    @staticmethod
+    def _manager(loads=None):
+        if loads is None:
+            loads = [LoadSnapshot(dp_rank=0, num_running_reqs=1)]
+        return _FakeLoadsTokenizerManager(loads)
+
+    def test_json_format_rejects_an_unknown_section(self):
+        manager = self._manager()
+
+        with self.assertRaises(fastapi.HTTPException) as caught:
+            self._run(manager, include="core,bogus")
+
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("bogus", caught.exception.detail)
+
+    def test_prometheus_format_rejects_an_unknown_section(self):
+        manager = self._manager()
+
+        with self.assertRaises(fastapi.HTTPException) as caught:
+            self._run(manager, include="core,bogus", format="prometheus")
+
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("bogus", caught.exception.detail)
+
+    def test_all_still_means_every_section(self):
+        # Parity with the Rust ``parse_include``: once ``all`` is present the
+        # other names are not inspected, so this answers rather than 400.
+        manager = self._manager()
+
+        response = self._run(manager, include="all,bogus")
+
+        self.assertEqual(len(response["loads"]), 1)
+
+    def test_rejected_even_when_no_snapshot_is_read(self):
+        # An empty snapshot set (out-of-range ``dp_rank``, or shared memory not
+        # attached yet) never reached ``to_dict`` at all. The query is still
+        # invalid, so it is still a 400.
+        manager = self._manager([])
+
+        with self.assertRaises(fastapi.HTTPException) as caught:
+            self._run(manager, include="bogus")
+
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertIn("bogus", caught.exception.detail)
+
+    def test_a_valid_section_still_answers(self):
+        manager = self._manager()
+
+        response = self._run(manager, include="core")
+
+        self.assertEqual(len(response["loads"]), 1)
 
 
 if __name__ == "__main__":
