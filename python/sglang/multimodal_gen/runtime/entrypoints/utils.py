@@ -439,6 +439,7 @@ def save_outputs(
     image_bytes_out: Optional[list[bytes | None]] = None,
     output_compression: Optional[int] = None,
     x264_preset: Optional[str] = None,
+    request_quality: str = "exact",
     enable_frame_interpolation: bool = False,
     frame_interpolation_exp: int = 1,
     frame_interpolation_scale: float = 1.0,
@@ -475,6 +476,7 @@ def save_outputs(
             audio_sample_rate=audio_sample_rate,
             output_compression=output_compression,
             x264_preset=x264_preset,
+            request_quality=request_quality,
         )
 
     for idx, (sample, save_file_path) in enumerate(zip(samples, save_file_paths)):
@@ -511,6 +513,7 @@ def save_outputs(
                         audio_sample_rate=audio_sample_rate,
                         output_compression=output_compression,
                         x264_preset=x264_preset,
+                        request_quality=request_quality,
                     )
                 if direct_saved:
                     if samples_out is not None:

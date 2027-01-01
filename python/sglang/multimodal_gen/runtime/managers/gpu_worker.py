@@ -1963,6 +1963,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             image_bytes_out=image_bytes,
             output_compression=req.output_compression,
             x264_preset=req.x264_preset,
+            request_quality=getattr(req, "quality", "exact"),
             enable_frame_interpolation=req.enable_frame_interpolation,
             frame_interpolation_exp=req.frame_interpolation_exp,
             frame_interpolation_scale=req.frame_interpolation_scale,
@@ -1999,6 +2000,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             image_bytes_out=image_bytes,
             output_compression=first_req.output_compression,
             x264_preset=first_req.x264_preset,
+            request_quality="high"
+            if all(getattr(r, "quality", "exact") == "high" for r in reqs)
+            else "exact",
             enable_frame_interpolation=first_req.enable_frame_interpolation,
             frame_interpolation_exp=first_req.frame_interpolation_exp,
             frame_interpolation_scale=first_req.frame_interpolation_scale,

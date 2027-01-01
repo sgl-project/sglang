@@ -292,6 +292,7 @@ class MediaEncodeStreamSession:
         return cuda_cls.open(
             self.save_file_path,
             audio=self._audio,
+            request_quality=getattr(self._batch, "quality", "exact"),
             **kwargs,
             max_queued_frames=max(
                 1, self._encoder_queue_bytes // max(1, 3 * height * width)

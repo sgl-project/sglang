@@ -667,6 +667,7 @@ async def forward_to_scheduler(
                 audio_sample_rate=response.audio_sample_rate,
                 output_compression=sp.output_compression,
                 x264_preset=sp.x264_preset,
+                request_quality=sp.quality,
                 enable_frame_interpolation=sp.enable_frame_interpolation,
                 frame_interpolation_exp=sp.frame_interpolation_exp,
                 frame_interpolation_scale=sp.frame_interpolation_scale,

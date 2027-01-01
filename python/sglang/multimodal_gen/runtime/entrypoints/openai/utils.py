@@ -1034,6 +1034,7 @@ async def process_generation_batch(
                 image_bytes_out=image_bytes,
                 output_compression=batch.output_compression,
                 x264_preset=batch.x264_preset,
+                request_quality=getattr(batch, "quality", "exact"),
                 enable_frame_interpolation=batch.enable_frame_interpolation,
                 frame_interpolation_exp=batch.frame_interpolation_exp,
                 frame_interpolation_scale=batch.frame_interpolation_scale,

@@ -490,11 +490,7 @@ def test_video_audio_single_pass_failure_falls_back(tmp_path, monkeypatch):
     ],
 )
 def test_x264_auto_thread_count(monkeypatch, height, available_cpus, expected_threads):
-    monkeypatch.setattr(
-        output_utils.os,
-        "sched_getaffinity",
-        lambda _pid: set(range(available_cpus)),
-    )
+    monkeypatch.setattr(x264, "available_cpu_count", lambda: available_cpus)
 
     assert x264.x264_auto_thread_count(height) == expected_threads
 
