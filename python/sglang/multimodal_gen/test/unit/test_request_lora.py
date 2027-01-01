@@ -351,6 +351,35 @@ def test_request_adapters_evict_only_request_loaded_ones():
     assert pipeline.request_lora_status()["request_adapters"] == ["/l/3"]
 
 
+def test_active_adapter_metadata_follows_request_adapters():
+    """While a request's adapters are applied, the active adapter metadata is
+    theirs, not the server's; an evicted adapter's metadata goes with it."""
+    pipeline = _make_pipeline()
+    load = pipeline.load_lora_adapter
+
+    def load_with_metadata(path, nickname, rank, **kwargs):
+        load(path, nickname, rank, **kwargs)
+        pipeline.loaded_adapter_metadata = {
+            **pipeline.loaded_adapter_metadata,
+            nickname: {"reference_downscale_factor": path.rsplit("/", 1)[1]},
+        }
+
+    pipeline.load_lora_adapter = load_with_metadata
+    pipeline.load_lora_adapter("/l/1", "default", 0)
+    pipeline.set_lora("default", merge_mode="dynamic")
+
+    pipeline.apply_request_lora(normalize_request_lora({"path": "/l/2"}))
+    assert pipeline.get_active_adapter_metadata() == [
+        {"reference_downscale_factor": "2"}
+    ]
+    pipeline.apply_request_lora(None)
+    assert pipeline.get_active_adapter_metadata() == [
+        {"reference_downscale_factor": "1"}
+    ]
+    pipeline.apply_request_lora(normalize_request_lora({"path": "/l/3"}))
+    assert set(pipeline.loaded_adapter_metadata) == {"default", "/l/3"}
+
+
 def test_request_lora_refuses_a_merged_server_adapter():
     pipeline = _make_pipeline()
     pipeline.load_lora_adapter("/l/1", "default", 0)
