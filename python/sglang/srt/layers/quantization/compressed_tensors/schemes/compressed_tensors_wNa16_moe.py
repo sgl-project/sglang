@@ -6,6 +6,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from compressed_tensors import CompressionFormat
 
 from sglang.srt.hardware_backend.gpu.quantization.gptq_kernels import (
@@ -27,7 +28,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import round_up
 from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
@@ -48,8 +49,6 @@ __all__ = [
     "NPUCompressedTensorsW4A16Int4DynamicMoE",
 ]
 
-_is_hip = is_hip()
-_is_cuda = is_cuda()
 
 _use_aiter = use_aiter()
 
@@ -81,6 +80,7 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         quant_config: CompressedTensorsConfig,
         weight_quant: QuantizationArgs,
         num_gpu_experts: int = -1,
+        scheme_format: str | None = None,
     ):
         self.quant_config = quant_config
         # Per-layer scheme already resolved by get_moe_scheme(); reuse it directly
@@ -93,8 +93,14 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         self.actorder = _normalize_actorder(config.actorder)
         self.sym = config.symmetric
 
+        effective_format = scheme_format or self.quant_config.quant_format
+        allowed_formats = (
+            (CompressionFormat.pack_quantized.value,)
+            if scheme_format is not None
+            else (CompressionFormat.pack_quantized.value, "mixed-precision")
+        )
         if not (
-            self.quant_config.quant_format == CompressionFormat.pack_quantized.value
+            effective_format in allowed_formats
             and self.num_bits in WNA16_SUPPORTED_BITS
         ):
             raise ValueError(
@@ -331,6 +337,8 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         num_experts = layer.w13_weight_g_idx.shape[0]
         device = layer.w13_weight_g_idx.device
 
+        self._pad_intermediate_for_marlin(layer)
+
         # when running models with grouped act order,
         # resort to g_idx values provided in checkpoint
         if self.actorder == "group":
@@ -391,9 +399,12 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         )
         replace_tensor("w2_weight_packed", marlin_w2_qweight)
         # Repack scales
+        # w13 K is hidden_size (same formula as w2 below); the packed weight's
+        # shape[2] is the *output* dim and must never be used as size_k here.
         marlin_w13_scales = marlin_moe_permute_scales(
             layer.w13_weight_scale,
-            layer.w13_weight_packed.shape[2],
+            layer.w13_weight_scale.shape[1]
+            * (self.group_size if self.group_size != -1 else self.packed_factor),
             layer.w13_weight_scale.shape[2],
             self.group_size,
         )
@@ -428,6 +439,86 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
 
         layer.workspace = marlin_make_workspace(layer.w13_weight_packed.device, 4)
         layer.is_marlin_converted = True
+
+    def _pad_intermediate_for_marlin(self, layer: torch.nn.Module) -> None:
+        packed_factor = self.packed_factor
+        hidden_size = layer.w13_weight_packed.shape[1] * packed_factor
+        intermediate = layer.w13_weight_packed.shape[2] // 2
+        is_gated = getattr(getattr(layer, "moe_runner_config", None), "is_gated", True)
+        if (
+            not is_gated
+            or hidden_size % 128 != 0
+            or intermediate % 64 == 0
+            or (self.group_size > 0 and intermediate % self.group_size != 0)
+        ):
+            return
+        padding = round_up(intermediate, 64) - intermediate
+        if self.group_size > 0 and padding % self.group_size != 0:
+            return
+        extra_groups = padding // self.group_size if self.group_size > 0 else 0
+
+        def replace_padded(name, padded):
+            param = getattr(layer, name)
+            if name not in layer._original_shapes:
+                layer._original_shapes[name] = tuple(param.shape)
+            param.resize_(padded.shape)
+            param.copy_(padded)
+
+        def pad_halves(t, pad):
+            halves = t.unflatten(-1, (2, -1))
+            return F.pad(halves, (0, pad)).flatten(-2)
+
+        replace_padded(
+            "w13_weight_packed", pad_halves(layer.w13_weight_packed.data, padding)
+        )
+        replace_padded(
+            "w2_weight_packed",
+            F.pad(layer.w2_weight_packed.data, (0, 0, 0, padding // packed_factor)),
+        )
+        # A packed 0 is not a zero weight (-8 in int4), so the padded w13 scales must be 0.
+        replace_padded(
+            "w13_weight_scale", pad_halves(layer.w13_weight_scale.data, padding)
+        )
+        replace_padded(
+            "w2_weight_scale",
+            F.pad(layer.w2_weight_scale.data, (0, 0, 0, extra_groups)),
+        )
+
+        if not self.sym:
+            replace_padded(
+                "w13_weight_zero_point",
+                pad_halves(layer.w13_weight_zero_point.data, padding // packed_factor),
+            )
+            replace_padded(
+                "w2_weight_zero_point",
+                F.pad(layer.w2_weight_zero_point.data, (0, 0, 0, extra_groups)),
+            )
+
+        if self.actorder == "group":
+            num_experts = layer.w2_weight_g_idx.shape[0]
+            device = layer.w2_weight_g_idx.device
+            base_groups = layer.w2_weight_scale.shape[1] - extra_groups
+            layer._original_shapes.setdefault(
+                "w2_g_idx_sort_indices", tuple(layer.w2_g_idx_sort_indices.shape)
+            )
+            if self.group_size > 0:
+                group_idx = (
+                    base_groups
+                    + torch.arange(padding, device=device, dtype=torch.int32)
+                    // self.group_size
+                )
+            else:
+                group_idx = torch.zeros(padding, device=device, dtype=torch.int32)
+            replace_padded(
+                "w2_weight_g_idx",
+                torch.cat(
+                    (
+                        layer.w2_weight_g_idx.data,
+                        group_idx.unsqueeze(0).expand(num_experts, -1),
+                    ),
+                    dim=1,
+                ),
+            )
 
     def restore_weights_before_loading(self, layer: torch.nn.Module):
         """Forcibly resize parameters back to their original shapes (e.g., GPTQ format) before loading weights."""
@@ -598,8 +689,9 @@ class CompressedTensorsWNA16DeepGemmMoE(CompressedTensorsWNA16MoE):
         quant_config: CompressedTensorsConfig,
         weight_quant: QuantizationArgs,
         num_gpu_experts: int = -1,
+        scheme_format: str | None = None,
     ):
-        super().__init__(quant_config, weight_quant, num_gpu_experts)
+        super().__init__(quant_config, weight_quant, num_gpu_experts, scheme_format)
         # ``get_deep_gemm_quant_info`` forwards only the packed weights and
         # scales -- no zero points, g_idx or sort indices -- so anything but a
         # symmetric, non-act-order checkpoint would quietly compute the wrong

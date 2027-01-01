@@ -99,10 +99,6 @@ def _swiglu_mxfp8(
     limit: float | None,
     deepgemm: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not can_use_silu_mul_mxfp8(hidden):
-        raise ValueError(
-            "expected a row-major bf16 CUDA [rows, 2 * n] tensor, n % 32 == 0"
-        )
     rows, twice = hidden.shape
     n = twice // 2
     if deepgemm:

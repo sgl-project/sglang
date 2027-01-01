@@ -19,10 +19,11 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.device import is_gfx1250_supported
+from sglang.srt.utils.device import cpu_has_amx_support, is_cpu, is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
+_is_cpu = is_cpu() and cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
@@ -36,7 +37,13 @@ if _is_hip:
         hc_boundary_fused_deferred,
     )
 if _is_gfx95_supported:
+    from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
+        Fp8GridActivation,
+        Mxfp8Activation,
+    )
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_gfx95_dense import (
+        _ffn_norm_emits_mxfp8,
+        _mxfp8_consumer,
         post_attention_norm,
     )
 
@@ -70,22 +77,19 @@ _AITER_MHC_IMPORT_WARNED = False
 
 
 def _is_fused_mhc_post_pre_enabled() -> bool:
+    if _is_cpu:
+        return True
     # gfx1250: TileLang doesn't compile; the fused cross-layer path routes
     # entirely through the Triton mhc_post_pre (try_fused_hc_post_pre).
-    # Gate only on SGLANG_OPT_FUSE_MHC_POST_PRE; TileLang switches don't apply.
     if _is_gfx1250_supported:
-        return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
+        return True
     # gfx942: the TileLang fused kernel (tl.get_lane_idx) does not build;
     # cross-layer fusion routes through the aiter HIP mhc_fused_post_pre.
     if _is_gfx942_supported:
         return False
-    # SM120 disables the standalone TileLang pre path. mhc_fused_post_pre does
-    # not read that flag and dispatches independently for both small and large
-    # token batches, so the standalone pre flag must not veto the fused opt-in.
-    return (
-        envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
-        and envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
-        and (envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() or get_platform().is_sm120)
+    # SM120 supports fused post+pre even with standalone TileLang pre disabled.
+    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and (
+        envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() or get_platform().is_sm120
     )
 
 
@@ -93,18 +97,9 @@ def _is_aiter_gfx95_mhc_available() -> bool:
     return use_aiter() and (is_gfx95_supported() or is_gfx942_supported())
 
 
-def _is_production_mhc_enabled() -> bool:
-    return _is_fused_mhc_post_pre_enabled() or _is_aiter_gfx95_mhc_available()
-
-
 def is_cross_layer_mhc_fusion_enabled() -> bool:
-    """Whether DeepSeek-V4 may defer mHC post across the attn/MoE boundary.
-
-    Cross-layer fusion requires a fused post+pre kernel to be available: either
-    the TileLang path (``SGLANG_OPT_FUSE_MHC_POST_PRE`` + TileLang pre/post) or
-    the aiter HIP path on gfx95 or gfx942.
-    """
-    return _is_production_mhc_enabled()
+    """Allow mHC post to span the layer boundary when a fused kernel is available."""
+    return _is_fused_mhc_post_pre_enabled() or _is_aiter_gfx95_mhc_available()
 
 
 def _get_triton_mhc_post_pre_ops():
@@ -190,10 +185,12 @@ def try_fused_hc_post_pre(
     hc_scale: torch.Tensor,
     hc_base: torch.Tensor,
     hc_mult: int,
-    norm_eps: float,
+    rms_eps: float,
     hc_eps: float,
     hc_post_mult: float,
     sinkhorn_iters: int,
+    norm_weight: Optional[torch.Tensor],
+    norm_eps: Optional[float],
     is_gfx95_supported: bool,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]]:
     global _TRITON_MHC_POST_PRE_RUNTIME_DISABLED
@@ -221,6 +218,17 @@ def try_fused_hc_post_pre(
     if bufs is None:
         return None
 
+    # Only the gfx1250 Gluon kernels fold the next RMSNorm in, and only with a bf16 weight.
+    fuse_norm = (
+        _is_gfx1250_supported
+        and norm_weight is not None
+        and norm_weight.dtype == torch.bfloat16
+    )
+    norm_kwargs = {}
+    if fuse_norm:
+        norm_kwargs["norm_weight"] = norm_weight
+        norm_kwargs["norm_eps"] = norm_eps if norm_eps is not None else rms_eps
+
     try:
         _, _, layer_input_out, new_residual = mhc_post_pre(
             x,
@@ -231,7 +239,7 @@ def try_fused_hc_post_pre(
             hc_scale,
             hc_base,
             hc_mult,
-            norm_eps,
+            rms_eps,
             hc_eps,
             hc_post_mult,
             sinkhorn_iters,
@@ -244,6 +252,7 @@ def try_fused_hc_post_pre(
             layer_input_out=bufs["layer_input_out"],
             acc_partial=bufs["acc_partial"],
             acc_sq_partial=bufs["acc_sq_partial"],
+            **norm_kwargs,
         )
     except Exception as err:
         logger.warning(
@@ -252,7 +261,7 @@ def try_fused_hc_post_pre(
         _TRITON_MHC_POST_PRE_RUNTIME_DISABLED = True
         return None
 
-    return new_residual, layer_input_out, bufs["h_post"], bufs["h_res"], False
+    return new_residual, layer_input_out, bufs["h_post"], bufs["h_res"], fuse_norm
 
 
 def try_aiter_fused_mhc_post_pre(
@@ -395,6 +404,8 @@ def try_mhc_fused_post_pre_boundary(
         hc_eps,
         hc_post_mult,
         sinkhorn_iters,
+        norm_weight,
+        norm_eps,
         is_gfx95_supported_flag,
     )
 
@@ -505,6 +516,148 @@ def hc_boundary(
     if y is None:
         y = new_residual[:, 0, :].contiguous()
     return new_residual, y, coefficients
+
+
+class HcMixes:
+    """A boundary's pre / post / comb already computed (Mega-mHC), in the
+    HcCoefficients interface the layer reads them through."""
+
+    materialized = True
+
+    def __init__(self, pre: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
+        self.pre, self.post, self.comb = pre, post, comb
+        self.num_rows = pre.shape[0]
+
+    def materialize(self) -> None:
+        pass
+
+    def tensors(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.pre, self.post, self.comb
+
+
+def can_use_mega_mhc(
+    layer, residual: torch.Tensor, x: Optional[torch.Tensor], hc_fn: torch.Tensor
+) -> bool:
+    """Whether a fused boundary (plus its norm) can run as one FlyDSL Mega-mHC
+    launch: gfx950, the fake-quant norm path, hc_mult 4, and dense bf16 rows."""
+    if not (
+        _is_gfx95_supported
+        and envs.SGLANG_HIP_DSV41_MEGA_MHC.get()
+        and layer.fused_rmsnorm_fake_quant
+        and residual.dim() == 3
+        and residual.shape[1] == 4
+        and 1 <= residual.shape[0] <= envs.SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS.get()
+        and residual.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and hc_fn.dtype == torch.float32
+        and hc_fn.is_contiguous()
+    ):
+        return False
+    return x is None or (
+        x.shape == (residual.shape[0], residual.shape[2])
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    )
+
+
+def _mega_mhc(
+    layer,
+    x: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    post: Optional[torch.Tensor],
+    comb: Optional[torch.Tensor],
+    pre_prev: Optional[torch.Tensor],
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    norm,
+    out_dtype: str,
+):
+    from aiter.ops.flydsl import flydsl_mega_mhc
+
+    has_post = x is not None
+    new_residual, post_out, comb_out, layer_input, next_pre = flydsl_mega_mhc(
+        residual,
+        hc_fn,
+        hc_scale.float().contiguous(),
+        hc_base.float().contiguous(),
+        layer.rms_norm_eps,
+        layer.hc_eps,
+        layer.hc_eps,
+        2.0,
+        layer.hc_sinkhorn_iters,
+        pre_prev.contiguous() if pre_prev is not None else None,
+        x,
+        post.contiguous().float() if has_post else None,
+        comb.contiguous().float() if has_post else None,
+        norm.weight.data,
+        norm.variance_epsilon,
+        residual_out=torch.empty_like(residual) if has_post else None,
+        out_dtype=out_dtype,
+    )
+    mixes = HcMixes(next_pre, post_out.view(-1, 4), comb_out)
+    return new_residual, layer_input, mixes
+
+
+def mega_hc_boundary_input_norm(
+    layer, x, residual, post, comb, pre_prev, hc_fn, hc_scale, hc_base
+):
+    """hc_boundary + layer._input_norm in one launch; returns (new_residual,
+    (norm, x_quant), coefficients)."""
+    if not layer._wqkv_a_native_consumer_checked:
+        layer._wqkv_a_native_consumer = _mxfp8_consumer(
+            layer.self_attn.wqkv_a if layer.self_attn.fuse_wqa_wkv else None
+        )
+        layer._wqkv_a_native_consumer_checked = True
+    emit_fp8 = layer._wqkv_a_native_consumer
+    new_residual, out, mixes = _mega_mhc(
+        layer,
+        x,
+        residual,
+        post,
+        comb,
+        pre_prev,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        layer.input_layernorm,
+        "mxfp8" if emit_fp8 else "fp8_grid",
+    )
+    if emit_fp8:
+        norm, q, scale = out
+        x_quant = Mxfp8Activation(q, scale)
+    else:
+        norm, grid = out
+        x_quant = Fp8GridActivation(grid)
+    return new_residual, (norm, x_quant), mixes
+
+
+def mega_hc_boundary_post_attention_norm(
+    layer, x, residual, post, comb, pre_prev, hc_fn, hc_scale, hc_base
+):
+    """hc_boundary + post_attention_norm in one launch; returns (new_residual,
+    norm, coefficients), the norm carrying the shared expert's MXFP8 operand
+    where post_attention_norm would attach one."""
+    emit_fp8 = _ffn_norm_emits_mxfp8(layer, residual.shape[0])
+    new_residual, out, mixes = _mega_mhc(
+        layer,
+        x,
+        residual,
+        post,
+        comb,
+        pre_prev,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        layer.post_attention_layernorm,
+        "mxfp8" if emit_fp8 else "bf16",
+    )
+    if emit_fp8:
+        norm, q, scale = out
+        norm._hip_mxfp8_operand = Mxfp8Activation(q, scale)
+    else:
+        norm = out
+    return new_residual, norm, mixes
 
 
 def _can_fuse_mhc(layer, residual: torch.Tensor, forward_batch) -> bool:
