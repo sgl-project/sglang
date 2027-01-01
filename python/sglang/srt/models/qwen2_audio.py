@@ -36,6 +36,11 @@ from transformers.models.qwen2_audio.modeling_qwen2_audio import (
     Qwen2AudioMultiModalProjector,
 )
 
+try:
+    from transformers.masking_utils import create_bidirectional_mask
+except ImportError:
+    create_bidirectional_mask = None
+
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
@@ -101,13 +106,88 @@ class Qwen2AudioForConditionalGeneration(nn.Module):
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
-    def get_audio_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        # Extract audio features from input items
-        input_features = torch.cat([item.feature for item in items], dim=0).type(
-            self.audio_tower.dtype
+    def _build_audio_attention_mask(
+        self,
+        items: List[MultimodalDataItem],
+        input_features: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        if not any(
+            getattr(item, "feature_attention_mask", None) is not None for item in items
+        ):
+            return None
+
+        target_device = input_features.device
+        masks = []
+        for item in items:
+            mask = getattr(item, "feature_attention_mask", None)
+            if mask is None:
+                mask = torch.ones(
+                    (item.feature.shape[0], item.feature.shape[-1]),
+                    dtype=torch.long,
+                    device=target_device,
+                )
+            else:
+                mask = mask.to(device=target_device, dtype=torch.long)
+                if mask.dim() == 1:
+                    mask = mask.unsqueeze(0)
+            masks.append(mask)
+
+        feature_attention_mask = torch.cat(masks, dim=0)
+        audio_feat_lengths, _ = self.audio_tower._get_feat_extract_output_lengths(
+            feature_attention_mask.sum(-1)
+        )
+        batch_size, _, max_mel_seq_len = input_features.shape
+        max_seq_len = (max_mel_seq_len - 2) // 2 + 1
+        seq_range = torch.arange(
+            0,
+            max_seq_len,
+            dtype=audio_feat_lengths.dtype,
+            device=audio_feat_lengths.device,
+        ).unsqueeze(0)
+        audio_attention_mask_2d = (seq_range < audio_feat_lengths.unsqueeze(1)).to(
+            dtype=torch.long, device=target_device
         )
 
-        audio_embeds = self.audio_tower(input_features).last_hidden_state
+        if create_bidirectional_mask is not None:
+            dummy_embeds = torch.zeros(
+                (batch_size, max_seq_len, 1),
+                dtype=input_features.dtype,
+                device=target_device,
+            )
+            return create_bidirectional_mask(
+                config=self.audio_tower.config,
+                inputs_embeds=dummy_embeds,
+                attention_mask=audio_attention_mask_2d,
+            )
+
+        attn_impl = getattr(self.audio_tower.config, "_attn_implementation", "eager")
+        if attn_impl == "flash_attention_2":
+            return audio_attention_mask_2d if 0 in audio_attention_mask_2d else None
+        if attn_impl == "sdpa":
+            from transformers.modeling_attn_mask_utils import (
+                _prepare_4d_attention_mask_for_sdpa,
+            )
+
+            return _prepare_4d_attention_mask_for_sdpa(
+                audio_attention_mask_2d, input_features.dtype
+            )
+        from transformers.modeling_attn_mask_utils import _prepare_4d_attention_mask
+
+        return _prepare_4d_attention_mask(audio_attention_mask_2d, input_features.dtype)
+
+    def get_audio_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        # Extract audio features from input items
+        target_device = next(self.audio_tower.parameters()).device
+        input_features = torch.cat([item.feature for item in items], dim=0).to(
+            device=target_device,
+            dtype=self.audio_tower.dtype,
+        )
+        audio_attention_mask = self._build_audio_attention_mask(items, input_features)
+
+        audio_embeds = self.audio_tower(
+            input_features,
+            attention_mask=audio_attention_mask,
+        ).last_hidden_state
         audio_embeds = self.multi_modal_projector(audio_embeds)
 
         audio_feature_lens = torch.cat([item.audio_feature_lens for item in items])
