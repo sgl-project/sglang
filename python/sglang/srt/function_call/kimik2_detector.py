@@ -310,6 +310,11 @@ class KimiK2Detector(BaseFormatDetector):
                     args_full = buffer[args_start:end_idx]
                 else:
                     args_full = buffer[args_start:]
+                    # A chunk can end inside "<|tool_call_end|>"; hold the
+                    # partial marker back so it never enters the arguments.
+                    hold = self._trailing_partial_end_token_len(buffer, args_start)
+                    if hold:
+                        args_full = args_full[:-hold]
                 argument_diff = args_full[len(self._last_arguments) :]
                 if argument_diff or name_just_resolved:
                     calls.append(
@@ -351,6 +356,14 @@ class KimiK2Detector(BaseFormatDetector):
                 normal_text="".join(normal_text_parts), calls=calls
             )
 
+    def _trailing_partial_end_token_len(self, buffer: str, args_start: int) -> int:
+        """Length of a partial "<|tool_call_end|>" suffix after the arguments."""
+        max_n = min(len(buffer) - args_start, len(self.tool_call_end_token) - 1)
+        for n in range(max_n, 0, -1):
+            if self.tool_call_end_token.startswith(buffer[-n:]):
+                return n
+        return 0
+
     def _reset_inflight_call_state(self) -> None:
         """Reset per-section streaming state after finalize/discard."""
         self._last_arguments = ""
@@ -383,8 +396,8 @@ class KimiK2Detector(BaseFormatDetector):
         before it is safe to emit as normal text.
         """
         candidates = (self.bot_token, self.tool_call_start_token)
-        max_tail = max(len(t) for t in candidates) - 1
-        for n in range(min(len(text), max_tail), 1, -1):
+        max_tail = max(len(t) for t in candidates)
+        for n in range(min(len(text), max_tail), 0, -1):
             tail = text[-n:]
             if any(t.startswith(tail) for t in candidates):
                 return text[:-n], tail
