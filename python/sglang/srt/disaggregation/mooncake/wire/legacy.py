@@ -10,7 +10,6 @@ from __future__ import annotations
 import struct
 from typing import Callable, List, Optional, Sequence, Union
 
-import msgspec
 import numpy as np
 import numpy.typing as npt
 
@@ -18,14 +17,17 @@ from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.legacy import (
     ABORT_ACK_TAG,
     ABORT_TAG,
+    AUX_DATA_TAG,
     CHUNK_READY_TAG,
     STAGING_REQ_TAG,
     STAGING_RSP_TAG,
     WATERMARK_TAG,
 )
+from sglang.srt.disaggregation.common.legacy import encode_aux_data as encode_aux_data
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     ChunkReady,
     KvStatus,
     StagingReq,
@@ -41,17 +43,6 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
     TransferInfo,
 )
 
-
-class AuxData(msgspec.Struct, frozen=True):
-    """One metadata buffer row a prefill rank sends a decode rank over TCP."""
-
-    room: int
-    buffer_index: int
-    aux_index: int
-    data: bytes
-
-
-AUX_DATA_TAG = b"AUX_DATA"
 # Frame 0 of a legacy REGISTER, where a TRANSFER carries its room.
 _LEGACY_REGISTER_ROOM = b"None"
 
@@ -241,17 +232,6 @@ def parse_transfer(msg: List[bytes]) -> TransferInfo:
 
 
 # ======== AUX_DATA ========
-
-
-def encode_aux_data(aux: AuxData) -> List[bytes]:
-    return [
-        AUX_DATA_TAG,
-        _ascii(aux.room),
-        _ascii(aux.buffer_index),
-        _ascii(aux.aux_index),
-        struct.pack(">I", len(aux.data)),
-        aux.data,
-    ]
 
 
 def parse_aux_data(msg: List[bytes]) -> AuxData:

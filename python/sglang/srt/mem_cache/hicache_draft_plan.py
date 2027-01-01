@@ -31,6 +31,11 @@ class HiCacheDraftMode(str, Enum):
 class HiCacheDraftPlan:
     mode: HiCacheDraftMode = HiCacheDraftMode.NONE
     device_pools: tuple[object, ...] = ()
+    mamba_pools: tuple[object, ...] = ()
+
+    @property
+    def packed_device_pools(self) -> tuple[object, ...]:
+        return self.device_pools if self.mode == HiCacheDraftMode.PACKED else ()
 
 
 def _can_pack_hicache_mtp(
@@ -131,8 +136,6 @@ def build_hicache_draft_plan(
     target_model_runner: ModelRunner,
     draft_runners: tuple[ModelRunner, ...],
 ) -> HiCacheDraftPlan:
-    target_model_runner.mtp_draft_device_pools = ()
-    target_model_runner.mtp_draft_mamba_pools = ()
     spec_algorithm = target_model_runner.spec_algorithm
     if not (
         get_memory().enable_hierarchical_cache
@@ -152,14 +155,6 @@ def build_hicache_draft_plan(
         return HiCacheDraftPlan()
     draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
     if any(runner.runner_ids.is_fused_draft for runner in draft_runners):
-        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
-            validate_fused_hicache_draft,
-        )
-
-        validate_fused_hicache_draft(
-            target_config=target_model_runner.kv_cache_configurator,
-            draft_device_pools=draft_pools,
-        )
         # The target's page envelopes already carry every draft layer.
         # Packing or adding a sidecar would back up the same bytes twice.
         return HiCacheDraftPlan(mode=HiCacheDraftMode.FUSED, device_pools=draft_pools)
@@ -169,7 +164,6 @@ def build_hicache_draft_plan(
         target_pool=target_model_runner.token_to_kv_pool,
     ):
         _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
-        target_model_runner.mtp_draft_device_pools = draft_pools
         target_mamba_pool = target_model_runner.token_to_kv_pool.layer_router.part_view(
             STATE_PART
         )
@@ -179,6 +173,7 @@ def build_hicache_draft_plan(
         )
         # Shared state is already backed up with the target. Separate
         # draft state follows the target's Mamba slot indices.
+        packed_mamba_pools: tuple[object, ...] = ()
         if any(
             pool is not None and pool is not target_mamba_pool
             for pool in draft_mamba_pools
@@ -190,10 +185,11 @@ def build_hicache_draft_plan(
                 pool is not None and pool is not target_mamba_pool
                 for pool in draft_mamba_pools
             ), "Packed MTP requires separate state for every draft layer"
-            target_model_runner.mtp_draft_mamba_pools = draft_mamba_pools
+            packed_mamba_pools = draft_mamba_pools
         return HiCacheDraftPlan(
             mode=HiCacheDraftMode.PACKED,
             device_pools=draft_pools,
+            mamba_pools=packed_mamba_pools,
         )
 
     if get_memory().enable_unified_cache_external_linker and len(draft_pools) > 1:
