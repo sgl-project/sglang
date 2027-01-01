@@ -60,6 +60,10 @@ def _pid_alive(pid: int) -> bool:
         return True
     except ProcessLookupError:
         return False
+    except OverflowError:
+        # Beyond pid_t's range, so no process can have this pid. Without this,
+        # one malformed name aborts the whole sweep.
+        return False
     except PermissionError:
         # Process exists but is owned by someone else.
         return True
