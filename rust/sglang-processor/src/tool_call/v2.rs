@@ -115,6 +115,12 @@ impl OpenAiV2Parser {
             Self::Qwen | Self::Hermes => "<tool_call>",
         }
     }
+
+    fn eot_token(self) -> &'static str {
+        match self {
+            Self::Qwen | Self::Hermes => "</tool_call>",
+        }
+    }
 }
 
 #[cfg(feature = "openai")]
@@ -402,7 +408,7 @@ fn accepts_call(family: &str, tools: &[Tool], name: &str) -> bool {
 #[cfg(feature = "openai")]
 impl ToolDetector for V2ToolDetector {
     fn has_tool_call(&self, text: &str) -> bool {
-        text.contains(self.kind.bot_token())
+        text.contains(self.kind.bot_token()) || text.contains(self.kind.eot_token())
     }
 
     fn parse_non_stream(&self, text: &str) -> Parsed {
@@ -558,6 +564,23 @@ mod tests {
             qwen.parse_non_stream("Plain prose."),
             ("Plain prose.".into(), Vec::new())
         );
+        // Orphan closing tags match `has_tool_call` so unary strips them just like streaming.
+        for parser in ["qwen", "hermes"] {
+            let orphan = "before</tool_call>after";
+            let mut detector = v2_tool_detector(parser, &tools).expect(parser);
+            assert!(detector.has_tool_call(orphan), "{parser}");
+            assert_eq!(
+                detector.parse_non_stream(orphan),
+                ("beforeafter".into(), Vec::new()),
+                "{parser} unary orphan"
+            );
+            let stream_segs = detector.parse_stream_segments(orphan, true);
+            assert_eq!(
+                stream_segs,
+                vec![("beforeafter".into(), Vec::new())],
+                "{parser} stream orphan"
+            );
+        }
         // Dynamo aliases and disqualified v2 families stay fail-closed.
         for rejected in ["qwen25", "gemma4"] {
             assert!(v2_tool_detector(rejected, &tools).is_none(), "{rejected}");

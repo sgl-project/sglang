@@ -515,6 +515,9 @@ pub fn lower_chat_value(
             if !supports_tool_parser(parser) {
                 return Err(Unsupported("tool_parser"));
             }
+            if !parallel_tool_calls && crate::tool_call::v2::supports_openai_tool_parser(parser) {
+                return Err(Unsupported("parallel_tool_calls"));
+            }
             Some((parser.to_owned(), definitions.clone()))
         }
         _ => None,
@@ -2282,7 +2285,7 @@ mod tests {
             Some("tool_calls")
         );
 
-        // Unary Hermes parses the call; `qwen` continuation (both spellings) and unqualified V2 parsers decline.
+        // Unary Hermes parses calls and strips orphan closing tags via the same V2 path as streaming.
         let (_, hermes_resp) = lower(&body, "hermes").unwrap();
         let out = hermes_resp.unary(vec![frame("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>", Some("stop"))]).unwrap();
         let json: Value = serde_json::from_str(&out.body).unwrap();
@@ -2296,6 +2299,38 @@ mod tests {
             json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             r#"{"city":"Paris"}"#
         );
+        let (_, orphan_resp) = lower(&body, "hermes").unwrap();
+        let orphan_out = orphan_resp
+            .unary(vec![frame("before</tool_call>after", Some("stop"))])
+            .unwrap();
+        let orphan_json: Value = serde_json::from_str(&orphan_out.body).unwrap();
+        assert_eq!(orphan_json["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            orphan_json["choices"][0]["message"]["content"],
+            "beforeafter"
+        );
+        assert!(
+            orphan_json["choices"][0]["message"]
+                .get("tool_calls")
+                .is_none()
+        );
+
+        // `parallel_tool_calls: false` declines V2 auto parsing so the host enforces its cap.
+        let mut non_parallel = body.clone();
+        non_parallel["parallel_tool_calls"] = json!(false);
+        for parser in ["qwen", "hermes"] {
+            assert_eq!(
+                lower(&non_parallel, parser).err(),
+                Some(Unsupported("parallel_tool_calls")),
+                "{parser}"
+            );
+            let mut none_choice = non_parallel.clone();
+            none_choice["tool_choice"] = json!("none");
+            assert!(
+                lower(&none_choice, parser).is_ok(),
+                "{parser} tool_choice=none"
+            );
+        }
 
         for cont in [
             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "<tool_call>\n"}], "tools": tools, "continue_final_message": true}),
