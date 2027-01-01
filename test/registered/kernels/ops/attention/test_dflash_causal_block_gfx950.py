@@ -124,7 +124,7 @@ def _reference(
 
 @unittest.skipUnless(
     torch.cuda.is_available() and ea._use_dflash_causal_block_gfx950,
-    "The causal DFlash split-KV runs on gfx950 with SGLANG_ROCM_MUSE_DFLASH_SPLITKV on",
+    "The causal DFlash split-KV runs on gfx950",
 )
 class TestDFlashCausalBlockGfx950(CustomTestCase):
     def test_masks_match_reference(self):

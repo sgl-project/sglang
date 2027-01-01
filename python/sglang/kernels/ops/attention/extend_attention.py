@@ -43,9 +43,7 @@ logger = logging.getLogger(__name__)
 
 _dflash_block_splitkv_logged: set = set()
 # Causal DFlash draft blocks (Qwen4-35B-A3B's DFlash2 draft) take their own split-KV kernel on gfx950.
-_use_dflash_causal_block_gfx950 = (
-    _is_gfx95 and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
-)
+_use_dflash_causal_block_gfx950 = _is_gfx95
 _dflash_causal_block_logged: set = set()
 
 try:
