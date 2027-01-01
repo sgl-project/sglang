@@ -50,15 +50,16 @@ import numpy as np
 import torch
 import zmq
 import zmq.asyncio
-from pydantic import Discriminator, PlainValidator, Tag
+from pydantic import Discriminator, PlainValidator, StrictInt, Tag
 
-from sglang.srt.beam_search.types import BeamSearchSequence
+from sglang.srt.beam_search.types import BeamSearchSequence, PackedBeamOutput
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
 from sglang.srt.managers.req_types import (
+    InitialReasoningStateType,
     MultimodalProcessorOutput,
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
@@ -67,19 +68,26 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.mm_utils import batch_single_media_input, has_valid_data
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.observability.req_time_stats import SchedulerOutputTimeStats
+from sglang.srt.observability.req_time_stats import (
+    APIServerReqTimeStats,
+    DPControllerReqTimeStats,
+    SchedulerOutputTimeStats,
+)
+from sglang.srt.runtime_context import uses_multimodal_ipc
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
 from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
     validate_optional_list_i64_1d_2d,
 )
+from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder
 from sglang.srt.utils.msgpack_utils import (
+    _MSGPACK_EXT_MM_INPUTS_ERROR,
     dec_hook,
+    decode_object_values,
     enc_hook,
+    encode_object_values,
     ext_hook,
-    pickle_unfaithful_values,
-    unpickle_values,
 )
 from sglang.srt.utils.msgspec_utils import (
     Base64Bytes,
@@ -132,17 +140,25 @@ class BeamSearchOutput(BaseBatchReq, kw_only=True):
     sequences: List[BeamSearchSequence]
 
 
-class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
-    """Wraps an arbitrary Python object as pickle-serialized bytes for msgpack IPC.
+BeamSearchOutputItem = Union[BeamSearchOutput, PackedBeamOutput]
 
-    In msgpack mode, fields that carry opaque or non-msgspec-typed payloads
-    (e.g. multimodal inputs, time stats, customized info) are stored as
-    PickleWrapper so the outer struct can still be msgpack-encoded.  In pickle
-    mode (_USE_PICKLE_IPC=True), wrap_as_pickle / unwrap_from_pickle are no-ops
-    and this class is not used on the wire.
+
+class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
+    """Keep the historical IPC tag for opaque fields.
+
+    Multimodal workers carry versioned MessagePack bytes here regardless of
+    SGLANG_USE_PICKLE_IPC. Only text-only deployments retain legacy decoding.
     """
 
     data: bytes
+
+
+class RequestTiming(msgspec.Struct, array_like=True, forbid_unknown_fields=True):
+    """The state shared by the tokenizer and the DP controller."""
+
+    source: Literal["api", "dp"]
+    disagg_mode: Optional[str]
+    trace_ctx: dict[str, Any]
 
 
 # Parameters for a session
@@ -158,6 +174,10 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # Token-level insertion point. When set, the new request's tokens are
     # spliced into the accumulated context at this position instead of being
     # appended at the end (i.e. ``context[:offset] + new_tokens``).
+    # A streaming session takes only a negative offset, which forks it: the
+    # request continues from finished turn `rid` (default: the latest) minus that
+    # many tokens of its output, sends only the tokens to add, and runs outside
+    # the session.
     offset: Optional[int] = None
     # Unsupported: a request that sets it is rejected. The field keeps the
     # positional (array_like) wire layout of the fields after it.
@@ -166,6 +186,19 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
     drop_previous_output: Optional[bool] = None
+    # Streaming sessions only: every turn, not just the first, puts the session's
+    # KV into the prefix cache. A turn under another cache namespace than the
+    # first (new media, another cache_salt) shares nothing. A hybrid model that
+    # cannot save its recurrent state at an exact depth aborts the request.
+    share_history: Optional[bool] = None
+    # Attention-eviction sessions only: truncate full-attention KV back to this
+    # token length on commit while keeping all recurrent states intact.
+    evict_attention_to: Optional[int] = None
+    # Attention-eviction generation turns only: if the first generated token is
+    # in this list, keep the full turn instead of truncating to evict_attention_to.
+    evict_attention_keep_first_token_ids: Optional[List[int]] = None
+    # Exact three-axis MRoPE positions for this request's appended input tokens.
+    mrope_positions: Optional[List[List[int]]] = None
 
 
 # Type definitions for multimodal input data
@@ -357,6 +390,8 @@ class GenerateReqInput:
     # Runtime type: Optional[Union[PositionalEmbeds, List[Optional[PositionalEmbeds]]]]
     # Typed as Any to avoid Pydantic/FastAPI schema errors (PositionalEmbeds contains torch.Tensor).
     positional_embed_overrides: Any = None
+    # Nemotron Decision shared prefix length followed by question lengths.
+    decision_layout: Optional[Union[List[int], List[Optional[List[int]]]]] = None
 
     # For disaggregated inference
     bootstrap_host: Optional[Union[List[Optional[str]], str]] = None
@@ -381,6 +416,9 @@ class GenerateReqInput:
     background: bool = False
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
+    # Single-source initial reasoning state computed at serving ingress
+    # ("closed" | "open" | "self_opened"); None falls back to require_reasoning.
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
     max_thinking_tokens: Optional[int] = None
@@ -412,6 +450,9 @@ class GenerateReqInput:
     # Snapshot of encoder URLs at the time tokenizer-side computed
     # ``num_items_assigned``.
     encoder_urls: Optional[List[str]] = None
+    # The encoder an external router selected. Only the Rust server's private
+    # listener consumes it; this ingress dispatches to encoders itself.
+    encoder_handoff: Optional[dict] = None
 
     # Multimodal tiling controls (extensions)
     max_dynamic_patch: Optional[int] = None
@@ -445,6 +486,11 @@ class GenerateReqInput:
     kv_hints: Optional[
         Union[List[Optional[Union[Dict, KvHintsEnvelope]]], Dict, KvHintsEnvelope]
     ] = None
+    # Block-bidirectional attention boundary for decision models; None/-1 = causal.
+    # Strict, so a JSON false or a null entry is refused, not read as 0 or causal.
+    bidir_prefix_len: Optional[Union[List[StrictInt], StrictInt]] = field(
+        default=None, kw_only=True
+    )
 
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
@@ -504,6 +550,18 @@ class GenerateReqInput:
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
+        if self.decision_layout is not None:
+            if self.parallel_sample_num != 1:
+                raise ValueError("decision_layout does not support parallel sampling")
+            if not self.is_single and (
+                not isinstance(self.decision_layout, list)
+                or len(self.decision_layout) != self.batch_size
+                or any(
+                    layout is not None and not isinstance(layout, list)
+                    for layout in self.decision_layout
+                )
+            ):
+                raise ValueError("batched decision_layout needs one layout per input")
 
         if self.is_single:
             self._normalize_single_inputs()
@@ -514,6 +572,10 @@ class GenerateReqInput:
 
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
+        if self.encoder_handoff is not None:
+            raise ValueError(
+                "encoder_handoff requires the private SGLANG_RUST_SERVER listener"
+            )
         if (
             self.text is None and self.input_ids is None and self.input_embeds is None
         ) or (
@@ -702,7 +764,7 @@ class GenerateReqInput:
             num = self.batch_size * self.parallel_sample_num
 
         # Expand input based on type
-        self._expand_inputs(num)
+        self._expand_inputs()
         self._normalize_rid(num)
         self._normalize_lora_paths(num)
         self._normalize_image_data(num)
@@ -715,12 +777,13 @@ class GenerateReqInput:
         self._normalize_logprob_params(num)
         self._normalize_return_hidden_states(num)
         self._normalize_custom_logit_processor(num)
+        self._normalize_bidir_prefix_len(num)
         self._normalize_extra_key(num)
         self._normalize_cache_salt(num)
         self._normalize_kv_hints(num)
         self._normalize_bootstrap_params(num)
 
-    def _expand_inputs(self, num):
+    def _expand_inputs(self):
         """Expand the main inputs (text, input_ids, input_embeds) for parallel sampling."""
         if self.text is not None:
             if not isinstance(self.text, list):
@@ -983,6 +1046,21 @@ class GenerateReqInput:
             get_return_hidden_states_mode(self.return_hidden_states)
             self.return_hidden_states = [self.return_hidden_states] * num
 
+    def _normalize_bidir_prefix_len(self, num):
+        if self.bidir_prefix_len is None:
+            return
+        if not isinstance(self.bidir_prefix_len, list):
+            self.bidir_prefix_len = [self.bidir_prefix_len] * num
+        elif self.parallel_sample_num > 1:
+            raise ValueError(
+                "Cannot use list bidir_prefix_len with parallel_sample_num > 1"
+            )
+        elif len(self.bidir_prefix_len) != num:
+            raise ValueError(
+                f"bidir_prefix_len has {len(self.bidir_prefix_len)} entries "
+                f"for a batch of {num} prompts"
+            )
+
     def _normalize_custom_logit_processor(self, num):
         """Normalize custom logit processor for batch processing."""
         if self.custom_logit_processor is None:
@@ -1165,7 +1243,13 @@ class GenerateReqInput:
                 else None
             ),
             mm_processor_kwargs=self.mm_processor_kwargs,
+            bidir_prefix_len=(
+                self.bidir_prefix_len[i] if self.bidir_prefix_len is not None else None
+            ),
             positional_embed_overrides=self._get_positional_embed_overrides_item(i),
+            decision_layout=(
+                self.decision_layout[i] if self.decision_layout is not None else None
+            ),
             # If `__getitem__` is called, these bootstrap fields must be lists.
             bootstrap_host=(
                 self.bootstrap_host[i] if self.bootstrap_host is not None else None
@@ -1189,6 +1273,7 @@ class GenerateReqInput:
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
             require_reasoning=self.require_reasoning,
+            initial_reasoning_state=self.initial_reasoning_state,
             max_thinking_tokens=self.max_thinking_tokens,
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
@@ -1223,7 +1308,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # The input embeds
     input_embeds: Optional[List[List[float]]]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     token_type_ids: Optional[List[int]]
     # The sampling parameters
     sampling_params: SamplingParams
@@ -1312,8 +1397,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_indices_to_pool: Optional[List[int]] = None
 
     # For observability
-    # Pickled Optional[Union[APIServerReqTimeStats, DPControllerReqTimeStats]]
-    time_stats: Optional[PickleWrapper] = None
+    time_stats: Optional[RequestTiming] = None
 
     # Cache namespace used to isolate otherwise-identical prefixes.
     cache_salt: Optional[str] = None
@@ -1340,20 +1424,31 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Block-bidirectional attention boundary; -1 = causal.
+    bidir_prefix_len: int = -1
+    # Internal PP handoff: the absolute prefix boundary PP0 found in the
+    # external cache; later stages reuse it instead of querying again.
+    external_cache_hit_length: Optional[int] = None
+    # Internal PP handoff: where the part of that boundary PP0 found in the
+    # external store starts; None when the boundary lies on device.
+    external_cache_store_start: Optional[int] = None
+    # Append fields to preserve positional IPC compatibility with the Rust frontend.
+    decision_layout: Optional[List[int]] = None
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
 
-    def wrap_pickle_fields(self):
-        self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
-        self.positional_embed_overrides = wrap_object_fields_as_pickle(
+    def encode_ipc_fields(self):
+        self.mm_inputs = encode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = encode_object_fields(
             self.positional_embed_overrides
         )
-        self.time_stats = wrap_as_pickle(self.time_stats)
+        self.time_stats = encode_time_stats(self.time_stats)
 
-    def unwrap_pickle_fields(self):
-        self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
-        self.positional_embed_overrides = unwrap_object_fields_from_pickle(
+    def decode_ipc_fields(self):
+        self.mm_inputs = decode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = decode_object_fields(
             self.positional_embed_overrides
         )
-        self.time_stats = unwrap_from_pickle(self.time_stats)
+        self.time_stats = decode_time_stats(self.time_stats)
 
 
 class BatchTokenizedGenerateReqInput(BaseBatchReq, kw_only=True):
@@ -1716,7 +1811,7 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     # The input token ids
     input_ids: Optional[array]  # array[int]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     # The token type ids
     token_type_ids: Optional[List[int]]
     # Dummy sampling params for compatibility
@@ -1742,24 +1837,23 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     # Question and option spans for a joint schema head
     decision_layout: Optional[List[int]] = None
     # For observability
-    # Pickled Optional[Union[APIServerReqTimeStats, DPControllerReqTimeStats]]
-    time_stats: Optional[PickleWrapper] = None
+    time_stats: Optional[RequestTiming] = None
     # LoRA adapter name; KV events namespace this request's blocks by it.
     lora_name: Optional[str] = None
 
-    def wrap_pickle_fields(self):
-        self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
-        self.positional_embed_overrides = wrap_object_fields_as_pickle(
+    def encode_ipc_fields(self):
+        self.mm_inputs = encode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = encode_object_fields(
             self.positional_embed_overrides
         )
-        self.time_stats = wrap_as_pickle(self.time_stats)
+        self.time_stats = encode_time_stats(self.time_stats)
 
-    def unwrap_pickle_fields(self):
-        self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
-        self.positional_embed_overrides = unwrap_object_fields_from_pickle(
+    def decode_ipc_fields(self):
+        self.mm_inputs = decode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = decode_object_fields(
             self.positional_embed_overrides
         )
-        self.time_stats = unwrap_from_pickle(self.time_stats)
+        self.time_stats = decode_time_stats(self.time_stats)
 
 
 class BatchTokenizedEmbeddingReqInput(BaseBatchReq, kw_only=True):
@@ -1775,6 +1869,28 @@ class BatchTokenizedEmbeddingReqInput(BaseBatchReq, kw_only=True):
 
     def __iter__(self):
         return iter(self.batch)
+
+
+def tokenized_requests(obj: Any) -> tuple:
+    """The tokenized generation or embedding requests ``obj`` carries: itself,
+    a batch's members, or none for anything else."""
+    if isinstance(obj, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+        return (obj,)
+    if isinstance(
+        obj, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+    ):
+        return tuple(obj)
+    return ()
+
+
+def num_input_tokens(req: Any) -> int:
+    """A tokenized request's input length: its input ids or, for a generation
+    given as embeddings, its embedding rows."""
+    if req.input_ids is not None:
+        return len(req.input_ids)
+    if isinstance(req, TokenizedGenerateReqInput) and req.input_embeds is not None:
+        return len(req.input_embeds)
+    return 0
 
 
 TokenLogprobValues = Optional[List[Optional[List[Optional[float]]]]]
@@ -1810,6 +1926,7 @@ class RequestOutputStats(
     video_tokens: int
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
+    spec_target_only_ct: int = 0
 
 
 def flat_top_logprobs_layout(
@@ -1913,7 +2030,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
@@ -1922,7 +2039,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     token_steps: Optional[List[List[int]]] = None
 
     # Customized info
-    customized_info: Optional[PickleWrapper] = None
+    customized_info: Optional[dict[str, list[Any]]] = None
     # DP rank of the scheduler that processed each request
     dp_ranks: Optional[List[Optional[int]]] = None
 
@@ -1960,6 +2077,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # requests with an input candidate selector: one row per non-null entry.
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
@@ -2014,7 +2132,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # Per-item beam carrier; None entries are non-beam items in a mixed
     # batch (the whole field is None when the batch has no beam item).
-    beam_search_output: Optional[List[Optional[BeamSearchOutput]]] = None
+    beam_search_output: Optional[List[Optional[BeamSearchOutputItem]]] = None
 
     weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
     prefill_weight_versions: Optional[List[Optional[WeightVersionSpans]]] = None
@@ -2023,7 +2141,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     token_steps: Optional[List[List[int]]] = None
 
     # Customized info
-    customized_info: Optional[PickleWrapper] = None
+    customized_info: Optional[dict[str, list[Any]]] = None
     # DP rank of the scheduler that processed each request
     dp_ranks: Optional[List[Optional[int]]] = None
 
@@ -2046,6 +2164,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:
@@ -2102,6 +2221,58 @@ class FlushCacheReqInput(BaseReq, kw_only=True):
 class FlushCacheReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str = ""
+
+
+class CheckpointReqType(Enum):
+    # Also reports whether PREPARE would be refused, changing nothing.
+    STATE = 1
+    # Release the KV cache once the paused scheduler drains.
+    PREPARE = 2
+    RESTORE = 3
+
+
+class CheckpointState(str, Enum):
+    """Process checkpoint state of a scheduler. It serves only while RUNNING
+    and may go through the cycle any number of times."""
+
+    RUNNING = "running"
+    PREPARING = "preparing"
+    # Safe to capture.
+    PREPARED = "prepared"
+    # Only across ranks, while some restored and others are still prepared.
+    RESTORING = "restoring"
+    FAILED = "failed"
+
+
+class CheckpointReqInput(BaseReq, kw_only=True):
+    req_type: CheckpointReqType = CheckpointReqType.STATE
+    # A step the first pipeline stage sends to every stage, not a caller's request.
+    pp_probe: bool = False
+
+
+class CheckpointReqOutput(BaseReq, kw_only=True):
+    # False when the request was refused, with nothing changed.
+    success: bool
+    # Why it was refused, or why preparing or restoring failed.
+    message: str = ""
+    state: CheckpointState
+
+    @staticmethod
+    def merge(outputs: List[CheckpointReqOutput]) -> CheckpointReqOutput:
+        """One output for several ranks, which may be mid-transition. Failed if
+        any failed, otherwise the state all share or the transition."""
+        states = {out.state for out in outputs}
+        if CheckpointState.FAILED in states:
+            state = CheckpointState.FAILED
+        elif len(states) == 1:
+            state = states.pop()
+        elif CheckpointState.PREPARING in states:
+            state = CheckpointState.PREPARING
+        else:
+            state = CheckpointState.RESTORING
+        refused = [out for out in outputs if not out.success]
+        message = next((out.message for out in refused or outputs if out.message), "")
+        return CheckpointReqOutput(success=not refused, message=message, state=state)
 
 
 class AddExternalCorpusReqInput(BaseReq, kw_only=True):
@@ -2196,6 +2367,7 @@ class PauseGenerationReqInput(BaseReq, kw_only=True):
     """
 
     mode: Literal["abort", "retract", "in_place"] = "abort"
+    control_id: Optional[str] = None
 
 
 class ContinueGenerationReqInput(BaseReq, kw_only=True):
@@ -2205,6 +2377,7 @@ class ContinueGenerationReqInput(BaseReq, kw_only=True):
     # inference resumes, with no race against active streams. Set to
     # False to skip the empty_cache call.
     torch_empty_cache: bool = True
+    control_id: Optional[str] = None
 
 
 class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
@@ -2217,6 +2390,25 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     """Broadcast from router to all workers to set is_pause state."""
 
     is_pause: bool
+    control_id: Optional[str] = None
+
+
+class AbortBroadcastReq(BaseReq, kw_only=True):
+    """Sent from router to tokenizer workers to cancel queued local waiters."""
+
+    abort_all: bool = False
+
+
+class AbortConsumedReq(BaseReq, kw_only=True):
+    """Sent by a tokenizer worker to router after cancelling undispatched rids locally."""
+
+    rids: List[str]
+
+
+class ShmWaiterTrackReq(BaseReq, kw_only=True):
+    """Track a tokenizer worker's live SHM budget waiter on MultiTokenizerRouter."""
+
+    active: bool = True
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
@@ -2586,6 +2778,10 @@ class AbortReq(BaseReq, kw_only=True):
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
     prefill_weight_versions: Optional[WeightVersionSpans] = None
+    # The sending tokenizer worker does not hold this rid; read only by the router.
+    from_non_owner: bool = False
+    # Cleanup owns one concrete request. Explicit aborts can target a group.
+    exact_match: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code
@@ -2594,7 +2790,9 @@ class AbortReq(BaseReq, kw_only=True):
 
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
-        return self.abort_all or rid.startswith(self.rid)
+        if self.abort_all:
+            return True
+        return rid == self.rid if self.exact_match else rid.startswith(self.rid)
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):
@@ -2648,7 +2846,7 @@ class ElasticControlOutput(BaseReq, kw_only=True):
     mid-call can drop the replies retirees sent and wait on the survivors."""
 
     sender_dp_rank: int
-    payload: PickleWrapper
+    payload: ControlReply
 
 
 class GetInternalStateReq(BaseReq, kw_only=True):
@@ -2663,8 +2861,9 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 
 class SetInternalStateReq(BaseReq, kw_only=True):
-    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
-    server_args: Dict[str, Union[int, float]]
+    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state);
+    # None resets a knob that takes it, such as max_running_requests_cap.
+    server_args: Dict[str, Optional[Union[int, float]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
@@ -2698,7 +2897,7 @@ class ProfileReq(BaseReq, kw_only=True):
     # If it is set, profiling is automatically stopped after this step, and
     # the caller doesn't need to run stop_profile.
     num_steps: Optional[int] = None
-    # The activities to record. The choices are ["CPU", "GPU", "MEM", "RPD"]
+    # The activities to record. The choices are ["CPU", "GPU", "MEM", "CUDA_PROFILER", "ROCPROF", "RPD"]
     activities: Optional[List[str]] = None
     # Whether profile by stages (e.g., prefill and decode) separately
     profile_by_stage: bool = False
@@ -2757,6 +2956,7 @@ class OpenSessionReqInput(BaseReq, kw_only=True):
     session_id: Optional[str] = None
     streaming: Optional[bool] = None
     timeout: Optional[float] = None
+    attention_eviction: bool = False
 
 
 class CloseSessionReqInput(BaseReq, kw_only=True):
@@ -2877,6 +3077,10 @@ class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):
         )
 
 
+# Placeholder lora_path of a tensor-loaded adapter: it has no path to reload from.
+TENSOR_LORA_PATH = "__tensor__"
+
+
 class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
     lora_name: str
     # The PEFT adapter_config.json, already JSON — a tighter type would only add
@@ -2896,7 +3100,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
         return LoRARef(
             lora_id=self.lora_id,
             lora_name=self.lora_name,
-            lora_path="__tensor__",
+            lora_path=TENSOR_LORA_PATH,
             pinned=self.pinned,
         )
 
@@ -2972,111 +3176,175 @@ def _check_all_req_types():
 _check_all_req_types()
 
 
-def wrap_as_pickle(obj: object) -> object:
-    if obj is None:
-        return None
-    if _USE_PICKLE_IPC:
-        return obj
-    return PickleWrapper(pickle.dumps(obj))
+class WorkerPortHandshake(msgspec.Struct, frozen=True, tag=True, array_like=True):
+    worker_ports: list[int]
+    attn_tp_size: int
+    attn_cp_size: int
 
 
-def unwrap_from_pickle(obj: Optional[object]) -> Optional[object]:
-    if obj is None:
-        return None
-    if _USE_PICKLE_IPC:
-        return obj
-    if not isinstance(obj, PickleWrapper):
-        # Already materialized: the embedded Rust server attaches in-process
-        # objects (native-MM `mm_inputs`) without a pickle hop.
-        return obj
-    return pickle.loads(obj.data)
+def encode_time_stats(stats):
+    if stats is None or isinstance(stats, RequestTiming):
+        return stats
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
+        return stats
+    if type(stats) is APIServerReqTimeStats:
+        source = "api"
+    elif type(stats) is DPControllerReqTimeStats:
+        source = "dp"
+    else:
+        raise TypeError(f"Unsupported request timing type: {type(stats)}")
+    state = stats.encode_json()
+    trace_ctx = state["trace_ctx"]
+    # only active traces can have IDs wider than MessagePack's 64-bit integers
+    if trace_ctx["tracing_enable"]:
+        trace_ctx = MediaEncoder().pack(trace_ctx)
+    return RequestTiming(source, state["disagg_mode"], trace_ctx)
 
 
-def wrap_object_fields_as_pickle(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+def decode_time_stats(stats):
+    if not isinstance(stats, RequestTiming):
+        return stats
+    cls = APIServerReqTimeStats if stats.source == "api" else DPControllerReqTimeStats
+    obj = object.__new__(cls)
+    obj.decode_json(
+        {
+            "disagg_mode": stats.disagg_mode,
+            "enable_metrics": False,
+            "trace_ctx": (
+                MediaDecoder().unpack(stats.trace_ctx)
+                if stats.trace_ctx.get("tracing_enable")
+                else stats.trace_ctx
+            ),
+        }
+    )
+    return obj
+
+
+def encode_customized_info(info):
+    if info is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
+        return info
+    return {key: encode_object_values(rows) for key, rows in info.items()}
+
+
+def decode_customized_info(info):
+    if info is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
+        return info
+    decoded = info
+    for key, rows in info.items():
+        values = decode_object_values(rows)
+        if values is not rows:
+            if decoded is info:
+                decoded = info.copy()
+            decoded[key] = values
+    return decoded
+
+
+def encode_object_fields(
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
-    """Pickle the object-typed values in obj that msgpack would not round-trip."""
-    if obj is None or _USE_PICKLE_IPC:
+    """Encode the object-typed values in obj that msgpack would not round-trip."""
+    if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
         return obj
-    return obj.map_object_fields(pickle_unfaithful_values)
+    if isinstance(obj, MMInputsProcessError):
+        return msgspec.msgpack.Ext(
+            _MSGPACK_EXT_MM_INPUTS_ERROR, msgspec.msgpack.encode(obj.message)
+        )
+    if isinstance(obj, msgspec.msgpack.Ext):
+        return obj
+    return obj.map_object_fields(encode_object_values)
 
 
-def unwrap_object_fields_from_pickle(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+def decode_object_fields(
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
-    """Inverse of wrap_object_fields_as_pickle."""
-    if obj is None or _USE_PICKLE_IPC:
+    """Inverse of encode_object_fields."""
+    if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
         return obj
-    return obj.map_object_fields(unpickle_values)
+    if isinstance(obj, msgspec.msgpack.Ext):
+        if obj.code != _MSGPACK_EXT_MM_INPUTS_ERROR:
+            raise ValueError("Unknown multimodal input extension")
+        return MMInputsProcessError(msgspec.msgpack.decode(obj.data, type=str))
+    if isinstance(obj, MMInputsProcessError):
+        return obj
+    return obj.map_object_fields(decode_object_values)
 
 
-_struct_types = tuple(
-    cls
-    for cls in BaseReq.__subclasses__()
-    + BaseBatchReq.__subclasses__()
-    + [PickleWrapper]
-)
-# Primitive types that msgpack can serialize directly without PickleWrapper.
-# Do not include str here: msgspec rejects a Union containing both str and bytes
-# as multiple str-like arms. Top-level strings use PickleWrapper; string fields
-# inside typed structs are still decoded by their struct schemas.
+_request_types = tuple(BaseReq.__subclasses__() + BaseBatchReq.__subclasses__())
+# elastic replies carry one registered output, never another envelope
+ControlReply = Union[
+    tuple(
+        cls
+        for cls in _request_types
+        if cls is not ElasticControlOutput and cls.__name__.endswith("Output")
+    )
+]
+_struct_types = (*_request_types, WorkerPortHandshake)
 _primitive_types = (int, float, bool, bytes)
+_ipc_top_level_types = (msgspec.Struct, *_primitive_types)
 _all_types = _struct_types + _primitive_types
 
 _msgpack_encoder = msgspec.msgpack.Encoder(enc_hook=enc_hook)
 _msgpack_decoder = msgspec.msgpack.Decoder(
     Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
 )
+_msgpack_batch_decoder = msgspec.msgpack.Decoder(
+    list[Union[_all_types]], dec_hook=dec_hook, ext_hook=ext_hook
+)
 _USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
 
 
 def hook_custom_types(*new_types: Type):
-    global _msgpack_decoder, _all_types
+    global _msgpack_decoder, _msgpack_batch_decoder, _all_types
     _all_types = tuple(dict.fromkeys(_all_types + new_types))
     _msgpack_decoder = msgspec.msgpack.Decoder(
         Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
     )
-
-
-def _maybe_wrap_pickle(obj: Any) -> Any:
-    if isinstance(obj, (msgspec.Struct, *_primitive_types)):
-        return obj
-
-    raise TypeError(
-        f"Cannot serialize object of type {type(obj)} over msgpack IPC. "
-        "Add a precise msgspec-compatible type, or use an explicit PickleWrapper "
-        "field via wrap_as_pickle(...) for the opaque payload."
+    _msgpack_batch_decoder = msgspec.msgpack.Decoder(
+        list[Union[_all_types]], dec_hook=dec_hook, ext_hook=ext_hook
     )
 
 
-def _maybe_unwrap_pickle(obj: Any) -> Any:
-    if isinstance(obj, PickleWrapper):
-        obj = pickle.loads(obj.data)
-        if envs.SGLANG_LOG_PICKLE_IPC_OBJECTS.get():
-            logger.info(f"Object of type {type(obj)} is unwrapped from PickleWrapper.")
-        return obj
-
+def _validate_message(obj: Any) -> Any:
+    if not isinstance(obj, _ipc_top_level_types):
+        raise TypeError(
+            f"Cannot serialize object of type {type(obj)} over msgpack IPC. "
+            "Add a precise msgspec-compatible type."
+        )
     return obj
 
 
 def msgpack_encode(obj: Any) -> bytes:
-    return _msgpack_encoder.encode(_maybe_wrap_pickle(obj))
+    return _msgpack_encoder.encode(_validate_message(obj))
 
 
 def msgpack_decode(data: bytes) -> Any:
-    return _maybe_unwrap_pickle(_msgpack_decoder.decode(data))
+    return _msgpack_decoder.decode(data)
 
 
 def sock_send(socket: zmq.Socket, obj: Any, flags: int = 0):
     """Return enqueue completion for async sockets; sync sockets return None."""
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
 
     return socket.send(msgpack_encode(obj), flags=flags)
 
 
 def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return socket.recv_pyobj(flags=flags)
 
     data = socket.recv(flags=flags)
@@ -3084,7 +3352,7 @@ def sock_recv(socket: zmq.Socket, flags: int = 0) -> Any:
 
 
 async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) -> None:
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         await socket.send_pyobj(obj, flags=flags, protocol=pickle.HIGHEST_PROTOCOL)
         return
 
@@ -3092,8 +3360,66 @@ async def async_sock_send(socket: zmq.asyncio.Socket, obj: Any, flags: int = 0) 
 
 
 async def async_sock_recv(socket: zmq.asyncio.Socket, flags: int = 0) -> Any:
-    if _USE_PICKLE_IPC:
+    if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return await socket.recv_pyobj(flags=flags)
 
     data = await socket.recv(flags=flags)
     return msgpack_decode(data)
+
+
+class RequestBatchWire:
+    """Keep request framing across tensor, attention and pipeline rank hops."""
+
+    @staticmethod
+    def _wire_copy(req):
+        if isinstance(
+            req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        ):
+            batch = [RequestBatchWire._wire_copy(x) for x in req.batch]
+            if all(new is old for new, old in zip(batch, req.batch)):
+                return req
+            return msgspec.structs.replace(req, batch=batch)
+        if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+            # Rust may supply native fields. PP relays may already have unpacked them.
+            mm_inputs = encode_object_fields(req.mm_inputs)
+            pos_overrides = encode_object_fields(req.positional_embed_overrides)
+            time_stats = encode_time_stats(req.time_stats)
+            if (
+                mm_inputs is req.mm_inputs
+                and pos_overrides is req.positional_embed_overrides
+                and time_stats is req.time_stats
+            ):
+                return req
+            return msgspec.structs.replace(
+                req,
+                mm_inputs=mm_inputs,
+                positional_embed_overrides=pos_overrides,
+                time_stats=time_stats,
+            )
+        return req
+
+    @staticmethod
+    def dumps(reqs):
+        return _msgpack_encoder.encode(
+            [_validate_message(RequestBatchWire._wire_copy(req)) for req in reqs]
+        )
+
+    @staticmethod
+    def loads(data):
+        return _msgpack_batch_decoder.decode(data)
+
+
+class PreparedRequestBatchWire:
+    """Fast path for requests already encoded by TokenizerManager or a prior wire hop."""
+
+    @staticmethod
+    def dumps(reqs):
+        return _msgpack_encoder.encode([_validate_message(req) for req in reqs])
+
+    loads = staticmethod(RequestBatchWire.loads)
+
+
+def request_batch_wire(*, prepared: bool = False):
+    if not uses_multimodal_ipc():
+        return pickle
+    return PreparedRequestBatchWire if prepared else RequestBatchWire

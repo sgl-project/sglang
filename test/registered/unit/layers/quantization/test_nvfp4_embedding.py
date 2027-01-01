@@ -9,34 +9,14 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptNvFp4EmbeddingMethod,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.quant_ref_utils import (
+    reference_dequant_nvfp4_embedding as reference_dequant,
+)
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 GROUP_SIZE = 16
-
-# Written out independently of the implementation: the E2M1 code points in
-# magnitude order, so index == the 3-bit magnitude code.
-_REFERENCE_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-
-
-def reference_dequant(
-    packed: torch.Tensor, block_scale: torch.Tensor, global_scale: float
-) -> torch.Tensor:
-    """Comparison oracle. Kept as a plain per-element loop on purpose: a
-    vectorized rewrite would mirror the code under test."""
-    rows, half = packed.shape
-    hidden = half * 2
-    out = torch.zeros(rows, hidden, dtype=torch.float32)
-    for r in range(rows):
-        for c in range(hidden):
-            byte = int(packed[r, c // 2])
-            code = (byte & 0x0F) if c % 2 == 0 else (byte >> 4)
-            magnitude = _REFERENCE_E2M1[code & 0x7]
-            value = -magnitude if code & 0x8 else magnitude
-            scale = float(block_scale[r, c // GROUP_SIZE]) * global_scale
-            out[r, c] = value * scale
-    return out
 
 
 def build_layer(method, vocab_size: int, hidden_size: int) -> torch.nn.Module:
@@ -107,6 +87,23 @@ class TestNvFp4Embedding(CustomTestCase):
             rtol=0,
             atol=0,
         )
+
+    def test_create_weights_rejects_invalid_group_size(self):
+        for bad_group_size in (0, -2, 15):
+            method = ModelOptNvFp4EmbeddingMethod(
+                ModelOptFp4Config(
+                    is_checkpoint_nvfp4_serialized=True, group_size=bad_group_size
+                )
+            )
+            with self.assertRaises(ValueError):
+                method.create_weights(
+                    torch.nn.Module(),
+                    input_size_per_partition=64,
+                    output_partition_sizes=[8],
+                    input_size=64,
+                    output_size=8,
+                    params_dtype=torch.bfloat16,
+                )
 
 
 if __name__ == "__main__":

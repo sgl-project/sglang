@@ -20,6 +20,8 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     ShapeKey,
     StepMetadata,
 )
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd import binding
 from sglang.srt.kernel_plugins.amd.binding import (
@@ -30,6 +32,7 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_disable_reasons,
 )
 from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
     Phase,
     default_cuda_graph_config,
     with_phase,
@@ -40,7 +43,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 ARCH = "FakeMonoForCausalLM"
 BACKEND = registry.BACKEND
@@ -130,16 +133,19 @@ def batch(mode, bs, rows):
     )
 
 
-def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
+def install(
+    *, archs, lookups=None, is_load_observed=False, model_type="fake", backend=BACKEND
+):
     """install_monokernel_forward on an Lm, as rank 0 of two whose gathered lookups
     are lookups, or as the only rank."""
     lm = Lm()
     if is_load_observed:
         lm._mono_copies = {}  # what monokernel_weights_iterator leaves on the model
     gather = {"return_value": lookups} if lookups else {"side_effect": lambda x: [x]}
-    gpu = SimpleNamespace(multi_processor_count=256)
+    gpu = SimpleNamespace(multi_processor_count=256, gpu_subslice_count=256)
     with (
-        patch.object(binding, "_backend", return_value=BACKEND),
+        patch.object(binding, "_backend", return_value=backend),
+        patch.object(binding, "_device_module", return_value=torch.cuda),
         patch.object(binding, "device_isa", return_value="gfx950"),
         patch.object(binding, "_gather_tp", **gather),
         patch.object(torch.cuda, "current_device", return_value=0),
@@ -180,6 +186,10 @@ class TestMonokernelFramework(CustomTestCase):
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
+        # the tests stub torch.cuda: keep the binding on it on hosts with an XPU
+        device_patch = patch.object(binding, "_device_module", return_value=torch.cuda)
+        device_patch.start()
+        self.addCleanup(device_patch.stop)
         registry.register(backend=BACKEND, architecture=ARCH, path=f"{__name__}:SPEC")
         registry.register(
             backend=BACKEND, architecture="Unchecked", path=f"{__name__}:UNCHECKED"
@@ -284,6 +294,34 @@ class TestMonokernelFramework(CustomTestCase):
         )
         self.assertEqual(sizes, [1, 2, 3, 4, 8])
 
+    def test_handle_monokernel_preserves_exact_decode_sizes_when_padding_disabled(self):
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ARCH], model_type="fake"),
+            dtype="bfloat16",
+        )
+        exact_graph = with_phase(
+            default_cuda_graph_config(),
+            Phase.DECODE,
+            backend=Backend.FULL,
+            bs=list(range(1, 13)),
+            max_bs=12,
+        )
+        for disable_padding, want_bs in (
+            (True, list(range(1, 13))),
+            (False, [1, 2, 4, 6, 12]),
+        ):
+            with self.subTest(disable_cuda_graph_padding=disable_padding):
+                sa = server_args(disable_cuda_graph_padding=disable_padding)
+                declare_resolution(sa, "cuda_graph_hook", cuda_graph_config=exact_graph)
+                with (
+                    patch.object(binding, "model_config_of", return_value=model_config),
+                    patch.object(binding, "device_isa", return_value="gfx950"),
+                ):
+                    binding.handle_monokernel(sa)
+                self.assertEqual(
+                    resolving_view(sa).cuda_graph_config.decode.bs, want_bs
+                )
+
     def test_the_switch_routes_by_graph_key(self):
         lm, _ = switched()
         # SGLang's graph runners choose what to pass from the forward's parameters
@@ -383,6 +421,77 @@ class TestMonokernelFramework(CustomTestCase):
         # hf_config: it keeps its forward instead of reaching the model checks
         lm = install(archs=["Unchecked"], is_load_observed=True, model_type="other")
         self.assertNotIn("forward", vars(lm))
+
+    def test_an_eagle_chain_draft_runs_decode_steps_on_xpu_only(self):
+        # an EAGLE / NEXTN drafter's loop runs decode steps of one token a request: the
+        # XPU plugin serves them; the other backends keep the verify keys, as before
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_amd_monokernel=True,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+        )
+        self.addCleanup(reset_context)
+        for backend, decode, verify in (
+            (BACKEND, "normal", "mono"),
+            ("xpu", "mono", "normal"),
+        ):
+            with self.subTest(backend=backend):
+                registry.register(
+                    backend=backend,
+                    architecture="Draft",
+                    path=f"{__name__}:ONE_TOKEN_DRAFT",
+                )
+                lm = install(archs=["Draft"], is_load_observed=True, backend=backend)
+                self.assertEqual(
+                    lm(torch.zeros(1), None, batch("decode", 2, 2)), decode
+                )
+                self.assertEqual(
+                    lm(torch.zeros(1), None, batch("target_verify", 2, 2)), verify
+                )
+
+    def test_a_chain_draft_serves_draft_extend_steps_on_xpu_only(self):
+        # the draft extend step (the verified positions, draft-width rows a request)
+        # routes on a backend whose plugin runs it; elsewhere it keeps the model's
+        # forward, as before
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_amd_monokernel=True,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+        )
+        self.addCleanup(reset_context)
+        for backend, want in ((BACKEND, "normal"), ("xpu", "mono")):
+            with self.subTest(backend=backend):
+                registry.register(
+                    backend=backend,
+                    architecture="Draft",
+                    path=f"{__name__}:ONE_TOKEN_DRAFT",
+                )
+                lm = install(archs=["Draft"], is_load_observed=True, backend=backend)
+                # widths (1, 2, 4, 6, 12): 4 rows is 1 request, 12 rows is 3
+                for bs, rows, route in ((1, 4, want), (3, 12, want), (2, 8, "normal")):
+                    step = batch("draft_extend_v2", bs, rows)
+                    self.assertEqual(lm(torch.zeros(1), None, step), route, (bs, rows))
+                self.assertEqual(lm(torch.zeros(1), None, batch("decode", 2, 2)), want)
+        # the draft's keys: a verify width other than the extend's is no key
+        keys = binding._draft_extend_keys(backend="xpu", widths=WIDTHS, sizes={1, 2})
+        self.assertEqual(
+            sorted((k.forward_mode, k.batch_size, k.tokens_per_request) for k in keys),
+            [("draft_extend", 1, 4)],
+        )
 
     def test_every_rank_takes_the_same_lookup_branch(self):
         # every rank refuses together: one returning alone would hang its peers
@@ -508,9 +617,14 @@ class TestMonokernelFramework(CustomTestCase):
         )
 
     def test_the_nvidia_megakernel_flag_selects_the_msa_backend(self):
+        self.enterContext(
+            patch.object(
+                binding, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+            )
+        )
         for field, backend in (
             ("enable_amd_monokernel", BACKEND),
-            ("enable_nvidia_megakernel", binding.MSA_BACKEND),
+            ("enable_megakernel", binding.MSA_BACKEND),
         ):
             with self.subTest(field=field):
                 publish(ServerArgs(model_path="dummy", **{field: True}), role="test")
@@ -523,7 +637,7 @@ class TestMonokernelFramework(CustomTestCase):
             self.assertFalse(binding.msa_serves(["OtherForCausalLM"]))
 
     def test_the_legacy_spec_module_registers_into_the_same_registry(self):
-        """The MSA plugin pinned in docker/Dockerfile.cu134 imports
+        """The MSA plugin pinned in docker/Dockerfile imports
         sglang.srt.monokernels.spec; its specs must reach the registry the binding reads."""
         from sglang.srt.monokernels import spec as legacy
 

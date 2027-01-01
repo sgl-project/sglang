@@ -29,12 +29,75 @@ pub fn resolve_tokenizer_file(path: &str, revision: Option<&str>) -> Option<Stri
     discover_tokenizer_in_dir(&directory).map(|path| path.to_string_lossy().into_owned())
 }
 
-/// Resolve a dedicated Hugging Face chat-template file when the template is
-/// not embedded in `tokenizer_config.json`.
+/// Checkpoint template files discovered by Transformers' `PreTrainedTokenizerBase._from_pretrained`:
+/// - `Single`: only `"default"` exists (root `chat_template.jinja` or lone
+///   `additional_chat_templates/default.jinja`), which Transformers loads as a single `str`.
+/// - `Named`: one or more non-default `additional_chat_templates/<stem>.jinja` files exist,
+///   which Transformers loads as a dict replacing `tokenizer_config.json["chat_template"]`
+///   (with `additional_chat_templates/default.jinja` overwriting root `chat_template.jinja`).
 #[cfg(feature = "render")]
-pub(crate) fn resolve_chat_template_file(path: &str, revision: Option<&str>) -> Option<String> {
-    let directory = model_directory(path, revision)?;
-    discover_chat_template_in_dir(&directory).map(|path| path.to_string_lossy().into_owned())
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CheckpointChatTemplates {
+    None,
+    Single(PathBuf),
+    Named(Vec<(String, PathBuf)>),
+}
+
+#[cfg(feature = "render")]
+impl CheckpointChatTemplates {
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+/// Discover root `chat_template.jinja` (`"default"`) and sorted
+/// `additional_chat_templates/<stem>.jinja` templates, plus a fallback
+/// dedicated template file (`chat_template.json` or standalone `*.jinja`) when
+/// no checkpoint `.jinja` templates exist.
+#[cfg(feature = "render")]
+pub(crate) fn discover_checkpoint_chat_templates(
+    path: &str,
+    revision: Option<&str>,
+) -> (CheckpointChatTemplates, Option<PathBuf>) {
+    let Some(directory) = model_directory(path, revision) else {
+        return (CheckpointChatTemplates::None, None);
+    };
+    let templates = checkpoint_chat_templates_in_dir(&directory);
+    let fallback = if templates.is_empty() {
+        discover_chat_template_in_dir(&directory)
+    } else {
+        None
+    };
+    (templates, fallback)
+}
+
+#[cfg(feature = "render")]
+fn checkpoint_chat_templates_in_dir(directory: &Path) -> CheckpointChatTemplates {
+    let default = directory.join("chat_template.jinja");
+    let mut templates: Vec<(String, PathBuf)> = Vec::new();
+    if default.is_file() {
+        templates.push(("default".into(), default));
+    }
+    for path in sorted_directory_files(&directory.join("additional_chat_templates")) {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "jinja")
+            && let Some(name) = path.file_stem().and_then(|name| name.to_str())
+        {
+            if let Some((_, existing)) = templates.iter_mut().find(|(key, _)| key == name) {
+                *existing = path;
+            } else {
+                templates.push((name.to_owned(), path));
+            }
+        }
+    }
+    if templates.is_empty() {
+        CheckpointChatTemplates::None
+    } else if templates.len() == 1 && templates[0].0 == "default" {
+        CheckpointChatTemplates::Single(templates.remove(0).1)
+    } else {
+        CheckpointChatTemplates::Named(templates)
+    }
 }
 
 fn model_directory(path: &str, revision: Option<&str>) -> Option<PathBuf> {
@@ -180,6 +243,65 @@ mod tests {
         path
     }
 
+    #[cfg(feature = "render")]
+    #[test]
+    fn discovers_checkpoint_chat_templates_precedence_and_sorting() {
+        let directory = temp_model_dir("template-discovery");
+        let named = directory.join("additional_chat_templates");
+        std::fs::create_dir(&named).unwrap();
+        let zebra = named.join("zebra.jinja");
+        let alpha = named.join("alpha.jinja");
+        std::fs::write(&zebra, "z").unwrap();
+        std::fs::write(&alpha, "a").unwrap();
+        std::fs::write(named.join("ignored.txt"), "").unwrap();
+        assert_eq!(
+            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            (
+                CheckpointChatTemplates::Named(vec![
+                    ("alpha".into(), alpha.clone()),
+                    ("zebra".into(), zebra.clone()),
+                ]),
+                None,
+            )
+        );
+
+        let root_default = directory.join("chat_template.jinja");
+        std::fs::write(&root_default, "root").unwrap();
+        assert_eq!(
+            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            (
+                CheckpointChatTemplates::Named(vec![
+                    ("default".into(), root_default.clone()),
+                    ("alpha".into(), alpha.clone()),
+                    ("zebra".into(), zebra.clone()),
+                ]),
+                None,
+            )
+        );
+
+        let override_default = named.join("default.jinja");
+        std::fs::write(&override_default, "additional default").unwrap();
+        assert_eq!(
+            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            (
+                CheckpointChatTemplates::Named(vec![
+                    ("default".into(), override_default.clone()),
+                    ("alpha".into(), alpha),
+                    ("zebra".into(), zebra),
+                ]),
+                None,
+            )
+        );
+
+        std::fs::remove_file(named.join("alpha.jinja")).unwrap();
+        std::fs::remove_file(named.join("zebra.jinja")).unwrap();
+        assert_eq!(
+            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            (CheckpointChatTemplates::Single(override_default), None)
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn model_discovery_finds_tiktoken_and_dedicated_chat_template() {
         let directory = temp_model_dir("model-files");
@@ -190,7 +312,7 @@ mod tests {
         .unwrap();
         std::fs::write(directory.join("tokenizer.json"), "{}").unwrap();
         std::fs::write(directory.join("tokenizer.tiktoken"), "token").unwrap();
-        std::fs::write(directory.join("chat_template.jinja"), "{{ messages }}").unwrap();
+        std::fs::write(directory.join("chat_template.json"), "{}").unwrap();
 
         assert_eq!(
             resolve_tokenizer_file(directory.to_str().unwrap(), None),
@@ -203,12 +325,10 @@ mod tests {
         );
         #[cfg(feature = "render")]
         assert_eq!(
-            resolve_chat_template_file(directory.to_str().unwrap(), None),
-            Some(
-                directory
-                    .join("chat_template.jinja")
-                    .to_string_lossy()
-                    .into_owned()
+            discover_checkpoint_chat_templates(directory.to_str().unwrap(), None),
+            (
+                CheckpointChatTemplates::None,
+                Some(directory.join("chat_template.json")),
             )
         );
 

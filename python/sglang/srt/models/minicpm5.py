@@ -45,11 +45,11 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_num_fused_shared_experts,
+    has_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -65,13 +65,15 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.glm4_moe import Glm4MoeMLP
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_stream
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_use_aiter = _is_hip and get_bool_env_var("SGLANG_USE_AITER")
+_use_aiter = use_aiter()
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import (
@@ -210,8 +212,17 @@ class MiniCPM5Moe(nn.Module):
         super().__init__()
         self.top_k = config.num_experts_per_tok
         self.tp_size = get_parallel().tp_size
+        self.moe_ep_size = get_parallel().moe_ep_size
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_fused_shared_experts = get_num_fused_shared_experts()
+        # Standard EP all-reduces per-rank shared outputs, so pre-scale by 1 / ep_size.
+        fused_shared_experts_scaling_factor = None
+        if (
+            self.moe_ep_size > 1
+            and self.num_fused_shared_experts > 0
+            and not has_per_rank_fused_shared_slots(self.num_fused_shared_experts)
+        ):
+            fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
         self.layer_id = layer_id
         self.alt_stream = alt_stream
@@ -254,7 +265,7 @@ class MiniCPM5Moe(nn.Module):
             apply_routed_scaling_factor_on_output=getattr(
                 self.experts, "should_fuse_routed_scaling_factor_in_topk", False
             ),
-            fused_shared_experts_scaling_factor=1,
+            fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
             scoring_func="sigmoid",
         )
 
@@ -315,8 +326,6 @@ class MiniCPM5Moe(nn.Module):
             with torch.cuda.stream(self.alt_stream):
                 routed_output = self._forward_routed(hidden_states)
             current_stream.wait_stream(self.alt_stream)
-            if isinstance(self.experts.quant_method, KTEPWrapperMethod):
-                routed_output.mul_(self.routed_scaling_factor)
         elif (
             _is_npu
             and self._enable_a2a_moe
@@ -340,7 +349,11 @@ class MiniCPM5Moe(nn.Module):
         if self._enable_a2a_moe:
             if not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config):
                 scale = self.routed_scaling_factor
-        elif not _is_cuda and not _use_aiter:
+        elif (
+            not _is_cuda
+            and not _use_aiter
+            and not is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
+        ):
             routed_output.mul_(self.routed_scaling_factor)
 
         if shared_output is None:
@@ -612,8 +625,8 @@ class MiniCPM5ForCausalLM(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @torch.no_grad()
     def forward(

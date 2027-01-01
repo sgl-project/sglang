@@ -12,13 +12,15 @@ from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.layers.moe.token_dispatcher import deepep
 from sglang.srt.layers.moe.utils import DeepEPMode, DispatcherOutputDtype
 from sglang.srt.runtime_context import get_context, get_resources
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")
 
 
 class _PlainBuffer:
+    num_sms = 20  # DeepEP's default
+
     @staticmethod
     def get_low_latency_rdma_size_hint(tokens, hidden, ranks, experts):
         return tokens * hidden * ranks * experts

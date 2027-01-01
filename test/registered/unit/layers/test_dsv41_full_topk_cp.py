@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
@@ -14,7 +15,7 @@ from sglang.srt.layers.attention.dsv4.v41_indexer.types import PrefillInputs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDSV41FullTopKCP(CustomTestCase):
@@ -113,6 +114,13 @@ class TestDSV41FullTopKCP(CustomTestCase):
                 self._check(
                     self._inputs(req[rank::8], pos[rank::8], counts, 2), req[rank::8]
                 )
+
+    def test_grouped_tail_with_empty_middle_request(self):
+        req = torch.tensor([5, 5, 7, 7, 7])
+        pos = torch.tensor([18, 19, 17, 18, 19])
+        for ratio in (1, 2):
+            inputs = self._inputs(req, pos, [2, 0, 3], ratio, explicit=True)
+            self._check(msgspec.structs.replace(inputs, rows_grouped=True), req)
 
     def test_cp_supports_host_row_counts(self):
         req = torch.tensor([5, 7, 7])
