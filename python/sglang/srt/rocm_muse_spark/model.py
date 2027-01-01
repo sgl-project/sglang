@@ -120,6 +120,7 @@ from sglang.srt.rocm_muse_spark.quark_ptpc_fp8 import (
     LoadCoverage,
     check_channel_scales,
     check_rope_rows,
+    check_row_parallel_width,
     check_serialized_dtype,
     excluded_expert_layers,
     is_quark_ptpc_fp8,
@@ -2431,6 +2432,10 @@ class MuseSparkTextForCausalLM(nn.Module):
         )
         self._nvfp4_pending: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
         self._fp8_coverage = LoadCoverage()
+        if self.fp8_checkpoint:
+            from sglang.srt.rocm_muse_spark.muse_moe_fp8 import check_ptpc_fp8_device
+
+            check_ptpc_fp8_device()
         self.model = MuseSparkModel(config, quant_config, add_prefix("model", prefix))
         if self.fp8_checkpoint:
             self._log_ptpc_fp8_methods()
@@ -2704,6 +2709,7 @@ class MuseSparkTextForCausalLM(nn.Module):
                 name=name,
                 key=(prefix, local_id, projection),
                 suffix=suffix,
+                bf16_expert=params[f"{prefix}.w13_weight"].dtype != FP8_DTYPE,
             )
         if suffix == "weight_scale_2":
             if is_w13 and param.ndim == 2:
@@ -2733,16 +2739,40 @@ class MuseSparkTextForCausalLM(nn.Module):
         name: str,
         key: tuple,
         suffix: str,
+        bf16_expert: bool = False,
     ) -> None:
         check_serialized_dtype(param=param, loaded=loaded_weight, name=name)
-        if param.dtype == FP8_DTYPE or suffix == "weight_scale":
+        if bf16_expert:
+            self._fp8_coverage.add(key=key, suffix=suffix, bf16=True)
+        elif param.dtype == FP8_DTYPE or suffix == "weight_scale":
             self._fp8_coverage.add(key=key, suffix=suffix)
+
+    def _ptpc_local_pieces(self) -> tuple[set, set]:
+        """The (FP8, BF16) piece keys this rank's load must fill, as ``load_weights`` tracks them: every attention
+        projection, and the local experts of each expert layer (BF16 where the whole layer is excluded)."""
+        names = {module: name for name, module in self.named_modules()}
+        fp8, bf16 = set(), set()
+        for layer in self.model.layers:
+            attn = layer.self_attn
+            fp8 |= {(names[attn.qkv_proj], shard) for shard in ("q", "k", "v", "g")}
+            fp8.add((names[attn.o_proj],))
+            if not layer.is_moe_layer:
+                continue
+            experts = layer.mlp.experts
+            pieces = fp8 if isinstance(experts, MuseSpark1xFp8Experts) else bf16
+            pieces |= {
+                (names[experts], local_id, projection)
+                for local_id in range(experts.w13_weight.shape[0])
+                for projection in ("gate_proj", "up_proj", "down_proj")
+            }
+        return fp8, bf16
 
     @torch.no_grad()
     def _check_ptpc_fp8_load(self) -> None:
         """Every FP8 weight has finite, positive per-channel scales, and the generic Quark post-processing will
         keep it FP8 (it dequantizes outputs narrower than a multiple of 16 rows to BF16)."""
-        self._fp8_coverage.check()
+        fp8_pieces, bf16_pieces = self._ptpc_local_pieces()
+        self._fp8_coverage.check(fp8_pieces=fp8_pieces, bf16_pieces=bf16_pieces)
         for layer in self.model.layers:
             tag = f"layers.{layer.layer_idx}"
             attn = layer.self_attn
@@ -2847,6 +2877,11 @@ class MuseSparkTextForCausalLM(nn.Module):
                     continue
             if self._load_single_expert(params, name, loaded_weight):
                 continue
+            if self.fp8_checkpoint and re.search(r"\.experts\.w(13|2)_", name):
+                raise ValueError(
+                    f"Checkpoint weight '{raw_name}': Quark PTPC-FP8 routed experts load from per-expert "
+                    "gate_proj / up_proj / down_proj tensors, not packed expert stacks"
+                )
 
             handled = False
             original_name = name
@@ -2882,6 +2917,15 @@ class MuseSparkTextForCausalLM(nn.Module):
                 loaded_weight = loaded_weight.t().contiguous()
             if self.fp8_checkpoint:
                 base, _, suffix = name.rpartition(".")
+                if name.endswith(".self_attn.o_proj.weight"):
+                    o_proj = self.get_submodule(base)
+                    # The O projection takes the full-width checkpoint tensor (it is not built presharded).
+                    check_row_parallel_width(
+                        loaded=loaded_weight,
+                        rows=o_proj.output_size,
+                        cols=o_proj.input_size,
+                        name=raw_name,
+                    )
                 self._track_fp8_piece(
                     param=param,
                     loaded_weight=loaded_weight,

@@ -125,6 +125,26 @@ def dequant(codes: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return codes.float() * scale.unsqueeze(-1)
 
 
+def visible_devices(stack: ExitStack, arches: dict[int, str], worker: int) -> None:
+    """Hardware boundary: the visible GPUs' architectures, and the one this worker runs on."""
+    stack.enter_context(patch.object(torch.cuda, "current_device", return_value=worker))
+    stack.enter_context(
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            side_effect=lambda index=0: SimpleNamespace(gcnArchName=arches[index]),
+        )
+    )
+
+
+def fp8_experts():
+    return muse.MuseSpark1xFp8Experts(
+        num_local_experts=2,
+        expert_hidden_size=MOE_HIDDEN,
+        intermediate_size=MOE_INTER,
+    )
+
+
 def synthetic_checkpoint(seed: int = 0, bf16_expert_layers=()):
     """Release-named FP8 attention and expert tensors for every layer, as quantized codes + scales."""
     gen = torch.Generator().manual_seed(seed)
@@ -352,10 +372,10 @@ class TestPtpcFp8Loading(CustomTestCase):
             return {k: v for k, v in base.items() if k not in names}
 
         cases = {
-            "local expert scale": (
+            "local expert weight and scale": (
                 without(local_scale, local_scale.replace("_scale", "")),
                 RuntimeError,
-                "scales missing",
+                "lacks 1 local pieces",
             ),
             "local expert weight": (without(local_weight), RuntimeError, "unpaired"),
             "attention scale": (
@@ -364,7 +384,7 @@ class TestPtpcFp8Loading(CustomTestCase):
                     ATTN.format(1) + ".k_proj.weight",
                 ),
                 RuntimeError,
-                "scales missing",
+                "lacks 1 local pieces",
             ),
             "bf16 into fp8": (
                 {**base, local_weight: base[local_weight].float().bfloat16()},
@@ -406,10 +426,12 @@ class TestPtpcFp8Loading(CustomTestCase):
         self.load(tp_size, rank, without(remote + ".weight", remote + ".weight_scale"))
 
     def test_whole_layer_expert_exclusion_loads_bf16_experts(self):
+        """A wholly excluded expert layer loads BF16 experts: each local expert weight exactly once and without an
+        FP8 scale; another rank's experts are not required."""
         config = release_quant_config(NUM_LAYERS)
         config["exclude"] += expert_leaves(0, range(NUM_EXPERTS))
         tensors = synthetic_checkpoint(seed=5, bf16_expert_layers=(0,))
-        model = self.load(2, 1, tensors, config=config)
+        model = self.load(2, 1, tensors, config=config)  # rank 1 owns experts 4-7
         layers = model.model.layers
         self.assertIsInstance(layers[0].mlp.experts, muse.MuseSpark1xNativeExperts)
         self.assertIsInstance(layers[1].mlp.experts, muse.MuseSpark1xFp8Experts)
@@ -419,6 +441,101 @@ class TestPtpcFp8Loading(CustomTestCase):
             rtol=0,
             atol=0,
         )
+        local = EXPERT.format(0, 5, "up_proj") + ".weight"
+        remote = EXPERT.format(0, 1, "up_proj") + ".weight"
+        cases = {
+            "missing local expert": (
+                {k: v for k, v in tensors.items() if k != local},
+                RuntimeError,
+                "lacks 1 local pieces",
+            ),
+            "duplicate local expert": (
+                list(tensors.items()) + [(local, tensors[remote].clone())],
+                RuntimeError,
+                "BF16 weight .* loaded twice",
+            ),
+            "fp8 scale on a bf16 expert": (
+                {
+                    **tensors,
+                    local.replace(".weight", ".weight_scale"): torch.ones(MOE_INTER),
+                },
+                ValueError,
+                "has no parameter",
+            ),
+        }
+        for label, (checkpoint, error, fragment) in cases.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(error, fragment):
+                    self.load(2, 1, checkpoint, config=config)
+        self.load(
+            2, 1, {k: v for k, v in tensors.items() if k != remote}, config=config
+        )
+
+    def test_packed_expert_stacks_are_refused(self):
+        """A PTPC export carries routed experts as per-expert leaves only: packed w13 / w2 stacks (alone, or beside
+        the leaves of the same layer) must not load, since their scales and the leaves would overwrite each other."""
+        tensors = synthetic_checkpoint(seed=9)
+        layer = 1
+        packed = "model.language_model.layers.{}.mlp.experts.{}".format
+
+        def leaf(e, proj, suffix):
+            return tensors[f"{EXPERT.format(layer, e, proj)}.{suffix}"]
+
+        stacks = {}
+        for suffix in ("weight", "weight_scale"):
+            stacks[packed(layer, f"w13_{suffix}")] = torch.stack(
+                [
+                    torch.cat(
+                        [leaf(e, "gate_proj", suffix), leaf(e, "up_proj", suffix)]
+                    )
+                    for e in range(NUM_EXPERTS)
+                ]
+            )
+            stacks[packed(layer, f"w2_{suffix}")] = torch.stack(
+                [leaf(e, "down_proj", suffix) for e in range(NUM_EXPERTS)]
+            )
+        leaves = set(expert_leaves(layer, range(NUM_EXPERTS)))
+        packed_only = {
+            k: v for k, v in tensors.items() if k.rpartition(".")[0] not in leaves
+        }
+        cases = {
+            "packed only": {**packed_only, **stacks},
+            "packed beside leaves": {
+                **tensors,
+                packed(layer, "w2_weight"): stacks[packed(layer, "w2_weight")],
+            },
+            "packed scale": {
+                **tensors,
+                packed(layer, "w13_weight_scale"): stacks[
+                    packed(layer, "w13_weight_scale")
+                ],
+            },
+        }
+        for label, checkpoint in cases.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, "not packed expert stacks"):
+                    self.load(2, 0, checkpoint)
+
+    def test_o_projection_needs_its_full_width(self):
+        """The O projection is sliced along K per rank: a short one would zero-pad the last rank and a wide one
+        would drop columns while every rank loads. The full width loads on every rank."""
+        tensors = synthetic_checkpoint(seed=11)
+        name = ATTN.format(0) + ".o_proj.weight"
+        width = HEADS * HEAD_DIM
+        cases = {
+            "short (last rank)": (tensors[name][:, : width - 8], (1,)),
+            "wide": (
+                torch.cat([tensors[name], tensors[name][:, :16]], dim=1),
+                (0, 1),
+            ),
+        }
+        for label, (weight, ranks) in cases.items():
+            for rank in ranks:
+                with self.subTest(label, rank=rank):
+                    with self.assertRaisesRegex(ValueError, "expected shape"):
+                        self.load(2, rank, {**tensors, name: weight})
+        for rank in (0, 1):
+            self.load(2, rank, tensors)
 
     def test_bf16_checkpoint_attention_stays_unquantized(self):
         model = _TinyModel(self, 2, 0).build(None)
@@ -476,46 +593,62 @@ class TestPtpcFp8Loading(CustomTestCase):
                 intermediate_size=MOE_INTER,
             )
 
-    def test_fp8_experts_refuse_fnuz_fp8(self):
-        """gfx942-class GPUs use FNUZ FP8; the serialized OCP e4m3fn codes would need a conversion this path lacks."""
-        from sglang.srt.rocm_muse_spark import muse_moe_fp8
-
-        # Hardware capability boundary: the query answers for the GPU, not for the checkpoint.
-        with patch.object(muse_moe_fp8, "is_fp8_fnuz", return_value=True):
-            with self.assertRaisesRegex(ValueError, "need OCP FP8 e4m3fn"):
-                muse.MuseSpark1xFp8Experts(
-                    num_local_experts=2,
-                    expert_hidden_size=MOE_HIDDEN,
-                    intermediate_size=MOE_INTER,
-                )
-
-    def test_fp8_experts_refuse_other_ocp_fp8_archs(self):
-        """Only gfx950 is supported: gfx1250's expert placement moves expert weights but not their scales."""
-        from sglang.srt.rocm_muse_spark import muse_moe_fp8
-
-        # Hardware capability boundary: the query answers for the GPU, not for the checkpoint.
-        with patch.object(muse_moe_fp8, "is_gfx95_supported", return_value=False):
-            with self.assertRaisesRegex(ValueError, "supported on gfx950 only"):
-                muse.MuseSpark1xFp8Experts(
-                    num_local_experts=2,
-                    expert_hidden_size=MOE_HIDDEN,
-                    intermediate_size=MOE_INTER,
-                )
-
-    def test_fp8_experts_refuse_padded_k_without_aiter(self):
-        """Without aiter the generic MoE wrapper subtracts SGLANG_MOE_PADDING from K; Muse weights are unpadded."""
+    def test_fp8_experts_need_aiter(self):
+        """The expert path runs only with AITER (its per-token activation quantizer and unpadded K), whatever
+        SGLANG_MOE_PADDING says."""
         from sglang.kernels.ops.moe import fused_moe_triton_kernels as wrapper
+        from sglang.kernels.ops.quantization import fp8_kernel
 
-        with (
-            patch.object(wrapper, "_use_aiter", False),
-            patch.object(wrapper, "padding_size", 128),
+        for wrapper_aiter, quant_aiter, padding in (
+            (False, False, 0),
+            (False, False, 128),
+            (True, False, 0),
         ):
-            with self.assertRaisesRegex(ValueError, "not K-padded"):
-                muse.MuseSpark1xFp8Experts(
-                    num_local_experts=2,
-                    expert_hidden_size=MOE_HIDDEN,
-                    intermediate_size=MOE_INTER,
-                )
+            with self.subTest(
+                wrapper=wrapper_aiter, quantizer=quant_aiter, padding=padding
+            ):
+                with (
+                    patch.object(wrapper, "_use_aiter", wrapper_aiter),
+                    patch.object(fp8_kernel, "_use_aiter", quant_aiter),
+                    patch.object(wrapper, "padding_size", padding),
+                ):
+                    with self.assertRaisesRegex(ValueError, "run on AITER"):
+                        fp8_experts()
+
+    def test_fp8_path_checks_this_workers_device(self):
+        """The architecture is this worker's GPU, not visible device 0; the shared quantizer's format comes from
+        device 0, so an FNUZ pick there is refused even on a gfx950 worker."""
+        from sglang.kernels.ops.quantization import fp8_kernel
+
+        refused = {
+            "gfx1250 worker, gfx950 device 0": (
+                {0: "gfx950", 1: "gfx1250"},
+                torch.float8_e4m3fn,
+                "supported on gfx950 only",
+            ),
+            "gfx950 worker, FNUZ quantizer from a gfx942 device 0": (
+                {0: "gfx942", 1: "gfx950"},
+                torch.float8_e4m3fnuz,
+                "needs OCP FP8 e4m3fn",
+            ),
+        }
+        for label, (arches, quant_dtype, fragment) in refused.items():
+            with self.subTest(label), ExitStack() as stack:
+                visible_devices(stack, arches, worker=1)
+                stack.enter_context(patch.object(fp8_kernel, "fp8_dtype", quant_dtype))
+                with self.assertRaisesRegex(ValueError, fragment):
+                    fp8_experts()
+        with self.subTest("gfx950 worker, OCP gfx1250 device 0"), ExitStack() as stack:
+            visible_devices(stack, {0: "gfx1250", 1: "gfx950"}, worker=1)
+            fp8_experts()
+        # The attention projections are FP8 too: the model checks the device even when every expert layer is BF16.
+        config = release_quant_config(NUM_LAYERS)
+        for layer in range(NUM_LAYERS):
+            config["exclude"] += expert_leaves(layer, range(NUM_EXPERTS))
+        with self.subTest("all experts excluded"), ExitStack() as stack:
+            visible_devices(stack, {0: "gfx950", 1: "gfx1250"}, worker=1)
+            with self.assertRaisesRegex(ValueError, "supported on gfx950 only"):
+                _TinyModel(self, 2, 0).build(quark(config))
 
 
 if __name__ == "__main__":

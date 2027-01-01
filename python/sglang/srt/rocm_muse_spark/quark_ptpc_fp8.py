@@ -256,30 +256,61 @@ def check_channel_scales(*, name: str, scale: torch.Tensor, rows: int) -> None:
         )
 
 
+def check_row_parallel_width(
+    *, loaded: torch.Tensor, rows: int, cols: int, name: str
+) -> None:
+    """A row-parallel weight is cut into per-rank K slices after loading starts: a
+    short tensor would zero-pad the last rank's slice and a wide one would drop its
+    extra columns, while every rank still loads."""
+    if tuple(loaded.shape) != (rows, cols):
+        raise ValueError(
+            f"{name}: expected shape {(rows, cols)}, got {tuple(loaded.shape)}"
+        )
+
+
 class LoadCoverage:
-    """Pairs each FP8 weight piece loaded in one ``load_weights`` call with its scale.
+    """The local pieces one ``load_weights`` call fills: each FP8 weight with its
+    scale, and the BF16 expert weights of wholly excluded expert layers.
 
     A checkpoint shard that carries a scale without its weight (or the reverse)
-    would leave uninitialised FP8 codes behind a valid-looking scale, and a piece
-    that arrives twice would silently keep whichever copy came last.
+    would leave uninitialised FP8 codes behind a valid-looking scale, a piece that
+    arrives twice would silently keep whichever copy came last, and a piece that
+    never arrives would leave uninitialised values behind.
     """
 
     def __init__(self):
         self.weights: set = set()
         self.scales: set = set()
+        self.bf16_weights: set = set()
 
-    def add(self, *, key: tuple, suffix: str) -> None:
-        seen = {"weight": self.weights, "weight_scale": self.scales}.get(suffix)
+    def add(self, *, key: tuple, suffix: str, bf16: bool = False) -> None:
+        if bf16:
+            seen = self.bf16_weights if suffix == "weight" else None
+        else:
+            seen = {"weight": self.weights, "weight_scale": self.scales}.get(suffix)
         if seen is None:
             return
         if key in seen:
-            raise RuntimeError(f"Quark PTPC-FP8 {suffix} {key} loaded twice")
+            kind = "BF16 weight" if bf16 else suffix
+            raise RuntimeError(f"Quark PTPC-FP8 {kind} {key} loaded twice")
         seen.add(key)
 
-    def check(self) -> None:
+    def check(self, *, fp8_pieces: set, bf16_pieces: set) -> None:
+        """``fp8_pieces`` / ``bf16_pieces``: the keys this rank must load."""
         unpaired = sorted(map(str, self.weights ^ self.scales))
         if unpaired:
             raise RuntimeError(
                 f"Quark PTPC-FP8 weights and scales unpaired for {len(unpaired)} "
                 f"pieces, e.g. {unpaired[:4]}"
+            )
+        missing = sorted(
+            map(
+                str,
+                (fp8_pieces - self.weights) | (bf16_pieces - self.bf16_weights),
+            )
+        )
+        if missing:
+            raise RuntimeError(
+                f"Quark PTPC-FP8 checkpoint lacks {len(missing)} local pieces, "
+                f"e.g. {missing[:4]}"
             )

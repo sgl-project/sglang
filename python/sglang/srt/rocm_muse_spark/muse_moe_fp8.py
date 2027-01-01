@@ -28,12 +28,11 @@ import triton.language as tl
 from sglang.kernels.ops.activation import silu_and_mul
 from sglang.kernels.ops.moe import fused_moe_triton_kernels
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import invoke_fused_moe_kernel
-from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization import fp8_kernel
 from sglang.srt.rocm_muse_spark.muse_moe_triton import (
     finalize_norm_weighted_sum_kernel,
     moe_align_block_size,
 )
-from sglang.srt.utils import is_gfx95_supported
 
 # MI350X (gfx950) tile sweep 2026-11-02 at EP8 shapes (32 local experts,
 # K = I = H = 4096, top-8), graph replay. Buckets by routed rows = M * top_k; one
@@ -94,22 +93,37 @@ def pick_configs(rows: int) -> tuple[dict, dict]:
     return up, down
 
 
-def check_moe_fp8_supported() -> None:
-    """The serialized weights are OCP e4m3fn; e4m3fnuz GPUs would need a conversion
-    this path does not do. Other OCP-FP8 archs are refused too: gfx1250's expert
-    placement (``expert_placement``) swaps expert weights without their per-channel
-    scales. Without aiter the generic wrapper subtracts the MoE padding from K
-    (``SGLANG_MOE_PADDING``); Muse expert weights are unpadded, so K would shrink."""
-    if is_fp8_fnuz():
-        raise ValueError("Quark PTPC-FP8 Muse experts need OCP FP8 e4m3fn (gfx950)")
-    if not is_gfx95_supported():
-        raise ValueError("Quark PTPC-FP8 Muse experts are supported on gfx950 only")
-    wrapper = fused_moe_triton_kernels
-    padded = 0 if wrapper._use_aiter else wrapper.padding_size
-    if padded:
+def check_ptpc_fp8_device() -> None:
+    """The serialized weights are OCP e4m3fn and run on gfx950. The shared FP8
+    quantizer picks its format once, from visible device 0 (``fp8_kernel.fp8_dtype``);
+    an FNUZ pick would quantize this worker's activations to e4m3fnuz even on a
+    gfx950 GPU. The architecture is read for this worker's own device, which
+    ModelRunner selects before the model is built."""
+    if fp8_kernel.fp8_dtype != torch.float8_e4m3fn:
         raise ValueError(
-            "Quark PTPC-FP8 Muse experts are not K-padded; unset SGLANG_MOE_PADDING "
-            "or run with SGLANG_USE_AITER=1"
+            "Quark PTPC-FP8 Muse needs OCP FP8 e4m3fn, but the shared FP8 quantizer "
+            f"uses {fp8_kernel.fp8_dtype} (chosen from visible device 0); make every "
+            "visible device a gfx950 GPU"
+        )
+    device = torch.cuda.current_device()
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    if arch != "gfx950":
+        raise ValueError(
+            "Quark PTPC-FP8 Muse is supported on gfx950 only; this worker's device "
+            f"{device} is {arch}"
+        )
+
+
+def check_moe_fp8_supported() -> None:
+    """The device contract above, and AITER: the expert path is validated with the
+    AITER per-token activation quantizer and unpadded K only (without AITER the
+    generic wrapper also subtracts ``SGLANG_MOE_PADDING`` from K). gfx1250 is
+    refused by the device check: its expert placement (``expert_placement``) swaps
+    expert weights without their per-channel scales."""
+    check_ptpc_fp8_device()
+    if not (fused_moe_triton_kernels._use_aiter and fp8_kernel._use_aiter):
+        raise ValueError(
+            "Quark PTPC-FP8 Muse experts run on AITER; set SGLANG_USE_AITER=1"
         )
 
 
