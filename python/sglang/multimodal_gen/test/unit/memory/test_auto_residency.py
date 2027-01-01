@@ -388,6 +388,106 @@ class TestEstimateDefaultWorkloadTiming:
         assert resident_ns == 416_666_666
         assert layerwise_ns == -5_000_000_000
 
+    def test_complete_state_saturated_gain_preserves_frontier_order_and_uncapped_regression(
+        self,
+    ):
+        """When complete-state best-case savings exceed the wall-time cap, partial
+        and resident targets stay strictly ordered while slower targets stay uncapped."""
+        slower_ns, current_ns, partial_ns, resident_ns = self._savings(
+            [
+                _target(
+                    mode=LAYERWISE_OFFLOAD,
+                    target=LAYERWISE_OFFLOAD,
+                    resident_gib=0,
+                    h2d_gib=0,
+                    layers=(0,),
+                ),
+                _target(
+                    mode=LAYERWISE_OFFLOAD,
+                    target=LAYERWISE_OFFLOAD,
+                    resident_gib=10,
+                    h2d_gib=100,
+                    layers=(10,),
+                    current_placement=True,
+                ),
+                _target(
+                    mode=LAYERWISE_OFFLOAD,
+                    target=LAYERWISE_OFFLOAD,
+                    resident_gib=20,
+                    h2d_gib=600,
+                    layers=(20,),
+                ),
+                _target(
+                    mode=LAYERWISE_OFFLOAD,
+                    target=RESIDENT,
+                    resident_gib=30,
+                    h2d_gib=1_100,
+                    permanent_residency=True,
+                ),
+            ],
+            request_ns=1_000_000_000,
+            stage_ns={"denoise": 1_000_000_000},
+            component_stages={"transformer": ("denoise",)},
+        )
+
+        assert current_ns == 0
+        assert 0 < partial_ns < resident_ns == 1_000_000_000
+        assert partial_ns == 500_000_000
+        assert slower_ns < -1_000_000_000
+
+    def test_plan_auto_residency_promotes_saturated_layerwise_dit_to_resident_when_it_fits(
+        self,
+    ):
+        """Saturated transfer savings must not tie partial layerwise with RESIDENT
+        and leave a fitting DiT partially offloaded."""
+        candidates = [
+            _target(
+                mode=LAYERWISE_OFFLOAD,
+                target=LAYERWISE_OFFLOAD,
+                resident_gib=0,
+                h2d_gib=0,
+                device_gib=2,
+                layers=(0,),
+                current_placement=True,
+            ),
+            _target(
+                mode=LAYERWISE_OFFLOAD,
+                target=LAYERWISE_OFFLOAD,
+                resident_gib=20,
+                h2d_gib=500,
+                device_gib=22,
+                layers=(20,),
+            ),
+            _target(
+                mode=LAYERWISE_OFFLOAD,
+                target=RESIDENT,
+                resident_gib=30,
+                h2d_gib=1_000,
+                device_gib=30,
+                permanent_residency=True,
+            ),
+        ]
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=candidates,
+            request_duration_ns=1_000_000_000,
+            stage_duration_ns={"denoise": 1_000_000_000},
+            component_stages={"transformer": ("denoise",)},
+        )
+        plan = _plan(
+            budget_gib=80,
+            estimated_gib=15,
+            candidates=candidates,
+            phase_peaks_gib={"denoise": 15},
+            phase_components={"denoise": ("transformer",)},
+            component_weight_gib={"transformer": 2},
+            component_active_weight_gib={"transformer": 2},
+            target_workload_measured=True,
+            estimated_request_duration_ns=1_000_000_000,
+            measured_request_duration_ns=1_000_000_000,
+            candidate_latency_savings_ns=savings,
+        )
+        assert [c.target_mode() for c in plan.changes] == [RESIDENT]
+
     def test_stage_cap_preserves_order_inside_one_shot_component_frontier(self):
         partial_ns, resident_ns = self._savings(
             [

@@ -266,6 +266,11 @@ class FourierRotaryEmbedding(nn.Module):
             "cos_sin_cache", self._compute_cos_sin_cache(), persistent=False
         )
         self.update_buffer = False
+        self.register_load_state_dict_post_hook(self._invalidate_cache)
+
+    @staticmethod
+    def _invalidate_cache(module: FourierRotaryEmbedding, _incompatible_keys) -> None:
+        module.update_buffer = False
 
     def _compute_inv_freq(self, base: Union[int, float]) -> torch.Tensor:
         inv_freq = 1.0 / (
@@ -788,7 +793,9 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
         base: float,
         is_neox_style: bool,
         dtype: torch.dtype,
+        scaling_factor: float = 1.0,
     ) -> None:
+        self.scaling_factor = scaling_factor
         # Store angles before calling super().__init__
         # rotary_dim is already scaled by partial_rotary_factor in get_rope
         # For Gemma4: head_size=512, partial_rotary_factor=0.25 -> rotary_dim=128
@@ -822,11 +829,12 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
                     torch.zeros(self.nope_angles, dtype=torch.float),
                 ]
             )
-        return inv_freq
+        return inv_freq / self.scaling_factor
 
     def extra_repr(self) -> str:
         s = f"head_size={self.head_size}, rotary_dim={self.rotary_dim}"
         s += f", rope_angles={self.rope_angles}, nope_angles={self.nope_angles}"
         s += f", max_position_embeddings={self.max_position_embeddings}"
         s += f", base={self.base}, is_neox_style={self.is_neox_style}"
+        s += f", scaling_factor={self.scaling_factor}"
         return s

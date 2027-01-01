@@ -257,6 +257,13 @@ register_op(
     spec.HIP_ONLY,
     target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
 )
+# Gluon kernel for decode rows over an FP8 KV cache (gate: srt qwen_sparse_attn_backend).
+register_op(
+    "attention.launch_gluon_qsa_sparse_attention_gfx950",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="qsa_sparse_attention_gluon_gfx950",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -529,6 +536,12 @@ register_op(
 )
 register_op(
     "attention.topk_page_table_transform_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
+register_op(
+    "attention.remap_dsa_seed_",
     KernelBackend.TRITON,
     frozenset({CapabilityRequirement.MLU}),
     module="topk_page_table_mlu",
