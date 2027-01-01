@@ -56,6 +56,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    remote_instance_seed_url,
     trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
     verify_nccl_param_names_digest,
@@ -3776,7 +3777,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             success = self.load_model_from_remote_instance_by_transfer_engine(
                 model,
                 load_config.remote_instance_weight_loader_transfer_engine,
-                f"http://{load_config.remote_instance_weight_loader_seed_instance_ip}:{load_config.remote_instance_weight_loader_seed_instance_service_port}",
+                remote_instance_seed_url(load_config),
                 load_config.tp_rank,
             )
             if not success:

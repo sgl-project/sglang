@@ -237,6 +237,8 @@ def handle_load_format(server_args: Any):
         declare_resolution(server_args, "_handle_load_format", custom_weight_loader=[])
 
     if cfg.remote_instance_weight_loader_start_seed:
+        if cfg.use_ray:
+            raise ValueError("Snapshot seeds require the multiprocessing launcher")
         if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
             raise ValueError(
                 "Choose either a snapshot seed or a legacy TransferEngine seed"
@@ -252,6 +254,11 @@ def handle_load_format(server_args: Any):
                 "Snapshot seeds require Mooncake with memory saver disabled"
             )
     elif cfg.load_format == "remote_instance":
+        if (
+            cfg.remote_instance_weight_loader_backend == "transfer_engine"
+            and cfg.weight_cache_mode != "off"
+        ):
+            raise ValueError("Remote snapshots cannot use local IPC")
         if cfg.remote_instance_weight_loader_backend != "modelexpress" and (
             cfg.remote_instance_weight_loader_seed_instance_ip is None
             or cfg.remote_instance_weight_loader_seed_instance_service_port is None

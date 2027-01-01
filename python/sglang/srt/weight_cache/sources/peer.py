@@ -9,9 +9,11 @@ import msgspec
 import requests
 
 from sglang.srt.configs.load_config import LoadConfig
-from sglang.srt.runtime_context import get_resources, get_serving
-from sglang.srt.utils.auth import bearer_auth_headers
-from sglang.srt.utils.network import NetworkAddress
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    read_seed_metadata,
+    remote_instance_seed_url,
+)
+from sglang.srt.runtime_context import get_resources
 
 from ..config import peer_snapshot_support
 from ..schema import SnapshotManifest
@@ -24,21 +26,6 @@ from ..snapshot_loader import (
 from ..transports.factory import create_peer_transport
 
 logger = logging.getLogger(__name__)
-
-
-def _read(url: str, **params) -> bytes:
-    serving = get_serving()
-    response = requests.get(
-        url,
-        params=params,
-        timeout=10,
-        allow_redirects=False,
-        headers=bearer_auth_headers(serving.admin_api_key or serving.api_key),
-    )
-    response.raise_for_status()
-    if response.status_code != 200:
-        raise RuntimeError(f"Unexpected peer response {response.status_code}")
-    return response.content
 
 
 class PeerSource(SnapshotSource):
@@ -60,19 +47,9 @@ class PeerSource(SnapshotSource):
     ):
         self._legacy = False
         backend = self._config.remote_instance_weight_loader_backend
-        seed = NetworkAddress(
-            self._config.remote_instance_weight_loader_seed_instance_ip,
-            self._config.remote_instance_weight_loader_seed_instance_service_port,
-        )
-        serving = get_serving()
-        # Never send a serving credential over plaintext to another host.
-        tls = serving.ssl_certfile and serving.ssl_port is None
-        if serving.admin_api_key or serving.api_key:
-            tls = tls or seed.host not in ("127.0.0.1", "::1", "localhost")
-        scheme = "https" if tls else "http"
-        self._url = f"{seed.to_url(scheme)}/remote_instance_snapshot"
+        self._url = f"{remote_instance_seed_url(self._config)}/remote_instance_snapshot"
         try:
-            data = _read(self._url)
+            data = read_seed_metadata(self._url)
         except requests.HTTPError as exc:
             if exc.response.status_code != 404:
                 raise
@@ -94,14 +71,14 @@ class PeerSource(SnapshotSource):
 
     def get_committed_version(self, *, group_tag):
         version = msgspec.msgpack.decode(
-            _read(self._url, tag=group_tag), type=str | None
+            read_seed_metadata(self._url, tag=group_tag), type=str | None
         )
         if version is not None and version != self._version:
             raise RuntimeError("Peer snapshot changed after discovery")
         return version
 
     def lookup(self, *, tag, version, device_config):
-        data = _read(self._url, tag=tag, version=version)
+        data = read_seed_metadata(self._url, tag=tag, version=version)
         manifest = msgspec.msgpack.decode(data, type=SnapshotManifest | None)
         if manifest is None:
             return None
@@ -131,7 +108,6 @@ class PeerPublisher(SnapshotPublisher):
         self._transport = None
         self._manifest = None
         self._marker = None
-        self._revoked = False
 
     def get_export_transport(self):
         if self._transport is not None:
@@ -140,8 +116,6 @@ class PeerPublisher(SnapshotPublisher):
         return self._transport
 
     def stage(self, *, tag, manifest):
-        if self._manifest is not None or self._revoked or tag != manifest.spec_digest:
-            raise RuntimeError("Invalid peer snapshot stage")
         self._manifest = manifest
 
     def commit(self, *, group_tag, version):
@@ -150,8 +124,7 @@ class PeerPublisher(SnapshotPublisher):
         self._marker = (group_tag, version)
 
     def discard(self, *, tag, group_tag, version):
-        if self._manifest is None or self._manifest.version == version:
-            self._revoked = True
+        if self._manifest is not None and self._manifest.version == version:
             self._manifest = self._marker = None
 
     def startup_shard(self):

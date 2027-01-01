@@ -3,6 +3,7 @@
 import contextlib
 import enum
 import hashlib
+import json
 import logging
 import time
 from typing import List, Optional
@@ -10,6 +11,7 @@ from typing import List, Optional
 import requests
 from torch import nn
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils.auth import bearer_auth_headers
 from sglang.srt.utils.network import NetworkAddress
@@ -18,6 +20,36 @@ logger = logging.getLogger(__name__)
 
 NCCL_PARAM_NAMES_DIGEST_KEY = _KEY = "nccl_param_names_digest"
 SeedDigestResult = tuple[Optional[tuple[str, ...]], Optional[str]]
+
+
+def remote_instance_seed_url(config: LoadConfig) -> str:
+    seed = NetworkAddress(
+        config.remote_instance_weight_loader_seed_instance_ip,
+        config.remote_instance_weight_loader_seed_instance_service_port,
+    )
+    serving = get_serving()
+    tls = serving.ssl_certfile and serving.ssl_port is None
+    if serving.admin_api_key or serving.api_key:
+        tls = tls or seed.host not in ("127.0.0.1", "::1", "localhost")
+    return seed.to_url("https" if tls else "http")
+
+
+def read_seed_metadata(url: str, **params) -> bytes:
+    serving = get_serving()
+    response = requests.get(
+        url,
+        params=params,
+        timeout=10,
+        allow_redirects=False,
+        # Loopback HTTP may carry a bearer token. Never forward it to a proxy.
+        proxies={"http": ""},
+        headers=bearer_auth_headers(serving.admin_api_key or serving.api_key),
+    )
+    if response.status_code != 200:
+        raise requests.HTTPError(
+            f"Unexpected peer response {response.status_code}", response=response
+        )
+    return response.content
 
 
 def _seed_admin_headers() -> dict:
@@ -184,29 +216,12 @@ def trigger_transferring_weights_request(
 
 def get_remote_instance_transfer_engine_info_per_rank(seed_url: str, rank: int):
     try:
-        response = requests.get(
-            f"{seed_url}/remote_instance_transfer_engine_info",
-            params={
-                "rank": rank,
-            },
-            headers=_seed_admin_headers(),
+        data = read_seed_metadata(
+            f"{seed_url}/remote_instance_transfer_engine_info", rank=rank
         )
-
-        if response.status_code == 200:
-            data = response.json()
-
-            if "remote_instance_transfer_engine_info" in data:
-                return data["remote_instance_transfer_engine_info"]
-            else:
-                logger.error(
-                    "Failed to get `remote_instance_transfer_engine_info` in response."
-                )
-                return None, None
-        else:
-            logger.error(f"request.get failed: {response.status_code}")
-            return None, None
-    except Exception as e:
-        logger.error(f"Exception: {e}")
+        return json.loads(data)["remote_instance_transfer_engine_info"]
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        logger.error("Failed to read seed transfer engine info: %s", exc)
         return None, None
 
 

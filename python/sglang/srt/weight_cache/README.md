@@ -395,8 +395,9 @@ Use `--load-format remote_instance` to read from a seed through
 hosts and select `--remote-instance-weight-loader-backend transfer_engine`
 on both instances. Use a trusted network.
 
-The seed runs on one node and loads the checkpoint with `auto`. Both sides
-require dense unquantized CUDA BF16 `Qwen3ForCausalLM`, matching TP sizes
+The seed uses the multiprocessing launcher on one node and loads the
+checkpoint with `auto`. Keep `--weight-cache-mode off` on both sides. Both
+instances require dense unquantized CUDA BF16 `Qwen3ForCausalLM`, matching TP sizes
 and compatible load specs. For a local checkpoint, the reader also needs
 the same canonical directory and weight file names and sizes for the
 fingerprint. A shared model ID with a pinned revision avoids that dependency.
