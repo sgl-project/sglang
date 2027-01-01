@@ -66,7 +66,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     _as_int_list,
 )
-from sglang.srt.utils import is_gfx942_supported
+from sglang.srt.utils import is_gfx942_supported, is_gfx1250_supported
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -82,14 +82,13 @@ logger = logging.getLogger(__name__)
 
 @functools.lru_cache(maxsize=1)
 def _fp4_rowgroup_enabled() -> bool:
-    """SGLANG_HIP_FP4_INDEXER_ROWGROUP, off on gfx942 and when the installed AITER has no
-    row-group kernel (ROCm/aiter#6145). The row-group kernel has no gfx942 version."""
-    if not envs.SGLANG_HIP_FP4_INDEXER_ROWGROUP.get() or is_gfx942_supported():
+    """Use AITER's schedule-free FP4 MQA kernel where the build and GPU support it."""
+    if torch.version.hip is None or is_gfx942_supported():
         return False
     if not aiter_has_fp4_rowgroup():
         logger.warning(
-            "SGLANG_HIP_FP4_INDEXER_ROWGROUP is set but the installed AITER has no "
-            "row-group FP4 MQA logits kernel (#6145); keeping the schedule kernels."
+            "AITER has no row-group FP4 MQA logits kernel (#6145). "
+            "Keeping the schedule kernels."
         )
         return False
     return True
@@ -98,7 +97,9 @@ def _fp4_rowgroup_enabled() -> bool:
 @functools.lru_cache(maxsize=1)
 def _fp4_opus_prefill_enabled() -> bool:
     """SGLANG_HIP_FP4_INDEXER_OPUS_PREFILL, off when the installed AITER has no OPUS MXFP4
-    MQA logits kernels."""
+    MQA logits kernels. Always on gfx1250, where the FlyDSL prefill kernel cannot run."""
+    if is_gfx1250_supported():
+        return True
     if not envs.SGLANG_HIP_FP4_INDEXER_OPUS_PREFILL.get():
         return False
     if not aiter_has_opus_mqa_logits():

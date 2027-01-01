@@ -19,7 +19,7 @@ export const config = (() => {
     }
     if (s.hw !== "xeon") {
       gpus = Number(s.gpus_per_node);
-      flags.splice(1, 0, "--num-gpus " + gpus);
+      if (gpus > 1) flags.splice(1, 0, "--num-gpus " + gpus);
     }
     if (gpus === 2) {
       t = { tp_size: s.parallel === "tp" ? 2 : 1, ulysses_degree: s.parallel === "sp" ? 2 : 1, ring_degree: 1 };
@@ -51,7 +51,6 @@ export const config = (() => {
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

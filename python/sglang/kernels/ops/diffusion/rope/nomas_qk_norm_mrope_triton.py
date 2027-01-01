@@ -62,9 +62,9 @@ def _qk_norm_mrope_kernel(
     rotated = tl.where((col & half) == 0, -rotated, rotated)
     c = tl.load(COS + token * 128 + col, valid, 0)
     s = tl.load(SIN + token * 128 + col, valid, 0)
-    # The compiled parameter graph rounds the sine product, then contracts
-    # the cosine product and sum on Blackwell. Keep that operand order.
-    result = tl.fma(normal, c, mul_rn_f32(rotated, s))
+    # Match Inductor's emulate_precision_casts: round both products before
+    # adding. Packed FP32 lowering can contract even with enable_fp_fusion=False.
+    result = mul_rn_f32(normal, c) + mul_rn_f32(rotated, s)
     tl.store(OUT + off, result, valid)
 
 

@@ -83,9 +83,8 @@ def _build_batch(seq_specs, with_token_ids):
     )
 
 
-def _run(proc, batch, chunked, chunk_size):
+def _run(proc, batch, chunk_size):
     pruned_states, sample_indices, input_logprob_indices, t2s, metadata = batch
-    proc.enable_logprobs_chunk = chunked
     proc.logprobs_chunk_size = chunk_size
 
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
@@ -118,8 +117,8 @@ class TestLogprobChunkStitching(CustomTestCase):
                 if total_rows <= chunk_size:
                     continue
                 tried += 1
-                ref, ref_sampled = _run(proc, batch, False, 10**9)
-                got, got_sampled = _run(proc, batch, True, chunk_size)
+                ref, ref_sampled = _run(proc, batch, 0)
+                got, got_sampled = _run(proc, batch, chunk_size)
                 label = f"specs={list(combo)} chunk={chunk_size}"
                 self.assertEqual(ref.top_logprobs_val, got.top_logprobs_val, label)
                 self.assertEqual(ref.top_logprobs_idx, got.top_logprobs_idx, label)

@@ -337,35 +337,25 @@ class TestFlashMLAAttentionBackendCorrectness(CustomTestCase):
         )
 
     def test_replay_target_verify_block_kv_indices_metadata(self):
-        # Replay-only assertion: the `cuda_graph_kv_indices` buffer is
-        # initialised to `1` (not `-1`), so we can only check the slice
-        # shape, not per-row populated counts.
         case = self.METADATA_VERIFY_CASE
-        num_draft_tokens = case.extend_lens[0]
-        bs, expected_pad, _ = self._expected_block_kv_layout(
-            case.prefix_lens, num_draft_tokens
+        bs, _, expected_valid_pages = self._expected_block_kv_layout(
+            case.prefix_lens, case.extend_lens[0]
         )
 
         fixture = self._build_target_verify_metadata_fixture(case)
         backend = fixture.backend
         with torch.no_grad(), forward_context(ForwardContext(attn_backend=backend)):
-            backend.init_cuda_graph_state(
-                max_bs=bs,
-                max_num_tokens=bs * num_draft_tokens,
-            )
             _init_cuda_graph_capture_metadata(backend, bs, fixture.forward_batch)
+            captured = backend.forward_metadata.block_kv_indices
+            self.assertEqual(captured.shape, backend.cuda_graph_kv_indices.shape)
+            # Discard capture's page IDs so only pages written by replay count.
+            captured.fill_(-1)
             _init_cuda_graph_replay_metadata(backend, bs, fixture.forward_batch)
 
-        block_kv_indices = backend.forward_metadata.block_kv_indices
-        self.assertEqual(
-            tuple(block_kv_indices.shape),
-            (bs, expected_pad),
-            "FlashMLA replay target_verify `block_kv_indices` slice must "
-            "encode `max(seq_lens + num_draft_tokens)` rounded up to "
-            "PAGE_SIZE. Dropping `+ num_draft_tokens` in the replay "
-            "branch (M16) reduces the slice width below this expected "
-            "value for the configured page-boundary prefix lens.",
-        )
+        replayed = backend.forward_metadata.block_kv_indices
+        self.assertEqual(replayed.shape, captured.shape)
+        self.assertEqual(replayed.data_ptr(), captured.data_ptr())
+        self.assertEqual((replayed >= 0).sum(dim=1).tolist(), expected_valid_pages)
 
     # A draft step's query sits step + 1 tokens past the committed prefix
     # `draft_forward` passes to every step as `seq_lens`. Prefixes around

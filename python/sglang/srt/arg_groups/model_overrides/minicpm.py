@@ -7,7 +7,6 @@ from sglang.srt.arg_groups.model_override_base import (
     is_attention_backend_not_set,
     resolving_view,
 )
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 
@@ -25,23 +24,7 @@ def _minicpm_sala_overrides(server_args: Any, hf_config: Any) -> dict:
         if cfg.enable_hierarchical_cache:
             raise ValueError("MiniCPM SALA does not support hierarchical cache")
         overrides["disable_radix_cache"] = True
-    if envs.SGLANG_MINICPM_FORCE_DENSE.get():
-        dense_backends = {
-            "minicpm_flashattn": ("fa4" if get_platform().is_blackwell else "fa3"),
-            "minicpm_flashinfer": "flashinfer",
-        }
-        # Keep the three backend decisions explicit so each resolved field is
-        # easy to review independently.
-        dense_attention = dense_backends.get(cfg.attention_backend)
-        if dense_attention is not None:
-            overrides["attention_backend"] = dense_attention
-        dense_prefill = dense_backends.get(cfg.prefill_attention_backend)
-        if dense_prefill is not None:
-            overrides["prefill_attention_backend"] = dense_prefill
-        dense_decode = dense_backends.get(cfg.decode_attention_backend)
-        if dense_decode is not None:
-            overrides["decode_attention_backend"] = dense_decode
-    elif has_sparse_attention:
+    if has_sparse_attention:
         uses_sparse_backend = is_attention_backend_not_set(cfg) or any(
             backend in ("minicpm_flashattn", "minicpm_flashinfer")
             for backend in (

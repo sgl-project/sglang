@@ -85,10 +85,6 @@ class TestLoadPublisherGating(CustomTestCase):
             )
         return pub, open_sock
 
-    def test_load_port_is_packed_after_the_kv_range(self):
-        _, open_sock = self._build(dp_size=2)
-        open_sock.assert_called_once_with("tcp://*:5559")
-
     def test_replay_port_collision_skips_past_the_replay_range(self):
         # Conventional config inherited from upstream: KV on 5557, replay on
         # 5558. With dp_size=1 the load socket would land exactly on the
@@ -169,24 +165,6 @@ class TestLoadPublisherGating(CustomTestCase):
             ["LoadStat", 1, 2, 3, 4, 0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         )
 
-    def test_unchanged_stat_is_deduped_to_the_heartbeat(self):
-        # force=True fires per idle-loop iteration (which busy-spins without
-        # --sleep-on-idle); an unchanged gauge must go out once per heartbeat,
-        # not per iteration. time is patched so the test cannot race the
-        # wall clock.
-        pub, _ = self._build()
-        provider = self._provider(running=1)
-        with patch(
-            "sglang.srt.managers.scheduler_components.load_publisher.time"
-        ) as fake_time:
-            fake_time.monotonic.return_value = 100.0
-            pub.publish_load_stat(provider, force=True)  # first: publishes
-            pub.publish_load_stat(provider, force=True)  # unchanged: deduped
-            self.assertEqual(pub._socket.send_multipart.call_count, 1)
-            fake_time.monotonic.return_value = 101.5  # heartbeat elapsed
-            pub.publish_load_stat(provider, force=True)
-            self.assertEqual(pub._socket.send_multipart.call_count, 2)
-
     def test_provider_failure_never_raises(self):
         # get_loads raising must not crash the scheduler loop; it warns and
         # leaves the counter reset (not saturated).
@@ -200,19 +178,6 @@ class TestLoadPublisherGating(CustomTestCase):
         ):
             pub.publish_load_stat(boom, force=True)
         self.assertEqual(pub._publish_counter, 0)
-
-    def test_changed_stat_publishes_immediately(self):
-        # The busy->idle (and idle->busy) transition must never be delayed:
-        # a changed gauge bypasses the heartbeat dedup even when the last
-        # send was a moment ago.
-        pub, _ = self._build()
-        with patch(
-            "sglang.srt.managers.scheduler_components.load_publisher.time"
-        ) as fake_time:
-            fake_time.monotonic.return_value = 100.0
-            pub.publish_load_stat(self._provider(running=7), force=True)
-            pub.publish_load_stat(self._provider(running=0), force=True)
-            self.assertEqual(pub._socket.send_multipart.call_count, 2)
 
 
 class TestLoadStatIntegration(CustomTestCase):

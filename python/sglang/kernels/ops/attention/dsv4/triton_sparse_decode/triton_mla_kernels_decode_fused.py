@@ -17,11 +17,43 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils.device import is_gfx942_supported
+from sglang.srt.utils.device import (
+    is_gfx942_supported,
+    is_gfx1250_supported,
+    is_hip,
+)
 
 # gfx942/MI300/MI325 stores e4m3fnuz (bias 8);
 # gfx950/MI350 and CUDA store OCP e4m3fn (bias 7).
 _KV_FP8_TY = tl.float8e4b8 if is_gfx942_supported() else tl.float8e4nv
+
+# HIP loads the 64 rope values as bf16 (they sit at an even byte offset); other
+# platforms load them as two strided byte loads.
+_ROPE_BF16_LOAD = tl.constexpr(is_hip())
+
+# On gfx1250 with h_q <= 16 (DSV4.1-Flash at TP4 / TP8), the non-split-K
+# kernels use a fixed config and skip autotuning. BLOCK_N 32 with
+# waves_per_eu=2 beats the autotuned winners (BLOCK_N 64 with
+# 4 or 8 warps) for 512-16384 tokens, and it has no first-use tuning cost.
+_GFX1250_FIXED_CONFIG = is_gfx1250_supported()
+
+
+def _sparse_attn_launch(kernel, h_q: int, total_tokens: int):
+    """Return (kernel, grid, extra launch kwargs) for a non-split-K kernel."""
+    if _GFX1250_FIXED_CONFIG and h_q <= 16:
+        cfg = dict(
+            BLOCK_H=16,
+            BLOCK_N=32,
+            num_warps=4 if total_tokens <= 512 else 2,
+            num_stages=1,
+            waves_per_eu=2,
+        )
+        return kernel.fn, (triton.cdiv(h_q, 16), total_tokens), cfg
+    return (
+        kernel,
+        lambda meta: (triton.cdiv(h_q, meta["BLOCK_H"]), total_tokens),
+        {},
+    )
 
 
 def _bucket_total_tokens(total_tokens: int) -> int:
@@ -32,6 +64,21 @@ def _bucket_total_tokens(total_tokens: int) -> int:
     while n < total_tokens:
         n <<= 1
     return n
+
+
+def _prune_spilling_configs(configs, named_args, **kwargs):
+    """Drop the 128-wide tiles over 4 warps on gfx1250.
+
+    Its waves have 32 lanes, half of gfx9's: these configs run out of VGPRs and
+    spill, and take up to seven minutes each to compile, the others seconds.
+    """
+    if not is_gfx1250_supported():
+        return configs
+    return [
+        c
+        for c in configs
+        if c.num_warps > 4 or max(c.kwargs["BLOCK_H"], c.kwargs["BLOCK_N"]) < 128
+    ]
 
 
 # ============================================================================
@@ -198,9 +245,15 @@ def _process_kv_block_aggressive(
     nope_uint8_6 = tl.load(
         tile_base + 6 * TILE_SIZE + offs_tile[None, :], mask=valid_2d, other=0
     )
-    rope_ptrs = tile_base + D_NOPE + offs_tile[None, :] * 2
-    rope_lo = tl.load(rope_ptrs, mask=valid_2d, other=0).to(tl.uint16)
-    rope_hi = tl.load(rope_ptrs + 1, mask=valid_2d, other=0).to(tl.uint16)
+    if _ROPE_BF16_LOAD:
+        rope_ptrs = (tile_base + D_NOPE).to(tl.pointer_type(tl.bfloat16)) + offs_tile[
+            None, :
+        ]
+        kv_7 = tl.load(rope_ptrs, mask=valid_2d, other=0.0)
+    else:
+        rope_ptrs = tile_base + D_NOPE + offs_tile[None, :] * 2
+        rope_lo = tl.load(rope_ptrs, mask=valid_2d, other=0).to(tl.uint16)
+        rope_hi = tl.load(rope_ptrs + 1, mask=valid_2d, other=0).to(tl.uint16)
 
     scale_bf16_0 = tl.math.exp2(scale_uint8_0.to(tl.float32) - 127.0).to(tl.bfloat16)
     scale_bf16_1 = tl.math.exp2(scale_uint8_1.to(tl.float32) - 127.0).to(tl.bfloat16)
@@ -247,7 +300,8 @@ def _process_kv_block_aggressive(
     kv_6 = tl.where(valid_2d, kv_6, 0.0)
     qk += tl.dot(q_6, tl.trans(kv_6)).to(tl.float32)
 
-    kv_7 = (rope_lo | (rope_hi << 8)).to(tl.bfloat16, bitcast=True)
+    if not _ROPE_BF16_LOAD:
+        kv_7 = (rope_lo | (rope_hi << 8)).to(tl.bfloat16, bitcast=True)
     kv_7 = tl.where(valid_2d, kv_7, 0.0)
     qk += tl.dot(q_7, tl.trans(kv_7)).to(tl.float32)
 
@@ -292,6 +346,7 @@ def _process_kv_block_aggressive(
         triton.Config({"BLOCK_H": 128, "BLOCK_N": 64}, num_warps=8, num_stages=1),
     ],
     key=["total_tokens_bucket", "h_q", "topk"],
+    prune_configs_by={"early_config_prune": _prune_spilling_configs},
 )
 @triton.jit
 def _fused_gather_attn_dsv4_kernel(
@@ -771,10 +826,12 @@ def fused_gather_attn_decode_dsv4(
     topk_length_tensor = topk_length if topk_length is not None else lse[:1, 0]
     attn_sink_tensor = attn_sink if attn_sink is not None else lse[0, :]
 
-    grid = lambda meta: (triton.cdiv(h_q, meta["BLOCK_H"]), total_tokens)
+    kernel, grid, launch_cfg = _sparse_attn_launch(
+        _fused_gather_attn_dsv4_kernel, h_q, total_tokens
+    )
 
     def run_kernel():
-        _fused_gather_attn_dsv4_kernel[grid](
+        kernel[grid](
             q,
             kv_flat,
             indices,
@@ -803,6 +860,7 @@ def fused_gather_attn_decode_dsv4(
             lse.stride(1),
             HAS_TOPK_LENGTH=topk_length is not None,
             HAS_ATTN_SINK=attn_sink is not None,
+            **launch_cfg,
         )
 
     if disable_buffer_ops:
@@ -825,6 +883,7 @@ def _prune_dual_scope_configs(configs, named_args, **kwargs):
     precision issues in online softmax due to different MFMA reduction orders).
     For h_q > 64: prune BLOCK_H > h_q (same grid size, worse register usage).
     """
+    configs = _prune_spilling_configs(configs, named_args)
     h_q = named_args.get("h_q", 128)
     if h_q <= 64:
         pruned = [c for c in configs if c.kwargs.get("BLOCK_H", 16) <= 16]
@@ -1256,6 +1315,7 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
         triton.Config({"BLOCK_H": 16, "BLOCK_N": 32}, num_warps=8, num_stages=1),
     ],
     key=["total_tokens_bucket", "h_q", "topk_per_split"],
+    prune_configs_by={"early_config_prune": _prune_spilling_configs},
 )
 @triton.jit
 def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
@@ -1702,10 +1762,12 @@ def fused_gather_attn_decode_dsv4_dual_scope(
     )
     attn_sink_tensor = attn_sink if attn_sink is not None else lse[0, :]
 
-    grid = lambda meta: (triton.cdiv(h_q, meta["BLOCK_H"]), total_tokens)
+    kernel, grid, launch_cfg = _sparse_attn_launch(
+        _fused_gather_attn_dsv4_dual_scope_kernel, h_q, total_tokens
+    )
 
     def run_kernel():
-        _fused_gather_attn_dsv4_dual_scope_kernel[grid](
+        kernel[grid](
             q,
             kv_flat_main,
             indices_main,
@@ -1744,6 +1806,7 @@ def fused_gather_attn_decode_dsv4_dual_scope(
             HAS_TOPK_LENGTH_MAIN=topk_length_main is not None,
             HAS_TOPK_LENGTH_EXTRA=topk_length_extra is not None,
             HAS_ATTN_SINK=attn_sink is not None,
+            **launch_cfg,
         )
 
     if disable_buffer_ops:
