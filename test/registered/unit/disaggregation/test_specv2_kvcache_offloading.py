@@ -210,6 +210,46 @@ class TestReleaseFinishedReq(unittest.TestCase):
         self.assertEqual(manager.offload_inflight[new_req], 1)
         self.assertIn(2, manager.ongoing_offload)
 
+    def test_offload_kv_cache_incremental_slicing_and_negative_delta(self):
+        """Incremental offload slices across prompt/output, skips prefill hashing before a full stride, and ignores negative deltas."""
+        manager, _ = _make_manager(pool_size=32, page_size=4)
+        manager.cache_controller = MagicMock()
+        manager.cache_controller.get_hash_str.return_value = "prefill_hash"
+        manager.cache_controller.write.return_value = torch.arange(
+            4, 8, dtype=torch.int64
+        )
+        manager.decode_host_mem_pool = MagicMock()
+        manager.request_counter = 0
+        manager.offload_stride = 4
+
+        req = _make_mock_req(
+            req_pool_idx=0, kv_committed_len=20, kv_allocated_len=20, rid="slice"
+        )
+        req.origin_input_ids = [0, 1, 2, 3, 4, 5]
+        req.output_ids = [6, 7]  # total_len=7, prefill_offloaded_len=4 -> delta=3 < 4
+        self.assertFalse(manager.offload_kv_cache(req))
+        self.assertNotIn(req, manager.offloaded_state)
+        manager.cache_controller.get_hash_str.assert_not_called()
+
+        # Straddles origin_input_ids[4:6] + output_ids[:2]
+        req.output_ids = [6, 7, 8]
+        self.assertTrue(manager.offload_kv_cache(req))
+        self.assertEqual(manager.ongoing_offload[1][2], [4, 5, 6, 7])
+        self.assertEqual(manager.offloaded_state[req].inc_len, 4)
+
+        # Purely within output_ids[2:6]
+        req.output_ids = [6, 7, 8, 9, 10, 11, 12]
+        self.assertTrue(manager.offload_kv_cache(req))
+        self.assertEqual(manager.ongoing_offload[2][2], [8, 9, 10, 11])
+        self.assertEqual(manager.offloaded_state[req].inc_len, 8)
+
+        # Truncated request (e.g. abort stub) yields negative delta and must no-op
+        req.origin_input_ids = [0]
+        req.output_ids = [6]
+        self.assertFalse(manager.offload_kv_cache(req))
+        self.assertEqual(manager.offloaded_state[req].inc_len, 8)
+        self.assertEqual(list(manager.ongoing_offload.keys()), [1, 2])
+
     def test_finished_offload_ack_waits_for_other_inflight_writes(self):
         manager, freed = _make_manager(pool_size=32)
         req = _make_mock_req(
