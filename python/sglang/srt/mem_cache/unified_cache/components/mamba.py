@@ -359,6 +359,7 @@ class MambaComponent(TreeComponent):
         parked: bool = False,
     ):
         from sglang.srt.managers.cache_controller import CacheOperation
+        from sglang.srt.managers.utils import is_war_barrier_enabled
 
         controller = self.cache.cache_controller
         if controller is None or controller.l2_transfer_engine is None:
@@ -378,7 +379,14 @@ class MambaComponent(TreeComponent):
             operation
         )
         transfers = controller._l2_transfers(write_host, write_device, write_pools)
-        completion = engine.submit_device_to_host(transfers)
+        # Without the WAR barrier the forward stream can still be writing the
+        # tracked slot when a chunk is stashed for host-only backup.
+        completion = engine.submit_device_to_host(
+            transfers,
+            after_stream=(
+                None if is_war_barrier_enabled() else controller.write_fence_stream
+            ),
+        )
         done = completion.finish_event
         if controller.kv_storage is not None:
             # A unified-pool page move reuses the slot's old bytes only after this read.
