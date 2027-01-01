@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.configs.models.bridges.mova_dual_tower import (
     MOVADualTowerConfig,
 )
@@ -26,6 +27,10 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     apply_flashinfer_rope_qk_inplace,
 )
+from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import (
+    flashinfer_apply_rope_inplace,
+    rope_positions,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -33,6 +38,77 @@ from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+_ROPE_SINGLE_FUSION = BitExactFusionGate(
+    "MOVA dual-tower single-tensor RoPE", per_signature=True
+)
+
+
+def _rope_pair_inplace(view: torch.Tensor, cos_sin_cache: torch.Tensor) -> torch.Tensor:
+    """The (q, k) helper applied to ``view`` as both operands (reference path)."""
+    out, _ = apply_flashinfer_rope_qk_inplace(
+        view, view.clone(), cos_sin_cache, is_neox=True
+    )
+    return out
+
+
+def _can_use_single_rope(view: torch.Tensor, cos_sin_cache: torch.Tensor) -> bool:
+    return (
+        flashinfer_apply_rope_inplace is not None
+        and view.is_cuda
+        and view.dtype in (torch.float16, torch.bfloat16)
+        and view.is_contiguous()
+        and cos_sin_cache.is_cuda
+        and cos_sin_cache.dim() == 2
+        and cos_sin_cache.dtype == torch.float32
+        and not torch.compiler.is_compiling()
+    )
+
+
+def _rope_single_inplace(
+    view: torch.Tensor, cos_sin_cache: torch.Tensor
+) -> torch.Tensor:
+    """Rotate one ``[b, l, heads, head_dim]`` tensor in place and return the view.
+
+    FlashInfer's rope kernel rotates query and key with independent head counts,
+    so a one-head key fills the unused argument; the tensor is read and written
+    once instead of also cloning and rotating a discarded copy.
+    """
+    batch, seqlen, heads, head_dim = view.shape
+    key = torch.zeros((batch * seqlen, head_dim), dtype=view.dtype, device=view.device)
+    flashinfer_apply_rope_inplace(
+        positions=rope_positions(0, seqlen, batch, view.device),
+        query=view.reshape(batch * seqlen, heads * head_dim),
+        key=key,
+        head_size=head_dim,
+        cos_sin_cache=cos_sin_cache,
+        is_neox=True,
+    )
+    return view
+
+
+def _rope_inplace(view: torch.Tensor, cos_sin_cache: torch.Tensor) -> torch.Tensor:
+    """Rotate a ``[b, l, heads, head_dim]`` view; returns the rotated tensor.
+
+    Fast path verified bit-for-bit against ``_rope_pair_inplace`` per signature.
+    """
+    sig = (tuple(view.shape), view.dtype, cos_sin_cache.dtype)
+    if not _ROPE_SINGLE_FUSION.can_attempt(sig) or not _can_use_single_rope(
+        view, cos_sin_cache
+    ):
+        return _rope_pair_inplace(view, cos_sin_cache)
+    if _ROPE_SINGLE_FUSION.is_verified(sig):
+        return _rope_single_inplace(view, cos_sin_cache)
+    # First sight: compare on copies so the caller's tensor is untouched.
+    out = _ROPE_SINGLE_FUSION.run(
+        lambda: _rope_single_inplace(view.clone(), cos_sin_cache),
+        lambda: _rope_pair_inplace(view.clone(), cos_sin_cache),
+        sig=sig,
+        equal=lambda a, b: torch.equal(a.view(torch.int16), b.view(torch.int16)),
+        logger=logger,
+    )
+    view.copy_(out)
+    return view
 
 
 @torch.no_grad()
@@ -268,17 +344,11 @@ class ConditionalCrossAttention(nn.Module):
 
         if x_freqs is not None:
             q_view = rearrange(q, "b l (h d) -> b l h d", d=self.head_dim)
-            q_view, _ = apply_flashinfer_rope_qk_inplace(
-                q_view, q_view.clone(), x_freqs, is_neox=True
-            )
-            q = rearrange(q_view, "b l h d -> b l (h d)")
+            q = rearrange(_rope_inplace(q_view, x_freqs), "b l h d -> b l (h d)")
 
         if y_freqs is not None:
             k_view = rearrange(k, "b l (h d) -> b l h d", d=self.head_dim)
-            k_view, _ = apply_flashinfer_rope_qk_inplace(
-                k_view, k_view.clone(), y_freqs, is_neox=True
-            )
-            k = rearrange(k_view, "b l h d -> b l (h d)")
+            k = rearrange(_rope_inplace(k_view, y_freqs), "b l h d -> b l (h d)")
 
         q = rearrange(q, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
         k = rearrange(k, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
