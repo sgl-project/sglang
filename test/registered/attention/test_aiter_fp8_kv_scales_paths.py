@@ -48,6 +48,7 @@ if _RUNNABLE:
         _AITER_PARTITION_SIZE_ROCM,
         AiterAttnBackend,
     )
+    from sglang.srt.layers.radix_attention import AttentionType
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
 _DEVICE = "cuda"
@@ -82,21 +83,23 @@ def _offsets(lens):
     return [0, *itertools.accumulate(lens)]
 
 
-def _reference_attention(q, k, v, causal, scaling):
+def _reference_attention(q, k, v, causal, scaling, window=-1):
     """fp32 attention for one request; q is [Lq, Hq, D], k / v are [Lk, Hkv, D].
 
     With ``causal`` the last query sees every key, so k / v may start with a
-    cached prefix.
+    cached prefix. A ``window`` keeps that many keys on each side of the query.
     """
     group = q.shape[1] // k.shape[1]
     k = k.float().repeat_interleave(group, dim=1)
     v = v.float().repeat_interleave(group, dim=1)
     scores = torch.einsum("qhd,khd->hqk", q.float(), k) * scaling
-    if causal:
+    if causal or window >= 0:
         q_len, k_len = q.shape[0], k.shape[0]
         mask = torch.ones(q_len, k_len, dtype=torch.bool, device=q.device).tril(
-            k_len - q_len
+            k_len - q_len + (0 if causal else window)
         )
+        if window >= 0:
+            mask = mask.triu(k_len - q_len - window)
         scores = scores.masked_fill(~mask, float("-inf"))
     return torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v)
 
@@ -144,7 +147,13 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
         return backend
 
     def _make_layer(
-        self, k_scale, v_scale, scaling=_HEAD_DIM**-0.5, head_dim=_HEAD_DIM
+        self,
+        k_scale,
+        v_scale,
+        scaling=_HEAD_DIM**-0.5,
+        head_dim=_HEAD_DIM,
+        attn_type="DECODER",
+        window=-1,
     ):
         return SimpleNamespace(
             layer_id=0,
@@ -158,10 +167,11 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
             v_scale=v_scale,
             k_scale_float=k_scale.item() if k_scale is not None else None,
             v_scale_float=v_scale.item() if v_scale is not None else None,
-            sliding_window_size=-1,
+            sliding_window_size=window,
             scaling=scaling,
             logit_cap=0.0,
             is_cross_attention=False,
+            attn_type=AttentionType[attn_type],
         )
 
     def _assert_close(self, actual, expected):
@@ -255,8 +265,11 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
             out_cache_loc=None,
         )
 
-        for scaling in _SCALINGS:
-            with self.subTest(scaling=scaling):
+        # Embedding and rerank models attend to later tokens as well.
+        for scaling, attn_type, window in itertools.product(
+            _SCALINGS, ("DECODER", "ENCODER_ONLY", "DECODER_BIDIRECTIONAL"), (-1, 64)
+        ):
+            with self.subTest(scaling=scaling, attn_type=attn_type, window=window):
                 # Keep gfx950 off the HD128 ASM prefill so the NHD path is
                 # exercised on every architecture.
                 with patch(
@@ -267,14 +280,25 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
                         q_strided,
                         None,
                         None,
-                        self._make_layer(k_scale, v_scale, scaling),
+                        self._make_layer(
+                            k_scale,
+                            v_scale,
+                            scaling,
+                            attn_type=attn_type,
+                            window=window,
+                        ),
                         forward_batch,
                         save_kv_cache=False,
                     )
                 expected = torch.cat(
                     [
                         _reference_attention(
-                            q[s:e], k_deq[s:e], v_deq[s:e], True, scaling
+                            q[s:e],
+                            k_deq[s:e],
+                            v_deq[s:e],
+                            attn_type == "DECODER",
+                            scaling,
+                            window,
                         )
                         for s, e in zip(offsets, offsets[1:])
                     ]
@@ -285,11 +309,13 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
         # With no cached prefix in the batch the new K / V are read directly;
         # otherwise every request's K / V are gathered from the SHUFFLE 5D pool.
         extend_lens = [300, 77, 512]
-        for prefix_lens in ([0, 0, 0], [128, 0, 1000]):
-            with self.subTest(prefix_lens=prefix_lens):
-                self._check_vectorized_5d_prefill(prefix_lens, extend_lens)
+        for prefix_lens, attn_type in itertools.product(
+            ([0, 0, 0], [128, 0, 1000]), ("DECODER", "ENCODER_ONLY")
+        ):
+            with self.subTest(prefix_lens=prefix_lens, attn_type=attn_type):
+                self._check_vectorized_5d_prefill(prefix_lens, extend_lens, attn_type)
 
-    def _check_vectorized_5d_prefill(self, prefix_lens, extend_lens):
+    def _check_vectorized_5d_prefill(self, prefix_lens, extend_lens, attn_type):
         batch = len(extend_lens)
         seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
         qo_offsets, kv_offsets = _offsets(extend_lens), _offsets(seq_lens)
@@ -354,7 +380,9 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
                 for s, e, p in zip(kv_offsets, kv_offsets[1:], prefix_lens)
             ]
         )
-        layer = self._make_layer(None, None, scaling=1.0 / _HEAD_DIM)
+        layer = self._make_layer(
+            None, None, scaling=1.0 / _HEAD_DIM, attn_type=attn_type
+        )
 
         out = backend.forward_extend(
             q.view(num_q, -1),
@@ -367,7 +395,13 @@ class TestAiterFp8KvScalesPaths(CustomTestCase):
 
         expected = torch.cat(
             [
-                _reference_attention(q[qs:qe], k[ks:ke], v[ks:ke], True, layer.scaling)
+                _reference_attention(
+                    q[qs:qe],
+                    k[ks:ke],
+                    v[ks:ke],
+                    attn_type == "DECODER",
+                    layer.scaling,
+                )
                 for qs, qe, ks, ke in zip(
                     qo_offsets, qo_offsets[1:], kv_offsets, kv_offsets[1:]
                 )

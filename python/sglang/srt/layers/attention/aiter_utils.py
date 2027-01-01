@@ -54,6 +54,7 @@ def forward_extend_vectorized_5d(
     bs0: int,
     window_size,
     sinks,
+    causal=True,
 ) -> torch.Tensor:
     """``forward_extend`` specialization for the SHUFFLE 5D KV pool.
 
@@ -106,7 +107,7 @@ def forward_extend_vectorized_5d(
             max_q,
             max_q,
             softmax_scale=layer.scaling,
-            causal=True,
+            causal=causal,
             logits_soft_cap=backend.logits_soft_cap,
             alibi_slopes=None,
             return_lse=False,
@@ -186,7 +187,7 @@ def forward_extend_vectorized_5d(
         max_q,
         max_kv,
         softmax_scale=layer.scaling,
-        causal=True,
+        causal=causal,
         logits_soft_cap=backend.logits_soft_cap,
         alibi_slopes=None,
         return_lse=False,

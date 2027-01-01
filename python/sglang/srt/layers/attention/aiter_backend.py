@@ -38,6 +38,7 @@ from sglang.srt.layers.attention.graph_variants import SeqLenBucketGraphVariants
 from sglang.srt.layers.dcp import update_local_kv_lens_for_dcp
 from sglang.srt.layers.dcp.planner import plan_dcp_decode_metadata
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -2048,6 +2049,7 @@ class AiterAttnBackend(AttentionBackend):
         sinks,
         k_descale,
         v_descale,
+        causal=True,
     ):
         """Prefill/extend through aiter's Triton ``unified_attention``. The CK
         ``mha_batch_prefill_func`` hard-asserts head_dim <= 256, which rules out
@@ -2226,7 +2228,7 @@ class AiterAttnBackend(AttentionBackend):
             max_seqlen_q=self.forward_metadata.max_q_len,
             max_seqlen_k=pt.shape[1] * self.page_size,
             softmax_scale=layer.scaling,
-            causal=True,
+            causal=causal,
             window_size=uni_window,
             block_table=pt,
             softcap=layer.logit_cap,
@@ -5718,9 +5720,15 @@ class AiterAttnBackend(AttentionBackend):
             bs0 = forward_batch.batch_size + 1
             q_descale = None
 
+            # Encoder-only and bidirectional layers also attend to later tokens.
+            causal = layer.attn_type not in (
+                AttentionType.ENCODER_ONLY,
+                AttentionType.DECODER_BIDIRECTIONAL,
+            )
             window_size = (-1, -1)
             if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
-                window_size = (layer.sliding_window_size, -1)
+                window = layer.sliding_window_size
+                window_size = (window, -1 if causal else window)
 
             # Whether the paged asm prefill kernel can serve this layer on this
             # batch. Both the gather branch below and the paged branch at the
@@ -5781,7 +5789,7 @@ class AiterAttnBackend(AttentionBackend):
                         self.forward_metadata.max_q_len,
                         int(self.forward_metadata.batch_max_kv_len),
                         softmax_scale=layer.scaling,
-                        causal=True,
+                        causal=causal,
                     )
                     return o.to(self.input_dtype).view(-1, layer.tp_q_head_num * 128)
 
@@ -5853,7 +5861,7 @@ class AiterAttnBackend(AttentionBackend):
                         self.forward_metadata.max_q_len,
                         int(self.forward_metadata.batch_max_kv_len),
                         softmax_scale=layer.scaling,
-                        causal=True,
+                        causal=causal,
                     )
                     if o.dtype != self.input_dtype:
                         o = o.to(self.input_dtype)
@@ -5892,7 +5900,7 @@ class AiterAttnBackend(AttentionBackend):
                     self.forward_metadata.max_q_len,
                     self.forward_metadata.max_q_len,
                     softmax_scale=layer.scaling,
-                    causal=True,
+                    causal=causal,
                 )
                 if o.dtype != self.input_dtype:
                     o = o.to(self.input_dtype)
@@ -5909,6 +5917,7 @@ class AiterAttnBackend(AttentionBackend):
                     bs0,
                     window_size,
                     sinks,
+                    causal,
                 )
 
             if (
@@ -5933,6 +5942,7 @@ class AiterAttnBackend(AttentionBackend):
                     sinks,
                     k_descale,
                     v_descale,
+                    causal,
                 )
 
             # NHD path — original aiter paged batch_prefill.
@@ -6009,7 +6019,7 @@ class AiterAttnBackend(AttentionBackend):
                 max_q_len,
                 self.forward_metadata.batch_max_kv_len,
                 softmax_scale=layer.scaling,
-                causal=True,
+                causal=causal,
                 logits_soft_cap=self.logits_soft_cap,
                 alibi_slopes=None,
                 return_lse=False,
