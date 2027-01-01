@@ -168,10 +168,72 @@ def _hc_mix_up_kernel(
     )
 
 
+@triton.jit
+def _hc_mix_up_branches_kernel(
+    lowrank_act,
+    w_up,
+    x,
+    out,
+    n_rows,
+    s_act,
+    s_up,
+    s_x,
+    s_out,
+    inv_hc,
+    HC: tl.constexpr,
+    HS: tl.constexpr,
+    LOWRANK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """``_hc_mix_up_kernel`` with all HC branches in one [BLOCK_M, HC * BLOCK_J]
+    accumulator, so each lowrank_act chunk is loaded once rather than per branch."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_J + tl.arange(0, BLOCK_J)
+    row_mask = rows < n_rows
+    rows = rows.to(tl.int64)
+    offs_c = tl.arange(0, HC)
+    up_rows = tl.reshape(offs_c[:, None] * HS + cols[None, :], (HC * BLOCK_J,))
+    logits = tl.zeros([BLOCK_M, HC * BLOCK_J], tl.float32)
+    # A rolled loop: fully unrolled it runs ~20% slower on gfx1250.
+    for r0 in tl.range(0, LOWRANK, BLOCK_R, num_stages=1):
+        rr = r0 + tl.arange(0, BLOCK_R)
+        a = tl.load(
+            lowrank_act + rows[:, None] * s_act + rr[None, :],
+            mask=row_mask[:, None],
+            other=0.0,
+        )
+        b = tl.load(w_up + up_rows[:, None] * s_up + rr[None, :])
+        logits = tl.dot(a, tl.trans(b), logits)
+    gate = tl.sigmoid(tl.reshape(logits, (BLOCK_M, HC, BLOCK_J)))
+    xx = tl.load(
+        x
+        + rows[:, None, None] * s_x
+        + offs_c[None, :, None] * HS
+        + cols[None, None, :],
+        mask=row_mask[:, None, None],
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        out + rows[:, None] * s_out + cols[None, :],
+        (tl.sum(gate * xx, axis=1) * inv_hc).to(out.dtype.element_ty),
+        mask=row_mask[:, None],
+    )
+
+
+def _is_gfx1250() -> bool:
+    from sglang.kernels.arch import current_arch
+
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch == "gfx1250"
+
+
 def hc_mix_prefill_supported(
     x: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor, hc: int, hs: int
 ) -> bool:
     lowrank = w_down.shape[0]
+    gfx1250 = _is_gfx1250()
     return (
         x.ndim == 2
         and x.stride(-1) == 1
@@ -180,7 +242,8 @@ def hc_mix_prefill_supported(
         and w_up.shape == (hc * hs, lowrank)
         and w_up.stride(-1) == 1
         and hs % 64 == 0
-        and lowrank % 128 == 0
+        and lowrank % (64 if gfx1250 else 128) == 0
+        and (not gfx1250 or hc & (hc - 1) == 0)
     )
 
 
@@ -190,7 +253,31 @@ def hc_mix_prefill(
     """``GatedResidual._mix_compute`` for prefill-sized row counts."""
     lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
     rows = x.shape[0]
+    lowrank = w_down.shape[0]
     out = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
+    if _is_gfx1250():
+        # 274 vs 343 us for torch.compile at 16384 rows (K=10240, R=320) on MI455.
+        block_m, block_j = 64, 64
+        _hc_mix_up_branches_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
+            lowrank_act,
+            w_up,
+            x,
+            out,
+            rows,
+            lowrank_act.stride(0),
+            w_up.stride(0),
+            x.stride(0),
+            out.stride(0),
+            1.0 / hc,
+            HC=hc,
+            HS=hs,
+            LOWRANK=lowrank,
+            BLOCK_M=block_m,
+            BLOCK_J=block_j,
+            BLOCK_R=64,
+            num_warps=8,
+        )
+        return out
     block_m, block_j = 64, 64
     _hc_mix_up_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
         lowrank_act,
@@ -205,7 +292,7 @@ def hc_mix_prefill(
         1.0 / hc,
         HC=hc,
         HS=hs,
-        LOWRANK=w_down.shape[0],
+        LOWRANK=lowrank,
         BLOCK_M=block_m,
         BLOCK_J=block_j,
         BLOCK_R=128,
