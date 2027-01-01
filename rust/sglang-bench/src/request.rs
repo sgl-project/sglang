@@ -448,6 +448,11 @@ impl StreamState {
     /// `/v1/completions`: each frame carries one delta, so each frame after
     /// the first is one inter-token latency.
     fn feed_completions(&mut self, data: &Value, start: Instant, output: &mut RequestOutput) {
+        // Usage is reported independently of any delta: a final summary frame
+        // has `choices: []`, and a trailing choice may carry empty text.
+        if let Some(tokens) = completion_tokens(data) {
+            self.output_len = tokens;
+        }
         let text = data
             .get("choices")
             .and_then(|choices| choices.get(0))
@@ -458,9 +463,6 @@ impl StreamState {
             return;
         }
         self.count_delta(text, start, output);
-        if let Some(tokens) = completion_tokens(data) {
-            self.output_len = tokens;
-        }
     }
 
     /// `/v1/chat/completions`: as completions, except the usage block may
@@ -738,9 +740,30 @@ mod tests {
         assert_eq!(output.generated_text, "Hello");
         assert_eq!(output.itl.len(), 1);
         assert_eq!(output.prompt_len, 4);
-        // An empty-text usage frame does not update the length, matching the
-        // Python parser, which reads usage only beside a non-empty delta.
-        assert_eq!(output.output_len, 16);
+        // A textless frame still reports the server's output count, as
+        // Python's `_StreamingUsageTracker` reads usage from any frame.
+        assert_eq!(output.output_len, 9);
+    }
+
+    /// The final usage frame of a stream may have no text and no choices at
+    /// all, as SGLang's `include_usage` summary does; it still sets the
+    /// request's reported output length.
+    #[test]
+    fn completions_reads_usage_from_a_choices_empty_summary_frame() {
+        let output = feed_all(
+            Api::OpenaiCompletions,
+            &[
+                r#"data: {"choices":[{"text":"He"}]}"#,
+                r#"data: {"choices":[{"text":"llo"}]}"#,
+                r#"data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3}}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert!(output.success, "{}", output.error);
+        assert_eq!(output.generated_text, "Hello");
+        assert_eq!(output.itl.len(), 1);
+        assert_eq!(output.output_len, 3);
+        assert_eq!(output.prompt_len, 4);
     }
 
     /// A chat stream may close with a usage-only frame that carries no
