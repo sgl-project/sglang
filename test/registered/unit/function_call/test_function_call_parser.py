@@ -3093,7 +3093,7 @@ class TestGlm4MoeDetector(CustomTestCase):
                     "</tool_call>"
                 )
 
-                tool_calls = self._collect_streaming_tool_calls(list(text))
+                tool_calls = _collect_tool_list(self.detector, self.tools, list(text))
 
                 self.assertEqual(
                     json.loads(tool_calls[0]["parameters"]), {"body": value}
@@ -3112,7 +3112,7 @@ class TestGlm4MoeDetector(CustomTestCase):
                 )
 
                 self.detector = Glm4MoeDetector()
-                tool_calls = self._collect_streaming_tool_calls(list(text))
+                tool_calls = _collect_tool_list(self.detector, self.tools, list(text))
 
                 self.assertEqual(json.loads(tool_calls[0]["parameters"]), expected)
 
@@ -3146,7 +3146,7 @@ class TestGlm4MoeDetector(CustomTestCase):
                 chunks = [
                     text[i : i + chunk_size] for i in range(0, len(text), chunk_size)
                 ]
-                tool_calls = self._collect_streaming_tool_calls(chunks)
+                tool_calls = _collect_tool_list(self.detector, self.tools, chunks)
                 self.assertEqual(json.loads(tool_calls[0]["parameters"]), expected)
 
     def test_streaming_plain_string_is_not_deferred(self):
@@ -3173,7 +3173,7 @@ class TestGlm4MoeDetector(CustomTestCase):
                     "</tool_call>"
                 )
 
-                tool_calls = self._collect_streaming_tool_calls(list(text))
+                tool_calls = _collect_tool_list(self.detector, self.tools, list(text))
 
                 self.assertEqual(
                     json.loads(tool_calls[0]["parameters"]), {"body": value}
