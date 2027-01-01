@@ -58,9 +58,9 @@ def aiter_has_grouped_gemms() -> bool:
         return False
 
 
-# limit None is plain SwiGLU, measured on Mistral-Large-4 at TP8 alone.
+# limit None is plain SwiGLU, whatever alpha is: Mistral-Large-4 at TP8 and TP4.
 def covers(inter: int, alpha: Optional[float], limit: Optional[float]) -> bool:
-    measured = inter == 768 if limit is None else alpha == SWIGLU_ALPHA
+    measured = limit is None or alpha == SWIGLU_ALPHA
     return inter in _TILES and measured and aiter_has_grouped_gemms()
 
 
