@@ -6,8 +6,17 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+
+logger = init_logger(__name__)
+
+# The serial CFG combine is three latent-sized elementwise kernels per
+# denoising step; the fused kernel is bit-identical, gated per signature.
+_CFG_COMBINE_GATE = BitExactFusionGate("CFG combine", per_signature=True)
 
 
 @dataclass
@@ -95,11 +104,37 @@ class CFGPolicy:
                 cfg_scale * p + (1 - cfg_scale) * n for p, n in zip(pos_t, neg_t)
             ]
         else:
-            results = [n + cfg_scale * (p - n) for p, n in zip(pos_t, neg_t)]
+            results = _combine_serial_cfg(pos_t, neg_t, cfg_scale)
         results[0] = _apply_cfg_postprocess(
             results[0], pos_t[0], batch, pipeline_config
         )
         return _unwrap(tuple(results))
+
+
+def _combine_serial_cfg(
+    pos_t: tuple[torch.Tensor, ...],
+    neg_t: tuple[torch.Tensor, ...],
+    cfg_scale: float,
+) -> list[torch.Tensor]:
+    """``neg + cfg_scale * (pos - neg)`` for each branch prediction.
+
+    The single-tensor case (standard 2-branch CFG) is one fused kernel when
+    the predicate admits the pair; the untouched eager chain is both the
+    reference and the fallback.
+    """
+    if len(pos_t) == 1 and len(neg_t) == 1:
+        from sglang.kernels.ops.diffusion import can_use_cfg_combine, cfg_combine
+
+        pos, neg = pos_t[0], neg_t[0]
+        if can_use_cfg_combine(pos, neg, cfg_scale):
+            return _CFG_COMBINE_GATE.run(
+                lambda: [cfg_combine(pos, neg, cfg_scale)],
+                lambda: [neg + cfg_scale * (pos - neg)],
+                sig=(pos.device, pos.shape, pos.dtype),
+                equal=tensors_equal,
+                logger=logger,
+            )
+    return [n + cfg_scale * (p - n) for p, n in zip(pos_t, neg_t)]
 
 
 # Helpers used by CFGPolicy and run_cfg_parallel.
