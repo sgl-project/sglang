@@ -14,38 +14,3 @@ SWA_POOL_SERVER_ARGS: Final[tuple[str, ...]] = (
     "--swa-full-tokens-ratio",
     "0.2",
 )
-
-DSV4_DEEPEP_CONFIG: Final[str] = (
-    '{"normal_dispatch":{"num_sms":96},"normal_combine":{"num_sms":96}}'
-)
-
-DSV4_POOL_SERVER_ARGS: Final[tuple[str, ...]] = (
-    "--trust-remote-code",
-    "--tp",
-    "4",
-    "--attn-dp-size",
-    "4",
-    "--moe-a2a-backend",
-    "deepep",
-    "--cuda-graph-max-bs-decode",
-    "128",
-    "--max-running-requests",
-    "256",
-    "--deepep-config",
-    DSV4_DEEPEP_CONFIG,
-    "--mem-fraction-static",
-    "0.7",
-    "--speculative-algorithm",
-    "EAGLE",
-    "--speculative-num-steps",
-    "3",
-    "--speculative-eagle-topk",
-    "1",
-    "--speculative-num-draft-tokens",
-    "4",
-)
-
-DSV4_POOL_SERVER_ENV: Final[dict[str, str]] = {
-    "SGLANG_DSV4_FP4_EXPERTS": "0",
-    "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "1024",
-}

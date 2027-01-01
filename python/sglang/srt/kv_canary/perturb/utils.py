@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
 from sglang.kernels.ops.kv_canary.verify import RealKvSource
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.perturb.config import PerturbConfig, TargetGroupKind
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 logger = logging.getLogger(__name__)
 
@@ -88,14 +89,14 @@ def should_run_perturbation(
 
 def pick_target_group(
     *,
-    buffer_groups: tuple[CanaryBufferGroup, ...],
+    bands: tuple[CanaryBand, ...],
     target_kind: TargetGroupKind,
-) -> Optional[CanaryBufferGroup]:
-    """Filter buffer_groups by target_kind restricted to groups with non-empty real_kv_sources_k.
+) -> Optional[CanaryBand]:
+    """Filter bands by target_kind restricted to groups with non-empty real_kv_sources.
 
     Returns None if no group matches.
     """
-    eligible = [group for group in buffer_groups if group.real_kv_sources_k]
+    eligible = [group for group in bands if group.real_kv_sources]
     if not eligible:
         return None
     if target_kind == TargetGroupKind.FULL:
@@ -114,21 +115,21 @@ def pick_target_group(
 def flip_random_source_byte_and_log(
     *,
     perturb_name: str,
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     slot_idx: int,
 ) -> None:
-    """Pick a random K-half real_kv source on group, flip byte 0 of slot_idx's tile
+    """Pick a fingerprint source from the band, flip byte 0 of slot_idx's tile
     in it, and log the result. Logs and returns silently when the group has no
-    real_kv_sources_k or the slot cannot be mapped into the chosen source."""
-    if not group.real_kv_sources_k:
+    real_kv_sources or the slot cannot be mapped into the chosen source."""
+    if not group.real_kv_sources:
         logger.info(
-            "kv_canary perturb %s: skipped because group=%s has no real_kv_sources_k",
+            "kv_canary perturb %s: skipped because group=%s has no real_kv_sources",
             perturb_name,
             group.kind.name,
         )
         return
-    source_pick = random.randrange(len(group.real_kv_sources_k))
-    source = group.real_kv_sources_k[source_pick]
+    source_pick = random.randrange(len(group.real_kv_sources))
+    source = group.real_kv_sources[source_pick]
     flip_result = flip_first_byte_in_source(
         group=group, source=source, slot_idx=slot_idx
     )
@@ -142,7 +143,7 @@ def flip_random_source_byte_and_log(
             source_pick,
         )
         return
-    row, col, original_byte = flip_result
+    row, col, original_byte, new_byte = flip_result
     logger.info(
         "kv_canary perturb %s: group=%s source_idx=%d slot=%d row=%d col=%d "
         "original_byte=0x%02X new_byte=0x%02X",
@@ -153,52 +154,53 @@ def flip_random_source_byte_and_log(
         row,
         col,
         original_byte,
-        original_byte ^ 0xFF,
+        new_byte,
     )
 
 
 def flip_first_byte_in_source(
     *,
-    group: CanaryBufferGroup,
+    group: CanaryBand,
     source: RealKvSource,
     slot_idx: int,
     slot_is_physical: bool = False,
-) -> Optional[tuple[int, int, int]]:
-    """XOR 0xFF on byte 0 of slot_idx's tile in source.tensor (column
-    `(physical_slot % page_size) * num_bytes_per_token`, not row offset 0).
+) -> Optional[tuple[int, int, int, int]]:
+    """Flip a low bit in byte 0 of slot_idx's tile in source.tensor (column
+    `(physical_slot % page_size) * token_stride_bytes`, not row offset 0).
 
-    For SWA groups, slot_idx is translated through group.swa_index_lut before computing
-    (row, col). Returns (row, col, original_byte) for logging, or None if the slot is
-    out-of-range / source is degenerate.
+    Unless ``slot_is_physical``, slot_idx is a request-table id, resolved to the group's
+    label row as the plan kernels resolve it before computing (row, col). Returns (row, col,
+    original_byte, new_byte) for logging, or None if the slot is out-of-range / source is degenerate.
     """
-    if source.num_bytes_per_token <= 0 or source.read_bytes <= 0:
+    if source.token_stride_bytes <= 0 or source.read_bytes_per_segment <= 0:
         return None
 
     physical_slot = slot_idx
-    if (
-        not slot_is_physical
-        and group.kind == PoolKind.SWA
-        and group.swa_index_lut is not None
-    ):
-        lut = group.swa_index_lut
-        if slot_idx < 0 or slot_idx >= int(lut.shape[0]):
-            return None
-        physical_slot = int(lut[slot_idx].detach().to("cpu").item())
-        if physical_slot < 0:
+    if not slot_is_physical and group.swa_index_lut is not None:
+        physical_slot = int(
+            group.resolve_rows(
+                torch.tensor([slot_idx], dtype=torch.int64, device=group.labels.device)
+            ).item()
+        )
+        if physical_slot == UNBOUND_ROW:
             return None
 
+    flat = source.tensor.view(torch.uint8)
     page_size = max(1, source.page_size)
     row = physical_slot // page_size
-    col = (physical_slot % page_size) * source.num_bytes_per_token
-    if row < 0 or row >= int(source.tensor.shape[0]):
+    col = (physical_slot % page_size) * source.token_stride_bytes
+    if row < 0 or row >= int(flat.shape[0]):
         return None
-    if col < 0 or col >= int(source.tensor.shape[1]):
+    if col < 0 or col >= int(flat.shape[1]):
         return None
 
-    flat = source.tensor
     original_byte = int(flat[row, col].item())
-    flat[row, col] = original_byte ^ 0xFF
-    return row, col, original_byte
+    # Keep finite KV values finite. Flipping the low mantissa bit of E4M3
+    # at either signed maximum (0x7e, 0xfe) would produce NaN.
+    mask = 2 if (original_byte & 0x7F) == 0x7E else 1
+    new_byte = original_byte ^ mask
+    flat[row, col] = new_byte
+    return row, col, original_byte, new_byte
 
 
 def advance_delivered_counts(

@@ -18,7 +18,6 @@ export const config = (() => {
               "--text-encoder-cpu-offload false",
               "--vae-config.use-parallel-decode true",
               "--vae-config.parallel-decode-mode spatial",
-              "--enable-torch-compile false",
             ]),
       ],
     ];
