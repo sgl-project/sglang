@@ -1601,11 +1601,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
 
     const exactEntry = entries.find((e) => e && matchesPartial(effectiveSel, e.match)) || null;
+    const sglangVersion = exactEntry?.sglang_version ?? benchmarks.sglang_version;
+    const weightsRevision = exactEntry?.weights_revision ?? benchmarks.weights_revision;
     const sameHwGpu = entries.filter(
       (e) =>
         e && e.match &&
         String(e.match.hw) === String(sel.hw) &&
-        String(e.match.gpus_per_node) === String(sel.gpus_per_node),
+        String(e.match.gpus_per_node) === String(sel.gpus_per_node) &&
+        (e.match.nodes == null || String(e.match.nodes) === String(sel.nodes)),
     );
     const sameHwSecondary = sameHwGpu.filter((e) => {
       const primaryDim = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims[0] : null;
@@ -1662,8 +1665,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
     const summaryDimIds = Array.isArray(benchmarks.summaryDims) ? benchmarks.summaryDims : workloadDimIds;
     const omitSummary = benchmarks.omitSummaryValues || {};
+    const hwCountPrefix = Number(sel.nodes) > 1
+      ? `${sel.nodes}×${sel.gpus_per_node} ${activeHwLabel || sel.hw}`
+      : `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`;
     const selectionHumanSummary = [
-      `${sel.gpus_per_node}× ${activeHwLabel || sel.hw}`,
+      hwCountPrefix,
       ...summaryDimIds
         .filter((dimId) => sel[dimId] != null && String(sel[dimId]) !== String(omitSummary[dimId]))
         .map((dimId) => humanOptLabel(dimId)),
@@ -2062,15 +2068,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
           </div>
           <div style={s.benchHeaderRight} className="sg-bench-right">
-            {benchmarks.sglang_version && (
+            {sglangVersion && (
               <div style={s.benchVersion} className="sg-bench-ver">
                 <span>Measured on</span>
-                <code>{benchmarks.sglang_version}</code>
+                <code>{sglangVersion}</code>
               </div>
             )}
-            {benchmarks.weights_revision && (
+            {weightsRevision && (
               <div style={s.benchVersion} className="sg-bench-ver">
-                <code>{benchmarks.weights_revision}</code>
+                <code>{weightsRevision}</code>
               </div>
             )}
           </div>

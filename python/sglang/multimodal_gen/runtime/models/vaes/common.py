@@ -339,13 +339,28 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         num_w_tiles = (W + tile_latent_stride_width - 1) // tile_latent_stride_width
         total_spatial_tiles = num_h_tiles * num_w_tiles
         total_tiles = num_t_tiles * total_spatial_tiles
+        tile_order: range | list[int] = range(total_tiles)
+        if not self.use_temporal_tiling:
+
+            def tile_area(idx: int) -> int:
+                row, col = divmod(idx, num_w_tiles)
+                h = min(tile_latent_min_height, H - row * tile_latent_stride_height)
+                w = min(tile_latent_min_width, W - col * tile_latent_stride_width)
+                return h * w
+
+            by_area = sorted(tile_order, key=tile_area, reverse=True)
+            # Pack round-robin assignments in the rank order used by all-gather.
+            tile_order = [
+                idx for r in range(world_size) for idx in by_area[r::world_size]
+            ]
+
         base_tiles, extra_tiles = divmod(total_tiles, world_size)
         start_tile_idx = rank * base_tiles + min(rank, extra_tiles)
         end_tile_idx = start_tile_idx + base_tiles + (1 if rank < extra_tiles else 0)
 
         local_results = []
         local_dim_metadata = []
-        for global_idx in range(start_tile_idx, end_tile_idx):
+        for global_idx in tile_order[start_tile_idx:end_tile_idx]:
             t_idx = global_idx // total_spatial_tiles
             spatial_idx = global_idx % total_spatial_tiles
             h_idx = spatial_idx // num_w_tiles
@@ -411,7 +426,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             [[[] for _ in range(num_w_tiles)] for _ in range(num_h_tiles)]
             for _ in range(num_t_tiles)
         ]
-        global_idx = 0
+        gather_idx = 0
         for i, per_rank_metadata in enumerate(gathered_dim_metadata):
             start_shape = 0
             for shape in per_rank_metadata:
@@ -419,13 +434,14 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
                 current_data = gathered_results[
                     i, start_shape : start_shape + mul_shape
                 ].reshape(shape)
+                global_idx = tile_order[gather_idx]
                 t_idx = global_idx // total_spatial_tiles
                 spatial_idx = global_idx % total_spatial_tiles
                 h_idx = spatial_idx // num_w_tiles
                 w_idx = spatial_idx % num_w_tiles
                 data[t_idx][h_idx][w_idx] = current_data
                 start_shape += mul_shape
-                global_idx += 1
+                gather_idx += 1
 
         if not self.use_temporal_tiling:
             return self._merge_spatial_tiles(
@@ -576,18 +592,41 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
     def _merge_spatial_tiles(
         self, tiles, blend_height, blend_width, stride_height, stride_width
     ) -> torch.Tensor:
-        """Helper function to merge spatial tiles with blending"""
-        result_rows = []
+        # Keep only views until the blend temporaries have been released.
+        rows = []
         for i, row in enumerate(tiles):
-            result_row = []
+            cropped = []
             for j, tile in enumerate(row):
                 if i > 0:
                     tile = self.blend_v(tiles[i - 1][j], tile, blend_height)
                 if j > 0:
                     tile = self.blend_h(row[j - 1], tile, blend_width)
-                result_row.append(tile[:, :, :, :stride_height, :stride_width])
-            result_rows.append(torch.cat(result_row, dim=-1))
-        return torch.cat(result_rows, dim=-2)
+                cropped.append(tile[..., :stride_height, :stride_width])
+            rows.append(cropped)
+
+        # The out= variant of cat does not support autograd.
+        if torch.is_grad_enabled() and any(
+            t.requires_grad for row in rows for t in row
+        ):
+            return torch.cat([torch.cat(row, dim=-1) for row in rows], dim=-2)
+
+        first = tiles[0][0]
+        heights = [row[0].size(-2) for row in rows]
+        width = sum(tile.size(-1) for tile in rows[0])
+        output = torch.empty(
+            (*first.shape[:-2], sum(heights), width),
+            dtype=first.dtype,
+            device=first.device,
+            memory_format=(
+                torch.channels_last_3d
+                if first.is_contiguous(memory_format=torch.channels_last_3d)
+                else torch.contiguous_format
+            ),
+        )
+
+        for row, dest in zip(rows, output.split(heights, dim=-2)):
+            torch.cat(row, dim=-1, out=dest)
+        return output
 
     def spatial_tiled_decode(self, z: torch.Tensor) -> torch.Tensor:
         r"""

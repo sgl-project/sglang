@@ -27,6 +27,13 @@ from torch.distributed.fsdp import (
 from torch.nn.modules.module import _IncompatibleKeys
 
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_dp_world_size,
+    get_fsdp_device_mesh,
+    get_pp_group,
+    get_tp_world_size,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     owned_by_other_stage,
     prune_pipeline_stage,
@@ -48,7 +55,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
 from sglang.multimodal_gen.runtime.loader.checkpoints import (
     rank_local as rank_local_checkpoint,
 )
-from sglang.multimodal_gen.runtime.loader.host_spill import HostSpill
+from sglang.multimodal_gen.runtime.loader.host_spill import (
+    HostSpill,
+    should_spill_transformed_weights,
+)
 from sglang.multimodal_gen.runtime.loader.quantization import (
     iter_post_load_modules,
     process_model_weights_after_loading,
@@ -68,9 +78,6 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     safetensors_weights_iterator,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
-    host_copies_are_redundant,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -257,6 +264,29 @@ def _move_to_device_preserving_meta(model: nn.Module, device: torch.device) -> N
     model._apply(lambda t: t if t.is_meta else t.to(device))
 
 
+def build_fsdp_device_mesh(
+    hsdp_replicate_dim: int,
+    hsdp_shard_dim: int,
+) -> DeviceMesh:
+    """Build an FSDP/HSDP mesh scoped to same-(dp, pp, tp) ranks when TP/DP/PP > 1."""
+    if model_parallel_is_initialized() and (
+        get_tp_world_size() > 1
+        or get_dp_world_size() > 1
+        or get_pp_group().world_size > 1
+    ):
+        return get_fsdp_device_mesh(
+            hsdp_replicate_dim=hsdp_replicate_dim,
+            hsdp_shard_dim=hsdp_shard_dim,
+            device_type=current_platform.device_type,
+        )
+    return init_device_mesh(
+        current_platform.device_type,
+        # (Replicate(), Shard(dim=0))
+        mesh_shape=(hsdp_replicate_dim, hsdp_shard_dim),
+        mesh_dim_names=("replicate", "shard"),
+    )
+
+
 def register_fsdp_entrypoints(model: torch.nn.Module) -> None:
     """Let FSDP2 unshard around forward passes that bypass ``__call__``.
 
@@ -373,12 +403,13 @@ def maybe_load_fsdp_model(
         weight_dir_list
         and weights_iterator is None
         and weight_load_plan.checkpoint_load_device.type == "cpu"
-        and host_copies_are_redundant()
+        and should_spill_transformed_weights(weight_dir_list)
     ):
         # Compatible tensors stay on the checkpoint mapping; the fused and
-        # reordered ones are materialized. On a shared pool their anonymous
-        # copies are never reclaimable (10.4 GiB for the H3 DiT's fused
-        # q/k/v), so they are materialized into file mappings instead.
+        # reordered ones are materialized. Their anonymous copies are never
+        # reclaimable (10.4 GiB for the H3 DiT's fused q/k/v): on a shared
+        # pool, or on a discrete host too small for the whole checkpoint,
+        # they are materialized into file mappings instead.
         host_spill = HostSpill.for_checkpoint(weight_dir_list)
     defer_cpu_placement = bool(
         component_starts_on_cpu
@@ -397,12 +428,7 @@ def maybe_load_fsdp_model(
             for n, p in model.named_parameters()
             if getattr(p, "weight_loader", None)
         }
-        device_mesh = init_device_mesh(
-            current_platform.device_type,
-            # (Replicate(), Shard(dim=0))
-            mesh_shape=(hsdp_replicate_dim, hsdp_shard_dim),
-            mesh_dim_names=("replicate", "shard"),
-        )
+        device_mesh = build_fsdp_device_mesh(hsdp_replicate_dim, hsdp_shard_dim)
         shard_model(
             model,
             cpu_offload=False,

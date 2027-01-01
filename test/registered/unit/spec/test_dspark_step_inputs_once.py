@@ -194,12 +194,6 @@ class TestFusedRelayBonusGather(unittest.TestCase):
         fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager_bonus))
         self.assertFalse(fm._bonus_before_publish)
 
-        relay.published_bonus = marked_bonus
-        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
-        self.assertTrue(fm._bonus_before_publish)
-        fm.stash_bonus_tokens(idx, torch.tensor([502, 602], device=device))
-        self.assertFalse(fm._bonus_before_publish)
-
         pregathered = torch.tensor([999, 888], device=device)
         fm._pregathered_bonus = (idx, pregathered)
         self.assertIs(fm._take_bonus_tokens(idx), pregathered)
@@ -208,13 +202,13 @@ class TestFusedRelayBonusGather(unittest.TestCase):
         fm._pregathered_bonus = (idx, pregathered)
         taken = fm._take_bonus_tokens(idx.clone())
         self.assertIsNot(taken, pregathered)
-        self.assertEqual(taken.tolist(), [502, 602])
+        self.assertEqual(taken.tolist(), [501, 601])
         self.assertIsNone(fm._pregathered_bonus)
 
 
 class TestPregatheredRelayRows(unittest.TestCase):
     """A stream-ordered resolve takes the fresh new seq lens and bonus tensors the last
-    step published for the same future indices, and gathers in every other case."""
+    step published for the same req_pool_indices, and gathers in every other case."""
 
     def _map(self):
         from sglang.srt.managers import overlap_utils
@@ -245,16 +239,21 @@ class TestPregatheredRelayRows(unittest.TestCase):
 
     def _resolve(self, fm, idx, stream_ordered=True):
         from sglang.srt.managers import overlap_utils
+        from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         gathered = (torch.tensor([-5]), torch.tensor([-6]))
         batch = SimpleNamespace(
             prefill_input_ids_cpu=None,
-            spec_info=SimpleNamespace(future_indices=idx),
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=idx,
             seq_lens=None,
         )
         with (
             get_context().override_server_args(disable_overlap_schedule=False),
+            # only for the resolve: the stash would read the spec config, absent here
+            patch.object(fm, "spec_algo", SpeculativeAlgorithm.DSPARK),
             patch.object(
                 overlap_utils, "gather_seq_lens_and_bonus", lambda *a: gathered
             ),
@@ -277,6 +276,8 @@ class TestPregatheredRelayRows(unittest.TestCase):
         self.assertTrue(self._resolve(fm, idx)[1])
 
     def test_every_other_case_gathers(self):
+        from sglang.srt.managers import overlap_utils
+
         for case in ("static", "other_rows", "scatter", "host_sync", "eager"):
             fm, relay, device = self._map()
             idx = torch.tensor([3], device=device)
@@ -286,9 +287,12 @@ class TestPregatheredRelayRows(unittest.TestCase):
             if case == "scatter":  # another publish of the same rows, scattered
                 fm.publish(idx, torch.tensor([42], device=device))
             if case == "eager":  # a bonus stashed by the host after the step
-                fm.stash_bonus_tokens(idx, torch.tensor([78], device=device))
-            fi = idx.clone() if case == "other_rows" else idx
-            batch, gathered = self._resolve(fm, fi, stream_ordered=case != "host_sync")
+                eager = torch.tensor([78], device=device)
+                fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager))
+            rows = idx.clone() if case == "other_rows" else idx
+            batch, gathered = self._resolve(
+                fm, rows, stream_ordered=case != "host_sync"
+            )
             if case == "eager":  # the stash also turns the fused gather off
                 self.assertFalse(gathered, case)
                 self.assertIsNot(batch.seq_lens, seq, case)
