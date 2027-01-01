@@ -969,5 +969,80 @@ class TestSyncRowExchangeGloo(CustomTestCase):
                     self.assertEqual(step_ids, [10 * r + round_idx for r in range(sub)])
 
 
+class TestDPPrefillAligner(CustomTestCase):
+    DECODE = dp_attn.PREFILL_ALIGN_DECODING
+    READY = DECODE | dp_attn.PREFILL_ALIGN_PREFILLABLE
+    PARTIAL = READY | dp_attn.PREFILL_ALIGN_PARTIAL
+    URGENT = READY | dp_attn.PREFILL_ALIGN_URGENT
+
+    def setUp(self):
+        super().setUp()
+        self.aligner = dp_attn.DPPrefillAligner(
+            max_hold_ticks=16, partial_hold_ticks=8, stall_ticks=4
+        )
+
+    def test_wait_for_full_wave(self):
+        aligner = self.aligner
+        self.assertFalse(aligner.observe([self.DECODE] * 8, was_extend=False))
+        self.assertTrue(aligner.should_hold())
+        self.assertFalse(
+            aligner.observe([self.READY] * 3 + [self.DECODE] * 5, was_extend=False)
+        )
+        self.assertTrue(aligner.should_hold())
+        self.assertTrue(aligner.observe([self.READY] * 8, was_extend=False))
+        self.assertFalse(aligner.should_hold())
+        self.assertTrue(aligner.observe([self.PARTIAL] * 8, was_extend=True))
+        self.assertFalse(aligner.should_hold())
+
+    def test_release_tick(self):
+        for rows, release in (
+            ([self.READY] * 6 + [self.DECODE] * 2, 2),
+            ([self.PARTIAL] + [self.DECODE] * 7, 8),
+            ([self.READY] + [self.DECODE] * 7, 16),
+        ):
+            with self.subTest(release=release):
+                self.aligner.reset()
+                for tick in range(1, release):
+                    self.assertFalse(self.aligner.observe(rows, was_extend=False), tick)
+                self.assertTrue(self.aligner.observe(rows, was_extend=False))
+
+    def test_low_concurrency_and_urgent_release(self):
+        aligner = self.aligner
+        self.assertTrue(aligner.observe([self.READY] + [0] * 7, was_extend=False))
+        self.assertFalse(aligner.should_hold())
+        self.assertFalse(aligner.observe([self.DECODE] * 8, was_extend=False))
+        self.assertTrue(
+            aligner.observe([self.URGENT] + [self.DECODE] * 7, was_extend=False)
+        )
+
+    def test_idle_peers_bound_stall(self):
+        rows = [self.READY, self.DECODE, self.DECODE] + [0] * 5
+        for _ in range(4):
+            self.assertFalse(self.aligner.observe(rows, was_extend=False))
+        self.assertTrue(self.aligner.observe(rows, was_extend=False))
+
+    def test_mlp_sync_prefill_align_column(self):
+        word = self.PARTIAL
+        info = dp_attn.MLPSyncBatchInfo(
+            num_dp_ranks=2,
+            tp_size=1,
+            cp_size=1,
+            num_tokens=4,
+            num_tokens_for_logprob=4,
+            can_run_decode_cuda_graph=True,
+            can_run_draft_cuda_graph=True,
+            can_run_prefill_cuda_graph=False,
+            is_extend_in_batch=False,
+            local_can_run_tbo=False,
+            local_forward_mode=ForwardMode.DECODE.value,
+            prefill_align_word=word,
+        )
+        local = info._get_local_tensor(device="cpu")
+        fallback = info._get_fallback_tensor(device="cpu")
+        self.assertEqual(local[17].item(), word)
+        self.assertEqual(fallback[17].item(), 0)
+        self.assertEqual(local.numel(), fallback.numel())
+
+
 if __name__ == "__main__":
     unittest.main()
