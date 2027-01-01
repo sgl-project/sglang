@@ -5,8 +5,7 @@ fake AITER operator that records which path each call takes. GPU collectives
 and the kernels themselves are out of scope.
 """
 
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -14,7 +13,7 @@ import torch
 
 import sglang.srt.layers.moe.mega_moe_flydsl as mega
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -54,9 +53,16 @@ def runtime(monkeypatch):
     monkeypatch.setattr(mega, "get_dp_global_num_tokens", lambda: state.global_tokens)
     monkeypatch.setattr(mega, "_ensure_mori_shmem", lambda: None)
     monkeypatch.setattr(mega, "_ep_rank_world", lambda: (0, 8))
-    utils = ModuleType("sglang.srt.models.deepseek_common.utils")
-    utils._use_aiter = True
-    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    monkeypatch.setattr(mega, "dp_gather_width", lambda: len(state.global_tokens))
+    monkeypatch.setattr(mega, "is_dsa_enable_prefill_cp", lambda: False)
+    monkeypatch.setattr(
+        mega,
+        "forward_gate",
+        lambda moe, hidden_states, allocator, *, fused_gate: (
+            torch.zeros(hidden_states.shape[0], EXPERTS),
+            None,
+        ),
+    )
 
     class FakeMegaMoEV2:
         def __init__(self, **kwargs):
@@ -102,9 +108,10 @@ def runtime(monkeypatch):
             ),
             num_fused_shared_experts=0,
             experts=state.layers[0] if layer is None else layer,
-            gate=lambda h, forward_batch=None: torch.zeros(h.shape[0], EXPERTS),
+            gate=SimpleNamespace(e_score_correction_bias_vl=None),
             topk=topk,
             is_hash=False,
+            is_nextn=False,
             layer_id=0,
             routed_scaling_factor=1.0,
             routed_scaling_factor_fused_in_topk=True,
@@ -138,11 +145,9 @@ def test_small_m_uses_the_dp_global_max_on_every_rank(runtime):
     counts = [7, 300, 0, 64, 1, 512, 2, 9]
     assert [runtime.run(rows, counts) for rows in counts] == [("small", 512)] * 8
     # One rank above the small-input capacity moves the whole step to main.
-    # (An idle rank runs one sentinel row.)
+    # MegaMoEV2 enters the collective with zero rows on an idle rank.
     counts = [7, 513, 0, 0, 0, 0, 0, 0]
-    assert [runtime.run(rows, counts) for rows in counts] == [
-        ("main", max(r, 1)) for r in counts
-    ]
+    assert [runtime.run(rows, counts) for rows in counts] == [("main", r) for r in counts]
     # Extend steps never take the small-input path.
     assert runtime.run(7, [7], extend=True) == ("main", 7)
 

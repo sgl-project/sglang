@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
     compute_cu_seqlens,
 )
@@ -13,6 +14,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa_backend import DSAMetadata
@@ -54,6 +56,10 @@ class BaseIndexerMetadata(ABC):
         Return: (tokens, ), (tokens, ) int32, k_start and k_end in kv cache(token,xxx) for each token.
         """
 
+    def get_indexer_kvcache_start_cpu(self) -> Optional[torch.Tensor]:
+        """k_start of get_indexer_kvcache_range on the host, or None to have it read back."""
+        return None
+
     def get_indexer_seq_len_cpu(self) -> torch.Tensor:
         """
         Return: seq lens for each batch.
@@ -93,6 +99,15 @@ class BaseIndexerMetadata(ABC):
                 Don't assume it is the topk indices of the input logits.
         """
 
+    def trivial_topk(self, topk: int) -> torch.Tensor:
+        """``topk_transform`` of rows that all fit ``topk`` (every key selected),
+        for callers that skip the scores."""
+        lengths = self.get_seqlens_expanded()
+        dummy_logits = torch.zeros(
+            (lengths.shape[0], topk), dtype=torch.float32, device=lengths.device
+        )
+        return self.topk_transform(dummy_logits, topk)
+
 
 @dataclass(frozen=True)
 class DSAIndexerMetadata(BaseIndexerMetadata):
@@ -102,11 +117,15 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
     paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
     force_unfused_topk: bool = False
+    dcp_size: int = 1
+    indexer_page_table: Optional[torch.Tensor] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.attn_metadata.cache_seqlens_int32
 
     def get_page_table_64(self) -> torch.Tensor:
+        if self.indexer_page_table is not None:
+            return self.indexer_page_table
         return self.attn_metadata.real_page_table
 
     def get_logical_page_table(self) -> torch.Tensor:
@@ -122,6 +141,9 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     def get_indexer_kvcache_range(self) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.attn_metadata.indexer_k_start_end
 
+    def get_indexer_kvcache_start_cpu(self) -> Optional[torch.Tensor]:
+        return self.attn_metadata.indexer_k_start_cpu
+
     def get_indexer_seq_len(self) -> torch.Tensor:
         return self.attn_metadata.indexer_seq_lens
 
@@ -133,6 +155,33 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
 
     def get_token_to_batch_idx(self) -> torch.Tensor:
         return self.attn_metadata.token_to_batch_idx
+
+    def trivial_topk(self, topk: int) -> torch.Tensor:
+        if not (self.topk_backend.is_sgl_kernel() and is_cuda()):
+            return super().trivial_topk(topk)
+
+        from sglang.kernels.ops.attention.dsa.trivial_topk import trivial_topk_transform
+
+        lengths = self.get_seqlens_expanded().to(torch.int32)
+        if not envs.SGLANG_DSA_FUSE_TOPK.get() or self.force_unfused_topk:
+            return trivial_topk_transform(lengths, topk)
+        if self.topk_transform_method == TopkTransformMethod.RAGGED:
+            offsets = self.attn_metadata.topk_indices_offset.to(torch.int32)
+            return trivial_topk_transform(lengths, topk, offsets=offsets)
+
+        # Decode, verify and draft extend already have one page-table row per
+        # score row. Extend maps its token rows to requests.
+        page_table = self.attn_metadata.real_page_table
+        row_batch = None
+        if page_table.shape[0] != lengths.shape[0]:
+            row_batch = self.get_token_to_batch_idx().to(torch.int32)
+        return trivial_topk_transform(
+            lengths,
+            topk,
+            page_table=page_table,
+            row_batch=row_batch,
+            page_size=self.attn_metadata.page_size,
+        )
 
     def topk_transform(
         self,

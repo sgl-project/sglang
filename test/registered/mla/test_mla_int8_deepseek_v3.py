@@ -1,12 +1,11 @@
 import unittest
-from types import SimpleNamespace
 
 import requests
 import torch
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -16,7 +15,7 @@ from sglang.test.test_utils import (
 
 # DeepSeek-V3 channel-INT8 + MTP smoke; int8 GEMM numerics live in
 # unit/layers/quantization/test_int8_linear_methods.py
-register_cuda_ci(est_time=118, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=125, stage="weekly", runner_config="1-gpu-large")
 
 
 class TestDeepseekV3MTPChannelInt8(CustomTestCase):
@@ -59,15 +58,7 @@ class TestDeepseekV3MTPChannelInt8(CustomTestCase):
     def test_gsm8k(self):
         requests.get(self.base_url + "/flush_cache")
 
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 

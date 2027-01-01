@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import time
+from typing import Callable, TypeVar
+
+_RecordT = TypeVar("_RecordT")
 
 _VIOLATION_LINE_RE = re.compile(
     r"kv_canary violation: launch_tag=(\S+) fail_reason=(\S+)"
@@ -24,8 +28,37 @@ def find_violation_in_log(
     return False
 
 
+def protected_tokens_by_runner(
+    log_text: str, *, tp_rank: int | None = None
+) -> dict[str, list[int]]:
+    """Cumulative counts per runner, optionally restricted to one TP rank."""
+    prefix = rf"\bTP{tp_rank}\b.*?" if tp_rank is not None else ""
+    counts: dict[str, list[int]] = {}
+    for runner, count in re.findall(
+        prefix + r"\[canary\] runner=(\S+) step=\d+ protected_tokens=(\d+)", log_text
+    ):
+        counts.setdefault(runner, []).append(int(count))
+    return counts
+
+
 def assert_no_violation_in_log(log_text: str) -> None:
-    if "kv_canary violation:" in log_text:
+    if "kv_canary violation:" in log_text or "kv-canary: prefix error" in log_text:
         raise AssertionError(
             f"Unexpected canary violation found. Log tail:\n{log_text[-2000:]}"
         )
+
+
+def wait_for_log_records(
+    read_log: Callable[[], str],
+    parse: Callable[[str], list[_RecordT]],
+    *,
+    flush_wait_seconds: float,
+    max_retries: int,
+) -> tuple[list[_RecordT], str]:
+    log_text = ""
+    for _ in range(max_retries):
+        time.sleep(flush_wait_seconds)
+        log_text = read_log()
+        if records := parse(log_text):
+            return records, log_text
+    return [], log_text

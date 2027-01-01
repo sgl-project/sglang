@@ -11,6 +11,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_xpu,
@@ -18,6 +19,7 @@ from sglang.srt.utils import (
 )
 
 _is_cpu = is_cpu()
+_is_mlu = is_mlu()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -53,6 +55,7 @@ def assign_draft_cache_locs_contiguous(
     BS=0,
     WRITE_POSITIONS: tl.constexpr = False,
     WRITE_MROPE: tl.constexpr = False,
+    POS_SHIFT: tl.constexpr = 0,
 ):
     BLOCK_SIZE: tl.constexpr = 128
     pid = tl.program_id(axis=0)
@@ -71,13 +74,14 @@ def assign_draft_cache_locs_contiguous(
         tl.store(out_cache_ptr + copy_offset, data, mask=mask)
 
     if WRITE_POSITIONS:
+        pos_val = kv_start + POS_SHIFT
         topk_offset = tl.arange(0, BLOCK_SIZE)
-        tl.store(positions + pid * topk + topk_offset, kv_start, topk_offset < topk)
+        tl.store(positions + pid * topk + topk_offset, pos_val, topk_offset < topk)
         if WRITE_MROPE:
             for axis in tl.static_range(3):
                 tl.store(
                     mrope + axis * BS * topk + pid * topk + topk_offset,
-                    kv_start,
+                    pos_val,
                     topk_offset < topk,
                 )
 
@@ -91,6 +95,7 @@ def assign_draft_cache_locs_contiguous_func(
     num_cols: int,
     positions: Optional[torch.Tensor] = None,  # mutable
     mrope: Optional[torch.Tensor] = None,  # mutable
+    position_shift: int = 0,
 ):
     """Copy each request's ``topk * num_cols`` slots from ``seq_lens`` on, and
     write the draft positions when ``positions`` is given."""
@@ -120,6 +125,7 @@ def assign_draft_cache_locs_contiguous_func(
         BS=bs,
         WRITE_POSITIONS=positions is not None,
         WRITE_MROPE=mrope is not None,
+        POS_SHIFT=position_shift,
     )
 
 
@@ -178,7 +184,7 @@ def generate_draft_decode_kv_indices(
     sink_size: tl.constexpr = 0,
     NUM_STEPS: tl.constexpr = 0,
     ENTRY_PAGE_SIZE: tl.constexpr = 1,
-    # The source's page table (`KVIndexTable.v2p`), applied with TRANSLATE.
+    # The source's page table (`ReadTable.v2p`), applied with TRANSLATE.
     v2p=None,
     TRANSLATE: tl.constexpr = False,
 ):
@@ -328,7 +334,7 @@ def generate_draft_decode_window_kv_indices(
     page_size: tl.constexpr,
     window: tl.constexpr,
     ENTRY_PAGE_SIZE: tl.constexpr = 1,
-    # The source's sliding-window page table (`KVIndexTable.v2p`).
+    # The source's sliding-window page table (`ReadTable.v2p`).
     v2p=None,
     TRANSLATE: tl.constexpr = False,
 ):
@@ -437,9 +443,11 @@ def rebuild_compact_draft_req_to_token(
     draft_prefix_lens,
     verify_out_cache_loc,
     verify_loc_stride,
+    full_to_swa,
     draft_pool_len: tl.constexpr,
     target_pool_len: tl.constexpr,
     block_size: tl.constexpr,
+    HAS_FULL_TO_SWA: tl.constexpr,
 ):
     """Rebuild one request's draft-local compact req->token row in a single pass.
 
@@ -447,6 +455,8 @@ def rebuild_compact_draft_req_to_token(
     (target_req_to_token[req, suffix_start : suffix_start + prefix_len]) and
     [prefix_len, prefix_len + block_size) = the verify block slots. Fixed grid,
     per-row data-dependent loop bound; no host reads, so the caller never syncs.
+    With HAS_FULL_TO_SWA every id is mapped through ``full_to_swa`` (a draft pool
+    indexed by the target's sliding-window ids).
     """
     BLOCK: tl.constexpr = 256
     pid = tl.program_id(axis=0)
@@ -468,6 +478,10 @@ def rebuild_compact_draft_req_to_token(
         src = tl.load(src_row + start + col, mask=in_prefix, other=0)
         blk = tl.load(verify_row + (col - prefix_len), mask=in_block, other=0)
         val = tl.where(in_prefix, src, blk)
+        if HAS_FULL_TO_SWA:
+            val = tl.load(
+                full_to_swa + val.to(tl.int64), mask=in_prefix | in_block, other=0
+            )
         tl.store(dst_row + col, val, mask=in_prefix | in_block)
 
 
@@ -481,6 +495,7 @@ def rebuild_compact_draft_req_to_token_func(
     verify_out_cache_loc_2d: torch.Tensor,
     batch_size: int,
     block_size: int,
+    full_to_swa: Optional[torch.Tensor] = None,
 ) -> None:
     rebuild_compact_draft_req_to_token[(batch_size,)](
         draft_req_to_token,
@@ -490,9 +505,11 @@ def rebuild_compact_draft_req_to_token_func(
         draft_prefix_lens,
         verify_out_cache_loc_2d,
         verify_out_cache_loc_2d.stride(0),
+        full_to_swa if full_to_swa is not None else draft_req_to_token,
         draft_req_to_token.shape[1],
         target_req_to_token.shape[1],
         block_size,
+        full_to_swa is not None,
     )
 
 
@@ -629,7 +646,7 @@ def assign_extend_cache_locs_uniform_func(
             and swa_out.is_contiguous()
             and swa_v2p.is_contiguous()
         )
-    if _is_cuda or _is_hip or _is_musa or _is_xpu:
+    if _is_cuda or _is_hip or _is_musa or _is_xpu or _is_mlu:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
             dtype=torch.int64,
@@ -697,7 +714,7 @@ def assign_extend_cache_locs_func(
             device=device,
         )
 
-    if _is_cuda or _is_hip or _is_musa or _is_xpu:
+    if _is_cuda or _is_hip or _is_musa or _is_xpu or _is_mlu:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
             dtype=torch.int64,
@@ -721,7 +738,9 @@ def assign_extend_cache_locs_func(
             dtype=torch.int32,
             device=device,
         )
-        torch.ops.npu.cache_loc_update(
+        from sgl_kernel_npu.operators.mem_cache import cache_loc_update
+
+        cache_loc_update(
             req_pool_indices,
             req_to_token,
             start_offset,

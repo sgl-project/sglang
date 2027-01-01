@@ -38,6 +38,13 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_p2p_attention,
+    _usp_input_all_to_all,
+    _usp_input_all_to_all_varlen,
+    _usp_output_all_to_all,
+    _usp_output_all_to_all_varlen,
+)
 from sglang.multimodal_gen.runtime.layers.elementwise import MulAdd
 from sglang.multimodal_gen.runtime.layers.kvcache.causal_attention_cache import (
     CausalSelfAttentionKVCache,
@@ -52,29 +59,28 @@ from sglang.multimodal_gen.runtime.layers.layernorm import (
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
+    pack_rows_into_one_buffer,
+    rows_of_one_buffer,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     NDRotaryEmbedding,
-    _apply_rotary_emb,
-    apply_flashinfer_rope_qk_inplace,
+    RotaryEmbedding,
     get_rotary_pos_embed,
-)
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _usp_input_all_to_all,
-    _usp_input_all_to_all_varlen,
-    _usp_output_all_to_all,
-    _usp_output_all_to_all_varlen,
 )
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     PatchEmbed,
     WanCamControlPatchEmbedding,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    request_allows_lossless,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -105,7 +111,7 @@ from sglang.multimodal_gen.runtime.realtime.states import (
     get_realtime_causal_dit_state,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.utils import add_prefix
+from sglang.srt.layers.utils.common import add_prefix
 
 logger = init_logger(__name__)
 
@@ -142,6 +148,19 @@ def _sequence_splits_are_uniform(seq_splits: list[int]) -> bool:
     return len(seq_splits) <= 1 or all(
         seq_len == seq_splits[0] for seq_len in seq_splits
     )
+
+
+def _check_sequence_split_strategy(strategy: str, seq_splits: list[int]) -> None:
+    # These gather or P2P-rotate equal-sized per-rank chunks (current_start // ws,
+    # plain all-gathers), so uneven splits would hang or corrupt the cache.
+    if strategy in (
+        "kvgather_replicated",
+        "kvgather_sharded",
+        "ring",
+    ) and not _sequence_splits_are_uniform(seq_splits):
+        raise NotImplementedError(
+            f"LingBot sequence strategy {strategy!r} requires uniform sequence splits, got {seq_splits}."
+        )
 
 
 def _sequence_shard_tensor(
@@ -251,13 +270,21 @@ def lingbot_sp_strategy() -> str:
     return value
 
 
-def _lingbot_merge_lse(o1, l1, o2, l2):
-    """Online-softmax merge of two partial attention results."""
-    merged = torch.logaddexp(l1, l2)
-    out = o1 * (l1 - merged).exp().unsqueeze(-1) + o2 * (l2 - merged).exp().unsqueeze(
-        -1
-    )
-    return out, merged
+def _validate_lingbot_causal_sp(strategy: str, sp_size: int) -> None:
+    if get_ring_parallel_world_size() > 1:
+        raise NotImplementedError(
+            "LingBot causal sequence sharding currently supports ulysses_degree > 1 with ring_degree = 1 only."
+        )
+    ulysses_size = get_ulysses_parallel_world_size()
+    if ulysses_size <= 1:
+        raise NotImplementedError(
+            "LingBot causal sequence sharding currently requires ulysses_degree > 1."
+        )
+    if strategy == "ulysses" and ulysses_size != sp_size:
+        raise NotImplementedError(
+            "LingBot causal 'ulysses' strategy requires ulysses_degree "
+            f"({ulysses_size}) == sp_degree ({sp_size})."
+        )
 
 
 class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
@@ -295,6 +322,12 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
                 AttentionBackendEnum.TORCH_SDPA,
             ),
         )
+        self.rotary_emb = RotaryEmbedding(
+            head_size=self.head_dim,
+            rotary_dim=self.head_dim,
+            use_precomputed_cache=False,
+            is_neox_style=False,
+        )
 
     def forward(
         self,
@@ -307,41 +340,14 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
         current_start: int = 0,
         cache_start: int | None = None,
         update_cache_only: bool = False,
+        complex_freqs: torch.Tensor | None = None,
     ):
         cos, sin = freqs_cis[:2]
         cos_sin_cache = freqs_cis[2] if len(freqs_cis) > 2 else None
-        if _is_cuda and q.dim() == 4 and q.shape == k.shape:
-            if cos_sin_cache is None:
-                cos_sin_cache = torch.cat(
-                    [
-                        cos.to(dtype=torch.float32).contiguous(),
-                        sin.to(dtype=torch.float32).contiguous(),
-                    ],
-                    dim=-1,
-                )
-            roped_query, roped_key = apply_flashinfer_rope_qk_inplace(
-                q, k, cos_sin_cache, is_neox=False
-            )
-            roped_query = roped_query.type_as(v)
-            roped_key = roped_key.type_as(v)
-        else:
-            roped_query = _apply_rotary_emb(q, cos, sin, is_neox_style=False).type_as(v)
-            roped_key = _apply_rotary_emb(k, cos, sin, is_neox_style=False).type_as(v)
-        forward_batch = get_forward_context().forward_batch
-        seq_splits = None
-        uniform_seq_splits = False
-        sequence_shard_enabled = (
-            kv_cache is not None
-            and forward_batch is not None
-            and getattr(forward_batch, "enable_sequence_shard", False)
-            and get_ulysses_parallel_world_size() > 1
-        )
 
         if kv_cache is None:
-            if sequence_shard_enabled:
-                raise NotImplementedError(
-                    "LingBot causal sequence sharding currently requires kv_cache-backed inference."
-                )
+            # Pass un-rotated q/k: the base attention applies RoPE itself, and the
+            # in-place flashinfer RoPE below would otherwise rotate them twice.
             return super().forward(
                 q,
                 k,
@@ -352,6 +358,26 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
                 current_start,
                 cache_start,
             )
+        roped_query, roped_key = self.rotary_emb(
+            query=q,
+            key=k,
+            cos=cos,
+            sin=sin,
+            cos_sin_cache=cos_sin_cache,
+            complex_freqs=complex_freqs,
+        )
+        roped_query = roped_query.type_as(v)
+        roped_key = roped_key.type_as(v)
+
+        forward_batch = get_forward_context().forward_batch
+        seq_splits = None
+        uniform_seq_splits = False
+        sequence_shard_enabled = (
+            kv_cache is not None
+            and forward_batch is not None
+            and getattr(forward_batch, "enable_sequence_shard", False)
+            and get_ulysses_parallel_world_size() > 1
+        )
 
         strategy = lingbot_sp_strategy() if sequence_shard_enabled else "ulysses"
 
@@ -363,6 +389,7 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
                 )
             seq_splits = list(seq_splits)
             uniform_seq_splits = _sequence_splits_are_uniform(seq_splits)
+            _check_sequence_split_strategy(strategy, seq_splits)
 
         if sequence_shard_enabled and strategy == "ulysses":
             # Trade sequence for heads. Packed so this is one collective, not three.
@@ -441,63 +468,38 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
         return x
 
     def _ring_attend(self, q, k, v):
-        """P2P-rotate a token-sharded window, merging each hop's partial result.
+        scale = self.head_dim**-0.5
 
-        The transfer for the next hop is issued before this hop's attention so
-        the two overlap; unlike a blocking all-gather, no step waits on the
-        whole window before it can start computing.
-        """
-        sp_group = get_sp_group()
-        pg = sp_group.device_group
-        ws = get_sp_world_size()
-        rank = get_sp_parallel_rank()
-        nxt = torch.distributed.get_global_rank(pg, (rank + 1) % ws)
-        prv = torch.distributed.get_global_rank(pg, (rank - 1) % ws)
-
-        bufs = [torch.stack((k, v)), None]
-        bufs[1] = torch.empty_like(bufs[0])
-        cur = 0
-        out_acc = lse_acc = None
-        for step in range(ws):
-            nxt_buf = 1 - cur
-            pending = None
-            if step < ws - 1:
-                pending = torch.distributed.batch_isend_irecv(
-                    [
-                        torch.distributed.P2POp(
-                            torch.distributed.isend, bufs[cur], nxt, group=pg
-                        ),
-                        torch.distributed.P2POp(
-                            torch.distributed.irecv, bufs[nxt_buf], prv, group=pg
-                        ),
-                    ]
-                )
-            result = _lingbot_fa_varlen(
-                q=q,
-                k=bufs[cur][0],
-                v=bufs[cur][1],
+        def attend_chunk(query, key, value):
+            out, lse, *_ = _lingbot_fa_varlen(
+                q=query,
+                k=key,
+                v=value,
                 cu_seqlens_q=None,
                 cu_seqlens_k=None,
-                max_seqlen_q=q.shape[1],
-                max_seqlen_k=bufs[cur][0].shape[1],
-                softmax_scale=self.head_dim**-0.5,
+                max_seqlen_q=query.shape[1],
+                max_seqlen_k=key.shape[1],
+                softmax_scale=scale,
                 causal=False,
                 return_softmax_lse=True,
                 ver=3,
             )
-            out, lse = result[0], result[1]
-            if lse.shape[-1] == q.shape[1]:
+            # Normalize to [B, H, S] if an implementation returns [B, S, H].
+            if (
+                lse.shape[1] == query.shape[1]
+                and lse.shape[2] == query.shape[2]
+                and query.shape[1] != query.shape[2]
+            ):
                 lse = lse.transpose(1, 2)
-            out_acc, lse_acc = (
-                (out, lse)
-                if out_acc is None
-                else _lingbot_merge_lse(out_acc, lse_acc, out, lse)
-            )
-            if pending is not None:
-                for op in pending:
-                    op.wait()
-            cur = nxt_buf
-        return out_acc.to(q.dtype)
+            return out, lse
+
+        return _ring_p2p_attention(
+            q,
+            k,
+            v,
+            attend_chunk=attend_chunk,
+            group=get_sp_group().device_group,
+        )
 
 
 class LingBotWorldTransformerBlock(nn.Module):
@@ -512,8 +514,6 @@ class LingBotWorldTransformerBlock(nn.Module):
         added_kv_proj_dim: int | None = None,
         supported_attention_backends=None,
         prefix: str = "",
-        attention_type: str = "original",
-        sla_topk: float = 0.1,
         quant_config: QuantizationConfig | None = None,
     ):
         super().__init__()
@@ -566,6 +566,7 @@ class LingBotWorldTransformerBlock(nn.Module):
 
         self.attn1 = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=num_heads,
             head_size=self.dim_head,
             causal=False,
             supported_attention_backends=supported_attention_backends,
@@ -589,7 +590,12 @@ class LingBotWorldTransformerBlock(nn.Module):
             elementwise_affine=True,
             dtype=torch.float32,
         )
-
+        self.rotary_emb = RotaryEmbedding(
+            head_size=self.dim_head,
+            rotary_dim=self.dim_head,
+            use_precomputed_cache=False,
+            is_neox_style=False,
+        )
         cross_attn_backends = {
             b for b in supported_attention_backends if not b.is_sparse
         }
@@ -637,6 +643,7 @@ class LingBotWorldTransformerBlock(nn.Module):
         temb: torch.Tensor,
         freqs_cis: tuple[torch.Tensor, ...],
         c2ws_plucker_emb: torch.Tensor | None = None,
+        complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if hidden_states.dim() == 4:
             hidden_states = hidden_states.squeeze(1)
@@ -673,18 +680,7 @@ class LingBotWorldTransformerBlock(nn.Module):
         value = value.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head))
 
         cos, sin = freqs_cis
-        if _is_cuda and query.shape == key.shape:
-            cos_sin_cache = torch.cat(
-                [
-                    cos.to(dtype=torch.float32).contiguous(),
-                    sin.to(dtype=torch.float32).contiguous(),
-                ],
-                dim=-1,
-            )
-            query, key = apply_flashinfer_rope_qk_inplace(
-                query, key, cos_sin_cache, is_neox=False
-            )
-        elif USE_AITER:
+        if USE_AITER:
             query_shape = query.shape
             key_shape = key.shape
             num_tokens = query.shape[:-2].numel()
@@ -704,9 +700,13 @@ class LingBotWorldTransformerBlock(nn.Module):
             query = q_sbhd.view(query_shape)
             key = k_sbhd.view(key_shape)
         else:
-            query = _apply_rotary_emb(query, cos, sin, is_neox_style=False)
-            key = _apply_rotary_emb(key, cos, sin, is_neox_style=False)
-
+            query, key = self.rotary_emb(
+                query=query,
+                key=key,
+                cos=cos,
+                sin=sin,
+                complex_freqs=complex_freqs,
+            )
         attn_output = self.attn1(query, key, value)
         attn_output = attn_output.flatten(2)
         attn_output, _ = self.to_out(attn_output)
@@ -999,6 +999,8 @@ class LingBotWorldTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         else:
             if self.enable_teacache:
                 original_hidden_states = hidden_states.clone()
+            # Built once per forward, not per block; forward_cuda ignores it.
+            complex_freqs = torch.complex(freqs_cis[0], freqs_cis[1]).unsqueeze(-2)
             for block in self.blocks:
                 hidden_states = block(
                     hidden_states,
@@ -1006,6 +1008,7 @@ class LingBotWorldTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                     timestep_proj,
                     freqs_cis,
                     c2ws_plucker_emb,
+                    complex_freqs=complex_freqs,
                 )
             if self.enable_teacache:
                 self.maybe_cache_states(hidden_states, original_hidden_states)
@@ -1066,8 +1069,7 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
             head_start=head_start,
         )
         self.cam_conditioner = LingBotWorldCamConditioner(self.hidden_dim)
-        self._fused_qkv_weight = None
-        self._fused_qkv_bias = None
+        self._qkv_fused = False
         self._norm1_modulation_gate = BitExactFusionGate(
             "LingBot norm1 modulation", per_signature=True
         )
@@ -1229,7 +1231,7 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
         return reference()
 
     def _can_fuse_qkv_projection(self) -> bool:
-        if self._fused_qkv_weight is not None:
+        if self._qkv_fused:
             return True
 
         layers = (self.to_q, self.to_k, self.to_v)
@@ -1247,32 +1249,54 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
     def fuse_qkv_projection(self) -> bool:
         if not self._can_fuse_qkv_projection():
             return False
-        if self._fused_qkv_weight is not None:
+        if self._qkv_fused:
             return True
 
-        layers = (self.to_q, self.to_k, self.to_v)
-        with torch.no_grad():
-            self._fused_qkv_weight = nn.Parameter(
-                torch.cat([layer.weight.detach() for layer in layers], dim=0)
-                .contiguous()
-                .to(self.to_q.weight.device),
-                requires_grad=False,
-            )
-            if all(layer.bias is not None for layer in layers):
-                self._fused_qkv_bias = nn.Parameter(
-                    torch.cat([layer.bias.detach() for layer in layers], dim=0)
-                    .contiguous()
-                    .to(self.to_q.weight.device),
-                    requires_grad=False,
-                )
-
+        self.repack_qkv_projection()
         return True
+
+    def repack_qkv_projection(self) -> None:
+        # Share one packed buffer between to_q/to_k/to_v instead of keeping a
+        # second copy: each layer's weight/bias becomes a view into it, so
+        # in-place LoRA merges and weight copies still reach the fused GEMM.
+        # No reference to the packed tensor is kept; the layer views own its
+        # storage, so layerwise offload's release_layer() frees it.
+        layers = (self.to_q, self.to_k, self.to_v)
+        pack_rows_into_one_buffer([layer.weight for layer in layers])
+        if all(layer.bias is not None for layer in layers):
+            pack_rows_into_one_buffer([layer.bias for layer in layers])
+        self._qkv_fused = True
+
+    def _packed_qkv_params(self) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        # .to(dtype/device), loaders and offload prefetch give each layer a new
+        # tensor, which breaks the shared rows
+        layers = (self.to_q, self.to_k, self.to_v)
+        weight = rows_of_one_buffer([layer.weight.data for layer in layers])
+        if weight is None:
+            return None
+        if self.to_q.bias is None:
+            return weight, None
+        bias = rows_of_one_buffer([layer.bias.data for layer in layers])
+        return None if bias is None else (weight, bias)
 
     def _project_qkv(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self.fuse_qkv_projection():
-            qkv = F.linear(hidden_states, self._fused_qkv_weight, self._fused_qkv_bias)
+        layers = (self.to_q, self.to_k, self.to_v)
+        # A dynamically applied LoRA adds its delta inside each layer's forward,
+        # which the fused GEMM would skip.
+        lora_active = any(
+            isinstance(layer, BaseLayerWithLoRA) and layer.lora_active
+            for layer in layers
+        )
+        # one GEMM over the packed rows rounds apart from the three projections
+        # at some shapes (cuBLAS split-K at small token counts)
+        if not lora_active and request_allows_lossless() and self.fuse_qkv_projection():
+            packed = self._packed_qkv_params()
+            if packed is None:
+                self.repack_qkv_projection()
+                packed = self._packed_qkv_params()
+            qkv = F.linear(hidden_states, *packed)
             return qkv.chunk(3, dim=-1)
 
         query, _ = self.to_q(hidden_states)
@@ -1336,6 +1360,7 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
         c2ws_plucker_emb: torch.Tensor | None = None,
         cam_conditioner_scale_shift: tuple[torch.Tensor, torch.Tensor] | None = None,
         update_cache_only: bool = False,
+        complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if hidden_states.dim() == 4:
             hidden_states = hidden_states.squeeze(1)
@@ -1366,6 +1391,7 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
             current_start,
             cache_start,
             update_cache_only=update_cache_only,
+            complex_freqs=complex_freqs,
         )
         if update_cache_only:
             return hidden_states
@@ -1457,6 +1483,12 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
         super().post_load_weights()
         for block in self.blocks:
             block.fuse_qkv_projection()
+
+    def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
+        super().refresh_weight_derived_caches(weights_path=weights_path)
+        for block in self.blocks:
+            if block._qkv_fused:
+                block.repack_qkv_projection()
 
     @lru_cache(maxsize=8)
     def _compute_rope_for_sequence_shard_with_offset(
@@ -1757,14 +1789,7 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
             and self.sp_size > 1
         )
         if sequence_shard_enabled:
-            if get_ring_parallel_world_size() > 1:
-                raise NotImplementedError(
-                    "LingBot causal sequence sharding currently supports ulysses_degree > 1 with ring_degree = 1 only."
-                )
-            if get_ulysses_parallel_world_size() <= 1:
-                raise NotImplementedError(
-                    "LingBot causal sequence sharding currently requires ulysses_degree > 1."
-                )
+            _validate_lingbot_causal_sp(lingbot_sp_strategy(), self.sp_size)
         orig_dtype = hidden_states.dtype
         if not isinstance(encoder_hidden_states, torch.Tensor):
             encoder_hidden_states = encoder_hidden_states[0]
@@ -1849,6 +1874,8 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
         cam_conditioner_scale_shifts = self._prepare_cam_conditioner_scale_shifts(
             c2ws_plucker_emb, forward_batch
         )
+        # Built once per forward, not per block; forward_cuda ignores it.
+        complex_freqs = torch.complex(freqs_cis[0], freqs_cis[1]).unsqueeze(-2)
 
         for block_index, block in enumerate(self.blocks):
             hidden_states = block(
@@ -1869,6 +1896,7 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
                 ),
                 update_cache_only=skip_final_projection
                 and block_index == len(self.blocks) - 1,
+                complex_freqs=complex_freqs,
             )
 
         if skip_final_projection:

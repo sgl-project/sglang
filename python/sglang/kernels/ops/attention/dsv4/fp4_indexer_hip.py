@@ -12,17 +12,18 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
-    FP4_AMAX_FLOOR,
     rope_tail_fake_quant_fp4_row,
 )
 from sglang.kernels.ops.gemm.dsv4_indexer_head_weights_hip import (
     _reduce_scale_bf16_block,
 )
+from sglang.kernels.ops.quantization.fp4_fake_quant import FP4_AMAX_FLOOR
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     _ceil_ue8m0_exp,
     quantize_fp4_indexer_row,
 )
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx942_supported, is_gfx1250_supported
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.attention.dsv4.compress import (
@@ -187,13 +188,13 @@ def _guarded_pages(logical_width: int, page_table_bucket: int = 4) -> int:
 
 
 def rowgroup_table_columns(
-    max_context_len: int, ratio: int, page_table_bucket: int = 4
+    max_kv_len: int, ratio: int, page_table_bucket: int = 4
 ) -> int:
     """Block-table columns of every row-group launch at ``ratio``: one width for the
     server's life. AITER compiles the row-group kernel per block-table width and stride,
     and its bounded compile cache unloads an evicted variant that a captured CUDA graph
     still launches; widths that track the context would also compile on the request path."""
-    compressed_len = -(-max_context_len // ratio)
+    compressed_len = -(-max_kv_len // ratio)
     pages = -(-compressed_len // _KV_BLOCK_SIZE)
     return _guarded_pages(pages, page_table_bucket) + 4
 
@@ -362,7 +363,7 @@ def rowgroup_prefill_query_start_loc(
     workspace: FP4RowgroupPrefillWorkspace, rows: slice, rows_per_request: List[int]
 ) -> torch.Tensor:
     """query_start_loc of the consecutive requests rows_per_request scored as rows."""
-    key = (rows.start, rows.stop)
+    key = (rows.start, rows.stop, tuple(rows_per_request))
     query_start_loc = workspace.query_start_locs.get(key)
     if query_start_loc is None:
         query_start_loc = _pinned_int32(
@@ -535,6 +536,201 @@ def rowgroup_paged_mqa_logits(
     return logits
 
 
+@functools.lru_cache(maxsize=1)
+def aiter_has_opus_mqa_logits() -> bool:
+    """Whether the installed AITER ships the OPUS MXFP4 MQA logits kernels."""
+    try:
+        from aiter.ops.opus.pa_mqa_logits_mxfp4 import (  # noqa: F401
+            mqa_logits_mxfp4,
+            mqa_logits_mxfp4_config,
+        )
+    except Exception:
+        return False
+    return True
+
+
+@functools.lru_cache(maxsize=None)
+def _opus_scale_index(rows_per_group: int, device: torch.device) -> torch.Tensor:
+    """Byte gather from a 256-byte group of our scale layout to OPUS's gfx950 one,
+    [2 (g), 32 (m), 2 * tiles (kt, tile)] with tiles = rows_per_group / 32: row tile * 32 + m,
+    block kt * 2 + g. Ours: q_scale [1, 4 (block), 16, 4 (row / 16)] (row = head) or
+    k_scale [1, 4 (block), 64 ((row % 16) * 4 + row / 16)] (row = key of the 64-row page)."""
+    tiles = rows_per_group // 32
+    g, m, kt, tile = torch.meshgrid(
+        torch.arange(2),
+        torch.arange(32),
+        torch.arange(2),
+        torch.arange(tiles),
+        indexing="ij",
+    )
+    row = tile * 32 + m
+    idx = (kt * 2 + g) * 64 + (row % 16) * 4 + row // 16
+    return idx.flatten().to(device=device, dtype=torch.int64)
+
+
+def _natural_q_scale(q_scale: torch.Tensor, heads: int) -> torch.Tensor:
+    """Our [T, 1, 4, 16, 4] index-Q scales as OPUS's gfx1250 [T, heads, 4]: byte (h, c) is
+    ours at [t, 0, c, h % 16, h // 16]."""
+    T = q_scale.shape[0]
+    q_scale = q_scale.view(T, 4, 16, 4).permute(0, 3, 2, 1).reshape(T, 64, 4)
+    return q_scale[:, :heads].contiguous()
+
+
+def opus_q_scale(q_scale: torch.Tensor, heads: int) -> torch.Tensor:
+    """Our [T, 1, 4, 16, 4] index-Q scales as OPUS's gfx950 [T, 2, 32, heads / 16], or its
+    gfx1250 [T, heads, 4]."""
+    if is_gfx1250_supported():
+        return _natural_q_scale(q_scale, heads)
+    T = q_scale.shape[0]
+    idx = _opus_scale_index(heads, q_scale.device)
+    return q_scale.reshape(T, 256).index_select(1, idx).view(T, 2, 32, heads // 16)
+
+
+_OPUS_K_SCALE_POOL: Dict[Tuple[torch.device, int], torch.Tensor] = {}
+
+
+def opus_k_scale(
+    k_scale: torch.Tensor, block_tables: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """A layer's [pages, 1, 4, 64] index-K scale pool as OPUS's gfx950 [pages, 2, 32, 4], in a
+    per-device scratch shared by every layer (stream-ordered: valid until the next call). With
+    block_tables only the pages they name are converted (the rest of the scratch is stale, so
+    the result serves those tables alone): the pool spans every cached token, a step's tables a
+    small part of it. On gfx1250 the pool already holds the natural [pages, 64, 4] layout."""
+    pages = k_scale.shape[0]
+    if is_gfx1250_supported():
+        return k_scale.view(pages, _KV_BLOCK_SIZE, _HEAD_DIM // 32)
+    key = (k_scale.device, pages)
+    out = _OPUS_K_SCALE_POOL.get(key)
+    if out is None:
+        out = torch.empty((pages, 256), dtype=torch.uint8, device=k_scale.device)
+        _OPUS_K_SCALE_POOL[key] = out
+    idx = _opus_scale_index(_KV_BLOCK_SIZE, k_scale.device)
+    src = k_scale.view(pages, 256)
+    if block_tables is None:
+        torch.index_select(src, 1, idx, out=out)
+    else:
+        named = block_tables.reshape(-1).to(torch.int64).clamp(0, pages - 1)
+        out.index_copy_(0, named, src.index_select(0, named).index_select(1, idx))
+    return out.view(pages, 2, 32, 4)
+
+
+def opus_prefill_mqa_logits(
+    *,
+    q_fp4: torch.Tensor,
+    q_scale_opus: torch.Tensor,
+    k_payload: torch.Tensor,
+    k_scale_opus: torch.Tensor,
+    weights: torch.Tensor,
+    weight_scale: float,
+    block_tables: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    row_ends: torch.Tensor,
+    max_query_len: int,
+    max_seq_len: int,
+) -> torch.Tensor:
+    """[rows, max_seq_len] fp32 prefill logits from AITER's OPUS MXFP4 kernel: sequence b's
+    rows query_start_loc[b] .. [b + 1] - 1 score the keys of block_tables[b] (64-slot pages)
+    up to their own row_ends; scales in the OPUS layout (opus_q_scale / opus_k_scale). Past a
+    row's bound the logits are left unwritten; the length-aware top-k never reads them."""
+    from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
+        mqa_logits_mxfp4,
+        mqa_logits_mxfp4_config,
+    )
+
+    num_rows, heads = q_fp4.shape[0], q_fp4.shape[-2]
+    cfg = mqa_logits_mxfp4_config(
+        q_fp4.device,
+        heads=heads,
+        page_size=_KV_BLOCK_SIZE,
+        pages_per_block=1,
+        max_rows=num_rows,
+        max_seqs=query_start_loc.shape[0] - 1,
+        max_qlen=max_query_len,
+        max_seq_len=max_seq_len,
+    )
+    logits = _alloc_logits(num_rows, max_seq_len, q_fp4.device, False)
+    pages = k_payload.shape[0]
+    if is_gfx1250_supported():
+        # gfx1250's pool holds the natural layout, [pages, 64 keys, 64 bytes]
+        kv_cache = k_payload.view(torch.uint8).view(
+            pages, _KV_BLOCK_SIZE, _HEAD_DIM // 2
+        )
+    else:
+        kv_cache = k_payload.view(torch.uint8).view(pages, 4, _KV_BLOCK_SIZE, 16)
+    mqa_logits_mxfp4(
+        q_fp4.view(torch.uint8).reshape(num_rows, heads, _HEAD_DIM // 2),
+        q_scale_opus,
+        kv_cache,
+        k_scale_opus,
+        weights,
+        block_tables,
+        query_start_loc,
+        _as_int32_1d(row_ends),
+        cfg=cfg,
+        weight_scale=weight_scale,
+        out=logits,
+    )
+    return logits
+
+
+def _opus_gfx1250_paged_mqa_logits(
+    *,
+    q_fp4: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_payload: torch.Tensor,
+    k_scale: torch.Tensor,
+    weights: torch.Tensor,
+    page_table: torch.Tensor,
+    row_ends: torch.Tensor,
+    weight_scale: float,
+    is_decode: bool,
+) -> torch.Tensor:
+    """aiter_fp4_paged_mqa_logits on gfx1250: OPUS MXFP4 MQA logits over the natural-layout
+    pool, each row its own sequence on its own page-table row (64-slot pages). Only
+    ``[0, row_ends[r])`` of row r is written; the length-aware top-k reads nothing past it."""
+    from aiter.ops.opus.pa_mqa_logits_mxfp4 import (
+        mqa_logits_mxfp4,
+        mqa_logits_mxfp4_config,
+    )
+
+    num_rows, heads = q_fp4.shape[0], q_fp4.shape[-2]
+    max_seq_len = page_table.shape[1] * _KV_BLOCK_SIZE
+    logits = _alloc_logits(num_rows, max_seq_len, q_fp4.device, is_decode)
+    if num_rows == 0:
+        return logits
+    cfg = mqa_logits_mxfp4_config(
+        q_fp4.device,
+        heads=heads,
+        page_size=_KV_BLOCK_SIZE,
+        pages_per_block=1,
+        max_rows=num_rows,
+        max_seqs=num_rows,
+        max_qlen=1,
+        max_seq_len=max_seq_len,
+    )
+    block_tables = page_table.to(torch.int32)
+    if block_tables.shape[1] < cfg.block_table_width:
+        block_tables = torch.nn.functional.pad(
+            block_tables, (0, cfg.block_table_width - block_tables.shape[1])
+        )
+    pages = k_payload.shape[0]
+    mqa_logits_mxfp4(
+        q_fp4.view(torch.uint8).reshape(num_rows, heads, _HEAD_DIM // 2),
+        _natural_q_scale(q_scale, heads),
+        k_payload.view(torch.uint8).view(pages, _KV_BLOCK_SIZE, _HEAD_DIM // 2),
+        k_scale.view(pages, _KV_BLOCK_SIZE, _HEAD_DIM // 32),
+        weights.contiguous(),
+        block_tables.contiguous(),
+        torch.arange(num_rows + 1, dtype=torch.int32, device=q_fp4.device),
+        _as_int32_1d(row_ends),
+        cfg=cfg,
+        weight_scale=weight_scale,
+        out=logits,
+    )
+    return logits
+
+
 def aiter_fp4_paged_mqa_logits(
     *,
     q_fp4: torch.Tensor,
@@ -557,10 +753,33 @@ def aiter_fp4_paged_mqa_logits(
     """Compute FP4 Q/K indexer logits with the decode or prefill FlyDSL kernel. A page8 pool
     is read by the row-group kernel only: without a row-group decode workspace every row
     scores as its own sequence, on a table of ``rowgroup_table_columns`` columns."""
-    from aiter.ops.flydsl import (
-        flydsl_pa_mqa_logits_fp4,
-        flydsl_pa_mqa_logits_fp4_prefill,
-    )
+    if is_gfx1250_supported():
+        # The FlyDSL kernels are gfx950 / gfx942 MFMA code; gfx1250 scores on OPUS.
+        assert not page8, "the page8 index-K pool has no gfx1250 kernel"
+        return _opus_gfx1250_paged_mqa_logits(
+            q_fp4=q_fp4,
+            q_scale=q_scale,
+            k_payload=k_payload,
+            k_scale=k_scale,
+            weights=weights,
+            page_table=page_table,
+            row_ends=c4_seq_lens,
+            weight_scale=weight_scale,
+            is_decode=is_decode,
+        )
+    if is_gfx942_supported():
+        # The gfx950 kernels use the scaled FP4 MFMA, which gfx942 lacks.
+        from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_gfx942 import (
+            flydsl_pa_mqa_logits_fp4_gfx942 as flydsl_pa_mqa_logits_fp4,
+        )
+        from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_prefill_gfx942 import (
+            flydsl_pa_mqa_logits_fp4_prefill_gfx942 as flydsl_pa_mqa_logits_fp4_prefill,
+        )
+    else:
+        from aiter.ops.flydsl import (
+            flydsl_pa_mqa_logits_fp4,
+            flydsl_pa_mqa_logits_fp4_prefill,
+        )
 
     num_tokens = q_fp4.shape[0]
     c4_seq_lens = _as_int32_1d(c4_seq_lens)
@@ -592,6 +811,10 @@ def aiter_fp4_paged_mqa_logits(
             table_columns=rowgroup_table_columns,
         )
     if rowgroup_ws is not None:
+        assert not is_gfx942_supported(), (
+            "the row-group FP4 indexer has no gfx942 kernel; set "
+            "SGLANG_HIP_DSV41_INDEX_K_PAGE8=0"
+        )
         return _rowgroup_decode_logits(
             q_fp4=q_fp4,
             q_scale=q_scale,
@@ -807,7 +1030,8 @@ def aiter_k_indexer_fp4_cache_write(
         rope_dim=_ROPE_DIM,
         kv_block_size=_KV_BLOCK_SIZE,
         group_size=_GROUP_SIZE,
-        shuffle_scale=True,
+        # gfx1250 keeps the natural layout its OPUS MQA-logits kernels read
+        shuffle_scale=not is_gfx1250_supported(),
         do_rotate_act=True,
     )
 
