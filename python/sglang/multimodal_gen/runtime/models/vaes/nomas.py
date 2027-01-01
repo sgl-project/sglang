@@ -259,8 +259,7 @@ def _flex_attention(
     )
 
 
-@dataclass(frozen=True)
-class _HopperPagedFA3Plan:
+class _HopperPagedFA3Plan(Struct, frozen=True):
     """Zero-copy paged FA3 schedule for PixelUMM sliding-tile local attention."""
 
     perm: torch.Tensor
