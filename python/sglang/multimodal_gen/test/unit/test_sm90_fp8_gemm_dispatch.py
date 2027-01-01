@@ -35,21 +35,13 @@ def _inputs(m, k, n, *, scale=0.037, lo=0.013, hi=0.271):
 
 def _dispatch(q, w, xs, ws, *, bias=None):
     return mod.maybe_apply_sm90_fp8_linear(
-        qinput=q,
+        qinput=q.unsqueeze(0),
         weight=w,
         x_scale=xs,
         weight_scale=ws,
         output_dtype=torch.bfloat16,
         bias=bias,
-        output_shape=[1, q.shape[0], w.shape[1]],
     )
-
-
-def test_heuristic_fallback_thresholds():
-    assert mod._heuristic_fallback(16896, 6144, 55296) == "torch_rc"
-    assert mod._heuristic_fallback(4608, 6144, 55296) == "torch_rc"
-    assert mod._heuristic_fallback(4608, 24576, 6144) == "torch_rc"
-    assert mod._heuristic_fallback(2048, 3072, 9216) == "cutlass"
 
 
 @requires_sm90
@@ -64,7 +56,7 @@ def test_sm90_torch_rc_no_bias_bit_exact_with_cutlass(shape):
 
 @requires_sm90
 def test_sm90_biased_linear_returns_none_without_caching():
-    mod.clear_sm90_fp8_dispatch_cache()
+    mod._BACKEND_CACHE.clear()
     m, k, n = 4096, 3072, 3072
     torch.manual_seed(17)
     inputs = _inputs(m, k, n)
@@ -76,7 +68,7 @@ def test_sm90_biased_linear_returns_none_without_caching():
 
 @requires_sm90
 def test_sm90_non_bit_exact_candidate_stays_on_cutlass(monkeypatch):
-    mod.clear_sm90_fp8_dispatch_cache()
+    mod._BACKEND_CACHE.clear()
     m, k, n = 4096, 2048, 2048
     torch.manual_seed(23)
     inputs = _inputs(m, k, n, scale=0.05, lo=0.02, hi=0.2)
@@ -89,13 +81,13 @@ def test_sm90_non_bit_exact_candidate_stays_on_cutlass(monkeypatch):
     out = _dispatch(*inputs)
     assert timings.call_count == 2
     assert torch.equal(out, ref.view(1, m, n))
-    key = (inputs[0].device.index, m, k, n, False, torch.bfloat16)
+    key = (inputs[0].device.index, m, k, n, 1, torch.bfloat16)
     assert mod._BACKEND_CACHE[key] == "cutlass"
 
 
 @requires_sm90
 def test_sm90_dispatch_cache_small_m_guard_and_capture():
-    mod.clear_sm90_fp8_dispatch_cache()
+    mod._BACKEND_CACHE.clear()
     torch.manual_seed(7)
 
     small = _inputs(512, 1024, 1024, scale=0.25, lo=0.2, hi=0.2)
@@ -105,14 +97,14 @@ def test_sm90_dispatch_cache_small_m_guard_and_capture():
     m, k, n = 4096, 2048, 4096
     inputs = _inputs(m, k, n, scale=0.25, lo=0.05, hi=0.2)
     out = _dispatch(*inputs)
-    key = (inputs[0].device.index, m, k, n, False, torch.bfloat16)
+    key = (inputs[0].device.index, m, k, n, 1, torch.bfloat16)
     assert key in mod._BACKEND_CACHE
     ref = mod._run_backend("cutlass", *inputs, torch.bfloat16, None).view(1, m, n)
     assert torch.equal(out, ref)
 
     for cached in (True, False):
         if not cached:
-            mod.clear_sm90_fp8_dispatch_cache()
+            mod._BACKEND_CACHE.clear()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             replay = _dispatch(*inputs)

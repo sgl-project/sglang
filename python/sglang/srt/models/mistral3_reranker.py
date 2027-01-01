@@ -81,7 +81,7 @@ class Ministral3ForSequenceClassification(nn.Module):
         return self.model.embed_tokens
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        return LlamaForCausalLM._legacy_load_weights(self, weights)
+        return LlamaForCausalLM.load_weights(self, weights)
 
 
 class Mistral3ForSequenceClassification(Mistral3ForConditionalGeneration):

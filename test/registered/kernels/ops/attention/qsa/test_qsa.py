@@ -1732,7 +1732,7 @@ def test_qsa_decode_mqa_reads_paged_cache():
 
 
 def test_qsa_mtp_step_out_cache_loc_matches_draft_forward_layout():
-    """EagleDraftWorker.draft_forward gives each MTP draft step an out_cache_loc slice;
+    """EAGLEWorkerV2.draft_forward gives each MTP draft step an out_cache_loc slice;
     the step's metadata must reference that slice, not the first batch_size slots.
     """
     from sglang.srt.layers.attention.qwen_sparse_attn_backend import (

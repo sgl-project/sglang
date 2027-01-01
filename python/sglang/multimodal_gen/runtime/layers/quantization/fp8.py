@@ -15,7 +15,6 @@ from sglang.kernels.ops.gemm.fp8_gfx1250 import (
 from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
     per_token_group_quant_fp8,
-    static_quant_fp8,
 )
 from sglang.kernels.ops.quantization.per_token_quant_fp8_gfx1250 import (
     per_token_quant_fp8_gfx1250,
@@ -33,7 +32,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizeMethodBase,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8_sm90_dispatch import (
-    is_hopper_sm90,
     maybe_apply_sm90_fp8_linear,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
@@ -164,7 +162,7 @@ def _quantize_block_fp8_activation(x, block_size=(128, 128), scale_min=1e-4):
         and x.dtype == torch.bfloat16
         and (block_m, block_k) == (128, 128)
         and x.numel() > 0
-        and torch.cuda.get_device_capability(x.device) == (10, 3)
+        and torch.cuda.get_device_capability(x.device) >= (9, 0)
     ):
         from sglang.kernels.ops.diffusion import quantize_block_fp8_activation
 
@@ -190,6 +188,10 @@ class Fp8Config(SRTFp8Config, QuantizationConfig):
     ``activation_block_size`` opts serialized block weights into shared scales
     over multiple tokens/channels, using the Triton block GEMM without repacking.
     """
+
+    @property
+    def quantize_weights_on_load(self) -> bool:
+        return not self.is_checkpoint_fp8_serialized
 
     def __init__(
         self,
@@ -594,27 +596,17 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
             if not qinput.is_contiguous():
                 qinput = qinput.contiguous()
-            if (
-                bias is None
-                and self.cutlass_fp8_supported
-                and not self.block_quant
-                and qinput.is_cuda
-                and is_hopper_sm90(qinput.device.index)
-                and qinput.numel() // qinput.shape[-1] >= 2048
-            ):
-                q_2d = qinput.reshape(-1, qinput.shape[-1])
-                output_shape = [*qinput.shape[:-1], layer.weight.shape[1]]
-                sm90_out = maybe_apply_sm90_fp8_linear(
-                    qinput=q_2d,
+            if self.cutlass_fp8_supported:
+                out = maybe_apply_sm90_fp8_linear(
+                    qinput=qinput,
                     weight=layer.weight,
                     x_scale=x_scale,
                     weight_scale=layer.weight_scale,
                     output_dtype=pre_quant_output_dtype,
-                    bias=None,
-                    output_shape=output_shape,
+                    bias=bias,
                 )
-                if sm90_out is not None:
-                    return sm90_out
+                if out is not None:
+                    return out
             return apply_fp8_linear(
                 input=qinput,
                 weight=layer.weight,
@@ -699,39 +691,19 @@ class Fp8LinearMethod(LinearMethodBase):
         if layer.use_flashinfer_bmm and request_allows_lossless():
             return _apply_pertensor_fp8_bmm(layer, x, bias)
 
-        if (
-            bias is None
-            and self.cutlass_fp8_supported
-            and x.is_cuda
-            and is_hopper_sm90(x.device.index)
-            and layer.input_scale is not None
-            and layer.input_scale.numel() == 1
-            and layer.weight_scale.numel() == layer.weight.shape[1]
-            and x.numel() // x.shape[-1] >= 2048
-        ):
-            input_2d = x.reshape(-1, x.shape[-1])
-            output_shape = [*x.shape[:-1], layer.weight.shape[1]]
-            if input_2d.dtype is torch.float8_e4m3fn:
-                qinput = input_2d
-                x_scale = layer.input_scale
-                out_dtype = torch.bfloat16
-            else:
-                qinput, x_scale = static_quant_fp8(
-                    input_2d, layer.input_scale, repeat_scale=False
-                )
-                out_dtype = x.dtype
-            sm90_out = maybe_apply_sm90_fp8_linear(
-                qinput=qinput,
+        if self.cutlass_fp8_supported and layer.input_scale is not None:
+            out = maybe_apply_sm90_fp8_linear(
+                qinput=x,
                 weight=layer.weight,
-                x_scale=x_scale,
+                x_scale=layer.input_scale,
                 weight_scale=layer.weight_scale,
-                output_dtype=out_dtype,
-                bias=None,
-                output_shape=output_shape,
+                output_dtype=torch.bfloat16
+                if x.dtype is torch.float8_e4m3fn
+                else x.dtype,
+                bias=bias,
             )
-            if sm90_out is not None:
-                return sm90_out
-
+            if out is not None:
+                return out
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
