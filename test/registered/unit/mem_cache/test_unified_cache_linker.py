@@ -376,6 +376,41 @@ class TestMooncakePrefetch(CustomTestCase):
             assert buffer[4:].tolist() == [[layer + 1] * 2] * 4
             assert not torch.any(buffer[:4])
 
+    def test_queued_prefetch_short_read_is_local_to_its_destination(self):
+        """A short object cannot invalidate a sibling with the same storage key."""
+        entered, release = threading.Event(), threading.Event()
+        batches = []
+
+        def gate():
+            entered.set()
+            assert release.wait(5)
+
+        def read(keys, ptrs, sizes):
+            batches.append(len(keys))
+            result = []
+            for dst, size in zip(ptrs, sizes, strict=True):
+                if dst[0] == buffers[0][2].data_ptr():
+                    result.append(0)
+                    continue
+                for pointer, count in zip(dst, size, strict=True):
+                    ctypes.memset(pointer, 7, count)
+                result.append(sum(size))
+            return result
+
+        linker, buffers = self._linker(read)
+        self.addCleanup(release.set)
+        first = self._prefetch(linker, gate)
+        assert entered.wait(5)
+        short = self._prefetch(linker, indices=(2, 3))
+        sibling = self._prefetch(linker, indices=(6, 7))
+        release.set()
+        assert first.result(timeout=5) and sibling.result(timeout=5)
+        assert not short.result(timeout=5)
+        assert batches == [1, 2]
+        for buffer in buffers:
+            assert torch.all(buffer[2:4] == 0)
+            assert torch.all(buffer[4:8] == 7)
+
     def test_short_read_or_exception_returns_failure(self):
         for failure in ("short", "exception"):
             with self.subTest(failure=failure):
@@ -521,6 +556,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         metrics=None,
         load_mode="prefetch",
         async_lookup=True,
+        batch_prefetch=False,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -542,6 +578,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = load_mode
         backend.prefetch_policy = policy
+        backend.supports_batched_prefetch = batch_prefetch
         if async_lookup:
             backend.prefetch_async_lookup = True
         backend.lookup_futures = []
@@ -1189,6 +1226,33 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert full.session_ref(cache.tree_core.node_by_id(published)) == 0
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
+
+    def test_deferred_hit_waits_for_the_cancelled_writer_to_retire(self):
+        """A cancelled writer keeps its slots until completion, then unblocks the next hit."""
+        cache, backend, first, allocator = self._fixture(batch_prefetch=True)
+        held = allocator.alloc(24)
+        second = self._request("second", start=11)
+        for req in (first, second):
+            self._enqueue(cache, req, complete_lookup=False)
+            backend.lookup_futures[-1].set_result([1, 2, 3])
+        cache.linker.check_prefetch_events()
+        (writer,) = backend.prefetch_futures
+        assert writer.set_running_or_notify_cancel()
+        cache.linker.release_request(first.cache_request_handle)
+        cache.linker.check_prefetch_events()
+        handle = second.cache_request_handle
+        assert allocator.available_size() == 2
+        assert not cache.check_prefetch_progress(handle)
+        assert cache.pop_prefetch_rejected_tokens(handle) == 0
+
+        writer.set_result(True)
+        cache.linker.check_prefetch_events()
+        backend.prefetch_futures[1].set_result(True)
+        cache.linker.check_prefetch_events()
+        assert self._match(cache, first).device_prefix_len == 0
+        assert self._match(cache, second).device_prefix_len == 6
+        allocator.free(held)
+        self._assert_balanced(cache, allocator)
 
     def test_impossible_load_preserves_resident_kv(self):
         cache, backend, req, allocator = self._fixture()
