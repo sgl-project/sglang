@@ -1,14 +1,10 @@
 import os
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
-    _cudnn_fp4_available_on_sm100,
-    _select_sm100_fp4_gemm_backend,
-)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt import config
 from sglang.multimodal_gen.runtime.platforms.cuda import CudaPlatform
 
 ENV_VAR = "SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND"
@@ -52,17 +48,18 @@ class TestModeloptFp4BackendDefault(unittest.TestCase):
                 self.assertEqual(_backend(env_value, sm120=True), expected)
                 self.assertEqual(_backend(env_value, sm120=False, sm100=True), expected)
 
-    def test_cudnn_fp4_runtime_version(self):
-        with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
-            for version, supported in ((91001, False), (91002, True)):
-                cudnn = SimpleNamespace(backend_version=lambda: version)
-                with (
-                    self.subTest(version=version),
-                    patch.dict("sys.modules", cudnn=cudnn),
-                ):
-                    self.assertEqual(
-                        _cudnn_fp4_available_on_sm100.__wrapped__(0), supported
-                    )
+    def test_sm100_cudnn_version_and_shape_thresholds(self):
+        x = torch.empty((16384, 2560), dtype=torch.uint8, device="meta")
+        w = torch.empty((5120, 2560), dtype=torch.uint8, device="meta")
+        select = config._select_sm100_fp4_gemm_backend
+        with patch.dict(os.environ):
+            os.environ.pop(ENV_VAR, None)
+            with patch.object(config, "_sm100_cudnn_version", return_value=91001):
+                self.assertEqual(select("cutlass", x, w), "cutlass")
+            with patch.object(config, "_sm100_cudnn_version", return_value=91002):
+                self.assertEqual(select("cutlass", x, w), "cudnn")
+                self.assertEqual(select("cutlass", x[:-1], w), "cutlass")
+                self.assertEqual(select("cutlass", x, w[:2048]), "cutlass")
 
     def test_sm100_large_m_selects_cudnn_when_available(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (
@@ -70,24 +67,22 @@ class TestModeloptFp4BackendDefault(unittest.TestCase):
             0,
         ):
             self.skipTest("Requires SM100 (B200) GPU")
-        # Keep N and K fixed so only M crosses the cuDNN threshold.
         x = torch.empty((16384, 2560), dtype=torch.uint8, device="cuda")
         weight = torch.empty((5120, 2560), dtype=torch.uint8, device="cuda")
         env = {k: v for k, v in os.environ.items() if k != ENV_VAR}
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(
-                _select_sm100_fp4_gemm_backend("cutlass", x[:-1], weight), "cutlass"
+                config._select_sm100_fp4_gemm_backend("cutlass", x, weight),
+                "cudnn"
+                if config._sm100_cudnn_version(x.device) >= 91002
+                else "cutlass",
             )
             self.assertEqual(
-                _select_sm100_fp4_gemm_backend("cutlass", x, weight),
-                "cudnn" if _cudnn_fp4_available_on_sm100(x.device.index) else "cutlass",
-            )
-            self.assertEqual(
-                _select_sm100_fp4_gemm_backend("trtllm", x, weight), "trtllm"
+                config._select_sm100_fp4_gemm_backend("trtllm", x, weight), "trtllm"
             )
         with patch.dict(os.environ, {ENV_VAR: "cutlass"}):
             self.assertEqual(
-                _select_sm100_fp4_gemm_backend("cutlass", x, weight), "cutlass"
+                config._select_sm100_fp4_gemm_backend("cutlass", x, weight), "cutlass"
             )
 
 

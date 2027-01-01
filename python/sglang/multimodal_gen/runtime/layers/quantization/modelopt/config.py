@@ -69,16 +69,15 @@ def _get_fp4_gemm_op():
 
 
 @lru_cache(maxsize=8)
-def _cudnn_fp4_available_on_sm100(device_index: int) -> bool:
-    if torch.cuda.get_device_capability(device_index) != (10, 0):
-        return False
+def _sm100_cudnn_version(device: torch.device) -> int:
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (10, 0):
+        return 0
     try:
         from cudnn import backend_version
 
-        # FlashInfer mm_fp4 requires cuDNN 9.10.2 or newer.
-        return backend_version() >= 91002
+        return backend_version()
     except (ImportError, OSError, RuntimeError):
-        return False
+        return 0
 
 
 def _select_sm100_fp4_gemm_backend(
@@ -87,7 +86,7 @@ def _select_sm100_fp4_gemm_backend(
     w: torch.Tensor,
 ) -> str | None:
     """Use cuDNN for very large SM100 GEMMs sharing the 128x4 TMA weight layout."""
-    if flashinfer_backend != "cutlass" or not x_fp4.is_cuda:
+    if flashinfer_backend != "cutlass":
         return flashinfer_backend
     m = x_fp4.shape[0]
     if m < 16384:
@@ -100,7 +99,8 @@ def _select_sm100_fp4_gemm_backend(
 
     if envs.SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND is not None:
         return flashinfer_backend
-    if _cudnn_fp4_available_on_sm100(x_fp4.device.index):
+    # FlashInfer mm_fp4 requires cuDNN 9.10.2 or newer.
+    if _sm100_cudnn_version(x_fp4.device) >= 91002:
         return "cudnn"
     return flashinfer_backend
 
