@@ -1113,6 +1113,41 @@ class TransformersBase(nn.Module):
         return loader.load_weights(weights, mapper=self.weight_mapper)
 
 
+def _resolve_causal_logit_scale(text_config, config=None) -> float:
+    logit_scale = getattr(text_config, "logit_scale", None)
+    if logit_scale is None and config is not None:
+        logit_scale = getattr(config, "logit_scale", None)
+    if logit_scale is not None:
+        return float(logit_scale)
+    # Architectures such as Granite specify ``logits_scaling`` as a divisor
+    # (``logits = logits / config.logits_scaling``), whereas LogitsProcessor
+    # applies ``logit_scale`` multiplicatively.
+    logits_scaling = getattr(text_config, "logits_scaling", None)
+    if logits_scaling is None and config is not None:
+        logits_scaling = getattr(config, "logits_scaling", None)
+    if logits_scaling not in (None, 0):
+        return 1.0 / float(logits_scaling)
+    return 1.0
+
+
+def _resolve_embedding_pooling_type(config, text_config=None) -> PoolingType:
+    raw_pooling = getattr(config, "pooling_type", None)
+    if raw_pooling is None and text_config is not None:
+        raw_pooling = getattr(text_config, "pooling_type", None)
+    if raw_pooling is None:
+        return PoolingType.LAST
+    if isinstance(raw_pooling, PoolingType):
+        return raw_pooling
+    pooling_name = str(raw_pooling).upper()
+    if pooling_name in PoolingType.__members__:
+        return PoolingType[pooling_name]
+    logger.warning(
+        "Unknown pooling_type %r in Transformers EmbeddingMixin; falling back to LAST.",
+        raw_pooling,
+    )
+    return PoolingType.LAST
+
+
 class CausalMixin:
     def __init__(self, *args, prefix: str = "", **kwargs):
         super().__init__(*args, prefix=prefix, **kwargs)
@@ -1134,7 +1169,9 @@ class CausalMixin:
         if tie_word_embeddings:
             self.lm_head.weight = self.model.get_input_embeddings().weight
 
-        logit_scale = getattr(self.text_config, "logit_scale", 1.0)
+        logit_scale = _resolve_causal_logit_scale(
+            self.text_config, getattr(self, "config", None)
+        )
         self.logits_processor = LogitsProcessor(
             self.text_config, logit_scale=logit_scale
         )
@@ -1146,8 +1183,9 @@ class EmbeddingMixin:
         self.ignore_unexpected_prefixes.append("lm_head.")
         if not self.pp_group.is_last_rank:
             return
-        pooling_name = str(getattr(self.config, "pooling_type", "LAST")).upper()
-        pooling_type = PoolingType.CLS if pooling_name == "CLS" else PoolingType.LAST
+        pooling_type = _resolve_embedding_pooling_type(
+            self.config, getattr(self, "text_config", None)
+        )
         normalize = bool(getattr(self.config, "normalize", True))
         self.pooler = Pooler(pooling_type=pooling_type, normalize=normalize)
 
