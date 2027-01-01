@@ -65,6 +65,7 @@
       this.queue = [];
       this.lastDrawAt = 0;
       this.lastRateUpdateAt = 0;
+      this.lastBoostDecayAt = null;
       this.renderedFrames = 0;
       this.droppedFrames = 0;
       this.buffering = true;
@@ -297,6 +298,7 @@
       if (isDelivery) {
         this.deliveryFps = nextFps;
         this.hasDeliverySample = true;
+        this.#decayRebufferBoost(now);
         this.#observeDeliveryJitter(frameCount, durationMs);
       } else {
         this.serverFps = nextFps;
@@ -490,8 +492,10 @@
     }
 
     #decayRebufferBoost(now) {
-      if ((!this.rebufferLeadBoostMs && !this.deliveryLeadBoostMs) || !this.lastRateUpdateAt) return;
-      const dtSeconds = Math.max(0, (now - this.lastRateUpdateAt) / 1000);
+      const lastDecayAt = this.lastBoostDecayAt;
+      this.lastBoostDecayAt = now;
+      if ((!this.rebufferLeadBoostMs && !this.deliveryLeadBoostMs) || lastDecayAt === null) return;
+      const dtSeconds = Math.max(0, (now - lastDecayAt) / 1000);
       this.rebufferLeadBoostMs = Math.max(
         0,
         this.rebufferLeadBoostMs - dtSeconds * this.config.rebufferLeadBoostDecayMsPerSecond,
