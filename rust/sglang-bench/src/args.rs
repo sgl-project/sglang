@@ -390,6 +390,11 @@ impl Args {
         if let Some(len) = self.sharegpt_output_len {
             anyhow::ensure!(len >= 4, "--sharegpt-output-len is too small, got {len}");
         }
+        anyhow::ensure!(
+            self.flush_cache_timeout.is_finite() && self.flush_cache_timeout > 0.0,
+            "--flush-cache-timeout must be a finite float > 0, got {}",
+            self.flush_cache_timeout
+        );
         if let Some(limit) = self.max_concurrency {
             anyhow::ensure!(limit > 0, "--max-concurrency must be at least 1");
         }
@@ -530,6 +535,24 @@ mod tests {
         );
         assert!(args(&["--sharegpt-output-len", "2"]).validate().is_err());
         assert!(args(&["--max-concurrency", "0"]).validate().is_err());
+    }
+
+    /// Python's `_finite_positive_float` rejects these before anything contacts
+    /// the server; the Rust client used to accept them and then panic when it
+    /// converted the timeout to a `Duration`.
+    #[test]
+    fn flush_cache_timeout_must_be_a_finite_positive_float() {
+        assert!(args(&[]).validate().is_ok());
+        assert!(args(&["--flush-cache-timeout", "0.5"]).validate().is_ok());
+        // `=` passes a negative value to validation instead of clap's option
+        // parser rejecting it as a flag.
+        for bad in ["-1", "0", "inf", "nan", "1e999"] {
+            let arg = format!("--flush-cache-timeout={bad}");
+            assert!(
+                Args::parse_from(["sglang-bench", &arg]).validate().is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// `--vocab-size` replaces the tokenizer, so it is only coherent where the
