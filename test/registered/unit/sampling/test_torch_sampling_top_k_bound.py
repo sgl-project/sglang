@@ -11,6 +11,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.sampler import (
+    sampling_from_probs_torch,
     top_k_top_p_min_p_filter_sorted_probs_torch,
     top_k_top_p_min_p_sampling_from_probs_torch,
 )
@@ -183,6 +184,49 @@ class TestSamplingTokenIdGather(CustomTestCase):
         self.assertEqual(plain.dtype, torch.int32)
         self.assertEqual(probs_idx.dtype, torch.int32)
         self.assertTrue(torch.equal(plain, filtered))
+
+
+class TestDegenerateRowMultinomialFallback(CustomTestCase):
+    """Rows whose logits were completely masked to -inf produce all-NaN softmax
+    rows and must fall back cleanly without raising in torch.multinomial."""
+
+    def test_all_masked_rows_do_not_crash_torch_sampling(self):
+        logits = torch.tensor(
+            [
+                [-100.0, 4.0, -100.0, -100.0],
+                [float("-inf"), float("-inf"), float("-inf"), float("-inf")],
+                [-100.0, -100.0, -100.0, 6.0],
+            ],
+            dtype=torch.float32,
+        )
+        probs = torch.softmax(logits, dim=-1)
+        top_ks = torch.tensor([2, 2, TOP_K_ALL], dtype=torch.int32)
+        top_ps = torch.tensor([0.9, 0.9, 0.9], dtype=torch.float32)
+        min_ps = torch.tensor([0.0, 0.05, 0.0], dtype=torch.float32)
+        positions = torch.zeros(3, dtype=torch.int64)
+
+        for max_top_k in (None, 2):
+            ids, weights, _, selected = top_k_top_p_min_p_sampling_from_probs_torch(
+                probs.clone(),
+                top_ks,
+                top_ps,
+                min_ps,
+                True,
+                None,
+                positions,
+                return_filtered_probs=True,
+                max_top_k=max_top_k,
+            )
+            self.assertEqual(int(ids[0]), 1)
+            self.assertIn(int(ids[1]), range(4))
+            self.assertEqual(int(ids[2]), 3)
+            self.assertTrue(torch.all(weights[1] == 0.0))
+            self.assertEqual(float(selected[1]), 0.0)
+
+        simple_ids = sampling_from_probs_torch(probs.clone(), None, positions)
+        self.assertEqual(int(simple_ids[0]), 1)
+        self.assertIn(int(simple_ids[1]), range(4))
+        self.assertEqual(int(simple_ids[2]), 3)
 
 
 if __name__ == "__main__":

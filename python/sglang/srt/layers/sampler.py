@@ -911,6 +911,29 @@ def create_sampler(backend: Optional[str] = None) -> Sampler:
     )
 
 
+def _sanitize_sampling_probs(probs: torch.Tensor) -> torch.Tensor:
+    """Replace non-finite and negative probability entries with 0.0 in place."""
+    return probs.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0).clamp_min_(0.0)
+
+
+def _multinomial_with_empty_row_fallback(
+    weights: torch.Tensor, *, preserve_weights: bool = False
+) -> torch.Tensor:
+    """Sample 1 column per row via torch.multinomial without triggering a
+    device-side assert when all tokens in a row have been masked out."""
+    empty_rows = ~(weights.sum(dim=-1) > 0)
+    col0 = weights[:, 0].clone() if preserve_weights else weights[:, 0]
+    weights[:, 0] = torch.where(
+        empty_rows,
+        torch.ones((), dtype=weights.dtype, device=weights.device),
+        col0,
+    )
+    sampled_index = torch.multinomial(weights, num_samples=1)
+    if preserve_weights:
+        weights[:, 0] = col0
+    return sampled_index
+
+
 def top_k_top_p_min_p_filter_sorted_probs_torch(
     probs_sort: torch.Tensor,
     top_ks: torch.Tensor,
@@ -965,6 +988,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     # exact. The seeded path keeps the full sort because the order of tied
     # probabilities may depend on k, which is a batch-wide value, and a seeded draw
     # must not depend on the batch composition.
+    probs = _sanitize_sampling_probs(probs)
     if max_top_k is not None and max_top_k < probs.shape[-1] and sampling_seeds is None:
         probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
     else:
@@ -974,7 +998,9 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     )
 
     if sampling_seeds is None:
-        sampled_index = torch.multinomial(probs_sort, num_samples=1)
+        sampled_index = _multinomial_with_empty_row_fallback(
+            probs_sort, preserve_weights=return_filtered_probs
+        )
     else:
         # NOTE: when using top-k/top-p/min-p sampling, we need to modify probs before we
         # apply log to get logprobs. Therefore, we cannot use log_softmax directly.
@@ -1148,6 +1174,7 @@ def sampling_from_probs_torch(
 
     Note: For deterministic sampling from logprobs, use Sampler._sample_from_logprobs instead.
     """
+    probs = _sanitize_sampling_probs(probs)
     if sampling_seeds is None:
         if envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get():
             # Gumbel-max trick: distributionally equivalent to torch.multinomial,
@@ -1157,7 +1184,9 @@ def sampling_from_probs_torch(
             q.clamp_min_(torch.finfo(torch.float32).tiny)
             sampled_index = (probs.float() / q).argmax(dim=-1, keepdim=True)
         else:
-            sampled_index = torch.multinomial(probs, num_samples=1)
+            sampled_index = _multinomial_with_empty_row_fallback(
+                probs, preserve_weights=True
+            )
     else:
         # Deterministic sampling: convert probs to logprobs and use gumbel trick
         if probs.device.type == "mlu":
