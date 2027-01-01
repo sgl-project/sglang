@@ -23,7 +23,6 @@ AfMoE is a Mixture-of-Experts model with:
 
 from __future__ import annotations
 
-import functools
 from typing import Iterable, Optional, Tuple
 
 import torch
@@ -151,6 +150,22 @@ class AfmoeMoE(nn.Module):
 
         return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
 
+    def _route_with_bias(
+        self,
+        hidden_states: torch.Tensor,
+        gating_output: torch.Tensor,
+        topk: int,
+        renormalize: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self._custom_routing_function(
+            hidden_states,
+            gating_output,
+            topk,
+            renormalize,
+            score_func=self.score_func,
+            expert_bias=self.expert_bias,
+        )
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -227,11 +242,7 @@ class AfmoeMoE(nn.Module):
         if self.use_grouped_topk:
             correction_bias = self.expert_bias
         elif self.score_func == "sigmoid":
-            custom_routing_fn = functools.partial(
-                AfmoeMoE._custom_routing_function,
-                score_func=self.score_func,
-                expert_bias=self.expert_bias,
-            )
+            custom_routing_fn = self._route_with_bias
 
         renormalize = self.route_norm if self.score_func == "sigmoid" else False
         self.topk = TopK(
