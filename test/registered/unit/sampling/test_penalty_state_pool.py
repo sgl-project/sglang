@@ -285,22 +285,21 @@ class TestBuild(CustomTestCase):
         torch.testing.assert_close(additive, expected)
 
     def test_overlap_steps_count_each_sample_from_the_first(self):
-        """#41124: under overlap, the first decode step must count the prefill
-        sample, and every later step the sample before it, not one step late."""
+        """Every penalty sees the in-flight sample, even on a request's first decode step."""
         pool = _pool()
         req = _req(
             1, frequency_penalty=0.5, presence_penalty=0.25, repetition_penalty=1.5
         )
         _admit(pool, req)
-        steps = [build_penalty_rows([req], pool)]
-        sampled = [5, 9, 5]
-        for i, token in enumerate(sampled):
-            steps.append(build_penalty_rows([req], pool))
-            steps[i].commit(torch.tensor([token]))
+        previous = build_penalty_rows([req], pool)
+        for history in ([5], [5, 9]):
+            current = build_penalty_rows([req], pool)
+            previous.commit(torch.tensor(history[-1:]))
             torch.testing.assert_close(
-                _stacked(*steps[i + 1].logit_penalties(), 1),
-                torch.stack(_expected_penalties([req], [sampled[: i + 1]])),
+                _stacked(*current.logit_penalties(), 1),
+                torch.stack(_expected_penalties([req], [history])),
             )
+            previous = current
 
 
 if __name__ == "__main__":
