@@ -1044,6 +1044,70 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
                 self.assertTrue(torch.equal(h1, h0))
                 self.assertTrue(torch.equal(pool1, pool0))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_graph_capture_uses_the_device_offsets(self):
+        """Under CUDA-graph capture the host offsets are not used (a captured
+        copy would replay from a freed buffer): the index tables come from the
+        positional calls that callers warm, and the replay matches an eager
+        run."""
+        device = get_device()
+        dtype = torch.bfloat16
+        Hg, H, K, V = 2, 6, 128, 128
+        offsets = [0, 100, 512]
+        T = offsets[-1]
+        torch.manual_seed(0)
+        q = torch.randn(1, T, Hg, K, dtype=dtype, device=device)
+        k = torch.randn(1, T, Hg, K, dtype=dtype, device=device)
+        v = torch.randn(1, T, H, V, dtype=dtype, device=device)
+        g = -torch.rand(1, T, H, dtype=torch.float32, device=device) * 0.5
+        beta = torch.rand(1, T, H, dtype=torch.float32, device=device)
+        state = torch.randn(3, H, V, K, dtype=torch.float32, device=device) * 0.1
+        cache_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
+        cu_seqlens = torch.tensor(offsets, dtype=torch.int32, device=device)
+        cu_seqlens_cpu = torch.tensor(offsets, dtype=torch.int32)
+
+        def run(pool, host_offsets):
+            o, _, _ = chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=pool,
+                initial_state_indices=cache_indices,
+                cu_seqlens=cu_seqlens,
+                head_first=False,
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens_cpu=host_offsets,
+            )
+            return o
+
+        eager_pool = state.clone()
+        eager = run(eager_pool, None)
+
+        kwargs_seen = []
+
+        def spy(*args, **kwargs):
+            kwargs_seen.append(kwargs)
+            return prepare_chunk_indices(*args, **kwargs)
+
+        pool = state.clone()
+        graph = torch.cuda.CUDAGraph()
+        with (
+            patch.object(chunk_mod, "prepare_chunk_indices", spy),
+            patch.object(chunk_o, "prepare_chunk_indices", spy),
+        ):
+            with torch.cuda.graph(graph):
+                captured = run(pool, cu_seqlens_cpu)
+        self.assertTrue(kwargs_seen)
+        self.assertFalse(any(kwargs_seen))
+
+        pool.copy_(state)
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(captured, eager))
+        self.assertTrue(torch.equal(pool, eager_pool))
+
     # ------------------------------------------------------------------
     # The fused kkt + solve kernel writes all of A (no zero fill first)
     # ------------------------------------------------------------------
@@ -1150,6 +1214,7 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             snapshots.append(snapshot)
         self.assertTrue(torch.isfinite(snapshots[0]).all())
         self.assertTrue(torch.equal(snapshots[1], snapshots[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

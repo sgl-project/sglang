@@ -275,7 +275,9 @@ def chunk_fwd_o(
     caller_chunk_indices = chunk_indices is not None
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(
-            cu_seqlens, BT, cu_seqlens_cpu=cu_seqlens_cpu
+            cu_seqlens,
+            BT,
+            **({} if cu_seqlens_cpu is None else {"cu_seqlens_cpu": cu_seqlens_cpu}),
         )
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     if scale is None:

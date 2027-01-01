@@ -337,8 +337,14 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         # them chunk_fwd_o derives its own for its token-count dependent chunk size.
         o_chunk_indices = chunk_indices
         if chunk_indices is None and cu_seqlens is not None:
+            # Without host offsets the call stays positional: callers warm this
+            # tensor_cache entry that way (SAIL direct capture).
             chunk_indices = prepare_chunk_indices(
-                cu_seqlens, CHUNK_SIZE, cu_seqlens_cpu=cu_seqlens_cpu
+                cu_seqlens,
+                CHUNK_SIZE,
+                **(
+                    {} if cu_seqlens_cpu is None else {"cu_seqlens_cpu": cu_seqlens_cpu}
+                ),
             )
         g, o, A, w, h, v_new = chunk_gated_delta_rule_fwd(
             q=q,
@@ -532,6 +538,14 @@ def chunk_gated_delta_rule(
         scale = k.shape[-1] ** -0.5
     if initial_state is not None and not has_packed_slots(initial_state):
         initial_state = initial_state.contiguous()
+    # A captured graph would copy from host offsets that are freed before it is
+    # replayed, so capture uses the device offsets.
+    if (
+        cu_seqlens_cpu is not None
+        and q.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        cu_seqlens_cpu = None
     o, h = ChunkGatedDeltaRuleFunction.apply(
         q,
         k,
