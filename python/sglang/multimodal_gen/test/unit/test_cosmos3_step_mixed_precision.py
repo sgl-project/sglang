@@ -457,7 +457,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
             ),
             mock.patch.object(torch.distributed, "all_reduce") as vote,
             mock.patch.object(tp.ASYNC_TP, "ready", return_value=True),
-            mock.patch.object(tp.ASYNC_TP.comm, "copy_stream", object()),
+            mock.patch.object(tp.ASYNC_TP.comm, "pcie_only", True),
         ):
             self.assertIsNone(cosmos3video._plan_async_tp(layers, hidden, None))
             self.assertIsNone(plan("exact"))
@@ -471,7 +471,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
                     fp8.set_step(1, 3)
                     args.allow_bf16_reduced_precision_reduction = False
                     self.assertEqual(plan("lossless", controller), plans)
-                    with mock.patch.object(tp.ASYNC_TP.comm, "copy_stream", None):
+                    with mock.patch.object(tp.ASYNC_TP.comm, "pcie_only", False):
                         self.assertIsNone(plan("high", controller))
                     args.allow_bf16_reduced_precision_reduction = True
                     self.assertEqual(plan("high", controller), plans)

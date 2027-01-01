@@ -163,8 +163,9 @@ class AsyncTp:
         self.pending: AsyncTpPlan | PendingPartials | None = None
 
     @property
-    def copy_stream(self) -> torch.cuda.Stream | None:
-        return self.comm.copy_stream
+    def pcie_only(self) -> bool:
+        """True only when the TP group has confirmed PCIe connectivity on all pairs."""
+        return self.comm.pcie_only
 
     def reset(self) -> None:
         self.comm.reset()

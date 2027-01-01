@@ -215,10 +215,15 @@ def test_async_tp_checks_all_ranks_before_ipc(monkeypatch, mode, peer, error):
 
     monkeypatch.setattr(gpu_worker_module, "get_tp_group", lambda: world)
     monkeypatch.setattr(torch.distributed, "all_reduce", vote)
-    monkeypatch.setattr(gpu_worker_module.ASYNC_TP.comm, "copy_stream", object())
+    comm = gpu_worker_module.ASYNC_TP.comm
+    monkeypatch.setattr(comm, "copy_stream", object())
+    monkeypatch.setattr(comm, "pcie_only", False)
     peer_status = torch.tensor([1, 1])
+    with pytest.raises(ValueError, match="NVLink.*Remove --enable-async-tp"):
+        gpu_worker_module._init_async_tp(mode)
+
+    comm.pcie_only = True
     gpu_worker_module._init_async_tp(mode)
-    ready.assert_called_once_with(world)
 
     # A remote NVLink group must also stop this PCIe group at startup.
     peer_status[1] = 0

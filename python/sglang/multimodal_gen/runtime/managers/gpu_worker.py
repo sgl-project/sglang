@@ -239,9 +239,8 @@ def _init_async_tp(mode: str | None) -> None:
         raise ValueError("--enable-async-tp requires the same precision on every rank.")
 
     available = ASYNC_TP.ready(get_tp_group())
-    # The peer transport creates a copy stream only for confirmed PCIe pairs.
     ready = torch.tensor(
-        [available, ASYNC_TP.copy_stream is not None], dtype=torch.int32, device="cpu"
+        [available, ASYNC_TP.pcie_only], dtype=torch.int32, device="cpu"
     )
     torch.distributed.all_reduce(
         ready, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group

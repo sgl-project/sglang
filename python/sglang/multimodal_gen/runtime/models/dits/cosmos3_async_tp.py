@@ -195,7 +195,7 @@ def plan_projections(
     )
     if not _agree_on_mode(group, hidden.device, eligible, precision):
         return None
-    if not ASYNC_TP.ready(group) or ASYNC_TP.copy_stream is None:
+    if not ASYNC_TP.ready(group) or not ASYNC_TP.pcie_only:
         return None
     if precision == "w8a16":
         # At M=10560, swapping these counts changes cuBLAS accumulation order.

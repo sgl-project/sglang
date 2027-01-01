@@ -549,6 +549,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(
         reduces
         == [(device_group, 1), (device_group, int(want_push))] + [(cpu_group, 1)] * push
     )
+    assert state.pcie_only is push
     assert state.copy_stream is (stream_cls.return_value if push else None)
     assert (peer_recv is not None) is push and stream_cls.call_count == int(push)
 
