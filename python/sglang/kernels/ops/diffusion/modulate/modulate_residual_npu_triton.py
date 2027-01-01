@@ -85,9 +85,6 @@ def _has_ascend_triton() -> bool:
 def _is_plain_npu_nd(*tensors: torch.Tensor) -> bool:
     if torch_npu is None or torch.compiler.is_compiling():
         return False
-    get_fmt = getattr(torch_npu, "get_npu_format", None)
-    if get_fmt is None:
-        return False
     for tensor in tensors:
         if (
             type(tensor) is not torch.Tensor
@@ -95,7 +92,7 @@ def _is_plain_npu_nd(*tensors: torch.Tensor) -> bool:
             or tensor.is_meta
         ):
             return False
-        if get_fmt(tensor) not in _PLAIN_NPU_FORMATS:
+        if torch_npu.get_npu_format(tensor) not in _PLAIN_NPU_FORMATS:
             return False
     return True
 
@@ -177,20 +174,19 @@ def _resolve_residual_gate_add_plan(
         and update.is_contiguous()
     ):
         return None
-    if not _is_plain_npu_nd(residual, update, gate):
-        return None
-
-    hidden_dim = residual.shape[-1]
-    block_c = _pick_block_c(hidden_dim, max_c=2048)
-    if block_c is None:
-        return None
-
     dev_idx = residual.device.index or 0
     if (
         enforce_a2_threshold
         and not _is_ascend_950(dev_idx)
         and residual.numel() < _A2_MIN_NUMEL_BIT_EXACT
     ):
+        return None
+    if not _is_plain_npu_nd(residual, update, gate):
+        return None
+
+    hidden_dim = residual.shape[-1]
+    block_c = _pick_block_c(hidden_dim, max_c=2048)
+    if block_c is None:
         return None
 
     if gate.shape == residual.shape and gate.is_contiguous():
@@ -277,6 +273,13 @@ def _resolve_modulate_scale_shift_plan(
         and shift.stride(1) == 1
     ):
         return None
+    dev_idx = x.device.index or 0
+    if (
+        enforce_a2_threshold
+        and not _is_ascend_950(dev_idx)
+        and x.numel() < _A2_MIN_NUMEL_BIT_EXACT
+    ):
+        return None
     if not _is_plain_npu_nd(x, scale, shift):
         return None
 
@@ -285,14 +288,6 @@ def _resolve_modulate_scale_shift_plan(
     # higher row-level parallelism (BLOCK_T=4 at D=4096) on Ascend 910B.
     block_c = _pick_block_c(hidden_dim, max_c=1024)
     if block_c is None:
-        return None
-
-    dev_idx = x.device.index or 0
-    if (
-        enforce_a2_threshold
-        and not _is_ascend_950(dev_idx)
-        and x.numel() < _A2_MIN_NUMEL_BIT_EXACT
-    ):
         return None
 
     scale_b_stride = scale.stride(0) if batch > 1 else 0

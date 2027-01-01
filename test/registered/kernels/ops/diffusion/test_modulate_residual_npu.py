@@ -355,11 +355,22 @@ def test_guards_a2_threshold_autograd_compile_format_and_shapes():
     sc = torch.randn(2, 64, device=dev, dtype=torch.bfloat16)
     sh = torch.randn(2, 64, device=dev, dtype=torch.bfloat16)
 
-    # A2 threshold blocks tiny BF16/FP16 tensors for residual_gate_add & modulate_scale_shift,
-    # while residual_gate_fp32 always dispatches; 950 accepts all sizes.
-    with mock.patch.object(npu_mod, "_is_ascend_950", return_value=False):
+    # A2 threshold blocks tiny BF16/FP16 tensors for residual_gate_add & modulate_scale_shift
+    # BEFORE querying torch_npu.get_npu_format, while residual_gate_fp32 always dispatches;
+    # 950 accepts all sizes.
+    with (
+        mock.patch.object(npu_mod, "_is_ascend_950", return_value=False),
+        mock.patch.object(
+            torch_npu,
+            "get_npu_format",
+            side_effect=AssertionError(
+                "get_npu_format must not run below A2 threshold"
+            ),
+        ),
+    ):
         assert not can_use_residual_gate_add_npu(x, u, g)
         assert not can_use_modulate_scale_shift_npu(x, sc, sh)
+    with mock.patch.object(npu_mod, "_is_ascend_950", return_value=False):
         assert can_use_residual_gate_fp32_npu(x, u, g)
     with mock.patch.object(npu_mod, "_is_ascend_950", return_value=True):
         assert can_use_residual_gate_add_npu(x, u, g)
