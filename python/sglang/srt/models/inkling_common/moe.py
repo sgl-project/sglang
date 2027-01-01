@@ -32,10 +32,17 @@ from sglang.kernels.ops.moe.sigmoid_gate_topk_renorm import (
 )
 from sglang.srt.configs.inkling import InklingModelConfig
 from sglang.srt.environ import GateGemvMode, envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import PackedTopKOutput, StandardTopKOutput
-from sglang.srt.layers.moe.utils import RoutingMethodType
+from sglang.srt.layers.moe.topk import (
+    PackedTopKOutput,
+    StandardTopKOutput,
+    TopKConfig,
+    build_precomputed_topk_output,
+)
+from sglang.srt.layers.moe.utils import RoutingMethodType, get_local_expert_weights
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
@@ -795,7 +802,6 @@ class InklingMoE(nn.Module):
         self.use_gate_bias = config.use_gate_bias
         self.gate_activation = config.gate_activation
         self.inference_moe_w13_interleaved = config.inference_moe_w13_interleaved
-        self.moe_ep_size = get_parallel().moe_ep_size
 
         self.gate = InklingGate(
             d_model=hidden_size,
@@ -817,7 +823,7 @@ class InklingMoE(nn.Module):
         # honor the supplied topk rather than re-route. reduce_results=False because the
         # single all_reduce in forward() covers routed + shared together.
         self.experts = FusedMoE(
-            num_experts=self.n_routed_experts,
+            num_experts=self.n_routed_experts + get_exec().moe.ep_num_redundant_experts,
             hidden_size=hidden_size,
             intermediate_size=self.intermediate_dim,
             layer_id=layer_id,
@@ -912,12 +918,44 @@ class InklingMoE(nn.Module):
             or bf16_routed_uses_stock_fused_moe(self.quant_config)
         )
 
+        dispatch = get_exec().moe.ep_dispatch_algorithm is not None
+        self._localize_ids = self.experts.moe_ep_size > 1 or dispatch
+        self._route = self._forward_routed
+        if dispatch:
+            self.gate.emit_packed_topk = False
+            # InklingGate already captures the logical ids before remapping.
+            self._topk_config = TopKConfig(
+                top_k=self.experts_per_token, allow_routed_experts_capture=False
+            )
+            self._route = self._forward_routed_eplb
+
+    def get_moe_weights(self):
+        return get_local_expert_weights(self)
+
+    def _forward_routed_eplb(self, x, weights, ids, packed, forward_batch):
+        recorder = get_global_expert_distribution_recorder()
+        with recorder.with_current_layer(self.layer_id):
+            topk = build_precomputed_topk_output(
+                weights,
+                ids,
+                self._topk_config,
+                self.layer_id,
+                num_token_non_padded=forward_batch.num_token_non_padded
+                if forward_batch is not None
+                else None,
+                expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
+                    self.layer_id
+                ),
+            )
+            return self._forward_routed(x, topk.topk_weights, topk.topk_ids, packed)
+
     def _forward_routed(
         self,
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         packed_topk_ids: torch.Tensor | None,
+        forward_batch: ForwardBatch | None = None,
     ) -> torch.Tensor:
         if (
             isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
@@ -929,11 +967,11 @@ class InklingMoE(nn.Module):
             # Skipped under --enable-lora (moe_tp_forward would drop the routed LoRA
             # delta) and for unquantized ckpts on trtllm_routed (its prep made w13/w2
             # 4-D block-shuffled): those run the stock forward (w13 [up||gate] at load).
-            if self.moe_ep_size > 1:
+            if self._localize_ids:
                 # moe_tp_forward has no local_expert_offset: remap the gate's global topk
                 # ids to this rank's local experts and zero the non-local weights.
-                local = self.n_routed_experts // self.moe_ep_size
-                lo = get_parallel().moe_ep_rank * local
+                local = self.experts.num_local_experts
+                lo = self.experts.moe_ep_rank * local
                 is_local = (topk_ids >= lo) & (topk_ids < lo + local)
                 topk_weights = topk_weights * is_local.to(topk_weights.dtype)
                 topk_ids = torch.where(
@@ -1012,7 +1050,6 @@ class InklingMoE(nn.Module):
 
         The caller is then responsible for tensor-parallel reduction.
         """
-        del forward_batch
         topk_weights, topk_ids, shared_gammas, packed_topk_ids = self.gate(x)
 
         allow_lora_overlap = True
@@ -1041,10 +1078,10 @@ class InklingMoE(nn.Module):
             with torch.cuda.stream(self.alt_stream):
                 sink_x = x.clone() if self._clone_fused_sink_input else x
                 shared_out = self._forward_shared(sink_x, shared_gammas)
-            out = self._forward_routed(x, topk_weights, topk_ids, packed_topk_ids)
+            out = self._route(x, topk_weights, topk_ids, packed_topk_ids, forward_batch)
             current_stream.wait_stream(self.alt_stream)
         else:
-            out = self._forward_routed(x, topk_weights, topk_ids, packed_topk_ids)
+            out = self._route(x, topk_weights, topk_ids, packed_topk_ids, forward_batch)
             shared_out = self._forward_shared(x, shared_gammas)
 
         if not reduce:

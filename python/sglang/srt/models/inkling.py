@@ -19,6 +19,10 @@ from sglang.srt.configs.inkling import (
 )
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_location import (
+    ModelConfigForExpertLocation,
+    get_global_expert_location_metadata,
+)
 from sglang.srt.layers.layer_boundary import (
     ReadoutFusion,
     append_stages,
@@ -109,7 +113,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import LazyValue, is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -1010,6 +1014,23 @@ class InklingForConditionalGeneration(nn.Module):
             if build_multimodal and self.config.vision_config.decoder_dmodel is not None
             else None
         )
+        self.routed_experts_weights_of_layer = LazyValue(
+            lambda: {
+                i: layer.mlp.get_moe_weights()
+                for i, layer in enumerate(self.llm.layers)
+                if isinstance(layer.mlp, InklingMoE)
+            }
+        )
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        text = config.text_config
+        if not text.n_routed_experts:
+            return None
+        return ModelConfigForExpertLocation(
+            num_layers=text.num_hidden_layers,
+            num_logical_experts=text.n_routed_experts,
+        )
 
     @property
     def model(self) -> nn.Module:
@@ -1248,12 +1269,7 @@ class InklingForConditionalGeneration(nn.Module):
     def _slice_local_experts(
         self, name: str, loaded_weight: torch.Tensor
     ) -> torch.Tensor:
-        """Narrow a routed-expert checkpoint tensor to this rank's local ep block.
-
-        The checkpoint packs all n_routed_experts in dim 0, but under EP each rank's params
-        hold only its contiguous slice (the fused loader shards the intermediate dim only).
-        No-op when EP is off or for replicated shared-expert tensors.
-        """
+        """Select the routed checkpoint rows owned by this EP rank."""
         if (
             ".experts." not in name
             # per-expert RL sync tensors do their own EP remap in _load_per_expert_param;
@@ -1271,10 +1287,23 @@ class InklingForConditionalGeneration(nn.Module):
             # Checkpoints may contain a layer absent from this model.
             return loaded_weight
         module = getattr(module, "base_layer", module)
+        local = module.num_local_experts
+        start = module.moe_ep_rank * local
+        meta = get_global_expert_location_metadata()
+        if meta is not None:
+            ids = meta.physical_to_logical_map_cpu[
+                module.layer_id, start : start + local
+            ]
+            # Trivial metadata is published even when dispatch is off.
+            if not torch.equal(ids, torch.arange(start, start + local, device="cpu")):
+                rows = loaded_weight.index_select(
+                    0, ids.clamp_min(0).to(loaded_weight.device)
+                )
+                for slot in (ids == -1).nonzero().flatten().tolist():
+                    rows[slot].fill_(0 if name.endswith("_weight") else 1)
+                return rows
         if module.moe_ep_size <= 1:
             return loaded_weight
-        local = self.text_config.n_routed_experts // module.moe_ep_size
-        start = module.moe_ep_rank * local
         return loaded_weight.narrow(0, start, local).contiguous()
 
     def _load_fused_moe_param(
