@@ -29,6 +29,9 @@ const MAX_STOP_REGEX_LEN: usize = 256;
 const MAX_STOP_REGEX_COUNT: usize = 32;
 const REQUEST_REASONING_END_TOKEN_IDS_KEY: &str = "__sglang_reasoning_end_token_ids";
 const MAX_REQUEST_REASONING_END_TOKEN_IDS: usize = 32;
+/// Engine-internal `custom_params` key for speculative verify and overlap
+/// decode rows; a client may not send it.
+const UNCOMMITTED_OUTPUT_IDS_KEY: &str = "__uncommitted_output_ids__";
 
 /// JSON values accepted by Python's `CustomParamValue`: a scalar, a list of
 /// scalars, or a string-keyed object whose values are scalars.
@@ -352,11 +355,12 @@ impl SamplingParams {
 
     /// `temperature` and `top_k` as the scheduler samples with them, which
     /// [`normalize`](Self::normalize) settles: a greedy temperature samples at
-    /// 1.0 from the top token, and `top_k = -1` is the whole vocabulary.
+    /// 1.0 from the top token, and `-1` or any `top_k` above `TOP_K_ALL` is the
+    /// whole vocabulary.
     pub fn sampled_temperature_top_k(&self) -> (f64, i64) {
         if (0.0..SAMPLING_EPS).contains(&self.temperature) {
             (1.0, 1)
-        } else if self.top_k == -1 {
+        } else if self.top_k == -1 || self.top_k > TOP_K_ALL {
             (self.temperature, TOP_K_ALL)
         } else {
             (self.temperature, self.top_k)
@@ -553,6 +557,17 @@ impl SamplingParams {
                 }
             }
         }
+        // Python refuses the engine's internal uncommitted-output key from a
+        // client; the sampler writes it on its own copy of row params.
+        if self
+            .custom_params
+            .as_ref()
+            .is_some_and(|params| params.contains_key(UNCOMMITTED_OUTPUT_IDS_KEY))
+        {
+            return Err(bad(format!(
+                "custom_params key '{UNCOMMITTED_OUTPUT_IDS_KEY}' is reserved for the engine."
+            )));
+        }
         if let Some(value) = self
             .custom_params
             .as_ref()
@@ -718,6 +733,30 @@ mod tests {
         assert_eq!(
             norm(r#"{"top_k": -1, "temperature": 0.7}"#).top_k,
             TOP_K_ALL
+        );
+    }
+
+    /// Python's `__post_init__` maps any `top_k` above `TOP_K_ALL` to the
+    /// whole-vocabulary sentinel, because the sampling table stores it as an
+    /// int32. The wire carries the clamped value under `is_normalized`, so the
+    /// scheduler cannot observe the raw one.
+    #[test]
+    fn top_k_above_the_all_sentinel_is_clamped() {
+        for top_k in [TOP_K_ALL + 1, 2_000_000_000, i64::MAX] {
+            let sp = norm(&format!(r#"{{"temperature": 0.7, "top_k": {top_k}}}"#));
+            assert_eq!(sp.top_k, TOP_K_ALL, "{top_k}");
+            assert_eq!(wire(&sp)["top_k"].as_i64(), Some(TOP_K_ALL), "{top_k}");
+        }
+        // Values at or below the sentinel stay as the client sent them, and
+        // greedy sampling still narrows every top_k to 1.
+        assert_eq!(norm(r#"{"temperature": 0.7, "top_k": 1024}"#).top_k, 1024);
+        assert_eq!(
+            norm(r#"{"temperature": 0.7, "top_k": 1073741824}"#).top_k,
+            TOP_K_ALL
+        );
+        assert_eq!(
+            norm(r#"{"temperature": 0.0, "top_k": 2000000000}"#).top_k,
+            1
         );
     }
 
@@ -1126,6 +1165,30 @@ mod tests {
                     .normalize(false, 32_000)
                     .is_err()
             );
+        }
+    }
+
+    /// Python's `verify` rejects the engine's uncommitted-output key from a
+    /// client; only the sampler writes it on its own copy of a row's params.
+    #[test]
+    fn reserved_custom_params_key_is_rejected() {
+        let want = "custom_params key '__uncommitted_output_ids__' is reserved for the engine.";
+        for body in [
+            r#"{"custom_params":{"__uncommitted_output_ids__":[1,2]}}"#,
+            r#"{"custom_params":{"__uncommitted_output_ids__":"abc"}}"#,
+            r#"{"custom_params":{"__uncommitted_output_ids__":null}}"#,
+            r#"{"custom_params":{"thinking_budget":8,"__uncommitted_output_ids__":[1]}}"#,
+        ] {
+            let err = norm_err(body).to_string();
+            assert_eq!(err, want, "{body}");
+        }
+        // Other custom_params keys, including the renderer's reasoning one,
+        // remain accepted.
+        for body in [
+            r#"{"custom_params":{"thinking_budget":8}}"#,
+            r#"{"custom_params":{"__sglang_reasoning_end_token_ids":[17,18]}}"#,
+        ] {
+            let _ = norm(body);
         }
     }
 
