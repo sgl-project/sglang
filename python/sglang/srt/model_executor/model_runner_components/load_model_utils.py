@@ -3,8 +3,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import socket
-import threading
 from contextlib import AbstractContextManager, nullcontext
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -29,11 +27,8 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_loader.loader import get_model_loader
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    RemoteInstanceWeightLoaderBackend,
-    trigger_init_weights_send_group_for_remote_instance_request,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
@@ -46,7 +41,6 @@ from sglang.srt.runtime_context import (
     requested_model_path,
 )
 from sglang.srt.utils.device import is_npu
-from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks, sync_result
 from sglang.srt.weight_cache.utils import load_format_identity, resolve_load_group
 
@@ -179,31 +173,6 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
     # No weights have moved yet. A missing peer here need not wait out the
     # full post-processing timeout.
     sync_ranks(group=group, message=message, timeout=timedelta(seconds=120))
-
-
-def maybe_trigger_remote_instance_nccl_send_group(
-    *, tp_rank: int, load_format: str | None = None
-) -> None:
-    """``load_format`` is this runner's effective format: a draft loading under
-    ``--speculative-draft-draft-load-format`` needs its own send group, and the
-    target's format cannot answer for it."""
-    if (
-        (load_format or get_model().load_format) == LoadFormat.REMOTE_INSTANCE
-        and get_model().remote_instance_weight_loader_backend
-        == RemoteInstanceWeightLoaderBackend.NCCL
-    ):
-        if tp_rank == 0:
-            instance_ip = NetworkAddress.resolve_host(socket.gethostname())
-            t = threading.Thread(
-                target=trigger_init_weights_send_group_for_remote_instance_request,
-                args=(
-                    get_model().remote_instance_weight_loader_seed_instance_ip,
-                    get_model().remote_instance_weight_loader_seed_instance_service_port,
-                    get_model().remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                ),
-            )
-            t.start()
 
 
 def _kv_cache_scales_to_tensors(model, device: str) -> None:
@@ -470,6 +439,7 @@ def prepare_model_config_for_construction(
         ]
 
 
+@mark_stage(Stage.WEIGHTS)
 def load_model_with_memory_saver(
     *,
     model_config: ModelConfig,

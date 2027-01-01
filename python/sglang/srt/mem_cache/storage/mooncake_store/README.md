@@ -65,6 +65,19 @@ until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
 
+### Grouping layer reads
+
+In `--unified-cache-external-linker-config`, `linker_load_layer_group` accepts
+a fixed width (default `8`) or a nonempty list of positive integers for
+layer-wise loads. The same schedule applies to memory and SSD reads. Smaller
+early groups can unblock the forward pass sooner. Larger later groups can
+reduce repeated file reads. Measure both layer waits and throughput on your
+workload.
+
+For example, `"linker_load_layer_group":[4,8,12]` on a 36-layer PP stage reads
+groups of 4, 8, 12 and 12 layers. Each stage repeats the last width as needed
+and clips the final group.
+
 ### Staged loads
 
 Each load reads every page object's layers as separate ranges, one transfer per
@@ -118,8 +131,56 @@ share the cache across attention-TP and PP splits when they set the same
 that every local shard tiles the shared chunk grid. The scheme pins
 `--hicache-mem-layout page_unified` and `--hicache-io-backend kernel`, and a
 page is a hit only when all of its chunks are present. It supports a single
-MHA or MLA KV pool; composite caches, speculative decoding, and DCP are not
-supported.
+MHA or MLA KV pool, and the sliding-window (SWA) sidecar of hybrid MHA models
+such as GPT-OSS without pipeline parallelism. The hybrid namespace includes
+the attention type (`full` or `swa`) because each pool numbers its layers from
+zero. Single-pool keys keep their original encoding.
+Other composite caches, speculative decoding, and DCP are not supported.
+
+When each rank stores one chunk per pool and page, combining K and V halves
+the object count compared with rank-suffix keys. Finer head or layer partitions
+create more objects. Each object costs the Mooncake master about 1.5 KB of metadata.
+
+### One Mooncake object per TP page (PiecePut)
+
+When all attention TP ranks write the same pages, the Mooncake backend
+can store each page in one object. Each rank writes its K/V range with
+[`batch_piece_put`](https://github.com/kvcache-ai/Mooncake/pull/5806)
+and restores both buffers from a single snapshot. The page becomes readable
+when all ranges commit. This reduces primary KV keys by 75% at TP2, 87.5%
+at TP4 and 93.75% at TP8. KV bytes and auxiliary objects are unchanged.
+
+At attach time, all TP ranks write one temporary page at its actual size
+and read back a marker. If the Store cannot allocate the combined page,
+the whole group uses native keys before the first backup.
+
+Prefill and decode workers derive keys from the loaded checkpoint, resolved
+model settings (including RoPE), logical KV dtype and page format. A Hub
+alias and a local HF `snapshots/<40-hex-commit>` path share pages when they
+resolve to the same snapshot. A local `--revision` alone cannot identify
+the weights. The backend uses native keys if it cannot verify the snapshot,
+if a commit SHA conflicts with it, or if `--modelopt-quant` or
+`--rl-quant-profile` is set.
+
+PiecePut keys use `sglang-piece-v1:<digest>:<page_hash>`. Setting
+`extra_backend_tag` to `team-a` adds a visible `team-a_` prefix for filtering
+keys on the Master. Use distinct tags to separate deployments. Changing
+`--served-model-name` alone does not separate PiecePut keys.
+
+PiecePut is automatic for compatible deployments. Native and PiecePut keys
+are separate, so switching formats causes cold misses. During a rolling
+upgrade, add `"enable_pieceput": false` to `--hicache-storage-backend-extra-config`
+on upgraded instances to keep using native keys. Remove the setting once
+all instances sharing the cache are ready, including prefill and decode.
+
+PiecePut requires 2–128 attention TP writers, a TCP or RDMA memory Store,
+default placement (`replica_num=1`, `dfs_replica_num=0`) and equal-width K/V
+in `page_first` or `page_first_direct`. Mamba is the only supported auxiliary
+pool. Detach storage before adding pools to a shared layout.
+The backend keeps native storage for incompatible bindings or layouts,
+unverified weights, standalone or SSD storage, group semantics, MLA, sharded
+or unified keys, split heads, pipeline or context parallelism, speculative
+decoding and pools with additional scale buffers.
 
 ## Install Mooncake
 

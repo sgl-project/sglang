@@ -139,6 +139,11 @@ class InternVLProcessor(BaseMultimodalProcessor):
             or self.CONTEXT_FALLBACK
         )
 
+    def supports_video_input(self) -> bool:
+        # Only LLM archs in `video_token_map` decode video; the InternLM2
+        # branch and unmapped archs drop it.
+        return self.video_token_id is not None
+
     @staticmethod
     def dynamic_preprocess(
         tensor, image_size=448, max_num=IMAGE_MAX_NUM, use_thumbnail=False
@@ -495,9 +500,8 @@ class InternVLProcessor(BaseMultimodalProcessor):
                 per_video_tiles = []
                 per_video_patch_cnt = []
                 for fi in frame_indices:
-                    img_np = vr[int(fi)]
                     frame_t = (
-                        torch.from_numpy(img_np)
+                        torch.as_tensor(vr[int(fi)])
                         .permute(2, 0, 1)
                         .to(get_device())
                         .float()

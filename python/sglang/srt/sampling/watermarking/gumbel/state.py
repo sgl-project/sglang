@@ -82,7 +82,7 @@ class WatermarkState:
         self.partial_token_ids_buffer = torch.empty(0, dtype=torch.int32, device=device)
         self.output_token_ids_buffer = torch.empty(0, dtype=torch.int32, device=device)
         self.chain_masks: dict[int, torch.Tensor] = {}
-        if vocab_size > 0 and self.token_ids.is_cuda:
+        if vocab_size > 0 and self.token_ids.device.type == "cuda":
             self._ensure_selection_buffers(max_num_reqs, vocab_size)
 
     def init_from_prompt(
@@ -175,7 +175,10 @@ class WatermarkState:
 
     def _ensure_selection_buffers(
         self, batch_size: int, vocab_size: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if self.token_ids.device.type != "cuda":
+            return None, None, None
+
         from sglang.kernels.ops.sampling.textseal_selector import (
             watermark_selector_num_splits,
         )
@@ -548,7 +551,7 @@ class WatermarkState:
         accept_index: torch.Tensor,
         accept_lens: torch.Tensor,
     ) -> None:
-        if self.token_ids.is_cuda:
+        if self.token_ids.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 record_speculative_watermark_contexts_triton,
             )
@@ -578,7 +581,7 @@ class WatermarkState:
         accept_tokens: torch.Tensor,
         accept_lens: torch.Tensor,
     ) -> None:
-        if self.token_ids.is_cuda:
+        if self.token_ids.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 append_speculative_watermark_tokens_triton,
             )
@@ -628,7 +631,7 @@ class WatermarkState:
             self._ensure_selection_buffers(logits.shape[0], logits.shape[1])
         )
         keys_b, mixing_thresholds = self._dual_key_rows(req_pool_indices)
-        if logits.is_cuda:
+        if logits.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 can_use_finite_topk_watermark,
                 force_watermark_tokens_with_state_triton,
@@ -713,7 +716,7 @@ class WatermarkState:
         req_pool_indices: torch.Tensor,
         token_ids: torch.Tensor,
     ) -> None:
-        if self.token_ids.is_cuda:
+        if self.token_ids.device.type == "cuda":
             from sglang.kernels.ops.sampling.textseal_selector import (
                 append_watermark_tokens_triton,
             )

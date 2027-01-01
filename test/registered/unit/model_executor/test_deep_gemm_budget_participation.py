@@ -140,7 +140,7 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
                 tp_worker=SimpleNamespace(
                     model_runner=target, init_cuda_graphs=capture_target
                 ),
-                draft_worker=(
+                spec_worker=(
                     SimpleNamespace(init_cuda_graphs=capture_draft)
                     if owns_draft
                     else None

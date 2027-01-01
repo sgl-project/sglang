@@ -44,13 +44,13 @@ The code and weights are released under Apache-2.0. See the [GitHub repository](
 sglang serve --model-path tencent/Hy-Nomas --num-gpus 1 --port 30000
 ```
 
-For two GPUs, use Ulysses sequence parallelism. Its output matched the single-GPU output pixel for pixel:
+For two GPUs, use sequence parallelism (output matched single-GPU pixel for pixel):
 
 ```bash Command
 sglang serve --model-path tencent/Hy-Nomas --num-gpus 2 --sp-degree 2 --port 30000
 ```
 
-Tensor parallelism (`--tp-size 2`) also runs, but its trained-weight output differs from one GPU, so prefer SP. `tp_size * sp_degree` must divide the 16 attention heads, and TP and SP can be combined. Ring attention, CFG parallelism and data parallelism are rejected. Both layouts shard only the DiT computation; the text encoder and decoder are not placed on a separate GPU.
+At `--sp-degree 2`, the launcher defaults to its K/V-gather SP alias for standard `USPAttention` models, while HY-Nomas's custom FlexAttention falls back automatically to 2-rank Ulysses (pass `--ulysses-degree 2` to request Ulysses explicitly). Tensor parallelism (`--tp-size 2`) also runs, but its trained-weight output differs from one GPU, so prefer SP. `tp_size * sp_degree` must divide the 16 attention heads, and TP and SP can be combined. Explicit `--kv-gather-degree` above 1, ring attention, CFG parallelism, and data parallelism are rejected. Both layouts shard only the DiT computation; the text encoder and decoder are not placed on a separate GPU.
 
 To reduce DiT memory, stream its blocks from host memory:
 
