@@ -23,7 +23,11 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVSender,
     _new_success_times,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_TAG, WATERMARK_TAG
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    WATERMARK_TAG,
+)
 from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
@@ -2007,6 +2011,31 @@ class _StopServing(Exception):
 
 
 class TestNixlLegacyControlMessages(CustomTestCase):
+    def test_decode_listener_keeps_processing_acks_after_handler_error(self):
+        """A bad status for one room must not strand another room's KV pages."""
+        mgr = _make_nixl_manager(5)
+        mgr.enable_deferred_decode_kv_release = True
+        mgr._deferred_abort_generation = 0
+        mgr._deferred_abort_ack_tracker = {}
+        generation = mgr.register_deferred_abort_room(7)
+        failed = str(int(KVPoll.Failed)).encode()
+        mgr.server_socket = MagicMock()
+        mgr.server_socket.recv_multipart.side_effect = [
+            [nixl_legacy.KV_STATUS_TAG, b"5", failed, b"0"],
+            [ABORT_ACK_TAG, b"7", b"0", str(generation).encode()],
+            _StopServing,
+        ]
+        mgr.apply_kv_status = MagicMock(side_effect=RuntimeError("status failed"))
+        # Run the listener synchronously so a receive error must still escape.
+        with (
+            patch.object(threading.Thread, "start", threading.Thread.run),
+            self.assertLogs(level="ERROR") as logs,
+            self.assertRaises(_StopServing),
+        ):
+            mgr._start_decode_listener_thread()
+        self.assertIn("status failed", logs.output[0])
+        self.assertTrue(mgr.is_abort_release_safe(7, required_acks=1))
+
     def test_malformed_frames_are_dropped_and_the_listener_keeps_serving(self):
         """A truncated or misaligned frame must be dropped, not end the
         listener thread with IndexError or struct.error."""
