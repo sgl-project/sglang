@@ -50,6 +50,13 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"speculative.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_op(
+    "speculative.dflash2_score_edges",
+    KernelBackend.TRITON,
+    capabilities=frozenset({spec.CapabilityRequirement.NPU}),
+    target="sglang.kernels.ops.speculative.dflash_npu:dflash2_score_edges_npu",
+)
+
 register_op("speculative.simulated_accept", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("speculative.dflash_simulated_accept", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("speculative.div_argmax", KernelBackend.TRITON, module="row_argmax")
