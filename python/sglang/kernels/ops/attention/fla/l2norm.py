@@ -9,9 +9,50 @@ import torch.nn as nn
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.fla.utils import input_guard
+from sglang.kernels.ops.attention.fla.utils import input_guard, is_amd
 
 BT_LIST = [8, 16, 32, 64, 128]
+
+
+def _rocm_l2norm_launch_config(T: int, D: int) -> tuple[int, int, int]:
+    """Deterministic Wave64 (CDNA3/gfx942) launch config for l2norm_fwd (D <= 512).
+
+    Avoids startup autotune overhead and HIP-graph issues while replacing the
+    NVIDIA-tuned (BT=16, num_warps=8, num_stages=3) defaults that oversubscribe
+    Wave64 warps per workgroup on small decode batches and under-pack tiles on
+    large prefill sweeps.
+    """
+    if D == 96:
+        if T <= 1024:
+            return 4, 1, 1
+        if T <= 2048:
+            return 16, 2, 1
+        if T <= 131072:
+            return 32, 4, 1
+        return 64, 8, 1
+    if D <= 64:
+        if T <= 1024:
+            return 8, 1, 1
+        if T <= 2048:
+            return 16, 2, 1
+        if T <= 131072:
+            return 32, 4, 1
+        return 64, 4, 1
+    if D <= 128:
+        if T <= 1024:
+            return 4, 1, 1
+        if T <= 2048:
+            return 8, 2, 1
+        if T <= 131072:
+            return 32, 4, 1
+        return 64, 8, 1
+    if D <= 256:
+        if T <= 2048:
+            return 8, 4, 1
+        return 32, 8, 1
+    if T <= 2048:
+        return 4, 4, 1
+    return 16, 8, 1
 
 
 # @triton.autotune(
@@ -27,20 +68,32 @@ def l2norm_fwd_kernel1(
     D,
     BD: tl.constexpr,
     eps,
+    EVEN_D: tl.constexpr = False,
+    USE_RSQRT: tl.constexpr = False,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     x += i_t * D
     y += i_t * D
     # Compute mean and variance
     cols = tl.arange(0, BD)
-    mask = cols < D
-    b_x = tl.load(x + cols, mask=mask, other=0.0).to(tl.float32)
+    if EVEN_D:
+        b_x = tl.load(x + cols).to(tl.float32)
+    else:
+        mask = cols < D
+        b_x = tl.load(x + cols, mask=mask, other=0.0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=0)
-    b_rstd = 1 / tl.sqrt(b_var + eps)
+    if USE_RSQRT:
+        b_rstd = tl.rsqrt(b_var + eps)
+    else:
+        b_rstd = 1 / tl.sqrt(b_var + eps)
     # tl.store(Rstd + i_t, rstd)
     # Normalize and apply linear transformation
-    b_y = b_x * b_rstd
-    tl.store(y + cols, b_y, mask=mask)
+    b_y = (b_x * b_rstd).to(y.dtype.element_ty)
+    if EVEN_D:
+        tl.store(y + cols, b_y)
+    else:
+        mask = cols < D
+        tl.store(y + cols, b_y, mask=mask)
 
 
 # @triton.autotune(
@@ -60,17 +113,81 @@ def l2norm_fwd_kernel(
     D: tl.constexpr,
     BT: tl.constexpr,
     BD: tl.constexpr,
+    EVEN_D: tl.constexpr = False,
+    USE_RSQRT: tl.constexpr = False,
 ):
-    i_t = tl.program_id(0).to(tl.int64)
-    o_t = i_t * BT + tl.arange(0, BT)
+    # Rebase pointers with scalar int64 CTA offset so 2D tile offsets stay int32
+    # (enabling 128-bit buffer_load_dwordx4 / buffer_store_dwordx4 on CDNA3).
+    t_start = tl.program_id(0).to(tl.int64) * BT
+    x_base = x + t_start * D
+    y_base = y + t_start * D
+    o_t = tl.arange(0, BT)
     o_d = tl.arange(0, BD)
-    m_x = (o_t[:, None] < T) & (o_d[None, :] < D)
-    p_x = x + o_t[:, None] * D + o_d[None, :]
-    p_y = y + o_t[:, None] * D + o_d[None, :]
-    b_x = tl.load(p_x, mask=m_x, other=0.0).to(tl.float32)
+    offs = o_t[:, None] * D + o_d[None, :]
+    full_t = t_start + BT <= T
+    if EVEN_D and full_t:
+        b_x = tl.load(x_base + offs).to(tl.float32)
+    elif EVEN_D:
+        m_t = o_t < (T - t_start)
+        b_x = tl.load(x_base + offs, mask=m_t[:, None], other=0.0).to(tl.float32)
+    else:
+        m_x = (o_t[:, None] < (T - t_start)) & (o_d[None, :] < D)
+        b_x = tl.load(x_base + offs, mask=m_x, other=0.0).to(tl.float32)
     b_var = tl.sum(b_x * b_x, axis=1)
-    b_y = b_x / tl.sqrt(b_var + eps)[:, None]
-    tl.store(p_y, b_y.to(p_y.dtype.element_ty), mask=m_x)
+    if USE_RSQRT:
+        b_y = b_x * tl.rsqrt(b_var + eps)[:, None]
+    else:
+        b_y = b_x / tl.sqrt(b_var + eps)[:, None]
+    b_out = b_y.to(y_base.dtype.element_ty)
+    if EVEN_D and full_t:
+        tl.store(y_base + offs, b_out)
+    elif EVEN_D:
+        m_t = o_t < (T - t_start)
+        tl.store(y_base + offs, b_out, mask=m_t[:, None])
+    else:
+        m_x = (o_t[:, None] < (T - t_start)) & (o_d[None, :] < D)
+        tl.store(y_base + offs, b_out, mask=m_x)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _l2norm_fwd_d96_kernel(
+    x,
+    y,
+    eps,
+    T,
+    BT: tl.constexpr,
+):
+    """Exact 64+32 unmasked split-vector L2-norm for D=96 on ROCm."""
+    t_start = tl.program_id(0).to(tl.int64) * BT
+    x_base = x + t_start * 96
+    y_base = y + t_start * 96
+    o_t = tl.arange(0, BT)
+    row_offs = o_t[:, None] * 96
+    c0 = tl.arange(0, 64)
+    c1 = 64 + tl.arange(0, 32)
+    full_t = t_start + BT <= T
+    if full_t:
+        b_x0 = tl.load(x_base + row_offs + c0[None, :]).to(tl.float32)
+        b_x1 = tl.load(x_base + row_offs + c1[None, :]).to(tl.float32)
+    else:
+        m_t = o_t < (T - t_start)
+        b_x0 = tl.load(
+            x_base + row_offs + c0[None, :], mask=m_t[:, None], other=0.0
+        ).to(tl.float32)
+        b_x1 = tl.load(
+            x_base + row_offs + c1[None, :], mask=m_t[:, None], other=0.0
+        ).to(tl.float32)
+    b_var = tl.sum(b_x0 * b_x0, axis=1) + tl.sum(b_x1 * b_x1, axis=1)
+    b_rstd = tl.rsqrt(b_var + eps)
+    b_y0 = (b_x0 * b_rstd[:, None]).to(y_base.dtype.element_ty)
+    b_y1 = (b_x1 * b_rstd[:, None]).to(y_base.dtype.element_ty)
+    if full_t:
+        tl.store(y_base + row_offs + c0[None, :], b_y0)
+        tl.store(y_base + row_offs + c1[None, :], b_y1)
+    else:
+        m_t = o_t < (T - t_start)
+        tl.store(y_base + row_offs + c0[None, :], b_y0, mask=m_t[:, None])
+        tl.store(y_base + row_offs + c1[None, :], b_y1, mask=m_t[:, None])
 
 
 def l2norm_fwd(
@@ -85,6 +202,8 @@ def l2norm_fwd(
         y = torch.empty_like(x, dtype=output_dtype)
     assert y.stride(-1) == 1
     T, D = x.shape[0], x.shape[-1]
+    if T == 0:
+        return y.view(x_shape_og)
     # rstd = torch.empty((T,), dtype=torch.float32, device=x.device)
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
@@ -93,30 +212,49 @@ def l2norm_fwd(
         raise RuntimeError("This layer doesn't support feature dim >= 64KB.")
 
     if D <= 512:
+        if is_amd and D == 96:
+            bt, num_warps, num_stages = _rocm_l2norm_launch_config(T, D)
+            _l2norm_fwd_d96_kernel[(triton.cdiv(T, bt),)](
+                x,
+                y,
+                eps,
+                T=T,
+                BT=bt,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+        else:
+            if is_amd:
+                bt, num_warps, num_stages = _rocm_l2norm_launch_config(T, D)
+            else:
+                bt, num_warps, num_stages = 16, 8, 3
 
-        def grid(meta):
-            return (triton.cdiv(T, meta["BT"]),)
-
-        l2norm_fwd_kernel[grid](
-            x,
-            y,
-            eps,
-            T=T,
-            D=D,
-            BD=BD,
-            BT=16,
-            num_warps=8,
-            num_stages=3,
-        )
+            l2norm_fwd_kernel[(triton.cdiv(T, bt),)](
+                x,
+                y,
+                eps,
+                T=T,
+                D=D,
+                BD=BD,
+                BT=bt,
+                EVEN_D=(BD == D),
+                USE_RSQRT=is_amd,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
     else:
+        num_warps = (2 if BD <= 1024 else 4) if is_amd else 8
+        num_stages = 1 if is_amd else 3
         l2norm_fwd_kernel1[(T,)](
             x,
             y,
             eps=eps,
             D=D,
             BD=BD,
-            num_warps=8,
-            num_stages=3,
+            EVEN_D=(BD == D),
+            USE_RSQRT=is_amd,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
 
     return y.view(x_shape_og)
