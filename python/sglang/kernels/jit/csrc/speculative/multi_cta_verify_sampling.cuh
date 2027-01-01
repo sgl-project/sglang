@@ -12,6 +12,7 @@
 #include <sgl_kernel/utils.cuh>
 
 #include <flashinfer/sampling.cuh>
+#include <tvm/ffi/optional.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -46,7 +47,7 @@ __global__ void pv_tree_walk_kernel(
     const IdType2* retrive_next_token,
     const IdType2* retrive_next_sibling,
     const DType* uniform_samples,
-    const DType* target_probs,
+    DType* target_probs,
     DType* draft_probs,
     int64_t* meta,
     uint32_t batch_size,
@@ -64,9 +65,11 @@ __global__ void pv_tree_walk_kernel(
   accept_index[bx * num_speculative_tokens] = last_accepted_retrive_idx;
   uint32_t num_accepted_tokens = 0;
   IdType2 cur_index = 0;
+  IdType2 reject_first_child = -1;
 
   for (uint32_t j = 1; j < num_speculative_tokens; ++j) {
-    cur_index = retrive_next_token[bx * num_draft_tokens + cur_index];
+    IdType2 first_child = retrive_next_token[bx * num_draft_tokens + cur_index];
+    cur_index = first_child;
     while (cur_index != -1) {
       IdType2 draft_index = retrive_index[bx * num_draft_tokens + cur_index];
       IdType2 draft_token_id = candidates[bx * num_draft_tokens + cur_index];
@@ -85,13 +88,23 @@ __global__ void pv_tree_walk_kernel(
         last_accepted_retrive_idx = draft_index;
         break;
       } else {
-        draft_probs[cur_prob_offset + draft_token_id] = target_probs[cur_prob_offset + draft_token_id];
+        if (draft_probs != nullptr) {
+          draft_probs[cur_prob_offset + draft_token_id] = target_prob_single;
+        }
         cur_index = retrive_next_sibling[bx * num_draft_tokens + cur_index];
       }
     }
-    if (cur_index == -1) break;
+    if (cur_index == -1) {
+      reject_first_child = first_child;
+      break;
+    }
   }
   accept_token_num[bx] = num_accepted_tokens;
+  if (draft_probs == nullptr && num_accepted_tokens != num_speculative_tokens - 1 && reject_first_child != -1) {
+    for (IdType2 c = reject_first_child; c != -1; c = retrive_next_sibling[bx * num_draft_tokens + c]) {
+      target_probs[cur_prob_offset + candidates[bx * num_draft_tokens + c]] = DType(0);
+    }
+  }
   meta[bx * kMetaWords + 0] = static_cast<int64_t>(cur_prob_offset);
   meta[bx * kMetaWords + 1] = static_cast<int64_t>(num_accepted_tokens);
   meta[bx * kMetaWords + 2] = static_cast<int64_t>(last_accepted_retrive_idx);
@@ -145,7 +158,12 @@ __global__ void __launch_bounds__(kTreeThreads) pv_tree_chunk_kernel(
   const uint32_t cur_prob_offset = static_cast<uint32_t>(meta[bx * kMetaWords + 0]);
   const uint32_t num_accepted_tokens = static_cast<uint32_t>(meta[bx * kMetaWords + 1]);
   const vec_t<DType, VEC_SIZE> relu = load_relu<VEC_SIZE, DType>(
-      target_probs, draft_probs, cur_prob_offset, num_accepted_tokens != num_speculative_tokens - 1, i, d);
+      target_probs,
+      draft_probs,
+      cur_prob_offset,
+      draft_probs != nullptr && num_accepted_tokens != num_speculative_tokens - 1,
+      i,
+      d);
   DType relu_q_minus_p[VEC_SIZE];
   DType prob_greater_than_threshold[VEC_SIZE];
   int valid_index[VEC_SIZE];
@@ -240,7 +258,7 @@ __global__ void __launch_bounds__(kTreeThreads) pv_tree_final_kernel(
         target_probs,
         draft_probs,
         cur_prob_offset,
-        num_accepted_tokens != num_speculative_tokens - 1,
+        draft_probs != nullptr && num_accepted_tokens != num_speculative_tokens - 1,
         static_cast<uint32_t>(chunk),
         d);
     DType aggregate_relu_q_minus_p = s_aggregate;
@@ -288,7 +306,7 @@ struct MultiCtaVerifyTree {
       tvm::ffi::TensorView uniform_samples,
       tvm::ffi::TensorView uniform_samples_for_final_sampling,
       tvm::ffi::TensorView target_probs,
-      tvm::ffi::TensorView draft_probs,
+      tvm::ffi::Optional<tvm::ffi::TensorView> draft_probs,
       tvm::ffi::TensorView meta,
       tvm::ffi::TensorView chunk_sums,
       tvm::ffi::TensorView chunk_max_valid,
@@ -315,11 +333,15 @@ struct MultiCtaVerifyTree {
         .verify(predicts);
     TensorMatcher({batch_size, draft_tokens}).with_dtype<float>().with_device(device).verify(uniform_samples);
     TensorMatcher({batch_size}).with_dtype<float>().with_device(device).verify(uniform_samples_for_final_sampling);
-    TensorMatcher({batch_size, draft_tokens, vocab_size})
-        .with_dtype<float>()
-        .with_device(device)
-        .verify(target_probs)
-        .verify(draft_probs);
+    TensorMatcher({batch_size, draft_tokens, vocab_size}).with_dtype<float>().with_device(device).verify(target_probs);
+    float* draft_probs_ptr = nullptr;
+    if (draft_probs.has_value()) {
+      TensorMatcher({batch_size, draft_tokens, vocab_size})
+          .with_dtype<float>()
+          .with_device(device)
+          .verify(draft_probs.value());
+      draft_probs_ptr = static_cast<float*>(draft_probs.value().data_ptr());
+    }
     TensorMatcher({batch_size, kMetaWords}).with_dtype<int64_t>().with_device(device).verify(meta);
     TensorMatcher({2, batch_size, nchunks}).with_dtype<float>().with_device(device).verify(chunk_sums);
     TensorMatcher({batch_size, nchunks}).with_dtype<int32_t>().with_device(device).verify(chunk_max_valid);
@@ -347,7 +369,7 @@ struct MultiCtaVerifyTree {
     auto* meta_ptr = static_cast<int64_t*>(meta.data_ptr());
     auto* sums_ptr = static_cast<float*>(chunk_sums.data_ptr());
     auto* valid_ptr = static_cast<int*>(chunk_max_valid.data_ptr());
-    const auto* target = static_cast<const float*>(target_probs.data_ptr());
+    auto* target = static_cast<float*>(target_probs.data_ptr());
 
     constexpr uint32_t walk_threads = 32;
     LaunchKernel((bs + walk_threads - 1) / walk_threads, walk_threads, dev)(
@@ -361,7 +383,7 @@ struct MultiCtaVerifyTree {
         static_cast<const int64_t*>(retrive_next_sibling.data_ptr()),
         static_cast<const float*>(uniform_samples.data_ptr()),
         target,
-        static_cast<float*>(draft_probs.data_ptr()),
+        draft_probs_ptr,
         meta_ptr,
         bs,
         spec,
@@ -373,7 +395,7 @@ struct MultiCtaVerifyTree {
         .enable_pdl(true)(
             chunk_kernel,
             target,
-            static_cast<const float*>(draft_probs.data_ptr()),
+            static_cast<const float*>(draft_probs_ptr),
             static_cast<const int64_t*>(meta_ptr),
             sums_ptr,
             valid_ptr,
@@ -386,7 +408,7 @@ struct MultiCtaVerifyTree {
             static_cast<int32_t*>(predicts.data_ptr()),
             static_cast<const float*>(uniform_samples_for_final_sampling.data_ptr()),
             target,
-            static_cast<const float*>(draft_probs.data_ptr()),
+            static_cast<const float*>(draft_probs_ptr),
             static_cast<const int64_t*>(meta_ptr),
             static_cast<const float*>(sums_ptr),
             static_cast<const int*>(valid_ptr),

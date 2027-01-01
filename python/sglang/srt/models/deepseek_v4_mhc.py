@@ -393,8 +393,10 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     )
 
     parts = bf16_parts = None
-    hopper_medium = get_platform().is_sm90 and 32 <= x_flat.shape[0] < 4096
-    min_bf16_rows = 16 if get_platform().device_sm == 103 else 32
+    hopper_medium = get_platform().is_sm90 and 2 <= x_flat.shape[0] < 4096
+    min_bf16_rows = (
+        2 if get_platform().is_sm90 else (16 if get_platform().device_sm == 103 else 32)
+    )
     if (
         x.is_cuda
         and x_flat.shape[0] >= min_bf16_rows
@@ -409,15 +411,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
 
     bf16_decode_grid = (
         bf16_parts is not None
-        and get_platform().is_sm100
-        and get_platform().device_sm != 107
+        and (
+            (get_platform().is_sm100 and get_platform().device_sm != 107)
+            or get_platform().is_sm90
+        )
         and x_flat.shape[0] <= 256
     )
     use_bf16_projection = bf16_parts is not None and (
         hopper_medium or bf16_decode_grid or 4096 <= x_flat.shape[0] <= 65536
     )
     hopper_fused_stats = get_platform().is_sm90 and (
-        x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
+        x.shape[0] == 1 or (bf16_parts is not None and 2 <= x.shape[0] <= 65536)
     )
     # gfx950 uses the fused Triton port at every row count (MI350X).
     use_fused_stats = _is_gfx95_supported or (
@@ -717,7 +721,7 @@ def can_fuse_post(cfg: HcConfig) -> bool:
     batch-invariant mode should do about it, are the caller's policy.
     """
     return (
-        get_platform().is_blackwell
+        (get_platform().is_blackwell or get_platform().is_sm90)
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
@@ -1060,11 +1064,47 @@ def run_moe_post(
         return HcState(updated, pre)
     if isinstance(out, MoEOutput):
         from sglang.srt.layers.moe import post_experts_all_reduce
-        from sglang.srt.layers.moe.utils import should_add_replicated_moe_output
+        from sglang.srt.layers.moe.utils import (
+            should_add_replicated_moe_output,
+            should_skip_post_experts_all_reduce,
+        )
 
         # The post boundary owns the sum; a replicated shared expert is added
         # after the reduction so it is counted only once across TP ranks.
         pieces = out
+        parallel = get_parallel()
+        if (
+            next is not None
+            and next.norm_fusable
+            and not pieces.shared_is_replicated
+            and fused_mhc_tp_ok(world_size)
+            and can_fuse_post(hc.cfg)
+            and can_fuse_all_reduce(residual.shape[0], hc.cfg.hidden)
+            and parallel.tp_size == world_size
+            and parallel.moe_ep_size == 1
+            and parallel.moe_tp_size == world_size
+            and not should_skip_post_experts_all_reduce(is_tp_path=True)
+        ):
+            partial = pieces.get_merged()
+            if (
+                partial.dtype == torch.bfloat16
+                and partial.is_contiguous()
+                and partial.shape == (residual.shape[0], hc.cfg.hidden)
+            ):
+                pre, post_mix, comb = _compute_triplet(
+                    hc, residual, stats_stream, precomputed
+                )
+                _, updated, normalized = ar_fusion.all_reduce_mhc_post_combine_norm(
+                    world_size=world_size,
+                    partial=partial,
+                    residual=residual,
+                    post=post_mix,
+                    comb=comb,
+                    pre=pre,
+                    norm_weight=next.norm.weight,
+                    eps=next.norm.variance_epsilon,
+                )
+                return HcState(updated, pre, HcNormed(normalized))
         out = post_experts_all_reduce(pieces.get_merged())
         if (
             pieces.shared is not None

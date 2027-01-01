@@ -69,6 +69,7 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     filter_moe_weight_param_global_expert,
     get_num_fused_shared_experts,
+    has_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -90,7 +91,7 @@ from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform, get_stream
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -409,9 +410,18 @@ class Glm4MoeSparseMoeBlock(nn.Module):
         nn.Module.__init__(self)
         self.top_k = config.num_experts_per_tok
         self.tp_size = get_parallel().tp_size
+        self.moe_ep_size = get_parallel().moe_ep_size
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_shared_experts = config.n_shared_experts
         self.num_fused_shared_experts = get_num_fused_shared_experts()
+        # Standard EP all-reduces per-rank shared outputs, so pre-scale by 1 / ep_size.
+        fused_shared_experts_scaling_factor = None
+        if (
+            self.moe_ep_size > 1
+            and self.num_fused_shared_experts > 0
+            and not has_per_rank_fused_shared_slots(self.num_fused_shared_experts)
+        ):
+            fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
         self.config = config
         self.layer_id = layer_id
@@ -456,7 +466,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             apply_routed_scaling_factor_on_output=getattr(
                 self.experts, "should_fuse_routed_scaling_factor_in_topk", False
             ),
-            fused_shared_experts_scaling_factor=1,
+            fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -1364,6 +1374,12 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
         return super().load_weights(weights)
 
     def _resolve_nextn_quant_config(self, config, quant_config):
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+                remap_nextn_exclusions,
+            )
+
+            quant_config = remap_nextn_exclusions(self, config, quant_config)
         if quant_config is None or quant_config.get_name() != "quark":
             return quant_config
 

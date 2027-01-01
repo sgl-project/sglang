@@ -22,7 +22,6 @@ from sglang.srt.layers.layer_boundary.adapters.attention import AttnTpContext
 from sglang.srt.model_executor import cuda_graph_config as cgc
 from sglang.srt.model_executor import model_runner as model_runner_mod
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner import prefill_cuda_graph_runner as pcgr_mod
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
@@ -64,6 +63,7 @@ def _extend_batch(num_tokens=64):
         input_ids=torch.arange(num_tokens),
         can_run_tbo=False,
         token_indices_to_pool=None,
+        mm_input_embeds=None,
         global_num_tokens_cpu=None,
     )
 
@@ -83,6 +83,7 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         self.replays = 0
         self.backend = SimpleNamespace(replay_session=nullcontext)
         self.enable_cp_bcg_capture = False
+        self._is_full_backend = False
         self._rank_barrier_shapes = frozenset()
         self._input_scattered_configured = True
         self.raw_num_tokens = 0
@@ -102,7 +103,7 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         pass
 
     def load_batch(self, forward_batch, **kwargs):
-        return SimpleNamespace(input_ids=forward_batch.input_ids), None
+        return SimpleNamespace(**vars(forward_batch)), None
 
     def _shape_key(self, static_num_tokens, forward_batch):
         return SimpleNamespace(variant_label=None)
@@ -192,9 +193,6 @@ class TestPrefillGraphReplayInputScattered(CustomTestCase):
             patch.object(mr, "get_global_dwdp_manager", lambda: None),
             patch.object(
                 mr, "_prefill_cuda_graph_allows_context_parallel", lambda *a: True
-            ),
-            patch.object(
-                pcgr_mod, "maybe_publish_prefill_shared_read_done", lambda *a: None
             ),
         ):
             return mr.ModelRunner._forward_raw(

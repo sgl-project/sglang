@@ -1,5 +1,7 @@
 //! Reasoning-content splitting for `--reasoning-parser`.
 
+mod muse;
+
 use std::sync::{Mutex, PoisonError};
 
 use dynamo_parsers::reasoning::{
@@ -23,6 +25,7 @@ fn build_reasoning_parser(server_name: &str) -> ReasoningParserWrapper {
         "deepseek-r1" | "step3p5" => "deepseek_r1",
         "kimi_k2" => "kimi_k25",
         "gpt-oss" => "gpt_oss",
+        "minimax-append-think" => "minimax_append_think",
         "nemotron_3" => "nemotron3",
         "interns1" => "qwen3",
         // Python forces reasoning for these; R1 is the same `<think>` parser, forced.
@@ -34,6 +37,7 @@ fn build_reasoning_parser(server_name: &str) -> ReasoningParserWrapper {
 
 enum Backend {
     Sglang(ThinkDetector),
+    Muse(muse::Muse),
     // Hosts keep splitters in `Sync` state; reached only via `get_mut`, so it never locks.
     Dynamo(Mutex<ReasoningParserWrapper>),
 }
@@ -42,6 +46,9 @@ impl Backend {
     fn new(name: &str, options: &ReasoningOptions) -> Self {
         if let Some(config) = think_config(name) {
             return Self::Sglang(ThinkDetector::new(config, options));
+        }
+        if name.eq_ignore_ascii_case("muse") {
+            return Self::Muse(muse::Muse::new(options));
         }
         let mut parser = build_reasoning_parser(name);
         match (name, options.force_reasoning) {
@@ -74,6 +81,7 @@ pub fn split_reasoning<T: Copy + TryInto<u32>>(
     };
     match Backend::new(name, options) {
         Backend::Sglang(mut detector) => detector.parse(text),
+        Backend::Muse(mut parser) => parser.consume(text, true),
         Backend::Dynamo(parser) => {
             let mut parser = parser.into_inner().unwrap_or_else(PoisonError::into_inner);
             // The one-shot parse ignores the seeded streaming state, so a forced
@@ -121,6 +129,7 @@ impl ReasoningStreamSplitter {
             .get_or_insert_with(|| Backend::new(name, options))
         {
             Backend::Sglang(detector) => detector.push(text),
+            Backend::Muse(parser) => parser.consume(text, false),
             Backend::Dynamo(parser) => {
                 let parser = parser.get_mut().unwrap_or_else(PoisonError::into_inner);
                 let split = parser.parse_reasoning_streaming_incremental(text, &u32_ids(token_ids));
@@ -134,6 +143,7 @@ impl ReasoningStreamSplitter {
         match self.backend.as_mut() {
             None => (String::new(), String::new()),
             Some(Backend::Sglang(detector)) => detector.finish(),
+            Some(Backend::Muse(parser)) => parser.consume("", true),
             Some(Backend::Dynamo(parser)) => {
                 let parser = parser.get_mut().unwrap_or_else(PoisonError::into_inner);
                 let tail = parser.finish_reasoning_stream();
@@ -168,6 +178,21 @@ mod tests {
         assert_eq!(
             (split.reasoning_text.as_str(), split.normal_text.as_str()),
             ("think", "ok")
+        );
+        let name = Some("minimax-append-think");
+        let options = ReasoningOptions::default();
+        assert_eq!(
+            split_reasoning(name, &options, "plan</think>ok", NO_IDS),
+            (String::new(), "<think>plan</think>ok".into())
+        );
+        let mut stream = ReasoningStreamSplitter::new(name, options);
+        assert_eq!(
+            stream.split("plan", NO_IDS),
+            (String::new(), "<think>plan".into())
+        );
+        assert_eq!(
+            stream.split("</think>ok", NO_IDS),
+            (String::new(), "</think>ok".into())
         );
         assert!(is_gemma4_reasoning_parser("gemma4"));
         assert!(is_gemma4_reasoning_parser("GEMMA4"));

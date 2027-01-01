@@ -137,7 +137,7 @@ impl ChatModel {
                 .map(|tokenizer| DeepSeekOutput::new(v41, tokenizer))
         };
         let (chat_encoding_spec, deepseek) = match formatter {
-            ChatFormatter::KimiK3 => (Some("kimi_k3"), None),
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => (Some("kimi_k3"), None),
             ChatFormatter::DeepSeekV4(tokenizer) => (Some("dsv4"), deepseek(false, tokenizer)),
             ChatFormatter::DeepSeekV41(tokenizer) => (Some("dsv41"), deepseek(true, tokenizer)),
             _ => (None, None),
@@ -390,9 +390,9 @@ impl ChatRequest {
     }
 }
 
-/// Fields that change behavior this module does not reproduce yet.
+/// Boolean flags whose default `false` needs no extra handling, but any other
+/// value changes behavior this module does not reproduce yet.
 const UNSUPPORTED_FIELDS: &[&str] = &[
-    "input_ids",
     "return_hidden_states",
     "return_routed_experts",
     "return_cached_tokens_details",
@@ -405,11 +405,18 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "return_sampling_mask",
     "return_flat_raw_output_top_logprobs",
     "return_flat_raw_sampling_mask",
+    "use_audio_in_video",
+];
+
+/// Non-boolean fields whose presence (any non-null value, including `false`)
+/// must decline to the full chat handler.
+const UNSUPPORTED_NON_BOOL_FIELDS: &[&str] = &[
+    "input_ids",
     "sampling_logprobs_mode",
     "video_config",
     "max_dynamic_patch",
     "min_dynamic_patch",
-    "use_audio_in_video",
+    "web_search_options",
 ];
 
 const TASKS: &[&str] = &[
@@ -452,6 +459,9 @@ pub fn lower_chat_value(
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
+        || UNSUPPORTED_NON_BOOL_FIELDS
+            .iter()
+            .any(|field| raw.get(*field).is_some_and(|v| !v.is_null()))
         || raw
             .get("messages")
             .and_then(Value::as_array)
@@ -565,6 +575,9 @@ pub fn lower_chat_value(
             // Python's reasoning parser raises on null content.
             if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
                 return Err(Unsupported("invalid_request"));
+            }
+            if last["content"].is_array() && parser.is_some() {
+                return Err(Unsupported("continue_final_message"));
             }
             Some(last["content"].as_str().unwrap_or_default().to_owned())
         }
@@ -856,9 +869,10 @@ fn validate(
         return invalid;
     }
     if !request.messages.iter().all(|message| {
-        crate::chat_protocol::valid_message(message, |part, _| {
-            crate::chat_protocol::text_part(part)
-        })
+        crate::chat_protocol::valid_message(
+            message,
+            crate::chat_protocol::text_or_assistant_thinking_part,
+        )
     }) {
         return invalid;
     }
@@ -1138,7 +1152,7 @@ impl ChatResponder {
             return Ok(Vec::new());
         }
         let mut events = match data {
-            Ok(content) => {
+            Ok(mut content) => {
                 if self.kimi_messages_stream
                     && !self.stream.started
                     && let Some(reply) = client_abort_reply(
@@ -1151,6 +1165,9 @@ impl ChatResponder {
                     return Err(reply);
                 }
                 self.stream.started = true;
+                if let Some(meta) = &mut content.meta_info {
+                    self.report_prompt_tokens(meta);
+                }
                 self.stream_frame(&content)
             }
             Err(error) => self.stream.error(error)?,
@@ -1168,15 +1185,15 @@ impl ChatResponder {
 
     fn stream_frame(&mut self, content: &GenerateResponse) -> Vec<String> {
         let index = u64::from(content.index.unwrap_or(0));
-        let mut meta = content.meta_info.clone().unwrap_or_default();
-        self.report_prompt_tokens(&mut meta);
-        self.stream.record(index, &meta);
+        let default_meta = GenerateMetaInfo::default();
+        let meta = content.meta_info.as_ref().unwrap_or(&default_meta);
+        self.stream.record(index, meta);
         let (finish_type, matched_stop) = finish_fields(meta.finish_reason.as_ref());
 
         let mut logprobs = None;
         if self.logprobs {
             let prev = self.stream.logprob_counts.get(&index).copied().unwrap_or(0);
-            let total = logprobs_length(&meta, prev, self.settings.incremental_streaming_output);
+            let total = logprobs_length(meta, prev, self.settings.incremental_streaming_output);
             if prev < total {
                 let incremental = self.settings.incremental_streaming_output;
                 let output = meta
@@ -1220,7 +1237,7 @@ impl ChatResponder {
         if let OutputParsing::DeepSeek(deepseek) = &mut self.parsing {
             let incremental = self.settings.incremental_streaming_output;
             let (delta, called) =
-                deepseek.stream(index, content, &meta, finish_type.as_deref(), incremental);
+                deepseek.stream(index, content, meta, finish_type.as_deref(), incremental);
             if called {
                 self.has_tool_calls.insert(index);
             }
@@ -1586,7 +1603,6 @@ mod tests {
             json!([{"role": "USER", "content": "hi"}]),
             json!([{"role": "bot", "content": "hi"}]),
             json!([{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}]}]),
             json!([{"role": "user", "content": [{"type": "tool_reference"}]}]),
             json!([{"role": "user", "content": [{"type": "text"}]}]),
             json!([{"role": "user", "content": 1}]),
@@ -1597,6 +1613,28 @@ mod tests {
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": null}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"type": null, "function": {}}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"arguments": 1}}]}]),
+        ] {
+            assert_eq!(
+                unsupported(messages.clone()),
+                Some("invalid_request"),
+                "{messages}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_thinking_parts_are_validated_by_role_and_payload() {
+        assert_eq!(
+            unsupported(json!([{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+                {"type": "reasoning", "text": "r", "thinking": null},
+                {"type": "text", "text": "a"},
+            ]}])),
+            None
+        );
+        for messages in [
+            json!([{"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}]),
+            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "text": "both"}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),
