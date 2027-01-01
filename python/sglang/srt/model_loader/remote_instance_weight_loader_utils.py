@@ -3,6 +3,7 @@
 import contextlib
 import enum
 import hashlib
+import json
 import logging
 import time
 from typing import List, Optional
@@ -215,29 +216,12 @@ def trigger_transferring_weights_request(
 
 def get_remote_instance_transfer_engine_info_per_rank(seed_url: str, rank: int):
     try:
-        response = requests.get(
-            f"{seed_url}/remote_instance_transfer_engine_info",
-            params={
-                "rank": rank,
-            },
-            headers=_seed_admin_headers(),
+        data = read_seed_metadata(
+            f"{seed_url}/remote_instance_transfer_engine_info", rank=rank
         )
-
-        if response.status_code == 200:
-            data = response.json()
-
-            if "remote_instance_transfer_engine_info" in data:
-                return data["remote_instance_transfer_engine_info"]
-            else:
-                logger.error(
-                    "Failed to get `remote_instance_transfer_engine_info` in response."
-                )
-                return None, None
-        else:
-            logger.error(f"request.get failed: {response.status_code}")
-            return None, None
-    except Exception as e:
-        logger.error(f"Exception: {e}")
+        return json.loads(data)["remote_instance_transfer_engine_info"]
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        logger.error("Failed to read seed transfer engine info: %s", exc)
         return None, None
 
 

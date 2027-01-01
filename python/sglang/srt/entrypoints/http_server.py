@@ -267,6 +267,7 @@ class _GlobalState:
     tokenizer_manager: Union[TokenizerManager, MultiTokenizerRouter]
     template_manager: TemplateManager
     scheduler_info: Dict
+    port_args: PortArgs | None = None
 
 
 _global_state: Optional[_GlobalState] = None
@@ -331,6 +332,7 @@ async def init_multi_tokenizer() -> ServerArgs:
             tokenizer_manager=tokenizer_manager,
             template_manager=template_manager,
             scheduler_info=scheduler_info,
+            port_args=port_args,
         )
     )
 
@@ -1446,6 +1448,20 @@ async def send_weights_to_remote_instance(
         return ORJSONResponse(content, status_code=200)
     else:
         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
+
+
+@app.get("/remote_instance_snapshot")
+async def remote_instance_snapshot(tag: str | None = None, version: str | None = None):
+    registry = (
+        _global_state.port_args.peer_registry if _global_state.port_args else None
+    )
+    if registry is None:
+        return Response(status_code=HTTPStatus.NOT_FOUND)
+    try:
+        data = registry.lookup(tag=tag, version=version)
+    except ValueError:
+        return Response(status_code=HTTPStatus.CONFLICT)
+    return Response(data, media_type="application/msgpack")
 
 
 @app.get("/remote_instance_transfer_engine_info")
@@ -3343,6 +3359,7 @@ def _setup_and_run_http_server(
             tokenizer_manager=tokenizer_manager,
             template_manager=template_manager,
             scheduler_info=scheduler_infos[0],
+            port_args=port_args,
         )
     )
 

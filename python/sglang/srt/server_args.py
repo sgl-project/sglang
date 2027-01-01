@@ -24,7 +24,7 @@ import logging
 import sys
 import tempfile
 import uuid
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import msgspec
 
@@ -188,6 +188,9 @@ from sglang.srt.arg_groups.fields.spec import (
     Spec,
 )
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
+
+if TYPE_CHECKING:
+    from sglang.srt.weight_cache.sources.peer import PeerRegistry
 
 # Re-exported like the imports above, but resolved on first use: importing them
 # eagerly is what the choices helpers avoid, and most processes never read them.
@@ -926,6 +929,7 @@ class PortArgs:
     # Stable token shared by all processes in one server instance, used to
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
+    peer_registry: PeerRegistry | None = dataclasses.field(default=None, repr=False)
 
     @staticmethod
     def init_new(

@@ -56,6 +56,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    remote_instance_seed_url,
     trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
     verify_nccl_param_names_digest,
@@ -3713,7 +3714,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         logger.info("Loading weights from remote instance ...")
         load_config = self.load_config
 
-        assert load_config.load_format == LoadFormat.REMOTE_INSTANCE, (
+        assert load_config.load_format in (
+            LoadFormat.REMOTE_INSTANCE,
+            RemoteInstanceModelLoader,
+        ), (
             f"Model loader {self.load_config.load_format} is not supported for "
             f"load format {load_config.load_format}"
         )
@@ -3773,7 +3777,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             success = self.load_model_from_remote_instance_by_transfer_engine(
                 model,
                 load_config.remote_instance_weight_loader_transfer_engine,
-                f"http://{load_config.remote_instance_weight_loader_seed_instance_ip}:{load_config.remote_instance_weight_loader_seed_instance_service_port}",
+                remote_instance_seed_url(load_config),
                 load_config.tp_rank,
             )
             if not success:
@@ -4917,6 +4921,22 @@ def get_model_loader(
         return RemoteModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.REMOTE_INSTANCE:
+        if (
+            load_config.remote_instance_weight_loader_backend
+            == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE
+        ):
+            from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+            from sglang.srt.weight_cache.sources.peer import PeerSource
+
+            # Only a TransferEngine seed without a snapshot endpoint can serve
+            # the legacy named-parameter protocol. Never fall back to disk.
+            source = PeerSource(load_config, required=True, allow_legacy=True)
+            return WeightSnapshotLoader(
+                dataclasses.replace(
+                    load_config, fallback_load_format=RemoteInstanceModelLoader
+                ),
+                sources=(source,),
+            )
         return RemoteInstanceModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.PRIVATE:

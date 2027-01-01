@@ -35,6 +35,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_resources,
     get_serving,
     get_spec,
     requested_model_path,
@@ -155,6 +156,7 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
             load_format_identity(load_config.load_format),
             load_format_identity(load_config.fallback_load_format),
             load_config.remote_instance_weight_loader_backend,
+            get_model().remote_instance_weight_loader_start_seed,
             load_config.weight_cache_mode,
             get_model().is_startup_weight_load_overlap,
             draft,
@@ -474,11 +476,20 @@ def load_model_with_memory_saver(
         GPU_MEMORY_TYPE_WEIGHTS,
         enable_cpu_backup=enable_cpu_backup,
     ):
-        loader = get_model_loader(
-            load_config=load_config,
-            model_config=model_config,
-        )
         device_config = DeviceConfig(device, gpu_id)
+        peer_seed = get_model().remote_instance_weight_loader_start_seed
+        if peer_seed:
+            from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+            from sglang.srt.weight_cache.sources.peer import PeerPublisher
+
+            loader = WeightSnapshotLoader(
+                load_config, publisher=PeerPublisher(load_config)
+            )
+        else:
+            loader = get_model_loader(
+                load_config=load_config,
+                model_config=model_config,
+            )
         if get_model().is_startup_weight_load_overlap:
             from sglang.srt.model_executor.model_runner_components.startup_weight_load import (
                 StartupWeightLoadManager,
@@ -497,6 +508,10 @@ def load_model_with_memory_saver(
                 model_config=model_config,
                 device_config=device_config,
             )
+        if peer_seed:
+            manifest = loader.publish_snapshot()
+            get_resources().peer_snapshot_version = manifest.version
+            logger.info("Published peer snapshot %s", manifest.version)
         if hasattr(loader, "remote_instance_transfer_engine_weight_info"):
             remote_instance_weight_info = (
                 loader.remote_instance_transfer_engine_weight_info
