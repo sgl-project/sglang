@@ -24,6 +24,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::discovery::{ModelId, WorkerId};
+use crate::policies_reorg::load_based::DeferredPrefill;
 use crate::policies_reorg::{Pick, PickError, PickRequest, Policy, Stage};
 use crate::state::kv_events::CacheNamespace;
 use crate::workers::{paired_prefills, Worker, WorkerRegistry};
@@ -64,8 +65,12 @@ impl EngineGroup {
         workers: &WorkerRegistry,
         request: &PickRequest<'_>,
     ) -> Result<Pick, PickError> {
-        self.pick_from(self.members(workers, request.model, request.stage), request)
-            .await
+        self.pick_from(
+            self.members(workers, request.model, request.stage),
+            request,
+            None,
+        )
+        .await
     }
 
     fn members(&self, workers: &WorkerRegistry, model: &ModelId, stage: Stage) -> Vec<Arc<Worker>> {
@@ -98,17 +103,21 @@ impl EngineGroup {
         engines
     }
 
-    async fn pick_from(
-        &self,
+    async fn pick_from<'p>(
+        &'p self,
         mut engines: Vec<Arc<Worker>>,
         request: &PickRequest<'_>,
+        pending: Option<&mut Option<DeferredPrefill<'p>>>,
     ) -> Result<Pick, PickError> {
         // Stable order so cursor-based policies see a consistent candidate list.
         engines.sort_by(|left, right| left.id.0.cmp(&right.id.0));
         if engines.is_empty() {
             return Err(PickError::NoCandidates);
         }
-        let pick = self.policy.pick(&engines, request).await?;
+        let pick = match pending {
+            Some(slot) => self.policy.pick_for_pair(&engines, request, slot).await?,
+            None => self.policy.pick(&engines, request).await?,
+        };
         if !engines
             .iter()
             .any(|engine| Arc::ptr_eq(engine, &pick.engine))
@@ -259,7 +268,7 @@ impl Bucket {
         let (prefill, decode) = match &self.groups {
             BucketGroups::Plain(group) => {
                 let engines = group.candidates(workers, request, Stage::Plain);
-                let plain = self.pick_from_group(group, Stage::Plain, engines, request);
+                let plain = self.pick_from_group(group, Stage::Plain, engines, request, None);
                 (plain.await?, None)
             }
             BucketGroups::Pd { prefill, decode } => {
@@ -276,8 +285,16 @@ impl Bucket {
                     return Err((stage, PickError::NoCandidates));
                 }
                 loop {
+                    // A rejected version group must not affect subsequent load estimates.
+                    let mut pending = None;
                     let prefill = self
-                        .pick_from_group(prefill, Stage::Prefill, prefills.clone(), request)
+                        .pick_from_group(
+                            prefill,
+                            Stage::Prefill,
+                            prefills.clone(),
+                            request,
+                            Some(&mut pending),
+                        )
                         .await?;
                     let group = prefill.engine.version_group();
                     let peers = decoders
@@ -286,10 +303,19 @@ impl Bucket {
                         .cloned()
                         .collect();
                     match self
-                        .pick_from_group(decode, Stage::Decode, peers, request)
+                        .pick_from_group(decode, Stage::Decode, peers, request, None)
                         .await
                     {
-                        Ok(decode) => break (prefill, Some(decode)),
+                        Ok(decode) => {
+                            if let Some(plan) = pending {
+                                plan.commit(
+                                    &prefill.engine.url,
+                                    request.token_ids,
+                                    request.cache_namespace,
+                                );
+                            }
+                            break (prefill, Some(decode));
+                        }
                         // A full group leaves the other version groups eligible.
                         Err((
                             _,
@@ -313,12 +339,13 @@ impl Bucket {
     }
 
     /// Scope the request to this bucket and role, then ask the group for one engine.
-    async fn pick_from_group(
+    async fn pick_from_group<'p>(
         &self,
-        group: &EngineGroup,
+        group: &'p EngineGroup,
         stage: Stage,
         engines: Vec<Arc<Worker>>,
         request: &BucketRequest<'_>,
+        pending: Option<&mut Option<DeferredPrefill<'p>>>,
     ) -> Result<Pick, (Stage, PickError)> {
         let request = PickRequest {
             model: request.model,
@@ -334,7 +361,7 @@ impl Bucket {
             routing_key: request.routing_key,
         };
         group
-            .pick_from(engines, &request)
+            .pick_from(engines, &request, pending)
             .await
             .map_err(|error| (stage, error))
     }
