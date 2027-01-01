@@ -6,9 +6,15 @@ import torch
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     select_candidate_block_ids,
     topk_among_blocks,
+    torch_topk,
 )
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
-from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import BlockIds
+from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import (
+    BlockIds,
+    _consume_tile_blocks,
+    _publish_tile_blocks,
+    _requests_in_tile,
+)
 from sglang.srt.layers.attention.dsv4.v41_indexer.types import get_tail_row_indices
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -148,6 +154,212 @@ class TestBlockIdsTail(CustomTestCase):
                 device="cpu",
             ).tolist(),
             [3, 4, 5, 6, 7],
+        )
+
+
+def _reference_publish_tile_blocks(
+    *,
+    data,
+    tile: slice,
+    logits: torch.Tensor,
+    blocks: torch.Tensor,
+    topk_blocks: int,
+    block_size: int,
+) -> None:
+    lens = data.compress_lens[tile]
+    for rows, lc in _requests_in_tile(data, tile):
+        scores = logits[rows, :lc]
+        scores.masked_fill_(
+            torch.arange(lc, device=logits.device)[None, :] >= lens[rows, None],
+            -torch.inf,
+        )
+        ids = select_candidate_block_ids(
+            logits=scores,
+            compress_lens=lens[rows, None],
+            topk_blocks=topk_blocks,
+            block_size=block_size,
+            topk_op=torch_topk,
+        )
+        blocks[rows, : ids.shape[1]] = ids
+
+
+def _reference_consume_tile_blocks(
+    *,
+    data,
+    tile: slice,
+    logits: torch.Tensor,
+    blocks: torch.Tensor,
+    block_size: int,
+    out: torch.Tensor,
+) -> None:
+    lens = data.compress_lens[tile]
+    starts = data.request_starts[tile]
+    for rows, lc in _requests_in_tile(data, tile):
+        positions = topk_among_blocks(
+            logits[rows, : -(-lc // block_size) * block_size],
+            lens[rows],
+            blocks[rows],
+            out.shape[1],
+            block_size=block_size,
+            topk_op=torch_topk,
+        )
+        out[rows] = torch.where(positions >= 0, positions + starts[rows, None], -1).to(
+            torch.int32
+        )
+
+
+class TestDenseBlocksTileTopk(CustomTestCase):
+    def _make_ragged_case(
+        self,
+        *,
+        rows_per_request: list[int],
+        lens_per_request: list[int],
+        padded_width: int,
+        seed: int = 0,
+    ):
+        gen = torch.Generator().manual_seed(seed)
+        num_rows = sum(rows_per_request)
+        logits = torch.full((num_rows, padded_width), float("nan"), dtype=torch.float32)
+        compress_lens_list: list[int] = []
+        starts_list: list[int] = []
+        col_offset = 0
+        row_cursor = 0
+        for nr, lc in zip(rows_per_request, lens_per_request):
+            for _ in range(nr):
+                length = (
+                    0
+                    if lc == 0
+                    else int(torch.randint(0, lc + 1, (1,), generator=gen).item())
+                )
+                compress_lens_list.append(length)
+                starts_list.append(col_offset)
+                if length > 0:
+                    perm = torch.randperm(length, generator=gen).to(torch.float32)
+                    logits[row_cursor, :length] = perm * 0.01 - 1.0
+                row_cursor += 1
+            col_offset += lc
+
+        data = SimpleNamespace(
+            rows_per_request=rows_per_request,
+            lens_per_request=lens_per_request,
+            compress_lens=torch.tensor(compress_lens_list, dtype=torch.int32),
+            request_starts=torch.tensor(starts_list, dtype=torch.int32),
+            num_rows=num_rows,
+        )
+        return data, logits
+
+    def _assert_tile_matches_reference(
+        self,
+        *,
+        data,
+        logits: torch.Tensor,
+        tiles: list[slice],
+        topk_blocks: int,
+        block_size: int,
+        topk: int,
+    ) -> None:
+        max_len = max(data.lens_per_request, default=0)
+        width = min(topk_blocks, -(-max_len // block_size))
+        blocks_ref = torch.full((data.num_rows, width), -1, dtype=torch.int32)
+        blocks_vec = torch.full((data.num_rows, width), -1, dtype=torch.int32)
+        out_ref = torch.full((data.num_rows, topk), -1, dtype=torch.int32)
+        out_vec = torch.full((data.num_rows, topk), -1, dtype=torch.int32)
+
+        for tile in tiles:
+            _reference_publish_tile_blocks(
+                data=data,
+                tile=tile,
+                logits=logits[tile].clone(),
+                blocks=blocks_ref[tile],
+                topk_blocks=topk_blocks,
+                block_size=block_size,
+            )
+            _publish_tile_blocks(
+                data=data,
+                tile=tile,
+                logits=logits[tile].clone(),
+                blocks=blocks_vec[tile],
+                topk_blocks=topk_blocks,
+                block_size=block_size,
+                topk_op=torch_topk,
+            )
+
+            _reference_consume_tile_blocks(
+                data=data,
+                tile=tile,
+                logits=logits[tile].clone(),
+                blocks=blocks_ref[tile],
+                block_size=block_size,
+                out=out_ref[tile],
+            )
+            _consume_tile_blocks(
+                data=data,
+                tile=tile,
+                logits=logits[tile].clone(),
+                blocks=blocks_vec[tile],
+                block_size=block_size,
+                out=out_vec[tile],
+                topk_op=torch_topk,
+            )
+
+        for row in range(data.num_rows):
+            self.assertEqual(
+                sorted(blocks_ref[row].tolist()),
+                sorted(blocks_vec[row].tolist()),
+                f"published candidate blocks differ at row {row}",
+            )
+            self.assertEqual(
+                sorted(out_ref[row].tolist()),
+                sorted(out_vec[row].tolist()),
+                f"consumed top-k positions differ at row {row}",
+            )
+
+    def test_ragged_multi_request_with_zero_lens_and_nan_padding(self):
+        data, logits = self._make_ragged_case(
+            rows_per_request=[2, 1, 6, 4, 11, 3, 7],
+            lens_per_request=[0, 1, 7, 8, 65, 0, 260],
+            padded_width=320,
+            seed=42,
+        )
+        self._assert_tile_matches_reference(
+            data=data,
+            logits=logits,
+            tiles=[slice(0, 13), slice(13, data.num_rows)],
+            topk_blocks=16,
+            block_size=8,
+            topk=32,
+        )
+
+    def test_short_batch_narrower_than_topk_blocks_and_padded_logits(self):
+        data, logits = self._make_ragged_case(
+            rows_per_request=[3, 5, 4],
+            lens_per_request=[0, 8, 19],
+            padded_width=128,
+            seed=7,
+        )
+        self._assert_tile_matches_reference(
+            data=data,
+            logits=logits,
+            tiles=[slice(0, 4), slice(4, 12)],
+            topk_blocks=64,
+            block_size=8,
+            topk=16,
+        )
+
+    def test_all_zero_length_tile_is_noop(self):
+        data, logits = self._make_ragged_case(
+            rows_per_request=[4, 3],
+            lens_per_request=[0, 0],
+            padded_width=64,
+            seed=99,
+        )
+        self._assert_tile_matches_reference(
+            data=data,
+            logits=logits,
+            tiles=[slice(0, 7)],
+            topk_blocks=16,
+            block_size=8,
+            topk=16,
         )
 
 
