@@ -442,19 +442,18 @@ async def benchmark(
     if is_multi_turn:
         outputs = [x for output in outputs for x in output]
 
-    # Stop profiler (only if profile_steps was not provided, as it auto-stops)
-    if args.profile and args.profile_steps is None:
+    # A finite step count stops the profiler automatically.
+    if args.profile and args.profile_steps is None and args.profile_num_steps is None:
         if args.pd_separated:
             if pd_profile_urls:
                 await call_profile_pd(pd_profile_urls, "stop", args)
         else:
-            if args.profile_num_steps is None:
-                print("Stopping profiler...")
-                profile_output = await async_request_profile(
-                    api_url=base_url + "/stop_profile", args=args
-                )
-                if profile_output.success:
-                    print("Profiler stopped")
+            print("Stopping profiler...")
+            profile_output = await async_request_profile(
+                api_url=base_url + "/stop_profile", args=args
+            )
+            if profile_output.success:
+                print("Profiler stopped")
 
     if pbar is not None:
         pbar.close()
