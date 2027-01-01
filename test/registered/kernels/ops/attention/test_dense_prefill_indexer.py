@@ -5,6 +5,8 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+    _candidate_row_lens_kernel,
+    candidate_row_lens,
     candidate_topk,
     topk_among_blocks,
 )
@@ -939,6 +941,68 @@ class TestCandidateScores(CustomTestCase):
         for chunk in chunks:
             self.assertFalse(chunk.candidate_only)
             self.assertTrue(torch.equal(chunk.scores, expected[chunk.tok]))
+
+
+class TestCandidateRowLens(CustomTestCase):
+    """Both outputs match their definitions, from one binary for every input."""
+
+    WIDTHS = (1, 7, 8, 64, 2048)
+    ROW_COUNTS = (1, 2, 5, 16, 17, 300, 4096)
+
+    @staticmethod
+    def reference(lens, topk):
+        lens = lens.long()
+        nblocks = (lens + 7) // 8
+        kept = nblocks.clamp(max=topk)
+        valid = 8 * (kept - 1) + (lens - 1) % 8 + 1
+        return nblocks.int(), torch.where(lens > 0, valid, 0).int()
+
+    @staticmethod
+    def compiled_binaries(kernel):
+        caches = getattr(kernel, "device_caches", None)
+        if caches is None:
+            return None
+        return sum(
+            len(v[0]) if isinstance(v, tuple) else len(v) for v in caches.values()
+        )
+
+    def check(self, lens, topk):
+        nblocks, valid = candidate_row_lens(lens, topk)
+        want_nblocks, want_valid = self.reference(lens, topk)
+        torch.testing.assert_close(nblocks, want_nblocks)
+        torch.testing.assert_close(valid, want_valid)
+
+    def test_matches_reference(self):
+        g = torch.Generator().manual_seed(17)
+        lens = (
+            torch.cat(
+                [
+                    torch.tensor([0, 1, 7, 8, 9, 15, 16, 17, 2**20 - 1, 2**20]),
+                    torch.randint(0, 2**20, (257,), generator=g),
+                ]
+            )
+            .int()
+            .cuda()
+        )
+        for topk in self.WIDTHS:
+            with self.subTest(topk=topk):
+                self.check(lens, topk)
+
+    def test_one_binary_serves_every_input(self):
+        kernel = _candidate_row_lens_kernel
+        self.check(torch.zeros(1, dtype=torch.int32).cuda(), 2048)
+        before = self.compiled_binaries(kernel)
+        if before is None:
+            self.skipTest("Triton JITFunction exposes no device_caches")
+        g = torch.Generator().manual_seed(23)
+        for rows in self.ROW_COUNTS:
+            buf = torch.randint(0, 2**20, (rows + 1,), generator=g).int().cuda()
+            # buf[1:] starts at an address that is not 16-byte aligned.
+            for lens in (buf[:rows], buf[1:]):
+                for topk in self.WIDTHS:
+                    with self.subTest(rows=rows, topk=topk):
+                        self.check(lens, topk)
+        self.assertEqual(self.compiled_binaries(kernel), before)
 
 
 if __name__ == "__main__":

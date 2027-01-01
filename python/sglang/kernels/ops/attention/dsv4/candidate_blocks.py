@@ -22,13 +22,17 @@ from .topk import plan_topk_v2, topk_transform_paged_v2
 from .utils import make_name
 
 
-@triton.jit(do_not_specialize=["ROWS"])
+# One binary for every row count, kept-block width and lengths alignment.
+@triton.jit(
+    do_not_specialize=["ROWS", "TOPK"],
+    do_not_specialize_on_alignment=["LENS"],
+)
 def _candidate_row_lens_kernel(
     LENS,
     NBLOCKS,
     VALID,
     ROWS,
-    TOPK: tl.constexpr,
+    TOPK,
     BLOCK: tl.constexpr,
     TILE: tl.constexpr,
     USE_PDL: tl.constexpr,
