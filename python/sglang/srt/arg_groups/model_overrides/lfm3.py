@@ -19,8 +19,23 @@ logger = logging.getLogger(__name__)
 def _lfm3_overrides(server_args: Any, hf_config: Any) -> dict:
     """LFM3 attention defaults: FlashInfer on CUDA, aiter on HIP."""
     cfg = resolving_view(server_args)
-    if cfg.speculative_algorithm is not None:
-        raise ValueError("LFM3 does not support speculative decoding yet.")
+    spec_algo = getattr(cfg.speculative_algorithm, "name", cfg.speculative_algorithm)
+    if spec_algo is not None:
+        if str(spec_algo).upper() != "DFLASH":
+            raise ValueError(
+                "LFM3 only supports DFLASH speculative decoding "
+                f"(got {spec_algo!r})."
+            )
+        archs = getattr(hf_config, "architectures", None) or []
+        supported_dflash_archs = {
+            "Lfm3ForCausalLM",
+            "Lfm3VlForConditionalGeneration",
+        }
+        if archs and not supported_dflash_archs.intersection(archs):
+            raise ValueError(
+                "LFM3 DFLASH speculative decoding is currently supported for "
+                f"{sorted(supported_dflash_archs)} only (got {archs})."
+            )
     if cfg.attn_dp_size > 1:
         raise ValueError("LFM3 does not support DP attention yet.")
     updates = {}

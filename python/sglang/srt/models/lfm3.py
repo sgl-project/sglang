@@ -31,6 +31,7 @@ from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
 )
 from sglang.srt.configs.lfm3 import Lfm3Config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.attention.mamba.mamba2_metadata import Mamba2Metadata
 from sglang.srt.layers.layer_boundary import append_stages, declare_attn, declare_ffn
 from sglang.srt.layers.layer_boundary.output import OutputTransform
@@ -68,6 +69,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
+from sglang.srt.models.utils import configure_dflash_capture
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils.device import get_compiler_backend
 
@@ -590,6 +592,57 @@ class Lfm3ShortConv(nn.Module):
             conv_state.dtype
         )
 
+    def _conv_target_verify(
+        self,
+        proj: torch.Tensor,
+        conv_state: torch.Tensor,
+        mamba_indices: torch.Tensor,
+        intermediate_conv_window: torch.Tensor,
+        draft_token_num: int,
+        scratch_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """C-gated short conv over a TARGET_VERIFY block.
+
+        The persistent conv state must not advance with rejected draft tokens.
+        Compute every block token from the pre-verify state, record each step's
+        rolling window in the speculative tape, and let the Mamba verify commit
+        scatter the accepted step back into ``conv_state``. Mirrors the CuTe
+        prefill kernel's fp32 accumulation and C-gate multiplication.
+        """
+        dim = self.hidden_size_per_partition
+        K = self.conv_kernel
+        T = int(draft_token_num)
+        if T <= 0 or proj.shape[0] % T != 0:
+            raise ValueError(
+                "LFM3 TARGET_VERIFY token count mismatch: "
+                f"proj={tuple(proj.shape)}, draft_token_num={T}."
+            )
+        bs = proj.shape[0] // T
+        B_gate, C_gate, x = proj.chunk(3, dim=-1)
+        # CuTe prefill computes B*x and the convolution in fp32.
+        bx = (B_gate.float() * x.float()).view(bs, T, dim).transpose(1, 2)
+        state = conv_state[mamba_indices[:bs]].float()
+        full = torch.cat([state, bx], dim=-1)  # [bs, dim, (K-1) + T]
+        windows = full.unfold(-1, K, 1)  # [bs, dim, T, K]
+        conv = (windows * self.conv_weight.float()[None, :, None, :]).sum(dim=-1)
+        if self.conv_bias is not None:
+            conv = conv + self.conv_bias.float()[None, :, None]
+        c_gate = C_gate.view(bs, T, dim).transpose(1, 2).float()
+        out = (conv * c_gate).to(proj.dtype).transpose(1, 2).reshape(bs * T, dim)
+
+        if scratch_rows is None:
+            scratch_rows = torch.arange(bs, dtype=torch.int32, device=proj.device)
+        scratch_rows = scratch_rows[:bs]
+        # Step t's post-token state is the last K-1 inputs ending at token t:
+        # columns t+1 .. t+K-1 of [state | bx]. Write all steps into the
+        # speculative tape in one indexed launch. Overlapping tape columns hold
+        # the same bx values, so the deduplicated view stays consistent.
+        post = full.unfold(-1, K - 1, 1)[:, :, 1 : 1 + T, :]
+        post = post.permute(0, 2, 1, 3).to(intermediate_conv_window.dtype)
+        steps = torch.arange(T, device=post.device)
+        intermediate_conv_window[scratch_rows[:, None], steps[None, :]] = post
+        return out
+
     def _conv_decode(
         self,
         proj: torch.Tensor,
@@ -654,6 +707,20 @@ class Lfm3ShortConv(nn.Module):
                     metadata.mamba_track_indices,
                     forward_batch.batch_size,
                 )
+        elif forward_batch.forward_mode.is_target_verify():
+            if not hasattr(layer_cache, "intermediate_conv_window"):
+                raise RuntimeError(
+                    "LFM3 TARGET_VERIFY requires the speculative Mamba conv tape; "
+                    "the pool was built without speculative_num_draft_tokens."
+                )
+            conv_out = self._conv_target_verify(
+                proj,
+                conv_state,
+                mamba_indices,
+                layer_cache.intermediate_conv_window[0],
+                forward_batch.spec_info.draft_token_num,
+                scratch_rows=getattr(metadata, "verify_scratch_rows", None),
+            )
         else:
             self._maybe_track_conv_prefill(proj, conv_state, metadata)
             conv_out = self._conv_prefill(
@@ -765,9 +832,12 @@ class Lfm3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        capture_output=None,
         **kwargs,
     ) -> torch.Tensor:
-        hidden_states = self.operator_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.operator_boundary.prepare(
+            hidden_states, forward_batch, capture=capture_output
+        )
         if not forward_batch.forward_mode.is_idle():
             if self.is_attention_layer:
                 hidden_states = self.self_attn(positions, hidden_states, forward_batch)
@@ -819,6 +889,7 @@ class Lfm3Model(nn.Module):
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
         self.embedding_norm = RMSNorm(config.hidden_size, eps=config.norm_eps)
+        self.layers_to_capture: list[int] = []
 
     def forward(
         self,
@@ -832,15 +903,30 @@ class Lfm3Model(nn.Module):
         )
 
         residual_batch.start(forward_batch)
-        for layer in self.layers:
+        aux_hidden_states = AuxHiddenStateList()
+        for i, layer in enumerate(self.layers):
             hidden_states = layer(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
+                capture_output=(
+                    aux_hidden_states.capture if i in self.layers_to_capture else None
+                ),
             )
-        return residual_batch.final_norm(
-            hidden_states, forward_batch, self.embedding_norm, skip_empty=True
+        hidden_states = residual_batch.final_norm(
+            hidden_states,
+            forward_batch,
+            self.embedding_norm,
+            capture=(
+                aux_hidden_states.capture
+                if len(self.layers) in self.layers_to_capture
+                else None
+            ),
+            skip_empty=True,
         )
+        if len(aux_hidden_states) == 0:
+            return hidden_states
+        return hidden_states, aux_hidden_states
 
 
 class Lfm3ForCausalLM(nn.Module):
@@ -873,6 +959,7 @@ class Lfm3ForCausalLM(nn.Module):
             )
         self.logits_processor = LogitsProcessor(config)
         self.num_attention_layers = self.model.num_attention_layers
+        self.capture_aux_hidden_states = False
 
     def get_num_kv_cache_layers(self) -> int:
         return self.num_attention_layers
@@ -889,6 +976,9 @@ class Lfm3ForCausalLM(nn.Module):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
 
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]):
+        configure_dflash_capture(self, layer_ids)
+
     @torch.no_grad()
     def forward(
         self,
@@ -899,8 +989,11 @@ class Lfm3ForCausalLM(nn.Module):
         **kwargs,
     ):
         hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states and isinstance(hidden_states, tuple):
+            hidden_states, aux_hidden_states = hidden_states
         return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
 
     def load_weights(

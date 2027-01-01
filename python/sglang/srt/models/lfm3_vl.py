@@ -150,6 +150,21 @@ class Lfm3VlForConditionalGeneration(Lfm3VisionFeaturesMixin, nn.Module):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.language_model.model.embed_tokens
 
+    @property
+    def lm_head(self):
+        return self.language_model.lm_head
+
+    @property
+    def capture_aux_hidden_states(self) -> bool:
+        return self.language_model.capture_aux_hidden_states
+
+    @capture_aux_hidden_states.setter
+    def capture_aux_hidden_states(self, value: bool) -> None:
+        self.language_model.capture_aux_hidden_states = value
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self.language_model.set_dflash_layers_to_capture(layer_ids)
+
     def forward(
         self,
         input_ids: torch.Tensor,
