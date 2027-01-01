@@ -19,7 +19,7 @@ from sglang.kernels.ops.elementwise.elementwise import (  # noqa: E402
 )
 from sglang.test.ci.ci_register import register_amd_ci  # noqa: E402
 
-register_amd_ci(est_time=30, stage="stage-b", runner_config="1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 DEVICE = "cuda"
 # Decode, the 32-row scale tiles, the 256-row scale padding and prefill chunks.
@@ -85,3 +85,9 @@ def test_edge_blocks():
     attn[-1, 64:96] *= 1e4  # large blocks
     gate[1, 0, :32] = -100.0  # sigmoid underflow
     _check(attn, gate)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v"]))
