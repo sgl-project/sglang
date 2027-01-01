@@ -574,7 +574,7 @@ class PixtralHFMLP(nn.Module):
 
 
 class VisionLanguageAdapter(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, dim: int):
+    def __init__(self, args: VisionEncoderArgs, dim: int, gelu_approximate="none"):
         super().__init__()
         assert isinstance(args, VisionEncoderArgs)
         self.w_in = nn.Linear(
@@ -582,7 +582,7 @@ class VisionLanguageAdapter(nn.Module):
             dim,
             bias=args.adapter_bias,
         )
-        self.gelu = nn.GELU()
+        self.gelu = nn.GELU(approximate=gelu_approximate)
         self.w_out = nn.Linear(dim, dim, bias=args.adapter_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

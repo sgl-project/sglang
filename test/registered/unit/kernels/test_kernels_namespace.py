@@ -74,6 +74,9 @@ def test_platform_detection_distinguishes_musa_cuda_alias(
     )
     if musa_available is not None:
         torch.musa = SimpleNamespace(is_available=lambda: musa_available)
+    # detect(use_cache=False) still publishes its result. Restore the real
+    # platform so a later JIT launch cannot pick the simulated toolchain.
+    monkeypatch.setattr("sglang.kernels.spec._DETECTED_PLATFORM", None)
     monkeypatch.setitem(sys.modules, "torch", torch)
     assert PlatformInfo.detect(use_cache=False).device_type == expected_device
 
@@ -111,6 +114,7 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.mamba.mamba_state_scatter_triton', "
         "'sglang.srt.hardware_backend.sail.kernels.kda', 'pla', "
         "'sglang.srt.platforms', "
+        "'sglang.kernels.ops.attention.ling.csa_mqa', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
@@ -185,6 +189,17 @@ def test_backend_directories_register_their_backend():
         )
         if expected is not None or spec.backend in directory_backends.values():
             assert spec.backend is expected, spec
+
+
+def test_ling_csa_kernel_inventory():
+    impls = {
+        "prepare_verify_members": KernelBackend.TRITON,
+        "commit_verify_pending_cuda": KernelBackend.TRITON,
+    }
+    for name, backend in impls.items():
+        op = K.registry.get_backend(f"attention.ling_csa_{name}", backend)
+        assert op.is_available(_SM90) and op.is_available(_SM100)
+        assert not op.is_available(_CPU) and not op.is_available(_HIP)
 
 
 def test_tlx_kernels_register_the_tlx_backend():
@@ -291,13 +306,13 @@ def test_reclassified_public_entry_points_are_inventoried():
         "activation.kimi_k3_situ_and_mul",
         "quantization.sail_mxfp4",
         "moe.gemma4_routing",
+        "moe.w4a16_expert_routing",
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",
-        "kv_canary.plan.api",
+        "kv_canary.plan.offsets_kernel",
         "kv_canary.write",
         "kv_canary.verify",
-        "kv_canary.scatter_req_token_ids",
         "mm.process.resize",
         "speculative.row_argmax",
         "speculative.domino_rollout_fused",
@@ -378,6 +393,19 @@ def test_deep_select_spec_matches_wrapper_architectures():
     assert spec.capabilities == frozenset(
         Cap.cuda(min_sm=sm, max_sm=sm) for sm in deep_select.SUPPORTED_CUDA_ARCHS
     )
+
+
+def test_ulysses_fp8_registered_as_sm89_plus():
+    sm86 = PlatformInfo("cuda", 8, 6)
+    sm89 = PlatformInfo("cuda", 8, 9)
+    for fn in ("quantize_records", "dequantize_records"):
+        spec = K.registry.get_backend(
+            f"quantization.ulysses_fp8_{fn}", KernelBackend.TRITON
+        )
+        assert not spec.is_available(sm86)
+        assert not spec.is_available(_HIP)
+        assert spec.is_available(sm89)
+        assert spec.is_available(_SM90)
 
 
 if __name__ == "__main__":

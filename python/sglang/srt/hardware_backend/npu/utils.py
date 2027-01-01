@@ -306,10 +306,37 @@ def set_default_server_args(args: "ServerArgs"):
             )
 
 
-@_call_once
+def _with_npu_models(init_runtime):
+    init_once = _call_once(init_runtime)
+
+    @functools.wraps(init_runtime)
+    def initialize():
+        init_once()
+        # ModelRunner imports this module before the worker publishes its
+        # config. Parallel bootstrap calls us again with the target selected.
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_exec,
+            process_model_config,
+        )
+
+        if (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().kernel.attention_backend == "dsv4"
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
+                maybe_configure_bf16,
+            )
+
+            maybe_configure_bf16(process_model_config())
+
+    return initialize
+
+
+@_with_npu_models
 def init_npu_backend():
     """
-    Initialize NPU backend. This function should be called only once.
+    Initialize the process runtime once and register worker models when configured.
     """
 
     assert _is_npu, "NPU backend initialization called on non-NPU device."
@@ -349,6 +376,9 @@ def init_npu_backend():
         # The SoC query initializes NPU state; defer it until device selection.
         torch_npu.npu._lazy_call(configure_internal_format)
     torch_npu.npu.set_compile_mode(jit_compile=False)
+
+    # Register the expert format and runner contract before MoE layer construction.
+    from sglang.srt.hardware_backend.npu.moe import paged_experts  # noqa: F401
 
 
 def _is_nz_aligned(tensor: torch.Tensor) -> bool:

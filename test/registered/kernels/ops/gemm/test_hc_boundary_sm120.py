@@ -93,8 +93,21 @@ def test_hc_boundary_matches_combine_then_mix(rows: int):
     assert torch.equal(again[0], mixed)
     assert torch.equal(again[3], cur_gate)
 
+    # A row's result must not depend on the batch it rides in.
+    alone = hc_boundary_sm120(
+        residual[:2],
+        cur["norm_w"],
+        cur["down"],
+        cur["up"],
+        cur["inject"],
+        EPS,
+        combine=(block_out[:2], gate[:2]),
+    )
+    for got, want in zip(alone, (mixed, combined, normed, cur_gate)):
+        assert torch.equal(got, want[:2])
 
-@pytest.mark.parametrize("rows", [1, 4, 8])
+
+@pytest.mark.parametrize("rows", [1, 4, 8, 16])
 @torch.inference_mode()
 def test_hc_boundary_cuda_graph(rows: int):
     gen = torch.Generator(device="cuda").manual_seed(600 + rows)

@@ -147,6 +147,31 @@ class TestHiCacheL3ObjectLayout(CustomTestCase):
                     if spec.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                         self.assertEqual(entry["trailing_pages"], 3)
 
+    def test_hybrid_layout_lists_shared_and_sharded_keys(self):
+        from sglang.srt.mem_cache.hybrid_cache import linker_pool_assembler
+
+        store = self._store(mla_suffix="tp1_pp0")
+        store.is_mla_backend = False
+        store.direct_tp_suffixes = ("tp0_pp0", "tp1_pp0")
+        store.pool_suffixes = {PoolName.KV: "tpshared_v1_pp0"}
+        for name in (PoolName.KV, PoolName.MAMBA):
+            store.registered_pools[name] = linker_pool_assembler.DevicePoolEntry(
+                name=name,
+                indices_from_pool=name,
+                device_pool=None,
+                components=[[torch.empty(1)]],
+                layer_mapping={0: 0},
+                page_size=64,
+                rows_are_pages=True,
+            )
+        layout = store.describe_l3_object_layout(
+            sidecar_pool_specs=(), window_trailing_pages={}, page_size=64
+        )
+        self.assertTrue(layout["enabled"])
+        kv, state = layout["hicache_object_layout"]["pools"]
+        self.assertEqual(kv["suffixes"], ["_tpshared_v1_pp0_k"])
+        self.assertEqual(state["suffixes"], ["_tp0_pp0_mamba", "_tp1_pp0_mamba"])
+
     def test_primary_multibuffer_still_describes_one_object(self):
         """A layer-first MLA page packs several buffers into one physical key."""
         store = self._store()

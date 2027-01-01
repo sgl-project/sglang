@@ -80,6 +80,25 @@ def _triton_softmax_module():
     return softmax_triton
 
 
+@functools.cache
+def _is_npu() -> bool:
+    return PlatformInfo.detect().device_type == "npu"
+
+
+@functools.cache
+def _get_softmax_jit():
+    from sglang.kernels.ops.sampling import softmax_jit
+
+    return softmax_jit
+
+
+@functools.cache
+def _get_argmax_jit():
+    from sglang.kernels.ops.sampling import argmax_jit
+
+    return argmax_jit
+
+
 def softmax(
     logits: torch.Tensor,
     temperatures: Optional[torch.Tensor] = None,
@@ -92,11 +111,8 @@ def softmax(
     ``temperatures`` holds one value per request, each covering ``rows_per_request``
     consecutive rows.
     """
-    import torch
-
     if logits.is_cuda and _use_jit_softmax():
-        from sglang.kernels.ops.sampling import softmax_jit
-
+        softmax_jit = _get_softmax_jit()
         if softmax_jit.can_softmax(logits, out):
             return softmax_jit.softmax(
                 logits, temperatures, rows_per_request=rows_per_request, out=out
@@ -109,6 +125,8 @@ def softmax(
             return triton_mod._temperature_softmax_unchecked(
                 logits, temperatures, rows_per_request=rows_per_request, out=out
             )
+    import torch
+
     if temperatures is not None:
         if rows_per_request > 1:
             temperatures = temperatures.repeat_interleave(rows_per_request, dim=0)
@@ -129,9 +147,7 @@ def can_softmax_sample(vocab_size: int) -> bool:
     """Whether `softmax_sample` serves this vocabulary on the current device."""
     if not _use_jit_softmax():
         return False
-    from sglang.kernels.ops.sampling import softmax_jit
-
-    return softmax_jit.can_softmax_sample(vocab_size)
+    return _get_softmax_jit().can_softmax_sample(vocab_size)
 
 
 def softmax_sample(
@@ -143,9 +159,9 @@ def softmax_sample(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused draft proposal: ``(probs, topk_p, topk_index)``; see
     `softmax_jit.softmax_sample`. Callers check `can_softmax_sample` once beforehand."""
-    from sglang.kernels.ops.sampling import softmax_jit
-
-    return softmax_jit.softmax_sample(logits, temperatures, top_ks=top_ks, out=out)
+    return _get_softmax_jit().softmax_sample(
+        logits, temperatures, top_ks=top_ks, out=out
+    )
 
 
 def argmax(logits: torch.Tensor) -> torch.Tensor:
@@ -156,26 +172,27 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
     """
     import torch
 
-    if logits.is_cuda and PlatformInfo.detect().device_type == "npu":
-        if (
-            logits.dim() == 2
-            and logits.dtype == torch.float32
-            and logits.stride(1) == 1
-            and (
-                logits.shape[0] <= 64
-                or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
-            )
-            and logits.shape[1] >= 4096
-        ):
-            from sgl_kernel_npu.operators.sample import row_argmax
+    if logits.is_cuda:
+        if _is_npu():
+            if (
+                logits.dim() == 2
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and (
+                    logits.shape[0] <= 64
+                    or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
+                )
+                and logits.shape[1] >= 4096
+            ):
+                from sgl_kernel_npu.operators.sample import row_argmax
 
-            return row_argmax(logits)
-        return torch.argmax(logits, dim=-1)
+                return row_argmax(logits)
+            return torch.argmax(logits, dim=-1)
 
-    from sglang.kernels.ops.sampling import argmax_jit
+        argmax_jit = _get_argmax_jit()
+        if argmax_jit.can_argmax(logits):
+            return argmax_jit.argmax(logits, index_dtype=torch.int64)
 
-    if logits.is_cuda and argmax_jit.can_argmax(logits):
-        return argmax_jit.argmax(logits, index_dtype=torch.int64)
     return torch.argmax(logits, dim=-1)
 
 
@@ -192,6 +209,9 @@ def nemotron_diffusion_step(
 
 
 __all__ = ["argmax", "cake_softmax", "nemotron_diffusion_step", "softmax"]
+
+
+register_op("sampling.clover_penalty", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
