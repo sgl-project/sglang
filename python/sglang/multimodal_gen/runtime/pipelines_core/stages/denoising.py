@@ -21,18 +21,25 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
+    ERNIE_IMAGE_SM120_GEMM,
     FLUX2_NVFP4_SWIGLU_QUANT,
+    FLUX2_SM120_SINGLE_STREAM,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
     FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
+    HIDREAM_O1_SM120_GEMM,
     HUNYUAN_QKNORM,
+    JOY_IMAGE_SM120_GEMM,
     LINGBOT_VIDEO_GATED_RESIDUAL,
     LINGBOT_VIDEO_RMSNORM,
+    LONGCAT_SM120_GEMM,
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
+    LTX2_SM120_GEMM,
     MINIMAX_H3_NORM_MODULATE,
+    MOSS_IMAGE_SM120_GEMM,
     NVFP4_BIAS_GELU,
     QWEN_IMAGE_ADDED_QKV,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
@@ -211,13 +218,20 @@ _BATCHED_CFG_MARGIN_BYTES = 1 * 1024**3
 _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # quantizes FC2's input before the reference BF16 intermediate exists
     ("high", FLUX2_NVFP4_SWIGLU_QUANT),
+    ("lossless", ERNIE_IMAGE_SM120_GEMM),
+    ("lossless", FLUX2_SM120_SINGLE_STREAM),
     ("lossless", FUSED_LINEAR_GELU),
     ("lossless", FUSED_LINEAR_SWIGLU),
+    ("lossless", HIDREAM_O1_SM120_GEMM),
+    ("lossless", JOY_IMAGE_SM120_GEMM),
+    ("lossless", LONGCAT_SM120_GEMM),
+    ("lossless", MOSS_IMAGE_SM120_GEMM),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
     ("lossless", FUSED_LN_MODULATE),
     ("lossless", LTX2_QKNORM_SPLIT_ROPE),
     ("lossless", LTX2_RMS_NORM_MODULATE),
+    ("lossless", LTX2_SM120_GEMM),
     # Ideogram's reference keeps the norm statistics in fp32; the
     # BF16-native kernel rounds them, which lowers accumulation precision
     ("high", FUSED_GATE_RMSNORM),

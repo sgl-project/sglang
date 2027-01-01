@@ -23,14 +23,18 @@ from diffusers.models.normalization import AdaLayerNormContinuous
 
 from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
+    FLUX2_SM120_SINGLE_STREAM,
     BitExactFusionGate,
     can_defer_flux2_gated_residual,
     can_defer_xpu_gated_residual,
     can_use_flux2_gated_resnorm,
+    can_use_flux2_sm120_single_stream,
     can_use_flux2_strided_qknorm_rope,
     can_use_fused_layernorm_modulate,
     can_use_xpu_layernorm_modulate,
     flux2_gated_resnorm_raw,
+    flux2_sm120_single_stream_in,
+    flux2_sm120_single_stream_out,
     flux2_strided_qknorm_rope,
     fused_layernorm_modulate_fp8_quant_raw,
     fused_layernorm_modulate_raw,
@@ -791,7 +795,7 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
 
         self.attn = USPAttention(
             capture_dense_attention=dense_cudnn_capture_mode(
-                capability, quant_config, supported_sms=((10, 0), (10, 3))
+                capability, quant_config, supported_sms=((10, 0), (10, 3), (12, 0))
             ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
@@ -1057,7 +1061,7 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
 
         self.attn = USPAttention(
             capture_dense_attention=dense_cudnn_capture_mode(
-                capability, quant_config, supported_sms=((10, 0), (10, 3))
+                capability, quant_config, supported_sms=((10, 0), (10, 3), (12, 0))
             ),
             num_heads=self.local_heads,
             global_num_heads=self.heads,
@@ -1067,6 +1071,7 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             causal=False,
             supported_attention_backends=supported_attention_backends,
         )
+        FLUX2_SM120_SINGLE_STREAM.mark(self)
 
     def revalidate_fp8_fast_paths(self) -> None:
         """Recompute fused FP8/NVFP4 fast-path eligibility after submodule changes.
@@ -1106,6 +1111,61 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
 
         # Parallel in (QKV + MLP in) projection
         qkv_dim = 3 * self.local_inner_dim
+        if (
+            type(self.mlp_act_fn) is Flux2SwiGLU
+            and not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
+            and FLUX2_SM120_SINGLE_STREAM.is_enabled(self)
+            and can_use_flux2_sm120_single_stream(self, hidden_states)
+        ):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base_in = (
+                self.to_qkv_mlp_proj.base_layer
+                if isinstance(self.to_qkv_mlp_proj, BaseLayerWithLoRA)
+                else self.to_qkv_mlp_proj
+            )
+            base_out = (
+                self.to_out.base_layer
+                if isinstance(self.to_out, BaseLayerWithLoRA)
+                else self.to_out
+            )
+            qkv, mlp_post = flux2_sm120_single_stream_in(
+                hidden_states, base_in.weight, qkv_dim
+            )
+            query, key, value = qkv.chunk(3, dim=-1)
+            query = query.unflatten(-1, (self.local_heads, -1))
+            key = key.unflatten(-1, (self.local_heads, -1))
+            value = value.unflatten(-1, (self.local_heads, -1))
+            if complex_freqs is not None:
+                complex_freqs = complex_freqs[: query.shape[1]]
+            query, key = _flux2_single_qk_rope(
+                query,
+                key,
+                self.norm_q,
+                self.norm_k,
+                self.head_dim,
+                cos_sin_cache,
+                complex_freqs,
+            )
+            attn_hidden = self.attn(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
+            )
+            attn_hidden = attn_hidden.flatten(2, 3).to(query.dtype)
+            return flux2_sm120_single_stream_out(
+                attn_hidden,
+                mlp_post,
+                base_out.weight,
+                base_out.bias,
+                self.local_inner_dim,
+            )
+
         hidden_states, _ = self.to_qkv_mlp_proj(hidden_states)
         qkv, mlp_hidden_states = torch.split(
             hidden_states,

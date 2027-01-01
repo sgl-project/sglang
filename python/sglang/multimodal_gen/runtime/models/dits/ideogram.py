@@ -63,6 +63,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
+from sglang.multimodal_gen.runtime.models.dits.ideogram_sm120_quack import (
+    try_sm120_quack_linear,
+    try_sm120_quack_swiglu,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -453,16 +457,18 @@ class Ideogram4Attention(nn.Module):
 
     def forward(self, x, cos, sin, attn_mask, attn_mask_meta):
         batch_size, seq_len, _ = x.shape
-        qkv = self.qkv(x).view(
-            batch_size, seq_len, 3, self.local_num_heads, self.head_dim
-        )
+        qkv_proj = try_sm120_quack_linear(self.qkv, x, "qkv")
+        if qkv_proj is None:
+            qkv_proj = self.qkv(x)
+        qkv = qkv_proj.view(batch_size, seq_len, 3, self.local_num_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
         q = self.norm_q(q)
         k = self.norm_k(k)
         q, k = _ideogram_rope(q, k, cos, sin)
         out = self.attn(q, k, v, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta)
         out = out.reshape(batch_size, seq_len, self.local_num_heads * self.head_dim)
-        return self.o(out)
+        o_out = try_sm120_quack_linear(self.o, out, "o")
+        return o_out if o_out is not None else self.o(out)
 
 
 class Ideogram4MLP(nn.Module):
@@ -503,7 +509,11 @@ class Ideogram4MLP(nn.Module):
         )
 
     def forward(self, x):
-        return self.w2(_ideogram_swiglu(self.w1(x), self.w3(x)))
+        gated = try_sm120_quack_swiglu(self, x)
+        if gated is None:
+            gated = _ideogram_swiglu(self.w1(x), self.w3(x))
+        w2_out = try_sm120_quack_linear(self.w2, gated, "w2")
+        return w2_out if w2_out is not None else self.w2(gated)
 
 
 def _norm_scale(

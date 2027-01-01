@@ -23,12 +23,19 @@ from sglang.kernels.ops.activation.activation import (
     gelu_and_mul_with_activation_rounding,
 )
 from sglang.kernels.ops.diffusion import (
+    ERNIE_IMAGE_SM120_GEMM,
     BitExactFusionGate,
+    can_use_ernie_image_sm120_geglu,
+    can_use_ernie_image_sm120_linear,
+    can_use_ernie_image_sm120_packed_qkv,
     can_use_fused_rmsnorm_scale_shift,
+    ernie_image_sm120_bf16_linear,
+    ernie_image_sm120_linear_geglu,
     flashinfer_rmsnorm_diagnostic_hint,
     fused_rmsnorm_scale_shift_bitexact,
     fused_rope_rotate_half_bitexact,
     fused_scale_residual_rmsnorm_scale_shift_bitexact,
+    get_packed_ernie_qkv_weight,
     residual_gate_add,
     tensors_equal,
 )
@@ -272,6 +279,7 @@ class ErnieImageSelfAttention(nn.Module):
             prefix=f"{prefix}.attn",
             skip_sequence_parallel=get_ring_parallel_world_size() > 1,
         )
+        ERNIE_IMAGE_SM120_GEMM.mark(self, ("to_q", "to_k", "to_v"))
 
     def forward(
         self,
@@ -290,9 +298,19 @@ class ErnieImageSelfAttention(nn.Module):
     ) -> torch.Tensor:
         B, S, H = x.shape
 
-        q, _ = self.to_q(x)
-        k, _ = self.to_k(x)
-        v, _ = self.to_v(x)
+        packed_qkv = None
+        if ERNIE_IMAGE_SM120_GEMM.is_enabled(
+            self
+        ) and can_use_ernie_image_sm120_packed_qkv(self.to_q, self.to_k, self.to_v, x):
+            packed_w = get_packed_ernie_qkv_weight(self.to_q, self.to_k, self.to_v)
+            if packed_w is not None:
+                packed_qkv = ernie_image_sm120_bf16_linear(x, packed_w)
+        if packed_qkv is not None:
+            q, k, v = packed_qkv.chunk(3, dim=-1)
+        else:
+            q, _ = self.to_q(x)
+            k, _ = self.to_k(x)
+            v, _ = self.to_v(x)
 
         q = q.view(B, S, self.num_local_heads, self.head_dim)
         k = k.view(B, S, self.num_local_heads, self.head_dim)
@@ -362,10 +380,17 @@ class ErnieImageMLP(nn.Module):
             input_is_parallel=True,
             prefix=f"{prefix}.linear_fc2",
         )
+        ERNIE_IMAGE_SM120_GEMM.mark(self, ("gate_up_proj", "linear_fc2"))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = _ernie_geglu(gate_up)
+        sm120_enabled = ERNIE_IMAGE_SM120_GEMM.is_enabled(self)
+        if sm120_enabled and can_use_ernie_image_sm120_geglu(self.gate_up_proj, x):
+            x = ernie_image_sm120_linear_geglu(x, self.gate_up_proj.weight)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = _ernie_geglu(gate_up)
+        if sm120_enabled and can_use_ernie_image_sm120_linear(self.linear_fc2, x):
+            return ernie_image_sm120_bf16_linear(x, self.linear_fc2.weight)
         x, _ = self.linear_fc2(x)
         return x
 
@@ -551,6 +576,7 @@ def _ernie_qknorm_rope(
                 positions=rope_positions,
                 round_norm_before_rope=True,
                 cache_has_full_width=True,
+                allow_strided_qk=True,
             )
         except Exception as exc:
             _ERNIE_QKNORM_ROPE.on_exception(exc, logger=logger)

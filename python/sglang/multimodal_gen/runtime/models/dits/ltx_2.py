@@ -16,6 +16,7 @@ from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     LTX2_QKNORM_SPLIT_ROPE,
     LTX2_RMS_NORM_MODULATE,
+    LTX2_SM120_GEMM,
     BitExactFusionGate,
     can_use_fused_rmsnorm_modulation,
     can_use_linear_gelu,
@@ -23,6 +24,9 @@ from sglang.kernels.ops.diffusion import (
     can_use_ltx2_gated_resnorm_modulate,
     can_use_ltx2_qknorm_split_rope_cuda,
     can_use_ltx2_res_rmsnorm_dual_modulate,
+    can_use_ltx2_sm120_linear,
+    can_use_ltx2_sm120_linear_gelu,
+    can_use_ltx2_sm120_packed_linear,
     can_use_modulate_scale_shift_cuda,
     fused_linear_gelu_tanh,
     fused_ltx2_rms_norm_modulate,
@@ -31,6 +35,8 @@ from sglang.kernels.ops.diffusion import (
     ltx2_gated_resnorm_modulate,
     ltx2_qknorm_split_rope_cuda,
     ltx2_res_rmsnorm_dual_modulate,
+    ltx2_sm120_bf16_linear,
+    ltx2_sm120_linear_gelu_tanh,
     modulate_scale_shift_cuda,
     residual_gate_add,
 )
@@ -786,6 +792,7 @@ class LTX2Attention(nn.Module):
         self.enable_packed_qkv_input_a2a = bool(enable_packed_qkv_input_a2a)
         self.prefix = prefix
         LTX2_QKNORM_SPLIT_ROPE.mark(self)
+        LTX2_SM120_GEMM.mark(self)
 
         tp_size = get_tp_world_size()
         if tp_size <= 0:
@@ -990,6 +997,7 @@ class LTX2Attention(nn.Module):
         context_ = x if context is None else context
         use_attention = not all_perturbed
         allow_packed = LTX2_QKNORM_SPLIT_ROPE.is_enabled(self)
+        sm120_gemm = LTX2_SM120_GEMM.is_enabled(self)
 
         if use_attention and context_kv is None:
             packed_qkv = (
@@ -998,7 +1006,15 @@ class LTX2Attention(nn.Module):
                 else None
             )
             if packed_qkv is not None:
-                qkv = apply_unquantized_linear(x, packed_qkv[0], packed_qkv[1])
+                if sm120_gemm and can_use_ltx2_sm120_packed_linear(
+                    (self.to_q, self.to_k, self.to_v),
+                    x,
+                    packed_qkv[0],
+                    packed_qkv[1],
+                ):
+                    qkv = ltx2_sm120_bf16_linear(x, packed_qkv[0], packed_qkv[1])
+                else:
+                    qkv = apply_unquantized_linear(x, packed_qkv[0], packed_qkv[1])
                 q, k, v = qkv.split(
                     (
                         self.to_q.weight.shape[0],
@@ -1008,27 +1024,39 @@ class LTX2Attention(nn.Module):
                     dim=-1,
                 )
             else:
-                q, _ = self.to_q(x)
+                q = self._run_linear(self.to_q, x, sm120_gemm)
                 packed_kv = (
                     self._fused_projections((self.to_k, self.to_v), context_.device)
                     if (self._kv_packed and allow_packed)
                     else None
                 )
                 if packed_kv is not None:
-                    kv = apply_unquantized_linear(context_, packed_kv[0], packed_kv[1])
+                    if sm120_gemm and can_use_ltx2_sm120_packed_linear(
+                        (self.to_k, self.to_v),
+                        context_,
+                        packed_kv[0],
+                        packed_kv[1],
+                    ):
+                        kv = ltx2_sm120_bf16_linear(
+                            context_, packed_kv[0], packed_kv[1]
+                        )
+                    else:
+                        kv = apply_unquantized_linear(
+                            context_, packed_kv[0], packed_kv[1]
+                        )
                     k, v = kv.split(
                         (self.to_k.weight.shape[0], self.to_v.weight.shape[0]), dim=-1
                     )
                 else:
-                    v, _ = self.to_v(context_)
-                    k, _ = self.to_k(context_)
+                    v = self._run_linear(self.to_v, context_, sm120_gemm)
+                    k = self._run_linear(self.to_k, context_, sm120_gemm)
         else:
             if context_kv is None:
-                v, _ = self.to_v(context_)
+                v = self._run_linear(self.to_v, context_, sm120_gemm)
             else:
                 k, v = context_kv
             if use_attention:
-                q, _ = self.to_q(x)
+                q = self._run_linear(self.to_q, x, sm120_gemm)
 
         if use_attention:
             fused_qk = None
@@ -1159,9 +1187,23 @@ class LTX2Attention(nn.Module):
             out = head_gate_mul(out, gate)
 
         out_flat = out.flatten(2)
-        out_proj, _ = self.to_out[0](out_flat)
+        out_proj = self._run_linear(
+            self.to_out[0], out_flat, LTX2_SM120_GEMM.is_enabled(self)
+        )
 
         return out_proj
+
+    @staticmethod
+    def _run_linear(layer: nn.Module, x: torch.Tensor, enabled: bool) -> torch.Tensor:
+        if enabled and can_use_ltx2_sm120_linear(layer, x):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base = layer.base_layer if isinstance(layer, BaseLayerWithLoRA) else layer
+            return ltx2_sm120_bf16_linear(x, base.weight, base.bias)
+        out, _ = layer(x)
+        return out
 
     def project_context_kv(
         self, context: torch.Tensor
@@ -1255,13 +1297,39 @@ class LTX2FeedForward(nn.Module):
             prefix=_child_prefix(quant_prefix, "proj_out"),
         )
         FUSED_LINEAR_GELU.mark(self, "proj_in")
+        LTX2_SM120_GEMM.mark(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.proj_in, x):
+        sm120_gemm = LTX2_SM120_GEMM.is_enabled(self)
+        if sm120_gemm and can_use_ltx2_sm120_linear_gelu(self.proj_in, x):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base_in = (
+                self.proj_in.base_layer
+                if isinstance(self.proj_in, BaseLayerWithLoRA)
+                else self.proj_in
+            )
+            x = ltx2_sm120_linear_gelu_tanh(x, base_in.weight, base_in.bias)
+        elif FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
+            self.proj_in, x
+        ):
             x = fused_linear_gelu_tanh(x, self.proj_in.weight, self.proj_in.bias)
         else:
             x, _ = self.proj_in(x)
             x = self.act(x)
+        if sm120_gemm and can_use_ltx2_sm120_linear(self.proj_out, x):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base_out = (
+                self.proj_out.base_layer
+                if isinstance(self.proj_out, BaseLayerWithLoRA)
+                else self.proj_out
+            )
+            return ltx2_sm120_bf16_linear(x, base_out.weight, base_out.bias)
         x, _ = self.proj_out(x)
         return x
 

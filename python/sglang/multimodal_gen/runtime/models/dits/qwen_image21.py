@@ -26,6 +26,13 @@ from sglang.kernels.ops.diffusion import (
     tensors_equal,
     xpu_layernorm_modulate,
 )
+from sglang.kernels.ops.diffusion.gemm.sm120_quack_common import (
+    check_aligned_bf16_gemm_tensors,
+    has_forward_hooks,
+    is_sm120_188sm_quack_supported,
+    run_sm120_quack_gemm,
+    run_sm120_quack_swiglu,
+)
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
     qknorm_complex_rope_kv,
 )
@@ -498,6 +505,96 @@ def _stacked_rows(a, b):
     return a.as_strided((2 * a.shape[0], a.shape[1]), (a.shape[1], 1))
 
 
+_SM120_QUACK_WARMED: set[tuple[str, int, int, int, int]] = set()
+
+
+def _is_sm120_quack_supported(device_index: int) -> bool:
+    if not _is_cuda:
+        return False
+    return is_sm120_188sm_quack_supported(
+        device_index, required_attrs=("gemm", "gemm_gated_out")
+    )
+
+
+def _sm120_quack_linear_eligible(m: int, n: int, k: int) -> bool:
+    if (n, k) == (12288, 4096):
+        return 193 <= m <= 32768
+    if (n, k) == (4096, 4096):
+        return (193 <= m <= 3584) or (4096 <= m <= 32768 and m % 1024 == 0)
+    if (n, k) == (4096, 12288):
+        return (193 <= m <= 2048) or (4096 <= m <= 32768 and m % 4096 == 0)
+    return False
+
+
+def _try_sm120_quack_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    if torch.compiler.is_compiling() or not request_allows_lossless():
+        return None
+    checked = check_aligned_bf16_gemm_tensors(x, weight, out=out, check_autocast=False)
+    if checked is None:
+        return None
+    m, n, k = checked
+    if not (
+        _sm120_quack_linear_eligible(m, n, k)
+        and _is_sm120_quack_supported(x.device.index)
+    ):
+        return None
+    return run_sm120_quack_gemm(
+        x,
+        weight,
+        None,
+        m=m,
+        n=n,
+        k=k,
+        activation=None,
+        out=out,
+        warmed=_SM120_QUACK_WARMED,
+        key=("linear", x.device.index, m, n, k),
+    )
+
+
+def _try_sm120_quack_swiglu(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    if (
+        torch.compiler.is_compiling()
+        or not request_allows_lossless()
+        or tuple(weight.shape) != (24576, 4096)
+    ):
+        return None
+    checked = check_aligned_bf16_gemm_tensors(x, weight, check_autocast=False)
+    if checked is None:
+        return None
+    m, n, k = checked
+    if not (64 <= m <= 32768 and _is_sm120_quack_supported(x.device.index)):
+        return None
+    return run_sm120_quack_swiglu(
+        x,
+        weight,
+        m=m,
+        n_total=n,
+        k=k,
+        warmed=_SM120_QUACK_WARMED,
+        key=("swiglu", x.device.index, m, n, k),
+    )
+
+
+def _try_sm120_row_linear(layer: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    if (
+        type(layer) is not RowParallelLinear
+        or has_forward_hooks(layer)
+        or layer.tp_size != 1
+        or layer.bias is not None
+        or type(layer.quant_method) is not UnquantizedLinearMethod
+    ):
+        return None
+    return _try_sm120_quack_linear(x, layer.weight)
+
+
 class QwenImage21FeedForward(nn.Module):
     def __init__(self, dim, ratio, quant_config, prefix):
         super().__init__()
@@ -599,25 +696,33 @@ class QwenImage21FeedForward(nn.Module):
         self.pack_gate_up_weights()
         return module
 
+    def _project_out(self, hidden: torch.Tensor) -> torch.Tensor:
+        fast_out = _try_sm120_row_linear(self.out, hidden)
+        if fast_out is not None:
+            return fast_out
+        return self.out(hidden)[0]
+
     def forward(self, x, use_packed_bf16=False, project_out=True):
         # project_out=False returns ``out``'s input; the comfy_kitchen MLP never
         # runs then, since it needs a TP group of one.
-        # GEMM width can change rounding. Only use the measured target lengths;
-        # exact/lossless and conditioning prefixes keep separate projections.
         if (
-            use_packed_bf16
-            and not torch.compiler.is_compiling()
+            not torch.compiler.is_compiling()
             and x.dim() == 3
-            and x.shape[0] == 1
-            and x.shape[1] in (1024, 4096)
             and can_project_into(self.gate_layer, x)
             and can_project_into(self.proj, x)
             and x.device == self.gate_layer.weight.device == self.proj.weight.device
         ):
             weight = _stacked_rows(self.gate_layer.weight, self.proj.weight)
             if weight is not None:
-                hidden = fused_packed_silu_mul_bitexact(nn.functional.linear(x, weight))
-                return self.out(hidden)[0] if project_out else hidden
+                hidden = _try_sm120_quack_swiglu(x, weight)
+                if hidden is not None:
+                    return self._project_out(hidden) if project_out else hidden
+                # Fallback packed cuBLAS path for quality="high" when QuACK is unavailable.
+                if use_packed_bf16 and x.shape[0] == 1 and x.shape[1] in (1024, 4096):
+                    hidden = fused_packed_silu_mul_bitexact(
+                        nn.functional.linear(x, weight)
+                    )
+                    return self._project_out(hidden) if project_out else hidden
         # Storage-identity checks cannot be traced; a compiled graph keeps the
         # separate projections.
         packed = None if torch.compiler.is_compiling() else self.packed_gate_up()
@@ -645,7 +750,7 @@ class QwenImage21FeedForward(nn.Module):
             )
         else:
             hidden = nn.functional.silu(gate) * value
-        return self.out(hidden)[0] if project_out else hidden
+        return self._project_out(hidden) if project_out else hidden
 
 
 class QwenImage21Attention(nn.Module):
@@ -861,7 +966,6 @@ class QwenImage21Attention(nn.Module):
             and x.shape[0] == 1
             and len(layouts) == 1
             and get_sp_world_size() == 1
-            and _QKV_PACK_FUSION.can_attempt_once()
             and all(can_project_into(layer, x) for layer in layers)
         ):
             return None
@@ -873,7 +977,13 @@ class QwenImage21Attention(nn.Module):
         buffer = cache.get("qkv") if cache else None
         if buffer is None:
             buffer = x.new_empty(1, prefix + seq, 3 * rows)
-        torch.mm(x.view(seq, x.shape[-1]), packed.t(), out=buffer[0, prefix:])
+        quack_qkv = _try_sm120_quack_linear(
+            x.view(seq, x.shape[-1]), packed, out=buffer[0, prefix:]
+        )
+        if quack_qkv is None:
+            if not _QKV_PACK_FUSION.can_attempt_once():
+                return None
+            torch.mm(x.view(seq, x.shape[-1]), packed.t(), out=buffer[0, prefix:])
         q = buffer[:, prefix:, :rows].view(1, seq, self.heads, self.head_dim)
         k_out = buffer[:, :, rows : 2 * rows].view(
             1, prefix + seq, self.heads, self.head_dim
@@ -882,7 +992,7 @@ class QwenImage21Attention(nn.Module):
             1, prefix + seq, self.heads, self.head_dim
         )
         k, v = k_out[:, prefix:], v_out[:, prefix:]
-        if not _QKV_PACK_FUSION.verified:
+        if quack_qkv is None and not _QKV_PACK_FUSION.verified:
             reference = tuple(
                 layer(x)[0].unflatten(-1, (self.heads, self.head_dim))
                 for layer in layers
@@ -1127,6 +1237,9 @@ class QwenImage21Attention(nn.Module):
         hidden = cat_outputs(outputs).flatten(2)
         if not project_out:
             return hidden, prefix_outputs
+        fast_out = _try_sm120_row_linear(self.to_out[0], hidden)
+        if fast_out is not None:
+            return fast_out, prefix_outputs
         return self.to_out[0](hidden)[0], prefix_outputs
 
 

@@ -103,6 +103,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.models.dits.qwen_image_sm120_quack import (
+    try_sm120_quack_linear,
+    try_sm120_quack_linear_gelu_tanh,
+    try_sm120_quack_qkv,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -676,6 +681,8 @@ def _use_joint_qkv_buffers(
 def _project_into(
     *, x: torch.Tensor, layer: ColumnParallelLinear, out: torch.Tensor
 ) -> None:
+    if try_sm120_quack_linear(layer, x, out=out) is not None:
+        return
     # The addmm F.linear dispatches for a contiguous x, so the out= write is
     # bitwise identical to layer(x).
     x_2d = x.reshape(-1, x.shape[-1])
@@ -1072,19 +1079,30 @@ class QwenImageCrossAttention(nn.Module):
                 layers=(self.add_q_proj, self.add_k_proj, self.add_v_proj),
             )
         else:
-            (
-                img_query,
-                img_key,
-                img_value,
-                txt_query,
-                txt_key,
-                txt_value,
-            ) = _get_qkv_projections(
-                self,
-                hidden_states,
-                encoder_hidden_states,
-                make_contiguous=not self.use_fused_qkv_epilogue,
+            quack_qkv = (
+                try_sm120_quack_qkv(self.to_q, self.to_k, self.to_v, hidden_states)
+                if not self.use_fused_qkv and not self.separate_convrot_qkv_proj
+                else None
             )
+            if quack_qkv is not None:
+                img_query, img_key, img_value = quack_qkv
+                txt_query, txt_key, txt_value = self._get_added_qkv_projections(
+                    encoder_hidden_states
+                )
+            else:
+                (
+                    img_query,
+                    img_key,
+                    img_value,
+                    txt_query,
+                    txt_key,
+                    txt_value,
+                ) = _get_qkv_projections(
+                    self,
+                    hidden_states,
+                    encoder_hidden_states,
+                    make_contiguous=not self.use_fused_qkv_epilogue,
+                )
 
         freqs_complex = cross_attention_kwargs.get("freqs_complex")
         if freqs_complex is not None:
@@ -1280,7 +1298,11 @@ class QwenImageCrossAttention(nn.Module):
         )
 
         # Apply output projections
-        img_attn_output, img_attn_bias = self.to_out[0](img_attn_output)
+        quack_out = try_sm120_quack_linear(self.to_out[0], img_attn_output)
+        if quack_out is not None:
+            img_attn_output, img_attn_bias = quack_out, None
+        else:
+            img_attn_output, img_attn_bias = self.to_out[0](img_attn_output)
         if len(self.to_out) > 1:
             (img_attn_output,) = self.to_out[1](img_attn_output)  # dropout
 
@@ -1331,6 +1353,10 @@ class QwenImageGELU(nn.Module):
                 output_dtype=self.proj.params_dtype,
                 bias=self.proj.bias,
             )
+        elif (
+            quack_gelu := try_sm120_quack_linear_gelu_tanh(self.proj, hidden_states)
+        ) is not None:
+            return quack_gelu
         elif FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
             self.proj, hidden_states
         ):
@@ -1403,6 +1429,9 @@ class QwenImageFeedForward(nn.Module):
             return apply_convrot_int8_gelu_input(layer=self.net[2], x=up), None
         hidden_states = self.net[0](hidden_states)
         hidden_states = self.net[1](hidden_states)
+        quack_down = try_sm120_quack_linear(self.net[2], hidden_states)
+        if quack_down is not None:
+            return quack_down, None
         return self.net[2](hidden_states)
 
     def forward(

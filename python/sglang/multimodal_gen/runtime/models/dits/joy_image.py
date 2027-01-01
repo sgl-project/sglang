@@ -11,6 +11,15 @@ from einops import rearrange
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops import diffusion as diffusion_kernels
 from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
+from sglang.kernels.ops.diffusion import (
+    JOY_IMAGE_SM120_GEMM,
+    can_use_joy_image_sm120_linear,
+    can_use_joy_image_sm120_linear_gated_residual,
+    can_use_joy_image_sm120_linear_gelu,
+    joy_image_sm120_bf16_linear,
+    joy_image_sm120_linear_gated_residual,
+    joy_image_sm120_linear_gelu_tanh,
+)
 from sglang.kernels.ops.diffusion.sites.fused_linear_gelu_site import (
     can_use_linear_gelu_static,
     fused_linear_gelu_tanh,
@@ -416,6 +425,7 @@ class MMDoubleStreamBlock(nn.Module):
             supported_attention_backends=supported_attention_backends,
             softmax_scale=None,
         )
+        JOY_IMAGE_SM120_GEMM.mark(self)
 
     def forward(
         self,
@@ -447,11 +457,22 @@ class MMDoubleStreamBlock(nn.Module):
             txt_mod2_gate,
         ) = self.txt_mod(vec)
 
+        use_sm120_gemm = JOY_IMAGE_SM120_GEMM.is_enabled(self)
+
         # Image attention
         img_modulated = self.fused_modulate_img_norm1(
             img, shift=img_mod1_shift, scale=img_mod1_scale
         )
-        img_qkv, _ = self.img_attn_qkv(img_modulated)
+        if use_sm120_gemm and can_use_joy_image_sm120_linear(
+            self.img_attn_qkv, img_modulated
+        ):
+            img_qkv = joy_image_sm120_bf16_linear(
+                img_modulated,
+                self.img_attn_qkv.weight,
+                self.img_attn_qkv.bias,
+            )
+        else:
+            img_qkv, _ = self.img_attn_qkv(img_modulated)
         img_q, img_k, img_v = rearrange(
             img_qkv, "B L (K H D) -> K B L H D", K=3, H=self.local_heads_num
         )
@@ -480,7 +501,16 @@ class MMDoubleStreamBlock(nn.Module):
         txt_modulated = self.fused_modulate_txt_norm1(
             txt, shift=txt_mod1_shift, scale=txt_mod1_scale
         )
-        txt_qkv, _ = self.txt_attn_qkv(txt_modulated)
+        if use_sm120_gemm and can_use_joy_image_sm120_linear(
+            self.txt_attn_qkv, txt_modulated
+        ):
+            txt_qkv = joy_image_sm120_bf16_linear(
+                txt_modulated,
+                self.txt_attn_qkv.weight,
+                self.txt_attn_qkv.bias,
+            )
+        else:
+            txt_qkv, _ = self.txt_attn_qkv(txt_modulated)
         txt_q, txt_k, txt_v = rearrange(
             txt_qkv, "B L (K H D) -> K B L H D", K=3, H=self.local_heads_num
         )
@@ -520,30 +550,68 @@ class MMDoubleStreamBlock(nn.Module):
             attn[:, img.shape[1] :],
         )
 
-        img = fused_add_gate(img, self.img_attn_proj(img_attn)[0], img_mod1_gate)
-        img = fused_add_gate(
-            img,
-            _joy_image_mlp(
-                self.img_mlp,
-                self.fused_modulate_img_norm2(
-                    img, shift=img_mod2_shift, scale=img_mod2_scale
-                ),
-                fuse_image_gelu,
-            ),
-            img_mod2_gate,
+        if use_sm120_gemm and can_use_joy_image_sm120_linear_gated_residual(
+            self.img_attn_proj, img_attn, img, img_mod1_gate
+        ):
+            img = joy_image_sm120_linear_gated_residual(
+                img_attn,
+                self.img_attn_proj.weight,
+                self.img_attn_proj.bias,
+                img,
+                img_mod1_gate,
+            )
+        else:
+            img = fused_add_gate(img, self.img_attn_proj(img_attn)[0], img_mod1_gate)
+
+        img_norm2 = self.fused_modulate_img_norm2(
+            img, shift=img_mod2_shift, scale=img_mod2_scale
         )
+        if use_sm120_gemm and can_use_joy_image_sm120_linear_gelu(
+            self.img_mlp, img_norm2
+        ):
+            img_mlp_hidden = joy_image_sm120_linear_gelu_tanh(
+                img_norm2,
+                self.img_mlp.fc_in.weight,
+                self.img_mlp.fc_in.bias,
+            )
+            if can_use_joy_image_sm120_linear_gated_residual(
+                self.img_mlp.fc_out, img_mlp_hidden, img, img_mod2_gate
+            ):
+                img = joy_image_sm120_linear_gated_residual(
+                    img_mlp_hidden,
+                    self.img_mlp.fc_out.weight,
+                    self.img_mlp.fc_out.bias,
+                    img,
+                    img_mod2_gate,
+                )
+            else:
+                img = fused_add_gate(
+                    img, self.img_mlp.fc_out(img_mlp_hidden)[0], img_mod2_gate
+                )
+        else:
+            img = fused_add_gate(
+                img,
+                _joy_image_mlp(self.img_mlp, img_norm2, fuse_image_gelu),
+                img_mod2_gate,
+            )
 
         # Text blocks
         txt = fused_add_gate(txt, self.txt_attn_proj(txt_attn)[0], txt_mod1_gate)
-        txt = fused_add_gate(
-            txt,
-            self.txt_mlp(
-                self.fused_modulate_txt_norm2(
-                    txt, shift=txt_mod2_shift, scale=txt_mod2_scale
-                )
-            ),
-            txt_mod2_gate,
+        txt_norm2 = self.fused_modulate_txt_norm2(
+            txt, shift=txt_mod2_shift, scale=txt_mod2_scale
         )
+        if use_sm120_gemm and can_use_joy_image_sm120_linear_gelu(
+            self.txt_mlp, txt_norm2
+        ):
+            txt_mlp_hidden = joy_image_sm120_linear_gelu_tanh(
+                txt_norm2,
+                self.txt_mlp.fc_in.weight,
+                self.txt_mlp.fc_in.bias,
+            )
+            txt_mlp_out = self.txt_mlp.fc_out(txt_mlp_hidden)[0]
+        else:
+            txt_mlp_out = self.txt_mlp(txt_norm2)
+        txt = fused_add_gate(txt, txt_mlp_out, txt_mod2_gate)
 
         return img, txt
 

@@ -87,6 +87,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.common import get_qkv_projections
+from sglang.multimodal_gen.runtime.models.dits.flux_sm120_quack import (
+    run_flux_feed_forward,
+    run_flux_linear,
+    try_sm120_quack_flux_qkv,
+    try_sm120_quack_linear_gelu_tanh,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
@@ -430,6 +436,9 @@ class FluxFusedGELUProj(nn.Module):
         FUSED_LINEAR_GELU.mark(self, "proj")
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        fast_out = try_sm120_quack_linear_gelu_tanh(self.proj, hidden_states)
+        if fast_out is not None:
+            return fast_out
         if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
             self.proj, hidden_states
         ):
@@ -682,6 +691,9 @@ class FluxAttention(torch.nn.Module, AttentionModuleMixin):
         attn_mask: Optional[torch.Tensor] = None,
         attn_mask_meta: Optional[Dict[str, int]] = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        qkv_out = try_sm120_quack_flux_qkv(self, x, encoder_hidden_states)
+        if qkv_out is None:
+            qkv_out = _get_qkv_projections(self, x, encoder_hidden_states)
         (
             query,
             key,
@@ -689,7 +701,7 @@ class FluxAttention(torch.nn.Module, AttentionModuleMixin):
             encoder_query,
             encoder_key,
             encoder_value,
-        ) = _get_qkv_projections(self, x, encoder_hidden_states)
+        ) = qkv_out
 
         num_heads = self.local_heads if self.shard_qkv else self.heads
         query = query.unflatten(-1, (num_heads, -1))
@@ -780,15 +792,17 @@ class FluxAttention(torch.nn.Module, AttentionModuleMixin):
                 x, encoder_hidden_states.shape[1], sp_txt_pad
             )
             if not self.pre_only:
-                x, _ = self.to_out[0](x)
+                x = run_flux_linear(self.to_out[0], x)
                 if len(self.to_out) == 2:
                     x = self.to_out[1](x)
-            encoder_hidden_states, _ = self.to_add_out(encoder_hidden_states)
+            encoder_hidden_states = run_flux_linear(
+                self.to_add_out, encoder_hidden_states
+            )
 
             return x, encoder_hidden_states
         else:
             if not self.pre_only:
-                x, _ = self.to_out[0](x)
+                x = run_flux_linear(self.to_out[0], x)
                 if len(self.to_out) == 2:
                     x = self.to_out[1](x)
             return x
@@ -934,15 +948,19 @@ class FluxSingleTransformerBlock(nn.Module):
             hidden_states = gate * hidden_states
             hidden_states = residual + hidden_states
         else:
-            if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
+            mlp_hidden_states = try_sm120_quack_linear_gelu_tanh(
                 self.proj_mlp, norm_hidden_states
-            ):
-                mlp_hidden_states = fused_linear_gelu_tanh(
-                    norm_hidden_states, self.proj_mlp.weight, self.proj_mlp.bias
-                )
-            else:
-                proj_hidden_states, _ = self.proj_mlp(norm_hidden_states)
-                mlp_hidden_states = self.act_mlp(proj_hidden_states)
+            )
+            if mlp_hidden_states is None:
+                if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
+                    self.proj_mlp, norm_hidden_states
+                ):
+                    mlp_hidden_states = fused_linear_gelu_tanh(
+                        norm_hidden_states, self.proj_mlp.weight, self.proj_mlp.bias
+                    )
+                else:
+                    proj_hidden_states, _ = self.proj_mlp(norm_hidden_states)
+                    mlp_hidden_states = self.act_mlp(proj_hidden_states)
 
             attn_output = self.attn(
                 x=norm_hidden_states,
@@ -1103,7 +1121,7 @@ class FluxTransformerBlock(nn.Module):
                 self, self.norm2, hidden_states, scale_mlp, shift_mlp
             )
 
-        ff_output = self.ff(norm_hidden_states)
+        ff_output = run_flux_feed_forward(self.ff, norm_hidden_states)
         hidden_states = residual_gate_add(
             hidden_states, ff_output, gate_mlp.unsqueeze(1)
         )
@@ -1127,7 +1145,9 @@ class FluxTransformerBlock(nn.Module):
                 c_shift_mlp,
             )
 
-        context_ff_output = self.ff_context(norm_encoder_hidden_states)
+        context_ff_output = run_flux_feed_forward(
+            self.ff_context, norm_encoder_hidden_states
+        )
         encoder_hidden_states = residual_gate_add(
             encoder_hidden_states, context_ff_output, c_gate_mlp.unsqueeze(1)
         )
