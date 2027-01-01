@@ -12,7 +12,7 @@ from sglang.kernels.ops.attention.fla.utils import (
     is_tf32_supported,
 )
 from sglang.kernels.ops.attention.fla.wy_fast import recompute_w_u_fwd
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_gfx115_supported
 
 # TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
 # The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
@@ -464,7 +464,7 @@ def chunk_gated_delta_rule_fwd_intra(
     # Step 1: fused kkt + solve_tril. The kernel writes every element of each
     # chunk's rows (the blocks above the diagonal as zeros), so A needs no fill.
     A = torch.empty(B, T, H, BT, device=k.device, dtype=k.dtype)
-    head_major = use_gfx115_kernels()
+    head_major = is_gfx115_supported()
     chunk_gated_delta_rule_fwd_kkt_solve_kernel[
         (B * H, NT) if head_major else (NT, B * H)
     ](

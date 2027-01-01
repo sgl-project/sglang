@@ -28,6 +28,10 @@ class MOVASamplingParams(SamplingParams):
         "静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
     )
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return frozenset({"audio_shift", "sigma_shift", "visual_shift"})
+
 
 @dataclass
 class MOVA_360P_SamplingParams(MOVASamplingParams):

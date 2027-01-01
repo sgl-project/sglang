@@ -1,55 +1,25 @@
 ---
 name: sglang-prod-incident-triage
-description: Replay-first debug flow for SGLang serving problems. Use when a live or recent server shows health-check failures, latency or throughput regressions, queue growth, timeouts, distributed stalls, crash dumps, wrong outputs after deploys, or PD/EP/HiCache issues, and the job is to turn the problem into a replay plus the right next debug tool.
+description: Replay-first incident triage for serving regressions, stalls, crashes, bad outputs, PD/EP/HiCache.
 ---
 
 # SGLang Serving Debug
 
-## Overview
+Turn a live serving problem into a replayable debug path before diving into
+low-level tooling. Follow one loop: collect a baseline bundle -> save the
+failing request or crash dump -> replay on a clean target -> switch to a
+focused tool only after the boundary is clear. Do not start with profiling.
 
-Use this skill to turn a live serving problem into a debug path you can replay.
-
-Use one loop:
-
-- collect a baseline bundle
-- save the failing request or crash dump
-- replay on a clean target
-- only then switch tools
-
-Do not start with profiling.
-
-This skill should work with more focused skills instead of re-implementing them:
-
-- `debug-cuda-crash` when replay plus coredump points to a CUDA crash path
-- `debug-distributed-hang` when the problem is clearly a TP/PP/DP/EP hang
-- `llm-torch-profiler-analysis` when the issue is already narrowed to a
-  compute-side path
-
-Three examples are included:
-
-- TTFT spike with low queue time
-- replay-first CUDA crash flow
-- request-shaped distributed hang flow
-
-## Output Contract
-
-Return:
-
-- problem class
-- what was checked
-- strongest signal so far
-- current best guess
-- what was ruled out
-- next step
-- production risk
+Delegate to focused skills instead of re-implementing them:
+- `debug-cuda-crash`: replay + coredump points to a CUDA crash path
+- `debug-distributed-hang`: collective or TP/PP/DP/EP rank-divergence hang
+- `llm-torch-profiler-analysis`: issue already narrowed to compute-side kernels
 
 ## When To Use It
 
 - `/health` or `/health_generate` is unhealthy
-- latency or throughput regressed under serving load
-- queue size grows while health still looks green
-- one request class times out or hangs
-- the server crashes only after some requests
+- latency or throughput regressed under serving load, or queue size grows while health looks green
+- one request class times out/hangs, or the server crashes only after some requests
 - outputs changed after a deploy, topology change, or weight switch
 - one older commit is known-good and a newer commit is known-bad
 
@@ -57,8 +27,8 @@ Return:
 
 ### 1. Collect a baseline bundle
 
-If a live server is reachable, collect a read-only bundle before anything more
-intrusive:
+If a live server is reachable, collect and summarize a read-only bundle first
+(pass `--token "$SGLANG_BEARER_TOKEN"` if the server is protected):
 
 ```bash
 python3 scripts/incident_artifact_tool.py collect-bundle \
@@ -69,223 +39,88 @@ python3 scripts/incident_artifact_tool.py summarize-bundle \
   /tmp/incident_bundle
 ```
 
-If the server is protected:
-
-```bash
-python3 scripts/incident_artifact_tool.py collect-bundle \
-  --base-url http://127.0.0.1:30000 \
-  --token "$SGLANG_BEARER_TOKEN" \
-  --outdir /tmp/incident_bundle
-```
-
-The bundle script collects:
-
-- `/health`
-- `/health_generate`
-- `/model_info`
-- `/server_info`
-- `/v1/loads?include=all`
-- `/v1/loads?include=core,queues,disagg,spec`
-- `/metrics`
-- `/hicache/storage-backend` on a best-effort basis
-
-Use the summary for a quick read on:
-
-- health vs. active health state
-- topology and runtime flags
-- point-in-time queue and token usage
-- TTFT / E2E / queue-time heuristics from Prometheus metrics
-
-If the summary says the bundle was captured while the server was idle, recollect
-it during traffic or move quickly to dump plus replay.
-
-If no live server is reachable, start from the best dump or log already available:
-
-- crash dump
-- request dump
-- logs
-- CUDA coredump
-- OTel trace
-- torch profile
+The bundle captures `/health`, `/health_generate`, `/model_info`,
+`/server_info`, `/v1/loads` (`include=all` and `core,queues,disagg,spec`),
+`/metrics`, and `/hicache/storage-backend` (best-effort) to read health vs.
+active health, topology/flags, queue/token pressure, and Prometheus TTFT/E2E/
+queue heuristics. If captured while idle, recollect under traffic or move to
+dump + replay. If no live server is reachable, start from the best existing
+artifact (crash dump, request dump, logs, CUDA coredump, OTel trace, or torch
+profile).
 
 ### 2. Save the failing request
 
-Read [references/decision-tree.md](references/decision-tree.md) only if the
-problem class is still unclear:
-
-- server down or unhealthy
-- latency or throughput regression
-- wrong output or behavior regression
-- intermittent timeout or hang
-
-Then preserve the request payload that actually triggers the problem:
-
-- crash path: use `--crash-dump-folder`
-- non-crash path: enable request dump or save the exact trigger request
-
-Do not jump straight from a live symptom to low-level debugging without first
-saving something you can replay.
+Read [references/decision-tree.md](references/decision-tree.md) if the problem
+class (down/unhealthy, latency/throughput regression, wrong output, intermittent
+timeout/hang) is still unclear. Preserve the trigger payload before switching
+to low-level tools:
+- crash path: `--crash-dump-folder`
+- non-crash path: request dump (`sglang.srt.managers.configure_logging`) or the
+  exact trigger request
 
 ### 3. Replay on a clean target
 
 Read [references/endpoints-and-signals.md](references/endpoints-and-signals.md)
-when you need help reading the baseline bundle or the replay target.
-
-Read [references/replay-trace-profile.md](references/replay-trace-profile.md)
-when you need the replay, trace, profile, or bisect paths.
+for bundle/endpoint interpretation and
+[references/replay-trace-profile.md](references/replay-trace-profile.md) for
+exact dump, replay, coredump, trace, and bisect commands.
 
 Standard order:
-
 1. collect baseline bundle
-2. capture request dump or crash dump
-3. restart a clean debug target if needed
-4. replay the same issue
+2. capture request dump or crash dump (summarize crash dumps first via
+   `scripts/incident_artifact_tool.py summarize-dump`)
+3. restart a clean debug target with `sglang serve` if needed
+4. replay the same traffic (`scripts/playground/replay_request_dump.py`, or
+   `scripts/replay_trusted_request_dump.py` if `safe_pickle_load` blocks a
+   trusted local dump)
 5. collect replay-time logs and dumps
 
-### 4. Only go deeper after replay
+### 4. Go deeper only after replay
 
-#### Replay
+Choose the next lane based on what replay shows (full command blocks live in
+[references/replay-trace-profile.md](references/replay-trace-profile.md);
+worked examples live in [references/case-studies.md](references/case-studies.md)):
 
-Use replay when:
+- **CUDA crash**: restart the same build with `SGLANG_CUDA_COREDUMP=1`,
+  `SGLANG_CUDA_COREDUMP_DIR=/tmp/sglang_cuda_coredumps`, and `sglang serve ...
+  --crash-dump-folder ...`, replay, inspect the coredump in `cuda-gdb`, then
+  hand off to `debug-cuda-crash`.
+- **OTel trace**: when request-stage timing, router vs. worker attribution, or
+  PD prefill/decode transfer is unclear (launch `sglang serve --enable-trace
+  --otlp-traces-endpoint ...`; adjust live via `/set_trace_level?level=1|2|3`).
+- **Torch profile**: only when replay reproduces the problem, metrics/loads do
+  not explain it, and ownership is compute-side; switch to
+  `llm-torch-profiler-analysis`.
+- **Distributed hang**: save the trigger request, replay on a clean target,
+  collect replay-time bundle and stacks, then switch to
+  `debug-distributed-hang`.
+- **Commit regression**: build a deterministic (prefer replay-backed) harness
+  returning `0` on good and non-zero on bad, isolate the commit with
+  `git bisect start <bad> <good>` + `git bisect run <harness>`, then resume
+  here.
 
-- a crash dump exists
-- a request dump exists
-- the problem depends on request shape or workload mix
+### 5. Switch tools when the boundary is clear
 
-If a crash dump exists, summarize it first:
-
-```bash
-python3 scripts/incident_artifact_tool.py summarize-dump \
-  --input-file /path/to/crash_dump.pkl
-```
-
-Then replay:
-
-```bash
-python3 /path/to/sglang/scripts/playground/replay_request_dump.py \
-  --input-file /path/to/crash_dump.pkl \
-  --host 127.0.0.1 \
-  --port 30000 \
-  --parallel 128
-```
-
-If `safe_pickle_load` blocks a locally captured trusted dump, use:
-
-```bash
-python3 scripts/replay_trusted_request_dump.py \
-  --input-file /path/to/request_dump.pkl \
-  --host 127.0.0.1 \
-  --port 30000 \
-  --parallel 1
-```
-
-If replay indicates a CUDA crash path, restart the same build with coredumps
-enabled before reproducing again:
-
-```bash
-SGLANG_CUDA_COREDUMP=1 \
-SGLANG_CUDA_COREDUMP_DIR=/tmp/sglang_cuda_coredumps \
-python -m sglang.launch_server \
-  --model-path ... \
-  --crash-dump-folder /tmp/sglang_crash_dump \
-  ...
-```
-
-Then inspect the generated coredump:
-
-```bash
-cuda-gdb "$(which python3)" \
-  -ex "target cudacore /tmp/sglang_cuda_coredumps/cuda_coredump_<host>.<pid>.<ts>"
-```
-
-For a replay-first crash example, read
-[references/case-studies.md](references/case-studies.md).
-
-#### OTel trace
-
-Use tracing when:
-
-- request-stage timing is unclear
-- router vs. worker attribution is unclear
-- PD prefill/decode transfer may be implicated
-
-If tracing was enabled at startup, you can change the level without restart:
-
-```bash
-curl "http://127.0.0.1:30000/set_trace_level?level=1"
-curl "http://127.0.0.1:30000/set_trace_level?level=2"
-```
-
-#### Torch profile
-
-Use profiling when:
-
-- the issue is already narrowed to compute-side ownership
-- replay already reproduces the problem
-- metrics and loads do not explain the regression
-
-At that point, switch to `llm-torch-profiler-analysis`. Do not duplicate
-its profiling workflow here.
-
-For a low-noise latency example, read
-[references/case-studies.md](references/case-studies.md).
-
-#### Distributed hang
-
-If this looks like a collective stall, save the failing request, replay it on a
-clean target, collect the replay-time bundle and stacks, then switch to
-`debug-distributed-hang`.
-
-For an example of that flow, read
-[references/case-studies.md](references/case-studies.md).
-
-#### Regression between two commits
-
-If one commit is known-good and another is known-bad, build a deterministic
-harness before doing deeper manual debugging:
-
-1. choose a stable reproducer: request replay, benchmark command, or correctness check
-2. make the harness return `0` on good behavior and non-zero on bad behavior
-3. run `git bisect start <bad> <good>`
-4. run `git bisect run <harness>`
-5. return here only after a candidate commit is isolated
-
-Prefer replay-backed bisect when the regression depends on request shape or
-long-running serving state.
-
-### 6. Switch tools when the boundary is clear
-
-Switch tools once the fault class is clear:
-
+Once the fault class is established, hand off without repeating collection:
 - `llm-torch-profiler-analysis` for kernel and overlap attribution
 - `debug-distributed-hang` for collective or rank-divergence hangs
 - `debug-cuda-crash` for CUDA crash reproduction and kernel API logging
 
-Do not switch tools before collecting the first bundle unless the user already has
-decisive logs or dumps.
+Do not switch tools before collecting the first bundle unless decisive logs or
+dumps already exist.
 
-## References
+## References & Scripts
 
-Load only what the current step needs:
+- [references/decision-tree.md](references/decision-tree.md): problem classes, tool switch points, return shape
+- [references/endpoints-and-signals.md](references/endpoints-and-signals.md): endpoint behavior, auth notes, field reading
+- [references/replay-trace-profile.md](references/replay-trace-profile.md): request/crash dump, replay, CUDA coredump, OTel trace, profiler gate, bisect commands
+- [references/case-studies.md](references/case-studies.md): replay-first CUDA crash, TTFT spike, and distributed-hang examples
+- [scripts/incident_artifact_tool.py](scripts/incident_artifact_tool.py): collect/summarize live bundle and summarize trusted dumps
+- [scripts/replay_trusted_request_dump.py](scripts/replay_trusted_request_dump.py): replay trusted dumps blocked by `safe_pickle_load`
 
-- [references/decision-tree.md](references/decision-tree.md)
-  - problem classes, tool switch points, return shape
-- [references/endpoints-and-signals.md](references/endpoints-and-signals.md)
-  - endpoint behavior, auth notes, field reading
-- [references/replay-trace-profile.md](references/replay-trace-profile.md)
-  - request dump, crash dump, replay, trace, profiler step, bisect
-- [references/case-studies.md](references/case-studies.md)
-  - compact examples for replay-first CUDA crash, latency, and distributed-hang triage
+## Output Contract
 
-## Scripts
-
-- [scripts/incident_artifact_tool.py](scripts/incident_artifact_tool.py)
-  - collect a read-only live bundle
-  - summarize a collected bundle into a compact debug note
-  - summarize a trusted request dump or crash dump before replay
-- [scripts/replay_trusted_request_dump.py](scripts/replay_trusted_request_dump.py)
-  - replay a trusted request dump when `safe_pickle_load` blocks stock replay
-
-If a live bundle was collected, include its path.
-
-If replay, trace, or profiling was chosen, say why bundle plus dump were not enough.
+Return: problem class, what was checked (include live bundle path if
+collected), strongest signal so far, current best guess, what was ruled out,
+why replay/trace/profiling was chosen (if bundle + dump were insufficient),
+next step, and production risk.

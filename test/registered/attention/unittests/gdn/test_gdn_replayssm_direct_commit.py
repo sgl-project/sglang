@@ -24,7 +24,9 @@ import torch.nn.functional as F
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     commit_gdn_replayssm_after_verify,
     commit_gdn_replayssm_spec,
+    fold_gdn_replayssm_pending,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
@@ -40,7 +42,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=38, stage="base-b", runner_config="1-gpu-large")
 
 # Qwen3.5/3.8 GDN head shape (HV / H = 3); DFlash block 8 and the default
 # --linear-replayssm-cache-len.
@@ -138,6 +140,8 @@ class _Arm:
 
             self.pool = SimpleNamespace(
                 replayssm_is_kda=False,
+                replayssm_is_mamba2=False,
+                verify_scratch_by_request_unit=False,
                 replayssm_spec_fold=False,
                 replayssm_spec_write_pos=cursor(torch.int32),
                 replayssm_cache_base=cursor(torch.int32),
@@ -153,7 +157,10 @@ class _Arm:
                 intermediate_conv_window=[_conv_window(conv.dtype)],
             )
             self.pool = SimpleNamespace(
-                replayssm_is_kda=False, replayssm_spec_fold=False
+                replayssm_is_kda=False,
+                replayssm_is_mamba2=False,
+                verify_scratch_by_request_unit=False,
+                replayssm_spec_fold=False,
             )
         self.dispatcher = dispatcher
         self.lazy = lazy
@@ -182,6 +189,9 @@ class _Arm:
         backend.kernel_dispatcher = self.dispatcher
         backend.mis_metadata = None
         backend._use_strided_target_verify_qkv = False
+        backend._replayssm_verify_num_stages = (
+            envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
+        )
         hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
         hybrid.linear_attn_backend = backend
         self.hybrid = hybrid
@@ -236,6 +246,8 @@ def _batch(num_tokens, req_rows):
 
 
 def _verify(backend, layers, batch, inputs):
+    # The ring rows the verify resolves; on static pools, the request rows.
+    backend.forward_metadata.request_units = batch.req_pool_indices
     return [
         backend.forward_extend(layer, batch, mixed_qkv, a, b)
         for layer, (mixed_qkv, a, b) in zip(layers, inputs)
@@ -710,6 +722,8 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
         ]
         graph_arm = self._replayssm(template)
         graph_backend = graph_arm.backend(qsl, static_cache)
+        # The captured ring rows: the request rows, refilled in place per replay.
+        graph_backend.forward_metadata.request_units = static_rows
         capture_batch = _batch(num_tokens, static_rows)
 
         def run():
@@ -784,6 +798,109 @@ class TestGDNReplaySSMDirectCommit(CustomTestCase):
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
+class TestGDNReplaySSMPendingFold(CustomTestCase):
+    def test_pending_fold_matches_folding_every_commit(self):
+        """A lazy fp32 ring leaves accepted records out of `temporal`; folding
+        them before a non-verify forward must give the every-commit state."""
+        torch.manual_seed(0)
+        layers, slots, rows, heads, v_heads, dim, spec = 2, 6, 6, 2, 4, 64, 4
+        ring_rows = torch.tensor([1, 3, 4, 5], device="cuda", dtype=torch.int32)
+        # Row 5 has no state slot: it must keep its cursors and write nothing.
+        state_slots = torch.tensor([2, 5, 1, -1], device="cuda", dtype=torch.int64)
+        live = 3
+        h0 = torch.randn(layers, slots, v_heads, dim, dim, device="cuda")
+
+        def arm():
+            state = SimpleNamespace(
+                temporal=h0.clone(),
+                replayssm_d=torch.zeros(
+                    layers, rows, v_heads, RING, dim, device="cuda"
+                ),
+                replayssm_k=torch.zeros(layers, rows, heads, RING, dim, device="cuda"),
+                replayssm_g=torch.zeros(layers, rows, v_heads, RING, device="cuda"),
+                replayssm_rawv=None,
+                replayssm_rawk=None,
+                conv=[torch.zeros(1, slots, 8, 3, device="cuda")],
+                intermediate_conv_window=[
+                    torch.zeros(1, slots, spec, 8, 3, device="cuda")
+                ],
+            )
+            cursors = dict(
+                write_pos=torch.zeros(rows, device="cuda", dtype=torch.int32),
+                cache_base=torch.zeros(rows, device="cuda", dtype=torch.int32),
+                is_flush=torch.zeros(rows, device="cuda", dtype=torch.int8),
+            )
+            return state, cursors
+
+        eager, lazy = arm(), arm()
+        for _ in range(7):
+            accepted = torch.randint(
+                1, spec + 1, (ring_rows.numel(),), device="cuda", dtype=torch.int32
+            )
+            records = [
+                (
+                    torch.randn(layers, v_heads, int(n), dim, device="cuda") * 0.1,
+                    F.normalize(
+                        torch.randn(layers, heads, int(n), dim, device="cuda"), dim=-1
+                    ),
+                    -torch.rand(layers, v_heads, int(n), device="cuda") * 0.2,
+                )
+                for n in accepted.tolist()
+            ]
+            for state, cursors in (eager, lazy):
+                # The verify appends the accepted records after the committed history.
+                for b, (d, k, g) in enumerate(records[:live]):
+                    row = int(ring_rows[b])
+                    start = int(cursors["cache_base"][row] + cursors["write_pos"][row])
+                    for t in range(d.shape[2]):
+                        pos = (start + t) & (RING - 1)
+                        state.replayssm_d[:, row, :, pos] = d[:, :, t]
+                        state.replayssm_k[:, row, :, pos] = k[:, :, t]
+                        state.replayssm_g[:, row, :, pos] = g[:, :, t]
+            for (state, cursors), fold in ((eager, True), (lazy, False)):
+                commit_gdn_replayssm_after_verify(
+                    spec_state=state,
+                    **cursors,
+                    state_batch_indices=state_slots,
+                    replay_indices=ring_rows,
+                    accept_lens=accepted,
+                    last_correct_step_indices=accepted - 1,
+                    fold_every_commit=fold,
+                    max_spec_len=spec,
+                    null_block_id=-1,
+                )
+
+        lazy_state, lazy_cursors = lazy
+        live_rows = ring_rows[:live].long()
+        self.assertTrue(
+            bool((lazy_cursors["write_pos"][live_rows] > 0).any()),
+            "the lazy arm holds no pending history to fold",
+        )
+        before = {name: c.clone() for name, c in lazy_cursors.items()}
+        fold_gdn_replayssm_pending(
+            spec_state=lazy_state,
+            **lazy_cursors,
+            state_batch_indices=state_slots,
+            replay_indices=ring_rows,
+        )
+        live_slots = state_slots[:live]
+        torch.testing.assert_close(
+            lazy_state.temporal[:, live_slots],
+            eager[0].temporal[:, live_slots],
+            rtol=0,
+            atol=2e-4,
+        )
+        self.assertEqual(lazy_cursors["write_pos"][live_rows].tolist(), [0] * live)
+        self.assertEqual(lazy_cursors["is_flush"][live_rows].tolist(), [0] * live)
+        untouched = [s for s in range(slots) if s not in live_slots.tolist()]
+        self.assertTrue(
+            torch.equal(lazy_state.temporal[:, untouched], h0[:, untouched])
+        )
+        for name, cursor in lazy_cursors.items():
+            self.assertEqual(int(cursor[5]), int(before[name][5]), name)
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestGDNReplaySSMSpecCursors(CustomTestCase):
     def test_rows_without_state_slot_keep_their_cursors(self):
         def cursor(values, dtype):
@@ -823,6 +940,54 @@ class TestGDNReplaySSMSpecCursors(CustomTestCase):
             expected,
         ):
             self.assertEqual(actual.tolist(), want.tolist(), name)
+
+    def test_entry_cursors_advance_like_contiguous_ones(self):
+        """Cursors that sit one per unit inside larger entries, as unified memory
+        lays them out, advance as their own arrays do."""
+        rows, entry_bytes, spec_len = 16, 64, 3
+        torch.manual_seed(0)
+        write_pos = torch.randint(0, 6, (rows,), dtype=torch.int32, device="cuda")
+        cache_base = torch.randint(0, RING, (rows,), dtype=torch.int32, device="cuda")
+        is_flush = torch.randint(0, 2, (rows,), dtype=torch.int8, device="cuda")
+        raw = torch.full((rows * entry_bytes,), 0x5A, dtype=torch.uint8, device="cuda")
+        # The three cursors at byte offsets 0, 4 and 8 of every entry.
+        ints = raw.view(torch.int32)
+        entry = (
+            torch.as_strided(ints, (rows,), (entry_bytes // 4,), 0),
+            torch.as_strided(ints, (rows,), (entry_bytes // 4,), 1),
+            torch.as_strided(raw.view(torch.int8), (rows,), (entry_bytes,), 8),
+        )
+        for dst, src in zip(entry, (write_pos, cache_base, is_flush)):
+            dst.copy_(src)
+        untouched = raw.clone()
+        replay_rows = torch.tensor([3, 0, 11, 7, 15], dtype=torch.int64, device="cuda")
+        accepted = torch.randint(
+            1, spec_len + 2, (replay_rows.numel(),), dtype=torch.int32, device="cuda"
+        )
+        for cursors in ((write_pos, cache_base, is_flush), entry):
+            commit_gdn_replayssm_spec(
+                *cursors,
+                num_accepted=accepted,
+                replay_indices=replay_rows,
+                # Every row has a live state slot, so every cursor advances.
+                state_batch_indices=torch.arange(
+                    replay_rows.numel(), dtype=torch.int64, device="cuda"
+                ),
+                max_cache_len=RING,
+                max_spec_len=spec_len,
+                null_block_id=-1,
+            )
+        for got, want in zip(entry, (write_pos, cache_base, is_flush)):
+            torch.testing.assert_close(got, want)
+        # Bytes beyond the cursors stay as they were.
+        mask = torch.ones_like(raw, dtype=torch.bool).view(rows, entry_bytes)
+        mask[:, :9] = False
+        self.assertTrue(
+            torch.equal(
+                raw.view(rows, entry_bytes)[mask],
+                untouched.view(rows, entry_bytes)[mask],
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-import functools
 from typing import Optional
 
 import torch
@@ -12,20 +11,11 @@ import triton.language as tl
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
 from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
-from sglang.srt.utils import is_gfx95_supported, use_gfx115_kernels
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_gfx95_supported, is_gfx115_supported
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
-
-
-@functools.cache
-def _launch_config() -> dict:
-    # On gfx95, one program per (chunk, head) covers V = 128: with BV = 64 the two
-    # programs of a head both compute the same q @ k^T. With 16x16 MFMA tiles this
-    # is 0.40 -> 0.23 ms per call on MI355X (16384 tokens, 48 heads, K = V = 128).
-    if is_gfx95_supported():
-        return dict(BV=128, num_warps=4, num_stages=2, matrix_instr_nonkdim=16)
-    return dict(BV=64, num_warps=4, num_stages=2)
 
 
 # @triton.autotune(
@@ -85,6 +75,11 @@ def chunk_fwd_kernel_o(
         NT = tl.cdiv(T, BT)
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
+
+    # A captured prefill graph pads the chunk table past the sequence; the
+    # masked body would write nothing, so skip it as kkt_solve already does.
+    if i_t * BT >= T:
+        return
 
     # offset calculation
     q += (bos * Hg + i_h // (H // Hg)) * K
@@ -240,7 +235,7 @@ def _use_grouped_three_head(
     total_chunks: int,
 ) -> bool:
     return (
-        use_gfx115_kernels()
+        is_gfx115_supported()
         and chunk_size == 64
         and cu_seqlens is not None
         and g is not None
@@ -267,36 +262,49 @@ def chunk_fwd_o(
     out: Optional[torch.Tensor] = None,
     output_indices: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
+    cu_seqlens_cpu: Optional[torch.LongTensor] = None,
 ) -> torch.Tensor:
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
-    BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
-    # chunk_indices: the caller's, for chunk_size; a short input uses smaller
-    # chunks and needs its own.
-    if cu_seqlens is None:
-        chunk_indices = None
-    elif chunk_indices is None or BT != chunk_size:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    # Varlen T counts the whole batch's tokens, so in batch-invariant mode the tile does not
+    # shrink with it: a sequence's output would depend on its batchmates.
+    if cu_seqlens is not None and is_batch_invariant_mode_enabled():
+        BT = chunk_size
+    else:
+        BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
+    caller_chunk_indices = chunk_indices is not None
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(
+            cu_seqlens, BT, cu_seqlens_cpu=cu_seqlens_cpu
+        )
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
     if (out is None) != (output_indices is None):
         raise ValueError("out and output_indices must be supplied together")
-    # A caller's `output` buffer of the output's shape and dtype (e.g. a CUDA graph's
-    # static output) is written in place; it is zeroed first like a new tensor, since
-    # rows of a padded batch past the last sequence are never written.
-    if out is not None:
-        o = out
-    elif (
-        output is not None
-        and output.shape == v.shape
-        and output.dtype == v.dtype
-        and output.is_contiguous()
-    ):
-        o = output.zero_()
+    # Measured on gfx950 only; other targets keep the upstream launch.
+    use_hip_gdn_tuning = is_gfx95_supported() and g is not None and K == V == 128
+    if out is None:
+        # A caller's `output` buffer of the output's shape and dtype (e.g. a CUDA
+        # graph's static output) is written in place; it is zeroed first, since
+        # rows of a padded batch past the last sequence are never written.
+        if (
+            output is not None
+            and output.shape == v.shape
+            and output.dtype == v.dtype
+            and output.is_contiguous()
+        ):
+            o = output.zero_()
+        # Caller-built static chunk tables can leave padded tail rows unwritten.
+        elif use_hip_gdn_tuning and not caller_chunk_indices:
+            o = torch.empty_like(v)
+        else:
+            o = torch.zeros_like(v)
     else:
-        o = torch.zeros_like(v)
+        o = out
+    config = (64, 128, 2, 3) if use_hip_gdn_tuning else (128, 64, 4, 2)
+    BK, BV, num_warps, num_stages = config
 
     use_grouped = output_indices is None and _use_grouped_three_head(
         q, k, v, h, g, cu_seqlens, chunk_size, NT
@@ -340,11 +348,13 @@ def chunk_fwd_o(
             K=K,
             V=V,
             BT=BT,
-            BK=128,
+            BK=BK,
+            BV=BV,
             USE_G=g is not None,
             IS_VARLEN=cu_seqlens is not None,
             output_indices=output_indices,
             HAS_OUTPUT_INDICES=output_indices is not None,
-            **_launch_config(),
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
     return o

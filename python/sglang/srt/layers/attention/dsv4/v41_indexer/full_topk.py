@@ -1,5 +1,5 @@
 """The full top-k of the ratio-1/2 index layers outside the candidate scheme:
-DeepGEMM on SM100+, torch elsewhere."""
+DeepGEMM prefill on SM90 and SM100+, DeepGEMM decode on SM100+, torch elsewhere."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ from sglang.kernels.ops.attention.deep_select import (
     topk_page_transform,
 )
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
+from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp4_indexer import (
+    FP4_INDEXER_MAX_KEYS,
+)
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
-from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_from_metadata
 
 from .scoring import (
     decode_scores,
@@ -36,13 +38,14 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
     from .scoring import DeepGEMMPrefillData
+    from .selector import TopKSelector
 
 
 def _lite_topk_wins(num_rows: int, max_len: int) -> bool:
     """Whether LiteTopK beats the dense path on a chunk of ``num_rows`` query rows scored by this rank."""
-    # LiteTopK needs rows x keys to fill the GPU: with few rows a CTA per 4 rows scans the whole key range and the
-    # dense path wins. Rows of at most 6144 keys make every block dense (no sampling), where LiteTopK wins at any size.
-    return (num_rows >= 512 and num_rows * max_len >= 1 << 26) or max_len <= 6144
+    # LiteTopK needs enough rows or rows x keys to fill the GPU: full/half chunks (>= 8192 rows) win at every
+    # context length, and smaller chunks (>= 512 rows) win once rows x keys reaches 64M.
+    return num_rows >= 8192 or (num_rows >= 512 and num_rows * max_len >= 1 << 26)
 
 
 class FullTopKIndexer:
@@ -53,6 +56,7 @@ class FullTopKIndexer:
         req_to_token: torch.Tensor,
         use_deep_gemm_prefill: bool,
         use_deep_gemm_decode: bool,
+        selector: TopKSelector,
         use_prefill_lite_topk: bool = False,
     ):
         self.token_to_kv_pool = token_to_kv_pool
@@ -60,8 +64,12 @@ class FullTopKIndexer:
         self.use_deep_gemm_prefill = use_deep_gemm_prefill
         self.use_prefill_lite_topk = use_prefill_lite_topk
         self.use_deep_gemm_decode = use_deep_gemm_decode
+        self.selector = selector
+        # DeepSelect's paged decode fuses its own selection, so FlashInfer skips it.
         self.use_deep_select_decode = (
-            not use_deep_gemm_decode and is_deep_select_supported()
+            selector.backend.is_sgl_kernel()
+            and not use_deep_gemm_decode
+            and is_deep_select_supported()
         )
 
     def topk_prefill(self, inputs: PrefillInputs) -> None:
@@ -83,19 +91,37 @@ class FullTopKIndexer:
             return
         out = inputs.out_raw_indices[: data.num_rows]
         shard = inputs.row_shard
-        if self.use_prefill_lite_topk and _lite_topk_wins(
-            data.num_rows if shard is None else shard.rows_per_rank(data.num_rows),
-            max(data.lens_per_request),
+        max_len = max(data.lens_per_request)
+        if (
+            self.use_prefill_lite_topk
+            and data.k_slots.shape[0] <= FP4_INDEXER_MAX_KEYS
+            and _lite_topk_wins(
+                data.num_rows if shard is None else shard.rows_per_rank(data.num_rows),
+                max_len,
+            )
         ):
             if shard is None:
-                self._prefill_lite_topk(inputs, data, out)
+                self._prefill_lite_topk(inputs, data, out, max_len=max_len)
             else:
                 local = out.new_full(
                     (shard.rows_per_rank(data.num_rows), out.shape[1]), -1
                 )
                 local_data = data.narrow(shard.local_rows(data.num_rows))
+                local_max_len = max(
+                    (
+                        ln
+                        for ln, nr in zip(
+                            local_data.lens_per_request, local_data.rows_per_request
+                        )
+                        if nr > 0
+                    ),
+                    default=0,
+                )
                 self._prefill_lite_topk(
-                    inputs, local_data, local[: local_data.num_rows]
+                    inputs,
+                    local_data,
+                    local[: local_data.num_rows],
+                    max_len=local_max_len,
                 )
                 out.copy_(shard.gather(local, data.num_rows))
             data.write_page_indices(inputs)
@@ -104,9 +130,11 @@ class FullTopKIndexer:
             inputs.layer_id, data.k_slots
         )
         if shard is None:
-            dense_prefill_topk(data, kv, out=out)
+            dense_prefill_topk(data, kv, out=out, selector=self.selector)
         else:
-            sharded_dense_prefill_topk(data, kv, out=out, shard=shard)
+            sharded_dense_prefill_topk(
+                data, kv, out=out, shard=shard, selector=self.selector
+            )
         data.write_page_indices(inputs)
 
     def _prefill_lite_topk(
@@ -114,6 +142,8 @@ class FullTopKIndexer:
         inputs: PrefillInputs,
         data: DeepGEMMPrefillData,
         out: torch.Tensor,
+        *,
+        max_len: int,
     ) -> None:
         """Request-local compressed positions into ``out`` from the fp4 indexer + bf16 top-k."""
         # The indexer's scale tensor map needs a multiple of 4 keys: pad with slot 0, past every row's range.
@@ -133,6 +163,7 @@ class FullTopKIndexer:
             data.request_starts,
             data.request_starts + data.compress_lens,
             out.shape[1],
+            max_len=max_len,
             out=out,
         )
 
@@ -143,7 +174,7 @@ class FullTopKIndexer:
         )
         for request, chunks in requests:
             for chunk in chunks:
-                idx = chunk.scores.topk(request.k, dim=-1, sorted=False).indices
+                _, idx = self.selector.dense(chunk.scores, request.k)
                 write_prefill(inputs, request, chunk, idx)
 
     def _deep_gemm_decode(self, inputs: DecodeInputs) -> None:
@@ -165,14 +196,12 @@ class FullTopKIndexer:
                     indices=indices,
                 )
                 # TODO(dark): add bf16 topk
-                topk_transform_paged_from_metadata(
+                self.selector.paged_from_metadata(
                     logits,
                     metadata,
                     inputs.out_page_indices,
                     rows=rows,
-                    topk_metadata=(
-                        topk_plans[chunk_idx] if topk_plans is not None else None
-                    ),
+                    plan=topk_plans[chunk_idx] if topk_plans is not None else None,
                 )
             return
         q, lens, table, indices = data.paged_logits_args(metadata)
@@ -187,16 +216,16 @@ class FullTopKIndexer:
             indices=indices,
         )
         # TODO(dark): add bf16 topk
-        topk_transform_paged_from_metadata(
-            logits, metadata, inputs.out_page_indices, None
-        )
+        self.selector.paged_from_metadata(logits, metadata, inputs.out_page_indices)
 
     def _torch_decode(self, inputs: DecodeInputs) -> None:
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            compute_topk_plan=not self.use_deep_select_decode,
+            compute_topk_plan=(
+                self.selector.needs_topk_plan and not self.use_deep_select_decode
+            ),
         )
         if d is None:
             return
@@ -212,4 +241,4 @@ class FullTopKIndexer:
                 output_idx=inputs.out_page_indices[: d.bs],
             )
             return
-        select_decode(inputs, d, inputs.indexer.index_topk)
+        select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)

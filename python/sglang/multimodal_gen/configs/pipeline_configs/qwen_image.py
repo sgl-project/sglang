@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 import torch
+import torch.nn.functional as F
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models import DiTConfig, EncoderConfig, VAEConfig
 from sglang.multimodal_gen.configs.models.dits.qwenimage import (
     QwenImageDitConfig,
@@ -26,12 +28,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import (
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
-from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
-    QwenImageRolloutPipelineMixin,
-)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
     PromptToSampleBatchExpander,
 )
@@ -147,7 +145,7 @@ def _shard_qwen_edit_freqs_cis_for_sp(freqs_cis, noisy_img_seq_len, device):
 
 
 @dataclass
-class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig):
+class QwenImagePipelineConfig(ImagePipelineConfig):
     """Configuration for the QwenImage pipeline."""
 
     should_use_guidance: bool = False
@@ -189,6 +187,11 @@ class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig
             None,
         ]
     )
+
+    def get_model_deployment_config(self) -> ModelDeploymentConfig:
+        # The 20B DiT is 38 GiB in BF16: component offload moves it onto the
+        # GPU whole, so a smaller card must stream it layer by layer.
+        return ModelDeploymentConfig(dit_layerwise_offload_modes=("memory",))
 
     def expand_conditioning_to_sample_batch(self, batch):
         expander = PromptToSampleBatchExpander.from_batch(batch)
@@ -319,6 +322,23 @@ class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig
         img_cos_sin_cache = torch.cat([img_cos_half, img_sin_half], dim=-1)
         txt_cos_sin_cache = torch.cat([txt_cos_half, txt_sin_half], dim=-1)
         return (img_cos_sin_cache, txt_cos_sin_cache), (img_freqs, txt_freqs)
+
+    def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
+        if cond_kwargs.get("freqs_cis") is None or (
+            batch is not None and not getattr(batch, "did_sp_shard_latents", True)
+        ):
+            return cond_kwargs
+        # Edit models shard noisy and reference images separately. Rebuild both
+        # cache formats in their original order, without SP padding or collectives.
+        img_cache, _ = cond_kwargs["freqs_cis"]
+        freqs_cis, freqs_complex = self.get_freqs_cis(
+            cond_kwargs["img_shapes"],
+            cond_kwargs["txt_seq_lens"],
+            rotary_emb,
+            img_cache.device,
+            img_cache.dtype,
+        )
+        return dict(cond_kwargs, freqs_cis=freqs_cis, freqs_complex=freqs_complex)
 
     def _prepare_cond_kwargs(
         self, batch, prompt_embeds, rotary_emb, device, dtype, *, negative=False
@@ -466,6 +486,89 @@ class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig
             device,
             dtype,
             negative=True,
+        )
+
+    _CFG_BRANCH_KEYS = frozenset(
+        (
+            "encoder_hidden_states",
+            "encoder_hidden_states_mask",
+            "txt_seq_lens",
+            "img_shapes",
+            "freqs_cis",
+            "freqs_complex",
+        )
+    )
+
+    def batch_cfg_branch_kwargs(self, cond_kwargs, uncond_kwargs):
+        # Same layout as a multi-request batch: text right-padded to the longer
+        # prompt with a mask of real tokens. Both branches share img_shapes, and
+        # the text RoPE table is indexed by position, so the longer branch's
+        # tables serve both rows.
+        if (
+            cond_kwargs.keys() != uncond_kwargs.keys()
+            or not self._CFG_BRANCH_KEYS - {"freqs_complex"} <= cond_kwargs.keys()
+        ):
+            return None
+        for key in cond_kwargs.keys() - self._CFG_BRANCH_KEYS:
+            a, b = cond_kwargs[key], uncond_kwargs[key]
+            if a is not b and (isinstance(a, torch.Tensor) or a != b):
+                return None
+        if (
+            cond_kwargs.get("encoder_hidden_states_mask") is not None
+            or uncond_kwargs.get("encoder_hidden_states_mask") is not None
+            or cond_kwargs.get("freqs_cis") is None
+            or cond_kwargs.get("img_shapes") != uncond_kwargs.get("img_shapes")
+            or len(cond_kwargs["img_shapes"]) != 1
+        ):
+            return None
+        embeds = []
+        for kwargs in (cond_kwargs, uncond_kwargs):
+            e = kwargs.get("encoder_hidden_states")
+            if isinstance(e, (list, tuple)) and len(e) == 1:
+                e = e[0]
+            if not isinstance(e, torch.Tensor) or e.dim() != 3 or e.shape[0] != 1:
+                return None
+            if list(kwargs.get("txt_seq_lens") or []) != [e.shape[1]]:
+                return None
+            embeds.append(e)
+        lens = [e.shape[1] for e in embeds]
+        max_len = max(lens)
+        mask = None
+        if lens[0] != lens[1]:
+            mask = torch.ones(2, max_len, dtype=torch.bool, device=embeds[0].device)
+            for row, n in enumerate(lens):
+                mask[row, n:] = False
+        longer = cond_kwargs if lens[0] >= lens[1] else uncond_kwargs
+        merged = {
+            k: v for k, v in cond_kwargs.items() if k not in self._CFG_BRANCH_KEYS
+        }
+        merged.update(
+            encoder_hidden_states=torch.cat(
+                [F.pad(e, (0, 0, 0, max_len - e.shape[1])) for e in embeds]
+            ),
+            encoder_hidden_states_mask=mask,
+            txt_seq_lens=lens,
+            img_shapes=cond_kwargs["img_shapes"] * 2,
+            freqs_cis=longer["freqs_cis"],
+        )
+        if "freqs_complex" in cond_kwargs:
+            merged["freqs_complex"] = longer["freqs_complex"]
+        return merged
+
+    # Estimated activation memory of one CFG row of the DiT forward, in hidden-size
+    # rows per token. The extra peak of the batch-2 forward at 1024x1024 measured
+    # on H200 (Qwen-Image 318 MiB, Edit-2509 636 MiB, Edit-2511 734 MiB) is 13 to
+    # 15 rows; 16 covers all three.
+    _CFG_ROW_ACTIVATION_ROWS_PER_TOKEN = 16
+
+    def batch_cfg_row_bytes(self, latent_tokens, text_tokens, dtype):
+        """Estimated activation bytes of one CFG row of the DiT forward."""
+        hidden = self.dit_config.arch_config.hidden_size
+        return (
+            self._CFG_ROW_ACTIVATION_ROWS_PER_TOKEN
+            * (latent_tokens + text_tokens)
+            * hidden
+            * dtype.itemsize
         )
 
     def post_denoising_loop(self, latents, batch):
@@ -762,8 +865,13 @@ class QwenImageLayeredPipelineConfig(QwenImageEditPipelineConfig):
         # worker must not expect one result per output.
         return False
 
+    def batch_cfg_branch_kwargs(self, cond_kwargs, uncond_kwargs):
+        # additional_t_cond holds one row and is not stacked for a batch-2 forward
+        return None
+
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
+            dit_layerwise_offload_modes=("memory",),
             keep_resident_min_available_gb=70,
             keep_resident_components=("text_encoder", "vae"),
         )

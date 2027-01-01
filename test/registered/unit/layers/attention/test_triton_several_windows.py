@@ -2,15 +2,22 @@
 window sub-pools: each layer reads and writes its own window's pages, and matches
 attention computed from positions with that layer's window."""
 
+import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLayers, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    WindowLayers,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -22,7 +29,6 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     place_fused_draft,
 )
 from sglang.srt.mem_cache.unified_draft_pool import bind_fused_draft
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -36,13 +42,16 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
     TinyModelConfig,
 )
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import setup_allocator_context
+from sglang.test.unified_allocator_fixtures import (
+    build_window_forward_batch,
+    setup_allocator_context,
+)
 
 # The kit enters a process-wide single-rank parallel override when imported;
 # keep it to this module's tests so later tests in the process see none.
 _kit._parallel_override.__exit__(None, None, None)
 
-register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=26, stage="base-b", runner_config="1-gpu-large")
 
 _HEADS, _KV_HEADS, _HEAD_DIM = 4, 2, 64
 _DTYPE = torch.float16
@@ -90,6 +99,7 @@ def _storage(
             state_slots=0,
             max_running_requests=4,
             context_len=_CONTEXT,
+            req_to_token_row_width=_CONTEXT,
             alignment=1,
         ),
     )
@@ -100,7 +110,6 @@ def _storage(
         enable_memory_saver=False,
         need_sort=False,
         max_num_reqs=4,
-        model_context_len=_CONTEXT,
         lazy_compaction=True,
     )
     return build_kv_storage(plan, sized, ctx)
@@ -253,34 +262,9 @@ class _Model:
         ]
 
     def batch(self, mode, rows, prefix_lens, input_lens):
-        seq_lens = [p + n for p, n in zip(prefix_lens, input_lens)]
-        positions = [p + i for p, n in zip(prefix_lens, input_lens) for i in range(n)]
-        out = torch.cat(
-            [self.ids[r][p : p + n] for r, p, n in zip(rows, prefix_lens, input_lens)]
+        return build_window_forward_batch(
+            self.runner, self.ids, mode, rows, prefix_lens, input_lens
         )
-        batch = ForwardBatch(
-            forward_mode=mode,
-            batch_size=len(rows),
-            input_ids=torch.zeros(len(positions), dtype=torch.int64, device="cuda"),
-            req_pool_indices=torch.tensor(rows, dtype=torch.int32, device="cuda"),
-            seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
-            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
-            out_cache_loc=out,
-            seq_lens_sum=sum(seq_lens),
-            positions=torch.tensor(positions, dtype=torch.int64, device="cuda"),
-        )
-        self.runner.runner_ids.bind_own_plan(batch)
-        if mode.is_extend():
-            batch.extend_prefix_lens = torch.tensor(
-                prefix_lens, dtype=torch.int32, device="cuda"
-            )
-            batch.extend_prefix_lens_cpu = list(prefix_lens)
-            batch.extend_seq_lens = torch.tensor(
-                input_lens, dtype=torch.int32, device="cuda"
-            )
-            batch.extend_seq_lens_cpu = list(input_lens)
-            batch.extend_num_tokens = sum(input_lens)
-        return batch
 
     def inputs(self, rows, prefix_lens, input_lens, generator):
         """Per layer: q, and the k and v the batch writes."""
@@ -468,11 +452,11 @@ class TestTritonSeveralWindows(SeveralWindowsCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full",), target_windows=()),
+            ctx=PlacementContext(target_lifetimes=(FullLifetime(),)),
             store_dtype=_DTYPE,
         ).placement
         band = f"window_{draft_window}"
-        self.assertIn(band, placement.new_bands)
+        self.assertEqual(placement.own_bands((FullLifetime(),)), (band,))
         storage = _storage((), fused_draft=placement)
         target = _runner(storage, storage.allocator.get_kvcache(), model_window=None)
         self.assertEqual(target.runner_ids.window_sub_pools, ())
@@ -525,6 +509,19 @@ class TestTritonSeveralWindows(SeveralWindowsCase):
             {80: 80, 96: 96},
         )
         self.assertEqual(backend.cuda_graph_attn_logits.shape[-1], 64)
+
+    def test_static_kv_splits_env_accepts_every_boolean_spelling(self):
+        """The decode kernel and the backend read one switch: a spelling only the
+        kernel accepts would leave the backend filling per-sequence split counts
+        that the kernel treats as fixed."""
+        for value in ("1", "yes"):
+            with (
+                self.subTest(value=value),
+                mock.patch.dict(
+                    os.environ, {"SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS": value}
+                ),
+            ):
+                self.assertTrue(_Model((8,)).backend.static_kv_splits)
 
     def test_deterministic_extend_reads_the_window_ids(self):
         """Deterministic inference extends through one kernel that reads the

@@ -1,15 +1,43 @@
-import math
+from typing import Type
 from dataclasses import dataclass
-from typing import Optional, Type
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, const_expr
-from cutlass.cute import FastDivmodDivisor
 from cutlass.cute.nvgpu import cpasync
-from quack.cute_dsl_utils import ParamsBase
+from cutlass import Int32, const_expr
 
 from sglang.kernels.ops.attention.flash_attn.cute import utils
+from quack.cute_dsl_utils import ParamsBase
+from cutlass.cute import FastDivmodDivisorV2
+
+import math
+
+
+@cute.jit
+def resolve_paged_token(
+    page_table_row: cute.Tensor,
+    token_index: Int32,
+    page_size: int | Int32 | FastDivmodDivisorV2,
+    valid=True,
+    leftpad=0,
+):
+    """Map a logical token to (physical page, in-page token offset).
+
+    ``valid`` guards the page-table read, not the offset calculation. Invalid
+    tokens return page zero and retain their offset, matching the gather path.
+    Left padding is applied before division; validity is the caller's logical
+    sequence/tile predicate. No MMA geometry or transfer extent is implied.
+    """
+    logical_token = token_index + leftpad
+    if const_expr(isinstance(page_size, FastDivmodDivisorV2)):
+        # One fast divmod computes both quotient and remainder.
+        page_idx, page_offset = divmod(logical_token, page_size)
+    else:
+        # Dynamic CuTe Int32 supports // and %, but not Python's divmod protocol.
+        page_idx = logical_token // page_size
+        page_offset = logical_token % page_size
+    page = page_table_row[page_idx] if valid else 0
+    return page, page_offset
 
 
 @dataclass
@@ -17,11 +45,9 @@ class PagedKVManager(ParamsBase):
     mPageTable: cute.Tensor
     mK_paged: cute.Tensor
     mV_paged: cute.Tensor
-    mSFK_paged: Optional[cute.Tensor]
-    mSFV_paged: Optional[cute.Tensor]
     thread_idx: Int32
 
-    page_size_divmod: FastDivmodDivisor
+    page_size_divmod: FastDivmodDivisorV2
     seqlen_k: Int32
     leftpad_k: Int32
     n_block_size: Int32
@@ -38,8 +64,6 @@ class PagedKVManager(ParamsBase):
 
     gmem_tiled_copy_KV: cute.TiledCopy
     gmem_thr_copy_KV: cute.TiledCopy
-    gmem_tiled_copy_sf_KV: Optional[cute.TiledCopy]
-    gmem_thr_copy_sf_KV: Optional[cute.TiledCopy]
     tPrPage: cute.Tensor
     tPrPageOffset: cute.Tensor
     tKpK: cute.Tensor
@@ -50,7 +74,7 @@ class PagedKVManager(ParamsBase):
         mPageTable: cute.Tensor,
         mK_paged: cute.Tensor,
         mV_paged: cute.Tensor,
-        page_size_divmod: FastDivmodDivisor,
+        page_size_divmod: FastDivmodDivisorV2,
         bidb: Int32,
         bidh: Int32,
         thread_idx: Int32,
@@ -61,13 +85,12 @@ class PagedKVManager(ParamsBase):
         head_dim_v_padded: cutlass.Constexpr[Int32],
         num_threads: cutlass.Constexpr[Int32],
         dtype: Type[cutlass.Numeric],
-        mSFK_paged: Optional[cute.Tensor] = None,
-        mSFV_paged: Optional[cute.Tensor] = None,
         arch: cutlass.Constexpr[int] = 100,
+        same_hdim_kv: cutlass.Constexpr[bool] = False,
     ):
         # SM100 transposes V in gmem to (dv, page_size, num_pages);
-        # SM90 keeps V as (page_size, dv, num_pages), same layout as K.
-        v_gmem_transposed = arch != 90
+        # SM80/SM90/SM120 keep V as (page_size, dv, num_pages), same layout as K.
+        v_gmem_transposed = arch not in (80, 90, 120)
         universal_copy_bits = 128
         async_copy_elems = universal_copy_bits // dtype.width
         dtype_bytes = dtype.width // 8
@@ -80,7 +103,7 @@ class PagedKVManager(ParamsBase):
         gmem_threads_per_row = gmem_k_block_size // async_copy_elems
         assert cute.arch.WARP_SIZE % gmem_threads_per_row == 0
         atom_async_copy = cute.make_copy_atom(
-            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+            cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
             dtype,
             num_bits_per_copy=universal_copy_bits,
         )
@@ -89,33 +112,10 @@ class PagedKVManager(ParamsBase):
             order=(1, 0),
         )
         val_layout = cute.make_layout((1, async_copy_elems))
-        gmem_tiled_copy_KV = cute.make_tiled_copy_tv(
-            atom_async_copy, thr_layout, val_layout
-        )
+        gmem_tiled_copy_KV = cute.make_tiled_copy_tv(atom_async_copy, thr_layout, val_layout)
         gmem_thr_copy_KV = gmem_tiled_copy_KV.get_slice(thread_idx)
-        # Cover short tiles and the remaining rows of a partial final thread group.
-        page_entry_per_thread = cute.ceil_div(n_block_size, num_threads)
-
-        if const_expr(mSFK_paged is not None or mSFV_paged is not None):
-            atom_async_copy_sf = cute.make_copy_atom(
-                cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.ALWAYS),
-                dtype,
-                num_bits_per_copy=32,
-            )
-            thr_layout_sf = cute.make_ordered_layout(
-                ((num_threads // gmem_threads_per_row, gmem_threads_per_row), 1),
-                order=((1, 0), 2),
-            )
-            val_layout_sf = cute.make_layout((1, 4))
-            gmem_tiled_copy_sf_KV = cute.make_tiled_copy_tv(
-                atom_async_copy_sf,
-                thr_layout_sf,
-                val_layout_sf,
-            )
-            gmem_thr_copy_sf_KV = gmem_tiled_copy_sf_KV.get_slice(thread_idx)
-        else:
-            gmem_tiled_copy_sf_KV = None
-            gmem_thr_copy_sf_KV = None
+        # Include the final partially populated wave of rows.
+        page_entry_per_thread = (n_block_size + num_threads - 1) // num_threads
 
         tPrPage = cute.make_rmem_tensor((page_entry_per_thread,), Int32)
         tPrPageOffset = cute.make_rmem_tensor((page_entry_per_thread,), Int32)
@@ -124,21 +124,16 @@ class PagedKVManager(ParamsBase):
         mK_paged = mK_paged[None, None, bidh, None]
         mV_paged = mV_paged[None, None, bidh, None]
 
-        if const_expr(mSFK_paged is not None):
-            mSFK_paged = mSFK_paged[None, None, bidh, None]
-        if const_expr(mSFV_paged is not None):
-            mSFV_paged = mSFV_paged[None, None, bidh, None]
-
         cK = cute.make_identity_tensor((n_block_size, head_dim_padded))
         tKcK = gmem_thr_copy_KV.partition_S(cK)
         tKpK = utils.predicate_k(tKcK, limit=mK_paged.shape[1])
 
-        if const_expr(head_dim_padded == head_dim_v_padded):
+        if const_expr(same_hdim_kv and head_dim_padded == head_dim_v_padded):
             tVpV = tKpK
         else:
             cV = cute.make_identity_tensor((n_block_size, head_dim_v_padded))
             tVcV = gmem_thr_copy_KV.partition_S(cV)
-            # When V is transposed in gmem, dv is shape[0]; otherwise dv is shape[1] (same as K)
+            # Transposed V has dv in mode 0; otherwise it is in mode 1, as for K.
             V_limit = cute.size(mV_paged.shape[0 if v_gmem_transposed else 1])
             tVpV = utils.predicate_k(tVcV, limit=V_limit)
 
@@ -146,8 +141,6 @@ class PagedKVManager(ParamsBase):
             mPageTable,
             mK_paged,
             mV_paged,
-            mSFK_paged,
-            mSFV_paged,
             thread_idx,
             page_size_divmod,
             seqlen_k,
@@ -163,8 +156,6 @@ class PagedKVManager(ParamsBase):
             async_copy_elems,
             gmem_tiled_copy_KV,
             gmem_thr_copy_KV,
-            gmem_tiled_copy_sf_KV,
-            gmem_thr_copy_sf_KV,
             tPrPage,
             tPrPageOffset,
             tKpK,
@@ -182,15 +173,12 @@ class PagedKVManager(ParamsBase):
             )
             row_idx = n_block * self.n_block_size + row
 
-            page_idx, page_offset = divmod(
-                row_idx + self.leftpad_k, self.page_size_divmod
-            )
-
             is_valid = (
-                (i + 1) * self.num_threads <= self.n_block_size
-                or row < self.n_block_size
+                (i + 1) * self.num_threads <= self.n_block_size or row < self.n_block_size
             ) and row_idx < self.seqlen_k
-            page = self.mPageTable[page_idx] if is_valid else 0
+            page, page_offset = resolve_paged_token(
+                self.mPageTable, row_idx, self.page_size_divmod, is_valid, self.leftpad_k
+            )
 
             self.tPrPage[i] = page
             self.tPrPageOffset[i] = page_offset
@@ -206,13 +194,9 @@ class PagedKVManager(ParamsBase):
             page = self.tPrPage[i]
             page_offset = self.tPrPageOffset[i]
             if const_expr(transposed):
-                tPrXPtr[i] = utils.elem_pointer(
-                    mX, (d_offset, page_offset, page)
-                ).toint()
+                tPrXPtr[i] = utils.elem_pointer(mX, (d_offset, page_offset, page)).toint()
             else:
-                tPrXPtr[i] = utils.elem_pointer(
-                    mX, (page_offset, d_offset, page)
-                ).toint()
+                tPrXPtr[i] = utils.elem_pointer(mX, (page_offset, d_offset, page)).toint()
         return tPrXPtr
 
     @cute.jit
@@ -226,9 +210,7 @@ class PagedKVManager(ParamsBase):
             ),
         )
         if const_expr(K_or_V == "V"):
-            sX_pi = cute.make_tensor(
-                sX_pi.iterator, cute.select(sX_pi.layout, mode=[1, 0])
-            )
+            sX_pi = cute.make_tensor(sX_pi.iterator, cute.select(sX_pi.layout, mode=[1, 0]))
         return sX_pi
 
     @cute.jit
@@ -239,37 +221,26 @@ class PagedKVManager(ParamsBase):
         mX_paged_cur_copy: cute.Tensor,
         m: Int32,
         should_load: cute.Tensor,
+        tXpX: cute.Tensor,
     ):
         """Issue cp.async copies for one row across all k-tiles."""
         for k in cutlass.range_constexpr(cute.size(tXsX, mode=[2])):
             ki = tXcX[0, 0, k][1] // self.async_copy_elems
             mX_paged_cur_copy_ki = mX_paged_cur_copy[None, ki]
             tXsX_k = tXsX[None, m, k]
-            mX_paged_cur_copy_ki = cute.make_tensor(
-                mX_paged_cur_copy_ki.iterator, tXsX_k.layout
-            )
+            mX_paged_cur_copy_ki = cute.make_tensor(mX_paged_cur_copy_ki.iterator, tXsX_k.layout)
+            predicate = should_load
+            if const_expr(self.arch in (80, 120)):
+                # SM80 MMA accepts dimensions padded to 16, including logical
+                # head dimensions that are only multiples of 8.
+                predicate = cute.make_fragment_like(should_load)
+                predicate.store(should_load.load() & tXpX[None, m, k].load())
             cute.copy(
                 self.gmem_tiled_copy_KV,
                 mX_paged_cur_copy_ki,
                 tXsX_k,
-                pred=should_load,
+                pred=predicate,
             )
-
-    @cute.jit
-    def compute_sf_X_ptr(self, K_or_V: str):
-        tPrXPtr = cute.make_rmem_tensor((self.page_entry_per_thread,), cutlass.Int64)
-        for i in cutlass.range(self.page_entry_per_thread, unroll=1):
-            page = self.tPrPage[i]
-            page_offset = self.tPrPageOffset[i]
-            if const_expr(K_or_V == "K"):
-                tPrXPtr[i] = utils.elem_pointer(
-                    self.mSFK_paged, (page_offset, 0, page)
-                ).toint()
-            else:
-                tPrXPtr[i] = utils.elem_pointer(
-                    self.mSFV_paged, (0, page_offset, page)
-                ).toint()
-        return tPrXPtr
 
     @cute.jit
     def load_KV(self, n_block: Int32, sX: cute.Tensor, K_or_V: str):
@@ -277,126 +248,38 @@ class PagedKVManager(ParamsBase):
 
         tPrXPtr = self.compute_X_ptr(K_or_V)
 
-        if const_expr(self.arch == 90):
-            # SM90: sX is already stage-sliced by caller (sK[None, None, stage]).
+        if const_expr(self.arch in (80, 90, 120)):
+            # sX is already stage-sliced by caller (sK[None, None, stage]).
             # Flatten hierarchical modes to get (n_block_size, head_dim).
             sX_pi = cute.group_modes(sX, 0, 1)
             # SM90 does NOT transpose V here (it's transposed via utils.transpose_view before MMA)
         else:
             sX_pi = self._flatten_smem_sm100(sX, K_or_V)
 
-        head_dim = (
-            self.head_dim_v_padded
-            if const_expr(K_or_V == "V")
-            else self.head_dim_padded
-        )
+        head_dim = self.head_dim_v_padded if const_expr(K_or_V == "V") else self.head_dim_padded
         cX = cute.make_identity_tensor((self.n_block_size, head_dim))
         tXsX = self.gmem_thr_copy_KV.partition_D(sX_pi)
         tXcX = self.gmem_thr_copy_KV.partition_S(cX)
         tXc0X = self.gmem_thr_copy_KV.get_slice(0).partition_S(cX)
 
         seqlenk_row_limit = (
-            self.seqlen_k - n_block * self.n_block_size - tXcX[0][0]
-            if n_block >= 0
-            else 0
+            self.seqlen_k - n_block * self.n_block_size - tXcX[0][0] if n_block >= 0 else 0
         )
-        rows_per_pass = self.num_threads // self.gmem_threads_per_row
         for m in cutlass.range_constexpr(cute.size(tXsX, mode=[1])):
-            row_valid = tXc0X[0, m, 0][0] < seqlenk_row_limit
-            should_load = cute.make_fragment_like(tXsX[(0, None), m, 0], cute.Boolean)
-            should_load.fill(row_valid)
+            if tXcX[0, m, 0][0] < self.n_block_size:
+                row_valid = tXc0X[0, m, 0][0] < seqlenk_row_limit
+                should_load = cute.make_fragment_like(tXsX[(0, None), m, 0], cute.Boolean)
+                should_load.fill(row_valid)
 
-            x_ptr_i64 = utils.shuffle_sync(
-                tPrXPtr[m // self.gmem_threads_per_row],
-                m % self.gmem_threads_per_row,
-                width=self.gmem_threads_per_row,
-            )
-            x_gmem_ptr = cute.make_ptr(
-                self.mK_paged.element_type,
-                x_ptr_i64,
-                cute.AddressSpace.gmem,
-                assumed_align=16,
-            )
-            mX_paged_cur = cute.make_tensor(x_gmem_ptr, cute.make_layout((head_dim,)))
-            mX_paged_cur_copy = cute.tiled_divide(
-                mX_paged_cur, (self.async_copy_elems,)
-            )
-            if const_expr(tXc0X[0, m, 0][0] + rows_per_pass <= self.n_block_size):
-                self._copy_row_async(tXsX, tXcX, mX_paged_cur_copy, m, should_load)
-            else:
-                # Rows past a partial final pass alias another column block or
-                # stage. Predicated-off cp.async still zero-fills its destination,
-                # so out-of-tile threads must not issue a copy.
-                if tXcX[0, m, 0][0] < self.n_block_size:
-                    self._copy_row_async(tXsX, tXcX, mX_paged_cur_copy, m, should_load)
-
-    @cute.jit
-    def load_sf_KV(self, n_block: Int32, sSFX: cute.Tensor, K_or_V: str):
-        # sSFX expected as SFK or SFV
-        assert (
-            cute.rank(sSFX) == 3
-        ), f"mismatched rank for sSFX, expected 3 but got {cute.rank(sSFX)}"
-        assert self.gmem_thr_copy_sf_KV is not None
-        # sSFK:  tensor<ptr<f8E8M0FNU, smem, align<1024>> o ((((32,4),1),(32,1)),1,4,2):((((16,4),0),(0,0)),0,1,512)>
-        # sSFV:  tensor<ptr<f8E8M0FNU, smem, align<1024>> o ((((32,4),1),(32,1)),1,4,2):((((16,4),0),(0,0)),0,1,512)>
-
-        head_dim = (
-            self.head_dim_v_padded
-            if const_expr(K_or_V == "V")
-            else self.head_dim_padded
-        )
-
-        sSFX_cpt = cute.filter_zeros(sSFX)
-        sSFX_cpt_shape_nd = (self.n_block_size, head_dim // 32)
-        sSFX_cpt_layout_nd = cute.make_ordered_layout(
-            sSFX_cpt_shape_nd,
-            order=(0, 1),
-        )
-        # (tile_n, 4)
-        sSFX_cpt_nd = cute.composition(sSFX_cpt, sSFX_cpt_layout_nd)
-
-        cX = cute.make_identity_tensor(sSFX_cpt_shape_nd)
-        # ((V, 1), M, 1)
-        tXsX = self.gmem_thr_copy_sf_KV.partition_D(sSFX_cpt_nd)
-        tXcX = self.gmem_thr_copy_sf_KV.partition_S(cX)
-        tXc0X = self.gmem_thr_copy_sf_KV.get_slice(0).partition_S(cX)
-
-        seqlenk_row_limit = (
-            self.seqlen_k - n_block * self.n_block_size - tXcX[0][0]
-            if n_block >= 0
-            else 0
-        )
-
-        tPrSFXPtr = self.compute_sf_X_ptr(K_or_V)
-        assert cute.size(tPrSFXPtr) == cute.size(
-            tXsX, mode=[1]
-        ), "SFX pointer size mismatch"
-
-        # loop over rows
-        for m in cutlass.range_constexpr(cute.size(tXsX, mode=[1])):
-            row_valid = tXc0X[0, m, 0][0] < seqlenk_row_limit
-            should_load = cute.make_fragment_like(
-                tXsX[(0, None), m, None], cute.Boolean
-            )
-            should_load.fill(row_valid)
-
-            # Make gmem tensor of size (4,) using tPrSFXPtr
-            # Simplified version of load_KV, no shuffle, 4 elements to copy (hdim = 128)
-            sfx_ptr_i64 = tPrSFXPtr[m]
-            sfx_gmem_ptr = cute.make_ptr(
-                self.mSFK_paged.element_type,
-                sfx_ptr_i64,
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            )
-            sf_frg_layout = cute.make_layout(((head_dim // 32, 1), 1))
-            mSFX_paged_cur = cute.make_tensor(sfx_gmem_ptr, sf_frg_layout)
-            assert cute.size(mSFX_paged_cur) == cute.size(
-                tXsX[None, 0, None]
-            ), "SFX gmem-smem tensor size mismatch"
-            cute.copy(
-                self.gmem_tiled_copy_sf_KV,
-                mSFX_paged_cur,
-                tXsX[None, m, None],
-                pred=should_load,
-            )
+                x_ptr_i64 = utils.shuffle_sync(
+                    tPrXPtr[m // self.gmem_threads_per_row],
+                    m % self.gmem_threads_per_row,
+                    width=self.gmem_threads_per_row,
+                )
+                x_gmem_ptr = cute.make_ptr(
+                    self.mK_paged.element_type, x_ptr_i64, cute.AddressSpace.gmem, assumed_align=16
+                )
+                mX_paged_cur = cute.make_tensor(x_gmem_ptr, cute.make_layout((head_dim,)))
+                mX_paged_cur_copy = cute.tiled_divide(mX_paged_cur, (self.async_copy_elems,))
+                tXpX = self.tKpK if const_expr(K_or_V == "K") else self.tVpV
+                self._copy_row_async(tXsX, tXcX, mX_paged_cur_copy, m, should_load, tXpX)
