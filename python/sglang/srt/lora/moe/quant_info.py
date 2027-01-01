@@ -18,6 +18,7 @@ class MoeLoraBf16QuantInfo(msgspec.Struct, kw_only=True):
 
     w13_weight: torch.Tensor
     w2_weight: torch.Tensor
+    num_experts: int
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
@@ -27,6 +28,7 @@ class MoeLoraBf16QuantInfo(msgspec.Struct, kw_only=True):
         return cls(
             w13_weight=base_layer.w13_weight,
             w2_weight=base_layer.w2_weight,
+            num_experts=int(base_layer.num_experts),
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.w2_weight.shape[2]),
             hidden_size=int(base_layer.w2_weight.shape[1]),
@@ -39,6 +41,7 @@ class MoeLoraFp8QuantInfo(msgspec.Struct, kw_only=True):
     w2_weight: torch.Tensor  # [E_local, H, I] float8_e4m3fn
     w2_scale: torch.Tensor  # [E_local, ceil(H/block_n), ceil(I/block_k)]
     block_shape: tuple[int, int]
+    num_experts: int
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
@@ -62,6 +65,7 @@ class MoeLoraFp8QuantInfo(msgspec.Struct, kw_only=True):
             w2_weight=base_layer.w2_weight,
             w2_scale=w2_scale,
             block_shape=tuple(block_shape),
+            num_experts=int(base_layer.num_experts),
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.w2_weight.shape[2]),
             hidden_size=int(base_layer.w2_weight.shape[1]),
@@ -116,6 +120,7 @@ class MoeLoraFp8ChannelQuantInfo(msgspec.Struct, kw_only=True):
     w13_scale: torch.Tensor  # [E_local, S * I, 1]
     w2_weight: torch.Tensor  # [E_local, H, I] float8_e4m3fn
     w2_scale: torch.Tensor  # [E_local, H, 1]
+    num_experts: int
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
@@ -127,6 +132,7 @@ class MoeLoraFp8ChannelQuantInfo(msgspec.Struct, kw_only=True):
             w13_scale=base_layer.w13_weight_scale,
             w2_weight=base_layer.w2_weight,
             w2_scale=base_layer.w2_weight_scale,
+            num_experts=int(base_layer.num_experts),
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.w2_weight.shape[2]),
             hidden_size=int(base_layer.w2_weight.shape[1]),
@@ -142,6 +148,7 @@ class MoeLoraFp8TensorQuantInfo(msgspec.Struct, kw_only=True):
     w2_scale: torch.Tensor  # [E_local]
     w13_input_scale: torch.Tensor | None  # one value, or None for dynamic
     w2_input_scale: torch.Tensor | None
+    num_experts: int
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
@@ -155,6 +162,7 @@ class MoeLoraFp8TensorQuantInfo(msgspec.Struct, kw_only=True):
             w2_scale=base_layer.w2_weight_scale,
             w13_input_scale=base_layer.w13_input_scale,
             w2_input_scale=base_layer.w2_input_scale,
+            num_experts=int(base_layer.num_experts),
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.w2_weight.shape[2]),
             hidden_size=int(base_layer.w2_weight.shape[1]),
@@ -201,6 +209,7 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
     w2_weight: torch.Tensor
     w2_scale: torch.Tensor
     elements_per_byte: int
+    num_experts: int  # global experts before EP sharding
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
@@ -238,6 +247,7 @@ class MoeLoraBlockScaledQuantInfo(msgspec.Struct, kw_only=True, dict=True):
             w2_weight=base_layer.w2_weight,
             w2_scale=(w2_swizzled if scales_packed else w2_raw).view(torch.uint8),
             elements_per_byte=elements_per_byte,
+            num_experts=int(base_layer.num_experts),
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.intermediate_size_per_partition),
             hidden_size=int(base_layer.hidden_size),
@@ -434,6 +444,7 @@ class MoeLoraMarlinQuantInfo(msgspec.Struct, kw_only=True):
     w2_qweight: torch.Tensor
     w13_scales: torch.Tensor
     w2_scales: torch.Tensor
+    num_experts: int
     num_local_experts: int
     intermediate_size: int
     hidden_size: int
@@ -449,6 +460,7 @@ class MoeLoraMarlinQuantInfo(msgspec.Struct, kw_only=True):
             w2_qweight=base_layer.w2_weight,
             w13_scales=base_layer.w13_weight_scale,
             w2_scales=base_layer.w2_weight_scale,
+            num_experts=int(base_layer.num_experts),
             num_local_experts=int(base_layer.num_local_experts),
             intermediate_size=int(base_layer.intermediate_size_per_partition),
             hidden_size=int(base_layer.hidden_size),

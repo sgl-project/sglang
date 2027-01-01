@@ -78,6 +78,7 @@ def providers(family, row_mode, vendor):
         info_cls = MoeLoraFp8QuantInfo
     info = info_cls(
         **weights,
+        num_experts=_E,
         num_local_experts=_E,
         intermediate_size=_I,
         hidden_size=_H,

@@ -40,7 +40,7 @@ class TestCuteDslContiguousScheduleGeometry:
         for _ in range(64):
             num_experts = rng.randint(1, 64)
             num_pairs = rng.randint(0, 4096)
-            token_width = rng.choice((8, 64, 128))
+            token_width = rng.choice((8, 16, 32, 64, 128))
             counts = [0] * num_experts
             for _ in range(num_pairs):
                 counts[rng.randrange(num_experts)] += 1

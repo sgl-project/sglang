@@ -91,7 +91,7 @@ class MarlinPairProvider(PairRowDomainProvider):
         from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
         block_size_m = self._block_size_m(
-            hidden_states.shape[0], top_k, self.quant_info.num_local_experts
+            hidden_states.shape[0], top_k, self.quant_info.num_experts
         )
         rows = self._sorted_rows(
             hidden_states, topk_ids, top_k, block_size_m, workspace

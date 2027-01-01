@@ -143,6 +143,7 @@ def test_contiguous_dispatch_metadata_contract(
         w2_weight=torch.zeros(
             (num_experts, _HIDDEN, _INTERMEDIATE), dtype=torch.bfloat16, device=device
         ),
+        num_experts=num_experts,
         num_local_experts=num_experts,
         intermediate_size=_INTERMEDIATE,
         hidden_size=_HIDDEN,
@@ -259,6 +260,7 @@ def _build_runner(choice, vendor: str, gpu, num_experts):
     quant_info = MoeLoraBf16QuantInfo(
         w13_weight=gpu["w13_weight"],
         w2_weight=gpu["w2_weight"],
+        num_experts=num_experts,
         num_local_experts=num_experts,
         intermediate_size=_INTERMEDIATE,
         hidden_size=_HIDDEN,

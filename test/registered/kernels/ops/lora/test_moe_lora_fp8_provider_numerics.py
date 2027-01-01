@@ -37,7 +37,7 @@ def _block_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.reshape_as(weight), scale
 
 
-def _case(device, hidden_size=_H, num_tokens=_T):
+def _case(device, hidden_size=_H, num_tokens=_T, *, routing_experts=_E):
     g = torch.Generator(device="cpu").manual_seed(7)
 
     def rand(*shape):
@@ -47,12 +47,15 @@ def _case(device, hidden_size=_H, num_tokens=_T):
     w2 = rand(_E, hidden_size, _I)
     hidden = rand(num_tokens, hidden_size)
     topk_ids = torch.stack(
-        [torch.randperm(_E, generator=g)[:_TOPK] for _ in range(num_tokens)]
+        [
+            torch.randperm(routing_experts, generator=g)[:_TOPK]
+            for _ in range(num_tokens)
+        ]
     ).to(device=device, dtype=torch.int32)
     return w13, w2, hidden, topk_ids
 
 
-def _quant_info(w13, w2, hidden_size=_H):
+def _quant_info(w13, w2, hidden_size=_H, *, num_experts=_E):
     from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
     from sglang.srt.lora.moe.quant_info import MoeLoraFp8QuantInfo
 
@@ -66,6 +69,7 @@ def _quant_info(w13, w2, hidden_size=_H):
         w2_weight=w2_q,
         w2_scale=w2_s,
         block_shape=(128, 128),
+        num_experts=num_experts,
         num_local_experts=_E,
         intermediate_size=_I,
         hidden_size=hidden_size,
@@ -88,6 +92,7 @@ def _channel_info(w13, w2, hidden_size=_H):
         w13_scale=w13_s,
         w2_weight=w2_q,
         w2_scale=w2_s,
+        num_experts=_E,
         num_local_experts=_E,
         intermediate_size=_I,
         hidden_size=hidden_size,
@@ -121,6 +126,7 @@ def _tensor_info(w13, w2, hidden, act_pairs, static: bool, hidden_size=_H):
         w2_scale=w2_s,
         w13_input_scale=a13,
         w2_input_scale=a2,
+        num_experts=_E,
         num_local_experts=_E,
         intermediate_size=_I,
         hidden_size=hidden_size,
@@ -336,6 +342,52 @@ def test_fp8_tensor_dynamic_scales_match_reference(hidden_size=_H):
 
 def test_fp8_tensor_static_scales_saturate_at_the_checkpoint():
     _check_tensor(_H, static=True)
+
+
+@pytest.mark.parametrize("rows", ["expert_major", "route_major"])
+def test_fp8_cutedsl_ep_tile_selection_and_thresholds(rows):
+    _skip_unless_supported()
+    global_experts = 4 * _E
+    w13, w2, hidden, global_ids = _case(
+        "cuda", num_tokens=512, routing_experts=global_experts
+    )
+    topk_ids = torch.where(global_ids < _E, global_ids, -1)
+    info, w13_eff, w2_eff = _quant_info(w13, w2, num_experts=global_experts)
+    provider = select_provider_cls(rows, "fp8", "cutedsl")(info)
+
+    # Adjacent token boundaries (em 5/6, 11/12, 27/28, 63/64) under EP4.
+    xwide = 128 if torch.cuda.get_device_capability()[0] >= 10 else 64
+    for tokens, want_width in (
+        (40, 8),
+        (41, 16),
+        (88, 16),
+        (89, 32),
+        (216, 32),
+        (217, 64),
+        (504, 64),
+        (505, xwide),
+    ):
+        with get_context().override_server_args():
+            state = provider.prepare(hidden[:tokens], topk_ids[:tokens], _TOPK)
+        assert state.token_width == want_width
+        got_rows = (
+            (_E, state.m_max) if rows == "expert_major" else (state.m_pad_ceiling,)
+        )
+        assert provider.stage_rows(tokens, _TOPK) == got_rows
+
+    # Full GEMM numerics on both intermediate tiles (tw=16 at T=41, tw=32 at T=89)
+    # where EP4 shifts tile selection relative to local-expert counts.
+    for tokens in (41, 89):
+        ids = topk_ids[:tokens]
+        _check_gemms(
+            provider,
+            hidden[:tokens],
+            ids,
+            _activations(int((ids >= 0).sum()), hidden.device),
+            w13_eff,
+            w2_eff,
+            4e-2,
+        )
 
 
 def test_fp8_kernel_rejects_tiles_the_scale_epilogue_cannot_index():

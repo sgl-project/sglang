@@ -55,7 +55,7 @@ def _quantize(w13, w2):
     return fields, dequant
 
 
-def _quant_info(fields, *, top_k=_TOPK):
+def _quant_info(fields, *, top_k=_TOPK, num_experts=None):
     (w13, w13_scale, w13_gs), (w2, w2_scale, w2_gs) = fields["w13"], fields["w2"]
     return MoeLoraNvFp4A16QuantInfo(
         w13_weight=w13,
@@ -64,6 +64,7 @@ def _quant_info(fields, *, top_k=_TOPK):
         w2_scale=w2_scale,
         elements_per_byte=2,
         num_local_experts=w2.shape[0],
+        num_experts=w2.shape[0] if num_experts is None else num_experts,
         intermediate_size=w2.shape[2] * 2,
         hidden_size=w2.shape[1],
         w13_global_scale=w13_gs,
@@ -91,7 +92,7 @@ def _topk_ids(gen, tokens, experts=_E, top_k=_TOPK, holes=0):
 # One token count per ladder rung, by the rule the provider applies.
 def _tokens_per_rung():
     cases, seen = [], set()
-    for tokens in (1, 3, 12, 24, 50, 90, 150, 400):
+    for tokens in (1, 3, 24, 50, 120, 150, 400):
         row_tile = tactic_for(expected_rows_per_expert(tokens * _TOPK, _E))[0][1]
         if row_tile not in seen:
             seen.add(row_tile)
@@ -125,13 +126,16 @@ def test_w4a16_gateup_and_down_match_reference(slices):
             experts, pair_tokens = flat_ids[live].long(), (live // _TOPK).long()
             padding = torch.ones(state.rows, dtype=torch.bool, device="cuda")
             padding[rows] = False
-            # FlashInfer may write the padding rows of a live tile (whole-tile TMA
-            # store since 0.7.8, flashinfer#10108); nothing reads them, as every
-            # consumer indexes rows through pair_to_row. Rows past the live tiles
-            # stay untouched.
-            unused = torch.arange(state.rows, device="cuda") >= (
-                int(state.num_tiles.item()) * state.tactic[0][1]
+            row_tile = state.tactic[0][1]
+            # FlashInfer 0.7.8 (flashinfer#10108) writes live-tile padding with
+            # whole-tile TMA stores for N >= 64; N < 64 still uses predicated stores.
+            untouched = (
+                padding
+                if row_tile < 64
+                else torch.arange(state.rows, device="cuda")
+                >= int(state.num_tiles.item()) * row_tile
             )
+            assert untouched.any()
 
             gateup = torch.full(
                 provider.gateup_out_shape(state), float("nan"), dtype=torch.bfloat16
@@ -141,17 +145,18 @@ def test_w4a16_gateup_and_down_match_reference(slices):
                 "ph,pnh->pn", hidden[pair_tokens].float(), w13_eff[experts]
             )
             assert rel_l2(gateup[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            assert torch.isnan(gateup[unused].float()).all()
+            assert torch.isnan(gateup[untouched].float()).all()
 
             act = _rand(gen, *provider.act_out_shape(state), scale=0.3)
             act[padding] = float("nan")
+            # Distinct finite sentinel so an erroneous write of act[padding] (NaN) fails.
             down = torch.full(
-                provider.down_out_shape(state), float("nan"), dtype=torch.bfloat16
+                provider.down_out_shape(state), 123.0, dtype=torch.bfloat16
             ).cuda()
             provider.down(state, act, down)
             ref = torch.einsum("pi,phi->ph", act[rows].float(), w2_eff[experts])
             assert rel_l2(down[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            assert torch.isnan(down[unused].float()).all()
+            assert (down[untouched] == 123.0).all()
             # A NaN in a padding row of the input stays out of every live row.
             assert torch.isfinite(down[rows].float()).all()
 
@@ -230,28 +235,55 @@ def test_w4a16_multi_wave_stages_run_warmed_dynamic_scheduler():
     its dynamic tile scheduler: the provider compiled those kernels at construction,
     and their rows match the reference eagerly and under graph replay."""
     _skip_unless_sm100()
+    from unittest.mock import patch
+
     from flashinfer.cute_dsl.utils import get_max_active_clusters
     from flashinfer.fused_moe.cute_dsl.blackwell import moe_w4a16
 
-    # Down needs K >= 512 (two K tiles) for the dynamic scheduler.
-    experts, hidden_size, inter, top_k, tokens = 8, 1024, 512, 2, 4096
+    # Down has K=1024 (4 K tiles) and H=3072 (24 M CTAs), so even at T=4/5 it is
+    # multi-wave (24 * 8 = 192 clusters > max_active_clusters) and tests the T <= 4 guard.
+    experts, hidden_size, inter, top_k, tokens = 8, 3072, 1024, 2, 512
     gen = torch.Generator(device="cpu").manual_seed(41)
     fields, (w13_eff, w2_eff) = _quantize(
         _rand(gen, experts, 2 * inter, hidden_size),
         _rand(gen, experts, hidden_size, inter),
     )
-    provider = _provider(fields, top_k=top_k)
+    # Under EP4 (32 global / 8 local), T=4 and T=5 both land on rung 1 (8-row tile,
+    # up to 16 tokens), so _warm compiles rung-1 dynamic while T=4 stays static and
+    # T=5 runs dynamic without extra JIT; capacity still uses local experts.
+    provider = _provider(fields, top_k=top_k, num_experts=experts * 4)
     compiled = len(moe_w4a16._kernel_cache)
+    # 32 pairs over 8 local experts need at most 11 tiles of 8 rows.
+    assert provider.stage_rows(16, top_k) == (88,)
     hidden = _rand(gen, tokens, hidden_size, scale=0.5)
     topk_ids = _topk_ids(gen, tokens, experts=experts, top_k=top_k)
+
+    for small_tokens, want_dynamic in ((4, False), (5, True)):
+        small_state = provider.prepare(
+            hidden[:small_tokens], topk_ids[:small_tokens], top_k
+        )
+        assert small_state.tactic[0][1] == 8
+        small_act = _rand(gen, *provider.act_out_shape(small_state), scale=0.3)
+        small_down = torch.empty(
+            provider.down_out_shape(small_state), dtype=torch.bfloat16, device="cuda"
+        )
+        with patch.object(
+            moe_w4a16,
+            "_acquire_sched_counter",
+            wraps=moe_w4a16._acquire_sched_counter,
+        ) as acquire:
+            provider.down(small_state, small_act, small_down)
+        assert acquire.called is want_dynamic
+        assert len(moe_w4a16._kernel_cache) == compiled
+
     state = provider.prepare(hidden, topk_ids, top_k)
     cluster = state.tactic[1]
-    for weight, gather in ((provider._w13, True), (provider._w2, False)):
+    for weight in (provider._w13, provider._w2):
         assert moe_w4a16._uses_dynamic_scheduler(
             m=weight.shape[1],
             n=state.rows,
             k=weight.shape[2] * 2,
-            num_tokens=tokens if gather else None,
+            num_tokens=tokens,
             tactic=state.tactic,
             max_active_clusters=get_max_active_clusters(cluster[0] * cluster[1]),
         ), "the batch must be multi-wave for this test to reach the dynamic scheduler"

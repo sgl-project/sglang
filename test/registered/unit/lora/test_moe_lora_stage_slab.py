@@ -140,6 +140,7 @@ def test_graphs_keep_one_slab_per_stream_across_split_k_buckets(
                 256, 1024, 1024, dtype=torch.bfloat16, device="meta"
             ),
             w2_weight=torch.empty(256, 1024, 512, dtype=torch.bfloat16, device="meta"),
+            num_experts=256,
             num_local_experts=256,
             hidden_size=1024,
             intermediate_size=512,
@@ -358,6 +359,7 @@ def test_runner_stage_specs_group_live_buffers():
             ),
             w2_scale=torch.empty(256, 8, 4, dtype=torch.float32, device="meta"),
             block_shape=(128, 128),
+            num_experts=256,
             num_local_experts=256,
             hidden_size=1024,
             intermediate_size=512,

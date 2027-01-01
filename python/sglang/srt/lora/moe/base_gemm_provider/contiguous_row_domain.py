@@ -115,7 +115,8 @@ class ContiguousRowDomainProvider(MoeBaseProvider):
         # Distinct top-k experts bound each expert to one row per token.
         max_expert_rows = max(int(hidden_states.size(0)), 1)
         token_width = self._token_width_for(
-            max_expert_rows, expected_rows_per_expert(num_pairs, num_experts)
+            max_expert_rows,
+            expected_rows_per_expert(num_pairs, self.quant_info.num_experts),
         )
         return self._row_state_cls(
             hidden_compact=rows,
