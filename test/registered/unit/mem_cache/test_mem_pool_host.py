@@ -536,6 +536,7 @@ class TestLazyHostPoolRelease(CustomTestCase):
         self._assert_lazy_release(self._make_mamba_pool())
 
     def test_mamba_host_preserves_empty_pp_stage(self):
+        """Backing up a slot must not index a layer on a stage without Mamba."""
         pool = MambaPool.__new__(MambaPool)
         pool.mamba_layer_ids = []
         pool.mamba_cache = SimpleNamespace(
@@ -559,6 +560,10 @@ class TestLazyHostPoolRelease(CustomTestCase):
             self.assertEqual(host.size_per_token, 0)
             self.assertEqual(host.size, 9)
             self.assertEqual(host.kv_buffer, [])
+            indices = torch.tensor([1])
+            for backend in ("kernel", "direct"):
+                with self.subTest(backend=backend):
+                    host.backup_from_device_all_layer(pool, indices, indices, backend)
         finally:
             host.destroy()
 
