@@ -284,6 +284,9 @@ class Gemma3Attention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        *,
+        precomputed_attn_mask: torch.Tensor | None = None,
+        use_enable_gqa: bool = False,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -307,28 +310,33 @@ class Gemma3Attention(nn.Module):
         key = k.transpose(1, 2)
         value = v.transpose(1, 2)
 
-        attn_mask = torch.ones(
-            (seq_len, seq_len),
-            device=hidden_states.device,
-            dtype=torch.bool,
-        )
-        causal = torch.triu(
-            torch.ones(
-                (seq_len, seq_len), device=hidden_states.device, dtype=torch.bool
-            ),
-            diagonal=1,
-        )
-        attn_mask = attn_mask.masked_fill(causal, False)
-        if self.is_sliding and self.sliding_window is not None:
-            idx = torch.arange(seq_len, device=hidden_states.device)
-            dist = idx[:, None] - idx[None, :]
-            too_far = dist > self.sliding_window
-            attn_mask = attn_mask.masked_fill(too_far, False)
+        if precomputed_attn_mask is None:
+            attn_mask = torch.ones(
+                (seq_len, seq_len),
+                device=hidden_states.device,
+                dtype=torch.bool,
+            )
+            causal = torch.triu(
+                torch.ones(
+                    (seq_len, seq_len), device=hidden_states.device, dtype=torch.bool
+                ),
+                diagonal=1,
+            )
+            attn_mask = attn_mask.masked_fill(causal, False)
+            if self.is_sliding and self.sliding_window is not None:
+                idx = torch.arange(seq_len, device=hidden_states.device)
+                dist = idx[:, None] - idx[None, :]
+                too_far = dist > self.sliding_window
+                attn_mask = attn_mask.masked_fill(too_far, False)
 
-        attn_mask = attn_mask[None, None, :, :].expand(batch_size, 1, seq_len, seq_len)
-        attn_mask = attn_mask & attention_mask.to(torch.bool)[:, None, None, :]
+            attn_mask = attn_mask[None, None, :, :].expand(
+                batch_size, 1, seq_len, seq_len
+            )
+            attn_mask = attn_mask & attention_mask.to(torch.bool)[:, None, None, :]
+        else:
+            attn_mask = precomputed_attn_mask
 
-        if query.shape[1] != key.shape[1]:
+        if query.shape[1] != key.shape[1] and not use_enable_gqa:
             num_key_value_groups = query.shape[1] // key.shape[1]
             key = key[:, :, None, :, :].expand(
                 batch_size, key.shape[1], num_key_value_groups, seq_len, self.head_dim
@@ -351,6 +359,7 @@ class Gemma3Attention(nn.Module):
             dropout_p=0.0,
             is_causal=False,
             scale=self.scaling,
+            enable_gqa=use_enable_gqa and query.shape[1] != key.shape[1],
         )
         attn_output = attn_output.transpose(1, 2)
 
@@ -411,6 +420,9 @@ class Gemma3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         attention_mask: torch.Tensor | None = None,
+        *,
+        precomputed_attn_mask: torch.Tensor | None = None,
+        use_enable_gqa: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
         # Gemma3 uses "sandwich norm":
@@ -428,6 +440,8 @@ class Gemma3DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             attention_mask=attention_mask,
+            precomputed_attn_mask=precomputed_attn_mask,
+            use_enable_gqa=use_enable_gqa,
         )
 
         hidden_states = self.post_attention_layernorm(hidden_states)
@@ -537,6 +551,31 @@ class Gemma3TextModel(nn.Module):
         out = self.embed_tokens(input_ids)
         return out * torch.tensor(self.embed_scale, device=out.device, dtype=out.dtype)
 
+    def _build_attention_masks(
+        self, attention_mask: torch.Tensor | None, embeds: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, seq_len, _ = embeds.shape
+        idx = torch.arange(seq_len, device=embeds.device)
+        causal = idx[None, :] <= idx[:, None]
+        if attention_mask is None:
+            keys = torch.ones(
+                batch_size, 1, 1, seq_len, dtype=torch.bool, device=embeds.device
+            )
+        else:
+            keys = attention_mask.to(torch.bool)[:, None, None, :]
+        full = (causal[None, None] & keys).expand(batch_size, 1, seq_len, seq_len)
+        sliding_windows = [
+            layer.self_attn.sliding_window
+            for layer in self.layers
+            if layer.self_attn.is_sliding
+        ]
+        if not sliding_windows:
+            return full, full
+        window = idx[:, None] - idx[None, :] <= sliding_windows[0]
+        sliding = (causal & window)[None, None] & keys
+        sliding = sliding.expand(batch_size, 1, seq_len, seq_len)
+        return full, sliding
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -565,6 +604,9 @@ class Gemma3TextModel(nn.Module):
             ).unsqueeze(0)
 
         all_hidden_states: tuple[Any, ...] | None = () if output_hidden_states else None
+        full_mask, sliding_mask = self._build_attention_masks(
+            attention_mask, hidden_states
+        )
 
         for layer in self.layers:
             if all_hidden_states is not None:
@@ -575,6 +617,10 @@ class Gemma3TextModel(nn.Module):
                 hidden_states,
                 residual,
                 attention_mask=attention_mask,
+                precomputed_attn_mask=(
+                    sliding_mask if layer.self_attn.is_sliding else full_mask
+                ),
+                use_enable_gqa=hidden_states.is_cuda,
             )
 
         hidden_states = self.norm(hidden_states)
