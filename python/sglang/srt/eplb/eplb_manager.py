@@ -130,20 +130,14 @@ class EPLBManager:
             torch.get_device_module().synchronize()
             time_start = time.time()
 
-        dump_record_output = get_global_expert_distribution_recorder().dump_record(
-            output_mode="object"
+        stats = get_global_expert_distribution_recorder().dump_record(
+            output_mode="rebalance"
         )
-        logical_count = dump_record_output["logical_count"]
-        average_utilization_rate_over_window = dump_record_output[
-            "average_utilization_rate_over_window"
-        ]
-
-        # Check whether rebalancing is needed
-        if not self._check_rebalance_needed(average_utilization_rate_over_window):
+        if stats is None:
             return
 
         expert_location_metadata = self._compute_expert_location_metadata(
-            logical_count,
+            stats["logical_count"],
             broadcast_over_world=is_post_scale_rebalance,
         )
 
@@ -408,21 +402,6 @@ class EPLBManager:
 
     def _elastic_global_rank(self) -> int:
         return get_parallel().tp_rank + get_parallel().ep_join_rank_offset
-
-    def _check_rebalance_needed(self, average_utilization_rate_over_window):
-        if average_utilization_rate_over_window is None:
-            return True
-
-        if (
-            average_utilization_rate_over_window
-            > get_exec().moe.eplb_min_rebalancing_utilization_threshold
-        ):
-            logger.info(
-                f"[EPLBManager] Skipped ep rebalancing: current GPU utilization {average_utilization_rate_over_window:.2f} > minimum rebalance threshold {get_exec().moe.eplb_min_rebalancing_utilization_threshold:.2f}"
-            )
-            return False
-
-        return True
 
     def _compute_update_layer_ids_chunks(self) -> List[List[int]]:
         all_layer_ids = sorted(
