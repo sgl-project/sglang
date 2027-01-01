@@ -749,17 +749,15 @@ _register(
 )
 _register("minimax_h3_vae_denorm_clamp", KernelBackend.JIT, spec.CUDA_SM100_PLUS)
 _register("h3_vae_assemble_tiles", KernelBackend.TRITON, spec.CUDA_OR_HIP)
-_register("pack_qkv_destination_major", KernelBackend.TRITON)
+_register(
+    "pack_qkv_destination_major",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP | frozenset({CapabilityRequirement.NPU}),
+)
 _register(
     "pack_qkv_destination_major_cpu",
     KernelBackend.AOT,
     _CPU,
-    op="pack_qkv_destination_major",
-)
-_register(
-    "pack_qkv_destination_major_npu",
-    KernelBackend.TRITON,
-    frozenset({CapabilityRequirement.NPU}),
     op="pack_qkv_destination_major",
 )
 _register("copy_head_groups", KernelBackend.TRITON)
