@@ -2,45 +2,21 @@
 //! (python/sglang/srt/sampling/sampling_params.py): every field, plus its
 //! `__post_init__` → `normalize` → `verify` pipeline (run in that order, as
 //! `TokenizerManager._create_tokenized_object` does).
-//!
-//! The embedded Rust server replaces the Python `TokenizerManager`, which is the
-//! only place those three run on the normal (zmq) path. Running them here, in the
-//! ingress `Normalizing` FSM step, keeps the per-request CPU (notably the
-//! stop-string work) off the scheduler's latency-critical loop. We set
-//! `is_normalized=true` on the wire so the scheduler's `__post_init__` and
-//! `normalize` early-return; its `verify` is likewise skipped (we did it here).
-//!
-//! KEEP IN SYNC with `sampling_params.py`: the field list, defaults and ranges
-//! below mirror that file, and the struct is serialized by field name into the
-//! `TokenizedGenerateReqInput` header, so a renamed/added Python field must be
-//! mirrored here (an unknown key would be silently dropped by msgspec).
-//!
-//! Two deliberate deviations, both safe over-estimates or stricter:
-//!   * `stop_str_max_len` is the stop string's **UTF-8 byte length** — a provably
-//!     safe over-estimate of its token length (a token spans ≥ 1 byte, so
-//!     `bytes ≥ tokens`; `chars` is *not* a bound — one char can be several
-//!     tokens, e.g. `𓀀` → 3). The scheduler uses it only as a match-window
-//!     *size* (capped at the output length), so an over-estimate matches the same
-//!     stops — only an under-estimate misses. Python encodes each stop with the
-//!     tokenizer for the exact count; the byte bound avoids needing it here.
-//!   * `n > 1` (parallel sampling) is rejected — the rust egress maps one rid to
-//!     one response, so every sample past the first would be dropped.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
-use serde::de::{MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use super::OneOrMany;
-use crate::error::Error;
-use crate::utils::regex::RegexPattern;
+use super::types::OneOrMany;
+use crate::utils::{error::Error, python_float_repr, regex::RegexPattern};
 
 /// `_SAMPLING_EPS` — temperatures in `[0, eps)` mean greedy decoding.
 const SAMPLING_EPS: f64 = 1e-6;
 /// `TOP_K_ALL = 1 << 30` — `top_k` sentinel for "consider the whole vocabulary".
 const TOP_K_ALL: i64 = 1 << 30;
+/// A larger bias, divided by a temperature >= `SAMPLING_EPS`, overflows f32 and NaNs the softmax.
+const LOGIT_BIAS_ABS_MAX: f64 = 1e30;
 /// Most stop STRINGS accepted per request. The scheduler scans the decoded text
 /// once per stop per decode step, so this is a per-step multiplier: 50k stops
 /// measured 20.4 ms/step from a 586 KB body.
@@ -51,6 +27,34 @@ const MAX_STOP_REGEX_LEN: usize = 256;
 /// Most `stop_regex` patterns accepted per request. Python's `re` cache holds 512
 /// (`re._MAXCACHE`), so past that every pattern recompiles on every decode step.
 const MAX_STOP_REGEX_COUNT: usize = 32;
+const REQUEST_REASONING_END_TOKEN_IDS_KEY: &str = "__sglang_reasoning_end_token_ids";
+const MAX_REQUEST_REASONING_END_TOKEN_IDS: usize = 32;
+
+/// JSON values accepted by Python's `CustomParamValue`: a scalar, a list of
+/// scalars, or a string-keyed object whose values are scalars.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CustomParamValue {
+    Null(()),
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    String(String),
+    List(Vec<JsonScalar>),
+    Object(BTreeMap<String, JsonScalar>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsonScalar {
+    Null(()),
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    String(String),
+}
 
 /// One module per field default, each exposing the two hooks serde needs under
 /// one name: `default` (key absent) and `deserialize` (key present — including
@@ -89,6 +93,27 @@ fn max_new_tokens_default() -> Option<i64> {
     Some(128)
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatermarkRequestConfig {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<i64>,
+}
+
+impl fmt::Debug for WatermarkRequestConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WatermarkRequestConfig")
+            .field("enabled", &self.enabled)
+            .field("key", &"<redacted>")
+            .field("context_window", &self.context_window)
+            .finish()
+    }
+}
+
 /// The sampling parameters of one `/generate` request. Deserialized from the
 /// client's `sampling_params` object (unknown keys are a 400, mirroring Python's
 /// `SamplingParams(**kwargs)` TypeError) and serialized by field name into the
@@ -96,7 +121,7 @@ fn max_new_tokens_default() -> Option<i64> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SamplingParams {
-    // --- API parameters (set by callers) ---
+    // Output length and stopping.
     #[serde(default = "max_new_tokens_default")]
     pub max_new_tokens: Option<i64>,
     /// API input alias, copied to `stop_strs` then cleared by `normalize`.
@@ -109,6 +134,8 @@ pub struct SamplingParams {
     /// API input alias, copied to `stop_regex_strs` then cleared by `normalize`.
     #[serde(default)]
     pub stop_regex: Option<OneOrMany<String>>,
+
+    // Sampling distribution and penalties.
     #[serde(
         default = "f64_one::default",
         deserialize_with = "f64_one::deserialize"
@@ -149,11 +176,19 @@ pub struct SamplingParams {
         deserialize_with = "i64_zero::deserialize"
     )]
     pub min_new_tokens: i64,
+
+    // Sequence count and beam search.
     #[serde(
         default = "i64_one::default",
         deserialize_with = "i64_one::deserialize"
     )]
     pub n: i64,
+    /// `beam_width > 1` makes it a beam search request. Mirrored for the
+    /// positional wire layout even though the rust path rejects it below.
+    #[serde(default)]
+    pub beam_width: Option<i64>,
+
+    // Structured-output constraints.
     #[serde(default)]
     pub json_schema: Option<String>,
     #[serde(default)]
@@ -162,6 +197,8 @@ pub struct SamplingParams {
     pub ebnf: Option<String>,
     #[serde(default)]
     pub structural_tag: Option<String>,
+
+    // Output handling.
     #[serde(
         default = "bool_false::default",
         deserialize_with = "bool_false::deserialize"
@@ -182,20 +219,34 @@ pub struct SamplingParams {
         deserialize_with = "bool_false::deserialize"
     )]
     pub no_stop_trim: bool,
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub ignore_stop_in_reasoning: bool,
     #[serde(default)]
     pub stream_interval: Option<i64>,
+
+    // Logit processing and reproducibility.
     /// Token id (as a string key, matching Python) → bias. Keys are vocab-bounded
-    /// by [`verify`](Self::verify).
+    /// and values magnitude-bounded by [`verify`](Self::verify).
     #[serde(default)]
     pub logit_bias: Option<BTreeMap<String, f64>>,
     #[serde(default)]
     pub sampling_seed: Option<i64>,
-    /// Opaque JSON object forwarded to a custom logit processor. Python types it
-    /// as `Dict[str, JsonScalar | list | dict]`; it is never inspected here.
+    /// JSON object forwarded to a custom logit processor. Its values match
+    /// Python's `CustomParamValue` exactly.
     #[serde(default)]
-    pub custom_params: Option<serde_json::Value>,
+    pub custom_params: Option<BTreeMap<String, CustomParamValue>>,
+    #[serde(default)]
+    pub watermark: Option<WatermarkRequestConfig>,
+    #[serde(
+        default = "bool_false::default",
+        deserialize_with = "bool_false::deserialize"
+    )]
+    pub stop_token_ids_only: bool,
 
-    // --- Internal fields (populated by the pipeline below, not API-facing) ---
+    // Normalized internal fields.
     //
     // All `skip_deserializing`: they are outputs of `normalize`, and a client that
     // could set them would be setting the pipeline's own state. `is_normalized` is
@@ -217,47 +268,12 @@ pub struct SamplingParams {
     /// Set by `normalize`; tells the scheduler its own pass can early-return.
     #[serde(skip_deserializing)]
     pub is_normalized: bool,
-}
-
-/// The `/generate` body's `sampling_params`: one object (broadcast to every
-/// prompt) or a list of them (one per prompt), fanned out by `GenerateBody::into_requests`.
-///
-/// Hand-written `Deserialize` rather than `#[serde(untagged)]`: untagged buffers
-/// the input and, on failure, reports only "data did not match any variant" —
-/// losing the field-level message ("unknown field `temperature`, expected one of
-/// …") that makes a typo actionable. Object-vs-list is unambiguous here, so a
-/// single `deserialize_any` dispatch keeps the inner error verbatim.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SamplingParamsInput {
-    /// Boxed: `SamplingParams` is ~440 bytes, so an inline variant would make
-    /// every `GenerateBody` that big regardless of which form arrived.
-    One(Box<SamplingParams>),
-    Many(Vec<SamplingParams>),
-}
-
-impl<'de> Deserialize<'de> for SamplingParamsInput {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct InputVisitor;
-
-        impl<'de> Visitor<'de> for InputVisitor {
-            type Value = SamplingParamsInput;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a sampling_params object, or a list of them (one per prompt)")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                SamplingParams::deserialize(MapAccessDeserializer::new(map))
-                    .map(|p| SamplingParamsInput::One(Box::new(p)))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                Vec::deserialize(SeqAccessDeserializer::new(seq)).map(SamplingParamsInput::Many)
-            }
-        }
-
-        deserializer.deserialize_any(InputVisitor)
-    }
+    /// Set by the OpenAI serving layer for generated full-assistant EBNF
+    /// constraints, which already cover reasoning; the scheduler skips the
+    /// reasoner grammar wrapper for them. Client-settable would let a request
+    /// strip that wrapper from its own grammar, so it is a pipeline output only.
+    #[serde(skip_deserializing)]
+    pub ebnf_full_assistant: bool,
 }
 
 impl Default for SamplingParams {
@@ -280,6 +296,7 @@ impl Default for SamplingParams {
             repetition_penalty: f64_one::default(),
             min_new_tokens: i64_zero::default(),
             n: i64_one::default(),
+            beam_width: None,
             json_schema: None,
             regex: None,
             ebnf: None,
@@ -288,7 +305,10 @@ impl Default for SamplingParams {
             skip_special_tokens: bool_true::default(),
             spaces_between_special_tokens: bool_true::default(),
             no_stop_trim: bool_false::default(),
+            ignore_stop_in_reasoning: bool_false::default(),
             custom_params: None,
+            watermark: None,
+            stop_token_ids_only: bool_false::default(),
             stream_interval: None,
             logit_bias: None,
             sampling_seed: None,
@@ -297,11 +317,29 @@ impl Default for SamplingParams {
             stop_str_max_len: 0,
             stop_regex_max_len: 0,
             is_normalized: false,
+            ebnf_full_assistant: false,
         }
     }
 }
 
+/// 2**64 / golden ratio: a request's samples get seeds far from each other and from
+/// the small seeds clients pick by hand.
+const SAMPLE_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
+
 impl SamplingParams {
+    /// These params for sample `sample_index` of the request's `n` samples.
+    /// Sample 0 keeps the request's seed, so `n == 1` is unchanged; the others get
+    /// seeds of their own, or `n` samples sharing a seed and prompt would be `n`
+    /// copies. Python's `SamplingParams.for_sample` derives the same seeds.
+    pub fn for_sample(&self, sample_index: usize) -> Self {
+        let mut params = self.clone();
+        params.sampling_seed = self.sampling_seed.map(|seed| {
+            (seed as u64).wrapping_add((sample_index as u64).wrapping_mul(SAMPLE_SEED_STRIDE))
+                as i64
+        });
+        params
+    }
+
     /// `__post_init__` → `normalize` → `verify`, the order
     /// `TokenizerManager._create_tokenized_object` runs them in. `Err` is a
     /// request-local 400. `skip_tokenizer_init` stands in for Python's
@@ -310,6 +348,19 @@ impl SamplingParams {
         self.post_init();
         self.normalize_stops(skip_tokenizer_init)?;
         self.verify(vocab_size)
+    }
+
+    /// `temperature` and `top_k` as the scheduler samples with them, which
+    /// [`normalize`](Self::normalize) settles: a greedy temperature samples at
+    /// 1.0 from the top token, and `top_k = -1` is the whole vocabulary.
+    pub fn sampled_temperature_top_k(&self) -> (f64, i64) {
+        if (0.0..SAMPLING_EPS).contains(&self.temperature) {
+            (1.0, 1)
+        } else if self.top_k == -1 {
+            (self.temperature, TOP_K_ALL)
+        } else {
+            (self.temperature, self.top_k)
+        }
     }
 
     /// Python `__post_init__` (minus the null-to-default coercions, which the
@@ -330,13 +381,16 @@ impl SamplingParams {
         if self.stop_token_ids.as_ref().is_some_and(|v| v.is_empty()) {
             self.stop_token_ids = None;
         }
-        if (0.0..SAMPLING_EPS).contains(&self.temperature) {
-            // Greedy: temperature ~0 → temperature=1.0, top_k=1.
-            self.temperature = 1.0;
-            self.top_k = 1;
-        }
-        if self.top_k == -1 {
-            self.top_k = TOP_K_ALL; // -1 disables top_k → whole vocabulary
+        (self.temperature, self.top_k) = self.sampled_temperature_top_k();
+        for constraint in [
+            &mut self.json_schema,
+            &mut self.regex,
+            &mut self.ebnf,
+            &mut self.structural_tag,
+        ] {
+            if constraint.as_deref() == Some("") {
+                *constraint = None;
+            }
         }
     }
 
@@ -411,6 +465,13 @@ impl SamplingParams {
     /// Python `verify(vocab_size)` — the same ranges, messages and mutual
     /// exclusions, plus the rust-server `n == 1` restriction.
     fn verify(&self, vocab_size: u64) -> Result<(), Error> {
+        if let Some(beam_width) = self.beam_width
+            && beam_width < 1
+        {
+            return Err(bad(format!(
+                "beam_width must be at least 1, got {beam_width}."
+            )));
+        }
         if !self.temperature.is_finite() || self.temperature < 0.0 {
             return Err(bad(format!(
                 "temperature must be a non-negative finite number, got {}",
@@ -473,7 +534,7 @@ impl SamplingParams {
         // *range* check needs the vocab size (`None` = unknown, skip it); the key
         // format is checked either way, since `int(key)` runs regardless.
         if let Some(logit_bias) = &self.logit_bias {
-            for key in logit_bias.keys() {
+            for (key, &bias) in logit_bias {
                 let token_id: u64 = key
                     .parse()
                     .map_err(|_| bad(format!("logit_bias keys must be token ids, got {key:?}")))?;
@@ -483,19 +544,79 @@ impl SamplingParams {
                         vocab_size - 1
                     )));
                 }
+                if !bias.is_finite() || bias.abs() > LOGIT_BIAS_ABS_MAX {
+                    return Err(bad(format!(
+                        "logit_bias values must be finite numbers with magnitude <= \
+                         {LOGIT_BIAS_ABS_MAX:?}, got {} for token {key}.",
+                        python_float_repr(bias)
+                    )));
+                }
+            }
+        }
+        if let Some(value) = self
+            .custom_params
+            .as_ref()
+            .and_then(|params| params.get(REQUEST_REASONING_END_TOKEN_IDS_KEY))
+        {
+            let CustomParamValue::List(token_ids) = value else {
+                return Err(bad(
+                    "request reasoning end token IDs must be a list of integers".into(),
+                ));
+            };
+            if token_ids.is_empty() || token_ids.len() > MAX_REQUEST_REASONING_END_TOKEN_IDS {
+                return Err(bad(format!(
+                    "request reasoning end token IDs must contain 1 to \
+                     {MAX_REQUEST_REASONING_END_TOKEN_IDS} integers"
+                )));
+            }
+            for token_id in token_ids {
+                let in_vocab = match token_id {
+                    JsonScalar::Signed(token_id) => {
+                        *token_id >= 0 && (*token_id as u64) < vocab_size
+                    }
+                    JsonScalar::Unsigned(token_id) => *token_id < vocab_size,
+                    _ => false,
+                };
+                if !in_vocab {
+                    return Err(bad(format!(
+                        "request reasoning end token IDs must be integers in [0, {})",
+                        vocab_size
+                    )));
+                }
+            }
+        }
+        if self.stop_token_ids_only {
+            if self.ignore_eos {
+                return Err(bad(
+                    "stop_token_ids_only cannot be combined with ignore_eos=True".into(),
+                ));
+            }
+            if self
+                .stop_token_ids
+                .as_ref()
+                .is_none_or(|ids| ids.is_empty())
+            {
+                return Err(bad(
+                    "stop_token_ids_only requires a non-empty stop_token_ids".into(),
+                ));
             }
         }
         // Grammars are mutually exclusive.
-        let grammars = [&self.json_schema, &self.regex, &self.ebnf]
-            .iter()
-            .filter(|g| g.is_some())
-            .count();
+        let grammars = [
+            &self.json_schema,
+            &self.regex,
+            &self.ebnf,
+            &self.structural_tag,
+        ]
+        .iter()
+        .filter(|g| g.is_some())
+        .count();
         if grammars > 1 {
             return Err(bad(
-                "Only one of regex, json_schema, or ebnf can be set".into()
+                "Only one of json_schema, regex, ebnf, or structural_tag can be set".into(),
             ));
         }
-        // Not a Python restriction: the rust egress maps one rid to one response,
+        // Not a Python restriction: the rust from_scheduler maps one rid to one response,
         // so parallel sampling would drop all but the first sample. This is the
         // only place it is rejected — `n` lives in `sampling_params`, where
         // Python reads it, and the `/generate` body has no `n` of its own.
@@ -504,6 +625,15 @@ impl SamplingParams {
                 "n must be 1 (parallel sampling is not supported), got {}",
                 self.n
             )));
+        }
+        if let Some(beam_width) = self.beam_width {
+            // Also not a Python restriction: beam search returns its candidates
+            // in `meta_info.beam_results`, which from_scheduler does not carry.
+            if beam_width > 1 {
+                return Err(bad(format!(
+                    "beam_width must be 1 (beam search is not supported), got {beam_width}"
+                )));
+            }
         }
         Ok(())
     }
@@ -563,6 +693,15 @@ mod tests {
 
     fn get(v: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
         v.get(key).cloned()
+    }
+
+    /// Python's `TestForSample` checks the same seeds.
+    #[test]
+    fn seeds_for_samples_match_python() {
+        let sp = norm(r#"{"sampling_seed": 42}"#);
+        assert_eq!(sp.for_sample(0).sampling_seed, Some(42));
+        assert_eq!(sp.for_sample(1).sampling_seed, Some(-7046029254386353089));
+        assert_eq!(sp.for_sample(2).sampling_seed, Some(4354685564936845396));
     }
 
     #[test]
@@ -641,7 +780,7 @@ mod tests {
         assert_eq!(sp.min_new_tokens, 4096);
     }
 
-    /// The 30 wire slots, in Python's declaration order.
+    /// The 31 wire slots, in Python's declaration order.
     ///
     /// `SamplingParams` is `msgspec.Struct(array_like=True)` on the Python side, so
     /// the header carries an ARRAY and every field is identified by POSITION. Two
@@ -666,6 +805,7 @@ mod tests {
         "repetition_penalty",
         "min_new_tokens",
         "n",
+        "beam_width",
         "json_schema",
         "regex",
         "ebnf",
@@ -674,15 +814,19 @@ mod tests {
         "skip_special_tokens",
         "spaces_between_special_tokens",
         "no_stop_trim",
+        "ignore_stop_in_reasoning",
         "stream_interval",
         "logit_bias",
         "sampling_seed",
         "custom_params",
+        "watermark",
+        "stop_token_ids_only",
         "stop_strs",
         "stop_regex_strs",
         "stop_str_max_len",
         "stop_regex_max_len",
         "is_normalized",
+        "ebnf_full_assistant",
     ];
 
     /// Every field reaches the wire, at the position Python expects.
@@ -706,6 +850,7 @@ mod tests {
             repetition_penalty: 0.19,
             min_new_tokens: 20,
             n: 1,
+            beam_width: Some(21),
             json_schema: Some("22".into()),
             regex: Some("23".into()),
             ebnf: Some("24".into()),
@@ -714,6 +859,7 @@ mod tests {
             skip_special_tokens: false,
             spaces_between_special_tokens: false,
             no_stop_trim: true,
+            ignore_stop_in_reasoning: true,
             stream_interval: Some(30),
             sampling_seed: Some(31),
             ..Default::default()
@@ -741,6 +887,7 @@ mod tests {
         assert_eq!(arr[at("frequency_penalty")].as_f64(), Some(0.17));
         assert_eq!(arr[at("presence_penalty")].as_f64(), Some(0.18));
         assert_eq!(arr[at("repetition_penalty")].as_f64(), Some(0.19));
+        assert_eq!(arr[at("beam_width")].as_i64(), Some(21));
         assert_eq!(arr[at("json_schema")].as_str(), Some("22"));
         assert_eq!(arr[at("regex")].as_str(), Some("23"));
         assert_eq!(arr[at("ebnf")].as_str(), Some("24"));
@@ -748,15 +895,35 @@ mod tests {
         assert_eq!(arr[at("ignore_eos")].as_bool(), Some(true));
         assert_eq!(arr[at("skip_special_tokens")].as_bool(), Some(false));
         assert_eq!(arr[at("no_stop_trim")].as_bool(), Some(true));
+        assert_eq!(arr[at("ignore_stop_in_reasoning")].as_bool(), Some(true));
         assert_eq!(arr[at("stream_interval")].as_i64(), Some(30));
         assert_eq!(arr[at("sampling_seed")].as_i64(), Some(31));
         // Unset optionals ride as nil rather than being skipped.
         assert!(arr[at("stop")].is_nil());
         assert!(arr[at("logit_bias")].is_nil());
         assert!(arr[at("custom_params")].is_nil());
+        assert!(arr[at("watermark")].is_nil());
         // `normalize` outputs occupy the tail.
         assert!(arr[at("stop_strs")].is_array());
         assert_eq!(arr[at("is_normalized")].as_bool(), Some(false));
+        assert_eq!(arr[at("ebnf_full_assistant")].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn watermark_key_is_typed_and_debug_redacted() {
+        let key = "0123456789abcdef";
+        let sampling = norm(
+            &serde_json::json!({
+                "watermark": {"enabled": true, "key": key, "context_window": 4}
+            })
+            .to_string(),
+        );
+        let watermark = sampling.watermark.as_ref().expect("watermark parsed");
+
+        assert_eq!(watermark.key.as_deref(), Some(key));
+        assert_eq!(watermark.context_window, Some(4));
+        assert_eq!(watermark.enabled, Some(true));
+        assert!(!format!("{sampling:?}").contains(key));
     }
 
     #[test]
@@ -776,6 +943,8 @@ mod tests {
             (r#"{"max_new_tokens": -1}"#, "max_new_tokens"),
             (r#"{"regex": "a", "ebnf": "b"}"#, "Only one of"),
             (r#"{"n": 2}"#, "n must be 1"),
+            (r#"{"beam_width": 2}"#, "beam_width must be 1"),
+            (r#"{"beam_width": 0}"#, "beam_width must be at least 1"),
         ] {
             let err = norm_err(json).to_string();
             assert!(
@@ -902,6 +1071,64 @@ mod tests {
         assert_eq!(once.top_k, twice.top_k);
     }
 
+    #[test]
+    fn empty_grammar_constraints_are_unset() {
+        let sp = norm(r#"{"json_schema":"","regex":"","ebnf":"","structural_tag":""}"#);
+        assert!(sp.json_schema.is_none());
+        assert!(sp.regex.is_none());
+        assert!(sp.ebnf.is_none());
+        assert!(sp.structural_tag.is_none());
+    }
+
+    #[test]
+    fn structural_tag_is_mutually_exclusive_with_other_grammars() {
+        for field in ["json_schema", "regex", "ebnf"] {
+            let json = format!(r#"{{"structural_tag":"tag","{field}":"other"}}"#);
+            assert!(norm_err(&json).to_string().contains("Only one of"));
+        }
+    }
+
+    #[test]
+    fn custom_params_matches_python_shape() {
+        assert!(
+            norm(r#"{"custom_params":{"null":null,"bool":true,"int":1,"float":1.5,"str":"x","list":[1,"x",null],"object":{"x":1}}}"#)
+                .custom_params
+                .is_some()
+        );
+
+        for json in [
+            r#"{"custom_params":[]}"#,
+            r#"{"custom_params":{"nested_list":[[1]]}}"#,
+            r#"{"custom_params":{"nested_object":{"x":{"y":1}}}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SamplingParams>(json).is_err(),
+                "{json} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn request_reasoning_end_token_ids_are_bounded_integers() {
+        let valid = norm(r#"{"custom_params":{"__sglang_reasoning_end_token_ids":[17,18]}}"#);
+        assert!(valid.custom_params.is_some());
+
+        for body in [
+            r#"{"custom_params":{"__sglang_reasoning_end_token_ids":[]}}"#,
+            r#"{"custom_params":{"__sglang_reasoning_end_token_ids":[-1]}}"#,
+            r#"{"custom_params":{"__sglang_reasoning_end_token_ids":[true]}}"#,
+            r#"{"custom_params":{"__sglang_reasoning_end_token_ids":[32000]}}"#,
+            r#"{"custom_params":{"__sglang_reasoning_end_token_ids":"17"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SamplingParams>(body)
+                    .unwrap()
+                    .normalize(false, 32_000)
+                    .is_err()
+            );
+        }
+    }
+
     /// `skip_tokenizer_init` has no tokenizer, so the text-matching stop features
     /// and `min_new_tokens` (needs eos_token_id) are 400s, not silent no-ops.
     /// Mirrors Python `raise_if_tokenizer_required`.
@@ -958,6 +1185,112 @@ mod tests {
         assert!(norm(r#"{"logit_bias": {"7": 1.0}}"#).logit_bias.is_some());
     }
 
+    fn with_bias(token: &str, bias: f64) -> SamplingParams {
+        SamplingParams {
+            logit_bias: Some(BTreeMap::from([(token.to_string(), bias)])),
+            ..SamplingParams::default()
+        }
+    }
+
+    /// The scheduler divides the f32 bias by a temperature as low as
+    /// `SAMPLING_EPS`; a value past 1e30, or a non-finite one, NaNs the softmax.
+    /// JSON cannot carry inf or NaN, but gRPC's `double` can.
+    #[test]
+    fn logit_bias_values_are_finite_and_at_most_1e30() {
+        for bias in [1e30, -1e30, 0.0, -100.0] {
+            with_bias("7", bias)
+                .normalize(false, TEST_VOCAB)
+                .unwrap_or_else(|e| panic!("{bias:?} is in range but was rejected: {e}"));
+        }
+        let mut wrong = Vec::new();
+        // Each value as Python's message prints it (`{bias!r}`).
+        for (bias, repr) in [
+            (1e30_f64.next_up(), "1.0000000000000002e+30"),
+            ((-1e30_f64).next_down(), "-1.0000000000000002e+30"),
+            (1e31, "1e+31"),
+            (-1e31, "-1e+31"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (-f64::MAX, "-1.7976931348623157e+308"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+            (-f64::NAN, "nan"),
+        ] {
+            let want = format!(
+                "logit_bias values must be finite numbers with magnitude <= 1e30, \
+                 got {repr} for token 0."
+            );
+            match with_bias("0", bias).normalize(false, TEST_VOCAB) {
+                Err(err) if err.to_string().contains(&want) => {}
+                got => wrong.push(format!("{repr}: {:?}", got.map_err(|e| e.to_string()))),
+            }
+        }
+        assert!(wrong.is_empty(), "want Python's message: {wrong:#?}");
+        // Python checks each entry's key before its value, so a bad key wins.
+        let err = with_bias("1000", f64::INFINITY).normalize(false, 1000);
+        assert!(err.unwrap_err().to_string().contains("must have keys in"));
+        let err = with_bias("abc", f64::NAN).normalize(false, 1000);
+        assert!(err.unwrap_err().to_string().contains("must be token ids"));
+    }
+
+    /// What native `/generate` JSON delivers here (body as axum's `Json<Value>`
+    /// parses it, then the wire params): a literal past f64 range or a non-number
+    /// fails to parse, while an integer too big for u64 parses as a finite f64.
+    #[test]
+    fn logit_bias_json_values_reach_verify_only_when_finite() {
+        use sglang_api_types::api::v1 as api;
+
+        fn native(json: &str) -> Result<SamplingParams, String> {
+            let body: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            let wire: api::SamplingParams =
+                serde_json::from_value(body).map_err(|e| e.to_string())?;
+            SamplingParams::try_from(wire)
+        }
+
+        let past_f64 = format!(r#"{{"logit_bias": {{"0": 1{}}}}}"#, "0".repeat(400));
+        for json in [
+            r#"{"logit_bias": {"0": 1e309}}"#,
+            r#"{"logit_bias": {"0": -1e309}}"#,
+            &past_f64,
+        ] {
+            let err = native(json).expect_err("must not parse");
+            assert!(err.contains("number out of range"), "{json}: {err}");
+        }
+        for json in [
+            r#"{"logit_bias": {"0": "1.0"}}"#,
+            r#"{"logit_bias": {"0": "Infinity"}}"#,
+            r#"{"logit_bias": {"0": true}}"#,
+            r#"{"logit_bias": {"0": null}}"#,
+            r#"{"logit_bias": {"0": [1.0]}}"#,
+        ] {
+            let err = native(json).expect_err("must not parse");
+            assert!(err.contains("invalid type"), "{json}: {err}");
+        }
+
+        let mut at_max = native(r#"{"logit_bias": {"0": 1000000000000000000000000000000}}"#)
+            .expect("10^30 parses");
+        at_max
+            .normalize(false, TEST_VOCAB)
+            .expect("10^30 rounds to 1e30");
+
+        let err = native(r#"{"logit_bias": {"0": 1e31}}"#)
+            .unwrap()
+            .normalize(false, TEST_VOCAB)
+            .unwrap_err();
+        assert!(err.to_string().contains("got 1e+31 for token 0."), "{err}");
+
+        let mut sp = native(r#"{"logit_bias": {"0": 1000000000000000000000000000000000000000}}"#)
+            .expect("an integer past u64 parses as f64");
+        assert_eq!(sp.logit_bias.as_ref().unwrap()["0"], 1e39);
+        let Err(err) = sp.normalize(false, TEST_VOCAB) else {
+            panic!("1e39 is out of range but was accepted");
+        };
+        // orjson reads an integer past 64 bits as a float, so Python's message
+        // prints this one the same way. No orjson int reaches the message:
+        // 64 bits bound them all well under the 1e30 limit.
+        assert!(err.to_string().contains("got 1e+39 for token 0."), "{err}");
+    }
+
     /// Both `stop_regex` caps, neither of which had a test: deleting either `if`
     /// left the suite green. The count cap bounds per-step recompilation (Python's
     /// `re` cache is 512 entries); the length cap bounds compile time (a 1 MB
@@ -994,5 +1327,26 @@ mod tests {
         let json = serde_json::json!({ "stop": stops }).to_string();
         let err = norm_err(&json).to_string();
         assert!(err.contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn stop_token_ids_only_validation() {
+        let err = norm_err(r#"{"stop_token_ids_only": true}"#).to_string();
+        assert!(err.contains("stop_token_ids_only"), "{err}");
+
+        let err = norm_err(r#"{"stop_token_ids_only": true, "stop_token_ids": []}"#).to_string();
+        assert!(err.contains("stop_token_ids_only"), "{err}");
+
+        let err = norm_err(
+            r#"{"stop_token_ids_only": true, "stop_token_ids": [99], "ignore_eos": true}"#,
+        )
+        .to_string();
+        assert!(err.contains("ignore_eos"), "{err}");
+
+        let mut ok: SamplingParams =
+            serde_json::from_str(r#"{"stop_token_ids_only": true, "stop_token_ids": [99]}"#)
+                .unwrap();
+        assert!(ok.normalize(false, TEST_VOCAB).is_ok());
+        assert!(ok.stop_token_ids_only);
     }
 }

@@ -2,13 +2,10 @@ from typing import List, Union
 
 import torch
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minicpmo import MiniCPMO
 from sglang.srt.models.minicpmv import MiniCPMV
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     BaseMultiModalProcessorOutput,
@@ -19,6 +16,8 @@ from sglang.srt.multimodal.processors.base_processor import (
 # Compatible with both 'O' and 'V'
 class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
     models = [MiniCPMV, MiniCPMO]
+    # `mm_tokens` declares a video token, but no path here reads `video_data`.
+    video_input_support = False
     support_dynamic_frame_expansion = True
     gpu_image_decode = False  # MiniCPM HF processor does not support tensor inputs
 
@@ -128,7 +127,7 @@ class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
         if base_output is None:
             return None
 
-        mm_items, input_ids_tensor, ret = self.process_and_combine_mm_data(
+        mm_items, input_ids_tensor, ret = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens
         )
 
@@ -210,12 +209,12 @@ class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
 
         if not isinstance(pixel_values, (torch.Tensor, list)):
             raise ValueError(
-                "Incorrect type of pixel values. " f"Got type: {type(pixel_values)}"
+                f"Incorrect type of pixel values. Got type: {type(pixel_values)}"
             )
 
         if not isinstance(tgt_sizes, (torch.Tensor, list)):
             raise ValueError(
-                "Incorrect type of target sizes. " f"Got type: {type(tgt_sizes)}"
+                f"Incorrect type of target sizes. Got type: {type(tgt_sizes)}"
             )
 
         if len(pixel_values) != len(tgt_sizes):
@@ -232,7 +231,7 @@ class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
             # per image
             if len(pixel_b) != len(tgt_b):
                 raise ValueError(
-                    "Inconsistent N lengths, found: " f"{len(pixel_b)} vs {len(tgt_b)}"
+                    f"Inconsistent N lengths, found: {len(pixel_b)} vs {len(tgt_b)}"
                 )
             slices_per_image.append(len(pixel_b))
             for pixel_n, tgt_n in zip(pixel_b, tgt_b):

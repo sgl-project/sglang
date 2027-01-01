@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence
 
 import torch
 
-from sglang.srt.cuda_vmm_utils import (
+from sglang.srt.utils.cuda_vmm_utils import (
     BumpArenaStub,
     VmmReservation,
     align_up,
@@ -212,9 +212,9 @@ class KvVmmBufferOwner:
             self.ensure_prefix(self.page_size)
 
         for t in self.tensors:
-            assert (
-                t.is_cuda and t.device.index == self.device_id
-            ), f"post-capture KV buffer landed on {t.device}, expected cuda:{self.device_id}"
+            assert t.is_cuda and t.device.index == self.device_id, (
+                f"post-capture KV buffer landed on {t.device}, expected cuda:{self.device_id}"
+            )
 
     # -- backing --------------------------------------------------------------
 
@@ -265,6 +265,19 @@ class KvVmmBufferOwner:
         self._final_num_tokens = final
 
     # -- accessors / teardown -------------------------------------------------
+
+    def get_final_buffer_spans(self) -> dict[int, int]:
+        """Return registration spans at finalized capacity."""
+        if self._final_num_tokens is None:
+            raise RuntimeError(
+                "Cannot register post-capture KV before finalizing backing."
+            )
+        return {
+            tensor.data_ptr(): spec.desc.final_span_bytes(
+                self._final_num_tokens, self.page_size
+            )
+            for tensor, spec in zip(self.tensors, self._specs, strict=True)
+        }
 
     @property
     def backed_bytes(self) -> int:

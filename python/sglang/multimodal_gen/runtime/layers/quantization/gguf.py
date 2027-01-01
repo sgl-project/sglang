@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import gguf
@@ -18,11 +19,15 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from sglang.multimodal_gen.runtime.loader.gguf_weights import GGUFTensorMeta
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 from sglang.srt.layers.quantization.gguf import (
     DEQUANT_TYPES,
     UNQUANTIZED_TYPES,
+    apply_gguf_embedding,
     dequantize_gguf_weight,
 )
 
@@ -34,6 +39,23 @@ class GGUFConfig(QuantizationConfig):
         super().__init__()
         self.gguf_file = gguf_file
         self.tensor_meta = tensor_meta
+        self._refresh_quantized_prefixes()
+        self.selected: set[str] = set()
+
+    def retain_tensor_meta(self, key_filter: Callable[[str], bool]) -> None:
+        self.tensor_meta = {
+            name: metadata
+            for name, metadata in self.tensor_meta.items()
+            if key_filter(name)
+        }
+        self._refresh_quantized_prefixes()
+
+    def _refresh_quantized_prefixes(self) -> None:
+        self.quantized_prefixes = {
+            metadata.param_name.removesuffix(".qweight")
+            for metadata in self.tensor_meta.values()
+            if metadata.is_packed
+        }
 
     @classmethod
     def get_name(cls) -> str:
@@ -58,23 +80,59 @@ class GGUFConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
-        if not isinstance(layer, LinearBase):
+        if isinstance(layer, LinearBase):
+            unquantized_method = UnquantizedLinearMethod
+        elif isinstance(layer, VocabParallelEmbedding):
+            unquantized_method = None
+        else:
             return None
 
-        metadata = self.tensor_meta.get(f"{prefix}.weight")
+        metadata = self.lookup(prefix)
         if metadata is None:
             raise ValueError(
                 f"Linear layer {prefix!r} has no weight in the GGUF checkpoint "
                 f"{self.gguf_file!r}"
             )
         weight_type = metadata.weight_type
-        if weight_type in UNQUANTIZED_TYPES:
-            return UnquantizedLinearMethod()
-        if weight_type not in DEQUANT_TYPES:
-            raise ValueError(
-                f"GGUF tensor {prefix}.weight uses unsupported type {weight_type}"
-            )
+        if not metadata.is_packed or weight_type in UNQUANTIZED_TYPES:
+            if unquantized_method is None:
+                return None
+            return unquantized_method()
+        for shard_type in {m.weight_type for m in metadata.shards} or {weight_type}:
+            if shard_type not in DEQUANT_TYPES:
+                raise ValueError(
+                    f"GGUF tensor {prefix}.weight uses unsupported type {shard_type}"
+                )
+        # The parameters may live below the prefix (an nn.Sequential child).
+        self.selected.update({prefix, metadata.param_name.rsplit(".", 1)[0]})
+        if isinstance(layer, VocabParallelEmbedding):
+            return GGUFEmbeddingMethod(metadata, prefix)
+        if metadata.shards:
+            return GGUFMixedLinearMethod(metadata, prefix)
         return GGUFLinearMethod(metadata, prefix)
+
+    def lookup(self, prefix: str) -> GGUFTensorMeta | None:
+        """Metadata of the layer at ``prefix``.
+
+        Some DiTs start their layer prefixes with the config's model name
+        (HunyuanVideo's ``Hunyuan.``), which the parameter paths do not carry.
+        """
+        metadata = self.tensor_meta.get(f"{prefix}.weight")
+        if metadata is None and "." in prefix:
+            metadata = self.tensor_meta.get(f"{prefix.split('.', 1)[1]}.weight")
+        return metadata
+
+    def supports_input_partition(
+        self, prefix: str, input_size_per_partition: int
+    ) -> bool:
+        metadata = self.lookup(prefix)
+        if metadata is None or not metadata.is_packed:
+            return True
+        if metadata.shards:
+            # Shards are concatenated along the output dim only.
+            return input_size_per_partition == metadata.logical_shape[1]
+        block_size, _ = gguf.GGML_QUANT_SIZES[metadata.weight_type]
+        return input_size_per_partition % block_size == 0
 
 
 class GGUFLinearMethod(LinearMethodBase):
@@ -95,6 +153,7 @@ class GGUFLinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs: Any,
     ) -> None:
+        self.params_dtype = params_dtype
         if self.metadata.logical_shape != (output_size, input_size):
             raise ValueError(
                 f"GGUF tensor {self.prefix}.weight has logical shape "
@@ -130,4 +189,106 @@ class GGUFLinearMethod(LinearMethodBase):
         return nn.functional.linear(x, weight, bias)
 
 
-__all__ = ["GGUFConfig", "GGUFLinearMethod"]
+class GGUFMixedLinearMethod(GGUFLinearMethod):
+    """A fused linear whose GGUF shards use different GGML types.
+
+    ``qweight`` holds this rank's rows of every shard back to back; each shard
+    is dequantized with its own type and the GEMM runs once on the result.
+    """
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        self.params_dtype = params_dtype
+        shards = self.metadata.shards
+        if self.metadata.logical_shape != (output_size, input_size):
+            raise ValueError(
+                f"GGUF tensor {self.prefix}.weight has logical shape "
+                f"{self.metadata.logical_shape}, expected {(output_size, input_size)}"
+            )
+        if input_size_per_partition != input_size:
+            raise ValueError(
+                f"GGUF tensor {self.prefix}.weight mixes quantization types across "
+                "fused shards and cannot be sharded along its input dimension"
+            )
+        if len(output_partition_sizes) != len(shards):
+            raise ValueError(
+                f"GGUF tensor {self.prefix}.weight has {len(shards)} shards of "
+                f"different types but the layer fuses {len(output_partition_sizes)}"
+            )
+        tp_rank = getattr(layer, "tp_rank", 0)
+        self.local_shards = []  # (type, local rows, row bytes, byte offset)
+        offset = 0
+        for shard, local_rows in zip(shards, output_partition_sizes, strict=True):
+            row_bytes = shard.stored_shape[1]
+            self.local_shards.append((shard.weight_type, local_rows, row_bytes, offset))
+            offset += local_rows * row_bytes
+        qweight = nn.Parameter(
+            torch.empty(offset, dtype=torch.uint8), requires_grad=False
+        )
+
+        def weight_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+            source = 0
+            for shard, (_, local_rows, row_bytes, dest) in zip(
+                shards, self.local_shards, strict=True
+            ):
+                full_rows = shard.stored_shape[0]
+                rows = loaded_weight[source : source + full_rows * row_bytes].view(
+                    full_rows, row_bytes
+                )
+                start = tp_rank * local_rows
+                param.data[dest : dest + local_rows * row_bytes].copy_(
+                    rows[start : start + local_rows].reshape(-1)
+                )
+                source += full_rows * row_bytes
+
+        set_weight_attrs(qweight, {"weight_loader": weight_loader})
+        layer.register_parameter("qweight", qweight)
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        weight = torch.cat(
+            [
+                dequantize_gguf_weight(
+                    layer.qweight[offset : offset + rows * row_bytes].view(
+                        rows, row_bytes
+                    ),
+                    weight_type,
+                    x.dtype,
+                )
+                for weight_type, rows, row_bytes, offset in self.local_shards
+            ]
+        )
+        return nn.functional.linear(x, weight, bias)
+
+
+class GGUFEmbeddingMethod(GGUFLinearMethod):
+    """Use SRT's packed GGUF lookup for a diffusion vocabulary table."""
+
+    def embedding(self, layer: nn.Module, tokens: torch.Tensor) -> torch.Tensor:
+        return apply_gguf_embedding(
+            tokens,
+            layer.qweight,
+            self.weight_type,
+            self.metadata.logical_shape[1],
+            dtype=self.params_dtype,
+        )
+
+
+__all__ = [
+    "GGUFConfig",
+    "GGUFEmbeddingMethod",
+    "GGUFLinearMethod",
+    "GGUFMixedLinearMethod",
+]

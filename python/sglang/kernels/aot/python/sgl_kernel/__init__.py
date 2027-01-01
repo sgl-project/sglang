@@ -23,22 +23,10 @@ else:
         _preload_cuda_library()
 
     from sgl_kernel.allreduce import *
-    from sgl_kernel.attention import (
-        cutlass_mla_decode,
-        cutlass_mla_get_workspace_size,
-        merge_state_v2,
-    )
-    from sgl_kernel.cutlass_moe import (
-        cutlass_w4a8_moe_mm,
-        get_cutlass_w4a8_moe_mm_data,
-    )
+    from sgl_kernel.attention import merge_state_v2
+    from sgl_kernel.cutlass_moe import cutlass_w4a8_moe_mm
     from sgl_kernel.elementwise import (
-        concat_mla_absorb_q,
-        concat_mla_k,
         copy_to_gpu_no_ce,
-        dsv4_fused_k_norm_rope_flashmla,
-        dsv4_fused_q_indexer_rope_hadamard_quant,
-        dsv4_fused_q_norm_rope,
         fused_add_rmsnorm,
         gelu_and_mul,
         gelu_tanh_and_mul,
@@ -48,24 +36,10 @@ else:
         rotary_embedding,
         silu_and_mul,
     )
-    from sgl_kernel.expert_specialization import (
-        es_fp8_blockwise_scaled_grouped_mm,
-        es_sm100_mxfp8_blockscaled_grouped_mm,
-        es_sm100_mxfp8_blockscaled_grouped_quant,
-    )
     from sgl_kernel.gemm import (
-        awq_dequantize,
         fp8_scaled_mm,
-        gptq_gemm,
-        gptq_shuffle,
         int8_scaled_mm,
-        sgl_per_token_group_quant_8bit,
-        sgl_per_token_group_quant_fp8,
-        sgl_per_token_group_quant_int8,
-        sgl_per_token_quant_fp8,
-        shuffle_rows,
     )
-    from sgl_kernel.grammar import apply_token_bitmask_inplace_cuda
     from sgl_kernel.infllm_v2 import (
         infllmv2_attn_stage1,
         max_pooling_1d_varlen,
@@ -83,19 +57,45 @@ else:
         causal_conv1d_update,
         causal_conv1d_update_cpu,
         chunk_gated_delta_rule_cpu,
+        chunk_kda_cpu,
     )
     from sgl_kernel.memory import weak_ref_tensor
     from sgl_kernel.moe import (
-        apply_shuffle_mul_sum,
         fp8_blockwise_scaled_grouped_mm,
-        fused_qk_norm_rope,
-        moe_align_block_size,
         moe_sum,
         moe_sum_reduce,
-        prepare_moe_input,
-        topk_sigmoid,
-        topk_softmax,
     )
+
+    if hasattr(torch.ops.sgl_kernel, "concat_mla_k"):
+        from sgl_kernel.elementwise import concat_mla_k
+    if hasattr(torch.ops.sgl_kernel, "concat_mla_absorb_q"):
+        from sgl_kernel.elementwise import concat_mla_absorb_q
+    if hasattr(torch.ops.sgl_kernel, "sgl_per_token_group_quant_8bit"):
+        from sgl_kernel.gemm import (
+            sgl_per_token_group_quant_8bit,
+            sgl_per_token_group_quant_fp8,
+            sgl_per_token_group_quant_int8,
+        )
+    if hasattr(torch.ops.sgl_kernel, "apply_token_bitmask_inplace_cuda"):
+        from sgl_kernel.grammar import apply_token_bitmask_inplace_cuda
+    if hasattr(torch.ops.sgl_kernel, "moe_align_block_size"):
+        from sgl_kernel.moe import moe_align_block_size
+    if hasattr(torch.ops.sgl_kernel, "topk_softmax"):
+        from sgl_kernel.moe import topk_softmax
+    if hasattr(torch.ops.sgl_kernel, "topk_sigmoid"):
+        from sgl_kernel.moe import topk_sigmoid
+    if hasattr(torch.ops.sgl_kernel, "top_k_renorm_probs"):
+        from sgl_kernel.sampling import top_k_renorm_prob, top_p_renorm_prob
+    if hasattr(torch.ops.sgl_kernel, "dsv4_fused_q_indexer_rope_hadamard_quant"):
+        from sgl_kernel.elementwise import dsv4_fused_q_indexer_rope_hadamard_quant
+    if hasattr(torch.ops.sgl_kernel, "fused_qk_norm_rope"):
+        from sgl_kernel.moe import fused_qk_norm_rope
+
+    # The SAIL extension still registers these legacy MoE routing operators.
+    if hasattr(torch.ops.sgl_kernel, "prepare_moe_input"):
+        from sgl_kernel.gemm import shuffle_rows
+        from sgl_kernel.moe import apply_shuffle_mul_sum, prepare_moe_input
+
     from sgl_kernel.quantization import (
         ggml_dequantize,
         ggml_moe_a8,
@@ -104,26 +104,28 @@ else:
         ggml_mul_mat_a8,
         ggml_mul_mat_vec_a8,
     )
-    from sgl_kernel.sampling import (
-        top_k_renorm_prob,
-        top_p_renorm_prob,
-    )
     from sgl_kernel.speculative import (
         assign_draft_cache_locs_contiguous_cpu,
         assign_extend_cache_locs_cpu,
         assign_req_to_token_pool_cpu,
         build_draft_decode_metadata_cpu,
-        build_tree_kernel_efficient,
         build_tree_kernel_efficient_cpu,
         fill_accept_out_cache_loc_cpu,
         fill_bonus_tokens_cpu,
-        reconstruct_indices_from_tree_mask,
         rotate_input_ids_cpu,
-        segment_packbits,
-        tree_speculative_sampling_target_only,
-        verify_tree_greedy,
         verify_tree_greedy_cpu,
     )
+
+    # CUDA and ROCm route these through sglang.kernels.ops.speculative (JIT).
+    if torch.version.cuda is None:
+        from sgl_kernel.speculative import (
+            build_tree_kernel_efficient,
+            reconstruct_indices_from_tree_mask,
+            segment_packbits,
+            tree_speculative_sampling_target_only,
+            verify_tree_greedy,
+        )
+
     from sgl_kernel.top_k import (
         fast_topk,
         fast_topk_transform_fused,
@@ -137,6 +139,7 @@ else:
         from sgl_kernel.top_k import deepseek_v4_topk_transform_512
 
     if hasattr(torch.version, "musa") and torch.version.musa is not None:
+        from sgl_kernel.moe import apply_gguf_moe_weights
         from sgl_kernel.musa import (
             min_p_sampling_from_probs,
             musa_batched_rotary_embedding_contiguous,
@@ -148,23 +151,16 @@ else:
         )
 
     _DEBUG_EXPORT_NAMES = [
+        "apply_gguf_moe_weights",
         "apply_shuffle_mul_sum",
         "apply_token_bitmask_inplace_cuda",
-        "awq_dequantize",
         "build_tree_kernel_efficient",
         "causal_conv1d_fwd",
         "causal_conv1d_update",
         "concat_mla_absorb_q",
         "concat_mla_k",
         "copy_to_gpu_no_ce",
-        "cutlass_mla_decode",
-        "cutlass_mla_get_workspace_size",
-        "dsv4_fused_k_norm_rope_flashmla",
         "dsv4_fused_q_indexer_rope_hadamard_quant",
-        "dsv4_fused_q_norm_rope",
-        "es_fp8_blockwise_scaled_grouped_mm",
-        "es_sm100_mxfp8_blockscaled_grouped_mm",
-        "es_sm100_mxfp8_blockscaled_grouped_quant",
         "fast_topk",
         "fast_topk_transform_fused",
         "fast_topk_transform_ragged_fused",
@@ -177,8 +173,6 @@ else:
         "gelu_tanh_and_mul",
         "gemma_fused_add_rmsnorm",
         "gemma_rmsnorm",
-        "gptq_gemm",
-        "gptq_shuffle",
         "int8_scaled_mm",
         "merge_state_v2",
         "moe_align_block_size",
@@ -192,7 +186,6 @@ else:
         "sgl_per_token_group_quant_8bit",
         "sgl_per_token_group_quant_fp8",
         "sgl_per_token_group_quant_int8",
-        "sgl_per_token_quant_fp8",
         "shuffle_rows",
         "silu_and_mul",
         "top_k_renorm_prob",
@@ -220,13 +213,3 @@ else:
 
     del _name
     del _DEBUG_EXPORT_NAMES
-
-    def create_greenctx_stream_by_value(*args, **kwargs):
-        from sgl_kernel.spatial import create_greenctx_stream_by_value as _impl
-
-        return _impl(*args, **kwargs)
-
-    def get_sm_available(*args, **kwargs):
-        from sgl_kernel.spatial import get_sm_available as _impl
-
-        return _impl(*args, **kwargs)

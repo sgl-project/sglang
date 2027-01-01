@@ -35,8 +35,8 @@ from sglang.test.kernels.kv_canary._fixtures import (
     empty_extras,
 )
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=60, stage="jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _DEVICE = torch.device("cuda")
 
@@ -84,7 +84,6 @@ def _build_plan_fixtures(
     torch.Tensor,
     torch.Tensor,
 ]:
-    bs = 3
     max_reqs = 4
     max_seq_len = 16
     req_pool_indices = torch.tensor([1, 2, 3], dtype=torch.int64, device=device)
@@ -124,7 +123,7 @@ def test_verify_byte_equal_across_repeated_launches_10x() -> None:
             real_kv_sources_cuda=(),
             real_kv_sources_ref=(),
             real_kv_hash_mode=consts.RealKvHashMode.NONE,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
         )
 
         assert_canary_buf_equal(buf_a=cuda_buf, buf_b=ref_buf)
@@ -135,15 +134,15 @@ def test_verify_byte_equal_across_repeated_launches_10x() -> None:
         snapshot_bufs.append(cuda_buf.clone())
 
     for i in range(1, num_launches):
-        assert torch.equal(
-            snapshot_rings[0], snapshot_rings[i]
-        ), f"violation_ring differs between launch 0 and {i}"
-        assert torch.equal(
-            snapshot_write_indices[0], snapshot_write_indices[i]
-        ), f"violation_write_index differs between launch 0 and {i}"
-        assert torch.equal(
-            snapshot_bufs[0], snapshot_bufs[i]
-        ), f"canary_buf differs between launch 0 and {i}"
+        assert torch.equal(snapshot_rings[0], snapshot_rings[i]), (
+            f"violation_ring differs between launch 0 and {i}"
+        )
+        assert torch.equal(snapshot_write_indices[0], snapshot_write_indices[i]), (
+            f"violation_write_index differs between launch 0 and {i}"
+        )
+        assert torch.equal(snapshot_bufs[0], snapshot_bufs[i]), (
+            f"canary_buf differs between launch 0 and {i}"
+        )
 
 
 def test_write_byte_equal_across_repeated_launches_10x() -> None:
@@ -179,7 +178,7 @@ def test_write_byte_equal_across_repeated_launches_10x() -> None:
             real_kv_sources_cuda=(),
             real_kv_sources_ref=(),
             real_kv_hash_mode=consts.RealKvHashMode.NONE,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
         )
 
         assert_canary_buf_equal(buf_a=cuda_buf, buf_b=ref_buf)
@@ -190,15 +189,15 @@ def test_write_byte_equal_across_repeated_launches_10x() -> None:
         snapshot_counters.append(cuda_log.slot_run_counter.clone())
 
     for i in range(1, num_launches):
-        assert torch.equal(
-            snapshot_bufs[0], snapshot_bufs[i]
-        ), f"canary_buf differs between launch 0 and {i}"
-        assert torch.equal(
-            snapshot_rings[0], snapshot_rings[i]
-        ), f"violation_ring differs between launch 0 and {i}"
-        assert torch.equal(
-            snapshot_counters[0], snapshot_counters[i]
-        ), f"slot_run_counter differs between launch 0 and {i}"
+        assert torch.equal(snapshot_bufs[0], snapshot_bufs[i]), (
+            f"canary_buf differs between launch 0 and {i}"
+        )
+        assert torch.equal(snapshot_rings[0], snapshot_rings[i]), (
+            f"violation_ring differs between launch 0 and {i}"
+        )
+        assert torch.equal(snapshot_counters[0], snapshot_counters[i]), (
+            f"slot_run_counter differs between launch 0 and {i}"
+        )
 
 
 def test_plan_byte_equal_across_repeated_launches_10x() -> None:
@@ -254,18 +253,18 @@ def test_plan_byte_equal_across_repeated_launches_10x() -> None:
         snapshot_write_offsets.append(triton_w.write_offsets.clone())
 
     for i in range(1, num_launches):
-        assert torch.equal(
-            snapshot_slots[0], snapshot_slots[i]
-        ), f"verify_slot_indices differs between launch 0 and {i}"
-        assert torch.equal(
-            snapshot_positions[0], snapshot_positions[i]
-        ), f"verify_expected_positions differs between launch 0 and {i}"
-        assert torch.equal(
-            snapshot_prevs[0], snapshot_prevs[i]
-        ), f"verify_prev_slot_indices differs between launch 0 and {i}"
-        assert torch.equal(
-            snapshot_write_offsets[0], snapshot_write_offsets[i]
-        ), f"write_offsets differs between launch 0 and {i}"
+        assert torch.equal(snapshot_slots[0], snapshot_slots[i]), (
+            f"verify_slot_indices differs between launch 0 and {i}"
+        )
+        assert torch.equal(snapshot_positions[0], snapshot_positions[i]), (
+            f"verify_expected_positions differs between launch 0 and {i}"
+        )
+        assert torch.equal(snapshot_prevs[0], snapshot_prevs[i]), (
+            f"verify_prev_slot_indices differs between launch 0 and {i}"
+        )
+        assert torch.equal(snapshot_write_offsets[0], snapshot_write_offsets[i]), (
+            f"write_offsets differs between launch 0 and {i}"
+        )
 
 
 def test_verify_multi_launch_100x_counter_linear() -> None:
@@ -286,7 +285,7 @@ def test_verify_multi_launch_100x_counter_linear() -> None:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=cuda_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=cuda_log.ring,
                 violation_write_index=cuda_log.write_index,
                 slot_run_counter=cuda_log.slot_run_counter,
@@ -301,9 +300,9 @@ def test_verify_multi_launch_100x_counter_linear() -> None:
 
     torch.cuda.synchronize()
 
-    assert (
-        int(cuda_log.kernel_run_counter[0].item()) == num_launches
-    ), f"kernel_run_counter expected {num_launches}, got {cuda_log.kernel_run_counter[0].item()}"
+    assert int(cuda_log.kernel_run_counter[0].item()) == num_launches, (
+        f"kernel_run_counter expected {num_launches}, got {cuda_log.kernel_run_counter[0].item()}"
+    )
     assert int(cuda_log.slot_run_counter[0].item()) == num_launches, (
         f"slot_run_counter expected {num_launches} (1 active entry x 100 launches), "
         f"got {cuda_log.slot_run_counter[0].item()}"
@@ -352,7 +351,7 @@ def test_verify_check_disabled_byte_equal() -> None:
         real_kv_sources_cuda=(),
         real_kv_sources_ref=(),
         real_kv_hash_mode=consts.RealKvHashMode.NONE,
-        kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
         check_verify_expected_token=True,
     )
     _run_both_verify(
@@ -365,7 +364,7 @@ def test_verify_check_disabled_byte_equal() -> None:
         real_kv_sources_cuda=(),
         real_kv_sources_ref=(),
         real_kv_hash_mode=consts.RealKvHashMode.NONE,
-        kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
         check_verify_expected_token=False,
     )
 

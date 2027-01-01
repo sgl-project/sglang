@@ -5,7 +5,9 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 
+from sglang.srt.configs.loop_plan import LoopPlan, get_full_stack_loop_builder
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.runtime_context import get_exec, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -30,13 +32,20 @@ def _map_muse_target_layer_ids(*, target_hf_config, draft_hf_config, layer_ids):
 
 class SpecAuxHiddenStateConfig(msgspec.Struct, kw_only=True):
     eagle_use_aux_hidden_state: bool = False
-    eagle_draft_num_layers: Optional[int] = None
     eagle_aux_hidden_state_layer_ids: Any = None
     dflash_use_aux_hidden_state: bool = False
-    dflash_draft_num_layers: Optional[int] = None
     dflash_target_layer_ids: Any = None
-    # DFLASH draft KV bytes/token; None when unresolved.
-    dflash_draft_cell_size_per_token: int | None = None
+    # Draft config loaded while resolving aux capture layers, reused by spec
+    # workers during init to avoid re-reading the HF config from disk.
+    draft_model_config: Optional[ModelConfig] = None
+    # Route the DFLASH-family capture to the model's DSPARK hook when it has one.
+    is_dspark: bool = False
+
+    @property
+    def draft_hf_config(self):
+        if self.draft_model_config is None:
+            return None
+        return self.draft_model_config.hf_config
 
 
 def resolve_spec_aux_hidden_state_config(
@@ -46,10 +55,17 @@ def resolve_spec_aux_hidden_state_config(
     spec_algorithm: SpeculativeAlgorithm,
     is_draft_worker: bool,
 ) -> SpecAuxHiddenStateConfig:
-    config = SpecAuxHiddenStateConfig()
+    config = SpecAuxHiddenStateConfig(is_dspark=spec_algorithm.is_dspark())
+    _resolve_capture_only_aux_hidden_state(
+        config=config,
+        model_config=model_config,
+        spec_algorithm=spec_algorithm,
+        is_draft_worker=is_draft_worker,
+    )
     _resolve_eagle_aux_hidden_state(
         config=config,
         server_args=server_args,
+        model_config=model_config,
         spec_algorithm=spec_algorithm,
         is_draft_worker=is_draft_worker,
     )
@@ -63,51 +79,101 @@ def resolve_spec_aux_hidden_state_config(
     return config
 
 
+def _resolve_capture_only_aux_hidden_state(
+    *,
+    config: SpecAuxHiddenStateConfig,
+    model_config: ModelConfig,
+    spec_algorithm: SpeculativeAlgorithm,
+    is_draft_worker: bool,
+) -> None:
+    """--enable-return-aux-hidden-states: aux capture on a target without a draft.
+
+    Leaves draft_model_config unset since no draft worker runs.
+    """
+    features = get_exec().features
+    method = features.aux_hidden_state_capture
+    if method is None or is_draft_worker or not spec_algorithm.is_none():
+        return
+    layer_ids = features.return_aux_hidden_state_layer_ids
+    if layer_ids is not None:
+        _check_capture_layer_ids_in_range(layer_ids, model_config)
+    if method == "eagle3":
+        config.eagle_use_aux_hidden_state = True
+        config.eagle_aux_hidden_state_layer_ids = (
+            list(layer_ids) if layer_ids is not None else None
+        )
+    else:
+        config.dflash_use_aux_hidden_state = True
+        config.dflash_target_layer_ids = list(layer_ids)
+        config.is_dspark = method == "dspark"
+
+
+def _capture_depth(model_config: ModelConfig) -> int | None:
+    """Capture IDs index steps, even when passes share KV slots."""
+    text = model_config.hf_text_config
+    depth = getattr(text, "num_hidden_layers", None)
+    if depth is None:
+        return None
+    builder = get_full_stack_loop_builder(model_config.hf_config.architectures)
+    plan = builder(text) if builder is not None else getattr(text, "loop_plan", None)
+    return plan.num_steps if isinstance(plan, LoopPlan) else int(depth)
+
+
+def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> None:
+    num_layers = _capture_depth(model_config)
+    if num_layers is None:
+        raise ValueError(
+            "--return-aux-hidden-state-layer-ids requires target num_hidden_layers "
+            "in config."
+        )
+    out_of_range = [layer_id for layer_id in layer_ids if layer_id >= num_layers]
+    if out_of_range:
+        raise ValueError(
+            f"--return-aux-hidden-state-layer-ids {out_of_range} out of range for a "
+            f"target with {num_layers} layers."
+        )
+
+
 def _resolve_eagle_aux_hidden_state(
     *,
     config: SpecAuxHiddenStateConfig,
     server_args: ServerArgs,
+    model_config: ModelConfig,
     spec_algorithm: SpeculativeAlgorithm,
     is_draft_worker: bool,
 ) -> None:
-    if (
+    if not (
         (spec_algorithm.is_eagle() or spec_algorithm.is_standalone())
         and not is_draft_worker
-        and server_args.speculative_draft_model_path
     ):
-        # Load draft config to get layer count for KV cache sizing
-        draft_model_config = ModelConfig.from_server_args(
-            server_args,
-            model_path=server_args.speculative_draft_model_path,
-            model_revision=server_args.speculative_draft_model_revision,
-            is_draft_model=True,
-        )
-        num_nextn_predict_layers = draft_model_config.num_nextn_predict_layers
-        if num_nextn_predict_layers is not None:
-            config.eagle_draft_num_layers = int(num_nextn_predict_layers)
-        else:
-            config.eagle_draft_num_layers = int(
-                max(
-                    draft_model_config.num_hidden_layers,
-                    draft_model_config.num_attention_layers,
-                )
-            )
+        return
 
-        if spec_algorithm.is_eagle3():
-            config.eagle_use_aux_hidden_state = True
-            try:
-                eagle_config = getattr(
-                    draft_model_config.hf_config, "eagle_config", None
-                )
-                config.eagle_use_aux_hidden_state = eagle_config.get(
-                    "use_aux_hidden_state", True
-                )
-                config.eagle_aux_hidden_state_layer_ids = eagle_config[
-                    "eagle_aux_hidden_state_layer_ids"
-                ]
-            except:
-                # if there is no aux layer, set to None
-                config.eagle_aux_hidden_state_layer_ids = None
+    draft_path = get_spec().speculative_draft_model_path
+    draft_mode_config = ModelConfig.from_server_args(
+        server_args,
+        model_path=draft_path,
+        model_revision=get_spec().speculative_draft_model_revision,
+        is_draft_model=True,
+    )
+    if draft_mode_config.num_nextn_predict_layers is not None or draft_path:
+        config.draft_model_config = draft_mode_config
+
+    draft_model_config = draft_mode_config if draft_path else model_config
+    if draft_model_config.num_nextn_predict_layers is None and not draft_path:
+        return
+
+    if spec_algorithm.is_eagle3():
+        config.eagle_use_aux_hidden_state = True
+        try:
+            eagle_config = getattr(draft_model_config.hf_config, "eagle_config", None)
+            config.eagle_use_aux_hidden_state = eagle_config.get(
+                "use_aux_hidden_state", True
+            )
+            config.eagle_aux_hidden_state_layer_ids = eagle_config[
+                "eagle_aux_hidden_state_layer_ids"
+            ]
+        except Exception:
+            config.eagle_aux_hidden_state_layer_ids = None
 
 
 def _resolve_dflash_aux_hidden_state(
@@ -124,32 +190,33 @@ def _resolve_dflash_aux_hidden_state(
         # Select target layers to capture for building draft context features.
         draft_model_config = ModelConfig.from_server_args(
             server_args,
-            model_path=(server_args.speculative_draft_model_path),
-            model_revision=server_args.speculative_draft_model_revision,
+            model_path=(get_spec().speculative_draft_model_path),
+            model_revision=get_spec().speculative_draft_model_revision,
             is_draft_model=True,
         )
         dflash_draft_config = parse_dflash_draft_config(
             draft_hf_config=draft_model_config.hf_config
         )
+        _check_dflash_target_hidden_size(
+            draft_target_hidden_size=dflash_draft_config.target_hidden_size,
+            target_hidden_size=model_config.hidden_size,
+        )
         draft_num_layers = dflash_draft_config.require_num_layers()
         trained_target_layers = dflash_draft_config.num_target_layers
 
-        target_num_layers = getattr(
-            model_config.hf_text_config, "num_hidden_layers", None
-        )
+        target_num_layers = _capture_depth(model_config)
         if target_num_layers is None:
             raise ValueError(
                 "Block-draft-with-target-kv spec requires target num_hidden_layers "
                 f"in config. Got target={target_num_layers}."
             )
-        target_num_layers = int(target_num_layers)
 
         if (
             trained_target_layers is not None
             and trained_target_layers != target_num_layers
         ):
             logger.warning(
-                "Draft config num_target_layers=%s differs from runtime target num_hidden_layers=%s; "
+                "Draft config num_target_layers=%s differs from runtime target capture depth=%s; "
                 "selecting capture layers based on the runtime target model.",
                 trained_target_layers,
                 target_num_layers,
@@ -185,54 +252,18 @@ def _resolve_dflash_aux_hidden_state(
                 target_layer_ids = list(dspark_draft_config.target_layer_ids)
 
         config.dflash_use_aux_hidden_state = True
-        config.dflash_draft_num_layers = int(draft_num_layers)
+        config.draft_model_config = draft_model_config
         config.dflash_target_layer_ids = target_layer_ids
-        config.dflash_draft_cell_size_per_token = _resolve_dflash_draft_cell_size(
-            server_args=server_args,
-            draft_model_config=draft_model_config,
-            draft_num_layers=int(draft_num_layers),
-        )
 
 
-def _resolve_dflash_draft_cell_size(
-    *,
-    server_args: ServerArgs,
-    draft_model_config: ModelConfig,
-    draft_num_layers: int,
-) -> int | None:
-    """Bytes/token the DFLASH draft KV pool will cost the target's pool budget.
-
-    Resolved from the draft's own attention geometry and the KV dtype the draft
-    worker will actually resolve. Returns None if anything is unresolvable,
-    leaving callers on layer-count scaling.
-    """
-    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
-    from sglang.srt.speculative.dflash_utils import dflash_draft_cell_size_per_token
-
-    try:
-        _, draft_kv_cache_dtype = configure_kv_cache_dtype(
-            server_args_kv_cache_dtype=server_args.kv_cache_dtype,
-            speculative_draft_kv_cache_dtype=(
-                server_args.speculative_draft_kv_cache_dtype
-            ),
-            model=None,
-            model_dtype=draft_model_config.dtype,
-            is_draft_worker=True,
-            is_dflash=True,
-            speculative_draft_attention_backend=(
-                server_args.speculative_draft_attention_backend
-            ),
+def _check_dflash_target_hidden_size(
+    *, draft_target_hidden_size: Optional[int], target_hidden_size: int
+) -> None:
+    if draft_target_hidden_size is not None and draft_target_hidden_size != int(
+        target_hidden_size
+    ):
+        raise ValueError(
+            "DFLASH draft expects a target with "
+            f"hidden_size={draft_target_hidden_size}, "
+            f"but the target model has hidden_size={target_hidden_size}."
         )
-        return dflash_draft_cell_size_per_token(
-            draft_model_config=draft_model_config,
-            draft_num_layers=draft_num_layers,
-            draft_kv_cache_dtype=draft_kv_cache_dtype,
-            tp_size=server_args.tp_size,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "Could not resolve DFLASH draft KV bytes/token (%s); falling back to "
-            "layer-count scaling for the KV pool budget.",
-            e,
-        )
-        return None

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
+from sglang.srt.utils import is_hip
+
 DEFAULT_CHUNK_SIZE: int = 256
 
 DEFAULT_MAX_STEPS: int = 400
-
-VERY_LONG_PROMPT_LEN: int = 8 * DEFAULT_CHUNK_SIZE
 
 SMALL_MODEL: str = "Qwen/Qwen3-0.6B"
 
@@ -21,6 +21,8 @@ def base_engine_kwargs(
         model_path=model_path,
         chunked_prefill_size=chunked_prefill_size,
     )
+    if is_hip():
+        kwargs.update(kv_canary="none", kv_canary_sweep_interval=0)
     kwargs.update(overrides)
     return kwargs
 
@@ -57,9 +59,9 @@ def run_until_all_finished(handles: List[Any], *, max_steps: int = DEFAULT_MAX_S
 def warmup_radix(t, prompt_tokens: List[int], *, max_steps: int = DEFAULT_MAX_STEPS):
     assert prompt_tokens, "warmup_radix needs a non-empty prompt"
     token = prompt_tokens[0]
-    assert all(
-        x == token for x in prompt_tokens
-    ), "warmup_radix supports only uniform prompts"
+    assert all(x == token for x in prompt_tokens), (
+        "warmup_radix supports only uniform prompts"
+    )
     handle = t.start_req(
         prompt_len=len(prompt_tokens), max_new_tokens=1, prompt_token=token
     )
@@ -126,9 +128,9 @@ def advance_to_decode_step(
     r, target_output_len: int, *, max_steps: int = DEFAULT_MAX_STEPS
 ):
     for _ in range(max_steps):
-        assert (
-            not r.finished
-        ), f"req finished before reaching decode step {target_output_len}"
+        assert not r.finished, (
+            f"req finished before reaching decode step {target_output_len}"
+        )
         req = r.req
         if req is not None and len(req.output_ids) >= target_output_len:
             return
