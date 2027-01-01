@@ -52,16 +52,11 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
             kwargs["formatter_class"] = SortedHelpFormatter
         super().__init__(*args, **kwargs)
 
-    def parse_args(  # type: ignore[override]
-        self, args=None, namespace=None
-    ) -> argparse.Namespace:
-        if args is None:
-            args = sys.argv[1:]
+    @staticmethod
+    def _is_config_arg(arg: str) -> bool:
+        return arg == "--config" or arg.startswith("--config=")
 
-        if any(arg.startswith("--config") for arg in args):
-            args = self._pull_args_from_config(args)
-
-        # Convert underscores to dashes and vice versa in argument names
+    def _normalize_args(self, args: list[str]) -> list[str]:
         processed_args = []
         for arg in args:
             if arg.startswith("--"):
@@ -71,14 +66,25 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
                     processed_args.append(f"{key}={value}")
                 else:
                     processed_args.append("--" + arg[len("--") :].replace("_", "-"))
-            elif arg.startswith("-O") and arg != "-O" and len(arg) == 2:
-                # allow -O flag to be used without space, e.g. -O3
-                processed_args.append("-O")
-                processed_args.append(arg[2:])
             else:
                 processed_args.append(arg)
+        return processed_args
 
-        namespace = super().parse_args(processed_args, namespace)
+    def parse_known_args(self, args=None, namespace=None):
+        if args is None:
+            args = sys.argv[1:]
+        return super().parse_known_args(self._normalize_args(args), namespace)
+
+    def parse_args(  # type: ignore[override]
+        self, args=None, namespace=None
+    ) -> argparse.Namespace:
+        if args is None:
+            args = sys.argv[1:]
+
+        if any(self._is_config_arg(arg) for arg in args):
+            args = self._pull_args_from_config(args)
+
+        namespace = super().parse_args(args, namespace)
 
         # Track which arguments were explicitly provided
         namespace._provided = set()
@@ -107,43 +113,15 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
         return namespace  # type: ignore[no-any-return]
 
     def _pull_args_from_config(self, args: list[str]) -> list[str]:
-        """Method to pull arguments specified in the config file
-        into the command-line args variable.
+        """Expand a config file into flags placed before the remaining CLI args.
 
-        The arguments in config file will be inserted between
-        the argument list.
-
-        example:
-        ```yaml
-            port: 12323
-            tensor-parallel-size: 4
-        ```
-        ```python
-        $: vllm {serve,chat,complete} "facebook/opt-12B" \
-            --config config.yaml -tp 2
-        $: args = [
-            "serve,chat,complete",
-            "facebook/opt-12B",
-            '--config', 'config.yaml',
-            '-tp', '2'
-        ]
-        $: args = [
-            "serve,chat,complete",
-            "facebook/opt-12B",
-            '--port', '12323',
-            '--tp-size', '4',
-            '-tp', '2'
-            ]
-        ```
-
-        Please note how the config args are inserted after the sub command.
-        this way the order of priorities is maintained when these are args
-        parsed by super().
+        A leading command token stays first; config values then precede the rest
+        of argv so explicit CLI flags still override the file.
         """
         index = -1
         config_arg = None
         for i, arg in enumerate(args):
-            if arg.startswith("--config"):
+            if self._is_config_arg(arg):
                 if index != -1:
                     raise ValueError("More than one config file specified!")
                 index = i
@@ -166,32 +144,14 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
 
         config_args = self._load_config_file(file_path)
 
-        # 0th index is for {serve,chat,complete}
-        # followed by model_tag (only for serve)
-        # followed by config args
-        # followed by rest of cli args.
-        # maintaining this order will enforce the precedence
-        # of cli > config > defaults
-        if args[0] == "serve":
-            if index == 1:
-                raise ValueError(
-                    "No model_tag specified! Please check your command-line arguments."
-                )
-            command = args_before_config[0]
-            model_tag = args_before_config[1]
-            other_args_before = args_before_config[2:]
-            args = (
-                [command, model_tag]
-                + config_args
-                + other_args_before
-                + args_after_config
-            )
-        else:
-            command = args_before_config[0]
-            other_args_before = args_before_config[1:]
-            args = [command] + config_args + other_args_before + args_after_config
-
-        return args
+        leading_command = (
+            [args_before_config[0]]
+            if args_before_config and not args_before_config[0].startswith("-")
+            else []
+        )
+        rest_before = args_before_config[len(leading_command) :]
+        # CLI args come after config args so explicit flags keep precedence.
+        return leading_command + config_args + rest_before + args_after_config
 
     def _load_config_file(self, file_path: str) -> list[str]:
         """Loads a yaml file and returns the key value pairs as a

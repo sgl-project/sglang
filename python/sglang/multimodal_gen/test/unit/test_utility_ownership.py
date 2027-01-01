@@ -21,7 +21,9 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 )
 
 
-def test_argument_parser_preserves_config_and_explicit_values(tmp_path):
+@pytest.mark.parametrize("command", ["generate", "serve"])
+def test_argument_parser_preserves_config_and_explicit_values(tmp_path, command):
+    """Config values apply under both commands and never split a CLI flag from its value."""
     config = tmp_path / "config.yaml"
     config.write_text("num_gpus: 2\nuse_cache: true\n")
     parser = FlexibleArgumentParser()
@@ -29,11 +31,55 @@ def test_argument_parser_preserves_config_and_explicit_values(tmp_path):
     parser.add_argument("--num-gpus", type=int, default=1)
     parser.add_argument("--use-cache", action=StoreBoolean, default=False)
     args = parser.parse_args(
-        ["generate", "--config", str(config), "--num_gpus=4", "--use-cache", "false"]
+        [command, "--config", str(config), "--num_gpus=4", "--use-cache", "false"]
     )
     assert args.num_gpus == 4
     assert args.use_cache is False
     assert args._provided == {"num_gpus", "use_cache"}
+
+    # Config args are inserted before the remaining CLI flags, never between a
+    # flag and its value.
+    args = parser.parse_args([command, "--num-gpus", "3", "--config", str(config)])
+    assert args.num_gpus == 3
+    assert args.use_cache is True
+    assert args._provided == {"num_gpus", "use_cache"}
+
+
+def test_parse_known_args_normalizes_underscore_flags():
+    """Underscore flags parse through parse_known_args, the entry point callers use."""
+    parser = FlexibleArgumentParser()
+    parser.add_argument("command")
+    parser.add_argument("--num-gpus", type=int, default=1)
+    parser.add_argument("--use-cache", action=StoreBoolean, default=False)
+    parser.add_argument(
+        "--vae-config.model-path", dest="vae_config.model_path", default=None
+    )
+    args, unknown = parser.parse_known_args(
+        [
+            "serve",
+            "--num_gpus",
+            "4",
+            "--use_cache",
+            "false",
+            "--vae_config.model_path=/models/vae",
+        ]
+    )
+    assert args.num_gpus == 4
+    assert args.use_cache is False
+    assert vars(args)["vae_config.model_path"] == "/models/vae"
+    assert unknown == []
+
+
+def test_config_parse_does_not_require_a_leading_command(tmp_path):
+    """--config works when no command precedes it, without assuming a positional model tag."""
+    config = tmp_path / "config.yaml"
+    config.write_text("num_gpus: 3\n")
+    parser = FlexibleArgumentParser()
+    parser.add_argument("--num-gpus", type=int, default=1)
+    parser.add_argument("--config", default="")
+    args = parser.parse_args(["--config", str(config)])
+    assert args.num_gpus == 3
+    assert args._provided == {"num_gpus"}
 
 
 def test_expand_paths_preserves_slots_and_non_path_fields():
