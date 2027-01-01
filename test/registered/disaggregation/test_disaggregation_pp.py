@@ -95,7 +95,7 @@ class TestDisaggregationPrefillPPDynamicChunkAccuracy(PDDisaggregationServerBase
 
         self.assertGreater(metrics["score"], 0.24)
         # Early send is on by default: fail if the path never engaged.
-        info = requests.get(self.prefill_url + "/get_server_info", timeout=30).json()
+        info = requests.get(self.prefill_url + "/server_info", timeout=30).json()
         self.assertGreater(info["internal_states"][0]["pp_pd_prefill_early_sends"], 0)
         # Wait a little bit so that the memory check happens.
         time.sleep(5)
@@ -187,7 +187,7 @@ class TestDisaggregationPrefillPPHybridAccuracy(PDDisaggregationServerBase):
         # Measured 0.66 on the H200 CI runner.
         self.assertGreater(metrics["score"], 0.58)
         # Early send is on by default: fail if Mamba state kept the result path.
-        info = requests.get(self.prefill_url + "/get_server_info", timeout=30).json()
+        info = requests.get(self.prefill_url + "/server_info", timeout=30).json()
         self.assertGreater(info["internal_states"][0]["pp_pd_prefill_early_sends"], 0)
         # Wait a little bit so that the memory check happens.
         time.sleep(5)

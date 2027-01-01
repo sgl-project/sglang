@@ -263,6 +263,7 @@ class Req:
     audio_sample_rate: int | None = None
 
     def __init__(self, **kwargs):
+        explicit_generate_audio = "generate_audio" in kwargs
         # Initialize dataclass fields
         for name, field in self.__class__.__dataclass_fields__.items():
             if name in kwargs:
@@ -274,6 +275,17 @@ class Req:
 
         for name, value in kwargs.items():
             setattr(self, name, value)
+
+        if (
+            not explicit_generate_audio
+            and isinstance(self.sampling_params, SamplingParams)
+            and "generate_audio" in vars(self.sampling_params)
+        ):
+            object.__setattr__(
+                self,
+                "generate_audio",
+                vars(self.sampling_params)["generate_audio"],
+            )
 
         self.validate()
 

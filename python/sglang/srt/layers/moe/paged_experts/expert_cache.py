@@ -34,7 +34,11 @@ from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 import torch
 
 from sglang.srt.layers.moe.paged_experts.formats import build_store
-from sglang.srt.layers.moe.paged_experts.store import HostExpertStore, same_bytes
+from sglang.srt.layers.moe.paged_experts.store import (
+    HostExpertStore,
+    pinned_rows_take_direct_io,
+    same_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,9 +194,10 @@ def write_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor]) 
 def read_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor]) -> None:
     """Read every expert into ``host`` (``[E, ...]`` per tensor): straight into rows that are
     whole, aligned blocks of direct I/O (a pinned store's large rows; the alignment is 4 KiB,
-    not the page size, which is 64 KiB on some kernels), through a page-aligned bounce buffer
-    otherwise; several batches at once."""
+    not the page size, which is 64 KiB on some kernels) in memory it can pin, through a
+    page-aligned bounce buffer otherwise; several batches at once."""
     num_experts = next(iter(host.values())).shape[0]
+    straight = pinned_rows_take_direct_io()
     width = len(layout.tensors) + 1
     per_batch = max(
         1,
@@ -208,7 +213,7 @@ def read_experts(fd: int, layout: ObjectLayout, host: Dict[str, torch.Tensor]) -
                     continue
                 padded = -(-nbytes // _ROW_ALIGN) * _ROW_ALIGN
                 row = host[name][e]
-                if row.data_ptr() % _ROW_ALIGN == 0 and nbytes == padded:
+                if straight and row.data_ptr() % _ROW_ALIGN == 0 and nbytes == padded:
                     segments.append((row.data_ptr(), nbytes))
                 else:
                     segments.append((None, padded))
@@ -808,9 +813,7 @@ def check_groups(step, store: HostExpertStore, groups, first) -> Optional[List[i
     the first group's rows, run already), or None."""
     for i, group in enumerate(groups):
         rows = first if i == 0 else step.run(group)
-        stale = any(
-            not same_bytes(r.cpu(), store.host[n][group]) for n, r in rows.items()
-        )
+        stale = any(not same_rows(r, store.host[n], group) for n, r in rows.items())
         rows = None  # the next group's run builds another K-slot table
         if stale:
             return group
