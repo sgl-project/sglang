@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.srt.configs.colbert import uses_colbert_reranker
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils.device import is_mps
@@ -824,6 +825,14 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
 
     if get_platform().is_mlu:
         return current_platform.get_default_attention_backend()
+
+    if (
+        get_platform().is_cuda
+        and uses_colbert_reranker(model_config.hf_config.architectures)
+        and model_config.dtype == torch.float32
+    ):
+        # FlashInfer cannot initialize its unused prefill plan with FP32 Q/K/V.
+        return "torch_native"
 
     # Whisper requires flashinfer for cross-attention CUDA graph support.
     if "WhisperForConditionalGeneration" in (

@@ -7,10 +7,11 @@ Rerank input formatting is selected explicitly by the same resolved spec.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from sglang.srt.configs.colbert import uses_colbert_reranker
 from sglang.srt.configs.nemotron35_reranker import is_nemotron35_reranker_config
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 class EmbeddingTask(str, Enum):
     NONE = "none"
     EMBED = "embed"
+    RERANK = "rerank"
     CLASSIFY = "classify"
     TOKEN_CLASSIFY = "token_classify"
 
@@ -27,6 +29,11 @@ class EmbeddingTask(str, Enum):
 class RerankInputFormat(str, Enum):
     DEFAULT = "default"
     QUERY_DOCUMENT_CHAT = "query_document_chat"
+
+
+def is_rerank_only_model(model_config) -> bool:
+    spec = getattr(model_config, "embedding_model_spec", None)
+    return getattr(spec, "task", None) == EmbeddingTask.RERANK
 
 
 class PoolingStrategy(str, Enum):
@@ -364,6 +371,21 @@ def resolve_embedding_model_spec(
     """
 
     architecture_set = set(architectures or ())
+
+    if uses_colbert_reranker(architectures):
+        return replace(
+            _native_embedding_spec(
+                "colbert",
+                EmbeddingExecution.ENCODER_ONLY,
+                PoolingStrategy.MODEL_DEFINED,
+            ),
+            task=EmbeddingTask.RERANK,
+            postprocessor="maxsim",
+            supports_token_embeddings=True,
+            safe_disable_radix_cache=True,
+            safe_disable_chunked_prefill=True,
+            encoder_only_attention=True,
+        )
 
     if "EmbeddingGemma2Model" in architecture_set:
         return _embedding_gemma2_spec()

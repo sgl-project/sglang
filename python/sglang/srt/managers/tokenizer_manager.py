@@ -69,6 +69,7 @@ from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
 )
+from sglang.srt.configs.embedding_model_spec import is_rerank_only_model
 from sglang.srt.configs.model_config import (
     ModelConfig,
     is_encoderless_language_only_model,
@@ -2364,8 +2365,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "Please add `--is-embedding` when launching the server or try another model."
             )
 
-        # Validate Matryoshka embeddings
         if isinstance(obj, EmbeddingReqInput):
+            if (
+                obj.is_cross_encoder_request
+                or obj.positional_embed_overrides is not None
+                or obj.embed_overrides is not None
+            ) and is_rerank_only_model(self.model_config):
+                raise ValueError(
+                    "ColBERT requires separate query and document inputs via /v1/rerank."
+                )
             self._validate_for_matryoshka_dim(obj)
 
         self._validate_token_indices_to_pool(obj, input_ids)
