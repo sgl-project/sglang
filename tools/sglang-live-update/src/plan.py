@@ -101,7 +101,7 @@ def plan(
     """Preview an atomic TP1 edit using a sealed rank-zero snapshot.
 
     Supply the full expected identity to detect worker replacement. Without a
-    source tree the caller owns source consistency. A supplied tree must be
+    source tree the caller supplies the running digest and epoch. A supplied tree must be
     staged and is verified before and after classification.
 
     Only live_eligible plans authorize work. Every edited body needs direct
@@ -111,7 +111,21 @@ def plan(
     if len(records) != 1 or not records[0].is_rank or records[0].rank != 0:
         return _refuse("LU_PROVENANCE_GAP", "Expected exactly one rank-zero record")
     record = records[0]
-    if record.pid <= 0 or record.generation < 0 or not has_complete_coverage(record):
+    if (
+        not base_digest
+        or not capability_epoch
+        or not record.matches_revision(
+            base_digest=base_digest, capability_epoch=capability_epoch
+        )
+    ):
+        return _refuse("LU_STALE_CAPABILITY", "Missing or stale rank revision")
+    if (
+        record.pid <= 0
+        or record.generation < 0
+        or not has_complete_coverage(
+            record, base_digest=base_digest, capability_epoch=capability_epoch
+        )
+    ):
         return _refuse("LU_PROVENANCE_GAP", "Incomplete rank coverage")
     identity = (record.role, record.rank, record.pid, record.generation)
     if expected_processes and tuple(expected_processes) not in (
@@ -138,23 +152,12 @@ def plan(
             return _refuse("LU_FILE_ADDED_DELETED", "Expected an existing file", path)
         files[path] = change
 
-    pinned = base_digest is not None or capability_epoch is not None
     try:
         if source_tree is not None:
             source_tree.verify_staged()
-            source_tree.verify_changes(files, pinned=pinned)
-        if pinned:
-            digest = source_tree.active_digest() if source_tree is not None else ""
-            if base_digest is not None and (not digest or base_digest != digest):
+            source_tree.verify_changes(files, pinned=True)
+            if source_tree.active_digest() != base_digest:
                 return _refuse("LU_STALE_CAPABILITY", "Cannot verify base digest")
-            if capability_epoch is not None and capability_epoch != _epoch(
-                digest,
-                backend_certified,
-                allow_live_runtime,
-                expected_processes,
-                records,
-            ):
-                return _refuse("LU_STALE_CAPABILITY", "Capability epoch changed")
     except (RuntimeError, ValueError, OSError) as exc:
         return _refuse("LU_STALE_CAPABILITY", str(exc))
 
@@ -165,15 +168,6 @@ def plan(
         except (RuntimeError, ValueError, OSError) as exc:
             return _refuse("LU_STALE_CAPABILITY", str(exc))
     return result
-
-
-def _epoch(digest, backend, runtime, expected, records) -> str:
-    import hashlib
-
-    value = [digest, backend, runtime, expected, records]
-    return hashlib.sha256(
-        msgspec.json.Encoder(order="sorted").encode(value)
-    ).hexdigest()
 
 
 def _refuse(
