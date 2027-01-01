@@ -78,6 +78,26 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+# SSA2 uses the same routing, compensation and merge on Hopper and Blackwell.
+_SSA2_BLACKWELL = ((10, 0), (10, 3), (12, 0))
+_SSA2_DEVICES = ((9, 0), *_SSA2_BLACKWELL)
+for _op, _target, _sms in (
+    ("ssa2_reorder", "routing:reorder", _SSA2_DEVICES),
+    ("ssa2_select", "routing:select128", _SSA2_DEVICES),
+    ("ssa2_compensate", "focus:compensate", _SSA2_DEVICES),
+    ("ssa2_merge", "merge:combine", _SSA2_DEVICES),
+    ("ssa2_sage", "sage:selected", _SSA2_DEVICES),
+):
+    register_op(
+        f"attention.{_op}",
+        KernelBackend.KDA,
+        capabilities=frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm) for sm in _sms
+        ),
+        target=f"sglang.kernels.kda_kernels.ssa2.{_target}",
+    )
+del _op, _target, _sms
+
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
@@ -695,27 +715,6 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
         target=f"sglang.kernels.ops.attention.vidu_s3_rope:{_name}",
     )
 del _name
-
-register_op(
-    "attention.ssa2_prepare",
-    KernelBackend.KDA,
-    capabilities=spec.CUDA_SM90_ONLY
-    | spec.CUDA_SM100_OR_SM103
-    | frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
-    target="sglang.kernels.kda_kernels.ssa2:ssa2_prepare",
-)
-
-
-def ssa2_prepare(qkv: torch.Tensor, keep: int, *, frame_tokens: int | None = None):
-    """Build the windowed SSA2 routing plan and omitted-block contribution."""
-    return get_kernel("attention.ssa2_prepare", KernelBackend.KDA)(
-        qkv, keep, frame_tokens=frame_tokens
-    )
-
-
-__all__.append("ssa2_prepare")
-
-register_op("attention.ssa2_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 register_op(
     "attention.sparse_gqa_prefill_sm120",

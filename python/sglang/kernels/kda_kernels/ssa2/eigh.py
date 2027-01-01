@@ -109,36 +109,3 @@ class BatchedEigh:
         )
         if status != 0:
             raise RuntimeError(f"SSA2 batched eigensolve failed with status {status}")
-
-    def eigenvectors(self, gram, *, out=None):
-        h = gram.shape[0]
-        if not torch.cuda.is_current_stream_capturing():
-            if h == 8 and h not in self._CS_SIZE and self.available():
-                self.workspace_bytes(h, gram.data_ptr())
-            if out is None:
-                return torch.linalg.eigh(gram).eigenvectors
-            return torch.linalg.eigh(gram, out=out).eigenvectors
-
-        # torch.linalg.eigh synchronizes to check solver status. Keep the
-        # column-major input copy, output and workspace in the graph pool.
-        nbytes = self._CS_SIZE.get(h)
-        if nbytes is None:
-            raise RuntimeError("Warm up SSA2 with batched cuSOLVER before capture")
-        if out is None:
-            values = gram.new_empty((h, 8))
-            vectors = torch.empty_like(gram, memory_format=torch.contiguous_format).mT
-        else:
-            values, vectors = out
-        vectors.copy_(gram)
-        info = gram.new_empty(h, dtype=torch.int32)
-        work = gram.new_empty(nbytes, dtype=torch.uint8)
-        self.set_stream(torch.cuda.current_stream().cuda_stream)
-        self.solve(
-            h,
-            vectors.data_ptr(),
-            values.data_ptr(),
-            info.data_ptr(),
-            work.data_ptr(),
-            nbytes,
-        )
-        return vectors

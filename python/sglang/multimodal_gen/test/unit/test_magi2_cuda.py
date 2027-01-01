@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -236,114 +237,187 @@ class TestMhcMixOutputKernel(unittest.TestCase):
         torch.testing.assert_close(got.cpu().float(), cpu.float(), rtol=0, atol=0.07)
 
 
-def _selected_block_reference(sq, sk, sv, indices):
-    """Exact FP32 selected-block attention and natural-log LSE in sorted order."""
-    heads, n, dim = sq.shape
-    blocks = n // 64
-    keep = indices.shape[-1]
-    scale = dim**-0.5
-    q_blk = sq.view(heads, blocks, 64, dim).float()
-    k_blk = sk.view(heads, blocks, 64, dim).float()
-    v_blk = sv.view(heads, blocks, 64, dim).float()
-    out = torch.empty((heads, blocks, 64, dim), device=sq.device, dtype=torch.float32)
-    lse = torch.empty((heads, blocks, 64), device=sq.device, dtype=torch.float32)
-    head_idx = torch.arange(heads, device=sq.device)[:, None, None]
-    for start in range(0, blocks, 16):
-        stop = min(start + 16, blocks)
-        idx = indices[:, start:stop].long()
-        k_sel = k_blk[head_idx, idx].reshape(heads, stop - start, keep * 64, dim)
-        v_sel = v_blk[head_idx, idx].reshape(heads, stop - start, keep * 64, dim)
-        logits = torch.einsum("hbqd,hbkd->hbqk", q_blk[:, start:stop], k_sel) * scale
-        lse[:, start:stop] = torch.logsumexp(logits, dim=-1)
-        out[:, start:stop] = torch.einsum(
-            "hbqk,hbkd->hbqd", torch.softmax(logits, dim=-1), v_sel
+def _reference_pool(x, n, query):
+    h, nb = x.shape[1], (n + 127) // 128
+    counts = (n - torch.arange(nb * 4, device=x.device) * 32).clamp(0, 32)
+    data = torch.nn.functional.pad(x[:n], (0, 0, 0, 0, 0, nb * 128 - n))
+    sums = data.reshape(nb * 4, 32, h, 128).sum(1, dtype=torch.float32)
+    means = sums / counts.clamp_min(1)[:, None, None]
+    if query:
+        means *= math.log2(math.e) / math.sqrt(128)
+    counts = counts.reshape(nb, 4)
+    weights = counts * 4.0 / counts.sum(1, keepdim=True)
+    return means.transpose(0, 1).bfloat16(), weights
+
+
+def _reference_scores(q, k, n):
+    # Independent weighted logsumexp over all sixteen pairs. Use zero weight
+    # for every absent group, including those duplicated by the 64-token path.
+    qm, weights = _reference_pool(q, n, True)
+    km, _ = _reference_pool(k, n, False)
+    h, nb = q.shape[1], len(weights)
+    logits = torch.bmm(qm.float(), km.repeat_interleave(8, 0).float().transpose(1, 2))
+    logits = logits.reshape(h, nb, 4, nb, 4) * math.log(2)
+    log_mass = weights.log()
+    logits += log_mass[None, :, :, None, None]
+    logits += log_mass[None, None, None, :, :]
+    return logits.logsumexp((2, 4))
+
+
+def _bf(x):
+    return x.bfloat16().float()
+
+
+@torch.no_grad()
+def _focus_reference(q, k, v, ids, n_video):
+    """Evaluate each real row without the kernel's BP/SP padding or ID inverse."""
+    n = n_video
+    nb, keep = ids.shape[1:]
+    ns = min(nb, max(keep + 1, round(nb * 2048 / 3543)))
+    h = q.shape[1]
+    if keep == nb:
+        return (
+            q.new_zeros((n, h, 128)),
+            q.new_full((h, n), -math.inf, dtype=torch.float32),
         )
-    return out.reshape(heads, n, dim), lse.reshape(heads, n)
 
+    def arange(count):
+        return torch.arange(count, device=q.device)
 
-def _merge_three_partitions(sel_out, sel_lse, missed_out, missed_lse, ctx_out, ctx_lse):
-    w = torch.stack((sel_lse, missed_lse, ctx_lse)).softmax(0)
-    return (
-        sel_out * w[0, :, :, None]
-        + missed_out * w[1, :, :, None]
-        + ctx_out * w[2, :, :, None]
-    ).transpose(0, 1)
+    rd = 1.0 / math.sqrt(128.0)
+    head = arange(h)
+    block = arange(nb)
+    length = (n - 128 * block).clamp_max(128)
+    query = q[:n].float().transpose(0, 1)
+    kv = torch.cat((k[:n], v[:n]), dim=-1).float().transpose(0, 1)
 
-
-def _grouped_ssa2_reference(q_valid, k_valid, v_valid, sinks, *, n, keep, frame_tokens):
-    """Independent grouped PyTorch reference counting learned sinks once."""
-    from sglang.test.kernels.ssa2_reference import ssa2_reference
-
-    valid, num_heads, head_dim = q_valid.shape
-    num_kv_heads = k_valid.shape[1]
-    group = num_heads // num_kv_heads
-    scale = head_dim**-0.5
-    device = q_valid.device
-    ref_video = torch.empty(
-        (n, num_heads, head_dim), device=device, dtype=torch.float32
+    # Use actual tokens within each block and one variance sample per quartet.
+    centers = _bf(torch.stack([part.mean(1) for part in kv.split(128, 1)], dim=1))
+    rows = arange((n + 3) // 4) * 4
+    sampled = kv[:, (rows + rows // 64 % 4).clamp_max(n - 1)]
+    residual = _bf(
+        torch.cat([x - x.mean(1, keepdim=True) for x in sampled.split(32, 1)], 1)
     )
-    ref_video_no_sink = torch.empty_like(ref_video)
-    ref_tail = torch.empty(
-        (valid - n, num_heads, head_dim), device=device, dtype=torch.float32
+    cov = _bf(_bf(residual[:, :, :128].mT @ residual) / max(1, rows.numel() - nb))[
+        head // 8
+    ]
+
+    # Each query head uses a distinct phase within its eight-head group.
+    r = (2 * arange(16) + 1) * nb // 32
+    avg = (centers[:, r] * length[r, None]).sum(1) / length[r].sum()
+    grid = (arange(ns) * nb + (2 * (head[:, None] % 8) + 1) * (nb // 16)) // ns
+    avg = avg[head // 8, None]
+    c = _bf(centers[head[:, None] // 8, grid] - avg)
+    count = length.clamp_max(8)
+    u = arange(8)
+    idx = block[:, None] * 128 + (2 * u + 1) * length[:, None] // (2 * count[:, None])
+    a = _bf(
+        (query[:, idx.clamp_max(n - 1)] * (u < count[:, None])[..., None]).sum(2)
+        / count[:, None]
     )
-    selected_refs = []
+    selected = torch.zeros((h, nb, nb), device=q.device, dtype=torch.bool)
+    selected.scatter_(2, ids.long(), True)
+    live = ~selected.gather(2, grid[:, None].expand(-1, nb, -1))
+    used = (live * length[grid][:, None]).sum(-1)
+    omitted = (~selected * length).sum(-1)
+    logits = _bf(a @ c[:, :, :128].mT) * rd + length[grid][:, None].float().log()
+    logits = logits.masked_fill(~live, -math.inf)
+    log = logits.logsumexp(-1) + (omitted / used).log()
+    p = _bf(logits.softmax(-1))
 
-    for g in range(num_kv_heads):
-        heads = slice(g * group, (g + 1) * group)
-        qg, kg, vg, sg = q_valid[:, heads], k_valid[:, g], v_valid[:, g], sinks[heads]
-        qkv_g = torch.stack(
-            (qg[:n], kg[:n, None].expand_as(qg[:n]), vg[:n, None].expand_as(qg[:n])),
-            dim=2,
-        )
-        sq, sk, sv, q_order, _, indices, missed, missed_lse = ssa2_reference(
-            qkv_g, keep, frame_tokens=frame_tokens
-        )
-        sel_out_ref, sel_lse_ref = _selected_block_reference(sq, sk, sv, indices)
-        selected_refs.append((qkv_g, sel_out_ref, sel_lse_ref))
+    row = block[2::4] if nb >= 3 else block[:1]
+    wt = length[row].float() * (nb / length[row].sum().float())
+    prior = (p[:, row] * wt[:, None]).sum(1)
+    u = arange(64)
+    t = ((2 * u + 1) * ((n + 63) // 64) // 128 * 64 + 16 * (u % 4)).clamp_max(
+        max(0, n - 9)
+    )
+    probes = _bf((query[:, t] - query[:, t + min(n - 1, 8)]) * rd)
+    f = _bf(c[:, :, :128] @ probes.mT)
+    seed = f[:, (2 * u + 1) * ns // 128]
+    for step in range(3):
+        dist = f @ _bf(seed).mT - 0.5 * seed.square().sum(-1)[:, None]
+        assign = (dist.argmax(-1, keepdim=True) == u).float()
+        weighted = _bf(assign * prior[:, :, None])
+        norm = weighted.sum(1)
+        means = (weighted.mT @ (c if step == 2 else f)) / norm.clamp_min(1.0e-30)[
+            :, :, None
+        ]
+        if step < 2:
+            seed = torch.where((norm > 0)[:, :, None], means, _bf(seed))
+    proto = _bf(means)
+    proto[:, :, 128:] = _bf(proto[:, :, 128:] * 1.12)
+    mu, mass = _bf(p @ c), _bf(p @ assign)
+    fold = _bf(mass @ proto)
+    coef = wt.expand(h, -1)
+    x = torch.cat((c, proto, mu[:, row], fold[:, row]), dim=1)
+    w = torch.cat((prior, -norm, -coef, coef), dim=1)
+    jac = _bf(x[:, :, :128] * w[:, :, None]).mT @ x / nb
+    fit = _bf(cov[:, :, 128:] + jac[:, :, 128:])
+    diag = _bf(jac[:, :, :128]).diagonal(dim1=1, dim2=2)[:, None]
 
-        inv = q_order.argsort(dim=1)
-        pos = inv[..., None].expand(-1, -1, head_dim)
-        sel_out_orig = sel_out_ref.gather(1, pos)
-        sel_lse_orig = sel_lse_ref.gather(1, inv)
-        missed_orig = missed.float().gather(1, pos)
-        missed_lse_orig = missed_lse.gather(1, inv)
+    key, value = (mu - fold).chunk(2, -1)
+    anchor = a * rd
+    bias_k = (avg[:, :, :128] + key - anchor * diag) * rd
+    bias_v = avg[:, :, 128:] + value - _bf(a @ _bf(jac[:, :, 128:])) * rd
+    log = log + (anchor * (0.5 * anchor * diag - key)).sum(-1)
+    weight = mass.log() - _bf(a @ proto[:, :, :128].mT) * rd
 
-        # Dense suffix [n:valid] holds the partial trailing video block + context.
-        ctx_logits = torch.einsum("qhd,kd->hqk", qg[:n].float(), kg[n:].float()) * scale
-        ctx_with_sink = torch.cat(
-            (ctx_logits, sg[:, None, None].expand(group, n, 1)), dim=-1
-        )
-        ctx_lse = torch.logsumexp(ctx_with_sink, dim=-1)
-        ctx_out = torch.einsum(
-            "hqk,kd->hqd",
-            torch.softmax(ctx_with_sink, dim=-1)[..., :-1],
-            vg[n:].float(),
-        )
-        ref_video[:, heads] = _merge_three_partitions(
-            sel_out_orig, sel_lse_orig, missed_orig, missed_lse_orig, ctx_out, ctx_lse
-        )
-        ref_video_no_sink[:, heads] = _merge_three_partitions(
-            sel_out_orig,
-            sel_lse_orig,
-            missed_orig,
-            missed_lse_orig,
-            torch.einsum(
-                "hqk,kd->hqd", torch.softmax(ctx_logits, dim=-1), vg[n:].float()
-            ),
-            torch.logsumexp(ctx_logits, dim=-1),
-        )
+    parent = arange(n) // 128
+    score = query @ proto[:, :, :128].mT * rd + weight[:, parent]
+    y = ((query @ fit) + (_bf(score.softmax(-1) / rd) @ proto[:, :, 128:])) * rd
+    y = (y + bias_v[:, parent]).transpose(0, 1).contiguous().bfloat16()
+    delta = ((query @ cov[:, :, :128]) * query).sum(-1).div(512.0).clamp(0.0, 3.0)
+    corr = (query * (query * (diag / 256.0) + bias_k[:, parent])).sum(-1)
+    return y, (log[:, parent] + score.logsumexp(-1) + corr + delta).contiguous()
 
-        tail_logits = torch.einsum("qhd,kd->hqk", qg[n:].float(), kg.float()) * scale
-        tail_with_sink = torch.cat(
-            (tail_logits, sg[:, None, None].expand(group, valid - n, 1)), dim=-1
-        )
-        ref_tail[:, heads] = torch.einsum(
-            "hqk,kd->hqd",
-            torch.softmax(tail_with_sink, dim=-1)[..., :-1],
-            vg.float(),
-        ).transpose(0, 1)
 
-    return ref_video, ref_video_no_sink, ref_tail, selected_refs
+def _selected_block_reference(q, k, v, indices):
+    """Dense FP32 mask over real tokens. A final half parent has only 64 keys."""
+    n, h, dim = q.shape
+    parent = torch.arange(n, device=q.device) // 128
+    out = torch.empty_like(q, dtype=torch.float32)
+    lse = q.new_empty((h, n), dtype=torch.float32)
+    for head in range(h):
+        group = head // 8
+        mask = (indices[head, :, :, None] == parent).any(1)
+        score = q[:, head].float() @ k[:, group].float().T * dim**-0.5
+        score.masked_fill_(~mask[parent], -torch.inf)
+        out[:, head] = score.softmax(1) @ v[:, group].float()
+        lse[head] = score.logsumexp(1)
+    return out, lse
+
+
+def _video_reference(q, k, v, sinks, n, order, selected, missed):
+    """Merge the suffix, two video partitions and one zero-valued sink in FP32."""
+    h = q.shape[1]
+    group = torch.arange(h, device=q.device) // 8
+    key = k.float().transpose(0, 1)[group]
+    value = v.float().transpose(0, 1)[group]
+    query = q.float().transpose(0, 1)
+    logits = query[:, n:] @ key.mT * 128**-0.5
+    sink = sinks[:, None, None].expand(-1, logits.size(1), 1)
+    tail = torch.cat((logits, sink), dim=-1).softmax(-1)[..., :-1] @ value
+
+    # Compute dense context directly in the original query order. Restore
+    # the other two outputs before combining, unlike the production kernel.
+    ctx = query[:, :n] @ key[:, n:].mT * 128**-0.5
+    inv = order.argsort(1)
+    pos = inv[..., None].expand(-1, -1, 128)
+    ys, ls = selected
+    ym, lm = missed
+    parts = torch.stack(
+        (
+            ys.transpose(0, 1).gather(1, pos),
+            ym.float().transpose(0, 1).gather(1, pos),
+            ctx.softmax(-1) @ value[:, n:],
+        )
+    )
+    mass = torch.stack((ls.gather(1, inv), lm.gather(1, inv), ctx.logsumexp(-1)))
+    with_sink = torch.cat((mass, sinks[None, :, None].expand(1, h, n)))
+    video = (parts * with_sink.softmax(0)[:3, ..., None]).sum(0)
+    no_sink = (parts * mass.softmax(0)[..., None]).sum(0)
+    return video.transpose(0, 1), no_sink.transpose(0, 1), tail.transpose(0, 1)
 
 
 @unittest.skipUnless(
@@ -387,11 +461,28 @@ class TestMagi2BaseSSA2(CustomTestCase):
 
     @torch.inference_mode()
     def test_grouped_nonuniform_partial_block_sink_and_padding(self):
-        """GQA SSA2 matches an independent grouped reference counting sinks once."""
-        from sglang.kernels.ops.attention import ssa2_prepare
+        # Check a complete parent, then a half parent with an odd keep64.
+        for grid, expected in (
+            ([11, 15, 25], (4096, 16, 375)),
+            ([13, 17, 19], (4160, 17, 323)),
+        ):
+            with self.subTest(grid=grid):
+                self._check_attention(grid, expected, capture=False)
+
+    @torch.inference_mode()
+    def test_grouped_cuda_graph_replay(self):
+        self._check_attention([13, 17, 19], (4160, 17, 323), capture=True)
+
+    def _check_attention(self, grid, expected_partition, *, capture):
+        from sglang.kernels.ops.attention.ssa2 import (
+            compensate,
+            reorder,
+            sage_selected,
+            select128,
+        )
         from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
-        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
-            _selected,
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+            ssa2_gqa as attention,
         )
         from sglang.multimodal_gen.runtime.models.dits.magi2_base import _Attention
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
@@ -402,15 +493,12 @@ class TestMagi2BaseSSA2(CustomTestCase):
         gen = torch.Generator(device=device).manual_seed(7)
         group, num_kv_heads, head_dim = 8, 2, 128
         num_heads = group * num_kv_heads
-        # 11 * 15 * 25 = 4125 video tokens = 64 full blocks (4096) + 29 trailing
-        # partial video tokens; frame stride 375 is intentionally unaligned to 16.
-        grid = [11, 15, 25]
-        video_tokens = 11 * 15 * 25
+        video_tokens = math.prod(grid)
         valid = video_tokens + 83
         total = valid + 13
         partition = _ssa2_partition(grid, valid=valid, sparsity=0.75, device=device)
-        self.assertEqual(partition, (4096, 16, 375))
-        n, keep, frame_tokens = partition
+        self.assertEqual(partition, expected_partition)
+        n, keep, _ = partition
 
         q = (
             torch.randn(
@@ -453,34 +541,43 @@ class TestMagi2BaseSSA2(CustomTestCase):
         v[valid:].fill_(64.0)
         sinks = torch.linspace(4.0, 9.0, num_heads, device=device, dtype=torch.float32)
 
-        ref_video, ref_video_no_sink, ref_tail, selected_refs = _grouped_ssa2_reference(
-            q[:valid],
-            k[:valid],
-            v[:valid],
-            sinks,
-            n=n,
-            keep=keep,
-            frame_tokens=frame_tokens,
-        )
-        # Ensure the sink contribution is large enough that omitting it fails.
-        self.assertGreater((ref_video - ref_video_no_sink).abs().max().item(), 0.25)
-
+        # Encode the original KV position in two exactly representable channels.
+        token = torch.arange(n, device=device, dtype=torch.int32)
+        v[:n, :, 0] = (token // 256)[:, None] / 256
+        v[:n, :, 1] = (token % 256)[:, None] / 256
         scale = head_dim**-0.5
-        for qkv_g, sel_out_ref, sel_lse_ref in selected_refs:
-            plan = ssa2_prepare(qkv_g, keep, frame_tokens=frame_tokens)
-            sel_out, sel_lse, centering = _selected(plan)
-            if centering is not None:
-                qi, qs, k_mean = centering
-                bias = (
-                    (qi[0].float() * k_mean[0, :, None].float()).sum(-1)
-                    * qs[0].repeat_interleave(32, 1)
-                    * scale
-                )
-                sel_lse = sel_lse + bias
+        if not capture:
+            inputs = q[:valid], k[:valid], v[:valid]
+            a, b, c, order = reorder(*inputs, n)
+            source = (c[:n, :, 0] * 256).int() * 256 + (c[:n, :, 1] * 256).int()
+            for x, sorted_x, ids in zip(inputs, (a, b, c), (order, source.T, source.T)):
+                self.assertTrue(torch.equal(ids.sort(1).values, token.expand_as(ids)))
+                self.assertTrue(torch.equal(ids // 512, (token // 512).expand_as(ids)))
+                pos = ids.T.long().unsqueeze(-1).expand(-1, -1, head_dim)
+                self.assertTrue(torch.equal(sorted_x[:n], x[:n].gather(0, pos)))
+                self.assertTrue(torch.equal(sorted_x[n:], x[n:]))
+
+            keep128 = (keep + 1) // 2
+            ids = select128(a, b, n, keep128)
+            self.assertTrue((ids[..., 1:] > ids[..., :-1]).all().item())
+            # Compare the scores of the winners, allowing equal-score IDs to
+            # exchange places at the final BF16/FP32 rounding boundary.
+            scores = _reference_scores(a, b, n)
+            chosen = scores.gather(-1, ids.long()).sort(-1, descending=True).values
             torch.testing.assert_close(
-                sel_out.float(), sel_out_ref, atol=0.06, rtol=0.05
+                chosen, scores.topk(keep128).values, atol=4e-6, rtol=4e-6
             )
-            torch.testing.assert_close(sel_lse, sel_lse_ref, atol=0.08, rtol=0.02)
+            selected = _selected_block_reference(a[:n], b[:n], c[:n], ids)
+            missed = _focus_reference(a, b, c, ids, n)
+            y, lse = compensate(a, b, c, ids, n)
+            self.assertLess(
+                (y.float() - missed[0].float()).square().mean().sqrt().item(), 0.01
+            )
+            self.assertLess((lse - missed[1]).square().mean().sqrt().item(), 0.01)
+            ref_video, no_sink, ref_tail = _video_reference(
+                *inputs, sinks, n, order, selected, missed
+            )
+            self.assertGreater((ref_video - no_sink).abs().max().item(), 0.25)
 
         cfg = Magi2BaseArchConfig(
             hidden_size=256,
@@ -505,29 +602,87 @@ class TestMagi2BaseSSA2(CustomTestCase):
             )
 
         with mock.patch.object(flash_attn, "fa_ver", version):
+            if capture:
+                self._check_replay(attend, q, k, v, valid, gen)
+                return
+            chosen_op = sage_selected
+            ys, ls = chosen_op(a, b, c, ids, n)
+            torch.testing.assert_close(ys.float(), selected[0], atol=0.06, rtol=0.05)
+            torch.testing.assert_close(ls, selected[1], atol=0.08, rtol=0.02)
             actual = attend(q)
+            # Exercise the same strided output views as long-sequence
+            # workspaces, without allocating a 30-second video in CI.
+            from sglang.srt.runtime_context import get_stream
 
-        self.assertEqual(actual.shape, (1, total, num_heads, head_dim))
-        self.assertEqual(actual.dtype, torch.bfloat16)
-        torch.testing.assert_close(
-            actual[0, :n].float(), ref_video, atol=0.06, rtol=0.05
-        )
-        torch.testing.assert_close(
-            actual[0, n:valid].float(), ref_tail, atol=0.015, rtol=0.015
-        )
-        self.assertTrue(
-            torch.equal(actual[0, valid:], torch.zeros_like(actual[0, valid:]))
-        )
+            by_group = torch.empty_like(q[:valid])
+            main = torch.cuda.current_stream()
+            aux = get_stream(f"ssa2_context_{q.device.index}")
+            for i in range(num_kv_heads):
+                h = slice(i * 8, (i + 1) * 8)
+                g = slice(i, i + 1)
+                attention._group_attention(
+                    q[:valid, h],
+                    k[:valid, g],
+                    v[:valid, g],
+                    sinks[h],
+                    by_group[:, h],
+                    n,
+                    keep128,
+                    chosen_op,
+                    attn.impl,
+                    main,
+                    aux,
+                )
+                # Match the head count for an exact check of the scatter.
+                # Multi-head batched GEMMs can change rounding across sizes.
+                contiguous = torch.empty_like(
+                    by_group[:, h], memory_format=torch.contiguous_format
+                )
+                attention._group_attention(
+                    q[:valid, h],
+                    k[:valid, g],
+                    v[:valid, g],
+                    sinks[h],
+                    contiguous,
+                    n,
+                    keep128,
+                    chosen_op,
+                    attn.impl,
+                    main,
+                    aux,
+                )
+                self.assertTrue(torch.equal(by_group[:, h], contiguous))
+            torch.testing.assert_close(
+                by_group[:n].float(), ref_video, atol=0.06, rtol=0.05
+            )
+            torch.testing.assert_close(
+                by_group[n:].float(), ref_tail, atol=0.015, rtol=0.015
+            )
+            delta = by_group.float() - actual[0, :valid].float()
+            # A different head count changes the reduction schedule. Check the
+            # global difference against half a BF16 ulp at 1.0, in addition
+            # to the independent FP32 reference and the exact scatter above.
+            rel = (delta.norm() / by_group.float().norm()).item()
+            self.assertLess(rel, torch.finfo(torch.bfloat16).eps / 2)
+            self.assertEqual(actual.shape, (1, total, num_heads, head_dim))
+            self.assertEqual(actual.dtype, torch.bfloat16)
+            torch.testing.assert_close(
+                actual[0, :n].float(), ref_video, atol=0.06, rtol=0.05
+            )
+            torch.testing.assert_close(
+                actual[0, n:valid].float(), ref_tail, atol=0.015, rtol=0.015
+            )
+            self.assertTrue(
+                torch.equal(actual[0, valid:], torch.zeros_like(actual[0, valid:]))
+            )
 
+    def _check_replay(self, attend, q, k, v, valid, gen):
         # Replay must refit the Ritz axes and reroute both KV groups. A frozen
         # routing plan can still pass the first comparison after capture.
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
-        with (
-            torch.cuda.stream(stream),
-            mock.patch.object(flash_attn, "fa_ver", version),
-        ):
+        with torch.cuda.stream(stream):
             # Stack two layers to exercise reuse of the auxiliary stream's
             # context storage after the previous layer has merged its output.
             def two_layers():

@@ -84,8 +84,6 @@ def _ssa2_partition(
     sm = torch.cuda.get_device_capability(device)
     if sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
         return None
-    if sm != (10, 3) and n * 8 * 384 >= 2**31:
-        return None
     return n, keep, grid[1] * grid[2]
 
 
