@@ -92,7 +92,7 @@ fn tracker() -> HashMap<ComponentType, usize> {
     HashMap::from([(FULL, 0)])
 }
 
-fn frees() -> HashMap<ComponentType, Vec<Tensor>> {
+fn frees<T>() -> HashMap<ComponentType, Vec<T>> {
     HashMap::new()
 }
 

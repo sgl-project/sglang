@@ -79,7 +79,7 @@ def fast_path_applies(
     )
 
 
-def _split_n_small(x, ids, w13, w2, s13, s2, local_start, q, qs):
+def _split_n_small(x, ids, w13, w2, s13, s2, local_start, q, qs, load):
     m = ids.shape[0]
     dev = ids.device
     bm, e_local = BLOCK_M, w13.shape[0]
@@ -91,7 +91,7 @@ def _split_n_small(x, ids, w13, w2, s13, s2, local_start, q, qs):
     inter_scale = torch.empty((rows, 128), device=dev, dtype=torch.uint8)
     y = torch.empty((rows, w2.shape[1]), device=dev, dtype=torch.bfloat16)
     _route_quant_a4[(e_local,)](
-        ids, sid, eid, x, q, qs, m, local_start, e_local, triton.next_power_of_2(rows),
+        ids, sid, eid, x, q, qs, load, m, local_start, e_local, triton.next_power_of_2(rows),
         triton.next_power_of_2(triton.cdiv(rows, bm)), bm, nb, triton.next_power_of_2(nb), False,
         num_warps=4,
     )  # fmt: skip
@@ -112,6 +112,7 @@ def _route_cnt(
     SORTED,
     EXPERT,
     CNT,
+    LOAD,
     M: tl.constexpr,
     START: tl.constexpr,
     E: tl.constexpr,
@@ -127,7 +128,7 @@ def _route_cnt(
     if pid == 0:
         b = tl.arange(0, NBB)
         tl.store(CNT + b * CS, 0, b < NB)
-    _scatter_body(IDS, SORTED, EXPERT, pid, M, START, E, S, PER_E, BM, NB, NBB)
+    _scatter_body(IDS, SORTED, EXPERT, LOAD, pid, M, START, E, S, PER_E, BM, NB, NBB)
 
 
 @triton.jit
@@ -136,6 +137,7 @@ def _route_lean(
     SORTED,
     EXPERT,
     CNT,
+    LOAD,
     M: tl.constexpr,
     START,
     E: tl.constexpr,
@@ -167,6 +169,8 @@ def _route_lean(
     count = tl.sum(tl.where(ee == e, counts, 0), axis=0)
     blocks = tl.cdiv(count, BM)
     if blocks > 0:
+        if LOAD is not None:
+            tl.store(LOAD + START + e, tl.load(LOAD + START + e) + blocks)
         eb = tl.arange(0, PER_E)
         tl.store(EXPERT + first + eb, e, eb < blocks)
         rank = tl.cumsum(hit.to(tl.int32), axis=0) - 1
@@ -335,7 +339,7 @@ def _fused_a4(
             )  # fmt: skip
 
 
-def _fused(ids, w13, w2, s13, s2, local_start, q, qs):
+def _fused(ids, w13, w2, s13, s2, local_start, q, qs, load):
     bn = FUSED_BN
     m = ids.shape[0]
     dev = ids.device
@@ -354,7 +358,7 @@ def _fused(ids, w13, w2, s13, s2, local_start, q, qs):
     inter_scale = torch.empty((rows, 128), device=dev, dtype=torch.uint8)
     y = torch.empty((rows, w2.shape[1]), device=dev, dtype=torch.bfloat16)
     route[(e_local,)](
-        ids, sid, eid, cnt, m, local_start, e_local, triton.next_power_of_2(rows),
+        ids, sid, eid, cnt, load, m, local_start, e_local, triton.next_power_of_2(rows),
         triton.next_power_of_2(triton.cdiv(rows, bm)), bm, nb, triton.next_power_of_2(nb), CNT_STRIDE,
         num_warps=route_warps,
     )  # fmt: skip
@@ -377,10 +381,11 @@ def compact_a4_experts_split_n(
     shuffled=False,
     quantized=None,
     block_m=None,
+    load=None,
     local_experts=(LOCAL_EXPERTS, EP4_LOCAL_EXPERTS),
 ):
     """``compact_a4_experts`` with the EP8 / EP4 partition where it applies (``local_experts``: the local expert
-    counts it may serve); ``compact_a4_experts`` elsewhere."""
+    counts it may serve); ``compact_a4_experts`` elsewhere. ``load`` counts blocks at the chosen block size."""
     if not fast_path_applies(
         x,
         ids,
@@ -395,26 +400,29 @@ def compact_a4_experts_split_n(
     ):
         return compact_a4_experts(
             x, ids, w13, w2, s13, s2, local_start=local_start, shuffled=shuffled,
-            quantized=quantized, block_m=block_m,
+            quantized=quantized, block_m=block_m, load=load,
         )  # fmt: skip
     q, qs = quantized
     fused_rows = FUSED_ROWS if w13.shape[0] == LOCAL_EXPERTS else EP4_FUSED_ROWS
     if ids.shape[0] >= fused_rows:
-        return _fused(ids, w13, w2, s13, s2, local_start, q, qs)
-    return _split_n_small(x, ids, w13, w2, s13, s2, local_start, q, qs)
+        return _fused(ids, w13, w2, s13, s2, local_start, q, qs, load)
+    return _split_n_small(x, ids, w13, w2, s13, s2, local_start, q, qs, load)
 
 
 @torch.no_grad()
-def warmup(w13, w2, s13, s2, *, local_start=0):
+def warmup(w13, w2, s13, s2, *, local_start=0, load=None):
     """Compile every fast-path variant (one per row count) for this rank's ``local_start`` and local expert count
     on its own weights."""
     dev = w13.device
+    # Compile the placement-aware route variant without counting the synthetic routes.
+    if load is not None:
+        load = torch.zeros_like(load)
     for m in range(MIN_ROWS, _MAX_FAST_ROWS[w13.shape[0]] + 1, 8):
         ids = torch.full((m, 8), local_start, device=dev, dtype=torch.int32)
         x = torch.zeros((m, w2.shape[1]), device=dev, dtype=torch.bfloat16)
         q = torch.zeros((m, 2048), device=dev, dtype=torch.uint8)
         qs = torch.full((m, 128), 127, device=dev, dtype=torch.uint8)
         compact_a4_experts_split_n(
-            x, ids, w13, w2, s13, s2, local_start=local_start, shuffled=True, quantized=(q, qs)
+            x, ids, w13, w2, s13, s2, local_start=local_start, shuffled=True, quantized=(q, qs), load=load
         )  # fmt: skip
     torch.cuda.synchronize(dev)

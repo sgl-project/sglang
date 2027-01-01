@@ -250,6 +250,8 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
             with torch.device("meta"):
                 moe.experts = experts_cls(local_experts, self.HIDDEN, self.HIDDEN)
             moe.local_expert_start = self.LOCAL_START
+            moe.expert_load_verify = None
+            moe.pre_expert_proj = moe.post_expert_proj = None
             layer = nn.Module()
             layer.mlp = moe
             layers.append(layer)
@@ -273,7 +275,7 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
             )
             experts.native_dropped = not keep_native
 
-        def warmup(w13, w2, s13, s2, *, local_start=0):
+        def warmup(w13, w2, s13, s2, *, local_start=0, load=None):
             warmups.append((tuple(w13.shape), local_start))
 
         def stop():
@@ -281,9 +283,11 @@ class TestCompactA4SplitNLoadStep(CustomTestCase):
 
         with contextlib.ExitStack() as stack:
             for target, name, value in (
-                (m.router_pooler, "JOINT_ROUTER_POOLER", False),
+                (m.router_pooler, "prepare_joint_router_pooler", lambda moe: None),
+                (m.tlx_decode_moe, "prepare", lambda model: None),
                 (m, "_TLX_ROUTER_GEMM", False),
-                (m, "_DENSE_TILED", False),
+                (m, "_TLX_MOE_ROUTING", False),
+                (m, "_GFX950_EXPERT_PLACEMENT", False),
                 (m.mxfp4_moe, "GFX1250_A8W4", False),
                 (m.mxfp4_moe, "A4W4_ENABLED", True),
                 (m.mxfp4_moe, "COMPACT_A4_SPLIT_N", True),

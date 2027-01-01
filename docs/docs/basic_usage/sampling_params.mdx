@@ -105,6 +105,11 @@ The `/generate` endpoint accepts the following parameters in JSON format. For de
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Custom logit processor for advanced sampling control. Must be a serialized instance of `CustomLogitProcessor` using its `to_str()` method. For usage see below.</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>bidir_prefix_len</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Optional[Union[List[int], int]] = None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Block-bidirectional (prefix-LM) attention for decision models trained that way, such as Base Labs' elephant-1 and mammoth-1. Prompt tokens before this index form the state block and attend to each other in both directions; tokens at or after it form the question block and attend to the whole prompt. Linear-attention (GDN/Mamba) layers stay causal. The radix cache reuses the state block only when it matches in full. Requires `--attention-backend triton` with `--page-size 1`; the prompt must fit in `--chunked-prefill-size`. `None` or `-1` is ordinary causal attention.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>return_hidden_states</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Union[List[bool], bool] = False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Whether to return hidden states.</td>
@@ -134,10 +139,10 @@ By default, SGLang initializes several sampling parameters from the model's `gen
 
 ```bash Command
 # Use model-provided defaults from generation_config.json (default behavior)
-python -m sglang.launch_server --model-path <MODEL> --sampling-defaults model
+sglang serve --model-path <MODEL> --sampling-defaults model
 
 # Use SGLang/OpenAI constant defaults instead
-python -m sglang.launch_server --model-path <MODEL> --sampling-defaults openai
+sglang serve --model-path <MODEL> --sampling-defaults openai
 ```
 
 ### Core parameters
@@ -274,7 +279,7 @@ Please refer to our dedicated guide on [constrained decoding](../advanced_featur
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>structural_tag</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`Optional[str] = None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>The structal tag for structured outputs.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>The structural tag for structured outputs.</td>
     </tr>
   </tbody>
 </table>
@@ -349,7 +354,7 @@ Invalid sampling parameters are rejected with HTTP 400 before the request is sch
 Launch a server:
 
 ```bash Command
-python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3-8B-Instruct --port 30000
+sglang serve --model-path meta-llama/Meta-Llama-3-8B-Instruct --port 30000
 ```
 
 Send a request:
@@ -412,7 +417,7 @@ Detailed example in [openai compatible api](./openai_api_completions).
 Launch a server:
 
 ```bash Command
-python3 -m sglang.launch_server --model-path lmms-lab/llava-onevision-qwen2-7b-ov
+sglang serve --model-path lmms-lab/llava-onevision-qwen2-7b-ov
 ```
 
 Download an image:
@@ -464,7 +469,7 @@ SGLang supports three grammar backends:
 If instead you want to initialize the Outlines backend, you can use `--grammar-backend outlines` flag:
 
 ```bash Command
-python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
+sglang serve --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
 --port 30000 --host 0.0.0.0 --grammar-backend [xgrammar|outlines|llguidance|none] # default: xgrammar
 ```
 
@@ -545,7 +550,7 @@ Detailed example in [structured outputs](../advanced_features/structured_outputs
 Launch a server with `--enable-custom-logit-processor` flag on.
 
 ```bash Command
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Meta-Llama-3-8B-Instruct \
   --port 30000 \
   --enable-custom-logit-processor

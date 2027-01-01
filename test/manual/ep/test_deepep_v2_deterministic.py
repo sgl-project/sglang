@@ -22,7 +22,7 @@ import requests
 
 
 def check_batch_invariance(base_url, batch_sizes, max_new_tokens):
-    response = requests.get(f"{base_url}/get_server_info", timeout=30)
+    response = requests.get(f"{base_url}/server_info", timeout=30)
     response.raise_for_status()
     info = response.json()
     assert info["moe_a2a_backend"] == "deepep_v2", info["moe_a2a_backend"]
