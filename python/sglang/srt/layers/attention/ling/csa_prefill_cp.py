@@ -61,7 +61,9 @@ class QueryHeadCP:
             self.max_rows,
         )
 
-    def prefill(self, mode, rows):
+    def enabled(self, mode, rows):
+        if mode.is_target_verify():
+            return self.verify and 96 <= rows <= self.max_rows
         return (
             mode.is_extend_without_speculative()
             and rows >= 256

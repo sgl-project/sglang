@@ -40,11 +40,13 @@ class ShardQExchange:
         )
 
         device = group.device
-        if not is_symm_workspace_supported(group.cpu_group, device):
-            return None
-        exchange = cls(group.device_group)
-        rounded = (max_rows + exchange.world - 1) // exchange.world * exchange.world
         with torch.inference_mode(False):
+            # P2P reachability can differ by rank even within one node.
+            supported = is_symm_workspace_supported(group.cpu_group, device)
+            if not on_all_ranks(group.cpu_group, supported):
+                return None
+            exchange = cls(group.device_group)
+            rounded = (max_rows + exchange.world - 1) // exchange.world * exchange.world
             for name, nbytes in (
                 ("q", rounded * q_bytes),
                 ("out", max_rows * out_bytes),
@@ -57,14 +59,20 @@ class ShardQExchange:
                     storage = None
                 if not on_all_ranks(group.cpu_group, storage is not None):
                     return None
-                handle = symm_mem.rendezvous(storage, group.device_group)
-                if not on_all_ranks(
-                    group.cpu_group, bool(handle and all(handle.buffer_ptrs))
-                ):
+                try:
+                    handle = symm_mem.rendezvous(storage, group.device_group)
+                    mapped = bool(handle and all(handle.buffer_ptrs))
+                    if mapped:
+                        ptrs.copy_(
+                            torch.tensor(
+                                handle.buffer_ptrs, dtype=torch.int64, device="cpu"
+                            )
+                        )
+                except RuntimeError as exc:
+                    logger.warning("Shard-Q peer mapping failed: %s", exc)
+                    mapped = False
+                if not on_all_ranks(group.cpu_group, mapped):
                     return None
-                ptrs.copy_(
-                    torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device="cpu")
-                )
                 exchange._buffers[name] = (storage, handle, ptrs)
         return exchange
 

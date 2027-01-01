@@ -1841,8 +1841,6 @@ class Envs:
     SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP = EnvBool(False)
 
     SGLANG_MOE_CONFIG_DIR = EnvStr(None)
-    # NVLS sums in FP32 before rounding to BF16, unlike a BF16 ring.
-    SGLANG_ENABLE_LING_PREFILL_NVLS_NORM = EnvBool(False)
 
     # ===================================================================
     # Cache directories

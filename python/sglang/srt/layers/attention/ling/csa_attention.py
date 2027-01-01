@@ -109,11 +109,7 @@ class LingCSABackend(base.AttentionBackend):
             layers.layer(layer.layer_id).store_mla(layer, loc, k, k_rope)
         kv = layers.read(layer.layer_id).key()
         cp = self.query_head_cp
-        mode = forward_batch.forward_mode
-        if cp is not None and (
-            cp.prefill(mode, len(q))
-            or (cp.verify and mode.is_target_verify() and 96 <= len(q) <= cp.max_rows)
-        ):
+        if cp is not None and cp.enabled(forward_batch.forward_mode, len(q)):
             return cp.run(q, q_rope, kv, topk_indices, layer.scaling)
         return _flash_sparse(q, q_rope, kv, topk_indices, layer.scaling)
 

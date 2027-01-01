@@ -2074,7 +2074,7 @@ def can_use_fused_kda_output_quant(
     k: int,
     input_dtype: torch.dtype,
 ) -> bool:
-    if not envs.SGLANG_ENABLE_FUSED_KDA_OUTPUT_QUANT.get() or m < 1:
+    if m < 1:
         return False
     # Import lazily: fp8.py imports this module while defining Fp8LinearMethod.
     from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod

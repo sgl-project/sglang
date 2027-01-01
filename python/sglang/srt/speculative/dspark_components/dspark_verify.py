@@ -1658,7 +1658,7 @@ def _split_topk_target_probs(logits, sampling_info, draft_input, width, group):
     ):
         return None
     k = draft_input.uniform_top_k_value
-    if k is None or k != draft_input.max_top_k or not 0 < k <= 64:
+    if k is None or not 0 < k <= 64:
         return None
 
     from sglang.kernels.arch import current_arch
@@ -1670,7 +1670,6 @@ def _split_topk_target_probs(logits, sampling_info, draft_input, width, group):
     if (
         not current_arch().is_sm(9, 0)
         or p.nnodes != 1
-        or p.pp_size != 1
         or p.tp_size != group.world_size
         or p.attn_tp_size != p.tp_size
         or p.dcp_enabled

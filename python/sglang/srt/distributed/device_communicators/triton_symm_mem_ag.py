@@ -349,10 +349,16 @@ def create_state(
     # Rendezvous is collective even if one rank ran out of memory.
     if cpu_group is not None and not on_all_ranks(cpu_group, comm_buff is not None):
         return None
-    hdl = symm_mem.rendezvous(comm_buff, group=group)
-    if cpu_group is not None and not on_all_ranks(
-        cpu_group, bool(hdl.multicast_ptr) and hdl.rank == rank_in_group
-    ):
+    try:
+        hdl = symm_mem.rendezvous(comm_buff, group=group)
+        if cpu_group is not None:
+            mapped = bool(hdl and hdl.multicast_ptr) and hdl.rank == rank_in_group
+    except RuntimeError as exc:
+        if cpu_group is None:
+            raise
+        logger.warning("multimem peer mapping failed: %s", exc)
+        mapped = False
+    if cpu_group is not None and not on_all_ranks(cpu_group, mapped):
         return None
     assert hdl.rank == rank_in_group, (
         f"symm_mem handle rank {hdl.rank} != rank_in_group {rank_in_group}; the "

@@ -106,6 +106,7 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
         self.embed_tokens: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
+        self._prefill_group = self._prefill_projection_group()
 
     def prune_to_ctx_kv_injection(self) -> None:
         self.markov_head = None
@@ -136,63 +137,68 @@ class LingV3ForCausalLMDSparkMLA(nn.Module):
             )
         return self.target_norm(self.target_proj(target_hidden))
 
+    def _prefill_projection_group(self):
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+        from sglang.srt.layers.moe import is_tbo_enabled
+        from sglang.srt.runtime_context import (
+            get_exec,
+            get_lora,
+            get_observability,
+            get_parallel,
+        )
+
+        p = get_parallel()
+        execution = get_exec()
+        if (
+            len(self.layers) != 3
+            or self.target_proj.weight.shape != (4096, 12288)
+            or not current_arch().is_sm(9, 0)
+            or p.tp_size != 8
+            or p.attn_tp_size != 8
+            or p.pp_size != 1
+            or p.nnodes != 1
+            or p.dwdp_size != 1
+            or p.dcp_enabled
+            or is_tbo_enabled()
+            or is_dp_attention_enabled()
+            or get_lora().enable_lora
+            or get_observability().forward_hooks
+            or execution.deterministic.enable_deterministic_inference
+            or execution.offload.cpu_offload_gb > 0
+            or execution.offload.offload_group_size > 0
+        ):
+            return None
+        return p.tp_group
+
     def _project_prefill(self, hidden: torch.Tensor) -> torch.Tensor:
         """Split the replicated target projection, gathering before the KV GEMMs."""
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-        from sglang.srt.layers.moe import is_tbo_enabled
-        from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 
+        group = self._prefill_group
         # Smaller shards can change the BF16 split-K reduction order.
         if (
-            hidden.ndim != 2
+            group is None
+            or hidden.ndim != 2
             or not 8192 <= hidden.shape[0] <= 20480
             or hidden.shape[1] != 12288
             or hidden.dtype != torch.bfloat16
+            or self.target_proj.weight.dtype != torch.bfloat16
             or not hidden.is_cuda
-            or not current_arch().is_sm(9, 0)
             or torch.cuda.is_current_stream_capturing()
             or torch.is_autocast_enabled("cuda")
             or torch.is_grad_enabled()
             or is_batch_invariant_mode_enabled()
-            or is_tbo_enabled()
-            or is_dp_attention_enabled()
-            or get_lora().enable_lora
-            or get_exec().deterministic.enable_deterministic_inference
-            or get_exec().offload.cpu_offload_gb > 0
-            or get_exec().offload.offload_group_size > 0
-        ):
-            return self.project_target_hidden(hidden)
-        p = get_parallel()
-        if (
-            p.tp_size != 8
-            or p.pp_size != 1
-            or p.nnodes != 1
-            or p.attn_cp_size != 1
-            or p.attn_tp_size != 8
-            or p.dwdp_size != 1
-            or p.dcp_enabled
-            or p.tp_group.ranks != p.attn_tp_group.ranks
-            or p.tp_group.world_size != 8
-            or p.tp_group.rank_in_group != p.tp_rank
-            or len(self.layers) != 3
-            or self.target_proj.weight.shape != (4096, 12288)
-            or self.target_proj.weight.dtype != torch.bfloat16
-            or self.target_proj._forward_hooks
-            or self.target_proj._forward_pre_hooks
-            or self.target_norm._forward_hooks
-            or self.target_norm._forward_pre_hooks
         ):
             return self.project_target_hidden(hidden)
 
-        width = (hidden.shape[0] + p.tp_size - 1) // p.tp_size
-        start = p.tp_rank * width
+        width = (hidden.shape[0] + group.world_size - 1) // group.world_size
+        start = group.rank_in_group * width
         local = hidden[start : start + width]
         if local.shape[0] != width:
             local = F.pad(local, (0, 0, 0, width - local.shape[0]))
         context = self.project_target_hidden(local)
-        result = context.new_empty((width * p.tp_size, context.shape[-1]))
-        p.tp_group.all_gather_into_tensor(result, context.contiguous())
+        result = context.new_empty((width * group.world_size, context.shape[-1]))
+        group.all_gather_into_tensor(result, context.contiguous())
         return result[: hidden.shape[0]]
 
     @torch.no_grad()

@@ -134,6 +134,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_lora,
+    get_observability,
     get_parallel,
     get_schedule,
     get_stream,
@@ -1179,6 +1180,8 @@ class BailingMoE(nn.Module):
             and not get_exec().moe.enable_eplb
             and not get_exec().moe.ep_num_redundant_experts
             and not get_lora().enable_lora
+            # A hook factory may register on only a subset of TP ranks.
+            and not get_observability().forward_hooks
             and not is_tbo_enabled()
             and get_parallel().dwdp_size == 1
             and get_parallel().nnodes == 1
@@ -1742,10 +1745,6 @@ class BailingMoE(nn.Module):
             and not torch.is_autocast_enabled("cuda")
             and not is_batch_invariant_mode_enabled()
             and get_fused_op_backend() is None
-            and not self.gate._forward_hooks
-            and not self.gate._forward_pre_hooks
-            and not self.topk._forward_hooks
-            and not self.topk._forward_pre_hooks
             and self.experts.dispatcher._original_dispatch_func is None
         )
 
@@ -1762,6 +1761,11 @@ class BailingMoE(nn.Module):
         rows = (
             hidden_states.chunk(self.tp_size)[self.tp_rank] if shard else hidden_states
         )
+        if shard and self.tp_rank == self.tp_size - 1:
+            # TopK may allocate its gather inputs in symmetric memory.
+            padding = -hidden_states.shape[0] % self.tp_size
+            if padding:
+                rows = F.pad(rows, (0, 0, 0, padding))
         router_logits, dynamic_expert_bias = self._forward_gate(rows, forward_batch)
         topk_output = self.topk(
             rows,
@@ -1771,12 +1775,6 @@ class BailingMoE(nn.Module):
         if shard and self.tp_size == 8:
             weights, ids, _ = topk_output
             n = hidden_states.shape[0]
-            # Pad after routing. Equal-size gathers keep the short final
-            # shard on the same grouped NCCL path as the other ranks.
-            padding = -n % self.tp_size
-            if padding and self.tp_rank == self.tp_size - 1:
-                weights = F.pad(weights, (0, 0, 0, padding))
-                ids = F.pad(ids, (0, 0, 0, padding))
             weights, ids = get_parallel().tp_group.all_gatherv(
                 [weights.contiguous(), ids.contiguous()]
             )
@@ -2327,12 +2325,11 @@ class BailingMoELinearModel(nn.Module):
             and get_parallel().tp_size == 8
             and get_parallel().pp_size == 1
             and current_arch().is_sm(9, 0)
+            and not get_observability().forward_hooks
             and resolve_ling_sparse_config(self.config) is not None
         )
         self._prefill_norm = (
-            self._create_prefill_norm()
-            if envs.SGLANG_ENABLE_LING_PREFILL_NVLS_NORM.get()
-            else None
+            self._create_prefill_norm() if get_exec().comm.enable_nccl_nvls else None
         )
         self._enable_prefill_norm = self._prefill_norm is not None
 
@@ -2347,8 +2344,6 @@ class BailingMoELinearModel(nn.Module):
             or m.gate.weight.shape != (512, 4096)
             or m.gate.weight.dtype != torch.float32
             or not m.gate.weight.is_contiguous()
-            or m.gate._forward_hooks
-            or m.gate._forward_pre_hooks
             or "forward" in vars(m.gate)
             for m in layers
         ):
@@ -2384,6 +2379,7 @@ class BailingMoELinearModel(nn.Module):
             or runtime.moe.enable_fused_moe_sum_all_reduce
             or runtime.comm.enable_quant_communications
             or runtime.deterministic.enable_deterministic_inference
+            or get_observability().forward_hooks
             or any(
                 layer.is_layer_sparse != (i >= 4)
                 or (
@@ -2495,14 +2491,18 @@ class BailingMoELinearModel(nn.Module):
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
                 layer = self.layers[i]
+                layer_prefill_norm = prefill_norm if layer.is_layer_sparse else None
                 hidden_states = layer(
                     hidden_states=hidden_states,
                     positions=positions,
                     forward_batch=forward_batch,
                     zero_allocator=zero_allocator,
-                    prefill_norm=prefill_norm if layer.is_layer_sparse else None,
-                    flush_prefill=i == self.end_layer - 1
-                    or (capture_aux and i in self.layers_to_capture),
+                    prefill_norm=layer_prefill_norm,
+                    flush_prefill=layer_prefill_norm is not None
+                    and (
+                        i == self.end_layer - 1
+                        or (capture_aux and i in self.layers_to_capture)
+                    ),
                     # Capture on attention input rows: DeepEP may leave the
                     # previous FFN output scattered over attention TP.
                     captured_last_layer_outputs=dspark_aux_hidden_states

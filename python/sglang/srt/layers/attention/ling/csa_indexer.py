@@ -235,8 +235,7 @@ class LingCSAIndexer(BaseFusedOp):
         ).squeeze(-1)
         cp = backend.query_head_cp
         if cp is not None and (
-            paged
-            or not cp.prefill(forward_batch.forward_mode, len(x))
+            not cp.enabled(forward_batch.forward_mode, len(x))
             # RadixAttention crops the complete slot matrix to the real rows.
             or padded_extend_real_tokens(len(x), forward_batch) is not None
         ):
@@ -249,7 +248,7 @@ class LingCSAIndexer(BaseFusedOp):
         # Exclude FlashMLA padding when inferring the complete-block budget.
         active = out[:, : c.token_budget + c.compress_ratio - 1]
         if paged:
-            self._select_decode(query, weights, meta, buffer, active)
+            self._select_decode(query, weights, meta, buffer, active, cp)
         else:
             self._select_prefill(query, weights, meta, buffer, active, cp)
         return out
@@ -286,19 +285,24 @@ class LingCSAIndexer(BaseFusedOp):
                 del logits
             del key, scale
 
-    def _select_decode(self, query, weights, meta, buffer, out):
+    def _select_decode(self, query, weights, meta, buffer, out, cp=None):
         from sglang.kernels.ops.attention.ling.csa_mqa import ling_csa_paged_mqa_logits
 
         ratio, table = self.config.compress_ratio, meta.real_page_table
+        visible_lengths = meta.visible_lengths
+        if cp is not None:
+            # Verify metadata already has one page-table row per draft position.
+            table = table[cp.rank :: cp.size]
+            visible_lengths = visible_lengths[cp.rank :: cp.size].contiguous()
         rows, page_size = len(table), 64 // ratio
         blocks = table.size(1) * page_size
         if not blocks or not rows:
-            out[:] = _all_visible_indices(meta, out.size(1))
+            out.fill_(-1)
             return
         step = _mqa_row_step(rows, blocks, query.device.index, prefill=False)
         for start in range(0, rows, step):
             chunk = slice(start, min(rows, start + step))
-            visible = meta.visible_lengths[chunk]
+            visible = visible_lengths[chunk]
             counts = (visible // ratio).clamp_max(blocks)
             pages = table[chunk]
             q, w = query[chunk], weights[chunk]
