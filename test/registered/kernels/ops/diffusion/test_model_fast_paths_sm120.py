@@ -201,5 +201,88 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# Cosmos3 -- T==1 fused QK norm+RoPE pack on SM120
+# -------------------------------------------------------------------------
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("hidden_act,hidden_size", [("silu", 4096), ("relu2", 2048)])
+def test_cosmos3_t1_fused_gate_enables_sm120(hidden_act, hidden_size):
+    from sglang.multimodal_gen.runtime.models.dits import cosmos3video
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    assert cosmos3video._can_enable_t1_fused_qk_norm_rope(
+        is_blackwell=current_platform.is_blackwell(),
+        is_hopper=current_platform.is_hopper(),
+        is_sm121=False,
+        is_sm120=True,
+        hidden_act=hidden_act,
+        hidden_size=hidden_size,
+        tp_size=1,
+        sp_size=1,
+        is_compiled=False,
+    )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("q_heads", [16, 32])
+def test_cosmos3_t1_qk_rope_pack_matches_split(q_heads):
+    from sglang.kernels.ops.diffusion import can_use_fused_inplace_qknorm_rope
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+    from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
+        _apply_qwen3_qk_norm_rope_pack_kv,
+        _apply_qwen3_qk_norm_rope_split,
+    )
+
+    assert can_use_fused_inplace_qknorm_rope(
+        128,
+        128,
+        True,
+        torch.bfloat16,
+        torch.bfloat16,
+        round_norm_before_rope=True,
+        pack_kv=True,
+    )
+    torch.manual_seed(42)
+    tokens, prefix = 256, 32
+    qkv = torch.randn(1, tokens, q_heads + 16, 128, device="cuda", dtype=torch.bfloat16)
+    q = qkv[:, :, :q_heads]
+    k = qkv[:, :, q_heads : q_heads + 8]
+    v = qkv[:, :, q_heads + 8 :]
+    k_und = torch.randn(1, prefix, 8, 128, device="cuda", dtype=torch.bfloat16)
+    v_und = torch.randn_like(k_und)
+    q_norm = RMSNorm(128, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+    k_norm = RMSNorm(128, eps=1e-6).to(device="cuda", dtype=torch.bfloat16)
+    q_norm.weight.normal_(std=0.1)
+    k_norm.weight.normal_(std=0.1)
+    angles = torch.randn(tokens, 64, device="cuda")
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(torch.bfloat16)
+    positions = torch.arange(tokens, device="cuda")
+    q_ref, k_ref = _apply_qwen3_qk_norm_rope_split(
+        q, k, q_norm, k_norm, 128, cache.float()
+    )
+    q_out, k_out, v_out = _apply_qwen3_qk_norm_rope_pack_kv(
+        q,
+        k,
+        v,
+        k_und,
+        v_und,
+        q_norm,
+        k_norm,
+        128,
+        cache,
+        positions,
+        round_norm_before_rope=True,
+    )
+    assert torch.equal(q_out.view(torch.int16), q_ref.view(torch.int16))
+    assert torch.equal(
+        k_out.view(torch.int16), torch.cat((k_und, k_ref), dim=1).view(torch.int16)
+    )
+    assert torch.equal(
+        v_out.view(torch.int16), torch.cat((v_und, v), dim=1).view(torch.int16)
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

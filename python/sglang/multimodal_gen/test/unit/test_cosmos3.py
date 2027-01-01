@@ -184,6 +184,7 @@ class TestCosmos3T1FusedQKNormRoPE(CustomTestCase):
         is_blackwell=False,
         is_hopper=False,
         is_sm121=False,
+        is_sm120=False,
         hidden_act="silu",
         tp_size=1,
         sp_size=1,
@@ -194,6 +195,7 @@ class TestCosmos3T1FusedQKNormRoPE(CustomTestCase):
             is_blackwell=is_blackwell,
             is_hopper=is_hopper,
             is_sm121=is_sm121,
+            is_sm120=is_sm120,
             hidden_act=hidden_act,
             tp_size=tp_size,
             sp_size=sp_size,
@@ -283,6 +285,24 @@ class TestCosmos3T1FusedQKNormRoPE(CustomTestCase):
         ):
             with self.subTest(overrides=overrides):
                 self.assertFalse(self._can_enable(is_sm121=True, **overrides))
+
+    def test_sm120_single_gpu_nano_and_edge_enabled(self):
+        self.assertTrue(self._can_enable(is_sm120=True, hidden_size=4096))
+        self.assertTrue(
+            self._can_enable(is_sm120=True, hidden_act="relu2", hidden_size=2048)
+        )
+
+    def test_sm120_unmeasured_shapes_and_topologies_disabled(self):
+        for overrides in (
+            {"hidden_size": 5120},
+            {"hidden_size": 5120, "tp_size": 2},
+            {"hidden_act": "relu2", "hidden_size": 4096},
+            {"hidden_size": 4096, "tp_size": 2},
+            {"hidden_size": 4096, "sp_size": 2},
+            {"hidden_size": 4096, "is_compiled": True},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertFalse(self._can_enable(is_sm120=True, **overrides))
 
     def test_other_architecture_disabled(self):
         self.assertFalse(self._can_enable())
