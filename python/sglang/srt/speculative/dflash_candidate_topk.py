@@ -10,6 +10,10 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.communication import sp_collective
+from sglang.kernels.ops.gemm.lmhead import (
+    can_use_lmhead_umma_topk,
+    lmhead_umma_topk,
+)
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.environ import envs
@@ -207,6 +211,21 @@ def candidate_topk(
                 "--enable-dp-lm-head."
             )
         num_org = int(lm_head.shard_indices.num_org_elements)
+    if (
+        tp
+        and not use_quant_head
+        and not with_partition
+        # Small projections do not amortize the merge, and large K makes
+        # streaming selection more expensive than a separate radix top-k.
+        and hidden.shape[0] >= 16
+        and k <= 16
+        and num_org >= 131072
+        and lm_head.weight.shape[1] >= 4096
+        and get_bf16_gemm_backend().is_auto()
+        and can_use_lmhead_umma_topk(hidden, lm_head.weight, k)
+    ):
+        vals, ids = lmhead_umma_topk(hidden, lm_head.weight, k, num_org=num_org)
+        return ids, vals, None
     logits = _project_candidate_logits(
         hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
     )
