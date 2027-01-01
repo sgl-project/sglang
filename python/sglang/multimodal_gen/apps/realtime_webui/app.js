@@ -1306,6 +1306,7 @@ function waitForSocketClose(socket, timeoutMs = RECONNECT_CLOSE_TIMEOUT_MS) {
 }
 
 async function connect() {
+  let epoch = ++streamEpoch;
   $("connectBtn").disabled = true;
   setStatus("Preparing");
   setPreviewState("waiting");
@@ -1316,14 +1317,16 @@ async function connect() {
       const oldSocket = abortCurrentSession("closing previous socket before reconnect", {
         keepConnectDisabled: true,
       });
+      epoch = streamEpoch;
       await waitForSocketClose(oldSocket);
+      if (epoch !== streamEpoch) return;
     }
     resetStreamStats();
-    const epoch = ++streamEpoch;
     if (!$("firstFrame").files[0] && !selectedReferenceBytes && !selectedReferenceUrl) {
       await setPresetReference(presets[0]);
     }
     const firstFrame = await readFirstFrame();
+    if (epoch !== streamEpoch) return;
     if (!firstFrame) {
       setStatus("Pick a reference", "error");
       setPreviewState("idle");
@@ -1410,6 +1413,7 @@ async function connect() {
       }
     };
   } catch (error) {
+    if (epoch !== streamEpoch) return;
     $("connectBtn").disabled = false;
     setStatus("Init failed", "error");
     if (!renderedPreviewFrames) setPreviewState("idle");
