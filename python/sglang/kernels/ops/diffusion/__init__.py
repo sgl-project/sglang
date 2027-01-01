@@ -43,7 +43,9 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
     "apply_matrix_rope": "rope.matrix_rope",
+    "can_use_residual_gate_fp32_npu": "modulate.modulate_residual_npu_triton",
     "residual_gate_fp32": "modulate.residual_gate_fp32",
+    "residual_gate_fp32_npu": "modulate.modulate_residual_npu_triton",
     "quantize_block_fp8_activation": "quantization.fp8_block_activation_triton",
     "can_use_fp8_rowwise": "quantization.fp8_rowwise_triton",
     "fp8_rowwise": "quantization.fp8_rowwise_triton",
@@ -189,11 +191,15 @@ _EXPORTS: dict[str, str] = {
     "ltx2_ada_values9": "modulate.ltx2_ada_values_triton",
     "head_gate_mul": "modulate.head_gate_triton",
     "can_use_modulate_scale_shift_cuda": "modulate.modulate_scale_shift_jit",
+    "can_use_modulate_scale_shift_npu": "modulate.modulate_residual_npu_triton",
     "modulate_scale_shift": "modulate.modulate_scale_shift_jit",
     "modulate_scale_shift_cuda": "modulate.modulate_scale_shift_jit",
+    "modulate_scale_shift_npu": "modulate.modulate_residual_npu_triton",
     "can_use_residual_gate_add_cuda": "sglang.kernels.kda_kernels.residual_gate_add_jit",
+    "can_use_residual_gate_add_npu": "modulate.modulate_residual_npu_triton",
     "residual_gate_add": "sglang.kernels.kda_kernels.residual_gate_add_jit",
     "residual_gate_add_cuda": "sglang.kernels.kda_kernels.residual_gate_add_jit",
+    "residual_gate_add_npu": "modulate.modulate_residual_npu_triton",
     "can_use_residual_gate_add2_cuda": "modulate.residual_gate_add2_jit",
     "residual_gate_add2": "modulate.residual_gate_add2_jit",
     "residual_gate_add2_cuda": "modulate.residual_gate_add2_jit",
@@ -465,7 +471,11 @@ _register(
 )
 _register("sana_wm_spatial_glu", KernelBackend.KDA)
 _register("fused_packed_swiglu_fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
-_register("residual_gate_fp32", KernelBackend.TRITON)
+_register(
+    "residual_gate_fp32",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+)
 _register("apply_matrix_rope", KernelBackend.TRITON, op="matrix_rope")
 _register("fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
 _register("fused_gelu_tanh_cat", KernelBackend.JIT, op="gelu_tanh_cat")
@@ -559,7 +569,19 @@ for _symbol in (
 _register("rmsnorm_scale", KernelBackend.TRITON)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
+_register(
+    "modulate_scale_shift_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="modulate_scale_shift",
+)
 _register("residual_gate_add", KernelBackend.KDA)
+_register(
+    "residual_gate_add_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
+    op="residual_gate_add",
+)
 _register("residual_gate_add2", KernelBackend.JIT)
 for _op, _symbol in (
     ("flux3_fp8_linear", "flux3_clustered_fp8_linear"),

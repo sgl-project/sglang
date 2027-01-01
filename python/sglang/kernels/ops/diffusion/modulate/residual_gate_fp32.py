@@ -76,8 +76,16 @@ def residual_gate_fp32(
     """Compute ``(x.float() + gate.float() * update.float()).to(x.dtype)``.
 
     Unlike ``residual_gate_add``, the product is not rounded to BF16/FP16.
-    The CUDA path accepts contiguous [B,S,D] and a [B or 1,1,D] gate.
+    The CUDA and Ascend NPU paths accept contiguous [B,S,D] and a [B or 1,1,D] gate.
     """
+    if x.device.type == "npu" and not torch.compiler.is_compiling():
+        from sglang.kernels.ops.diffusion.modulate.modulate_residual_npu_triton import (
+            try_residual_gate_fp32_npu,
+        )
+
+        out = try_residual_gate_fp32_npu(x, update, gate)
+        if out is not None:
+            return out
     if (
         x.is_cuda
         and torch.version.hip is None
