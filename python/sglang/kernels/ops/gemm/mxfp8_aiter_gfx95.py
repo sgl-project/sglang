@@ -14,6 +14,9 @@ import torch
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import mxfp8_operand
 from sglang.srt.environ import envs
 
+if torch.version.hip is not None:
+    from aiter import gemm_a8w8_blockscale
+
 
 @cache
 def _aiter_has_preshuffled_mxfp8() -> bool:
@@ -43,8 +46,6 @@ def aiter_mxfp8_blockscaled_linear(
     """Dense linear of the aiter route. input is bf16 (plain or on the fp8 grid, where the per-32
     requant is exact), or fp8 e4m3 with input_scale ue8m0 [M, K/32]. weight_preshuffled: weight is
     aiter's (16, 16) shuffle of the [N, K] weight (aiter_preshuffle_supported)."""
-    from aiter import gemm_a8w8_blockscale
-
     input_2d = input.view(-1, input.shape[-1])
     n = weight.shape[0]
     if input_2d.shape[0] == 0:

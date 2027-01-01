@@ -841,8 +841,8 @@ class TestLoadFromPresharded(CustomTestCase):
             def post_load_weights(self):
                 raise AssertionError("post_load_weights reran on a presharded load")
 
-            def post_load_presharded_weights(self):
-                seen.append(self.weight.detach().clone())
+            def post_load_presharded_weights(self, *, target_device):
+                seen.append((target_device, self.weight.detach().clone()))
 
         loader = PreshardedModelLoader(LoadConfig())
         with tempfile.TemporaryDirectory() as tmp:
@@ -874,7 +874,8 @@ class TestLoadFromPresharded(CustomTestCase):
                 )
 
         self.assertEqual(len(seen), 1)
-        torch.testing.assert_close(seen[0], ref_w)
+        self.assertEqual(seen[0][0], torch.device("cpu"))
+        torch.testing.assert_close(seen[0][1], ref_w)
 
 
 if __name__ == "__main__":

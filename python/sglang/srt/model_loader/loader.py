@@ -2326,8 +2326,12 @@ class PreshardedModelLoader(DefaultModelLoader):
                     from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
                         aiter_preshuffle_enabled,
                     )
+                    from sglang.srt.layers.quantization.fp8_hip import (
+                        flydsl_mxfp8_available,
+                    )
 
                     shard_config["dsv4_aiter_preshuffle"] = aiter_preshuffle_enabled()
+                    shard_config["dsv4_aiter_flydsl"] = flydsl_mxfp8_available()
             # Interleaved MegaAttention queries can have the same shape as plain ones.
             if get_exec().kernel.dsv4_attn_backend == "flashmla_mega":
                 shard_config["dsv4_mega_attention"] = (
@@ -3099,7 +3103,7 @@ class PreshardedModelLoader(DefaultModelLoader):
             # must not run again; the model rebuilds what it keeps outside them.
             post_load = getattr(model, "post_load_presharded_weights", None)
             if post_load is not None:
-                post_load()
+                post_load(target_device=target_device)
 
         return model.eval()
 

@@ -112,23 +112,26 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         self.assertIsNone(layers[2].bound_next)
 
     def test_presharded_hook_matches_post_load_weights(self):
-        for hook, rewrites in (
-            ("post_load_weights", [("ape_hotfix", i) for i in range(3)]),
-            # The checkpoint already holds the rewritten parameters.
-            ("post_load_presharded_weights", []),
-        ):
-            with self.subTest(hook=hook):
+        for presharded in (False, True):
+            with self.subTest(presharded=presharded):
                 events = []
                 model = _TinyModel(events)
-                getattr(model, hook)()
+                if presharded:
+                    model.post_load_presharded_weights(
+                        target_device=torch.device("cuda")
+                    )
+                else:
+                    model.post_load_weights()
                 self._assert_rebuilt(model.model.layers)
-                self.assertEqual(events, rewrites)
+                self.assertEqual(
+                    events, [] if presharded else [("ape_hotfix", i) for i in range(3)]
+                )
 
     def test_nextn_presharded_hook_is_a_noop(self):
         model = _TinyModel([])
         model.model.decoder = model.model.layers[0]
         del model.model.layers
-        model.post_load_presharded_weights()
+        model.post_load_presharded_weights(target_device=torch.device("cuda"))
         self.assertEqual(
             model.model.decoder.self_attn._attn_sink_local.count_nonzero(), 0
         )
@@ -155,7 +158,7 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         c.norm.weight.data.fill_(3.0)
         c.ape_converted = False
         model.compressor = c
-        model.post_load_presharded_weights()
+        model.post_load_presharded_weights(target_device=torch.device("cuda"))
         embed.finish_load.assert_called_once_with(label="layer 1")
         self.assertTrue(embed.host_table.dirty)
         self.assertTrue(c.ape_converted)
@@ -191,7 +194,7 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         self.assertFalse(layer.block_fp8_mxfp8_ready)
         saved = layer.weight.detach().clone()
         layer.weight_scale_inv.copy_(torch.exp2(torch.arange(-8, 8).float().view(4, 4)))
-        model.post_load_presharded_weights()
+        model.post_load_presharded_weights(target_device=torch.device("cuda"))
         self.assertTrue(layer.block_fp8_mxfp8_ready)
         torch.testing.assert_close(layer.weight, saved)
         scales = (
@@ -207,6 +210,21 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             torch.testing.assert_close(
                 layer.weight_scale_inv_swizzled, block_scale_interleave(scales)
             )
+
+    @unittest.skipIf(is_hip(), "FlashInfer requires CUDA")
+    def test_offloaded_scales_are_rebuilt_on_device_then_restored(self):
+        from flashinfer import block_scale_interleave
+
+        model = _TinyModel([])
+        layer = model.model.layers[0].proj = self._block_fp8_layer(
+            Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+        ).cpu()
+        layer.weight_scale_inv.fill_(2)
+        model.post_load_presharded_weights(target_device=torch.device("cuda"))
+        self.assertTrue(layer.block_fp8_mxfp8_ready)
+        self.assertTrue(all(p.device.type == "cpu" for p in layer.parameters()))
+        expected = block_scale_interleave(torch.full((128, 4), 128, dtype=torch.uint8))
+        torch.testing.assert_close(layer.weight_scale_inv_swizzled, expected.cpu())
 
     @unittest.skipUnless(is_hip(), "Native gfx950 MXFP8 layout")
     def test_native_mxfp8_packs_before_copy_only_with_saved_scales(self):
@@ -228,7 +246,7 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
             dst.prepare_presharded_weights(set(saved))
             proj.quant_method._prepare_block_fp8_as_mxfp8(proj)
             dst.load_state_dict(saved)
-            dst.post_load_presharded_weights()
+            dst.post_load_presharded_weights(target_device=torch.device("cuda"))
             self.assertEqual(proj.block_fp8_mxfp8_ready, packed)
             self.assertTrue(
                 torch.equal(
@@ -285,7 +303,7 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         method._prepare_block_fp8_as_mxfp8(attn.wq_b)
         saved = attn.wq_b.weight.detach().clone()
         attn.wq_b.weight_scale_inv.fill_(2)
-        model.post_load_presharded_weights()
+        model.post_load_presharded_weights(target_device=torch.device("cuda"))
         self.assertTrue(attn.wq_b.block_fp8_mxfp8_ready)
         self.assertTrue((attn.wq_b.weight_scale_inv_swizzled == 128).all())
         self.assertTrue(attn.mega_wq_b_permuted)
@@ -338,10 +356,14 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
         self.assertEqual(hashes[0][0], name)
 
     def test_dspark_presharded_hook_rebuilds_stage_caches(self):
-        stage = _PlatformLayer(0, [])
-        DeepseekV4ForCausalLMDSpark.post_load_presharded_weights(
-            SimpleNamespace(stages=[stage])
-        )
+        class TinyDSpark(DeepseekV4ForCausalLMDSpark):
+            def __init__(self):
+                nn.Module.__init__(self)
+                self.stages = nn.ModuleList([_PlatformLayer(0, [])])
+
+        model = TinyDSpark()
+        model.post_load_presharded_weights(target_device=torch.device("cuda"))
+        stage = model.stages[0]
         torch.testing.assert_close(
             stage._input_layernorm_weight_bf16,
             torch.tensor([1.0, 2.0], dtype=torch.bfloat16),
@@ -350,6 +372,7 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
     def test_v41_layout_key_distinguishes_attention_quantization_and_group_slots(self):
         from sglang.kernels.ops.gemm import mxfp8_aiter_gfx95
         from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization import fp8_hip
 
         loader = PreshardedModelLoader(LoadConfig())
         config = SimpleNamespace(
@@ -380,12 +403,20 @@ class TestDeepseekV4PreshardedPostLoad(CustomTestCase):
                 mock.patch.object(
                     mxfp8_aiter_gfx95, "_aiter_has_preshuffled_mxfp8"
                 ) as support,
+                mock.patch.object(
+                    fp8_hip, "_flydsl_mxfp8_module", return_value=None
+                ) as flydsl,
             ):
                 native = loader._collect_shard_config(config)
                 backend.return_value = Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER
                 support.return_value = True
                 with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(False):
                     unshuffled = loader._collect_shard_config(config)
+                    flydsl.return_value = object()
+                    self.assertNotEqual(
+                        unshuffled, loader._collect_shard_config(config)
+                    )
+                    flydsl.return_value = None
                 self.assertNotEqual(native, unshuffled)
                 with envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(True):
                     self.assertNotEqual(

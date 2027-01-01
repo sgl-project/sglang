@@ -165,6 +165,10 @@ def _flydsl_mxfp8_module():
     return mxfp8_flydsl_gfx95
 
 
+def flydsl_mxfp8_available() -> bool:
+    return _flydsl_mxfp8_module() is not None
+
+
 def _prepare_flydsl_mxfp8(layer: torch.nn.Module) -> None:
     """
     Weight scales in mxfp8_flydsl_gfx95's layout when the kernel takes this weight;
@@ -175,7 +179,7 @@ def _prepare_flydsl_mxfp8(layer: torch.nn.Module) -> None:
         k % 128
         or n % 8
         or not layer.weight.is_contiguous()
-        or _flydsl_mxfp8_module() is None
+        or not flydsl_mxfp8_available()
     ):
         layer.weight_scale_mx_flydsl = None
         return

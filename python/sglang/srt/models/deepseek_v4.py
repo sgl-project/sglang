@@ -5876,8 +5876,10 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
         self._refresh_layer_caches()
 
-    def post_load_presharded_weights(self) -> None:
+    def post_load_presharded_weights(self, *, target_device: torch.device) -> None:
         """Restore runtime state without rewriting the saved weights."""
+        from sglang.srt.model_loader.loader import device_loading_context
+
         for module in self.modules():
             method = getattr(module, "quant_method", None)
             if isinstance(method, Fp8LinearMethod) and method.block_fp8_as_mxfp8:
@@ -5889,7 +5891,9 @@ class DeepseekV4ForCausalLM(
                     or backend.is_flashinfer_cutlass()
                     or backend.is_flashinfer_cutedsl()
                 ):
-                    method._prepare_block_fp8_as_mxfp8(module)
+                    # CPU offload restored the original placement after the quant pass.
+                    with device_loading_context(module, target_device):
+                        method._prepare_block_fp8_as_mxfp8(module)
             elif isinstance(module, MQALayer):
                 module.setup_mega_attention(presharded=True)
             elif isinstance(module, Compressor):

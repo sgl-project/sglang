@@ -1197,8 +1197,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
 
-    # Only derived caches: a presharded load needs all of it.
-    post_load_presharded_weights = post_load_weights
+    def post_load_presharded_weights(self, *, target_device: torch.device) -> None:
+        self.post_load_weights()
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set
