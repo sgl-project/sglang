@@ -390,6 +390,13 @@ trade file size and fidelity at the same `output_compression`/`output_quality`.
 Send it at the top level of a JSON body or as a multipart form field;
 `sglang generate` takes `--x264-preset`.
 
+When the frames are on a CUDA GPU, the server converts them to yuv420p there
+(BT.601 limited range, the conversion ffmpeg applies to RGB input) and pipes
+that to libx264; frames with an odd width or height are piped as RGB. Set
+`SGLANG_DIFFUSION_DISABLE_GPU_YUV420P=1` on the server to pipe RGB frames and
+let ffmpeg convert them on the CPU, which is slower; the MP4s differ only by
+rounding.
+
 **List videos**
 
 **Endpoint:** `GET /v1/videos`
