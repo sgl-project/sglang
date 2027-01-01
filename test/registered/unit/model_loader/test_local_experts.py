@@ -27,6 +27,8 @@ from sglang.srt.model_loader.weight_utils import (
     buffered_multi_thread_safetensors_weights_iterator,
     safetensors_weights_iterator,
 )
+from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -98,24 +100,31 @@ class _Moe(FusedMoE):
         return self._stored
 
 
-def _fused_moe(rank: int, every_expert_params=()) -> FusedMoE:
-    """Rank `rank` of EP2 storing 2 of 4 routed experts, without FusedMoE's
-    distributed setup."""
-    layer = FusedMoE.__new__(FusedMoE)
-    nn.Module.__init__(layer)
-    layer.quant_method = None
-    layer.uses_expert_location = False
-    layer._num_global_routed = 4
-    layer._num_local_routed = 2
-    layer.num_local_experts = 2
-    layer._expert_storage_rank = rank
-    layer._has_fused_shared = False
-    for name, rows in (("w13_weight", 2), ("w13_input_scale", 4)):
-        param = nn.Parameter(torch.empty(rows, 2), requires_grad=False)
-        param.weight_loader = layer.weight_loader
-        param._sglang_require_global_experts = name in every_expert_params
-        layer.register_parameter(name, param)
-    return layer
+def _fused_moe(ep_rank: int) -> FusedMoE:
+    """EP rank `ep_rank` of 2, storing 4 of 8 routed experts."""
+    publish(
+        ServerArgs(
+            model_path="dummy",
+            device="cpu",
+            tp_size=2,
+            ep_size=2,
+            moe_runner_backend="triton",
+        ),
+        role="test",
+        ranks=SpawnRanks(world_rank=ep_rank),
+    )
+    return FusedMoE(
+        num_experts=8, hidden_size=16, intermediate_size=32, layer_id=0, top_k=1
+    )
+
+
+def _add_every_expert_param(layer: FusedMoE) -> None:
+    """Like ModelOpt NVFP4's input scales: one entry per checkpoint expert on
+    every rank."""
+    param = nn.Parameter(torch.ones(8, 2), requires_grad=False)
+    param.weight_loader = layer.weight_loader
+    param._sglang_require_global_experts = True
+    layer.register_parameter("w13_input_scale", param)
 
 
 class _NotMoe(nn.Module):
@@ -363,20 +372,6 @@ class OtherRankExpertsTest(CustomTestCase):
         self.assertTrue(all(p is passed[0] for p in passed[:3]))
         self.assertTrue(all(p is passed[3] for p in passed[3:]))
 
-    def test_tensors_of_every_expert_do_not_hide_the_stored_experts(self):
-        # ModelOpt NVFP4 keeps every expert's input scale on every rank.
-        for rank, stored in ((0, {0, 1}), (1, {2, 3})):
-            with self.subTest(rank=rank):
-                layer = _fused_moe(rank, every_expert_params=("w13_input_scale",))
-                self.assertEqual(layer.stored_checkpoint_expert_ids(), stored)
-        layer = _fused_moe(0, every_expert_params=("w13_weight", "w13_input_scale"))
-        self.assertIsNone(layer.stored_checkpoint_expert_ids())
-
-    def test_layer_with_its_own_loader_reads_every_expert(self):
-        layer = _fused_moe(0)
-        layer.w13_weight.weight_loader = lambda *args, **kwargs: None
-        self.assertIsNone(layer.stored_checkpoint_expert_ids())
-
     def test_only_moe_layers_report_their_experts(self):
         model = _model(frozenset({0, 1}))
         model.layers[1].add_module("other", _NotMoe())
@@ -396,6 +391,32 @@ class OtherRankExpertsTest(CustomTestCase):
         guess = other_rank_experts(named)
         self.assertTrue(guess("model.layers.1.mlp.experts.2.w1.weight"))
         self.assertFalse(guess("model.layers.7.mlp.experts.2.w1.weight"))
+
+
+class StoredCheckpointExpertIdsTest(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def test_tensors_of_every_expert_do_not_hide_the_stored_experts(self):
+        for ep_rank, stored in ((0, {0, 1, 2, 3}), (1, {4, 5, 6, 7})):
+            with self.subTest(ep_rank=ep_rank):
+                layer = _fused_moe(ep_rank)
+                self.assertEqual(layer.stored_checkpoint_expert_ids(), stored)
+                _add_every_expert_param(layer)
+                self.assertEqual(layer.stored_checkpoint_expert_ids(), stored)
+
+    def test_layer_whose_tensors_all_hold_every_expert_reads_every_expert(self):
+        layer = _fused_moe(0)
+        _add_every_expert_param(layer)
+        for param in layer.parameters(recurse=False):
+            param._sglang_require_global_experts = True
+        self.assertIsNone(layer.stored_checkpoint_expert_ids())
+
+    def test_layer_with_its_own_loader_reads_every_expert(self):
+        layer = _fused_moe(0)
+        layer.w13_weight.weight_loader = lambda *args, **kwargs: None
+        self.assertIsNone(layer.stored_checkpoint_expert_ids())
 
 
 if __name__ == "__main__":
