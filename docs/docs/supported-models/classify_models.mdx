@@ -64,7 +64,7 @@ POST /v1/classify
 - `data`: Array of classification results
   - `index`: Index of the result
   - `label`: Predicted class label, or one label per input token for token classifiers
-  - `probs`: Array of probabilities for each class, or one such array per input token for token classifiers
+  - `probs`: Array of probabilities for each class (raw scores for regression models), or one such array per input token for token classifiers
   - `num_classes`: Total number of classes
 - `usage`: Token usage information
   - `prompt_tokens`: Number of input tokens
@@ -76,13 +76,20 @@ POST /v1/classify
 
 When the model's `config.json` sets `"problem_type": "multi_label_classification"`, `/v1/classify` applies an elementwise sigmoid to the logits and returns an independent probability for each class in `probs`. These probabilities do not need to sum to one. For example, logits `[2.0, 2.0]` produce approximately `[0.880797, 0.880797]`, so both classes can be positive.
 
-`label` remains the top-scoring class for response compatibility. To select multiple labels, apply your chosen thresholds to the complete `probs` vector. Models with another or unspecified `problem_type` continue to use softmax.
+`label` remains the top-scoring class for response compatibility. To select multiple labels, apply your chosen thresholds to the complete `probs` vector. Other models use softmax, except for the single-output and regression models described below.
+
+### Single-output and regression models
+
+- When the model returns one score, as reward models and single-logit classifiers do, `probs` contains the sigmoid of that score. For example, a score of `4.25` produces approximately `[0.985936]`. `label` is always the first label.
+- When `config.json` sets `"problem_type": "regression"`, `probs` contains the raw model outputs, with no activation. The values can be negative or greater than one.
+
+To get the raw score of a reward model, use the native `/classify` endpoint.
 
 ### Token classification
 
 When every declared architecture ends in `ForTokenClassification`, the checkpoint is treated as a token classifier. If the served model returns one row of class scores per input token, `/v1/classify` returns one prediction per token:
 
-- `probs` has shape `[num_tokens, num_classes]`, with one row per input token, including special tokens added by the tokenizer, and one column per label in `id2label`. Each row uses softmax, or an elementwise sigmoid for multi-label models as described above.
+- `probs` has shape `[num_tokens, num_classes]`, with one row per input token, including special tokens added by the tokenizer, and one column per label in `id2label`. Each row uses the same activation rules as described above.
 - `label` lists the top-scoring class for each token. For multi-label models, apply your thresholds to each row of `probs`.
 
 ```json Config
