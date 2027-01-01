@@ -70,7 +70,6 @@ def _fp8_rowmajor_partial(
     tl.store(P + pk * M * N + m[:, None] * N + n[None, :], acc, mask=m[:, None] < M)
 
 
-
 # Mid-M verify (129..512 rows, TP4 c58 bs=17..64): 3D M-tiled FP8 GEMMs with in-kernel scaling for SK=1.
 # (N, K) -> list of (max_m, (TILE_M, BN, BK, SK, warps, stages))
 MID_CONFIGS = {
@@ -141,9 +140,8 @@ def _fp8_rowmajor_3d(
         y = (acc * xs[:, None] * ws[None, :]).to(tl.bfloat16)
         tl.store(P + m[:, None] * N + n[None, :], y, mask=m[:, None] < M)
     else:
-        tl.store(
-            P + pk * M * N + m[:, None] * N + n[None, :], acc, mask=m[:, None] < M
-        )
+        tl.store(P + pk * M * N + m[:, None] * N + n[None, :], acc, mask=m[:, None] < M)
+
 
 @triton.jit
 def _sum_scaled(P, XS, WS, Y, M, N: tl.constexpr, SK: tl.constexpr, B: tl.constexpr):
@@ -205,17 +203,47 @@ def fp8_gemm(xq: torch.Tensor, xs: torch.Tensor, fp8_weight) -> torch.Tensor:
         if sk == 1:
             y = torch.empty((m, n), device=xq.device, dtype=torch.bfloat16)
             _fp8_rowmajor_3d[(n // bn, 1, gm)](
-                xq, wq, y, m, n, k, bm, bn, bk, 1, True, xs, ws,
-                num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16,
+                xq,
+                wq,
+                y,
+                m,
+                n,
+                k,
+                bm,
+                bn,
+                bk,
+                1,
+                True,
+                xs,
+                ws,
+                num_warps=warps,
+                num_stages=stages,
+                matrix_instr_nonkdim=16,
             )
             return y
         p = torch.empty((sk, m, n), device=xq.device, dtype=torch.float32)
         _fp8_rowmajor_3d[(n // bn, sk, gm)](
-            xq, wq, p, m, n, k, bm, bn, bk, sk, False, xs, ws,
-            num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16,
+            xq,
+            wq,
+            p,
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            bk,
+            sk,
+            False,
+            xs,
+            ws,
+            num_warps=warps,
+            num_stages=stages,
+            matrix_instr_nonkdim=16,
         )
         y = torch.empty((m, n), device=xq.device, dtype=torch.bfloat16)
-        _sum_scaled[(triton.cdiv(m * n, 512),)](p, xs, ws, y, m, n, sk, 512, num_warps=4)
+        _sum_scaled[(triton.cdiv(m * n, 512),)](
+            p, xs, ws, y, m, n, sk, 512, num_warps=4
+        )
         return y
     bn, bk, sk, warps, stages = CONFIGS[(n, k, _bm(m))]
     p = torch.empty((sk, m, n), device=xq.device, dtype=torch.float32)
@@ -256,8 +284,22 @@ def fp8_gemm_partials(xq: torch.Tensor, fp8_weight):
         gm = triton.cdiv(m, bm)
         partials = torch.empty((sk, m, n), device=xq.device, dtype=torch.float32)
         _fp8_rowmajor_3d[(n // bn, sk, gm)](
-            xq, wq, partials, m, n, k, bm, bn, bk, sk, False, ws, ws,
-            num_warps=warps, num_stages=stages, matrix_instr_nonkdim=16,
+            xq,
+            wq,
+            partials,
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            bk,
+            sk,
+            False,
+            ws,
+            ws,
+            num_warps=warps,
+            num_stages=stages,
+            matrix_instr_nonkdim=16,
         )
         return partials, ws, sk
     bm = _bm(m)

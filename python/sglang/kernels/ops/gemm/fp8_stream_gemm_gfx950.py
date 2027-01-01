@@ -16,7 +16,9 @@ import torch
 
 from sglang.srt.distributed.device_communicators.cuda_wrapper import find_loaded_library
 
-_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fp8_stream_gemm_gfx950.hip")
+_SRC = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "fp8_stream_gemm_gfx950.hip"
+)
 
 # Supported (N, K) -> (BN, SK, block_threads)
 _SHAPES: dict[tuple[int, int], tuple[int, int, int]] = {
@@ -25,7 +27,9 @@ _SHAPES: dict[tuple[int, int], tuple[int, int, int]] = {
 }
 
 _hip = None
-_modules: dict[int, tuple[ctypes.c_void_p, dict[tuple[int, int, int], ctypes.c_void_p]]] = {}
+_modules: dict[
+    int, tuple[ctypes.c_void_p, dict[tuple[int, int, int], ctypes.c_void_p]]
+] = {}
 
 
 def _hip_lib():
@@ -34,7 +38,11 @@ def _hip_lib():
         torch.cuda.current_device()
         h = ctypes.CDLL(find_loaded_library("libamdhip64") or "libamdhip64.so")
         h.hipModuleLoad.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-        h.hipModuleGetFunction.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+        h.hipModuleGetFunction.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+        ]
         h.hipModuleLaunchKernel.argtypes = (
             [ctypes.c_void_p] + [ctypes.c_uint] * 7 + [ctypes.c_void_p] * 3
         )
@@ -45,7 +53,9 @@ def _hip_lib():
 def _is_gfx950(device: torch.device) -> bool:
     if torch.version.hip is None or not torch.cuda.is_available():
         return False
-    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx950"
+    return (
+        torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx950"
+    )
 
 
 def _get_kernels(device: torch.device):

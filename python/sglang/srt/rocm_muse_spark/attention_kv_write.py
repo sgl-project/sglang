@@ -23,8 +23,8 @@ from typing import NamedTuple
 import torch
 
 from sglang.kernels.ops.attention.qk_norm_rope_cache import (
-    qk_norm_rope_cache,
     fp8_qkv_proj_qk_norm_rope_cache,
+    qk_norm_rope_cache,
     qkv_proj_qk_norm_rope_cache,
 )
 from sglang.srt.environ import envs
@@ -248,7 +248,8 @@ def fp8_qkv_proj_norm_rope_kv_write(
         not _USE_TLX_QK_NORM_ROPE
         and 0 < xq.shape[0] <= QK_ROPE_CACHE_MAX_ROWS
         and attention.use_o_gate
-        and qkv_fp8[0].shape[0] == (2 * attention.num_heads + 2 * attention.num_kv_heads) * 64
+        and qkv_fp8[0].shape[0]
+        == (2 * attention.num_heads + 2 * attention.num_kv_heads) * 64
         and attention.qkv_proj.bias is None
         and not attention.qkv_proj.gather_output
         and _attention_shape_ok(attention, forward_batch)

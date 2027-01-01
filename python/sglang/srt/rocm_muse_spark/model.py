@@ -1405,7 +1405,9 @@ class MuseSpark1xMoE(nn.Module):
             )
             if skip_post_expert_proj:
                 return output
-            return self.unpool(output, prefill_fp8=prefill_fp8, verify_fp8=target_verify)
+            return self.unpool(
+                output, prefill_fp8=prefill_fp8, verify_fp8=target_verify
+            )
         push = (
             sp_push_target(sp.padded, self.experts.expert_hidden_size * 2)
             if sp is not None
@@ -1932,7 +1934,9 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 skip_post_expert_proj=fold_unpool,
             )
             if fold_unpool:
-                ffn_output = self.mlp.unpool_partials(ffn_output, verify_fp8=target_verify)
+                ffn_output = self.mlp.unpool_partials(
+                    ffn_output, verify_fp8=target_verify
+                )
         else:
             ffn_output = self.mlp(ffn_input)
         if ffn_boundary is None:
