@@ -104,7 +104,7 @@ def main():
             r["conc"],
             f"{r['median_ttft'] * 1000:.4f}",
             f"{r['median_tpot'] * 1000:.4f}",
-            f"{r['median_intvty']:.4f}",
+            f"{r['median_intvty']:.4f}" if r["median_intvty"] is not None else "n/a",
             f"{r['median_e2el']:.4f}",
             f"{r['tput_per_gpu']:.4f}",
             f"{r['output_tput_per_gpu']:.4f}",
