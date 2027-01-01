@@ -96,6 +96,28 @@ class TestRequestLoggerMultimodal(CustomTestCase):
             },
         )
 
+    def test_received_log_decodes_input_ids_without_mutating_request(self):
+        # Logging must not write decoded text back onto the live request:
+        # downstream processing would then count sentinel literals such as
+        # <image> in that text as multimodal placeholders.
+        tokenizer = mock.Mock()
+        tokenizer.decode.side_effect = lambda ids, skip_special_tokens=False: (
+            "<image>" + "-".join(str(i) for i in ids)
+        )
+        logger, target = _logger(level=2, fmt="text")
+        req = GenerateReqInput(input_ids=[1, 2], image_data=IMAGE_URL, rid="rid-ids")
+        req.normalize_batch_and_arguments()
+        logger.log_received_request(req, tokenizer)
+        self.assertIsNone(req.text)
+        self.assertIn("<image>1-2", _lines(target)[0])
+
+        batch = GenerateReqInput(input_ids=[[1, 2], [3]], rid=["rid-a", "rid-b"])
+        batch.normalize_batch_and_arguments()
+        logger.log_received_request(batch, tokenizer)
+        self.assertIsNone(batch.text)
+        self.assertIn("<image>1-2", _lines(target)[1])
+        self.assertIn("<image>3", _lines(target)[1])
+
     def test_openai_chat_log_counts_content_parts(self):
         chat = ChatCompletionRequest(
             model="m",
