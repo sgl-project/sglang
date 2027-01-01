@@ -2,9 +2,6 @@
 ``x @ W.T`` as split-K partials and runs the consumer's epilogue in the program that finishes each tile.
 
 * ``triton_splitk_partial``: one program's split-K partial with ``_dense_partial``'s ``tl.dot`` loop (same bits).
-* ``use_tlx_loop``: whether the fused kernels compile the TLX main loop (``splitk_tlx.tlx_splitk_partial``, direct-to-LDS
-  loads) or ``triton_splitk_partial``, from ``SGLANG_USE_TLX_SPLITK_LOOP``. Both give the same bits, so the switch is a
-  pure A/B of the two loops.
 * Handoff between the programs of a tile: partials are stored write-through (``.wt``); each thread waits for its
   stores (``wait_stores``) before the workgroup barrier and the tile's ticket, a device-scope atomic, which the hardware
   performs past every XCD's L2; the program that finishes the tile reads the partials with ``.cv``. No L2 writeback or
@@ -19,7 +16,6 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
-from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -76,11 +72,6 @@ def tlx_available() -> bool:
     return True
 
 
-def use_tlx_loop() -> bool:
-    """``SGLANG_USE_TLX_SPLITK_LOOP``, unless this Triton has no TLX."""
-    return envs.SGLANG_USE_TLX_SPLITK_LOOP.get() and tlx_available()
-
-
 def lds_bases(bm: int, bn: int, bk: int):
     """The TLX loop's LDS layout bases (hashable constexprs); placeholders for the Triton loop."""
     if not tlx_available():
@@ -100,8 +91,7 @@ def fused_splitk_supported(device_index: int) -> bool:
 
 def fused_splitk_enabled(x: torch.Tensor) -> bool:
     return (
-        envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.get()
-        and x.is_cuda
+        x.is_cuda
         and torch.version.hip is not None
         and fused_splitk_supported(
             x.device.index

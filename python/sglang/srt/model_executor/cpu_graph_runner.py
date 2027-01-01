@@ -598,6 +598,7 @@ def register_fake_ops(tp_size: int):
         "fused_add_layernorm_cpu",
         "l2norm_cpu",
         "fused_rmsnorm_gated_cpu",
+        "mamba_gated_rmsnorm_cpu",
         "shared_expert_cpu",
         "causal_conv1d_update_cpu",
         "causal_conv1d_fwd_cpu",
@@ -625,6 +626,89 @@ def register_fake_ops(tp_size: int):
     @register_cpu_compile_fake("fused_dual_residual_rmsnorm_cpu")
     def _(x, residual, w1, w2, eps):
         return torch.empty_like(x), torch.empty_like(x)
+
+    @register_cpu_compile_fake("mhc_pre_cpu")
+    def _(
+        residual,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_weight=None,
+        norm_eps=None,
+        eps_outside_sqrt=False,
+        n_splits_pre=32,
+    ):
+        num_tokens, hc_mult, hidden_size = residual.shape
+        post_mix = residual.new_empty((num_tokens, hc_mult, 1), dtype=torch.float32)
+        comb_mix = residual.new_empty(
+            (num_tokens, hc_mult, hc_mult), dtype=torch.float32
+        )
+        layer_input = residual.new_empty((num_tokens, hidden_size))
+        return post_mix, comb_mix, layer_input
+
+    @register_cpu_compile_fake("mhc_post_cpu")
+    def _(x, residual, post_layer_mix, comb_res_mix):
+        return torch.empty_like(residual)
+
+    @register_cpu_compile_fake("mhc_fused_post_pre_cpu")
+    def _(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_weight=None,
+        norm_eps=None,
+        eps_outside_sqrt=False,
+    ):
+        num_tokens, hc_mult, hidden_size = residual.shape
+        cur_residual = torch.empty_like(residual)
+        post_mix = residual.new_empty((num_tokens, hc_mult, 1), dtype=torch.float32)
+        comb_mix = residual.new_empty(
+            (num_tokens, hc_mult, hc_mult), dtype=torch.float32
+        )
+        layer_input = residual.new_empty((num_tokens, hidden_size))
+        return cur_residual, post_mix, comb_mix, layer_input
+
+    @register_cpu_compile_fake("hc_split_sinkhorn_cpu")
+    def _(mixes, hc_scale, hc_base, sinkhorn_iters, eps):
+        b, s, _ = mixes.shape
+        pre = mixes.new_empty((b, s, 4), dtype=torch.float32)
+        post = mixes.new_empty((b, s, 4), dtype=torch.float32)
+        comb = mixes.new_empty((b, s, 4, 4), dtype=torch.float32)
+        return pre, post, comb
+
+    @register_cpu_compile_fake("hc_mix_stats_sinkhorn_cpu")
+    def _(
+        x_flat,
+        fn,
+        hc_scale,
+        hc_base,
+        sinkhorn_iters,
+        rms_eps,
+        hc_eps,
+    ):
+        num_tokens = x_flat.shape[0]
+        pre = x_flat.new_empty((num_tokens, 4), dtype=torch.float32)
+        post = x_flat.new_empty((num_tokens, 4), dtype=torch.float32)
+        comb = x_flat.new_empty((num_tokens, 4, 4), dtype=torch.float32)
+        return pre, post, comb
+
+    @register_cpu_compile_fake("hc_combine_cpu")
+    def _(x_flat, pre):
+        return x_flat.new_empty((x_flat.shape[0], x_flat.shape[1] // 4))
 
     @register_cpu_compile_fake("fused_qk_gemma_rmsnorm_cpu")
     def _(q, k, q_weight, k_weight, eps, head_dim):
@@ -760,24 +844,19 @@ def register_fake_ops(tp_size: int):
         v_input = k_input.narrow(-1, 0, kv_lora_rank)
         return q_input, k_input, v_input
 
-    def get_n_size(mat2, is_vnni):
-        tile_n = 16
-        if mat2.dtype == torch.float32:
-            return mat2.shape[1]
-        if not is_vnni and mat2.dim() == 2 and mat2.shape[0] < tile_n:
-            return mat2.shape[1]
-        return mat2.shape[0]
-
     @register_cpu_compile_fake("weight_packed_linear")
-    def _(mat1, mat2, bias, is_vnni):
-        N = get_n_size(mat2, is_vnni)
-        # The non-FMA kernel flattens leading dimensions for GEMM and restores
-        # them before returning. The FP32/FMA path only accepts a 2D mat1.
-        output_shape = (
-            list(mat1.shape) if mat2.dtype != torch.float32 else [mat1.shape[0], N]
+    def _(mat1, mat2, bias, is_vnni, out_dtype=None):
+        output_shape = list(mat1.shape)
+        output_shape[-1] = mat2.shape[0]
+        return mat1.new_empty(
+            output_shape, dtype=out_dtype if out_dtype is not None else mat1.dtype
         )
-        output_shape[-1] = N
-        return mat1.new_empty(output_shape)
+
+    @register_cpu_compile_fake("linear_bf16_fp32_cpu")
+    def _(mat1, mat2, bias=None):
+        output_shape = list(mat1.shape)
+        output_shape[-1] = mat2.shape[0]
+        return mat1.new_empty(output_shape, dtype=torch.float32)
 
     @register_cpu_compile_fake("per_token_quant_int8_cpu")
     def _(input):
@@ -1058,8 +1137,12 @@ def register_fake_ops(tp_size: int):
         use_qk_l2norm_in_kernel,
         initial_state_indices,
         eps=1e-6,
+        out=None,
+        A_log=None,
+        dt_bias=None,
+        beta_is_raw=False,
     ):
-        output = torch.empty_like(value)
+        output = out if out is not None else torch.empty_like(value)
         assert initial_state is not None
         return output
 
