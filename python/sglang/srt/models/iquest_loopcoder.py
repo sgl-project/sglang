@@ -136,8 +136,14 @@ class LoopGateProjection(nn.Module):
             and q.dtype == torch.bfloat16
             and global_attn_output.dtype == torch.bfloat16
             and local_attn_output.dtype == torch.bfloat16
-            and isinstance(proj, ColumnParallelLinear)
+            and type(proj) is ColumnParallelLinear
             and isinstance(proj.quant_method, UnquantizedLinearMethod)
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not self._forward_pre_hooks
+            and not self._forward_hooks
+            and not proj._forward_pre_hooks
+            and not proj._forward_hooks
             and proj.weight.dtype == torch.bfloat16
             and proj.weight.is_cuda
             and (proj.bias is None or proj.bias.dtype == torch.bfloat16)
@@ -165,7 +171,7 @@ class LoopGateProjection(nn.Module):
             )
         num_tokens = q.shape[0]
         q_reshaped = q.view(num_tokens, self.num_heads, self.head_dim).transpose(0, 1)
-        gate = self.forward(q_reshaped)
+        gate = self(q_reshaped)
         return global_attn_output * gate + local_attn_output * (1 - gate)
 
 

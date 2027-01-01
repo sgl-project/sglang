@@ -9,13 +9,14 @@ from humming.schema import BaseWeightSchema, HummingWeightSchema
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import get_moe_a2a_backend
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.layers.moe.utils import MoeRunnerBackend, is_moe_runner_backend_explicit
+from sglang.srt.runtime_context import get_exec, get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
 
-def humming_is_layer_skipped(config: dict[str, Any], prefix: str):
+def humming_is_layer_skipped(config: dict[str, Any] | None, prefix: str):
     if not config:
         return True
 
@@ -102,14 +103,26 @@ def make_humming_deepep_input_schema(
     return input_schema
 
 
+def humming_input_schema(layer: FusedMoE) -> HummingInputSchema:
+    """Use W4A8 for auto-selected Hopper MXFP4 and preserve explicit settings."""
+    input_quant_config = envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG.get()
+    if (
+        input_quant_config is None
+        and get_platform().is_sm90
+        and not is_moe_runner_backend_explicit(MoeRunnerBackend.HUMMING)
+    ):
+        return HummingInputSchema(
+            a_dtype="float8e4m3", input_scale_group_size=32, input_scale_dtype="float32"
+        )
+    if humming_is_layer_skipped(input_quant_config, layer.layer_name):
+        return HummingInputSchema()
+    # TODO: read input_quant_config from quant_config
+    return HummingInputSchema.from_config(input_quant_config)
+
+
 def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
     weight_schema = BaseWeightSchema.from_config(quant_config)
-    input_quant_config = envs.SGLANG_HUMMING_INPUT_QUANT_CONFIG.get() or {}
-    if humming_is_layer_skipped(input_quant_config, layer.layer_name):
-        input_schema = HummingInputSchema()
-    else:
-        # TODO: read input_quant_config from quant_config
-        input_schema = HummingInputSchema.from_config(input_quant_config)
+    input_schema = humming_input_schema(layer)
 
     use_deepep_fp8_dispatch = configure_humming_deepep_dispatch(layer)
 

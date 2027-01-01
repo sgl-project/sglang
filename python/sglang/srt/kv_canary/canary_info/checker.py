@@ -7,11 +7,10 @@ from typing import TYPE_CHECKING, Final, Optional, Sequence
 
 from sglang.kernels.ops.kv_canary.consts import (
     U64_MASK,
-    canary_chain_extend_hash,
-    canary_chain_initial_hash,
     canary_info,
 )
 from sglang.srt.kv_canary.canary_info.digest import sampling_digest
+from sglang.srt.kv_canary.prefix import ExpectedPrefix
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_params import SamplingParams
@@ -58,10 +57,9 @@ class CanaryInfoChecker:
 
         self._rid = rid
         self._sampling_digest = sampling_digest(sampling_params)
-        self._canary_prefix_hash = canary_chain_initial_hash()
-        self._position = 0
+        self._prefix = ExpectedPrefix()
         for token_id in prompt_ids:
-            self._extend(int(token_id))
+            self._prefix.append(int(token_id))
 
     @property
     def rid(self) -> str:
@@ -69,10 +67,10 @@ class CanaryInfoChecker:
 
     @property
     def position(self) -> int:
-        return self._position
+        return self._prefix.length
 
     def expected(self, token_id: int) -> int:
-        return canary_info(self._canary_prefix_hash, token_id, self._sampling_digest)
+        return canary_info(self._prefix.digest, token_id, self._sampling_digest)
 
     def advance(
         self, token_id: int, value: Optional[int]
@@ -83,12 +81,12 @@ class CanaryInfoChecker:
         if actual != expected:
             return CanaryInfoMismatch(
                 rid=self._rid,
-                position=self._position,
+                position=self._prefix.length,
                 token_id=token_id,
                 expected=expected,
                 actual=actual,
             )
-        self._extend(token_id)
+        self._prefix.append(token_id)
         return None
 
     def advance_many(
@@ -100,9 +98,3 @@ class CanaryInfoChecker:
             if (mismatch := self.advance(token_id, value)) is not None:
                 return mismatch
         return None
-
-    def _extend(self, token_id: int) -> None:
-        self._canary_prefix_hash = canary_chain_extend_hash(
-            self._canary_prefix_hash, token_id, self._position
-        )
-        self._position += 1
