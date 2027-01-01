@@ -812,14 +812,30 @@ class EmbeddingCacheController:
             raise
 
     def wait_load_to_device(self, handles: List[AsyncCopyHandle]):
-        """Wait for async GPU copies and release pool pins."""
+        """Drain the batch and release pins only for confirmed completions."""
+        completed = []
+        first_error = None
         for handle in handles:
-            handle.wait()
+            try:
+                handle.wait()
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+                # A failed wait alone cannot prove the device has stopped reading.
+                try:
+                    if not handle.is_complete():
+                        continue
+                except Exception:
+                    continue
+            completed.append(handle)
+
         with self.lock:
-            for handle in handles:
+            for handle in completed:
                 entry = self.entries.get(handle.entry_hash)
                 if entry is not None:
                     self._unpin_read(entry)
+        if first_error is not None:
+            raise first_error
 
     def get_pool_views(
         self, mm_hashes: List[str]
