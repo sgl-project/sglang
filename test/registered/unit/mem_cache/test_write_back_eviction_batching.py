@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import BackupKV
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.tree_core_registry import _TREE_CORE_REGISTRY
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -42,6 +43,9 @@ from sglang.test.hicache_write_back_fixtures import (
     insert_seq,
     match_seq,
     write_back_cache,
+)
+from sglang.test.kits.unified_radix_cache.unified_tree_core_inspector import (
+    UnifiedTreeCoreInspector,
 )
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import storage_tree_slots
@@ -536,6 +540,140 @@ class _WriteBackBatchingSuite:
         atexit.unregister(cache.shutdown)
         self.addCleanup(cache.host_pool_group.destroy)
         return cache, allocator
+
+    def _inspected_shared_host_window_cache(self):
+        """The shared-host window cache with a TreeCore that exposes host_lock_ref."""
+
+        def python_inspector_factory(params, components):
+            return UnifiedTreeCoreInspector(params, components)
+
+        def rust_inspector_factory(params, _components):
+            from sglang.test.kits.unified_radix_cache.rust_unified_tree_core_inspector import (
+                RustUnifiedTreeCoreInspector,
+            )
+
+            return RustUnifiedTreeCoreInspector(params)
+
+        with mock.patch.dict(
+            _TREE_CORE_REGISTRY,
+            {"python": python_inspector_factory, "rust": rust_inspector_factory},
+        ):
+            return self._shared_host_window_cache()
+
+    def _full_host_lock_ref(self, cache, node_id):
+        return cache.tree_core.get_component_host_lock_ref(node_id, ComponentType.FULL)
+
+    def _component_only_write_back_leaf(self):
+        """A write-back leaf whose Full KV is already on host and whose window is device-only."""
+        cache, allocator = self._inspected_shared_host_window_cache()
+        window = cache.window_slots()[0]
+        key = RadixKey(array("q", [41, 42]))
+        value = allocator.alloc(2)
+        allocator.storage.free_units(cache.window_sub_pool_of_slot(window), value[:1])
+        first = InsertParams(key=key, value=value)
+        first.set_evicted_seqlen(window, 1)
+        cache.insert(first)
+        self.assertEqual(cache.evict(EvictParams(num_tokens=2)).num_tokens_evicted, 2)
+        self.assertEqual(cache.evict_host(1, window), 1)
+        leaf = cache.insert(
+            InsertParams(key=key[:1], value=allocator.alloc(1))
+        ).last_device_node
+        self.assertTrue(cache.tree_core.is_backuped(leaf))
+        self.assertTrue(cache.tree_core.needs_incremental_component_backup(leaf))
+        device_value, comp_xfers = cache.tree_core.build_backup_spec(leaf)
+        self.assertEqual(device_value.numel(), 0)
+        self.assertTrue(comp_xfers)
+        self.assertEqual(self._full_host_lock_ref(cache, leaf), 0)
+        return cache, leaf
+
+    def test_component_only_write_back_pins_full_host_kv_during_alloc(self):
+        """A component-only write-back backup keeps the leaf's Full host KV pinned
+        while host slots are allocated, then releases the pin."""
+        cache, leaf = self._component_only_write_back_leaf()
+        seen = {}
+        execute = cache._execute_kv_backup
+
+        def reclaim_during_alloc(*args, **kwargs):
+            seen["lock"] = self._full_host_lock_ref(cache, leaf)
+            seen["reclaimed"] = cache.evict_host(1, ComponentType.FULL)
+            seen["backuped"] = cache.tree_core.is_backuped(leaf)
+            return execute(*args, **kwargs)
+
+        with mock.patch.object(
+            cache, "_execute_kv_backup", side_effect=reclaim_during_alloc
+        ):
+            written = cache._execute_and_commit_kv_backup(
+                BackupKV(node_ids=[leaf]), write_back=True
+            )
+
+        self.assertEqual(written, 0)
+        self.assertGreater(seen["lock"], 0)
+        self.assertEqual(seen["reclaimed"], 0)
+        self.assertTrue(seen["backuped"])
+        self.assertTrue(cache.tree_core.is_backuped(leaf))
+        self.assertEqual(self._full_host_lock_ref(cache, leaf), 0)
+        cache.writing_check(write_back=True)
+        cache.sanity_check()
+
+    def test_component_only_write_back_releases_host_pin_on_alloc_error(self):
+        """A failed component-only write-back allocation still drops the Full host pin."""
+        cache, leaf = self._component_only_write_back_leaf()
+        seen = {}
+
+        def fail_alloc(*args, **kwargs):
+            seen["lock"] = self._full_host_lock_ref(cache, leaf)
+            raise RuntimeError("host alloc failed")
+
+        with (
+            mock.patch.object(cache, "_execute_kv_backup", side_effect=fail_alloc),
+            self.assertRaisesRegex(RuntimeError, "host alloc failed"),
+        ):
+            cache._execute_and_commit_kv_backup(
+                BackupKV(node_ids=[leaf]), write_back=True
+            )
+
+        self.assertGreater(seen["lock"], 0)
+        self.assertEqual(self._full_host_lock_ref(cache, leaf), 0)
+        self.assertTrue(cache.tree_core.is_backuped(leaf))
+        cache.sanity_check()
+
+    def test_write_back_backup_does_not_leak_host_pin_without_component_copy(self):
+        """Full write-back copies and already-complete backups leave host_lock_ref unchanged."""
+        cache, allocator = self._inspected_shared_host_window_cache()
+        seq = [51, 52]
+        leaf = cache.insert(
+            InsertParams(key=RadixKey(array("q", seq)), value=allocator.alloc(2))
+        ).last_device_node
+        self.assertFalse(cache.tree_core.is_backuped(leaf))
+        seen = {}
+        execute = cache._execute_kv_backup
+
+        def record_lock(*args, **kwargs):
+            seen["full_copy_lock"] = self._full_host_lock_ref(cache, leaf)
+            return execute(*args, **kwargs)
+
+        with mock.patch.object(cache, "_execute_kv_backup", side_effect=record_lock):
+            written = cache._execute_and_commit_kv_backup(
+                BackupKV(node_ids=[leaf]), write_back=True
+            )
+        self.assertGreater(written, 0)
+        self.assertEqual(seen["full_copy_lock"], 0)
+        self.assertEqual(self._full_host_lock_ref(cache, leaf), 0)
+        cache.writing_check(write_back=True)
+        self.assertTrue(cache.tree_core.is_backuped(leaf))
+        self.assertFalse(cache.tree_core.needs_incremental_component_backup(leaf))
+
+        with mock.patch.object(
+            cache,
+            "_execute_kv_backup",
+            side_effect=AssertionError("no-transfer backup allocated host slots"),
+        ):
+            written = cache._execute_and_commit_kv_backup(
+                BackupKV(node_ids=[leaf]), write_back=True
+            )
+        self.assertEqual(written, 0)
+        self.assertEqual(self._full_host_lock_ref(cache, leaf), 0)
+        cache.sanity_check()
 
     def test_window_copy_keeps_its_leafs_full_host_kv(self):
         """Regression: on a shared host pool, room for a leaf's window copy never comes from its own Full host KV."""
