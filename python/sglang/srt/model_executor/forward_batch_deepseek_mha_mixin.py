@@ -18,6 +18,15 @@ from sglang.srt.model_executor.forward_context import (
 )
 
 
+def checked_mla_gather(backend, mode):
+    # The concrete prefill backend owns the table, including under a wrapper.
+    if hasattr(backend, "resolve"):
+        backend = backend.resolve(mode)
+    if getattr(backend, "mla_page_log", None) is not None:
+        return backend.gather_mla_pages
+    return None
+
+
 class ForwardBatchDeepSeekMHAMixin:
     # For MLA chunked prefix cache used in chunked prefill
     # Tell attention backend whether the kv cache needs to be attended in current pass
@@ -65,9 +74,14 @@ class ForwardBatchDeepSeekMHAMixin:
     mha_one_shot: Optional[bool] = None
     # KV Indices for MHA_ONE_SHOT forward method
     mha_one_shot_kv_indices: Optional[torch.Tensor] = None
+    # Maximum number of latent KV rows the backend can expand at once.
+    mha_kv_workspace_size: Optional[int] = None
 
     def get_max_chunk_capacity(self):
-        return envs.SGLANG_MAX_KV_CHUNK_CAPACITY.get()
+        capacity = envs.SGLANG_MAX_KV_CHUNK_CAPACITY.get()
+        if self.mha_kv_workspace_size is not None:
+            return min(capacity, self.mha_kv_workspace_size)
+        return capacity
 
     def set_prefix_chunk_idx(self, idx: int):
         self.prefix_chunk_idx = idx
@@ -83,7 +97,9 @@ class ForwardBatchDeepSeekMHAMixin:
     ):
         self.prefix_chunk_kv_indices = []
         req_to_token = get_req_to_token_pool().req_to_token
-        runner_ids = get_attn_backend().runner_ids
+        backend = get_attn_backend()
+        runner_ids = backend.runner_ids
+        gather = checked_mla_gather(backend, self.forward_mode)
         for idx in range(self.num_prefix_chunks):
             chunk_starts = self.prefix_chunk_starts[idx]
             chunk_seq_lens = self.prefix_chunk_seq_lens[idx]
@@ -94,7 +110,15 @@ class ForwardBatchDeepSeekMHAMixin:
                 num_chunk_tokens, dtype=torch.int32, device=device
             )
 
-            if runner_ids.reads_are_translated:
+            if gather is not None:
+                gather(
+                    self.req_pool_indices,
+                    chunk_starts,
+                    chunk_seq_lens,
+                    chunk_cu_seq_lens,
+                    chunk_kv_indices,
+                )
+            elif runner_ids.reads_are_translated:
                 # The plan's table already holds the chunk's physical ids.
                 runner_ids.pack_read_stream(
                     self.iteration_ids,
@@ -104,23 +128,22 @@ class ForwardBatchDeepSeekMHAMixin:
                     out=chunk_kv_indices,
                     kv_start_idx=chunk_starts,
                 )
-                self.prefix_chunk_kv_indices.append(chunk_kv_indices)
-                continue
-            create_chunked_prefix_cache_kv_indices[(self.batch_size,)](
-                req_to_token,
-                self.req_pool_indices,
-                chunk_starts,
-                chunk_seq_lens,
-                chunk_cu_seq_lens,
-                chunk_kv_indices,
-                req_to_token.shape[1],
-            )
-            chunk_kv_indices = filter_dcp_local_chunk_kv_indices(
-                chunk_kv_indices,
-                self.prefix_chunk_starts_cpu[idx],
-                self.prefix_chunk_seq_lens_cpu[idx],
-            )
-            chunk_kv_indices = runner_ids.translate_dcp_read_ids(chunk_kv_indices)
+            else:
+                create_chunked_prefix_cache_kv_indices[(self.batch_size,)](
+                    req_to_token,
+                    self.req_pool_indices,
+                    chunk_starts,
+                    chunk_seq_lens,
+                    chunk_cu_seq_lens,
+                    chunk_kv_indices,
+                    req_to_token.shape[1],
+                )
+                chunk_kv_indices = filter_dcp_local_chunk_kv_indices(
+                    chunk_kv_indices,
+                    self.prefix_chunk_starts_cpu[idx],
+                    self.prefix_chunk_seq_lens_cpu[idx],
+                )
+                chunk_kv_indices = runner_ids.translate_dcp_read_ids(chunk_kv_indices)
             self.prefix_chunk_kv_indices.append(chunk_kv_indices)
 
         if not (pack_all_prefix_chunks or dense_metadata):
@@ -279,8 +302,12 @@ class ForwardBatchDeepSeekMHAMixin:
         # None on a backend that never bound a `RunnerIds`, which reads virtual
         # ids; otherwise one gather from the iteration's plan (DCP takes its
         # own branch upstream).
-        src = get_attn_backend().runner_ids
-        if src is None:
+        backend = get_attn_backend()
+        src = backend.runner_ids
+        gather = checked_mla_gather(backend, self.forward_mode)
+        if gather is not None:
+            gather(self.req_pool_indices, None, self.seq_lens, kv_indptr, kv_indices)
+        elif src is None:
             req_to_token = get_req_to_token_pool().req_to_token
             create_flashinfer_kv_indices_triton[(self.batch_size,)](
                 req_to_token,

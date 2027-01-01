@@ -29,7 +29,6 @@ export const config = (() => {
     modelName: "FireRed-Image-Edit",
     supportedHardware: ["h200", "h100", "b200", "xeon"],
     hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" }],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

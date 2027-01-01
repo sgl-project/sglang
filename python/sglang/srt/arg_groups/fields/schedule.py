@@ -47,6 +47,14 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of running requests.",
     ] = None
+    max_running_requests_cap: A[
+        Optional[int],
+        "A lower cap on the running requests, e.g. to meet a latency SLO. Like "
+        "--max-running-requests it is global and split across the attention-DP "
+        "ranks, while memory stays sized by --max-running-requests. It can be "
+        "changed at runtime through /set_internal_state, where null lifts it. "
+        "None means no extra cap. Not supported with pipeline parallelism.",
+    ] = None
     # Recorded by the cache hook from the raw input: a value resolved for the model
     # (DeepSeek-V4's default) leaves it False.
     _max_running_requests_explicitly_set: A[
@@ -106,6 +114,24 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    max_mm_patch_tokens_per_request: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw image/video ViT patches per request, excluding precomputed embeddings.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
+    max_prefill_mm_patch_tokens: A[
+        Optional[int],
+        Arg(
+            help="Maximum raw ViT patches per prefill batch. Oversized requests are rejected.",
+            type_parser=human_readable_int,
+        ),
+    ] = None
+    prefill_chunk_share_min_tokens: A[
+        int,
+        "While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short requests behind a long uncached prompt. Not for --schedule-policy uniboost, which reserves room for shorter prefills itself. With --schedule-policy shortest-prefill-first it only sets the chunked prompt's floor, and only when --shortest-prefill-small-bypass-tokens or --shortest-prefill-age-cap-s is set; that policy reserves room for shorter prefills itself. 0 disables.",
+    ] = 0
     schedule_policy: A[
         str,
         Arg(
@@ -127,17 +153,32 @@ class Schedule(msgspec.Struct):
         float,
         "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
     ] = 0.0
+    shortest_prefill_small_bypass_tokens: A[
+        int,
+        "With --schedule-policy shortest-prefill-first, requests with at most this many uncached tokens form a small class that is admitted shortest first ahead of the rest, behind only requests waiting at least the hard age cap; a prompt prefilled in chunks also leaves them room in each batch. 0 disables.",
+    ] = 0
+    shortest_prefill_age_cap_s: A[
+        Optional[float],
+        Arg(
+            help="With --schedule-policy shortest-prefill-first, requests that waited in the prefill queue at least this many seconds go oldest first, after the small class (--shortest-prefill-small-bypass-tokens) and ahead of the other requests, so no request waits unboundedly. The wait is measured on a clock every rank of the attention group agrees on. Unset: 240 with shortest-prefill-first (at most --shortest-prefill-hard-age-cap-s), and off with --shortest-prefill-aging-factor, pipeline parallelism or --dllm-algorithm, or with another policy. 0 disables.",
+            resolvable=True,
+        ),
+    ] = None
+    shortest_prefill_hard_age_cap_s: A[
+        Optional[float],
+        "With --shortest-prefill-age-cap-s, requests that waited at least this many seconds go oldest first ahead of every other request, the small class included. Once one is prefilled in chunks, small requests share each batch with it only beyond --prefill-chunk-share-min-tokens, or beyond half the batch when that is 0. Unset: twice --shortest-prefill-age-cap-s.",
+    ] = None
     uniboost_gamma: A[
         float,
         "Boost decay rate gamma (1/s) for --schedule-policy uniboost. Larger values behave more like fcfs, smaller values more like shortest-job-first. With --enable-uniboost-gamma-ada this is the starting value. Must be > 0.",
     ] = 10.0
     enable_uniboost_gamma_ada: A[
         bool,
-        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it.",
+        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it. Incompatible with --enable-priority-scheduling.",
     ] = False
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof and lpm.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, shortest-prefill-first, uniboost, dfs-weight, random, and routing-key.",
     ] = False
     disable_priority_preemption: A[
         bool,
@@ -346,10 +387,14 @@ class Schedule(msgspec.Struct):
         (
             "Hold new prefills until at least N running-request slots have freed "
             "up, so they are admitted in one batch instead of one at a time. "
-            "Useful when each admission is disproportionately expensive, e.g. "
+            "When every waiting request already fits in the free slots, they "
+            "are held only a few scheduling rounds. Useful when each admission "
+            "is disproportionately expensive, e.g. "
             "speculative decoding with a separate draft prefill pass. An "
-            "explicit value always wins, capped by max-running-requests "
-            "(1 disables). When unset, DFlash workloads auto-enable the "
+            "explicit value always wins, but 1, or a value at or above a DP "
+            "rank's running-request limit (its share of --max-running-requests, "
+            "lowered by --max-running-requests-cap), disables it. When unset, "
+            "DFlash workloads auto-enable the "
             "formula; other workloads stay disabled. Not supported with "
             "pipeline parallelism."
         ),

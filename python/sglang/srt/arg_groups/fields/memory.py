@@ -130,12 +130,18 @@ class Memory(msgspec.Struct):
             resolvable=True,
         ),
     ] = 0
+    hicache_mamba_size: A[
+        int | None,
+        Arg(
+            help="The size of the host Mamba-state pool in gigabytes, on top of --hicache-size. By default the pool follows --hicache-ratio or takes a share of --hicache-size. Not supported with --enable-unified-memory.",
+        ),
+    ] = None
     hicache_mamba_full_memory_ratio: A[
         Optional[float],
         "The ratio of host Mamba/linear-attention state memory to host full KV cache memory "
         "(same mamba / full_kv convention as --mamba-full-memory-ratio). "
         "Defaults to None (proportional to device pool sizes, or --mamba-full-memory-ratio under "
-        "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1). Setting this decouples host Mamba sizing from device Mamba sizing.",
+        "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1). An explicit --hicache-mamba-size takes precedence.",
     ] = None
     hicache_host_memory_fraction: A[
         Optional[float],
@@ -151,8 +157,8 @@ class Memory(msgspec.Struct):
     hicache_io_backend: A[
         str,
         Arg(
-            help="The IO backend for KV cache transfer between CPU and GPU",
-            choices=["direct", "kernel", "kernel_ascend"],
+            help="The IO backend for KV cache transfer between CPU and GPU. 'direct' moves page_first_direct pages with copy engines; 'direct_kernel' moves the same layout with SM copy kernels driven by GPU-side indices (CUDA; MLA KV and DSA indexer pools only; pre-Blackwell PCIe hosts should keep 'direct').",
+            choices=["direct", "direct_kernel", "kernel", "kernel_ascend"],
         ),
     ] = "kernel"
     hicache_mem_layout: A[
@@ -170,6 +176,19 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = "page_first"
+    hicache_mamba_dtype: A[
+        str,
+        Arg(
+            help=(
+                "Storage dtype for Mamba/GDN temporal state in HiCache host "
+                "memory and L3 storage. 'auto' keeps the active device dtype; "
+                "'int8' applies per-(head, k-channel) symmetric int8 "
+                "quantization (~3.6x smaller for FP32 GDN states) on D2H and "
+                "dequantizes back on H2D."
+            ),
+            choices=["auto", "int8"],
+        ),
+    ] = "auto"
     hicache_storage_backend: A[
         Optional[str],
         Arg(
@@ -240,12 +259,14 @@ class Memory(msgspec.Struct):
                 "'unified': keys carry topology-free grid coordinates (a "
                 "namespace digest plus absolute layer and head-group indices), "
                 "so any topology whose shards tile the same grid shares one "
-                "cache. Implies --hicache-mem-layout page_unified and "
-                "--hicache-io-backend kernel. For dense MHA/MLA, the file and "
-                "mooncake backends store one object per head/layer chunk. "
+                "cache. HiCache uses page_unified and kernel I/O. For dense "
+                "MHA/MLA, the file and Mooncake backends store one object per "
+                "head/layer chunk. "
                 "Ordinary DSA KV + indexer and DeepSeek V4/V4.1 native pools "
                 "require the file backend and store complete pages per global "
-                "owner layer. These pools require CP=1, DCP=1 and no draft sidecars."
+                "owner layer. These pools require CP=1, DCP=1 and no draft sidecars. "
+                "The Mooncake and Mori direct linkers support dense MHA/MLA. "
+                "Only Mooncake supports multiple MHA head groups per rank."
             ),
             choices=["rank-suffix", "unified"],
         ),
@@ -287,13 +308,13 @@ class Memory(msgspec.Struct):
     # -------------------------------------------------------------------------
     enable_unified_cache_external_linker: A[
         bool,
-        "Link UnifiedRadixCache directly to an external KV store (direct L3), with no host cache tier.",
+        "Connect UnifiedRadixCache to peer GPU caches (L1) or external storage (L3) without a host cache tier.",
     ] = False
     unified_cache_external_linker_backend: A[
         str,
         Arg(
-            help="Storage backend for --enable-unified-cache-external-linker.",
-            choices=["mooncake", "mori", "dynamic"],
+            help="Linker backend. Use supernode for peer L1 sharing with optional L3 fallback.",
+            choices=["mooncake", "mori", "supernode", "dynamic"],
         ),
     ] = "mooncake"
     unified_cache_external_linker_config: A[
@@ -303,12 +324,14 @@ class Memory(msgspec.Struct):
                 "JSON configuration for the selected linker backend. Common "
                 "options include load_mode (layer_wise or prefetch) and "
                 "prefetch_policy (best_effort, wait_complete, or timeout). "
-                "Defaults are layer_wise and timeout. Prefetch lookup is synchronous "
-                "by default. Set prefetch_async_lookup to true to enable asynchronous "
-                "lookup in prefetch mode. Built-in backends accept storage options "
-                "directly. The dynamic backend "
-                "requires linker (class name), linker_module_path (Python "
-                "module), and optional linker_extra_config (object). May be "
+                "The default policy is timeout. Built-in storage backends accept "
+                "storage options directly. Supernode requires prefetch and defaults "
+                "to prefetch_async_lookup=true. Its peer.transport selects nvlink_ipc "
+                "(default, alias ipc) or nvlink_fabric (alias fabric). Selecting "
+                "nvlink_fabric allocates exportable local KV memory at startup. "
+                "The dynamic backend requires linker (class name) and "
+                "linker_module_path (Python module). Its linker_extra_config "
+                "object is optional. The configuration may be "
                 "supplied while the linker is disabled."
             ),
             type_parser=json.loads,

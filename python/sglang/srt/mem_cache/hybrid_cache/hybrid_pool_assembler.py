@@ -12,6 +12,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
+    MambaStateBufferInfo,
     MHABufferInfo,
     MLABufferInfo,
     PageRowBufferInfo,
@@ -31,6 +32,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv import HostPoolOptions
+from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
     DeepSeekV4StateHostPool,
@@ -38,6 +40,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -54,6 +57,7 @@ from sglang.srt.mem_cache.pool_host.page_interleave import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_cache.component_type import (
     ComponentType,
@@ -73,7 +77,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
     from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
     from sglang.srt.mem_cache.kv.storage import KVStorage
-    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.server_args import ServerArgs
 
@@ -154,6 +157,38 @@ def _mha_host_inputs(pool, info, drafts=()):
     )
 
 
+def _validate_host_pool_wrapper(
+    wrapped: Any, host_pool: Any, *, device_pool: Any
+) -> None:
+    mismatched = [
+        f"{name} ({actual!r} != {expected!r})"
+        for name, actual, expected in (
+            ("layout", wrapped.layout, host_pool.layout),
+            ("page_size", wrapped.page_size, host_pool.page_size),
+            ("page_num", wrapped.page_num, host_pool.page_num),
+            (
+                "storage_format_tag",
+                wrapped.storage_format_tag,
+                host_pool.storage_format_tag,
+            ),
+            (
+                "storage_rank_sharded",
+                wrapped.storage_rank_sharded,
+                host_pool.storage_rank_sharded,
+            ),
+            ("dcp_size", wrapped.dcp_size, host_pool.dcp_size),
+            ("dcp_rank", wrapped.dcp_rank, host_pool.dcp_rank),
+        )
+        if actual != expected
+    ]
+    if mismatched:
+        raise ValueError(
+            f"{type(device_pool).__name__}.get_host_pool_wrapper returned "
+            f"{type(wrapped).__name__} with mismatched host-pool metadata: "
+            f"{', '.join(mismatched)}"
+        )
+
+
 def build_kv_host_pool(
     *,
     kv_pool: Any,
@@ -186,6 +221,7 @@ def build_kv_host_pool(
         use_mla=use_mla,
         draft_layer_num=len(mtp_draft_device_pools),
         override_kv_cache_dim=override_kv_cache_dim,
+        buffer_info=host_input,
     )
     kwargs = {}
     if geometry.page_unified_layout is not None:
@@ -227,22 +263,66 @@ def build_kv_host_pool(
         io_backend=get_memory().hicache_io_backend,
         **kwargs,
     )
-    if isinstance(kv_pool, PageInterleaveKVPoolMixin):
-        return PageInterleaveHostPool(host_pool, kv_pool.placement)
+    if isinstance(kv_pool, KVCache):
+        owner = host_pool
+        try:
+            wrapped = kv_pool.get_host_pool_wrapper(host_pool)
+            if wrapped is not None and wrapped is not host_pool:
+                if not isinstance(wrapped, (HostKVCache, PageInterleaveHostPool)):
+                    raise TypeError(
+                        f"{type(kv_pool).__name__}.get_host_pool_wrapper returned "
+                        f"{type(wrapped).__name__}, expected HostKVCache"
+                    )
+                owner = wrapped
+                _validate_host_pool_wrapper(wrapped, host_pool, device_pool=kv_pool)
+                return wrapped
+        except BaseException:
+            try:
+                owner.destroy()
+            except BaseException:
+                logger.exception(
+                    "Failed to destroy host pool %s while handling host-wrapper "
+                    "construction failure",
+                    type(owner).__name__,
+                )
+                if owner is not host_pool:
+                    try:
+                        host_pool.destroy()
+                    except BaseException:
+                        logger.exception(
+                            "Failed to destroy native host pool %s during cleanup",
+                            type(host_pool).__name__,
+                        )
+            raise
     return host_pool
 
 
+def _pool_host_weight_bytes(kv_pool: Any, *, mamba_dtype: str = "auto") -> float:
+    size_bytes = kv_pool.host_capacity_bytes
+    if size_bytes is None:
+        size_bytes = kv_pool.get_kv_size_bytes()
+    total = float(sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes)
+    if mamba_dtype == "int8":
+        infos = kv_pool.get_device_pool_infos()
+        if (
+            len(infos) == 1
+            and infos[0].pool_name == PoolName.MAMBA
+            and isinstance(infos[0].buffer_info, MambaStateBufferInfo)
+        ):
+            total *= MambaPoolHost.int8_host_size_ratio(infos[0].buffer_info)
+    return total
+
+
 def _split_hicache_size(
-    hicache_size: int | float, kv_pools: tuple[Any, ...]
+    hicache_size: int | float,
+    kv_pools: tuple[Any, ...],
+    *,
+    mamba_dtype: str = "auto",
 ) -> tuple[float, ...]:
-    device_pool_sizes = []
-    for kv_pool in kv_pools:
-        size_bytes = kv_pool.host_capacity_bytes
-        if size_bytes is None:
-            size_bytes = kv_pool.get_kv_size_bytes()
-        device_pool_sizes.append(
-            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
-        )
+    device_pool_sizes = [
+        _pool_host_weight_bytes(kv_pool, mamba_dtype=mamba_dtype)
+        for kv_pool in kv_pools
+    ]
     total_device_pool_size = sum(device_pool_sizes)
     return tuple(
         hicache_size * size_bytes / total_device_pool_size
@@ -294,7 +374,9 @@ def _pool_bytes(pool: Any) -> int:
     return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
 
 
-def _mamba_checkpoint_row_bytes(pool: Any) -> Optional[int]:
+def _mamba_checkpoint_row_bytes(
+    pool: Any, *, mamba_dtype: str = "auto"
+) -> Optional[int]:
     """Host-mirrored bytes per checkpoint slot from ``MambaStateBufferInfo``,
     excluding GPU-only speculative verify scratch."""
     get_infos = getattr(pool, "get_device_pool_infos", None)
@@ -307,19 +389,25 @@ def _mamba_checkpoint_row_bytes(pool: Any) -> Optional[int]:
     extra_row = sum(
         math.prod(b.shape[1:]) * b.element_size() for b in info.extra_checkpoint_buffers
     )
-    return (temporal_row + conv_row) * num_layers + extra_row
+    row = (temporal_row + conv_row) * num_layers + extra_row
+    if mamba_dtype == "int8":
+        row = round(row * MambaPoolHost.int8_host_size_ratio(info))
+    return row
 
 
 def _mamba_checkpoint_bytes(
     mamba_pool: Any,
     packed_mamba_draft_pools: tuple[Any, ...] = (),
+    *,
+    mamba_dtype: str = "auto",
 ) -> int:
     """Host-mirrored device Mamba bytes at ratio=1 (usable slots * checkpoint row)."""
-    row_bytes = _mamba_checkpoint_row_bytes(mamba_pool)
+    row_bytes = _mamba_checkpoint_row_bytes(mamba_pool, mamba_dtype=mamba_dtype)
     if row_bytes is not None:
         cap = _device_capacity_tokens(mamba_pool)
         total_row = row_bytes + sum(
-            _mamba_checkpoint_row_bytes(d) or 0 for d in packed_mamba_draft_pools
+            _mamba_checkpoint_row_bytes(d, mamba_dtype=mamba_dtype) or 0
+            for d in packed_mamba_draft_pools
         )
         return total_row * cap
     return _pool_bytes(mamba_pool) + sum(
@@ -366,6 +454,7 @@ def _split_mamba_hicache_size(
     *,
     full_kv_drafts: tuple[Any, ...] = (),
     full_kv_sidecars: tuple[Any, ...] = (),
+    mamba_dtype: str = "auto",
 ) -> tuple[float, ...]:
     """Split ``hicache_size`` across ``(*kv_pools, mamba_pool)``.
 
@@ -403,7 +492,7 @@ def _split_mamba_hicache_size(
             # Empty full-KV PP stage (e.g. Mamba-only): keep a positive sentinel
             # budget for every empty KV pool so HostKVCache still enters the PP
             # MIN reduction alongside peers before MambaPoolHost enters its own.
-            mamba_bytes = _mamba_checkpoint_bytes(mamba_pool)
+            mamba_bytes = _mamba_checkpoint_bytes(mamba_pool, mamba_dtype=mamba_dtype)
             other_kv_bytes = sum(kv_sizes[1:])
             if other_kv_bytes > 0:
                 mamba_weight = (
@@ -415,7 +504,9 @@ def _split_mamba_hicache_size(
                 return tuple(s if s > 0 else 1e-9 for s in shares)
             return (*(1e-9 for _ in kv_pools), float(hicache_size))
 
-    return _split_hicache_size(hicache_size, (*kv_pools, mamba_pool))
+    return _split_hicache_size(
+        hicache_size, (*kv_pools, mamba_pool), mamba_dtype=mamba_dtype
+    )
 
 
 def _ratio_mode_mamba_host_ratio(
@@ -439,7 +530,11 @@ def _ratio_mode_mamba_host_ratio(
     full_bytes = _pool_bytes(full_kv_pool) + sum(
         _packed_draft_bytes(full_kv_pool, d) for d in packed_draft_device_pools
     )
-    mamba_bytes = _mamba_checkpoint_bytes(mamba_pool, packed_mamba_draft_pools)
+    mamba_bytes = _mamba_checkpoint_bytes(
+        mamba_pool,
+        packed_mamba_draft_pools,
+        mamba_dtype=get_memory().hicache_mamba_dtype,
+    )
     total_full, total_mamba = _sync_pp_byte_totals(full_bytes, mamba_bytes)
     ratio = _effective_hicache_mamba_ratio(ratio_mode=True)
     if ratio is None or total_full <= 0 or total_mamba <= 0:
@@ -557,13 +652,23 @@ def build_hybrid_swa_group(
         mtp_draft_device_pools=mtp_full_device_pools,
         pool_label="full",
     )
-    swa_host_pool = build_kv_host_pool(
-        kv_pool=swa_kv_pool,
-        page_size=page_size,
-        host_size=swa_host_size,
-        mtp_draft_device_pools=mtp_swa_device_pools,
-        pool_label="swa",
-    )
+    try:
+        swa_host_pool = build_kv_host_pool(
+            kv_pool=swa_kv_pool,
+            page_size=page_size,
+            host_size=swa_host_size,
+            mtp_draft_device_pools=mtp_swa_device_pools,
+            pool_label="swa",
+        )
+    except BaseException:
+        try:
+            kv_host_pool.destroy()
+        except BaseException:
+            logger.exception(
+                "Failed to destroy the full host pool after the SWA host pool "
+                "build failed"
+            )
+        raise
     if mtp_full_device_pools:
         full_layer_mapping = with_packed_draft_layer_mapping(
             full_layer_mapping,
@@ -1641,6 +1746,32 @@ def _state_host_layout() -> str:
     return layout
 
 
+def _mamba_host_sizes(
+    kv_pools: tuple[Any, ...],
+    mamba_pool: Any,
+    *,
+    full_kv_drafts: tuple[Any, ...] = (),
+    full_kv_sidecars: tuple[Any, ...] = (),
+) -> tuple[float | None, ...]:
+    """Host GB of each KV pool, then of the Mamba pool; None or 0 sizes by ratio."""
+    memory = get_memory()
+    if memory.hicache_mamba_size is None and memory.hicache_size > 0:
+        return _split_mamba_hicache_size(
+            memory.hicache_size,
+            kv_pools,
+            mamba_pool,
+            full_kv_drafts=full_kv_drafts,
+            full_kv_sidecars=full_kv_sidecars,
+            mamba_dtype=memory.hicache_mamba_dtype,
+        )
+    kv_sizes = (
+        _split_hicache_size(memory.hicache_size, kv_pools)
+        if memory.hicache_size > 0
+        else (None,) * len(kv_pools)
+    )
+    return *kv_sizes, memory.hicache_mamba_size or 0
+
+
 def build_mamba_host_pool(
     mamba_pool,
     pool_info: DevicePoolInfo,
@@ -1660,6 +1791,7 @@ def build_mamba_host_pool(
 
         host_to_device_ratio = mamba_host_ratio(get_memory().hicache_ratio)
 
+    mamba_dtype = get_memory().hicache_mamba_dtype
     return MambaPoolHost(
         pool_info.buffer_info,
         host_to_device_ratio,
@@ -1668,6 +1800,7 @@ def build_mamba_host_pool(
         mtp_draft_buffer_infos=draft_buffer_infos,
         allocator_type=_get_allocator_type(),
         layout=layout,
+        temporal_quant=(None if mamba_dtype == "auto" else mamba_dtype),
     )
 
 
@@ -1755,16 +1888,11 @@ def build_hybrid_mamba_stack(
         packed_draft_device_pools=params.mtp_draft_device_pools,
     )
     kv_pool = config.root
-    kv_host_size, mamba_host_size = None, 0
+    kv_host_size, mamba_host_size = _mamba_host_sizes(
+        (kv_pool,), mamba_pool, full_kv_drafts=config.packed_draft_device_pools
+    )
     mamba_h2d_ratio = None
-    if get_memory().hicache_size > 0:
-        kv_host_size, mamba_host_size = _split_mamba_hicache_size(
-            get_memory().hicache_size,
-            (kv_pool,),
-            mamba_pool,
-            full_kv_drafts=config.packed_draft_device_pools,
-        )
-    else:
+    if not mamba_host_size:
         mamba_h2d_ratio = _ratio_mode_mamba_host_ratio(
             kv_pool,
             mamba_pool,
@@ -1842,17 +1970,14 @@ def build_hybrid_mamba_swa_stack(
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
     mtp_full_drafts = _mtp_full_device_pools(params)
     mtp_swa_full_drafts = _mtp_swa_device_pools(params, full_indices=True)
-    kv_host_size, swa_host_size, mamba_host_size = None, None, 0
+    kv_host_size, swa_host_size, mamba_host_size = _mamba_host_sizes(
+        (full_kv_pool, swa_kv_pool),
+        mamba_pool,
+        full_kv_drafts=mtp_full_drafts,
+        full_kv_sidecars=mtp_swa_full_drafts,
+    )
     mamba_h2d_ratio = None
-    if get_memory().hicache_size > 0:
-        kv_host_size, swa_host_size, mamba_host_size = _split_mamba_hicache_size(
-            get_memory().hicache_size,
-            (full_kv_pool, swa_kv_pool),
-            mamba_pool,
-            full_kv_drafts=mtp_full_drafts,
-            full_kv_sidecars=mtp_swa_full_drafts,
-        )
-    else:
+    if not mamba_host_size:
         mamba_h2d_ratio = _ratio_mode_mamba_host_ratio(
             full_kv_pool,
             mamba_pool,
@@ -2003,6 +2128,7 @@ def build_unified_host_stack(
                 full_kv_sidecars=(
                     owner_id_drafts if ordered_kv[0].name == owner else ()
                 ),
+                mamba_dtype=memory.hicache_mamba_dtype,
             )
             host_sizes = {
                 **dict(zip((s.name for s in ordered_kv), shares[:-1])),
@@ -2015,6 +2141,7 @@ def build_unified_host_stack(
                     _split_hicache_size(
                         memory.hicache_size,
                         tuple(storage.view(s.name) for s in sub_pools),
+                        mamba_dtype=memory.hicache_mamba_dtype,
                     ),
                 )
             )
@@ -2047,6 +2174,7 @@ def build_unified_host_stack(
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
             io_backend=memory.hicache_io_backend,
+            mamba_host_dtype=memory.hicache_mamba_dtype,
         )
         return layout.build(
             options,
@@ -2184,11 +2312,15 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 
 def _build_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
-) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
+) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost:
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
-        return _build_qsa_indexer_host_pool(
-            config=config, root_host_pool=root_host_pool
+        # One key per token is SDSA's; compressed keys are QSA's.
+        build = (
+            _build_sdsa_indexer_host_pool
+            if config.buffer_info.compress_ratio == 1
+            else _build_qsa_indexer_host_pool
         )
+        return build(config=config, root_host_pool=root_host_pool)
     host = DSAIndexerPoolHost(
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
@@ -2236,6 +2368,28 @@ def _build_qsa_indexer_host_pool(
             f"device_to_host_layer={config.device_to_host_layer}"
         )
     return QSAIndexerPoolHost(
+        info,
+        num_host_pages=root_host_pool.page_num,
+        layout=root_host_pool.layout,
+        device=root_host_pool.device,
+        pin_memory=root_host_pool.pin_memory,
+        allocator_type=_get_allocator_type(),
+    )
+
+
+def _build_sdsa_indexer_host_pool(
+    *, config: HostPoolConfig, root_host_pool: Any
+) -> SdsaIndexerPoolHost:
+    info = config.buffer_info
+    if info.page_size != root_host_pool.page_size or any(
+        host != device for device, host in config.device_to_host_layer.items()
+    ):
+        raise ValueError(
+            f"{config.pool_name}: SDSA index host requires {root_host_pool.page_size}-token "
+            f"pages with every device layer, got page_size={info.page_size}, "
+            f"device_to_host_layer={config.device_to_host_layer}"
+        )
+    return SdsaIndexerPoolHost(
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
@@ -2333,7 +2487,7 @@ def _build_mha_mla_host_pool(
         device_capacity_tokens=_device_capacity_tokens(pool),
         start_layer=pool.start_layer,
         end_layer=pool.end_layer,
-        target_layer_num=pool.layer_num,
+        target_layer_num=len(buffer_info.layer_indices),
         override_kv_cache_dim=pool.kv_cache_dim,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
@@ -2512,16 +2666,9 @@ def build_swa_draft_pools(
 
 def validate_fused_hicache_draft(
     *,
-    target_config: Optional[KVCacheConfigurator] = None,
     draft_device_pools: Optional[tuple[Any, ...]] = None,
     tree_cache: Any = None,
 ) -> None:
-    """Validate fusion at sizing, draft binding, and host registration.
-
-    Sizing supplies only the target config. Draft binding also supplies the
-    device pools; registration supplies the pools and the completed cache so
-    its page envelopes and shared buffer can be checked.
-    """
     if tree_cache is None:
         return
     storage = tree_cache.kv_storage()
@@ -2854,6 +3001,13 @@ class _SwaStrategy(StackStrategy):
         return kvcache.layer_router.sub_pool(
             IdSpaceKind.SLIDING_WINDOW
         ) is not None and components == {ComponentType.FULL, ComponentType.SWA}
+
+    def build_direct_linker_pool_group(self, *, kvcache, params, page_size):
+        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+            _build_swa_device_pool_group,
+        )
+
+        return _build_swa_device_pool_group(kvcache, params, page_size)
 
     def build(
         self,
@@ -3314,6 +3468,7 @@ def build_minimax_sparse_hicache_stack(
         MiniMaxM3Nvfp4IndexKPoolHost,
         MiniMaxM3Nvfp4MainKVPoolHost,
     )
+    from sglang.srt.utils import is_hip
 
     # PP>1 stays gated pending end-to-end validation of the sparse host path.
     if params.pp_size > 1:
@@ -3336,6 +3491,12 @@ def build_minimax_sparse_hicache_stack(
     transfer_layer_id_max = main_pool.layer_num
 
     if isinstance(main_info.buffer_info, PageRowBufferInfo):
+        # The page-row pools' direct copies are CUDA-only; page_first_direct implies direct.
+        if is_hip() and memory.hicache_io_backend == "direct":
+            raise ValueError(
+                "MiniMax NVFP4 HiCache on ROCm requires --hicache-io-backend kernel "
+                "and a layer_first or page_first --hicache-mem-layout."
+            )
         kv_host_pool = MiniMaxM3Nvfp4MainKVPoolHost(
             main_info.buffer_info,
             memory.hicache_ratio,

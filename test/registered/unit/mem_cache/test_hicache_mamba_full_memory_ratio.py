@@ -31,7 +31,7 @@ from sglang.srt.mem_cache.pool_host.base import sync_fixed_hicache_capacity
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.pool_configurator_fixtures import make_sizing_configurator
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -482,28 +482,10 @@ class TestHicacheMambaFullMemoryRatio(CustomTestCase):
         self.assertAlmostEqual(mamba_gb, 30.0)
 
     def _make_configurator(self, *, per_req_bytes: int, attn_dp_size: int = 4):
-        class _TestConfigurator(KVCacheConfigurator):
-            def fused_entry_bytes(self, _kind):
-                return None
-
-            def _mamba_extra_slot_bytes(self, _pp_scale):
-                return (0, 0)
-
-            def _mamba_spec_pre_alloc_rows(self):
-                return 0
-
-            def _linear_lossless_verify_enabled(self):
-                return False
-
-        cfg = _TestConfigurator.__new__(_TestConfigurator)
-        cfg.pp_size = 1
+        with get_context().override_server_args():
+            cfg = make_sizing_configurator(KVCacheConfigurator, context_len=4096)
         cfg.attn_dp_size = attn_dp_size
-        cfg.spec_algorithm = SpeculativeAlgorithm.NONE
-        cfg.extra_mamba_cache_bytes_per_req = 0
-        cfg.extra_mamba_cache_bytes_per_request_row = 0
         cfg.allocate_intermediate_ssm = False
-        cfg.hybrid_gdn_config = None
-        cfg.hybrid_kda_config = None
         cfg.mambaish_config = SimpleNamespace(
             mamba2_cache_params=SimpleNamespace(
                 layers=[0, 1],

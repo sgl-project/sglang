@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -39,12 +39,16 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
-    if not (
+    if platform.is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_mega_moe
+
+        validate_mega_moe(platform.device_sm)
+    elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
         raise ValueError(
-            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 experts) "
+            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 / MXFP4 experts) "
             "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2 "
             "(MegaMoEGfx1250 on gfx1250)."
@@ -80,8 +84,16 @@ def mega_moe_needs_token_budget(
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 
-def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
+def validate_mega_moe_token_budget_for_model(
+    server_args: ServerArgs, draft_runner=None
+) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import validate_config
+
+        return validate_config(server_args, draft_runner)
+    if draft_runner is not None:
+        return
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
@@ -90,10 +102,15 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    sm90_mxfp4 = (
+        get_platform().is_sm90
+        and model_config.is_fp4_experts
+        and not envs.SGLANG_DSV4_FP4_DEQUANT.get()
+    )
+    if sm90_mxfp4 or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
-        validate_mega_moe_token_budget(server_args, model_arch)
+        validate_mega_moe_token_budget(server_args, model_arch, sm90_mxfp4=sm90_mxfp4)
 
 
 # An automatically sized request pool holds at most this many requests per
@@ -231,6 +248,92 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
     return largest_bs * (cfg.speculative_num_draft_tokens or 1)
 
 
+def _max_ernie_per_rank_requests(
+    view: Any,
+    tokens_per_req: int,
+    max_tokens_per_rank: int,
+    *,
+    sharded: bool,
+) -> int:
+    attn_tp_size = attn_tp_size_of(view)
+    if attn_tp_size > 1:
+        if sharded:
+            return (max_tokens_per_rank * attn_tp_size) // tokens_per_req
+        if attn_dp_enabled_of(view):
+            return max_tokens_per_rank // (tokens_per_req * view.attn_dp_size)
+    return max_tokens_per_rank // tokens_per_req
+
+
+def a2a_max_running_requests_for_budget(
+    view: Any,
+    backend: str,
+    tokens_per_req: int,
+    max_tokens_per_rank: int,
+    *,
+    model_arch: str | None,
+    draft_a2a_backend: str | None = None,
+) -> int:
+    """Largest global request cap whose per-rank A2A decode/verify rows fit the budget."""
+    attn_dp_size = max(int(view.attn_dp_size or 1), 1)
+    attn_tp_size = max(int(view.tp_size or 1) // attn_dp_size, 1)
+    unsharded_per_rank = max_tokens_per_rank // tokens_per_req
+    if model_arch == ERNIE5_5_MOE_ARCH:
+        limits: list[int] = []
+        if view.moe_a2a_backend == backend:
+            sharded = _gathered_buffer_required_of(view)
+            if backend == "megamoe":
+                limits.append(
+                    _max_ernie_per_rank_requests(
+                        view,
+                        tokens_per_req,
+                        max_tokens_per_rank,
+                        sharded=sharded,
+                    )
+                )
+            else:
+                # Non-MegaMoE validators (e.g. FlashInfer/DeepEP v2) budget full
+                # per-DP-rank decode tokens without dividing by attn_tp_size.
+                limits.append(unsharded_per_rank)
+                if not sharded:
+                    limits.append(
+                        _max_ernie_per_rank_requests(
+                            view,
+                            tokens_per_req,
+                            max_tokens_per_rank,
+                            sharded=False,
+                        )
+                    )
+        effective_draft = (
+            draft_a2a_backend
+            if draft_a2a_backend is not None
+            else (view.speculative_moe_a2a_backend or view.moe_a2a_backend)
+        )
+        decode = view.cuda_graph_config.decode if view.cuda_graph_config else None
+        draft_extend_graph_active = (
+            decode is None or decode.backend != "disabled"
+        ) and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
+        if (
+            view.speculative_algorithm in ("EAGLE", "EAGLE3", "NEXTN")
+            and effective_draft == backend
+            and draft_extend_graph_active
+        ):
+            limits.append(
+                _max_ernie_per_rank_requests(
+                    view,
+                    tokens_per_req,
+                    max_tokens_per_rank,
+                    sharded=False,
+                )
+            )
+        per_rank = min(limits) if limits else unsharded_per_rank
+        return (per_rank // attn_tp_size) * attn_tp_size * attn_dp_size
+
+    per_rank = unsharded_per_rank
+    if backend == "megamoe" and not get_platform().is_hip:
+        per_rank = (per_rank // attn_tp_size) * attn_tp_size
+    return per_rank * attn_dp_size
+
+
 def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     rows = _ernie_moe_rows_per_rank(
         cfg, decode_tokens, sharded=_gathered_buffer_required_of(cfg)
@@ -248,7 +351,9 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     return rows
 
 
-def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
+def validate_mega_moe_token_budget(
+    server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False
+) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
@@ -260,15 +365,14 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     )
     if cfg.disaggregation_mode != "prefill":
         request_cap = cfg.max_running_requests
-        if model_label == ERNIE5_5_MOE_ARCH and request_cap is None:
+        if (sm90_mxfp4 or model_label == ERNIE5_5_MOE_ARCH) and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
-        if (
-            model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
-            and request_cap is not None
+        if request_cap is not None and (
+            sm90_mxfp4
+            or model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
         ):
-            # Kimi and ERNIE run every batch through MegaMoE: an eager decode or
-            # verify past the largest graph bucket has no fallback either.
+            # Repacked experts need the eager batch to fit even past the last graph.
             eager_requests = _requests_per_rank(cfg, request_cap)
             tokens_per_request = (
                 (cfg.speculative_num_draft_tokens or 1)
@@ -406,7 +510,7 @@ def handle_moe_runner_backend_alias(server_args: ServerArgs) -> None:
     if cfg.moe_runner_backend != "megamoe":
         return
 
-    if cfg.moe_a2a_backend not in ("none", "megamoe"):
+    if cfg.moe_a2a_backend not in (None, "none", "megamoe"):
         logger.warning(
             "--moe-runner-backend megamoe is an alias for "
             "--moe-a2a-backend megamoe; overriding "

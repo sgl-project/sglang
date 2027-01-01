@@ -118,6 +118,25 @@ def test_lora_merge_unmerge_handles_inference_base_weight():
     assert torch.allclose(layer.base_layer.weight, base_weight)
 
 
+def test_dynamic_lora_reuses_inference_weights_without_autograd_tracking():
+    """Adapters loaded under inference mode, e.g. during warmup, must be reusable
+    outside it as the same storage: a grad-requiring one cannot be re-wrapped there."""
+    layer = LinearWithLoRA(nn.Linear(4, 3, bias=False), lora_rank=2, lora_alpha=2)
+
+    with torch.inference_mode():
+        layer.set_lora_weights(
+            torch.ones(2, 4),
+            torch.ones(3, 2),
+            clear_existing=True,
+            merge_weights=False,
+        )
+
+    for param in (layer.lora_A, layer.lora_B):
+        assert param.is_inference()
+        rewrapped = nn.Parameter(param, requires_grad=param.requires_grad)
+        assert rewrapped.data_ptr() == param.data_ptr()
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("noncontiguous", [False, True])
 def test_chunked_2d_merge_accumulates_directly_with_addmm(

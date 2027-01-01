@@ -5,11 +5,11 @@ import logging
 import unittest
 import weakref
 
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
+from sglang.multimodal_gen.runtime.observability.logging import (
     _sanitize_for_logging,
     globally_suppress_loggers,
-    init_logger,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -46,7 +46,7 @@ class TestLogOnceTakesFormatArgs(unittest.TestCase):
     The helpers took only the message, so every caller that formatted lazily --
     the way logger.warning wants -- raised TypeError instead of logging. Three
     call sites did, and each sat on a branch that rarely runs, so the bug was
-    invisible: cfg_parallel_utils only reaches its call when a CFG-parallel
+    invisible: the CFG helper only reaches its call when a CFG-parallel
     group has more ranks than branches, which input validation used to reject
     outright. Removing that rejection turned the latent TypeError into a crash
     on the first single-branch request.

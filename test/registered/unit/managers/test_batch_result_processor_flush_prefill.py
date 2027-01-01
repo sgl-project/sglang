@@ -92,7 +92,12 @@ def _processor_kwargs(**kwargs):
     fixed.update(
         is_generation=True,
         model_config=SimpleNamespace(
-            self_opened_think_start_ids=None, think_end_ids=None
+            self_opened_think_start_ids=None,
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         still_in_batch=lambda req: True,
     )
@@ -131,7 +136,9 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
     kwargs = _processor_kwargs(
         token_to_kv_pool_allocator=allocator,
         tree_cache=SimpleNamespace(
-            lease_checkpoint_state_slots=lambda reqs: nullcontext()
+            lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         ),
         hisparse_coordinator=hisparse_coordinator,
         request_retirer=release_only_retirer(
@@ -169,7 +176,6 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
-        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
         if decode_reqs is None:
             cls(**kwargs).process_batch_result_prefill(batch, result)
@@ -346,7 +352,9 @@ def _checkpoint_batch(*, lease, spare_slots=None, level=3, turns=(None, None)):
     band's takes, per request what the tree holds for it, and the free slots."""
     setup_allocator_context()
     _, allocator, cache = build_mamba_cache(page_size=1)
-    cache.components[ComponentType.MAMBA].checkpoints_level = level
+    mamba = cache.components[ComponentType.MAMBA]
+    mamba.checkpoints_level = level
+    mamba.publishes_prompt_end = False
     reqs = [_running_req(cache, 100 * (i + 1)) for i in range(len(turns))]
     for req, turn in zip(reqs, turns):
         if turn is not None:
@@ -453,9 +461,6 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(sum(value is not None for _, _, value in tree), 1)
 
     def test_deferred_checkpoints_lease_no_state_slot(self):
-        """Below checkpoint level 3 a running request away from a branching
-        point publishes no state, so its checkpoint takes no slot and the batch
-        leases none, as with one take per request."""
         takes, tree, available = _checkpoint_batch(lease=True, level=2)
         self.assertEqual(takes, [])
         self.assertEqual(

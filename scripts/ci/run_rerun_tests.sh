@@ -69,6 +69,52 @@ while IFS= read -r cmd; do
   cmds+=("$cmd")
 done <<< "$TEST_COMMAND"
 total=${#cmds[@]}
+if [[ "$mode" == "cpu" && "$total" -gt 1 ]]; then
+  exec python3 - "${RERUN_CPU_CONCURRENCY:-3}" "$partition" "${cmds[@]}" <<'PYEOF'
+import os, subprocess, sys, tempfile, threading, time
+from concurrent.futures import ThreadPoolExecutor
+
+concurrency, partition, cmds = max(1, int(sys.argv[1])), sys.argv[2], sys.argv[3:]
+total, env = len(cmds), {**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+lock, failed, suite_start = threading.Lock(), [], time.monotonic()
+
+with tempfile.TemporaryDirectory(prefix="sglang-rerun-cpu-") as log_dir:
+    def run_one(item):
+        idx, cmd = item
+        out_path = os.path.join(log_dir, f"{idx}.log")
+        with lock:
+            print(f"[CPU rerun] Start ({idx + 1}/{total}): python3 {cmd}", flush=True)
+        t0 = time.monotonic()
+        with open(out_path, "wb") as out:
+            rc = subprocess.run(["python3", *cmd.split(), "-f"], stdout=out, stderr=subprocess.STDOUT, env=env).returncode
+        with open(out_path, errors="ignore") as f:
+            captured = f.read()
+        with lock:
+            print(f"\n.\nBegin ({idx + 1}/{total}): python3 {cmd}\n.", flush=True)
+            if captured:
+                sys.stdout.write(captured + ("" if captured.endswith("\n") else "\n"))
+                sys.stdout.flush()
+            print(f".\nEnd ({idx + 1}/{total}): elapsed={int(time.monotonic() - t0)}s\n.\n", flush=True)
+            if rc != 0:
+                failed.append(cmd)
+
+    with ThreadPoolExecutor(max_workers=min(concurrency, total)) as pool:
+        list(pool.map(run_one, enumerate(cmds)))
+
+elapsed = int(time.monotonic() - suite_start)
+if failed:
+    print(f"{len(failed)}/{total} test(s) failed in {elapsed}s:")
+    for cmd in failed:
+        print(f"  {cmd}")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as f:
+            f.write(f"### Failed tests (partition {partition})\n")
+            f.writelines(f"- `{cmd}`\n" for cmd in failed)
+    sys.exit(1)
+print(f"All {total} test(s) passed in {elapsed}s")
+PYEOF
+fi
 failed=()
 suite_start=$SECONDS
 for idx in "${!cmds[@]}"; do
