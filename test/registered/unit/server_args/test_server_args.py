@@ -836,6 +836,140 @@ class TestPrepareServerArgs(CustomTestCase):
                     expected,
                 )
 
+    def test_sm100_deepseek_v3_default_skips_trtllm_mla_for_float16(self):
+        """Bug regression: a DeepseekV3ForCausalLM model served in float16 on SM100
+        defaulted to trtllm_mla, whose kernels are BF16/FP8 only, and crashed at
+        startup; float16 must keep the default backend and an explicit
+        trtllm_mla must be rejected up front."""
+        from transformers import PretrainedConfig
+
+        from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+            _deepseek_family_overrides,
+        )
+
+        cases = (
+            ("bfloat16", "auto", "trtllm_mla"),
+            ("bfloat16", "float16", None),
+            ("float16", "auto", None),
+            ("float16", "bfloat16", "trtllm_mla"),
+        )
+        for checkpoint_dtype, dtype, expected in cases:
+            with self.subTest(checkpoint=checkpoint_dtype, dtype=dtype):
+                hf_config = PretrainedConfig(
+                    architectures=["DeepseekV3ForCausalLM"],
+                    model_type="deepseek_v3",
+                    kv_lora_rank=8,
+                    torch_dtype=checkpoint_dtype,
+                )
+                with override_platform(
+                    is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+                ):
+                    overrides = _deepseek_family_overrides(
+                        ServerArgs(model_path="dummy", dtype=dtype), hf_config
+                    )
+                self.assertEqual(overrides.get("attention_backend"), expected)
+
+        from sglang.srt.arg_groups.overrides import _mla_kv_cache_dtype_checks
+
+        view = SimpleNamespace(
+            attention_backend="trtllm_mla",
+            decode_attention_backend=None,
+            kv_cache_dtype="auto",
+            dtype="float16",
+        )
+        with override_platform(is_blackwell=True):
+            with self.assertRaisesRegex(ValueError, "does not support --dtype float16"):
+                _mla_kv_cache_dtype_checks(view)
+            view.dtype = "bfloat16"
+            self.assertEqual(_mla_kv_cache_dtype_checks(view), {})
+
+    def test_sm100_deepseek_v3_default_skips_trtllm_moe_for_float16(self):
+        """Bug regression: an unquantized DeepseekV3ForCausalLM model served in
+        float16 on SM100 defaulted to the flashinfer_trtllm MoE runner, whose
+        unquantized kernels are BF16 only, and crashed at startup."""
+        from transformers import PretrainedConfig
+
+        from sglang.srt.arg_groups import overrides
+
+        class View(SimpleNamespace):
+            def __getattr__(self, name):
+                return None
+
+        cases = (
+            ("bfloat16", "auto", None, "flashinfer_trtllm"),
+            ("bfloat16", "float16", None, None),
+            ("float16", "auto", None, None),
+            ("float16", "bfloat16", None, "flashinfer_trtllm"),
+            # Block-FP8 checkpoints: the FP8 trtllm MoE also needs BF16.
+            ("bfloat16", "auto", "fp8", "flashinfer_trtllm"),
+            ("bfloat16", "float16", "fp8", None),
+        )
+        for checkpoint_dtype, dtype, quantization, expected in cases:
+            with self.subTest(
+                checkpoint=checkpoint_dtype, dtype=dtype, quantization=quantization
+            ):
+                hf_config = PretrainedConfig(
+                    architectures=["DeepseekV3ForCausalLM"],
+                    model_type="deepseek_v3",
+                    torch_dtype=checkpoint_dtype,
+                )
+                view = View(
+                    moe_a2a_backend="none",
+                    moe_runner_backend="auto",
+                    dtype=dtype,
+                    quantization=quantization,
+                )
+                with (
+                    override_platform(
+                        is_cuda=True, is_sm90=False, is_sm100=True, is_hip=False
+                    ),
+                    patch.object(
+                        overrides,
+                        "model_config_of",
+                        return_value=SimpleNamespace(hf_config=hf_config),
+                    ),
+                ):
+                    resolved = overrides._deepseek_moe_quant_resolution(view)
+                self.assertEqual(resolved.get("moe_runner_backend"), expected)
+
+    def test_model_override_bf16_only_backend_defaults_skipped_for_float16(self):
+        """Bug regression: model overrides (Qwen3-MoE, GLM-4-MoE, Llama 4, ...)
+        default to the flashinfer_trtllm MoE runner on SM100, whose kernels are
+        BF16 only; a block-FP8 checkpoint served with --dtype float16 crashed
+        at the first forward ("Invalid dtype of output")."""
+        from transformers import PretrainedConfig
+
+        from sglang.srt.arg_groups import overrides
+
+        def declarations():
+            return [
+                (
+                    "_qwen3_moe_overrides",
+                    {"moe_runner_backend": "flashinfer_trtllm"},
+                ),
+                (
+                    "_other",
+                    {"attention_backend": "trtllm_mla", "enable_tf32_matmul": True},
+                ),
+            ]
+
+        hf_config = PretrainedConfig(
+            architectures=["Qwen3MoeForCausalLM"], torch_dtype="bfloat16"
+        )
+        for dtype, expected in (
+            ("auto", declarations()),
+            ("bfloat16", declarations()),
+            ("float16", [("_other", {"enable_tf32_matmul": True})]),
+            ("half", [("_other", {"enable_tf32_matmul": True})]),
+        ):
+            with self.subTest(dtype=dtype):
+                self.assertEqual(
+                    overrides._drop_bf16_only_defaults_for_float16(
+                        declarations(), SimpleNamespace(dtype=dtype), hf_config
+                    ),
+                    expected,
+                )
+
     def test_megamoe_rejects_two_batch_overlap(self):
         # The fused kernel has no dispatch/combine split for the TBO ops to call.
         with override_platform(is_cuda=True, is_sm90=False, is_sm100=True):
