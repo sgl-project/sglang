@@ -366,6 +366,40 @@ def test_action_unsupported_output_format_is_a_client_error(action_client):
     assert "output_format" in reply.json()["detail"]
 
 
+def test_action_rejects_malformed_request_shapes(action_client):
+    """Malformed action payloads must be client errors before dispatch."""
+    endpoint = "/v1/actions/generations"
+    for payload in (
+        [],
+        "pick",
+        {"input": 1},
+        {"input": {"observation": 1}},
+        {"parameters": 1},
+        {"runtime": 1},
+        {"input": {"task": 123, "observation": {"state": [0.0]}}},
+    ):
+        reply = action_client.post(endpoint, json=payload)
+        assert reply.status_code == 400, (payload, reply.text)
+
+    for payload in ([], {"runtime": ["bad"]}):
+        reply = action_client.post(
+            endpoint,
+            content=msgpack.packb(payload),
+            headers={"Content-Type": "application/msgpack"},
+        )
+        assert reply.status_code == 400, (payload, reply.text)
+
+    for payload, expected_error in (
+        (None, "Expected an action request mapping"),
+        ({"input": 1}, "input must be an object"),
+    ):
+        with action_client.websocket_connect("/v1/actions/realtime") as ws:
+            ws.receive_bytes()
+            ws.send_bytes(msgpack.packb(payload))
+            error = msgpack.unpackb(ws.receive_bytes())
+            assert error["error"] == expected_error
+
+
 _LIBERO_CHECKPOINT_CONFIG = {
     "chunk_size": 50,
     "n_action_steps": 10,

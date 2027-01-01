@@ -13,9 +13,11 @@ from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
 from sglang.multimodal_gen.configs.sample.sampling_params import generate_request_id
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     ActionDeadlineExpiredError,
+    _mapping_field,
     action_generation_response,
     action_metadata,
     action_raw_response,
+    ensure_action_payload,
     infer_action,
     pack_msgpack,
     unpack_msgpack,
@@ -75,7 +77,8 @@ def _wants_msgpack(request: Request) -> bool:
 
 
 def _response_format(payload: dict) -> str:
-    runtime = payload.get("runtime") or {}
+    payload = ensure_action_payload(payload)
+    runtime = _mapping_field(payload, "runtime")
     response_format = str(runtime.get("response_format", "envelope")).lower()
     if response_format not in ("envelope", "raw"):
         raise ValueError("runtime.response_format must be 'envelope' or 'raw'")
@@ -83,7 +86,9 @@ def _response_format(payload: dict) -> str:
 
 
 def _prefer_numpy_output(payload: dict) -> None:
-    runtime = payload.setdefault("runtime", {})
+    payload = ensure_action_payload(payload)
+    runtime = _mapping_field(payload, "runtime")
+    payload["runtime"] = runtime
     runtime.setdefault("output_format", "numpy")
 
 
@@ -223,11 +228,13 @@ async def create_action_generation(request: Request):
                 payload = unpack_msgpack(await request.body())
             else:
                 payload = await request.json()
+            payload = ensure_action_payload(payload)
             wants_msgpack = _wants_msgpack(request)
             if wants_msgpack:
                 _prefer_numpy_output(payload)
+            response_format = _response_format(payload)
             output = await infer_action(payload, server_args)
-            if _response_format(payload) == "raw":
+            if response_format == "raw":
                 response = action_raw_response(output, preserve_numpy=wants_msgpack)
             else:
                 response = action_generation_response(

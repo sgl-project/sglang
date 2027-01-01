@@ -156,6 +156,36 @@ def _pixel_list_to_array(value: list) -> Any:
     return array if array.dtype.kind in "iuf" else value
 
 
+def _mapping_field(
+    mapping: dict[str, Any], name: str, *, parent: str | None = None
+) -> dict[str, Any]:
+    value = mapping.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        path = f"{parent}.{name}" if parent else name
+        raise ValueError(f"{path} must be an object")
+    return value
+
+
+def ensure_action_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("Expected an action request mapping")
+    return payload
+
+
+def _validate_prompt(value: Any, name: str) -> Any:
+    if value is None or isinstance(value, str):
+        return value
+    if (
+        isinstance(value, (list, tuple))
+        and value
+        and all(isinstance(item, str) for item in value)
+    ):
+        return list(value)
+    raise ValueError(f"{name} must be a string or a non-empty list of strings")
+
+
 def _normalize_image_value(value: Any) -> Any:
     if isinstance(value, str):
         return admit_media(value)
@@ -175,6 +205,9 @@ def _normalize_image_value(value: Any) -> Any:
 @ensure_media_budget()
 def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(observation)
+    for name in ("prompt", "task"):
+        if name in normalized:
+            normalized[name] = _validate_prompt(normalized[name], name)
     images = normalized.get("images")
     if isinstance(images, dict):
         normalized["images"] = {
@@ -315,15 +348,18 @@ def _runtime_bool(value: Any, default: bool) -> bool:
 
 
 def _action_request_to_observation(payload: dict[str, Any]) -> dict[str, Any]:
+    payload = ensure_action_payload(payload)
     if "input" not in payload:
         return _normalize_observation(payload)
 
-    input_payload = payload.get("input") or {}
-    observation = dict(input_payload.get("observation") or {})
+    input_payload = _mapping_field(payload, "input")
+    observation = dict(_mapping_field(input_payload, "observation", parent="input"))
     if "task" in input_payload:
-        observation["prompt"] = input_payload["task"]
+        observation["prompt"] = _validate_prompt(input_payload["task"], "input.task")
     elif "prompt" in input_payload:
-        observation["prompt"] = input_payload["prompt"]
+        observation["prompt"] = _validate_prompt(
+            input_payload["prompt"], "input.prompt"
+        )
     if "images" in input_payload:
         observation["images"] = input_payload["images"]
     if "state" in input_payload:
@@ -396,8 +432,8 @@ def _build_action_model_sampling_params(
 ) -> ActionSamplingParams:
     pipeline_config = server_args.pipeline_config
     observation = _action_request_to_observation(payload)
-    parameters = dict(payload.get("parameters") or {})
-    runtime = dict(payload.get("runtime") or {})
+    parameters = dict(_mapping_field(payload, "parameters"))
+    runtime = dict(_mapping_field(payload, "runtime"))
     if "return_timing" in payload and "return_timing" not in runtime:
         runtime["return_timing"] = payload["return_timing"]
     images = images_from_observation(observation, pipeline_config)
@@ -494,7 +530,7 @@ def _build_action_model_sampling_params(
 
 
 def _check_deadline_supported(payload: dict[str, Any], server_args: ServerArgs) -> None:
-    if (payload.get("runtime") or {}).get("deadline_ms") is None:
+    if _mapping_field(payload, "runtime").get("deadline_ms") is None:
         return
     config = server_args.pipeline_config
     if not (isinstance(config, Pi05PipelineConfig) and config.enable_segmented_actions):
@@ -507,6 +543,9 @@ def build_action_sampling_params(
     payload: dict[str, Any],
     server_args: ServerArgs,
 ) -> SamplingParams | ActionSamplingParams:
+    payload = ensure_action_payload(payload)
+    _mapping_field(payload, "parameters")
+    _mapping_field(payload, "runtime")
     sampling_params_cls = _resolve_action_sampling_params_cls(server_args)
     _check_deadline_supported(payload, server_args)
     if issubclass(sampling_params_cls, ActionSamplingParams):
