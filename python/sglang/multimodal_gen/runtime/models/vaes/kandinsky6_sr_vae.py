@@ -74,6 +74,7 @@ class _SegmentCache:
     def __init__(self) -> None:
         self.first = True
         self.padding: dict[nn.Module, torch.Tensor] = {}
+        self.folded: dict[nn.Module, tuple[torch.Tensor, torch.Tensor] | None] = {}
 
 
 def _silu(x: torch.Tensor) -> torch.Tensor:
@@ -561,9 +562,6 @@ class _PXSUpsample(nn.Module):
                 in_channels, in_channels, kernel_size=(3, 1, 1)
             )
         self.linear = _ChunkedConv3d(in_channels, in_channels, kernel_size=1)
-        self._folded_cache_key: tuple | None = None
-        self._folded_w3_2d: torch.Tensor | None = None
-        self._folded_b3: torch.Tensor | None = None
 
     def _get_folded_2x_weights(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Exact algebraic fold of linear(nearest2x(x) + spatial_conv(nearest2x(x))) into a
@@ -583,25 +581,6 @@ class _PXSUpsample(nn.Module):
         sb = self.spatial_conv.bias
         lw = self.linear.weight
         lb = self.linear.bias
-        key = (
-            sw.data_ptr(),
-            sw._version,
-            sb.data_ptr() if sb is not None else 0,
-            sb._version if sb is not None else 0,
-            lw.data_ptr(),
-            lw._version,
-            lb.data_ptr() if lb is not None else 0,
-            lb._version if lb is not None else 0,
-            sw.device,
-            sw.dtype,
-        )
-        if (
-            self._folded_cache_key == key
-            and self._folded_w3_2d is not None
-            and self._folded_b3 is not None
-        ):
-            return self._folded_w3_2d, self._folded_b3
-
         c = sw.shape[0]
         ws = sw.detach().to(torch.float64)[:, :, 0]  # [C, C, 3, 3]
         wl = lw.detach().to(torch.float64).reshape(c, c)
@@ -694,9 +673,6 @@ class _PXSUpsample(nn.Module):
             b_eff = b_eff + lb.detach().to(torch.float64)
         b_eff_typed = b_eff.to(sw.dtype)
 
-        self._folded_cache_key = key
-        self._folded_w3_2d = w3_2d
-        self._folded_b3 = b_eff_typed
         return w3_2d, b_eff_typed
 
     def forward(self, x: torch.Tensor, cache: _SegmentCache) -> torch.Tensor:
@@ -730,7 +706,9 @@ class _PXSUpsample(nn.Module):
             del buf
             x = conv_out
 
-        folded = self._get_folded_2x_weights()
+        if self not in cache.folded:
+            cache.folded[self] = self._get_folded_2x_weights()
+        folded = cache.folded[self]
         if folded is None:
             frames, height, width = x.shape[-3:]
             x = _chunked_interpolate_nearest(
@@ -787,7 +765,8 @@ def _can_tile_spatial_modulation(residual: torch.Tensor) -> bool:
         return False
     from sglang.kernels.arch import current_arch
 
-    return current_arch().is_sm(10, 0) and (
+    arch = current_arch()
+    return (arch.is_sm(10, 0) or arch.is_sm(10, 3)) and (
         not torch.distributed.is_initialized()
         or torch.distributed.get_world_size() == 1
     )

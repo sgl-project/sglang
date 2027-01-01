@@ -1,13 +1,16 @@
 # type: ignore
 
 import math
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 
 import cutlass
 import torch
 from cutlass import Float32, Int32, const_expr, cute, range_constexpr
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+from sglang.kernels.ops.attention.flash_attn.cute import utils as _fa_cute_utils
 from sglang.kernels.ops.attention.flash_attn.cute.utils import predicate_k
+from sglang.kernels.ops.layernorm import inkling2_cute_utils as _inkling2_cute_utils
 from sglang.kernels.ops.layernorm.inkling2_cute_utils import (
     BASE_ALIGN,
     ceil_div,
@@ -203,6 +206,19 @@ def _make_fake_scale(
     raise ValueError(f"{scale_rank=} must be 1 or 2")
 
 
+@lru_cache(maxsize=None)
+def _get_qk_l2_clip_aot_cache():
+    return get_jit_cache(
+        "inkling2_qk_l2_clip",
+        source_paths=(
+            __file__,
+            _inkling2_cute_utils.__file__,
+            _fa_cute_utils.__file__,
+        ),
+        enable_tvm_ffi=True,
+    )
+
+
 @cache
 def compile_qk_l2_clip_fwd(
     x_dtype: type[cutlass.Numeric],
@@ -213,6 +229,18 @@ def compile_qk_l2_clip_fwd(
     rows_per_output_scale: int = 0,
     x_layout: tuple[int, int] = (2, 16),
 ):
+    aot_cache = _get_qk_l2_clip_aot_cache()
+    disk_key = (
+        x_dtype.__name__,
+        output_dtype.__name__,
+        N,
+        scale_rank,
+        None if scale_dtype is None else scale_dtype.__name__,
+        rows_per_output_scale,
+        x_layout,
+    )
+    if disk_key in aot_cache:
+        return aot_cache[disk_key]
     kernel = QKL2ClipFwd(N, scale_rank, rows_per_output_scale, x_layout[1])
     M_sym = cute.sym_int64()
     mX = make_fake_norm_rows(x_dtype, N, *x_layout)
@@ -225,7 +253,7 @@ def compile_qk_l2_clip_fwd(
         stride_divisibility=y_stride_div,
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    return cute.compile(
+    compiled = cute.compile(
         kernel,
         mX,
         mScale,
@@ -240,6 +268,8 @@ def compile_qk_l2_clip_fwd(
         stream,
         options="--enable-tvm-ffi",
     )
+    aot_cache[disk_key] = compiled
+    return compiled
 
 
 def qk_l2_clip_fwd_cutedsl(

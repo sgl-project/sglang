@@ -462,6 +462,9 @@ class StreamingSession:
             self._storage().advance(req, tracking=tracking)
         req.detach_kv()
         req.swa_branching_seqlen = None
+        # Save the committed end before a later turn borrows the slot.
+        req.session_kv_end = slot.kv.kv_committed_len
+        # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
         if slot.kv.holds_kv:
             slot.parked = ParkedPrefix(working_depth)

@@ -19,9 +19,16 @@ from http import HTTPStatus
 from typing import Callable, Optional, Sequence
 
 from sglang.srt.managers.mm_utils import (
+    plan_shm_feature_bytes,
+    refresh_cached_shm_refs,
     shm_feature_writes,
     try_wrap_shm,
+    wrap_cached_shm_features,
     wrap_shm_features,
+)
+from sglang.srt.multimodal.transport.paired_shm_cache import (
+    SharedShmBudgetLeaseHandle,
+    ShmFeatureSenderCache,
 )
 from sglang.srt.utils.process import available_cpu_count
 
@@ -141,23 +148,61 @@ def _describe_shm_size() -> str:
 class ShmBudgetLease:
     """Bytes a request holds in /dev/shm; ``release`` is idempotent."""
 
-    __slots__ = ("_budget", "nbytes")
+    __slots__ = ("_budget", "nbytes", "_shared")
 
-    def __init__(self, budget: ShmByteBudget, nbytes: int) -> None:
-        self._budget = budget
+    def __init__(
+        self,
+        budget: Optional[ShmByteBudget],
+        nbytes: int,
+        shared: tuple[SharedShmBudgetLeaseHandle, ...] = (),
+    ) -> None:
+        self._budget = budget if nbytes > 0 else None
         self.nbytes = nbytes
+        self._shared = shared
 
-    def release(self) -> None:
-        budget, self._budget = self._budget, None
+    def split(self, nbytes: int) -> ShmBudgetLease:
+        assert self._budget is not None and 0 < nbytes <= self.nbytes
+        budget = self._budget
+        self.nbytes -= nbytes
+        if self.nbytes == 0:
+            self._budget = None
+        return ShmBudgetLease(budget, nbytes)
+
+    def trim_to(self, target_bytes: int) -> None:
+        assert 0 <= target_bytes <= self.nbytes
+        excess = self.nbytes - target_bytes
+        if excess == 0:
+            return
+        budget, self.nbytes = self._budget, target_bytes
+        if target_bytes == 0:
+            self._budget = None
         if budget is not None:
-            budget._release(self.nbytes)
+            budget._release(excess)
+
+    def absorb(self, other: ShmBudgetLease) -> None:
+        assert other._budget is not None and not other._shared
+        assert self._budget is None or self._budget is other._budget
+        self._budget, self.nbytes = other._budget, self.nbytes + other.nbytes
+        other._budget, other.nbytes = None, 0
+
+    def attach_shared(self, handles: tuple[SharedShmBudgetLeaseHandle, ...]) -> None:
+        self._shared = self._shared + handles if self._shared else handles
+
+    def release(self, *, threadsafe: bool = False) -> None:
+        budget, nbytes, self._budget, self.nbytes = self._budget, self.nbytes, None, 0
+        shared, self._shared = self._shared, ()
+        if budget is not None and nbytes > 0:
+            if threadsafe:
+                budget._release_threadsafe(nbytes)
+            else:
+                budget._release(nbytes)
+        for handle in shared:
+            handle.release(threadsafe=threadsafe)
 
     def __del__(self):
         # Backstop for a state dropped on a path that never released it;
         # the finalizer may run on any thread.
-        budget, self._budget = self._budget, None
-        if budget is not None:
-            budget._release_threadsafe(self.nbytes)
+        self.release(threadsafe=True)
 
 
 class _BudgetWaiter:
@@ -508,6 +553,8 @@ class ShmFeatureWriter:
         objs: Sequence,
         *,
         rids: Sequence[str] = (),
+        shm_cache_sender: Optional[ShmFeatureSenderCache] = None,
+        shm_cache_generations: Optional[Sequence[Optional[int]]] = None,
         block_on_budget: bool = True,
         max_queued: Optional[int] = None,
         existing_queued: int = 0,
@@ -524,9 +571,18 @@ class ShmFeatureWriter:
         and the batch does not fit immediately, returns ``(None, True)`` so the
         caller falls back to inline feature transport without blocking.
         """
+        assumed_promoted: dict[bytes, int] = {}
+        assumed_seen: set[bytes] = set()
+        gens = shm_cache_generations
         sizes = [
-            sum(t.numel() * t.element_size() for t, _ in shm_feature_writes(obj))
-            for obj in objs
+            plan_shm_feature_bytes(
+                obj,
+                shm_cache_sender=shm_cache_sender,
+                shm_cache_generation=gens[i] if gens is not None else None,
+                assumed_promoted=assumed_promoted,
+                assumed_seen=assumed_seen,
+            )
+            for i, obj in enumerate(objs)
         ]
         if not block_on_budget:
             leases = self.budget.try_acquire_batch(sizes)
@@ -547,11 +603,23 @@ class ShmFeatureWriter:
         )
         return leases, False
 
+    def _finalize_lease(
+        self, lease: Optional[ShmBudgetLease], handles: list[SharedShmBudgetLeaseHandle]
+    ) -> Optional[ShmBudgetLease]:
+        if lease is not None and lease.nbytes > 0:
+            if handles:
+                lease.attach_shared(tuple(handles))
+            return lease
+        return ShmBudgetLease(None, 0, shared=tuple(handles)) if handles else None
+
     async def write(
         self,
         obj,
         *,
         pending_handles: list,
+        shm_cache_sender: Optional[ShmFeatureSenderCache] = None,
+        shm_cache_leases: Optional[list] = None,
+        shm_cache_generation: Optional[int] = None,
         rid: Optional[str] = None,
         is_aborted: Optional[Callable[[], bool]] = None,
         preacquired_lease: Optional[ShmBudgetLease] = None,
@@ -570,65 +638,138 @@ class ShmFeatureWriter:
 
         Segments created here are in ``pending_handles``, also on failure.
         """
-        if force_inline:
+        if is_aborted is not None and is_aborted():
             if preacquired_lease is not None:
                 preacquired_lease.release()
-            wrap_shm_features(obj, force_inline=True)
             return None
-        writes = shm_feature_writes(obj)
-        if not writes:
-            if preacquired_lease is not None:
-                preacquired_lease.release()
-            wrap_shm_features(obj, pending_handles=pending_handles)
-            return None
-        total_bytes = sum(t.numel() * t.element_size() for t, _ in writes)
-        if preacquired_lease is not None and total_bytes <= preacquired_lease.nbytes:
-            lease: Optional[ShmBudgetLease] = preacquired_lease
-        elif preacquired_lease is not None or not block_on_budget:
-            # A VMM spill can outgrow the reservation. Try the actual size
-            # without waiting for siblings held until UNBLOCK.
-            if preacquired_lease is not None:
-                preacquired_lease.release()
-            lease = self.budget.try_acquire(total_bytes)
-            if lease is None:
-                wrap_shm_features(obj, force_inline=True)
-                return None
-        else:
+
+        budget_handles: list[SharedShmBudgetLeaseHandle] = []
+        lease_start = len(shm_cache_leases) if shm_cache_leases is not None else 0
+        lease: Optional[ShmBudgetLease] = preacquired_lease
+        inline_fallback = force_inline
+        if inline_fallback and lease is not None:
+            lease.release()
+            lease = None
+
+        # 1. reserve ShmByteBudget before mutating obj, pinning cache entries, or
+        # assigning sequence numbers; revalidate after any await in case a flush
+        # or eviction invalidated a warm hit while waiting
+        can_block = block_on_budget and preacquired_lease is None
+        deadline = (
+            time.monotonic() + timeout_s if (timeout_s and timeout_s > 0) else None
+        )
+        replan_attempts = 0
+        while not inline_fallback:
+            needed = plan_shm_feature_bytes(
+                obj,
+                shm_cache_sender=None if replan_attempts >= 2 else shm_cache_sender,
+                shm_cache_generation=shm_cache_generation,
+            )
+            if needed == 0:
+                if lease is not None:
+                    lease.release()
+                    lease = None
+                break
+            held = lease.nbytes if lease is not None else 0
+            if held >= needed:
+                assert lease is not None
+                lease.trim_to(needed)
+                break
+            if lease is not None:
+                if (extra := self.budget.try_acquire(needed - held)) is not None:
+                    lease.absorb(extra)
+                    break
+                lease.release()
+                lease = None
+            if not can_block:
+                lease = self.budget.try_acquire(needed)
+                inline_fallback = lease is None
+                break
+            wait_timeout = None
+            if deadline is not None:
+                wait_timeout = deadline - time.monotonic()
+                if wait_timeout <= 0:
+                    raise ShmBudgetRejectedError("Request waiting timeout reached.")
             lease = await self.budget.acquire(
-                total_bytes,
+                needed,
                 rid=rid,
                 max_queued=max_queued,
                 existing_queued=existing_queued,
                 priority=priority,
                 enable_priority_scheduling=enable_priority_scheduling,
                 schedule_low_priority_values_first=schedule_low_priority_values_first,
-                timeout_s=timeout_s,
+                timeout_s=wait_timeout,
                 on_wait_start=on_wait_start,
                 on_wait_end=on_wait_end,
             )
             if lease is None:
                 return None
-        try:
             if is_aborted is not None and is_aborted():
                 lease.release()
                 return None
-            if len(writes) == 1:
+            if shm_cache_sender is None:
+                break
+            replan_attempts += 1
+
+        # 2. commit cached refs, then write remaining one-shot segments (using
+        # off-loop parallel pwrite for multi-segment misses)
+        has_cache = shm_cache_sender is not None and shm_cache_leases is not None
+        try:
+            if has_cache:
+                can_promo = not inline_fallback and bool(lease and lease.nbytes > 0)
+                b_lease = lease if lease is not None else ShmBudgetLease(None, 0)
+                wrap_cached_shm_features(
+                    obj,
+                    shm_cache_sender=shm_cache_sender,
+                    shm_cache_leases=shm_cache_leases,
+                    shm_cache_generation=shm_cache_generation,
+                    allow_promote=can_promo,
+                    budget_lease=b_lease,
+                    budget_handles=budget_handles,
+                )
+            if inline_fallback:
+                wrap_shm_features(obj, force_inline=True)
+                return self._finalize_lease(None, budget_handles)
+            writes = shm_feature_writes(obj)
+            rem = sum(t.numel() * t.element_size() for t, _ in writes)
+            held = lease.nbytes if lease is not None else 0
+            if rem < held and lease is not None:
+                lease.trim_to(rem)
+                if lease.nbytes == 0:
+                    lease = None
+            elif rem > held:
+                extra = self.budget.try_acquire(rem - held)
+                if extra is not None:
+                    lease = extra if lease is None else (lease.absorb(extra) or lease)
+                else:
+                    if lease is not None:
+                        lease.release()
+                    wrap_shm_features(obj, force_inline=True)
+                    return self._finalize_lease(None, budget_handles)
+            if len(writes) <= 1:
                 # Measured on Qwen3-VL-8B: one image per request at c32 served
                 # 7% fewer requests per second with the segment on a thread.
                 wrap_shm_features(obj, pending_handles=pending_handles)
             elif (
-                len(writes) < _ASYNC_WRITE_MIN_SEGMENTS
-                and total_bytes < _ASYNC_WRITE_MIN_BYTES
+                len(writes) < _ASYNC_WRITE_MIN_SEGMENTS and rem < _ASYNC_WRITE_MIN_BYTES
             ):
                 written = self._write_on_threads_sync(writes, pending_handles)
                 wrap_shm_features(obj, written=iter(written))
             else:
                 written = await self._write_on_threads(writes, pending_handles)
+                if has_cache and len(shm_cache_leases) > lease_start:
+                    refresh_cached_shm_refs(obj, shm_cache_sender)
                 wrap_shm_features(obj, written=iter(written))
         except BaseException:
-            lease.release()
+            if lease is not None:
+                lease.release()
+            for handle in budget_handles:
+                handle.release()
+            if shm_cache_leases is not None:
+                while len(shm_cache_leases) > lease_start:
+                    shm_cache_leases.pop().release()
             raise
-        return lease
+        return self._finalize_lease(lease, budget_handles)
 
     def _submit_contiguous(
         self, writes, gate: _PendingHandlesGate
