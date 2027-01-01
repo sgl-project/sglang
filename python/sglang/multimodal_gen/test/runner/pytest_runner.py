@@ -231,6 +231,7 @@ def _is_consistency_failure(full_output: str) -> bool:
         for marker in (
             "[consistency]",
             "[audio consistency]",
+            "[mesh correctness]",
             "consistency check failed for ",
             "gt not found for ",
             "--- missing ground truth detected ---",

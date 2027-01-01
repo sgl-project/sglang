@@ -2013,8 +2013,8 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
 
             def validate_mesh_output() -> None:
                 mesh_path = MESH_OUTPUT_PATHS.pop(case.id, None)
-                if mesh_path:
-                    validate_mesh_correctness(mesh_path)
+                assert mesh_path, f"Missing generated mesh for '{case.id}'"
+                validate_mesh_correctness(mesh_path)
 
             run_case_check("mesh correctness", validate_mesh_output)
 
