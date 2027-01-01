@@ -269,18 +269,11 @@ if triton is not None:
                 offs = m64[:, None] * d64 + d_offs[None, :]
 
                 if GATED:
-                    if WRITE_RES:
-                        x_f = tl.load(res_out_ptr + offs, mask=mask2, other=0.0).to(
-                            tl.float32
-                        )
-                    else:
-                        g_offs = b_idx[:, None] * gs64 + d_offs[None, :]
-                        r = tl.load(x_ptr + offs, mask=mask2, other=0.0).to(tl.float32)
-                        u = tl.load(u_ptr + offs, mask=mask2, other=0.0).to(tl.float32)
-                        g = tl.load(g_ptr + g_offs, mask=mask2, other=0.0).to(
-                            tl.float32
-                        )
-                        x_f = r + u * g
+                    g_offs = b_idx[:, None] * gs64 + d_offs[None, :]
+                    r = tl.load(x_ptr + offs, mask=mask2, other=0.0).to(tl.float32)
+                    u = tl.load(u_ptr + offs, mask=mask2, other=0.0).to(tl.float32)
+                    g = tl.load(g_ptr + g_offs, mask=mask2, other=0.0).to(tl.float32)
+                    x_f = r + u * g
                 else:
                     x_f = tl.load(x_ptr + offs, mask=mask2, other=0.0).to(tl.float32)
 

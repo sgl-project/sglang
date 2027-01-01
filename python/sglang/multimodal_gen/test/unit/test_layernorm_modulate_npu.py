@@ -149,6 +149,28 @@ def test_npu_2pass_shifted_variance_large_mean_stability() -> None:
 
 
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_npu_2pass_gated_resnorm_low_variance_precision_consistency() -> None:
+    from sglang.kernels.ops.diffusion.norm.layernorm_modulate_npu_triton import (
+        npu_gated_resnorm,
+    )
+
+    dev = torch.device("npu")
+    # Constant BF16 row where r + u * g differs from bf16(r + u * g):
+    # Pass 1 and Pass 2 must normalize the identical FP32 residual (output == 0).
+    for hidden in (4096, 6144):
+        r = torch.ones((1, 4, hidden), device=dev, dtype=torch.bfloat16)
+        u = torch.ones((1, 4, hidden), device=dev, dtype=torch.bfloat16)
+        g = torch.full((1, 1, hidden), 2.0**-9, device=dev, dtype=torch.bfloat16)
+        s = torch.zeros((1, 1, hidden), device=dev, dtype=torch.bfloat16)
+        b = torch.zeros((1, 1, hidden), device=dev, dtype=torch.bfloat16)
+        with torch.no_grad():
+            o_res, _ = npu_gated_resnorm(r, u, g, s, b, 1e-6, return_residual=True)
+            o_only = npu_gated_resnorm(r, u, g, s, b, 1e-6, return_residual=False)
+        assert torch.equal(o_res, o_only)
+        assert o_res.abs().max().item() == 0.0
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
 def test_npu_layernorm_modulate_long_sequence() -> None:
     from sglang.kernels.ops.diffusion.norm.layernorm_modulate_npu_triton import (
         npu_gated_resnorm,
@@ -340,19 +362,19 @@ def test_flux2_and_qwen21_quality_gated_npu_wiring(
     monkeypatch.setattr(qwen21, "npu_gated_resnorm", _cnt_q_gr)
 
     with torch.no_grad():
-        # Block boundary deferral enabled on NPU even when TP=2
-        dummy_out_norm = qwen21.QwenImage21OutputNorm.__new__(
-            qwen21.QwenImage21OutputNorm
-        )
-        nn.Module.__init__(dummy_out_norm)
-        dummy_block = qwen21.QwenImage21TransformerBlock.__new__(
-            qwen21.QwenImage21TransformerBlock
-        )
-        nn.Module.__init__(dummy_block)
+        # Block boundary deferral enabled on NPU even when TP=2 (real QwenImage21OutputNorm)
+        real_out_norm = qwen21.QwenImage21OutputNorm(16, 1e-6)
         monkeypatch.setattr(qwen21, "get_tp_world_size", lambda: 2)
         assert qwen21.QwenImage21Transformer2DModel._can_defer_block_boundary(
-            [dummy_block], dummy_out_norm
+            [], real_out_norm
         )
+        handle = real_out_norm.register_forward_hook(lambda _m, _i, o: o)
+        try:
+            assert not qwen21.QwenImage21Transformer2DModel._can_defer_block_boundary(
+                [], real_out_norm
+            )
+        finally:
+            handle.remove()
 
         # quality="exact" -> must NOT dispatch
         monkeypatch.setattr(qwen21, "request_allows_lossless", lambda: False)
