@@ -575,6 +575,7 @@ supports quantized attention with MindIE-SD.
 | Parameter | Description | Default |
 | --- | --- | --- |
 | `precision` | `bf16` uses native FA. `fp8`, `mxfp8`, and `mxfp4` use MindIE-SD. | Native FA |
+| `comm_dtype` | Set to `mxfp8` with `precision=mxfp8` for direct Q/K/V reuse in dense Ulysses with `fa`. | `none` |
 | `fp8_fa_mode` | FP8 only. Use `HIGH_PRECISION` or `C8V16_TILING512` (head dimension 128). | `HIGH_PRECISION` |
 | `head_chunk_size` | MHA heads per call. Set to `0` to disable chunking. GQA always runs without chunking. | `4` |
 | `qk_rotation` | Enable online Q/K rotation. Leave this unset for checkpoints with offline rotation. | `true` unless the checkpoint provides rotation matrices |
@@ -1229,6 +1230,25 @@ Cross-attention and MiniMax-H3 refiners keep their native precision.
 
 For native FA, omit `precision` or set it to `bf16`. Native FA works without MindIE-SD.
 See [Ascend FlashAttention options](#dense-attention-options) for all parameters.
+
+##### Opt into MXFP8 Q/K/V exchange
+
+On Ascend 950, use the same MindIE-SD build on every rank with Ulysses degree
+greater than one and ring degree one. Direct reuse requires the
+[`mindiesd.parallel` dense MXFP8 API](https://gitcode.com/Ascend/MindIE-SD/pull/1227).
+
+```bash
+--attention-backend fa --attention-backend-config '{"precision":"mxfp8","comm_dtype":"mxfp8"}'
+```
+
+MindIE-SD exchanges packed Q/K/V and scales and returns the local output shard
+in the input dtype. V blocks split across ranks require an extra maximum
+reduction. Check for `exchange=reuse` in the log and measure latency on your topology.
+
+Omit `comm_dtype` or set it to `none` to keep SGLang's original exchange.
+If any rank lacks direct reuse support, all ranks keep that exchange and use
+`mindiesd.quant_attention` for MXFP8 compute. Errors after the SDK starts
+the exchange propagate without retry.
 
 #### Using Ascend Sparse Attention
 

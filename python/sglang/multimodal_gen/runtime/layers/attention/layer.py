@@ -2102,7 +2102,7 @@ class USPAttention(nn.Module):
             and not qkv_pre_all_to_all
             and get_ring_parallel_world_size() == 1
         ):
-            out = self._forward_in_qkv_format(q, k, v)
+            out = self._forward_in_qkv_format(q, k, v, ctx_attn_metadata)
             if out is not None:
                 return out
 
@@ -2193,7 +2193,7 @@ class USPAttention(nn.Module):
         return out
 
     def _forward_in_qkv_format(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata
     ) -> torch.Tensor | None:
         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
 
@@ -2208,6 +2208,17 @@ class USPAttention(nn.Module):
             or k.shape[2] % get_ulysses_parallel_world_size() != 0
         ):
             return None
+        # Some backends own both exchanges as well as attention. A successful
+        # call already returned local sequence shards, so skip both SGLang A2As.
+        delegate = getattr(type(self.attn_impl), "forward_ulysses", None)
+        wants_fp8 = ulysses_fp8_exchange.request_wants_fp8_exchange()
+        if delegate is not None and not wants_fp8:
+            output = delegate(
+                self.attn_impl, q, k, v, get_sp_group().ulysses_group, metadata
+            )
+            if output is not None:
+                return output
+
         qkv_format = None
         # duck-typed impls that are not AttentionImpl subclasses offer no format
         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
@@ -2216,10 +2227,9 @@ class USPAttention(nn.Module):
         world = get_ulysses_parallel_world_size()
         if (
             qkv_format is None
-            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+            and wants_fp8
             and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
         ):
-            metadata = get_forward_context().attn_metadata
             qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
                 lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
                 world,

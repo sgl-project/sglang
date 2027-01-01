@@ -195,6 +195,41 @@ class TestFSDPEntrypointRegistration(unittest.TestCase):
 
 
 class TestOrdinaryWeightLoading(unittest.TestCase):
+    def test_persistent_buffers_survive_checkpoint_assignment(self):
+        with torch.device("meta"):
+            model = nn.Module()
+            model.block = nn.Linear(4, 4)
+            model.block.register_buffer("q_rot", torch.empty(4, 4))
+            model.block.register_buffer("k_rot", torch.empty(4, 4))
+            model.block.register_buffer("weight_scale", torch.empty(1))
+
+        get_rotation_buffer = model.block.get_buffer
+        weights = {
+            "block.weight": torch.arange(16, dtype=torch.float32).reshape(4, 4),
+            "block.q_rot": torch.eye(4),
+            "block.k_rot": -torch.eye(4),
+        }
+        fsdp_load.load_model_from_full_model_state_dict(
+            model,
+            iter(weights.items()),
+            checkpoint_load_device=torch.device("cpu"),
+            param_dtype=None,
+            strict=True,
+            param_names_mapping=fsdp_load.get_param_names_mapping({}),
+        )
+
+        # Wan resolves checkpoint rotations through a bound callback after loading.
+        for name in ("q_rot", "k_rot"):
+            torch.testing.assert_close(
+                get_rotation_buffer(name), weights[f"block.{name}"]
+            )
+        torch.testing.assert_close(
+            model.block.get_buffer("weight_scale"), torch.ones(1)
+        )
+        self.assertEqual(set(dict(model.block.named_parameters())), {"weight", "bias"})
+        torch.testing.assert_close(model.block.weight, weights["block.weight"])
+        torch.testing.assert_close(model.block.bias, torch.zeros(4))
+
     def _load_replicated_weight(
         self, device: torch.device, *, allow_device_tensor_assignment: bool = False
     ) -> tuple[torch.nn.Parameter, torch.Tensor]:
