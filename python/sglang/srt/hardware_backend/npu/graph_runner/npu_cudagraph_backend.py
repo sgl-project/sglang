@@ -529,13 +529,14 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         if self._uses_memory_saver():
             graph_ctx = partial(
                 self._memory_saver_adapter.cuda_graph,
+                cuda_graph=graph,
+                enable_cpu_backup=True,
                 tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
             )
         else:
-            graph_ctx = torch.npu.graph
+            graph_ctx = partial(torch.npu.graph, graph)
 
         with graph_ctx(
-            graph,
             pool=self._pool,
             stream=self._capture_stream,
             auto_dispatch_capture=(

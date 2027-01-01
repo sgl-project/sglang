@@ -168,6 +168,25 @@ class TestCaptureOne(CustomTestCase):
             backend._outputs[shape_key].cpu(), torch.tensor([6.0, 8.0])
         )
 
+    def test_graph_saver_captures_replayable_graph(self):
+        """The keyword-only saver must capture a graph that replays with fresh inputs."""
+        backend = _new_backend()
+
+        def capture(*, cuda_graph, tag, enable_cpu_backup, **kwargs):
+            self.assertEqual(tag, mod.GPU_MEMORY_TYPE_CUDA_GRAPH)
+            self.assertTrue(enable_cpu_backup)
+            return torch.npu.graph(cuda_graph, **kwargs)
+
+        backend._memory_saver_adapter = SimpleNamespace(
+            enabled=True, cuda_graph=capture
+        )
+        static_input = torch.tensor([1.0], device="npu")
+        backend.capture_one((1,), lambda: static_input + 1)
+        static_input.fill_(3)
+        backend._graphs[(1,)].replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(backend._outputs[(1,)].cpu(), torch.tensor([4.0]))
+
 
 if __name__ == "__main__":
     unittest.main()
