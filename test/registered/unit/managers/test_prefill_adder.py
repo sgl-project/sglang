@@ -841,6 +841,37 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 self.assertIs(adder.new_chunked_req, reqs["long"])
 
+    def test_remainder_first_keeps_branch_and_bidir_cuts(self):
+        """Remainder-first must not move a Mamba branch cut or split a
+        bidirectional prompt: each already fixes where the first chunk ends."""
+        self.mock_token_allocator.available_size.return_value = 1 << 20
+        self.mock_tree_cache.page_size = 1
+        cases = (
+            # 36 tokens past one chunk: cutting them first would lose the branch.
+            (True, 1024, 1060, 1060, 960, 960),
+            # Retraction replays 4000 outputs after an indivisible prompt.
+            (False, 16384, 16000, 20000, None, 16384),
+        )
+        for mamba, chunk, prompt_len, length, branch, expected in cases:
+            self.mock_tree_cache.supports_mamba.return_value = mamba
+            with (
+                self.subTest(branch=branch),
+                envs.SGLANG_CHUNKED_PREFILL_REMAINDER_FIRST.override(True),
+                get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=64,
+                ),
+            ):
+                req = self.create_shared_req("long")
+                req.full_untruncated_fill_ids = list(range(length))
+                req.origin_input_ids = req.full_untruncated_fill_ids[:prompt_len]
+                req.mamba_branching_seqlen = branch
+                if branch is None:
+                    req.bidir_prefix_len = prompt_len
+                adder = self.create_adder(rem_chunk_tokens=chunk)
+                _add_req(adder, req)
+                self.assertEqual(req.extend_len, expected)
+
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
         # off-grid chunk leaves the rest of the prompt uncacheable. Without

@@ -1431,7 +1431,9 @@ class PrefillAdder:
             )
             if not extend_len:
                 return AddReqResult.OTHER
-            if self.remainder_first and not replay_len:
+            # Replayed rows share this chunk and a branch cut picks where it
+            # ends: leave both as admitted.
+            if self.remainder_first and not replay_len and branch_cut is None:
                 extend_len = self.cuts.remainder_first_length(
                     req,
                     prefix_len=prefix_len,
