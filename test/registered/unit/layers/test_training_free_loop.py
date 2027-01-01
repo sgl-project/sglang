@@ -1073,6 +1073,20 @@ class TestMakeLayers(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "past the last"):
             make_layers(4, self._layer_fn, loop=_loop(LoopConfig(start=2, end=6)))
 
+    def test_plan_local_windows_rejects_negative_or_empty_ranges(self):
+        from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
+        from sglang.srt.layers.utils.looped_layers import plan_local_windows
+
+        self.assertIsNone(get_full_stack_loop_builder(None))
+        for bad_window in ((-1, 2), (2, 2), (4, 2)):
+            with (
+                self.subTest(bad_window=bad_window),
+                self.assertRaisesRegex(ValueError, "invalid loop window"),
+            ):
+                plan_local_windows(
+                    [bad_window], num_hidden_layers=8, start_layer=0, end_layer=8
+                )
+
     def test_make_pp_layers_reads_the_server_flag(self):
         for raw, looped in (
             (None, False),

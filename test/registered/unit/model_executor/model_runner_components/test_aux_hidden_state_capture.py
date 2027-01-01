@@ -167,6 +167,37 @@ def test_layer_id_beyond_target_depth_is_rejected():
             _resolve(num_layers=8)
 
 
+def test_negative_layer_id_is_rejected():
+    with (
+        published_topology(
+            enable_return_aux_hidden_states=True,
+            speculative_algorithm="DFLASH",
+            return_aux_hidden_state_layer_ids=[-1, 2],
+        ),
+        pytest.raises(ValueError, match="out of range"),
+    ):
+        _resolve(num_layers=8)
+
+
+def test_none_architectures_falls_back_to_num_hidden_layers():
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=None),
+        hf_text_config=SimpleNamespace(num_hidden_layers=8),
+    )
+    with published_topology(
+        enable_return_aux_hidden_states=True,
+        speculative_algorithm="DFLASH",
+        return_aux_hidden_state_layer_ids=[0, 7],
+    ):
+        config = resolve_spec_aux_hidden_state_config(
+            server_args=None,
+            model_config=model_config,
+            spec_algorithm=SpeculativeAlgorithm.from_string(None),
+            is_draft_worker=False,
+        )
+    assert config.dflash_target_layer_ids == [0, 7]
+
+
 @pytest.mark.parametrize(
     "architecture,fields,depth",
     [
