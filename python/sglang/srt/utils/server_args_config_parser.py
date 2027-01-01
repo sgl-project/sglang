@@ -28,6 +28,12 @@ def _takes_one_value(action: argparse.Action) -> bool:
     return isinstance(action, argparse._StoreAction) or action.nargs is None
 
 
+def _is_json_list_flag(action: argparse.Action) -> bool:
+    from sglang.srt.arg_groups.arg_utils import json_list_type
+
+    return action.nargs is None and action.type is json_list_type
+
+
 def _is_boolean_flag(action: argparse.Action) -> bool:
     from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 
@@ -58,6 +64,14 @@ class ConfigArgumentMerger:
             if _is_boolean_flag(action)
             for key in _config_keys(action)
         ]
+        # These take one JSON array argument, so a YAML list is serialized as
+        # JSON instead of expanded into separate CLI tokens.
+        self.json_list_flags = {
+            key
+            for action in parser._actions
+            if _is_json_list_flag(action)
+            for key in _config_keys(action)
+        }
         supported = [
             a for a in parser._actions if _is_boolean_flag(a) or _takes_one_value(a)
         ]
@@ -180,7 +194,10 @@ class ConfigArgumentMerger:
             if isinstance(value, bool):
                 self._add_boolean_arg(args, key, value)
             elif isinstance(value, list):
-                self._add_list_arg(args, key, value)
+                if value and key_norm in self.json_list_flags:
+                    self._add_scalar_arg(args, key, json.dumps(value))
+                else:
+                    self._add_list_arg(args, key, value)
             elif isinstance(value, dict):
                 self._add_scalar_arg(args, key, json.dumps(value))
             else:
