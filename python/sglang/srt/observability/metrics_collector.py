@@ -1024,6 +1024,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # Pre-seed every mode at 0 so per-tier ratio charts get a complete operand set
         for mode in ("input", "device_hit", "host_hit", "storage_hit"):
             self.prefill_effective_tokens_total.labels(**labels, mode=mode)
+        # This is a subset of input. Another mode would inflate the hit-rate denominator.
+        self.prefill_state_miss_tokens_total = counter(
+            "sglang:prefill_state_miss_tokens_total",
+            "Effective prefill input tokens within the cached Full KV prefix "
+            "but beyond the prefix reusable across all cache components, "
+            "counted per admitted chunk.",
+        )
+        self.prefill_state_miss_tokens_total.labels(**labels)
         self.forward_execution_seconds_total = Counter(
             name="sglang:forward_execution_seconds_total",
             documentation=(
@@ -1539,6 +1547,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         device_hit_tokens: int,
         host_hit_tokens: int,
         storage_hit_tokens: int,
+        state_miss_tokens: int = 0,
     ) -> None:
         for mode, delta in [
             ("input", input_tokens),
@@ -1550,6 +1559,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 self.prefill_effective_tokens_total.labels(
                     **self.labels, mode=mode
                 ).inc(delta)
+        if state_miss_tokens > 0:
+            self.prefill_state_miss_tokens_total.labels(**self.labels).inc(
+                state_miss_tokens
+            )
 
     def increment_forward_execution_seconds(
         self,

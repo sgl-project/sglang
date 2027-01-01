@@ -49,6 +49,7 @@ class _Req:
         self.output_ids = []
         self.full_untruncated_fill_ids = self.origin_input_ids
         self.num_matched_prefix_tokens = prefix_len
+        self.full_kv_hit_length = prefix_len
         self.prefix_len = prefix_len
         self.arrival_processed_tokens = 0
         self.cache_request_handle = None

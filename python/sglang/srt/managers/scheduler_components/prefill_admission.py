@@ -110,6 +110,16 @@ def _ceil_div(value: int, divisor: int) -> int:
     return -(-value // divisor)
 
 
+def _state_miss_tokens(
+    full_kv_hit_length: int,
+    matched_prefix_len: int,
+    start: int,
+    end: int,
+) -> int:
+    """Count tokens in [start, end) with cached Full KV but no reusable state."""
+    return max(0, min(end, full_kv_hit_length) - max(start, matched_prefix_len))
+
+
 def estimate_prefill_extend_tile_metrics(
     extend_lens: List[int], block_m: int
 ) -> Dict[str, Union[int, float, List[int], None]]:
@@ -357,6 +367,22 @@ class PrefillAdder:
             or req.multimodal_inputs.vit_patch_tokens(start, end)
             <= self.remaining_mm_patches
         )
+
+    @property
+    def log_state_miss_tokens(self) -> int:
+        # A continuation can be resized without going through _admit. Take the
+        # overlap once per final runnable chunk when PrefillStats snapshots it.
+        total = 0
+        for req in self.can_run_list:
+            if req.full_kv_hit_length <= req.prefix_len or req.retracted_stain:
+                continue
+            total += _state_miss_tokens(
+                full_kv_hit_length=req.full_kv_hit_length,
+                matched_prefix_len=req.num_matched_prefix_tokens,
+                start=req.prefix_len,
+                end=req.extend_end,
+            )
+        return total
 
     def _admit(self, req: Req) -> None:
         if self.remaining_mm_patches is not None and req.multimodal_inputs is not None:
