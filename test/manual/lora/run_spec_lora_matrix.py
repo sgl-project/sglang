@@ -346,7 +346,7 @@ def launch(config: dict, adapters, base_url: str, with_spec: bool):
             f"--lora-backend={config.get('lora_backend', 'triton')}",
             # +1: the base model occupies a pool slot too, and every mixed
             # batch below co-batches base requests.
-            f"--max-loras-per-batch={len(adapters) + 1}",
+            f"--max-device-loras={len(adapters) + 1}",
             "--lora-paths",
         ] + [f"{name}={path}" for name, path in adapters]
     else:

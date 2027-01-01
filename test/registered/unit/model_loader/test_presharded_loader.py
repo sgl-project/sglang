@@ -14,11 +14,13 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 
@@ -27,6 +29,13 @@ class TestBuildDumpPlan(unittest.TestCase):
         for r, m in manifests.items():
             with open(os.path.join(tmp_dir, f"manifest_{r:05d}.json"), "w") as f:
                 json.dump(m, f)
+
+    def _four_rank_plan(self, tmp, manifests):
+        self._write_manifests(tmp, manifests)
+        plan = PreshardedModelLoader._build_dump_plan(
+            world_size=4, tmp_dir=tmp, max_file_bytes=10**12
+        )
+        return plan
 
     def test_dedup_across_ranks(self):
         # Same content (same checksum) on all 4 ranks → single file marked common.
@@ -38,10 +47,7 @@ class TestBuildDumpPlan(unittest.TestCase):
                 "shape": [256],
             }
             manifests = {r: {"shared.weight": shared} for r in range(4)}
-            self._write_manifests(tmp, manifests)
-            plan = PreshardedModelLoader._build_dump_plan(
-                world_size=4, tmp_dir=tmp, max_file_bytes=10**12
-            )
+            plan = self._four_rank_plan(tmp, manifests)
         self.assertEqual(len(plan["files"]), 1)
         self.assertTrue(plan["files"][0]["is_common"])
         self.assertIn("common", plan["files"][0]["filename"])
@@ -70,10 +76,7 @@ class TestBuildDumpPlan(unittest.TestCase):
                 }
                 for r in range(4)
             }
-            self._write_manifests(tmp, manifests)
-            plan = PreshardedModelLoader._build_dump_plan(
-                world_size=4, tmp_dir=tmp, max_file_bytes=10**12
-            )
+            plan = self._four_rank_plan(tmp, manifests)
         self.assertEqual(len(plan["files"]), 4)
         for f in plan["files"]:
             self.assertFalse(f["is_common"])
@@ -152,12 +155,7 @@ class TestBuildDumpPlan(unittest.TestCase):
                 for i in range(4)
             }
             manifests = {r: dict(tensors) for r in range(4)}
-            self._write_manifests(tmp, manifests)
-            plan = PreshardedModelLoader._build_dump_plan(
-                world_size=4,
-                tmp_dir=tmp,
-                max_file_bytes=10**12,
-            )
+            plan = self._four_rank_plan(tmp, manifests)
         # 4 tensors, 4 writers, 4 files (one per writer).
         self.assertEqual(len(plan["files"]), 4)
         writers = sorted(f["writer_rank"] for f in plan["files"])
@@ -365,6 +363,19 @@ class TestBuildDumpPlan(unittest.TestCase):
             )
 
 
+def _no_quantization():
+    return mock.patch(
+        "sglang.srt.model_loader.loader._get_quantization_config", return_value=None
+    )
+
+
+def _mock_default_dtype():
+    return mock.patch(
+        "sglang.srt.model_loader.loader.set_default_torch_dtype",
+        return_value=mock.MagicMock(__enter__=mock.Mock(), __exit__=mock.Mock()),
+    )
+
+
 class TestStructuralSignature(unittest.TestCase):
     """The structural signature is the long-term fix for the underlying
     problem `moe_dense_tp_size` was an instance of: instead of hand-
@@ -395,20 +406,12 @@ class TestStructuralSignature(unittest.TestCase):
         loader = object.__new__(PreshardedModelLoader)
         loader.load_config = SimpleNamespace()
         with (
-            mock.patch(
-                "sglang.srt.model_loader.loader._get_quantization_config",
-                return_value=None,
-            ),
+            _no_quantization(),
             mock.patch(
                 "sglang.srt.model_loader.loader._initialize_model",
                 side_effect=_init_stub,
             ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.set_default_torch_dtype",
-                return_value=mock.MagicMock(
-                    __enter__=mock.Mock(), __exit__=mock.Mock()
-                ),
-            ),
+            _mock_default_dtype(),
         ):
             sig_ab = loader._compute_local_structural_signature(
                 SimpleNamespace(
@@ -476,20 +479,12 @@ class TestStructuralSignature(unittest.TestCase):
             return nn.Linear(4, model_config.width, bias=False)
 
         with (
-            mock.patch(
-                "sglang.srt.model_loader.loader._get_quantization_config",
-                return_value=None,
-            ),
+            _no_quantization(),
             mock.patch(
                 "sglang.srt.model_loader.loader._initialize_model",
                 side_effect=_initialize_model_stub,
             ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.set_default_torch_dtype",
-                return_value=mock.MagicMock(
-                    __enter__=mock.Mock(), __exit__=mock.Mock()
-                ),
-            ),
+            _mock_default_dtype(),
         ):
             loader_narrow = FakeModelLoader(width=2)
             loader_wide = FakeModelLoader(width=8)
@@ -526,20 +521,12 @@ class TestStructuralSignature(unittest.TestCase):
         loader.load_config = SimpleNamespace()
 
         with (
-            mock.patch(
-                "sglang.srt.model_loader.loader._get_quantization_config",
-                return_value=None,
-            ),
+            _no_quantization(),
             mock.patch(
                 "sglang.srt.model_loader.loader._initialize_model",
                 side_effect=RuntimeError("simulated init failure"),
             ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.set_default_torch_dtype",
-                return_value=mock.MagicMock(
-                    __enter__=mock.Mock(), __exit__=mock.Mock()
-                ),
-            ),
+            _mock_default_dtype(),
         ):
             result = loader._compute_structural_signature(
                 SimpleNamespace(quantization=None, dtype=torch.float32)
@@ -547,6 +534,69 @@ class TestStructuralSignature(unittest.TestCase):
 
         self.assertIsNone(result)
         self.assertNotIn(fake_key, _ROPE_DICT)
+
+
+class TestModelOptFp8ShardConfig(CustomTestCase):
+    def test_padding_layout_invalidates_only_modelopt_fp8_caches(self):
+        """Pre-post-load shapes cannot distinguish old and padded FP8 caches."""
+        loader = object.__new__(PreshardedModelLoader)
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            mock.patch.object(
+                loader, "_compute_structural_signature", return_value="same_shapes"
+            ),
+            mock.patch(
+                "sglang.srt.layers.dp_attention.get_moe_cp_size", return_value=1
+            ),
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            cases = [
+                (quantization, MoeRunnerBackend.TRITON)
+                for quantization in (
+                    "modelopt",
+                    "modelopt_fp8",
+                    "modelopt_mixed",
+                    "modelopt_fp4",
+                    "fp8",
+                    None,
+                )
+            ] + [
+                ("modelopt_fp8", MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED),
+                ("modelopt_fp8", MoeRunnerBackend.FLASHINFER_CUTLASS),
+            ]
+            for quantization, backend in cases:
+                with (
+                    self.subTest(quantization=quantization, backend=backend),
+                    get_flags().moe.override(runner_backend=backend),
+                ):
+                    model_config = SimpleNamespace(
+                        quantization=quantization, dtype=torch.bfloat16
+                    )
+                    current = loader._collect_shard_config(model_config)
+                    legacy = dict(current)
+                    legacy.pop("modelopt_fp8_moe_layout_version", None)
+                    affected = quantization in (
+                        "modelopt",
+                        "modelopt_fp8",
+                        "modelopt_mixed",
+                    )
+                    self.assertEqual(
+                        loader._build_subfolder_name(legacy)
+                        != loader._build_subfolder_name(current),
+                        affected,
+                    )
+                    checksum = os.path.join(directory, loader.CHECKSUM_FILENAME)
+                    with open(checksum, "w") as f:
+                        json.dump({"shard_config": legacy}, f)
+                    self.assertEqual(
+                        loader._shard_config_matches(directory, current), not affected
+                    )
+                    with open(checksum, "w") as f:
+                        json.dump({"shard_config": current}, f)
+                    self.assertTrue(loader._shard_config_matches(directory, current))
+                    self.assertEqual(
+                        current, loader._collect_shard_config(model_config)
+                    )
 
 
 class TestShardConfig(unittest.TestCase):
@@ -601,6 +651,83 @@ class TestShardConfig(unittest.TestCase):
                     other_name,
                     f"changing {field} must change the cache subfolder name",
                 )
+
+    def test_w4afp8_flashinfer_layout_changes_cache_key(self):
+        # FlashInfer W4AFP8 reorders and interleaves the weights and scales after
+        # loading; the structural signature only sees the pre-load shapes, so
+        # a native cache must not be reused.
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        loader = PreshardedModelLoader(LoadConfig())
+        parallel = SimpleNamespace(
+            tp_size=8,
+            moe_ep_size=1,
+            pp_size=1,
+            moe_dense_tp_size=None,
+            moe_dp_size=1,
+            enable_dp_lm_head=False,
+        )
+        exec_ = SimpleNamespace(
+            features=SimpleNamespace(enable_fp32_lm_head=False),
+            moe=SimpleNamespace(
+                ep_num_redundant_experts=0,
+                enable_eplb=False,
+                init_expert_location="trivial",
+            ),
+        )
+        configs = {}
+        for quantization in ("w4afp8", "fp8"):
+            for backend in (
+                MoeRunnerBackend.CUTLASS,
+                MoeRunnerBackend.FLASHINFER_CUTLASS,
+            ):
+                with (
+                    mock.patch(
+                        "sglang.srt.model_loader.loader.get_parallel",
+                        return_value=parallel,
+                    ),
+                    mock.patch(
+                        "sglang.srt.model_loader.loader.get_exec",
+                        return_value=exec_,
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.dp_attention.get_moe_cp_size",
+                        return_value=1,
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                        return_value=backend,
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                        return_value=MoeA2ABackend.NONE,
+                    ),
+                    mock.patch.object(
+                        PreshardedModelLoader,
+                        "_compute_structural_signature",
+                        return_value="sig",
+                    ),
+                ):
+                    model_config = SimpleNamespace(
+                        quantization=quantization, dtype=torch.bfloat16
+                    )
+                    configs[quantization, backend] = loader._collect_shard_config(
+                        model_config
+                    )
+        native = configs["w4afp8", MoeRunnerBackend.CUTLASS]
+        flashinfer = configs["w4afp8", MoeRunnerBackend.FLASHINFER_CUTLASS]
+        self.assertNotIn("w4afp8_moe_layout", native)
+        self.assertEqual(flashinfer["w4afp8_moe_layout"], "flashinfer_sm90")
+        self.assertNotEqual(
+            loader._build_subfolder_name(native),
+            loader._build_subfolder_name(flashinfer),
+        )
+        # FP8 keeps its existing cache key.
+        self.assertEqual(
+            configs["fp8", MoeRunnerBackend.CUTLASS],
+            configs["fp8", MoeRunnerBackend.FLASHINFER_CUTLASS],
+        )
 
     def test_shard_config_matches_equality_and_missing(self):
         # Match must require exact stored equality; missing/mismatched

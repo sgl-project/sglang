@@ -16,7 +16,7 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import BeamToolAdapter
 from sglang.srt.parser.beam import BeamReasoningDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 SHELL = {"type": "shell", "environment": {"type": "local"}}
 
@@ -34,7 +34,7 @@ def shell_serving(monkeypatch):
     tokenizer.decode.return_value = "<|start|>assistant"
     requests, rendered = [], []
 
-    def render(request, tools, is_multimodal):
+    def render(request, tools, is_multimodal, **_):
         requests.append(request)
         rendered.append(tools)
         return MessageProcessingResult(
@@ -67,6 +67,18 @@ def registry(tools=None):
 def test_shell_rejects_unsupported_options_and_collisions(tools):
     with pytest.raises(ValueError):
         registry(tools)
+
+
+def test_deferred_tool_name_cannot_collide_with_a_shell_alias():
+    """Shell reserves its public alias even when the colliding function is deferred."""
+    from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
+
+    request = ResponsesRequest(
+        input="Hi",
+        tools=[SHELL, {"type": "function", "name": "bash", "defer_loading": True}],
+    )
+    with pytest.raises(ValueError, match="colliding tool name"):
+        MiniCPMToolAdapter.from_request(request, tool_call_parser="beam")
 
 
 def test_shell_is_not_enabled_on_other_models():

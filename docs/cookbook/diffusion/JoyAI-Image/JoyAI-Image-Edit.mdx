@@ -3,13 +3,16 @@ title: JoyAI-Image-Edit
 description: "Deploy JoyAI-Image-Edit with SGLang Diffusion for instruction-guided and spatial image editing."
 metatags:
     description: "Serve JoyAI-Image-Edit for instruction-guided image editing, object moves, rotations, and camera changes with SGLang Diffusion."
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [image-editing]
+highlights: ["single-image edit", "spatial editing", "camera control", "40 steps"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>single-image edit</span><span>spatial editing</span><span>camera control</span><span>40 steps</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/JoyAI/joyai-image-edit.jsx';
-
-<DiffusionModelTags tags={["image editing", "single-image edit", "spatial editing", "camera control", "40 steps"]} />
 
 ## 1. Quick start
 

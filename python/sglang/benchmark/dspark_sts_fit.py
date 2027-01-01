@@ -51,12 +51,18 @@ def fit_sts_temperatures(
     prefix_mask: torch.Tensor,
     grid: torch.Tensor,
     num_bins: int = 15,
+    observed_mask: Optional[torch.Tensor] = None,
 ) -> dict[str, list[float]]:
     logits = logits.to(torch.float64)
     prefix_mask = prefix_mask.to(torch.float64)
     num_samples, gamma = logits.shape
     if num_samples == 0:
         raise ValueError("fit_sts_temperatures requires at least one sample.")
+    if observed_mask is None:
+        observed_mask = torch.ones_like(prefix_mask, dtype=torch.bool)
+    if observed_mask.shape != logits.shape:
+        raise ValueError("The STS observed_mask must have the same shape as logits.")
+    observed_mask = observed_mask.bool()
     grid_values = grid.to(torch.float64).tolist()
 
     temperatures: list[float] = []
@@ -67,12 +73,20 @@ def fit_sts_temperatures(
     survival_fitted = torch.ones(num_samples, dtype=torch.float64)
     for position in range(gamma):
         position_logits = logits[:, position]
-        position_target = prefix_mask[:, position]
+        observed = observed_mask[:, position]
+        if not observed.any():
+            raise ValueError(
+                f"None of the {num_samples} samples verified draft position "
+                f"{position}. Collect with full verify windows: "
+                "SGLANG_RAGGED_VERIFY_MODE=cap-accept, or compact without an SPS "
+                "table."
+            )
+        position_target = prefix_mask[observed, position]
 
         survival_at_one = survival_at_one * torch.sigmoid(position_logits)
         ece_before.append(
             expected_calibration_error(
-                probs=survival_at_one,
+                probs=survival_at_one[observed],
                 targets=position_target,
                 num_bins=num_bins,
             )
@@ -83,14 +97,14 @@ def fit_sts_temperatures(
             position_logits / best_temperature
         )
         best_ece = expected_calibration_error(
-            probs=best_survival, targets=position_target, num_bins=num_bins
+            probs=best_survival[observed], targets=position_target, num_bins=num_bins
         )
         for temperature in grid_values[1:]:
             candidate_survival = survival_fitted * torch.sigmoid(
                 position_logits / temperature
             )
             candidate_ece = expected_calibration_error(
-                probs=candidate_survival,
+                probs=candidate_survival[observed],
                 targets=position_target,
                 num_bins=num_bins,
             )
@@ -110,22 +124,37 @@ def fit_sts_temperatures(
     }
 
 
-def load_collected_shards(*, data_glob: str) -> tuple[torch.Tensor, torch.Tensor]:
+def load_collected_shards(
+    *, data_glob: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     shard_paths = sorted(glob.glob(data_glob))
     if not shard_paths:
         raise ValueError(f"No STS data shards matched {data_glob!r}.")
 
     logits_shards: list[torch.Tensor] = []
     prefix_mask_shards: list[torch.Tensor] = []
+    observed_mask_shards: list[torch.Tensor] = []
     shard_gamma: Optional[int] = None
     for shard_path in shard_paths:
-        shard = torch.load(shard_path, map_location="cpu")
+        shard = torch.load(shard_path, map_location="cpu", weights_only=True)
         shard_logits = shard["logits"]
         shard_prefix_mask = shard["prefix_mask"]
         if shard_logits.shape != shard_prefix_mask.shape:
             raise ValueError(
                 f"Shard {shard_path!r} logits / prefix_mask shape mismatch: "
                 f"{tuple(shard_logits.shape)} vs {tuple(shard_prefix_mask.shape)}."
+            )
+        shard_observed_mask = shard.get("observed_mask")
+        if shard_observed_mask is None:
+            logger.warning(
+                "%s has no observed_mask. Treating every position as observed.",
+                shard_path,
+            )
+            shard_observed_mask = torch.ones_like(shard_prefix_mask, dtype=torch.bool)
+        if shard_observed_mask.shape != shard_logits.shape:
+            raise ValueError(
+                f"Shard {shard_path!r} observed_mask / logits shape mismatch: "
+                f"{tuple(shard_observed_mask.shape)} vs {tuple(shard_logits.shape)}."
             )
         if shard_gamma is None:
             shard_gamma = int(shard_logits.shape[1])
@@ -136,8 +165,13 @@ def load_collected_shards(*, data_glob: str) -> tuple[torch.Tensor, torch.Tensor
             )
         logits_shards.append(shard_logits)
         prefix_mask_shards.append(shard_prefix_mask)
+        observed_mask_shards.append(shard_observed_mask)
 
-    return torch.cat(logits_shards, dim=0), torch.cat(prefix_mask_shards, dim=0)
+    return (
+        torch.cat(logits_shards, dim=0),
+        torch.cat(prefix_mask_shards, dim=0),
+        torch.cat(observed_mask_shards, dim=0),
+    )
 
 
 def fit(
@@ -147,7 +181,7 @@ def fit(
     num_bins: int = 15,
     gamma: Optional[int] = None,
 ) -> None:
-    logits, prefix_mask = load_collected_shards(data_glob=data_glob)
+    logits, prefix_mask, observed_mask = load_collected_shards(data_glob=data_glob)
     resolved_gamma = int(logits.shape[1])
     if gamma is not None and gamma != resolved_gamma:
         raise ValueError(
@@ -158,6 +192,7 @@ def fit(
     result = fit_sts_temperatures(
         logits=logits,
         prefix_mask=prefix_mask,
+        observed_mask=observed_mask,
         grid=default_temperature_grid(),
         num_bins=num_bins,
     )
@@ -187,13 +222,17 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(
         description="Fit DSpark Sequential Temperature Scaling (STS) calibration "
-        "temperatures from collected confidence shards."
+        "temperatures from the confidence shards that a server writes to "
+        "SGLANG_DSPARK_STS_COLLECT_PATH. Collect with full verify windows "
+        "(SGLANG_RAGGED_VERIFY_MODE=cap-accept, or compact without an SPS "
+        "table): a compact window cut by the budget leaves few labels for "
+        "the last draft positions. Under DP attention only DP rank 0 writes shards."
     )
     parser.add_argument(
         "--data-glob",
         required=True,
         help="Glob of collected .pt shards, each a dict with [n, gamma] "
-        "'logits' and 'prefix_mask' tensors.",
+        "'logits', 'prefix_mask' and optional 'observed_mask' tensors.",
     )
     parser.add_argument(
         "--out",

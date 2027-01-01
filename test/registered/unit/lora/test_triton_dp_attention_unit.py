@@ -23,7 +23,7 @@ from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_paralle
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -92,14 +92,14 @@ class TestDPAttentionBackendContract(CustomTestCase):
         for attn_dp_enabled in (False, True):
             with self.subTest(attn_dp_enabled=attn_dp_enabled):
                 backend = _LocalOnlyLoRABackend(
-                    max_loras_per_batch=3, device=torch.device("cpu")
+                    max_device_loras=3, device=torch.device("cpu")
                 )
                 pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-                pool.max_loras_per_batch = 3
+                pool.max_device_loras = 3
                 pool.uid_to_buffer_id = {None: 0, "adapter": 1}
                 manager = LoRAManager.__new__(LoRAManager)
                 manager.attn_dp_enabled = attn_dp_enabled
-                manager.max_loras_per_batch = 3
+                manager.max_device_loras = 3
                 manager.num_pinned_loras = 1
                 manager.lora_backend = backend
                 manager.memory_pool = pool
