@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -8,6 +10,7 @@ from sglang.kernels.ops.diffusion import (
     zimage_qk_rmsnorm_rope_native,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageRMSNorm,
     ZImageTransformer2DModel,
@@ -43,19 +46,20 @@ def test_zimage_norm_fusion_and_peer_partials(fp8):
         quant_config=qc,
         norm_cls=ZImageRMSNorm,
     )
-    assert block.enable_zimage_native_norm_fusion
-    assert block.attention.enable_zimage_qk_fusion
     assert block.enable_zimage_peer_partials is (not fp8)
-
     blocks = torch.nn.ModuleList([block, block])
-    assert (
-        ZImageTransformer2DModel._can_defer_block_boundary(blocks)
-        == current_platform.is_cuda()
-    )
+    for quality in ("exact", "lossless", "high"):
+        batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
+        with set_forward_context(0, None, forward_batch=batch):
+            enabled = not fp8 or quality == "high"
+            assert block.enable_zimage_native_norm_fusion is enabled
+            assert block.attention.enable_zimage_qk_fusion is enabled
+            assert ZImageTransformer2DModel._can_defer_block_boundary(blocks) == (
+                current_platform.is_cuda() and enabled
+            )
 
 
-def test_zimage_rmsnorm_cast_cache_tracks_weight_updates(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+def test_zimage_rmsnorm_cast_cache_tracks_weight_updates():
     norm = ZImageRMSNorm(128, eps=1e-5)
     device = norm.weight.device
     cached = norm.weight_for_dtype(device, torch.bfloat16)
@@ -67,6 +71,14 @@ def test_zimage_rmsnorm_cast_cache_tracks_weight_updates(monkeypatch):
     updated = norm.weight_for_dtype(device, torch.bfloat16)
     assert updated is not cached
     assert torch.equal(updated, norm.weight.bfloat16())
+
+    with torch.inference_mode():
+        norm = ZImageRMSNorm(128)
+        norm.weight_for_dtype(device, torch.bfloat16)
+        norm.weight.mul_(2)
+        assert torch.equal(
+            norm.weight_for_dtype(device, torch.bfloat16), norm.weight.bfloat16()
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

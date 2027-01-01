@@ -716,3 +716,197 @@ def test_adapter_events_become_half_second_chunks():
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+def test_vidu_s3_vae_uint8_gpu_normalization_accuracy():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    raw = torch.arange(256, dtype=torch.uint8).view(1, 1, 1, 16, 16)
+    ref_fp64 = raw.double() / 127.5 - 1.0
+    cpu_bf16 = raw.float().div_(127.5).sub_(1).to(device="cuda", dtype=torch.bfloat16)
+    gpu_bf16 = (
+        raw.to(device="cuda", non_blocking=True)
+        .float()
+        .div_(127.5)
+        .sub_(1)
+        .to(dtype=torch.bfloat16)
+    )
+    torch.testing.assert_close(gpu_bf16, cpu_bf16, rtol=0.0, atol=2**-6)
+    assert (gpu_bf16.cpu().double() - ref_fp64).abs().max().item() <= (
+        cpu_bf16.cpu().double() - ref_fp64
+    ).abs().max().item() + 1e-6
+
+
+def test_vidu_s3_vae_channels_last_model_installs_wan_fusions():
+    from sglang.multimodal_gen.configs.models.vaes.vidu_s3 import ViduS3VAEArchConfig
+    from sglang.multimodal_gen.configs.models.vaes.wanvae import WanVAEConfig
+    from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import ViduS3VideoCodec
+    from sglang.multimodal_gen.runtime.models.vaes.wan_vae_cuda_opt import (
+        FusedWanRMSNormSiLU,
+        GatedChannelsLastUpsample,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
+
+    arch = ViduS3VAEArchConfig(
+        base_dim=16,
+        z_dim=4,
+        latents_mean=(0.0,) * 4,
+        latents_std=(1.0,) * 4,
+        dim_mult=(1, 1),
+        num_res_blocks=1,
+        temperal_downsample=(False,),
+    )
+    for load_enc, load_dec in ((True, False), (False, True)):
+        cfg = WanVAEConfig(
+            arch_config=arch,
+            load_encoder=load_enc,
+            load_decoder=load_dec,
+            use_parallel_encode=False,
+            use_parallel_decode=False,
+        )
+        base = AutoencoderKLWan(cfg).eval().requires_grad_(False)
+        fast = ViduS3VideoCodec._channels_last_model(base)
+        conv3ds = [m for m in fast.modules() if isinstance(m, torch.nn.Conv3d)]
+        assert conv3ds
+        for m in conv3ds:
+            assert m.weight.is_contiguous(memory_format=torch.channels_last_3d)
+        assert all(getattr(m, "_sgl_gate", None) is not None for m in fast.modules())
+        assert all(m._sgl_gate.enabled for m in fast.modules())
+        if torch.cuda.is_available() and torch.version.hip is None:
+            fused_norms = [
+                m for m in fast.modules() if isinstance(m, FusedWanRMSNormSiLU)
+            ]
+            assert len(fused_norms) > 0
+            if load_dec:
+                ups = [
+                    m
+                    for m in fast.modules()
+                    if isinstance(m, GatedChannelsLastUpsample)
+                ]
+                assert len(ups) > 0
+
+
+def test_vidu_s3_vae_fast_batched_tile_encode_matches_sequential():
+    from collections import OrderedDict
+
+    from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import ViduS3VideoCodec
+
+    class DummyPosterior:
+        def __init__(self, x):
+            self._x = x
+
+        def mode(self):
+            return self._x
+
+    class DummyEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(0.5, dtype=torch.bfloat16))
+            self.batch_sizes = []
+
+        def encode(self, x):
+            self.batch_sizes.append(x.size(0))
+            pooled = torch.nn.functional.avg_pool3d(
+                x.float(), kernel_size=(1, 16, 16), stride=(1, 16, 16)
+            ).to(x.dtype)
+            return DummyPosterior(pooled * self.scale)
+
+        encode.__wrapped__ = encode
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    codec = ViduS3VideoCodec.__new__(ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.encoder = DummyEncoder().to(device)
+    codec.fast_encoder = DummyEncoder().to(device)
+    codec.encoder_mean = torch.zeros(1, 3, 1, 1, 1, device=device, dtype=torch.bfloat16)
+    codec.encoder_inv_std = torch.ones(
+        1, 3, 1, 1, 1, device=device, dtype=torch.bfloat16
+    )
+    codec.use_tiling = True
+    codec._encode_graphs = OrderedDict()
+    codec._encode_shapes = set()
+    codec._encode_graphs_failed = True
+    codec._fast_encode_graphs = OrderedDict()
+    codec._fast_encode_shapes = set()
+    codec._fast_encode_pool = None
+    codec._fast_encode_weights = None
+    codec._fast_encode_graphs_failed = False
+    codec.layerwise_offload_managers = []
+    codec.tile_graphs = SimpleNamespace(usable=lambda _: False)
+
+    for frames, height, width, expected_max_b, expected_groups in (
+        (1, 1248, 832, 24, 4),
+        (5, 624, 416, 2, 9),
+    ):
+        pixels = torch.randn(
+            1, 3, frames, height, width, device=device, dtype=torch.bfloat16
+        )
+        codec.fast_encoder.batch_sizes.clear()
+        ref = codec._encode_tiles(pixels)
+        cand = codec._encode_tiles_fast_uncached(pixels)
+        assert torch.equal(cand, ref)
+        assert max(codec.fast_encoder.batch_sizes) == expected_max_b
+        if device.type == "cuda" and frames > 1:
+            cand2 = codec._encode_tiles_fast_uncached(pixels)
+            assert torch.equal(cand2, ref)
+            assert len(codec._fast_encode_graphs) == expected_groups
+            calls_before = len(codec.fast_encoder.batch_sizes)
+            cand3 = codec._encode_tiles_fast_uncached(pixels)
+            assert torch.equal(cand3, ref)
+            assert len(codec.fast_encoder.batch_sizes) == calls_before
+            codec.fast_encoder.scale = torch.nn.Parameter(
+                codec.fast_encoder.scale.detach().clone()
+            )
+            assert codec._fast_encode_graphs_usable()
+            assert len(codec._fast_encode_graphs) == 0
+
+
+def test_vidu_s3_visual_encoding_stage_routes_quality_and_cache_keys(monkeypatch):
+    from contextlib import nullcontext
+
+    from sglang.multimodal_gen.runtime.cache.conditioning import ConditioningCache
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+        vidu_s3,
+    )
+
+    seen = []
+
+    class FakeCodec(torch.nn.Module):
+        def encode(self, pixels, *, image=False, fast=False):
+            seen.append((image, fast))
+            return pixels + (1.0 if fast else 0.0)
+
+    monkeypatch.setattr(
+        vidu_s3, "get_replica_group", lambda: SimpleNamespace(world_size=1)
+    )
+    stage = vidu_s3.ViduS3VisualEncodingStage(FakeCodec().eval(), avatar=False)
+    stage.use_declared_component = lambda **_: nullcontext()
+    stage.finish_unused_declared_component = lambda **_: None
+
+    src = torch.zeros(1, 3, 2, 16, 16)
+    ref = torch.ones(1, 3, 1, 16, 16)
+    cache = ConditioningCache(1 << 20)
+    with torch.inference_mode(), cache.scope():
+        b_exact = SimpleNamespace(
+            session=None,
+            quality="exact",
+            extra={"source": src, "references": [ref]},
+        )
+        stage.forward(b_exact, None)
+        b_lossless = SimpleNamespace(
+            session=None,
+            quality="lossless",
+            extra={"source": src, "references": [ref]},
+        )
+        stage.forward(b_lossless, None)
+        b_lossless2 = SimpleNamespace(
+            session=None,
+            quality="lossless",
+            extra={"source": src, "references": [ref]},
+        )
+        stage.forward(b_lossless2, None)
+
+    assert seen == [(False, False), (True, False), (False, True), (True, True)]
+    assert torch.equal(b_exact.latents, src)
+    assert torch.equal(b_lossless.latents, src + 1.0)
+    assert torch.equal(b_lossless2.latents, src + 1.0)
