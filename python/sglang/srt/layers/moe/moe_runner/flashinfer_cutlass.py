@@ -1,16 +1,17 @@
 """FlashInfer CUTLASS MoE fused funcs.
 
 This module owns the FlashInfer ``cutlass_fused_moe`` calls used by the
-unquantized, ModelOpt FP8, ModelOpt NVFP4, and CUTLASS MXFP4 MoE paths, plus
-the shared ``flashinfer_mxfp4`` dispatcher. Quantization methods prepare a
-small quant_info payload and route through ``MoeRunner``.
+unquantized, ModelOpt FP8, ModelOpt NVFP4, W4AFP8, and CUTLASS MXFP4 MoE paths,
+plus the shared ``flashinfer_mxfp4`` dispatcher. Quantization methods prepare
+a small quant_info payload and route through ``MoeRunner``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
@@ -18,25 +19,43 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.dp_attention import (
+    deployment_attn_dp_size,
+    is_allocation_symmetric,
+)
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
+    MoeRunnerCore,
     register_fused_func,
+    register_post_permute,
+    register_pre_permute,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_parallel,
+    get_schedule,
+    max_prefill_buffer_tokens,
+)
 from sglang.srt.utils import is_flashinfer_available
-from sglang.srt.utils.common import is_sm120, next_power_of_2
+from sglang.srt.utils.device import is_sm120
+from sglang.srt.utils.triton_utils import next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
         FlashinferCombineInput,
         FlashinferDispatchOutput,
     )
+    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+        MSCCLPPRankMajorLatencyCombineInput,
+        MSCCLPPRankMajorLatencyDispatchOutput,
+    )
     from sglang.srt.layers.moe.token_dispatcher.standard import (
         StandardCombineInput,
         StandardDispatchOutput,
     )
+    from sglang.srt.layers.moe.topk import TopKOutput
 
 
 @dataclass
@@ -47,9 +66,11 @@ class FlashInferCutlassMoeQuantInfo(MoeQuantInfo):
       - ``"bf16"``: unquantized weights, BF16/FP16 input, no quant scales.
       - ``"fp8"``: FP8 weights, FP8-quantized input, per-tensor scales.
       - ``"fp4"``: NVFP4 packed weights and optional NVFP4 packed input.
+      - ``"w4afp8"``: INT4/group-128 packed weights with static FP8
+        activation scales.
     """
 
-    quant_type: str
+    quant_type: Literal["bf16", "fp8", "fp4", "w4afp8"]
     w13_weight: torch.Tensor
     w2_weight: torch.Tensor
     quant_scales: Optional[list[torch.Tensor]] = None
@@ -146,6 +167,26 @@ class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
     padded_hidden: Optional[int] = None
 
 
+class FlashInferCutlassRunnerInput(msgspec.Struct, frozen=True):
+    hidden_states: torch.Tensor
+    hidden_states_scale: Optional[torch.Tensor]
+    topk_output: TopKOutput
+    output: Optional[torch.Tensor] = None
+    enable_alltoall: bool = False
+
+    @property
+    def runner_backend(self) -> MoeRunnerBackend:
+        return MoeRunnerBackend.FLASHINFER_CUTLASS
+
+
+class FlashInferCutlassRunnerOutput(msgspec.Struct, frozen=True):
+    hidden_states: torch.Tensor
+
+    @property
+    def runner_backend(self) -> MoeRunnerBackend:
+        return MoeRunnerBackend.FLASHINFER_CUTLASS
+
+
 def _flashinfer_cutlass_fused_moe():
     if not is_flashinfer_available():
         raise RuntimeError(
@@ -155,6 +196,22 @@ def _flashinfer_cutlass_fused_moe():
     from flashinfer.fused_moe.core import ActivationType
 
     return cutlass_fused_moe, ActivationType
+
+
+# Matches the default tune_max_num_tokens of FlashInfer's cutlass_fused_moe.
+_FLASHINFER_DEFAULT_TUNE_MAX_NUM_TOKENS = 8192
+
+
+# Tune range: the DP-gathered prefill chunk, capped at FlashInfer's default;
+# PD decode servers run no prefill, so they size it per call.
+def _cutlass_moe_tune_max_num_tokens(num_tokens: int) -> int:
+    if get_disagg().disaggregation_mode == "decode":
+        return next_power_of_2(num_tokens)
+    prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+    return min(
+        prefill_tokens * deployment_attn_dp_size(),
+        _FLASHINFER_DEFAULT_TUNE_MAX_NUM_TOKENS,
+    )
 
 
 def _activation_type(runner_config: MoeRunnerConfig):
@@ -254,8 +311,7 @@ def _prepare_input(
 def _sm120_mtp_mma_supported() -> bool:
     import os
 
-    # This implementation preserves FlashInfer's default FP4 quantizer and
-    # fused FC2 epilogue. Other quantization recipes retain the stock runner.
+    # Matches only FlashInfer's default FP4 quantizer with the fused FC2 epilogue.
     return (
         is_sm120()
         and envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
@@ -362,15 +418,136 @@ def _run_flashinfer_cutlass(
         ep_rank=runner_config.moe_ep_rank,
         tp_size=runner_config.moe_tp_size,
         tp_rank=runner_config.moe_tp_rank,
-        tune_max_num_tokens=next_power_of_2(x.shape[0]),
+        tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
         activation_type=_activation_type(runner_config),
         enable_alltoall=enable_alltoall,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
     )[0]
 
-    if quant_info.quant_type in ("bf16", "fp8"):
-        _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
-    return output
+    return _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
+
+
+class FlashInferCutlassRunnerCore(MoeRunnerCore):
+    def run(
+        self,
+        runner_input: FlashInferCutlassRunnerInput,
+        quant_info: MoeQuantInfo,
+        running_state: dict,
+        hooks: Optional[Any] = None,
+    ) -> FlashInferCutlassRunnerOutput:
+        del running_state
+        if hooks is not None:
+            raise NotImplementedError(
+                "LoRA hooks are not supported by the FlashInfer CUTLASS MoE runner"
+            )
+        assert isinstance(quant_info, FlashInferCutlassMoeQuantInfo), (
+            f"Unexpected quant_info type for flashinfer_cutlass: {type(quant_info)}"
+        )
+        assert not self.config.apply_router_weight_on_input, (
+            "apply_router_weight_on_input is not supported for FlashInfer CUTLASS"
+        )
+
+        output = _run_flashinfer_cutlass(
+            dispatch_output=runner_input,
+            quant_info=quant_info,
+            runner_config=self.config,
+            output=runner_input.output,
+            enable_alltoall=runner_input.enable_alltoall,
+        )
+        return FlashInferCutlassRunnerOutput(hidden_states=output)
+
+    @property
+    def runner_backend(self) -> MoeRunnerBackend:
+        return MoeRunnerBackend.FLASHINFER_CUTLASS
+
+
+@register_pre_permute("mscclpp_latency_rank_major", "flashinfer_cutlass")
+def pre_permute_mscclpp_latency_rank_major_to_flashinfer_cutlass(
+    dispatch_output: MSCCLPPRankMajorLatencyDispatchOutput,
+    quant_info: MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    running_state: dict,
+) -> FlashInferCutlassRunnerInput:
+    del quant_info, runner_config, running_state
+    if dispatch_output.hidden_states.dim() != 2:
+        raise ValueError("MSCCL++ rank-major dispatch tokens must be two-dimensional")
+
+    if dispatch_output.enable_direct_send:
+        raise NotImplementedError(
+            "The standard FlashInfer CUTLASS runner produces locally reduced "
+            "2-D output and cannot populate MSCCL++ direct-send route output"
+        )
+
+    return FlashInferCutlassRunnerInput(
+        hidden_states=dispatch_output.hidden_states,
+        hidden_states_scale=dispatch_output.hidden_states_scale,
+        topk_output=dispatch_output.topk_output,
+        output=dispatch_output.expert_output_buffer,
+        enable_alltoall=True,
+    )
+
+
+@register_post_permute("flashinfer_cutlass", "mscclpp_latency_rank_major")
+def post_permute_flashinfer_cutlass_to_mscclpp_latency_rank_major(
+    runner_output: FlashInferCutlassRunnerOutput,
+    quant_info: MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    running_state: dict,
+) -> MSCCLPPRankMajorLatencyCombineInput:
+    del quant_info, runner_config, running_state
+    from sglang.srt.layers.moe.token_dispatcher.mscclpp import (
+        MSCCLPPRankMajorLatencyCombineInput,
+    )
+
+    return MSCCLPPRankMajorLatencyCombineInput(
+        hidden_states=runner_output.hidden_states,
+    )
+
+
+def _run_flashinfer_w4afp8(
+    dispatch_output: StandardDispatchOutput,
+    quant_info: FlashInferCutlassMoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+) -> torch.Tensor:
+    x = dispatch_output.hidden_states
+    if quant_info.quant_scales is None or len(quant_info.quant_scales) != 8:
+        raise ValueError("FlashInfer W4AFP8 requires exactly eight quant scales.")
+    if x.dtype != torch.bfloat16:
+        raise ValueError("FlashInfer W4AFP8 requires BF16 hidden states.")
+    if x.shape[0] == 0:
+        return torch.empty_like(x)
+
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+    topk = dispatch_output.topk_output
+    if TopKOutputChecker.format_is_bypassed(topk):
+        topk = topk.to_standard()
+    fused_moe, _ = _flashinfer_cutlass_fused_moe()
+    with use_symmetric_memory(
+        get_parallel().tp_group, disabled=not is_allocation_symmetric()
+    ):
+        output = torch.empty_like(x)
+    fused_moe(
+        input=x,
+        output=output,
+        token_selected_experts=topk.topk_ids.to(torch.int32),
+        # cutlass_fused_moe requires fp32 router weights.
+        token_final_scales=topk.topk_weights.to(torch.float32),
+        fc1_expert_weights=quant_info.w13_weight,
+        fc2_expert_weights=quant_info.w2_weight,
+        quant_scales=quant_info.quant_scales,
+        output_dtype=torch.bfloat16,
+        tp_size=runner_config.moe_tp_size,
+        tp_rank=runner_config.moe_tp_rank,
+        ep_size=runner_config.moe_ep_size,
+        ep_rank=runner_config.moe_ep_rank,
+        activation_type=_activation_type(runner_config),
+        use_w4_group_scaling=True,
+        use_packed_weights=True,
+        use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+        tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
+    )
+    return _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
 
 
 @register_fused_func("none", "flashinfer_cutlass")
@@ -385,6 +562,13 @@ def fused_experts_none_to_flashinfer_cutlass(
         f"Unexpected quant_info type for flashinfer_cutlass: {type(quant_info)}"
     )
 
+    if quant_info.quant_type == "w4afp8":
+        return StandardCombineInput(
+            hidden_states=_run_flashinfer_w4afp8(
+                dispatch_output, quant_info, runner_config
+            )
+        )
+
     output = _run_flashinfer_cutlass(
         dispatch_output=dispatch_output,
         quant_info=quant_info,
@@ -393,7 +577,7 @@ def fused_experts_none_to_flashinfer_cutlass(
     return StandardCombineInput(hidden_states=output)
 
 
-@register_fused_func("flashinfer", "flashinfer_cutlass")
+@register_fused_func("flashinfer_nvlink_one_sided", "flashinfer_cutlass")
 def fused_experts_flashinfer_to_flashinfer_cutlass(
     dispatch_output: FlashinferDispatchOutput | StandardDispatchOutput,
     quant_info: MoeQuantInfo,
@@ -518,10 +702,15 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
     if weight_global_scale is not None:
         from flashinfer import mxfp8_quantize
 
+        from sglang.srt.layers.quantization.batch_invariant_quant import (
+            use_flashinfer_bi_quantizers,
+        )
+
         x, input_sf = mxfp8_quantize(
             x,
             is_sf_swizzled_layout=True,
             alignment=32,
+            batch_invariant=use_flashinfer_bi_quantizers(x.device),
         )
         fc1_expert_weights = fc1_expert_weights.view(torch.int64)
         fc2_expert_weights = fc2_expert_weights.view(torch.int64)
@@ -584,7 +773,7 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
             if quant_info.use_swiglu_step
             else ActivationType.Swiglu
         ),
-        tune_max_num_tokens=next_power_of_2(x.shape[0]),
+        tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
         output=out,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
         **humming_kwargs,

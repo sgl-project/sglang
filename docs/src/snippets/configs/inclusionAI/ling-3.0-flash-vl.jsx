@@ -2,7 +2,6 @@ export const config = {
   modelName: "Ling-3.0-flash-VL",
 
   supportedHardware: ["gb300", "b300", "b200", "h200", "h100", "dgx-spark"],
-  groupHardware: false,
 
   variants: [{ id: "default", label: "Ling-3.0-flash-VL" }],
   quantizations: [
@@ -51,7 +50,7 @@ export const config = {
   },
 
   benchmarkCommands: {
-    speed: `python3 -m sglang.bench_serving \\
+    speed: `python3 -m sglang.benchmark.server_traffic \\
   --backend sglang-oai-chat \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

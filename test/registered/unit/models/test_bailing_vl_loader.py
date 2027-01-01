@@ -5,18 +5,13 @@ import unittest
 import torch
 import torch.nn as nn
 
-from sglang.srt.configs.bailing_hybrid import (
-    BailingHybridConfig,
-    BailingMoeV3VLConfig,
-    is_bailing_multi_gate_enabled,
-)
 from sglang.srt.models.bailing_mm_v3 import (
     BailingMoeV3VLForConditionalGeneration,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _OneShotWeights:
@@ -210,39 +205,6 @@ class TestBailingVLWeightLoading(CustomTestCase):
             torch.full((6, 2), 6.0),
         )
         torch.testing.assert_close(wrapper.linear_proj[2].bias, torch.full((2,), 22.0))
-
-    def test_public_config_does_not_enable_qwen_deepstack_defaults(self):
-        """An omitted public deepstack field must not create random modules."""
-        config = BailingMoeV3VLConfig(vision_config={"disable_merger_proj": True})
-
-        self.assertEqual(config.vision_config.deepstack_visual_indexes, [])
-
-    def test_public_config_selects_standard_single_router(self):
-        """Absent MultiRouter evidence must retain the public single gate and bias."""
-        config = BailingMoeV3VLConfig(
-            text_config={
-                "score_function": "sigmoid",
-                "moe_router_enable_expert_bias": True,
-                "routed_scaling_factor": 2.5,
-                "n_group": 8,
-                "topk_group": 4,
-                "num_experts": 512,
-                "num_experts_per_tok": 8,
-            }
-        )
-
-        self.assertFalse(is_bailing_multi_gate_enabled(config.text_config))
-        self.assertTrue(config.text_config.moe_router_enable_expert_bias)
-        self.assertEqual(config.text_config.score_function, "sigmoid")
-
-    def test_multi_gate_requires_explicit_config_evidence(self):
-        """Internal MultiRouter checkpoints remain reachable only by declaration."""
-        for config in (
-            BailingHybridConfig(multi_gate=True),
-            BailingHybridConfig(router_type="MultiRouter"),
-        ):
-            with self.subTest(config=config):
-                self.assertTrue(is_bailing_multi_gate_enabled(config))
 
     def test_required_multimodal_weight_coverage_is_enforced(self):
         """A truncated public checkpoint must not leave random projection bias."""

@@ -19,9 +19,10 @@ Keep module scope limited to the standard library and import-neutral types.
 
 from __future__ import annotations
 
+import ctypes
 import logging
-import pickle
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -29,6 +30,9 @@ if TYPE_CHECKING:
     from multiprocessing.connection import Connection
 
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+# A local SDMA failure can leave healthy peers blocked inside RCCL.
+SDMA_FAILURE_EXIT_CODE = 72
 
 _DIFFUSION_PREFIX = "sglang.multimodal_gen."
 _RUNTIME_NAMESPACES = (
@@ -80,20 +84,24 @@ def _warn_if_runtime_imported_early() -> None:
 
 @dataclass(frozen=True, slots=True)
 class ServerArgsPayload:
-    """A deferred ``ServerArgs`` snapshot safe to unpickle before bootstrap."""
+    """Defer configuration imports until after backend activation."""
 
-    _pickle: bytes = field(repr=False)
+    data: bytes = field(repr=False)
+    bindings: tuple[tuple[str, str], ...] = field(repr=False)
 
     @classmethod
     def capture(cls, server_args: ServerArgs) -> ServerArgsPayload:
-        return cls(pickle.dumps(server_args, protocol=pickle.HIGHEST_PROTOCOL))
+        from sglang.multimodal_gen.runtime.managers.config_wire import ConfigEncoder
+
+        encoder = ConfigEncoder()
+        data = encoder.encode(server_args)
+        return cls(data, tuple(encoder.bindings))
 
     def materialize(self) -> ServerArgs:
-        # Importing ServerArgs pulls in pipeline configuration modules. This
-        # method must only be called after the process lifecycle is initialized.
+        from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
         from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-        server_args = pickle.loads(self._pickle)
+        server_args = ConfigDecoder(self.bindings).decode(self.data)
         if not isinstance(server_args, ServerArgs):
             raise TypeError("Bootstrap payload did not contain diffusion ServerArgs")
         return server_args
@@ -107,6 +115,9 @@ class SchedulerProcessSpec:
     rank: int
     server_args: ServerArgsPayload
     pipe_writer: Connection
+    # CUDA ordinals of this rank's Ulysses peers when its exchanges will run
+    # over CUDA IPC (empty otherwise); see _enable_peer_access_early
+    ulysses_peer_devices: tuple[int, ...] = ()
 
 
 def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
@@ -114,23 +125,29 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     # Arm PDEATHSIG before any vendor code runs: everything below can block,
     # and a child that hangs there would outlive a dead launcher.
     from sglang.multimodal_gen.runtime.utils.process import (
+        cache_package_distributions,
         defer_full_gc_for_imports,
+        hold_nvml,
         kill_itself_when_parent_died,
+        use_thread_lock_for_tqdm,
     )
 
     kill_itself_when_parent_died()
+    use_thread_lock_for_tqdm()
+    hold_nvml()
 
     # Every rank re-executes the same script, so one rank reporting is enough.
     if spec.rank == 0:
         _warn_if_runtime_imported_early()
 
-    with defer_full_gc_for_imports():
+    with cache_package_distributions(), defer_full_gc_for_imports():
         # Platform initialization is the first extensible runtime action. In
         # particular it precedes plugin callbacks and hook target resolution, both
         # of which may import arbitrary runtime modules.
         from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
 
         initialize_current_platform()
+        _enable_peer_access_early(spec.local_rank, spec.ulysses_peer_devices)
 
         from sglang.multimodal_gen.runtime.platforms.plugins import (
             apply_plugin_hooks,
@@ -141,6 +158,13 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         apply_plugin_hooks()
 
         server_args = spec.server_args.materialize()
+
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        # Importing gpu_worker can initialize the NPU via Triton autotuning.
+        # CANN 9.2 must see MindIE-SD's custom operators before that happens.
+        if current_platform.is_npu():
+            _preload_mindiesd(server_args)
 
         # Resolve the function from its module after hook application. A ``from``
         # binding created earlier would retain the unpatched callable.
@@ -154,7 +178,110 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
     )
 
 
-def bootstrap_http_server_process(server_args: ServerArgsPayload) -> None:
+def _preload_mindiesd(server_args: ServerArgs) -> None:
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+        MiniMaxH3DiTConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+
+    backends = set(server_args.component_attention_backends.values())
+    backends.add((server_args.attention_backend or "").lower())
+    for roles in server_args.component_attention_backend_roles.values():
+        backends.update(roles.values())
+    precision = (server_args.attention_backend_config or {}).get("precision")
+    if backends & {"ascend_sparse_attn", "laser_attn"} or (
+        "fa" in backends and precision not in (None, "bf16")
+    ):
+        import mindiesd  # noqa: F401
+
+        if "ascend_sparse_attn" in backends and isinstance(
+            server_args.pipeline_config, Magi2BasePipelineConfig
+        ):
+            # Check the plugin and the MAGI-2 options before the MXFP8 load.
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+                magi2_mix_sparsity,
+                preflight_mixed_attention,
+            )
+
+            magi2_mix_sparsity(server_args.attention_backend_config)
+            preflight_mixed_attention()
+    elif isinstance(
+        getattr(server_args.pipeline_config, "dit_config", None),
+        MiniMaxH3DiTConfig,
+    ):
+        # MiniMax-H3 DiT blocks use MindIE-SD fused modulation ops, which must
+        # register their custom OPP library before NPU initialization.
+        try:
+            import mindiesd  # noqa: F401
+        except ImportError:
+            pass
+
+    elif isinstance(server_args.pipeline_config, Magi2BasePipelineConfig):
+        # Register custom operators before the NPU runtime initializes.
+        try:
+            import mindiesd  # noqa: F401
+        except (ImportError, OSError, RuntimeError, AttributeError) as exc:
+            logging.getLogger(__name__).warning(
+                "Optional MindIE-SD preload failed: %s", exc
+            )
+
+
+def _enable_peer_access_early(device: int, peers: tuple[int, ...]) -> None:
+    """Enable peer access to the Ulysses peers in the background, now.
+
+    The CUDA IPC exchange enables peer access to every peer on its first use,
+    which creates a context on each peer GPU: ~11.5 s for seven peers on
+    8x B200, every rank at once, and it holds up whatever CUDA work runs beside
+    it. Started here it overlaps this process's runtime imports instead of
+    sitting in the first request; the exchange's own enable then finds it done.
+    """
+    if not peers:
+        return
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        return
+
+    def enable() -> None:
+        try:
+            cudart = ctypes.CDLL("libcudart.so")
+        except OSError:
+            return  # no unversioned runtime: the exchange cannot load it either
+        cudart.cudaSetDevice(device)
+        for peer in peers:
+            cudart.cudaDeviceEnablePeerAccess(peer, 0)
+        cudart.cudaGetLastError()
+
+    threading.Thread(target=enable, name="peer-access", daemon=True).start()
+
+
+def bootstrap_stage_role(server_args: ServerArgsPayload) -> None:
+    from sglang.multimodal_gen.runtime.platforms import initialize_current_platform
+    from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
+
+    kill_itself_when_parent_died()
+    initialize_current_platform()
+
+    from sglang.multimodal_gen.runtime.platforms.plugins import (
+        apply_plugin_hooks,
+        load_plugins,
+    )
+
+    load_plugins()
+    apply_plugin_hooks()
+
+    from sglang.multimodal_gen.runtime.disaggregation.deployment.launch import (
+        launch_stage_deployment,
+    )
+
+    launch_stage_deployment(server_args.materialize())
+
+
+def bootstrap_http_server_process(
+    server_args: ServerArgsPayload, worker_pids: tuple[int, ...] = ()
+) -> None:
     from sglang.multimodal_gen.runtime.utils.process import (
         defer_full_gc_for_imports,
         kill_itself_when_parent_died,
@@ -175,8 +302,8 @@ def bootstrap_http_server_process(server_args: ServerArgsPayload) -> None:
         load_plugins()
         apply_plugin_hooks()
 
-        from sglang.multimodal_gen.runtime import launch_server
+        from sglang.multimodal_gen.runtime.entrypoints import launch_server
 
         materialized = server_args.materialize()
 
-    launch_server.launch_http_server_only(materialized)
+    launch_server.launch_http_server_only(materialized, worker_pids=worker_pids)

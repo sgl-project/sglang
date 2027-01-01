@@ -1,13 +1,14 @@
 """Bounded CPU feature hashing for the tokenizer's event loop."""
 
 import asyncio
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, set_mm_item_pad_values
+from sglang.srt.multimodal.cache.identity import should_skip_mm_content_hash
 
 
 def _is_cpu_feature(value: object) -> bool:
@@ -17,8 +18,12 @@ def _is_cpu_feature(value: object) -> bool:
         return value.device.type == "cpu"
     if isinstance(value, np.ndarray):
         return True
-    if isinstance(value, list):
-        return bool(value) and all(_is_cpu_feature(part) for part in value)
+    if value is None or isinstance(value, (str, bytes, bool, int, float)):
+        return True
+    if isinstance(value, Mapping):
+        return all(_is_cpu_feature(part) for part in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_is_cpu_feature(part) for part in value)
     return False
 
 
@@ -43,23 +48,27 @@ class MultimodalHashExecutor:
 
     async def set_pad_values(self, items: list[MultimodalDataItem]) -> None:
         cpu_items = []
+        skip_hash = should_skip_mm_content_hash()
+        inline_items = []
         for item in items:
             if not isinstance(item, MultimodalDataItem):
                 continue
-            feature = (
-                item.feature
-                if item.feature is not None
-                else item.precomputed_embeddings
-            )
             if (
-                item.pad_value is None
-                and item.hash is None
-                and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
-                and _is_cpu_feature(feature)
+                item.identity is None
+                and not skip_hash
+                and _is_cpu_feature(
+                    (
+                        item.feature,
+                        item.precomputed_embeddings,
+                        item.model_specific_data,
+                    )
+                )
             ):
                 cpu_items.append(item)
             else:
-                item.set_pad_value()
+                inline_items.append(item)
+        if inline_items:
+            set_mm_item_pad_values(inline_items)
 
         if not cpu_items:
             return

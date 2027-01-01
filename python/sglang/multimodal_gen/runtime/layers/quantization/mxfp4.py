@@ -17,7 +17,7 @@ from sglang.multimodal_gen.runtime.models.parameter import (
 )
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.utils import is_gfx95_supported, is_hip
-from sglang.srt.utils.common import direct_register_custom_op
+from sglang.srt.utils.custom_op import direct_register_custom_op
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
@@ -79,6 +79,10 @@ class Mxfp4Config(QuantizationConfig):
     no-arg ``Mxfp4Config()`` selects that online (post-load) path.
     Note: MXFP4 requires ROCm and MI350+ (gfx95x).
     """
+
+    @property
+    def quantize_weights_on_load(self) -> bool:
+        return not self.is_checkpoint_mxfp4_serialized
 
     def __init__(
         self,
@@ -193,7 +197,12 @@ class Mxfp4LinearMethod(LinearMethodBase):
         )
         layer.register_parameter("weight", weight)
 
-        # Placeholder scale (will be created during quantization)
+        # Online scales are outputs of the hook. A meta placeholder would
+        # make the loader wait for a key absent from BF16 checkpoints.
+        if not self.quant_config.is_checkpoint_mxfp4_serialized:
+            layer.register_parameter("weight_scale", None)
+            return
+
         weight_scale = PerTensorScaleParameter(
             data=torch.empty(1, dtype=torch.float32),
             weight_loader=weight_loader,

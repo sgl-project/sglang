@@ -7,6 +7,7 @@ import torch
 from transformers import CONFIG_MAPPING
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
 from sglang.srt.runtime_context import (
     get_exec,
@@ -68,6 +69,7 @@ class InklingModelConfig(PretrainedConfig):
         unpadded_vocab_size: Optional[int] = None,
         padded_vocab_size: Optional[int] = None,
         logits_mup_width_multiplier: Optional[float] = None,
+        enable_lm_head_output_fp32: bool = True,
         final_logit_softcapping: Optional[float] = None,
         num_nextn_predict_layers: int = 8,
         tie_word_embeddings: bool = False,
@@ -184,6 +186,8 @@ class InklingModelConfig(PretrainedConfig):
         self.log_scaling_alpha = log_scaling_alpha
         self.unpadded_vocab_size = self.vocab_size
         self.logits_mup_width_multiplier = logits_mup_width_multiplier
+        # Preserve CUDA projection scores without promoting the inputs or weights.
+        self.enable_lm_head_output_fp32 = enable_lm_head_output_fp32
         self.final_logit_softcapping = final_logit_softcapping
         self.num_nextn_predict_layers = num_nextn_predict_layers
 
@@ -434,3 +438,17 @@ for _model_type, _config_cls in {
         CONFIG_MAPPING.register(_model_type, _config_cls)
     except Exception:
         CONFIG_MAPPING._extra_content[_model_type] = _config_cls
+
+
+def _configure_inkling_draft(model_config) -> None:
+    model_config.hf_config.architectures[0] = "InklingForConditionalGenerationMTP"
+    if model_config.hf_text_config.mtp_local_layer_ids:
+        # A local MTP depth keeps the trunk's window unless it declares its own:
+        # the draft backend builds its window rail only if set.
+        model_config.sliding_window_size = (
+            model_config.hf_text_config.mtp_local_extent
+            or model_config.sliding_window_size
+        )
+
+
+register_draft_model_config("InklingForConditionalGeneration", _configure_inkling_draft)

@@ -14,14 +14,14 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+from sglang.multimodal_gen.runtime.layers.quantization import (
+    QUANTIZATION_METHODS,
+    get_quantization_config,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
     ConvRotInt8Config,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
-    ConvRotInt8ComfyKitchenLinearMethod,
-    comfy_kitchen_available,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     ConvRotInt8JitLinearMethod,
     apply_convrot_int8_gelu_input,
     apply_convrot_int8_shared_input,
@@ -29,15 +29,18 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
     convrot_int8_fuses_gelu_input,
     convrot_int8_shares_input,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
+    ConvRotInt8ComfyKitchenLinearMethod,
+    comfy_kitchen_available,
+)
 
 _CONFIG_MODULE = (
     "sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config"
 )
 _LOAD_JIT_KERNEL = (
-    "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit."
-    "_load_jit_kernel"
+    "sglang.multimodal_gen.runtime.layers.quantization.convrot.jit._load_jit_kernel"
 )
-_LOAD_COMFY_KITCHEN = "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen._load_comfy_kitchen"
+_LOAD_COMFY_KITCHEN = "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen._load_comfy_kitchen"
 
 QWEN_IMAGE_IGNORED_LAYERS = ["img_mod", "txt_mod", "txt_mlp.net.2"]
 
@@ -414,7 +417,7 @@ def test_lora_merge_mode_is_redirected_to_dynamic_on_int8_base():
     layer, weight = _quantized_layer(
         config, 3072, 3072, "transformer_blocks.0.attn.to_q", seed=4
     )
-    lora = wrap_with_lora_layer(layer, lora_rank=16, lora_alpha=16, snapshot_base=True)
+    lora = wrap_with_lora_layer(layer, lora_rank=16, lora_alpha=16)
     layers = {"transformer_blocks.0.attn.to_q": lora}
     # The rotated, per-channel scaled INT8 matrix cannot take a merged delta.
     assert lora.can_merge_base_weight is False
@@ -599,7 +602,7 @@ def test_auto_logs_why_the_jit_backend_is_unavailable(caplog):
     )
     with (
         patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit."
+            "sglang.multimodal_gen.runtime.layers.quantization.convrot.jit."
             "jit_convrot_unavailable_reason",
             return_value=reason,
         ),
@@ -662,27 +665,10 @@ def test_every_no_kernel_branch_raises_instead_of_falling_back():
             config.get_quant_method(LinearBase(256, 4), "gate")
 
 
-def test_kitchen_int8_is_a_deprecated_alias_of_convrot_int8(caplog):
-    """Existing `--quantization kitchen_int8` commands must keep working under the
-    new name, with one deprecation warning per process."""
-    import logging
-
-    from sglang.multimodal_gen.runtime.layers.quantization import (
-        get_quantization_config,
-        method_names,
-    )
-    from sglang.multimodal_gen.runtime.utils.logging_utils import _print_warning_once
-
-    _print_warning_once.cache_clear()
-    with caplog.at_level(logging.WARNING):
-        assert (
-            method_names.canonical_quantization_method("kitchen_int8") == "convrot_int8"
-        )
-        assert (
-            method_names.canonical_quantization_method("kitchen_int8") == "convrot_int8"
-        )
-        assert method_names.canonical_quantization_method("fp8") == "fp8"
-    warnings = [r for r in caplog.records if "deprecated alias" in r.getMessage()]
-    assert len(warnings) == 1
-    assert get_quantization_config("kitchen_int8") is ConvRotInt8Config
+def test_convrot_int8_name_and_removed_alias():
+    assert "convrot_int8" in QUANTIZATION_METHODS
+    assert "kitchen_int8" not in QUANTIZATION_METHODS
+    with pytest.raises(ValueError, match="Invalid quantization method: kitchen_int8"):
+        get_quantization_config("kitchen_int8")
+    assert get_quantization_config("convrot_int8") is ConvRotInt8Config
     assert ConvRotInt8Config.get_name() == "convrot_int8"
