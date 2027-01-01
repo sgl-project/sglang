@@ -237,8 +237,6 @@ def can_use_rotary_embedding_npu(
         return False
     if torch.is_grad_enabled() or torch.compiler.is_compiling():
         return False
-    if torch.is_autocast_enabled("npu"):
-        return False
     if x.device.type != "npu" or cos.device != x.device or sin.device != x.device:
         return False
     if (
@@ -346,26 +344,27 @@ def apply_rotary_embedding_npu(
     n_t_groups = triton.cdiv(n_t_tiles, steps)
     num_progs = n_t_groups * n_h_blocks
 
-    out = torch.empty_like(x)
-    _rotary_interleaved_npu_kernel[(num_progs,)](
-        out,
-        x,
-        cos,
-        sin,
-        n_bt,
-        num_tokens,
-        num_heads,
-        cos_sb,
-        cos_st,
-        sin_sb,
-        sin_st,
-        steps,
-        COS_FULL_DIM=cos_full_dim,
-        D=head_size,
-        BLOCK_D=block_d,
-        BLOCK_H=block_h,
-        BLOCK_T=block_t,
-    )
+    with torch.npu.device(dev_idx):
+        out = torch.empty_like(x)
+        _rotary_interleaved_npu_kernel[(num_progs,)](
+            out,
+            x,
+            cos,
+            sin,
+            n_bt,
+            num_tokens,
+            num_heads,
+            cos_sb,
+            cos_st,
+            sin_sb,
+            sin_st,
+            steps,
+            COS_FULL_DIM=cos_full_dim,
+            D=head_size,
+            BLOCK_D=block_d,
+            BLOCK_H=block_h,
+            BLOCK_T=block_t,
+        )
     return out
 
 

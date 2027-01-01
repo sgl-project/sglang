@@ -209,9 +209,16 @@ def test_rotary_embedding_npu_guards_and_fallback(
         assert not can_use_rotary_embedding_npu(x, cos, sin, interleaved=True)
         monkeypatch.undo()
 
-        # autocast enabled -> False
+        # Active under default NPU BF16 autocast (kernel promotes to FP32 internally)
         with torch.amp.autocast("npu", dtype=torch.bfloat16):
-            assert not can_use_rotary_embedding_npu(x, cos, sin, interleaved=True)
+            assert can_use_rotary_embedding_npu(x, cos, sin, interleaved=True)
+            out_amp = apply_rotary_embedding_npu(x, cos, sin, interleaved=True)
+            torch.testing.assert_close(
+                out_amp,
+                _fp32_interleaved_ref(x, cos, sin, interleaved=True),
+                atol=2e-3,
+                rtol=2e-3,
+            )
 
     with pytest.raises(ValueError, match="Incompatible cos/sin"):
         apply_rotary_embedding_npu(x, cos_full, sin_full, interleaved=False)
