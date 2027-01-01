@@ -254,6 +254,40 @@ class TestDecodeAdmissionCapServerArgs(CustomTestCase):
                 disaggregation_decode_host_receive_threshold=0.5,
             )
 
+    def test_rejects_prealloc_bypass_outside_a_decode_server(self):
+        cases = [
+            (dict(disaggregation_decode_prealloc_bypass_limit=-1), "must be >= 0"),
+            (
+                dict(disaggregation_decode_prealloc_bypass_limit=1, pp_size=2),
+                "pipeline parallelism",
+            ),
+            (
+                dict(
+                    disaggregation_decode_prealloc_bypass_limit=1,
+                    enable_priority_scheduling=True,
+                ),
+                "priority",
+            ),
+        ]
+        for kwargs, msg in cases:
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, msg):
+                self._validate(**kwargs)
+        for mode in ("prefill", "null"):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "requires --disaggregation-mode"),
+            ):
+                self._validate(
+                    disaggregation_mode=mode,
+                    disaggregation_decode_prealloc_bypass_limit=1,
+                )
+        self._validate(
+            disaggregation_mode="prefill",
+            enable_pd_role_switch=True,
+            moe_a2a_backend="none",
+            disaggregation_decode_prealloc_bypass_limit=1,
+        )
+
 
 class TestPrebuiltBatchHonoursCap(CustomTestCase):
     def setUp(self):

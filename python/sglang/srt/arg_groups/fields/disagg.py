@@ -175,6 +175,10 @@ class Disagg(msgspec.Struct):
         "Default: None, a held request waits until the running batch is below "
         "the cap.",
     ] = None
+    disaggregation_decode_prealloc_bypass_limit: A[
+        int,
+        "On a PD decode server, when the request at the head of the preallocation queue does not fit the free KV cache, preallocate at most this many later requests ahead of it. Only a request with a shorter prompt than the blocked one goes ahead, never one resuming after a retraction, and the count holds until the blocked request leaves the queue. 0 (default) stops at the blocked request, so every later one waits for it.",
+    ] = 0
     enable_pd_role_switch: A[
         bool,
         "Allow runtime prefill<->decode role switch via /pd_role_switch (PD mode).",

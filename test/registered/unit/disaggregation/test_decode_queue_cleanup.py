@@ -16,6 +16,7 @@ from sglang.srt.disaggregation.decode import (
     DecodeTransferQueue,
     _AsyncMetadataSender,
     _PendingPublish,
+    _PreallocBypass,
     _resolve_defer_publish,
     _stage_payload_to_host,
 )
@@ -851,6 +852,77 @@ class TestDeferredDestinationPublish(CustomTestCase):
             self.assertEqual(list(queue.queue.items()), [retry])
             first.hicache_restore_lock = object()
             self.assertEqual(queue.move_preallocated(dst), ([retry], []))
+
+    def test_blocked_request_is_passed_only_by_shorter_ones_up_to_the_limit(self):
+        """A request the free KV cache cannot fit is passed only by shorter
+        requests, at most the limit while it waits; a longer request, one
+        resuming after a retraction and every request after the limit wait."""
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+
+        def item(rid, prompt_tokens, *, is_rebootstrap=False):
+            req = FakeReq(
+                rid=rid,
+                origin_input_ids=[1] * prompt_tokens,
+                output_ids=[],
+                kv=ReqKvInfo(),
+                finished_reason=None,
+                sampling_params=SimpleNamespace(max_new_tokens=4),
+                time_stats=MagicMock(),
+            )
+            return DecodeRequest(
+                req=req,
+                kv_receiver=_PollingReceiver(),
+                waiting_for_input=True,
+                is_rebootstrap=is_rebootstrap,
+            )
+
+        # Each request needs its prompt and four output tokens.
+        blocked, longer, shorter, resumed, last = (
+            item("blocked", 30),
+            item("longer", 35),
+            item("shorter", 3),
+            item("resumed", 2, is_rebootstrap=True),
+            item("last", 3),
+        )
+        queue = _deferring_queue([blocked, longer, shorter, resumed, last])
+        # Every preallocation keeps its metadata slot until it is published.
+        queue.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(8)
+        queue.req_to_token_pool.req_to_token = torch.arange(256).reshape(4, 64)
+        queue.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            40, torch.bfloat16, "cpu", None, False
+        )
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            bind_window_tails=False,
+        )
+        allocator = queue.token_to_kv_pool_allocator
+        held = allocator.alloc(10)
+        dst = queue.transfer_queue.queue
+
+        def queued():
+            return [decode_req.req.rid for decode_req in queue.queue.items()]
+
+        # 30 tokens free: blocked needs 34, longer 39, and the rest at most 7.
+        self.assertEqual(queue.move_preallocated(dst), ([], []))
+        self.assertEqual(queued(), ["blocked", "longer", "shorter", "resumed", "last"])
+
+        queue._prealloc_bypass = _PreallocBypass(limit=1)
+        self.assertEqual(queue.move_preallocated(dst), ([shorter], []))
+        self.assertEqual(queued(), ["blocked", "longer", "resumed", "last"])
+        self.assertEqual(queue.move_preallocated(dst), ([], []))
+
+        # 36 tokens free take blocked; longer then blocks and passes only last.
+        allocator.free(held[-6:])
+        self.assertEqual(queue.move_preallocated(dst), ([blocked, last], []))
+        self.assertEqual(queued(), ["longer", "resumed"])
+        self.assertEqual(queue.move_preallocated(dst), ([], []))
+
+        allocator.free(held[:-6])
+        self.assertEqual(queue.move_preallocated(dst), ([longer, resumed], []))
+        self.assertEqual(queued(), [])
 
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so
