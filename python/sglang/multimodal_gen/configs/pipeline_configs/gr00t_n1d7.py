@@ -276,6 +276,11 @@ class Gr00tN1d7PipelineConfig(PipelineConfig):
     # Flow matching.
     default_num_inference_steps: int = 4
     num_timestep_buckets: int = 1000
+    # CUDA / XPU graphs of the action head, one per (backbone sequence length, steps)
+    # seen at least twice; lengths beyond the first cuda_graph_max_entries run eager.
+    enable_cuda_graph: bool = True
+    # Arbitrary; a fixed prompt and camera set use one entry.
+    cuda_graph_max_entries: int = 4
 
     # Observation preprocessing and action decoding.
     image_target_size: tuple[int, int] | None = (256, 256)

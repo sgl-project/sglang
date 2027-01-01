@@ -18,6 +18,10 @@ from sglang.multimodal_gen.runtime.entrypoints.action.gr00t_n1d7 import (
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n1d7_core import (
     Gr00tAlternateVLDiT,
 )
+from sglang.multimodal_gen.runtime.models.vlas.gr00t_n1d7_policy import (
+    Gr00tN1d7PolicyModel,
+)
+from sglang.multimodal_gen.runtime.vla.cuda_graph import _CapturedTensorGraph
 from sglang.multimodal_gen.runtime.vla.gr00t_n1d7.processor import Gr00tN1d7Processor
 from sglang.srt.multimodal import media_budget
 
@@ -262,3 +266,48 @@ def test_malformed_observation_is_rejected_before_queueing(
     adjust({}, {}, None)
     with pytest.raises(ValueError, match=message):
         adjust(video, state, noise)
+
+
+def test_graph_replay_keeps_earlier_actions_and_step_counts_apart(monkeypatch):
+    """A replay writes into one buffer, and each step count needs its own graph."""
+
+    def sample_head(*, noise, num_inference_steps, **_kwargs):
+        return noise * num_inference_steps
+
+    def fake_capture(fn, inputs):
+        static_inputs = tuple(t.clone() for t in inputs)
+        (output,) = fn(*static_inputs)
+        graph = SimpleNamespace(replay=lambda: output.copy_(fn(*static_inputs)[0]))
+        return _CapturedTensorGraph(
+            graph=graph, static_inputs=static_inputs, static_outputs=(output,)
+        )
+
+    tokens = torch.zeros(1, 1)
+    state_encoder = SimpleNamespace(layer1=SimpleNamespace(W=tokens))
+    policy = Gr00tN1d7PolicyModel(
+        config=_config(),
+        backbone=SimpleNamespace(config=SimpleNamespace(image_token_id=0)),
+        action_head=SimpleNamespace(
+            state_encoder=state_encoder, sample_actions=sample_head
+        ),
+        use_cuda_graph=True,
+    )
+    monkeypatch.setattr(policy._action_head_graph, "_device_types", ("cpu",))
+    monkeypatch.setattr(policy._action_head_graph, "_capture", fake_capture)
+
+    actions = [
+        policy.sample_actions(
+            inputs=SimpleNamespace(
+                state=tokens, embodiment=SimpleNamespace(projector_index=0)
+            ),
+            backbone=SimpleNamespace(
+                features=tokens, image_mask=tokens, attention_mask=tokens
+            ),
+            noise=torch.full((1, 1), value),
+            num_inference_steps=steps,
+        )
+        for value, steps in [(1.0, 4), (2.0, 4), (3.0, 4), (5.0, 2), (6.0, 2)]
+    ]
+
+    assert [chunk.item() for chunk in actions] == [4.0, 8.0, 12.0, 10.0, 12.0]
+    assert policy._action_head_graph.cache_info().captures == 2

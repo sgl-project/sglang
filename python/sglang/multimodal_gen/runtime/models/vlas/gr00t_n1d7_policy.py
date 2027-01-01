@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import msgspec
@@ -27,6 +28,7 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
 )
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n1d7_core import Gr00tActionHead
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
 from sglang.multimodal_gen.runtime.vla.gr00t_n1d7.processor import Gr00tModelInputs
 
 logger = init_logger(__name__)
@@ -129,6 +131,7 @@ class Gr00tN1d7PolicyModel(nn.Module):
         config: Gr00tN1d7PipelineConfig,
         backbone: nn.Module,
         action_head: Gr00tActionHead,
+        use_cuda_graph: bool = False,
     ):
         super().__init__()
         self.backbone = backbone
@@ -136,6 +139,20 @@ class Gr00tN1d7PolicyModel(nn.Module):
         self.action_horizon = config.action_horizon
         self.action_dim = config.action_dim
         self.image_token_id = backbone.config.image_token_id
+        # Keyed by the exact backbone length, which varies with the prompt:
+        # keep the first lengths seen twice, run the rest eager.
+        self._action_head_graph = VLATensorGraphRunner(
+            "gr00t_action_head",
+            enabled=use_cuda_graph,
+            max_entries=config.cuda_graph_max_entries,
+            evict_on_miss=False,
+            capture_on_repeat=True,
+            device_types=("cuda", "xpu"),
+        )
+
+    def release_cuda_graphs(self) -> None:
+        # Captured graphs read the weights by address; release moves them.
+        self._action_head_graph.clear()
 
     @classmethod
     def from_pretrained(
@@ -145,6 +162,7 @@ class Gr00tN1d7PolicyModel(nn.Module):
         backbone_dir: Path,
         config: Gr00tN1d7PipelineConfig,
         device: torch.device,
+        use_cuda_graph: bool,
     ) -> Gr00tN1d7PolicyModel:
         dtype = _materialize_dtype(config.materialize_dtype)
         with set_default_torch_dtype(dtype), skip_init_modules():
@@ -162,7 +180,12 @@ class Gr00tN1d7PolicyModel(nn.Module):
         # The action head was trained on the last kept layer's output, before the
         # language model's final norm (hidden_states[-1] of transformers 4.57).
         backbone.language_model.drop_final_norm()
-        model = cls(config=config, backbone=backbone, action_head=action_head)
+        model = cls(
+            config=config,
+            backbone=backbone,
+            action_head=action_head,
+            use_cuda_graph=use_cuda_graph,
+        )
         # Isaac GR00T casts the whole model, vision RoPE frequencies included, to the serving dtype.
         model.to(device=device, dtype=dtype)
         logger.info(
@@ -226,13 +249,40 @@ class Gr00tN1d7PolicyModel(nn.Module):
             dtype=torch.long,
             device=self.device,
         )
-        actions = self.action_head.sample_actions(
-            noise=noise.to(self.device, dtype=self.dtype),
-            backbone_features=backbone.features,
-            state=inputs.state.to(self.device, dtype=self.dtype),
-            embodiment_id=embodiment_id,
-            image_mask=backbone.image_mask,
-            backbone_attention_mask=backbone.attention_mask,
-            num_inference_steps=num_inference_steps,
+        (actions,) = self._action_head_graph.run(
+            partial(self._sample_head, num_inference_steps=num_inference_steps),
+            (
+                noise.to(self.device, dtype=self.dtype),
+                backbone.features,
+                inputs.state.to(self.device, dtype=self.dtype),
+                embodiment_id,
+                backbone.image_mask,
+                backbone.attention_mask,
+            ),
+            key=num_inference_steps,
         )
-        return actions.float()
+        # Copy: a graph replay overwrites its output, and .float() is a no-op in fp32.
+        return actions.to(dtype=torch.float32, copy=True)
+
+    def _sample_head(
+        self,
+        noise: torch.Tensor,
+        backbone_features: torch.Tensor,
+        state: torch.Tensor,
+        embodiment_id: torch.Tensor,
+        image_mask: torch.Tensor,
+        backbone_attention_mask: torch.Tensor,
+        *,
+        num_inference_steps: int,
+    ) -> tuple[torch.Tensor]:
+        return (
+            self.action_head.sample_actions(
+                noise=noise,
+                backbone_features=backbone_features,
+                state=state,
+                embodiment_id=embodiment_id,
+                image_mask=image_mask,
+                backbone_attention_mask=backbone_attention_mask,
+                num_inference_steps=num_inference_steps,
+            ),
+        )

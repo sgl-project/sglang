@@ -80,6 +80,12 @@ sglang serve nvidia/GR00T-N1.7-3B \
 
 GR00T has no tensor or sequence parallelism, and the server refuses to start with `--tp-size` or a sequence-parallel degree above 1. `--num-gpus N` alone selects sequence parallelism, so always pass `--dp-size N` with it. Disaggregated serving is not supported.
 
+On NVIDIA and Intel GPUs the action head is captured into a device graph and replayed for later requests. A graph belongs to one prompt length and step count: it is captured on the second request with that length, and up to four are kept. Requests with other lengths run eagerly and return the same actions. To run eagerly only, pass `--pipeline-config-path eager.json` with this file:
+
+```json
+{"enable_cuda_graph": false}
+```
+
 ### 3.1 Action Request Schema
 
 | Field | Type | Description |

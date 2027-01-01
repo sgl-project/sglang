@@ -97,6 +97,9 @@ class Gr00tN1d7Pipeline(ComposedPipelineBase):
             backbone_dir=self._backbone_dir(server_args),
             config=server_args.pipeline_config,
             device=get_local_torch_device(),
+            # Graphs bake in weight addresses, so they need resident weights.
+            use_cuda_graph=server_args.pipeline_config.enable_cuda_graph
+            and not server_args.should_start_component_on_cpu("policy_model"),
         )
         self.memory_usages["policy_model"] = get_memory_usage_of_component(policy_model)
         return {"policy_model": policy_model}
