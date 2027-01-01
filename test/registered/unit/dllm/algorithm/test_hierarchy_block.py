@@ -15,6 +15,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.tp_worker import TpModelWorker
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -496,6 +497,7 @@ class TestHierarchyBlockResultProcessing(unittest.TestCase):
             metrics_reporter=SimpleNamespace(
                 num_generated_tokens=0, report_prefill_stats=Mock()
             ),
+            batch_result_processor=Mock(),
             output_streamer=Mock(),
             _finish_dllm_request_if_needed=Mock(),
         )
@@ -511,12 +513,8 @@ class TestHierarchyBlockResultProcessing(unittest.TestCase):
         )
 
     def _result(self, next_token_ids, states):
-        return SimpleNamespace(
-            copy_done=None,
-            next_token_ids=next_token_ids,
-            dllm_algo_state=states,
-            accept_length_per_req_cpu=None,
-            can_run_cuda_graph=False,
+        return GenerationBatchResult(
+            next_token_ids=next_token_ids, dllm_algo_state=states
         )
 
     def _staged(self, prompt):
@@ -564,22 +562,23 @@ class TestHierarchyBlockResultProcessing(unittest.TestCase):
         runner = SimpleNamespace(model_runner=SimpleNamespace(model=torch.nn.Module()))
         self.assertFalse(DecodeCudaGraphRunner.can_run_graph(runner, forward_batch))
 
-    def test_worker_passes_inherited_tokens_into_sync_runs(self):
-        def worker(inherits):
-            algorithm = Mock(fdfo=False, inherits_next_token=inherits)
-            algorithm.run.return_value = (None, [], None, None, False)
-            return SimpleNamespace(dllm_algorithm=algorithm, model_runner=Mock())
-
-        batch = SimpleNamespace(
-            reqs=[
-                SimpleNamespace(dllm_algo_state=5),
-                SimpleNamespace(dllm_algo_state=None),
-            ]
+    def test_worker_keeps_inherited_tokens_with_their_requests(self):
+        targets = [[10, 11, 12, 13, 14], [20, 21, 22, 23, 24]]
+        worker = SimpleNamespace(
+            dllm_algorithm=_algorithm(block_size=4),
+            model_runner=_OracleRunner(targets, HIGH),
         )
-        for inherits, expected in ((True, [5, None]), (False, None)):
-            tp_worker = worker(inherits)
-            TpModelWorker._forward_batch_generation_dllm(tp_worker, Mock(), batch)
-            self.assertEqual(tp_worker.dllm_algorithm.run.call_args.args[2], expected)
+        reqs = [SimpleNamespace(dllm_algo_state=row[0]) for row in targets]
+
+        result = TpModelWorker._forward_batch_generation_dllm(
+            worker, _batch([[MASK] * 4, [MASK] * 4]), self._batch(reqs)
+        )
+
+        self.assertEqual(
+            [row.tolist() for row in result.next_token_ids],
+            [row[:4] for row in targets],
+        )
+        self.assertEqual(result.dllm_algo_state, [14, 24])
 
 
 if __name__ == "__main__":
