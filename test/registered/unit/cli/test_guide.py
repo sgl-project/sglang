@@ -206,8 +206,10 @@ class TestCliGuide(CustomTestCase):
         )
 
     def test_no_command_for_this_machine_falls_back(self):
+        """The visible GPU count can match a recipe even on smaller MIG slices."""
         for name, device, gpus, message in (
             ("unknown GPU", "NVIDIA A100-SXM4-80GB", 4, "4x NVIDIA A100"),
+            ("MIG slices", "NVIDIA H200 MIG 1g.18gb", 4, "4x NVIDIA H200 MIG"),
             ("no GPU", None, 0, "this machine (no GPU)"),
         ):
             with self.subTest(name):
