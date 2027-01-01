@@ -234,6 +234,20 @@ class WeightUpdater:
         if error is not None:
             return False, error
 
+        recapture = recapture_cuda_graph and (
+            self.device in ("cuda", "musa", "mlu")
+            or (
+                current_platform.is_out_of_tree()
+                and current_platform.capabilities.graph_capture
+            )
+        )
+        if recapture:
+            from sglang.srt.kv_canary.gate import decode_graph_recapture_refusal
+
+            refusal = decode_graph_recapture_refusal(self.get_model_runner())
+            if refusal is not None:
+                return False, refusal
+
         logger.info(
             f"Update engine weights online from disk begin. "
             f"avail mem={get_available_gpu_memory(self.device, self.gpu_id, empty_cache=False):.2f} GB"
@@ -354,15 +368,7 @@ class WeightUpdater:
             load_config=load_config,
         )
 
-        if recapture_cuda_graph and (
-            self.device == "cuda"
-            or self.device == "musa"
-            or self.device == "mlu"
-            or (
-                current_platform.is_out_of_tree()
-                and current_platform.capabilities.graph_capture
-            )
-        ):
+        if recapture:
             self.recapture_cuda_graph()
 
         logger.info("Update weights end.")

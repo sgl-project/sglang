@@ -1,7 +1,6 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import contextlib
-import logging
 import math
 from typing import TYPE_CHECKING
 
@@ -18,12 +17,12 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-    get_ring_ctx,
     get_sp_group,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 _cp_options.enable_load_balance = False
 SHM_ALLTOALL_MAX_BYTES = 32 * 1024 * 1024
@@ -33,7 +32,7 @@ if TYPE_CHECKING:
         AttentionImpl,
     )
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 
 _A2A_STAGING_BUFFERS: dict[tuple[str, torch.dtype, int], torch.Tensor] = {}
@@ -510,20 +509,40 @@ def _usp_exchange_prepacked_qkv(
 _GROUP_AGREEMENT: dict[tuple, bool] = {}
 
 
-def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
-    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
+def group_agrees(
+    key,
+    local_ok: bool,
+    group: dist.ProcessGroup,
+    device: torch.device,
+    *,
+    cache: dict[tuple, bool] | None = None,
+    settled: bool = True,
+) -> bool:
+    """Whether ``local_ok`` holds on every rank in ``group``.
 
-    For a rank-local answer (device capability in a mixed group) that decides
-    whether the ranks enter a collective together.
+    Votes once via ``MIN`` all-reduce and caches the result once every rank
+    reports ``settled=True``. While any rank has ``settled=False`` (e.g.
+    pending per-layer autotuning), returns ``False`` without caching so all
+    ranks re-vote together once settled.
     """
-    group = get_sp_group().ulysses_group
+    store = _GROUP_AGREEMENT if cache is None else cache
     cache_key = (key, group, device)
-    agreed = _GROUP_AGREEMENT.get(cache_key)
-    if agreed is None:
-        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
-        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
-        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
-    return agreed
+    agreed = store.get(cache_key)
+    if agreed is not None:
+        return agreed
+    if (
+        device.type in _A2A_DEVICE_TYPES
+        and torch.get_device_module(device).is_current_stream_capturing()
+    ):
+        return False
+    vote = torch.tensor(
+        [int(local_ok and settled), int(settled)], dtype=torch.int32, device=device
+    )
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+    all_ok = bool(vote[0].item())
+    if bool(vote[1].item()):
+        store[cache_key] = all_ok
+    return all_ok
 
 
 def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
@@ -1055,42 +1074,105 @@ def _usp_output_all_to_all_varlen(
     return x
 
 
-def _try_fused_ring(query, key, value, impl, group):
+# Wan A14B, 81 frames at 480p, split over four GPUs.
+_FUSED_RING_MIN_SEQ_LEN = 8190
+
+
+def _local_fused_ring_supported(impl, device: torch.device) -> bool:
+    if (
+        device.type != "cuda"
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3))
+    ):
+        return False
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+
+    return (
+        isinstance(impl, flash_attn.FlashAttentionImpl)
+        and flash_attn.fa_ver == 4
+        and not impl.causal
+    )
+
+
+def _fused_ring_agreed(
+    impl,
+    group: dist.ProcessGroup,
+    device: torch.device,
+    *,
+    agreement_cache: dict[tuple, bool] | None = None,
+    agreement_key=None,
+) -> bool:
+    vote_key = ("fused_ring", agreement_key)
+    store = _GROUP_AGREEMENT if agreement_cache is None else agreement_cache
+    cache_key = (vote_key, group, device)
+    agreed = store.get(cache_key)
+    if agreed is not None:
+        return agreed
+
+    from sglang.multimodal_gen.runtime.layers.attention import autotune
+
+    settled = not autotune.is_pending(impl)
+    local_ok = _local_fused_ring_supported(impl, device)
+    agreed = group_agrees(
+        vote_key,
+        local_ok,
+        group,
+        device,
+        cache=store,
+        settled=settled,
+    )
+    if local_ok and settled and not agreed and cache_key in store:
+        logger.info_once(
+            "Disabling fused ring attention because not all ring ranks "
+            "support FA4 on Blackwell; falling back to P2P."
+        )
+    return agreed
+
+
+def _try_fused_ring(
+    query,
+    key,
+    value,
+    impl,
+    group,
+    *,
+    agreement_cache: dict[tuple, bool] | None = None,
+    agreement_key=None,
+):
     if (
         torch.compiler.is_compiling()
         or torch.is_grad_enabled()
-        or not query.is_cuda
-        or torch.version.hip is not None
         or query.shape[2:] != (40, 128)
         or query.shape[0] != 1
-        # Wan A14B, 81 frames at 480p, split over four GPUs.
-        or query.shape[1] < 8190
+        or query.shape[1] < _FUSED_RING_MIN_SEQ_LEN
         or not (query.shape == key.shape == value.shape)
         or not (query.dtype == key.dtype == value.dtype == torch.bfloat16)
-        or torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3))
     ):
         return None
 
     from torch.distributed.tensor.experimental._attention import _RotateMethod
 
-    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
-
     world = dist.get_world_size(group)
     if (
         world not in (2, 4)
-        or not isinstance(impl, flash_attn.FlashAttentionImpl)
-        or flash_attn.fa_ver != 4
-        or impl.causal
         or not _cp_options.convert_to_f32
         or _cp_options.enable_load_balance
         or _cp_options.rotate_method != _RotateMethod.ALL_GATHER
     ):
         return None
 
-    from sglang.kernels.ops.attention.ring_merge import ring_merge
+    # All ranks must agree on all-gather vs P2P before issuing either collective.
+    if not _fused_ring_agreed(
+        impl,
+        group,
+        query.device,
+        agreement_cache=agreement_cache,
+        agreement_key=agreement_key,
+    ):
+        return None
 
-    # Match PyTorch's [K, V] BHSD wire layout even when another rank
-    # takes the generic path. FA4 accepts the transposed views directly.
+    # Stack [K, V] in BHSD; FA4 accepts the transposed gathered views directly.
     rank = dist.get_rank(group)
     kv = torch.stack((key.transpose(1, 2), value.transpose(1, 2)))
     gathered = kv.new_empty((world * 2, *kv.shape[1:]))
@@ -1105,8 +1187,226 @@ def _try_fused_ring(query, key, value, impl, group):
         block_out, block_lse = impl.forward(
             query, k, v, attn_metadata=None, return_softmax_lse=True
         )
-        out, lse = ring_merge(out, lse, block_out, block_lse, final=step == world - 1)
-    return out, lse
+        out, lse = _merge_ring_step(
+            out, lse, block_out, block_lse, is_final_step=step == world - 1
+        )
+    return out.to(query.dtype), lse
+
+
+def _merge_attention_pair(
+    out_a: torch.Tensor,
+    lse_a: torch.Tensor,
+    out_b: torch.Tensor,
+    lse_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # out_*: [T, H, D] or [B, T, H, D]; lse_*: [H, T] or [B, H, T].
+    lse_a_f32 = lse_a.to(torch.float32)
+    lse_b_f32 = lse_b.to(torch.float32)
+    new_lse = torch.logaddexp(lse_a_f32, lse_b_f32)
+    weight_a = torch.exp(lse_a_f32 - new_lse).transpose(-2, -1).unsqueeze(-1)
+    weight_b = torch.exp(lse_b_f32 - new_lse).transpose(-2, -1).unsqueeze(-1)
+    merged = out_a.to(torch.float32) * weight_a + out_b.to(torch.float32) * weight_b
+    return merged, new_lse
+
+
+def _merge_attention_partials(
+    out_a: torch.Tensor,
+    lse_a: torch.Tensor,
+    out_b: torch.Tensor,
+    lse_b: torch.Tensor,
+) -> torch.Tensor:
+    return _merge_attention_pair(out_a, lse_a, out_b, lse_b)[0]
+
+
+def _ring_merge_attention(
+    out_acc: torch.Tensor | None,
+    lse_acc: torch.Tensor | None,
+    step_out: torch.Tensor,
+    step_lse: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if out_acc is None:
+        return step_out.to(torch.float32), step_lse.to(torch.float32)
+    assert lse_acc is not None
+    return _merge_attention_pair(out_acc, lse_acc, step_out, step_lse)
+
+
+def _can_use_triton_ring_merge(
+    step_out: torch.Tensor,
+    step_lse: torch.Tensor,
+) -> bool:
+    return (
+        not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and step_out.is_cuda
+        and torch.version.hip is None
+        and step_out.ndim == 4
+        and step_out.shape[0] == 1
+        and step_out.shape[3] == 128
+        and step_out.dtype == torch.bfloat16
+        and step_lse.dtype == torch.float32
+        and step_out.is_contiguous()
+        and step_lse.is_contiguous()
+    )
+
+
+def _make_dense_ring_chunk_fn(attn_impl: "AttentionImpl"):
+    def attend_chunk(q_chunk, k_chunk, v_chunk):
+        out, lse, *_ = attn_impl.forward(
+            q_chunk, k_chunk, v_chunk, attn_metadata=None, return_softmax_lse=True
+        )
+        return out, lse
+
+    return attend_chunk
+
+
+def _merge_ring_step(
+    out_acc: torch.Tensor | None,
+    lse_acc: torch.Tensor | None,
+    step_out: torch.Tensor,
+    step_lse: torch.Tensor,
+    *,
+    is_final_step: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if out_acc is None:
+        return step_out, step_lse.to(torch.float32)
+    assert lse_acc is not None
+    if _can_use_triton_ring_merge(step_out, step_lse):
+        from sglang.kernels.ops.attention.ring_merge import ring_merge
+
+        return ring_merge(out_acc, lse_acc, step_out, step_lse, final=is_final_step)
+    return _ring_merge_attention(out_acc, lse_acc, step_out, step_lse)
+
+
+def _ring_p2p_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    attend_chunk,
+    group: dist.ProcessGroup,
+    real_seq_len: int | None = None,
+    return_softmax_lse: bool = False,
+):
+    ring_ws = dist.get_world_size(group)
+    ring_rank = dist.get_rank(group)
+    ring_chunk_len = k.shape[-3]
+
+    def _chunk_used(step: int) -> int:
+        if real_seq_len is None:
+            return ring_chunk_len
+        src_rank = (ring_rank - step) % ring_ws
+        return min(max(real_seq_len - src_rank * ring_chunk_len, 0), ring_chunk_len)
+
+    def _empty_result():
+        out = q.new_zeros((*q.shape[:-1], v.shape[-1]))
+        if not return_softmax_lse:
+            return out
+        lse = q.new_full(
+            (*q.shape[:-3], q.shape[-2], q.shape[-3]),
+            float("-inf"),
+            dtype=torch.float32,
+        )
+        return out, lse
+
+    # isend/irecv address peers by global rank even on a subgroup.
+    next_global_rank = dist.get_global_rank(group, (ring_rank + 1) % ring_ws)
+    prev_global_rank = dist.get_global_rank(group, (ring_rank - 1) % ring_ws)
+
+    # Reuse two stacked KV buffers across calls so queued layers do not keep
+    # fresh P2P allocations alive waiting on the communication stream.
+    kv_bufs = [
+        _a2a_staging_buffer(f"ring_kv_{i}", (2, *k.shape), k.dtype, k.device)
+        for i in range(2)
+    ]
+    torch.stack((k, v), out=kv_bufs[0])
+    cur = 0
+
+    last_active_step = max(
+        (step for step in range(ring_ws) if _chunk_used(step) > 0), default=-1
+    )
+    out_acc: torch.Tensor | None = None
+    lse_acc: torch.Tensor | None = None
+    for step in range(ring_ws):
+        nxt = 1 - cur
+        pending_ops = None
+        if step < ring_ws - 1:
+            pending_ops = dist.batch_isend_irecv(
+                [
+                    dist.P2POp(dist.isend, kv_bufs[cur], next_global_rank, group=group),
+                    dist.P2POp(dist.irecv, kv_bufs[nxt], prev_global_rank, group=group),
+                ]
+            )
+
+        remote_used = _chunk_used(step)
+        if remote_used > 0:
+            if remote_used == ring_chunk_len:
+                key, value = kv_bufs[cur][0], kv_bufs[cur][1]
+            else:
+                key = kv_bufs[cur][0, ..., :remote_used, :, :]
+                value = kv_bufs[cur][1, ..., :remote_used, :, :]
+            step_out, step_lse = attend_chunk(q, key, value)
+            out_acc, lse_acc = _merge_ring_step(
+                out_acc,
+                lse_acc,
+                step_out,
+                step_lse,
+                is_final_step=step == last_active_step,
+            )
+
+        if pending_ops is not None:
+            for op in pending_ops:
+                op.wait()
+            cur = nxt
+
+    if out_acc is None:
+        return _empty_result()
+    out = out_acc.to(q.dtype)
+    assert lse_acc is not None
+    return (out, lse_acc) if return_softmax_lse else out
+
+
+def _ring_attn_templated_fallback(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    attn_impl: "AttentionImpl",
+    ring_pg: dist.ProcessGroup,
+    is_causal: bool,
+    dropout_p: float,
+    return_softmax_lse: bool,
+):
+    from torch.distributed.tensor.experimental._attention import (
+        _templated_ring_attention,
+    )
+
+    # _templated_ring_attention expects [B, H, S, D] tensors.
+    query = torch.permute(query, [0, 2, 1, 3]).contiguous()
+    key = torch.permute(key, [0, 2, 1, 3]).contiguous()
+    value = torch.permute(value, [0, 2, 1, 3]).contiguous()
+
+    def attn_callable_adapter(q, k, v, *args, **kwargs):
+        output, softmax_lse, *rest = attn_impl.forward(
+            torch.permute(q, [0, 2, 1, 3]),
+            torch.permute(k, [0, 2, 1, 3]),
+            torch.permute(v, [0, 2, 1, 3]),
+            attn_metadata=None,
+            return_softmax_lse=True,
+        )
+        return torch.permute(output, [0, 2, 1, 3]), softmax_lse, *rest
+
+    out, lse, *_ = _templated_ring_attention(
+        seq_dim=1,
+        op=attn_callable_adapter,
+        dropout_p=dropout_p,
+        is_causal=is_causal,
+        query=query,
+        key=key,
+        value=value,
+        group=ring_pg,
+    )
+    output = torch.permute(out, [0, 2, 1, 3])
+    return (output, lse) if return_softmax_lse else output
 
 
 def ring_attn(
@@ -1117,128 +1417,47 @@ def ring_attn(
     is_causal: bool = False,
     dropout_p: float = 0.0,
     return_softmax_lse: bool = False,
+    *,
+    agreement_cache: dict[tuple, bool] | None = None,
+    agreement_key=None,
 ):
-    """
-    Ring Attention implementation.
-
-    This function implements Ring Attention, a strategy for distributed attention
-    computation that reduces peak memory usage. It accepts a generic attention
-    implementation (`attn_impl`) which is called by the underlying PyTorch
-    distributed attention primitive.
-
-    Args:
-        query, key, value: The input tensors for attention.
-        attn_impl: An instance of an attention implementation backend
-                   (e.g., FlashAttentionImpl) whose `forward` method will be
-                   used as the computational kernel.
-        is_causal: Whether to apply causal masking.
-        dropout_p: Dropout probability.
-    """
-    # torch.distributed.tensor.experimental._attention is not a public API,
-    from torch.distributed.tensor.experimental._attention import (
-        _templated_ring_attention,
-    )
-
+    """Ring attention over [B, S, H, D] shards; returns out or (out, [B, H, S] fp32 lse)."""
     ring_pg = get_sp_group().ring_group
     assert ring_pg is not None, "Ring process group is not initialized."
 
-    if not is_causal and not dropout_p:
-        result = _try_fused_ring(query, key, value, attn_impl, ring_pg)
+    effective_causal = is_causal or bool(getattr(attn_impl, "causal", False))
+    if not effective_causal and dropout_p == 0.0:
+        result = _try_fused_ring(
+            query,
+            key,
+            value,
+            attn_impl,
+            ring_pg,
+            agreement_cache=agreement_cache,
+            agreement_key=agreement_key,
+        )
         if result is not None:
             return result if return_softmax_lse else result[0]
 
-    # Ring attention primitives expect tensors in [B, H, S, D] layout.
-    # We permute the inputs here.
-    query = torch.permute(query, [0, 2, 1, 3]).contiguous()
-    key = torch.permute(key, [0, 2, 1, 3]).contiguous()
-    value = torch.permute(value, [0, 2, 1, 3]).contiguous()
-
-    # Create an adapter function that matches the signature expected by
-    # _templated_ring_attention. The `attn_impl` already has dropout and
-    # causal settings configured during its initialization.
-
-    # Note: Please be aware that Attention Backend and Ring Attention may require different QKV tensor shapes.
-    # For example, FlashAttention expects the format to be BSHD.
-    def attn_callable_adapter(q, k, v, *args, **kwargs):
-        # We ignore the dropout_p and is_causal passed by _templated_ring_attention
-        # and rely on the pre-configured attn_impl.
-        # The `attn_metadata` is not available here, so we pass None.
-        # This is a limitation we must accept when using this experimental API.
-        q = torch.permute(q, [0, 2, 1, 3])
-        k = torch.permute(k, [0, 2, 1, 3])
-        v = torch.permute(v, [0, 2, 1, 3])
-        # logger.warning(f"Warning: return_softmax_lse is only supported for FlashAttentionImpl")
-        output, softmax_lse, *rest = attn_impl.forward(
-            q,
-            k,
-            v,
-            attn_metadata=None,
-            return_softmax_lse=True,
+        return _ring_p2p_attention(
+            query,
+            key,
+            value,
+            attend_chunk=_make_dense_ring_chunk_fn(attn_impl),
+            group=ring_pg,
+            return_softmax_lse=return_softmax_lse,
         )
-        output = torch.permute(output, [0, 2, 1, 3])
-        return output, softmax_lse, *rest
 
-    attn_kwargs = dict(
-        op=attn_callable_adapter,
+    return _ring_attn_templated_fallback(
+        query,
+        key,
+        value,
+        attn_impl=attn_impl,
+        ring_pg=ring_pg,
+        is_causal=effective_causal,
         dropout_p=dropout_p,
-        is_causal=is_causal,
-        query=query,
-        key=key,
-        value=value,
-        group=ring_pg,  # https://github.com/pytorch/pytorch/blob/c907c778f42ba2fdaf25b733dd25baf9779c6a12/torch/distributed/tensor/experimental/_context_parallel/_attention.py#L309
+        return_softmax_lse=return_softmax_lse,
     )
-
-    out, lse, *_ = _templated_ring_attention(seq_dim=1, **attn_kwargs)
-
-    # Permute the output back to [B, S, H, D] layout.
-    output = torch.permute(out, [0, 2, 1, 3])
-    if return_softmax_lse:
-        return output, lse
-    return output
-
-
-def _merge_attention_partials(
-    out_a: torch.Tensor,
-    lse_a: torch.Tensor,
-    out_b: torch.Tensor,
-    lse_b: torch.Tensor,
-) -> torch.Tensor:
-    """Merge two attention partials computed over disjoint KV sets.
-
-    `out_*` are `[B, S, H, D]`; `lse_*` are the dense-FA LSE layout `[B, H, S]`.
-    Each partial is self-normalized over its own KV, so the exact combine is a
-    two-term logsumexp reweighting; done in fp32 for stability.
-    """
-    lse_a = lse_a.transpose(1, 2).unsqueeze(-1).to(torch.float32)
-    lse_b = lse_b.transpose(1, 2).unsqueeze(-1).to(torch.float32)
-    new_lse = torch.logaddexp(lse_a, lse_b)
-    return out_a.to(torch.float32) * torch.exp(lse_a - new_lse) + out_b.to(
-        torch.float32
-    ) * torch.exp(lse_b - new_lse)
-
-
-def _ring_merge_attention(
-    out_acc: torch.Tensor | None,
-    lse_acc: torch.Tensor | None,
-    step_out: torch.Tensor,
-    step_lse: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Online-softmax combine of one more ring step's partial attention.
-
-    `step_out` is `[T, H, D]` or `[B, T, H, D]`; `step_lse` is
-    `[H, T]` or `[B, H, T]`. Both are already self-normalized over their own KV
-    chunk, so combining chunks is the standard two-term logsumexp merge
-    (exact up to float rounding); done in fp32 for stability.
-    """
-    step_lse = step_lse.transpose(-2, -1).unsqueeze(-1).to(torch.float32)
-    step_out = step_out.to(torch.float32)
-    if out_acc is None:
-        return step_out, step_lse
-    new_lse = torch.logaddexp(lse_acc, step_lse)
-    out_acc = out_acc * torch.exp(lse_acc - new_lse) + step_out * torch.exp(
-        step_lse - new_lse
-    )
-    return out_acc, new_lse
 
 
 def _ring_attention_varlen(
@@ -1250,93 +1469,22 @@ def _ring_attention_varlen(
     real_seq_len: int,
     ring_ws: int,
 ) -> torch.Tensor:
-    """Ring-rotated varlen attention over one rank's local packed chunk.
-
-    `q, k, v` are `[T, H, D]` or `[B, T, H, D]`, with equal lengths per batch.
-    They contain this rank's full local ring chunk (`ring_chunk_len` rows,
-    real rows followed by however many of this chunk's rows are padding).
-    KV is P2P-rotated around the ring one hop per step (send this step's
-    buffer to the next rank, receive the following step's buffer from the
-    previous rank) so the hop for step+1 overlaps this step's attention
-    compute -- unlike a single blocking all_gather, no step waits on the
-    full ring's transfer before its own compute can start. Each hop's
-    *real* prefix is attended locally and merged via online softmax.
-    Padding rows never contribute to any KV chunk (their output is unused
-    downstream, but must not be corrupted by attending across the padding
-    boundary), and a chunk that is entirely padding is skipped outright.
-    """
     ring_pg = get_sp_group().ring_group
     assert ring_pg is not None, "Ring process group is not initialized."
-    ring_chunk_len = q.shape[-3]
-    _, ring_rank = get_ring_ctx()
-
-    # `isend`/`irecv` (unlike collectives) address peers by global rank even
-    # under a sub-group, so resolve this ring's neighbors once up front.
-    next_global_rank = torch.distributed.get_global_rank(
-        ring_pg, (ring_rank + 1) % ring_ws
+    assert dist.get_world_size(ring_pg) == ring_ws, (
+        f"ring_ws ({ring_ws}) does not match ring_group world size "
+        f"({dist.get_world_size(ring_pg)})"
     )
-    prev_global_rank = torch.distributed.get_global_rank(
-        ring_pg, (ring_rank - 1) % ring_ws
+    attend_chunk = (
+        attn_impl.forward_ring_kv_chunk
+        if q.ndim == 3
+        else _make_dense_ring_chunk_fn(attn_impl)
     )
-
-    # K and V travel as one stacked buffer so each hop is a single P2P
-    # send/recv pair instead of two; stacking also makes the buffer
-    # contiguous, so no separate .contiguous() call is needed. The pair is
-    # reused across calls: a fresh pair stays held for the P2P stream until the
-    # GPU reaches it, and with the host layers ahead that is one pair per
-    # queued layer (MiniMax-H3 on 2xMI350X runs out of device memory in 4 steps).
-    kv_bufs = [
-        _a2a_staging_buffer(f"ring_kv_{i}", (2, *k.shape), k.dtype, k.device)
-        for i in range(2)
-    ]
-    torch.stack((k, v), out=kv_bufs[0])
-    cur = 0
-
-    out_acc: torch.Tensor | None = None
-    lse_acc: torch.Tensor | None = None
-    pending_ops = None
-    for step in range(ring_ws):
-        nxt = 1 - cur
-        if step < ring_ws - 1:
-            # kick off next hop before this step's compute so the transfer
-            # overlaps it; wait for completion only after issuing compute.
-            pending_ops = torch.distributed.batch_isend_irecv(
-                [
-                    torch.distributed.P2POp(
-                        torch.distributed.isend,
-                        kv_bufs[cur],
-                        next_global_rank,
-                        group=ring_pg,
-                    ),
-                    torch.distributed.P2POp(
-                        torch.distributed.irecv,
-                        kv_bufs[nxt],
-                        prev_global_rank,
-                        group=ring_pg,
-                    ),
-                ]
-            )
-
-        src_rank = (ring_rank - step) % ring_ws
-        remote_used = min(
-            max(real_seq_len - src_rank * ring_chunk_len, 0), ring_chunk_len
-        )
-        if remote_used > 0:
-            key = kv_bufs[cur][0, ..., :remote_used, :, :]
-            value = kv_bufs[cur][1, ..., :remote_used, :, :]
-            if q.ndim == 3:
-                step_out, step_lse = attn_impl.forward_ring_kv_chunk(q, key, value)
-            else:
-                step_out, step_lse, *_ = attn_impl.forward(
-                    q, key, value, attn_metadata=None, return_softmax_lse=True
-                )
-            out_acc, lse_acc = _ring_merge_attention(
-                out_acc, lse_acc, step_out, step_lse
-            )
-
-        if pending_ops is not None:
-            for op in pending_ops:
-                op.wait()
-            pending_ops = None
-            cur = nxt
-    return out_acc.to(q.dtype)
+    return _ring_p2p_attention(
+        q,
+        k,
+        v,
+        attend_chunk=attend_chunk,
+        group=ring_pg,
+        real_seq_len=real_seq_len,
+    )

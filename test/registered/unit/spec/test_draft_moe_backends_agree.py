@@ -13,6 +13,7 @@ from sglang.srt.configs.model_execution import (
     ModelRole,
     build_moe_backends,
     draft_model_scope,
+    model_execution_config,
     model_role_scope,
 )
 from sglang.srt.layers.moe.utils import (
@@ -259,6 +260,7 @@ class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
 
         runner = ModelRunner.__new__(ModelRunner)
         runner.is_draft_worker = is_draft_worker
+        runner.execution_config = model_execution_config(runner.model_role)
         runner.model = SimpleNamespace()
         return runner
 

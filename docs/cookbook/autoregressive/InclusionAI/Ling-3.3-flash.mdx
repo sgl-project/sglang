@@ -14,7 +14,7 @@ capabilities: [vlm, mllm, video-understanding, moe, reasoning, tool-calling]
 
 <Accordion title="Install SGLang and prepare the checkpoints">
 
-Use a Linux host with NVIDIA drivers and the [NVIDIA Container Toolkit](/docs/get-started/install#method-3-using-docker). The model-specific image includes [Ling-3.3-flash support](https://github.com/sgl-project/sglang/pull/61523) for both x86-64 and Arm64.
+Use a Linux host with NVIDIA drivers and the [NVIDIA Container Toolkit](/docs/get-started/install#method-3-using-docker). The multi-arch nightly image includes [Ling-3.3-flash support](https://github.com/sgl-project/sglang/pull/62981) for both x86-64 and Arm64.
 
 - **Target** — `inclusionAI/Ling-3.3-flash`. Allow about 567 GB of disk space for the weights.
 - **DSpark draft** — `inclusionAI/Ling-3.3-flash-dspark`. Check access to this separate repository before selecting DSpark. If access requires authentication, set `HF_TOKEN` in your host shell. Keep the variable reference in the widget so the shell supplies the value.
@@ -26,7 +26,7 @@ Review the checkpoint code before launch. The multimodal processor (`BailingMM2P
     Pull the image on the host, then run the command from the **Docker** tab below.
 
     ```bash
-    docker pull lmsysorg/sglang:ling-3.3-flash
+    docker pull lmsysorg/sglang-nightly:dev
     ```
   </Tab>
   <Tab title="Python inside Docker">
@@ -35,7 +35,7 @@ Review the checkpoint code before launch. The multimodal processor (`BailingMM2P
     ```bash
     docker run --rm -it --gpus all --shm-size 32g --network host \
       -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-      -e HF_TOKEN --entrypoint bash lmsysorg/sglang:ling-3.3-flash
+      -e HF_TOKEN --entrypoint bash lmsysorg/sglang-nightly:dev
     ```
   </Tab>
 </Tabs>

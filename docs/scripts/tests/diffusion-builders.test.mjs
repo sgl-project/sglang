@@ -662,12 +662,35 @@ test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
       assert.deepEqual(result.builder.errors, []);
       assert.ok(result.flags.includes("--performance-mode speed"));
       assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--quantization")));
       assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
       if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
       if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
       if (ulysses > 1) assert.ok(result.flags.includes(`--ulysses-degree ${ulysses}`));
+
+      const fp8 = resolve(wan22, { hw, gpus_per_node: gpus, precision: "fp8" });
+      assert.deepEqual(fp8.builder.errors, []);
+      assert.ok(fp8.flags.includes("--quantization fp8"));
+      assert.equal(fp8.verified, hw === "b200" || hw === "b300");
     }
   }
+  const h3 = get("/MiniMax/MiniMax-H3.mdx");
+  assert.equal(
+    resolve(h3, { hw: "b200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "gb200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "b300", gpus_per_node: 8 }).builder.resolvedSettings.attention,
+    "Dynamic cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "gb300", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "Dynamic cuDNN / FA (auto)",
+  );
   const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
   assert.deepEqual(h100g4.builder.errors, []);
   for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
@@ -985,6 +1008,77 @@ test("MAGI-2 builder exposes official, GPTQ INT4 and NVFP4 derivative checkpoint
   assert.ok(badPro6000Official.builder.errors.length > 0);
 });
 
+test("MAGI-2 Ring x Ulysses enforces intra-node EP 4/8 residency and runtime constraints", () => {
+  const magi = get("SandAI/MAGI-2.mdx");
+
+  // Single-node Ring must reject EP < 4 so residency tables (30/18 BF16 layers) never land on EP1/EP2 ranks.
+  for (const bad of [
+    { hw: "b300", nodes: 1, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 1, ring_degree: 4 },
+    { hw: "b300", nodes: 1, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 2 },
+    { hw: "mi355x", nodes: 1, gpus_per_node: 8, topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 4 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 8, ring_degree: 1 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, topology_mode: "manual", tp_size: 2, ulysses_degree: 2, ring_degree: 2 },
+    { hw: "b300", nodes: 4, gpus_per_node: 4, topology_mode: "manual", tp_size: 1, ulysses_degree: 8, ring_degree: 2 },
+    { hw: "b300", nodes: 2, gpus_per_node: 4, profile: "fp8_sol" },
+    { hw: "mi355x", nodes: 2, gpus_per_node: 8, profile: "dense", quality: "exact" },
+    { hw: "ascend950", nodes: 2, gpus_per_node: 8, profile: "mxfp8" },
+  ]) {
+    const res = resolve(magi, { checkpoint: "official", profile: "dense", ...bad });
+    assert.ok(res.builder.errors.length > 0, `expected error for ${JSON.stringify(bad)}`);
+  }
+
+  // Single-node 8-GPU manual U4xR2 keeps EP=4 and maps to EP4 residency (30/40 BF16, 40/40 FP8).
+  const mi355xU4R2 = resolve(magi, {
+    hw: "mi355x",
+    nodes: 1,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "dense",
+    clip: "full",
+    cache: "off",
+    topology_mode: "manual",
+    tp_size: 1,
+    ulysses_degree: 4,
+    ring_degree: 2,
+  });
+  assert.deepEqual(mi355xU4R2.builder.errors, []);
+  assert.equal(mi355xU4R2.nnodes, 1);
+  assert.ok(mi355xU4R2.flags.includes("--ring-degree 2"));
+  assert.ok(mi355xU4R2.flags.includes("--dit-layerwise-resident-layers 30"));
+  assert.equal(mi355xU4R2.builder.verification.serve, "offline");
+  assert.equal(mi355xU4R2.builder.verification.request, "offline");
+
+  // Multi-node 2x8 MI355X BF16 dense (U8xR2) emits multi-node flags, --encoder-parallel fold, and verified serve badge.
+  const mi355x16 = resolve(magi, {
+    hw: "mi355x",
+    nodes: 2,
+    gpus_per_node: 8,
+    checkpoint: "official",
+    profile: "dense",
+    clip: "full",
+    cache: "off",
+  });
+  assert.deepEqual(mi355x16.builder.errors, []);
+  assert.equal(mi355x16.nnodes, 2);
+  assert.ok(mi355x16.flags.includes("--num-gpus 16"));
+  assert.ok(mi355x16.flags.includes("--ulysses-degree 8"));
+  assert.ok(mi355x16.flags.includes("--ring-degree 2"));
+  assert.ok(mi355x16.flags.includes("--encoder-parallel fold"));
+  assert.ok(mi355x16.env.includes("SGLANG_ROCM_MHA_V4=1"));
+  assert.equal(mi355x16.builder.verification.serve, "verified");
+  assert.equal(mi355x16.builder.verification.request, "offline");
+
+  // Multi-node 2x4 B300 / B200 BF16 dense emit 30 / 18 strided offload layers and remain unverified.
+  for (const [hw, layers] of [["b300", "30"], ["b200", "18"]]) {
+    const res = resolve(magi, { hw, nodes: 2, gpus_per_node: 4, checkpoint: "official", profile: "dense", cache: "s5" });
+    assert.deepEqual(res.builder.errors, []);
+    assert.equal(res.nnodes, 2);
+    assert.ok(res.flags.includes(`--dit-layerwise-resident-layers ${layers}`));
+    assert.equal(res.builder.verification.serve, "unverified");
+    assert.ok(res.builder.warnings.some((w) => w.includes("modality-split TaylorSeer")));
+  }
+});
+
 test("diffusion benchmark & quality card stays config-driven and validates MAGI-2 entries and playback invariants", async () => {
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
   const start = shared.indexOf("const renderDiffusionBenchmarkCard =");
@@ -998,6 +1092,14 @@ test("diffusion benchmark & quality card stays config-driven and validates MAGI-
   assert.match(diffBenchSrc, /NotAllowedError/);
   assert.match(diffBenchSrc, /onPeerWaiting/);
   assert.match(diffBenchSrc, /onPeerCanPlay/);
+  assert.match(diffBenchSrc, /diffStartingPlayRef/);
+  assert.match(diffBenchSrc, /diffTargetTimeRef/);
+  assert.match(diffBenchSrc, /onSyncFrameReady/);
+  assert.match(diffBenchSrc, /syncDiffVideoEl/);
+  assert.match(diffBenchSrc, /onSeeked=\{onSyncFrameReady\}/);
+  assert.match(diffBenchSrc, /onLoadedData=\{onSyncFrameReady\}/);
+  assert.match(diffBenchSrc, /topology_mode\s*=\s*"auto"/);
+  assert.doesNotMatch(diffBenchSrc, /activeComparison\.kind\s*[!=]==\s*"exact"/);
   assert.match(diffBenchSrc, /refEl\.load\(\)/);
   assert.match(diffBenchSrc, /diffSeekSeqRef/);
 
@@ -1029,16 +1131,182 @@ test("diffusion benchmark & quality card stays config-driven and validates MAGI-
     assert.ok(entry.match.checkpoint, `${entry.label} must declare checkpoint`);
   }
 
-  // Exact quality, TP > 1, and derivative checkpoints must NOT falsely match lossless TP=1 official rows.
-  const b300Base = { hw: "b300", gpus_per_node: 4, checkpoint: "official", tp_size: 1, profile: "dense", mode: "text", clip: "full", cache: "off", quality: "lossless" };
+  // Exact quality, TP > 1, multi-node / Ring > 1, and derivative checkpoints must NOT falsely match single-node lossless TP=1 official rows.
+  const b300Base = {
+    hw: "b300",
+    nodes: 1,
+    gpus_per_node: 4,
+    checkpoint: "official",
+    tp_size: 1,
+    ring_degree: 1,
+    profile: "dense",
+    mode: "text",
+    clip: "full",
+    cache: "off",
+    quality: "lossless",
+  };
   assert.ok(findEntry(b300Base));
   assert.equal(findEntry({ ...b300Base, quality: "exact" }), null);
   assert.equal(findEntry({ ...b300Base, tp_size: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, nodes: 2, ring_degree: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, ring_degree: 2 }), null);
   assert.equal(findEntry({ ...b300Base, checkpoint: "gptq_int4" }), null);
 
   for (const qs of benchmarks.qualitySamples) {
     for (const key of ["refVideo", "candVideo", "refPoster", "candPoster"]) {
       assert.match(qs.comparison[key], /^https:\/\//, `qualitySample ${qs.id} ${key} must use external HTTPS media`);
     }
+  }
+});
+
+test("MiniMax-H3 Local AI multi-GPU placement, TP sharding, offload flags, and cuda.py attention labels", () => {
+  const h3 = get("/MiniMax/MiniMax-H3.mdx");
+  const placementDim = h3.overlayDims.find((d) => d.id === "placement");
+  const residentOpt = placementDim.options.find((o) => o.id === "resident");
+  const autoOpt = placementDim.options.find((o) => o.id === "auto");
+  const offloadOpt = placementDim.options.find((o) => o.id === "offload");
+
+  // Resident must unlock on multi-GPU Local AI configs whose aggregate VRAM fits,
+  // and stay disabled on single-card or insufficient-VRAM multi-GPU configs.
+  for (const [hw, gpus, expectedDisabled] of [
+    ["rtxpro6000", 1, true], ["rtxpro6000", 2, false], ["rtxpro6000", 4, false], ["rtxpro6000", 8, false],
+    ["rtx6000ada", 2, true], ["rtx6000ada", 4, false], ["rtx6000ada", 8, false],
+    ["rtx5090", 1, true], ["rtx5090", 2, true], ["rtx5090", 4, true], ["rtx5090", 8, false],
+    ["rtx4090", 1, true], ["rtx4090", 2, true], ["rtx4090", 4, true], ["rtx4090", 8, false],
+    ["dgx-spark", 1, true], ["rtx4080", 8, true], ["rtx4070", 8, true],
+  ]) {
+    const s = selection(h3, { hw, gpus_per_node: gpus, placement: "auto" });
+    assert.equal(residentOpt.disabled(s), expectedDisabled, `${hw} ${gpus}g resident disabled`);
+  }
+
+  // Invalid direct selection of Resident on insufficient VRAM fails closed.
+  assert.ok(resolve(h3, { hw: "rtx5090", gpus_per_node: 1, placement: "resident" }).builder.errors.length > 0);
+  assert.ok(resolve(h3, { hw: "rtx4090", gpus_per_node: 4, placement: "resident" }).builder.errors.length > 0);
+
+  // Multi-GPU Local AI autoTopology shards weights with TP and marks unverified combos unverified.
+  for (const [hw, gpus, expectedTp, expectedUlysses, expectedPlacement] of [
+    ["rtxpro6000", 2, 2, 1, "Resident"],
+    ["rtxpro6000", 4, 2, 2, "Resident"],
+    ["rtxpro6000", 8, 2, 4, "Resident"],
+    ["rtx6000ada", 4, 4, 1, "Resident"],
+    ["rtx6000ada", 8, 4, 2, "Resident"],
+    ["rtx5090", 4, 4, 1, "Layerwise offload"],
+    ["rtx5090", 8, 8, 1, "Resident"],
+    ["rtx4090", 2, 2, 1, "Layerwise offload"],
+    ["rtx4090", 4, 4, 1, "Layerwise offload"],
+    ["rtx4090", 8, 8, 1, "Layerwise offload"],
+  ]) {
+    const s = selection(h3, { hw, gpus_per_node: gpus, placement: "auto" });
+    const res = resolve(h3, { hw, gpus_per_node: gpus, placement: "auto" });
+    assert.deepEqual(res.builder.errors, [], `${hw} ${gpus}g`);
+    assert.equal(res.builder.topology.tp_size, expectedTp, `${hw} ${gpus}g tp`);
+    assert.equal(res.builder.topology.ulysses_degree, expectedUlysses, `${hw} ${gpus}g ulysses`);
+    assert.equal(res.builder.resolvedSettings.placement, expectedPlacement, `${hw} ${gpus}g placement`);
+    assert.equal(res.verified, false, `${hw} ${gpus}g must remain unverified`);
+    assert.equal(res.builder.verification.serve, "unverified", `${hw} ${gpus}g serve unverified`);
+    const flags = [...res.flags, ...autoOpt.flags(s)];
+    if (expectedPlacement === "Resident") {
+      assert.ok(flags.includes("--performance-mode speed"), `${hw} ${gpus}g speed`);
+    } else {
+      // Never put vae into layerwise offload without pinning video_vae=36,
+      // and never emit --dit-layerwise-resident-layers 20 on 24 GB / 4x5090 cards.
+      assert.ok(flags.includes("--layerwise-resident-layers video_vae=36"), `${hw} ${gpus}g video_vae=36`);
+      assert.ok(!flags.includes("--dit-layerwise-resident-layers 20"), `${hw} ${gpus}g no r20`);
+    }
+  }
+
+  // FSDP on multi-GPU Local AI keeps TP=1 and scales Ulysses.
+  const fsdpPro = resolve(h3, { hw: "rtxpro6000", gpus_per_node: 4, placement: "fsdp" });
+  assert.deepEqual(fsdpPro.builder.errors, []);
+  assert.deepEqual(fsdpPro.builder.topology, { tp_size: 1, ulysses_degree: 4, ring_degree: 1 });
+
+  // Verified 1x/2x RTX 5090 and 1x RTX 4090 recipes remain verified; 8x RTX 4090 Resident is selectable.
+  assert.equal(resolve(h3, { hw: "rtx5090", gpus_per_node: 1, placement: "offload" }).verified, true);
+  assert.equal(resolve(h3, { hw: "rtx5090", gpus_per_node: 2, placement: "offload" }).verified, true);
+  assert.equal(resolve(h3, { hw: "rtx4090", gpus_per_node: 1, placement: "offload" }).verified, true);
+  const res4090x8 = resolve(h3, { hw: "rtx4090", gpus_per_node: 8, placement: "resident" });
+  assert.deepEqual(res4090x8.builder.errors, []);
+  assert.equal(res4090x8.verified, false);
+  assert.equal(res4090x8.builder.topology.tp_size, 8);
+  assert.ok(offloadOpt.flags(selection(h3, { hw: "rtx4090", gpus_per_node: 4, placement: "offload" })).includes("--layerwise-offload-components text_encoder,vae"));
+
+  // Automatic attention labels must match cuda.py / xpu.py.
+  for (const [hw, expectedAttn] of [
+    ["rtx4090", "FlashAttention (auto)"],
+    ["rtx6000ada", "FlashAttention (auto)"],
+    ["rtx4080", "FlashAttention (auto)"],
+    ["rtx4070", "FlashAttention (auto)"],
+    ["rtx3090", "FlashAttention (auto)"],
+    ["rtx5090", "Torch SDPA (auto)"],
+    ["rtx5080", "Torch SDPA (auto)"],
+    ["rtx5070ti", "Torch SDPA (auto)"],
+    ["rtx5070", "Torch SDPA (auto)"],
+    ["dgx-spark", "Torch SDPA (auto)"],
+    ["rtxpro6000", "Dynamic cuDNN / SDPA (auto)"],
+    ["b70", "XPU Attention (auto)"],
+  ]) {
+    const res = resolve(h3, { hw, gpus_per_node: hw === "b70" ? 4 : 1, placement: "offload" });
+    assert.equal(res.builder.resolvedSettings.attention, expectedAttn, `${hw} auto attention`);
+  }
+});
+
+test("Wan2.2 Local AI GPU recipes cover 1/2/4/8 GPUs across variants and stay unverified", () => {
+  const wan22 = get("/Wan/Wan2.2.mdx");
+  for (const hw of ["rtxpro6000", "dgx-spark", "rtx5090", "rtx4090"]) {
+    assert.ok(wan22.supportedHardware.includes(hw), `missing ${hw}`);
+  }
+  assert.equal(wan22.commandBuilder.resource.limits.gpus_per_node.disabledWhen(selection(wan22, { hw: "dgx-spark" })), true);
+  assert.ok(resolve(wan22, { hw: "dgx-spark", gpus_per_node: 2 }).builder.errors.length > 0);
+
+  for (const [hw, gpus, variant, expectedTp, expectedUlysses, expectedPlacement, mustInclude] of [
+    ["rtxpro6000", 1, "t2v-14b", 1, 1, "Resident", ["--performance-mode speed"]],
+    ["rtxpro6000", 4, "t2v-14b", 1, 2, "Resident", ["--cfg-parallel-size 2", "--ulysses-degree 2", "--performance-mode speed"]],
+    ["rtxpro6000", 8, "i2v-14b", 1, 4, "Resident", ["--cfg-parallel-size 2", "--ulysses-degree 4", "--performance-mode speed"]],
+    ["dgx-spark", 1, "t2v-14b", 1, 1, "Resident", ["--performance-mode speed"]],
+    ["rtx5090", 1, "t2v-14b", 1, 1, "Layerwise offload", ["--performance-mode memory", "--layerwise-offload-components dit,text_encoder"]],
+    ["rtx5090", 2, "t2v-14b", 2, 1, "Layerwise offload", ["--tp-size 2", "--performance-mode memory", "--layerwise-offload-components text_encoder"]],
+    ["rtx5090", 4, "t2v-14b", 4, 1, "Resident", ["--tp-size 4", "--performance-mode speed"]],
+    ["rtx5090", 8, "t2v-14b", 4, 1, "Resident", ["--cfg-parallel-size 2", "--tp-size 4", "--performance-mode speed"]],
+    ["rtx4090", 1, "t2v-14b", 1, 1, "Layerwise offload", ["--performance-mode memory", "--layerwise-offload-components dit,text_encoder"]],
+    ["rtx4090", 4, "t2v-14b", 4, 1, "Layerwise offload", ["--tp-size 4", "--performance-mode memory", "--layerwise-offload-components text_encoder"]],
+    ["rtx4090", 8, "t2v-14b", 8, 1, "Resident", ["--tp-size 8", "--performance-mode speed"]],
+    ["rtx5090", 1, "ti2v-5b", 1, 1, "Layerwise offload", ["--layerwise-offload-components text_encoder"]],
+    ["rtx4090", 2, "ti2v-5b", 2, 1, "Resident", ["--tp-size 2", "--performance-mode speed"]],
+    ["rtx4090", 4, "ti2v-5b", 2, 1, "Resident", ["--cfg-parallel-size 2", "--tp-size 2", "--performance-mode speed"]],
+  ]) {
+    const res = resolve(wan22, { hw, gpus_per_node: gpus, variant, placement: "auto" });
+    assert.deepEqual(res.builder.errors, [], `${hw} ${gpus}g ${variant}`);
+    assert.equal(res.builder.topology.tp_size, expectedTp);
+    assert.equal(res.builder.topology.ulysses_degree, expectedUlysses);
+    assert.equal(res.builder.resolvedSettings.placement, expectedPlacement);
+    assert.equal(res.verified, false, `${hw} ${gpus}g ${variant} must stay unverified`);
+    assert.deepEqual(res.builder.verification, { serve: "unverified", request: "unverified" });
+    for (const flag of mustInclude) assert.ok(res.flags.includes(flag), `${hw} ${gpus}g ${variant} missing ${flag}`);
+    assert.ok(!res.flags.some((f) => /--layerwise-offload-components\s+.*vae/.test(f)), `${hw} ${gpus}g must keep Wan VAE resident`);
+  }
+
+  // Reject impossible Resident placements on 1/2x 24/32 GB A14B; allow 4x RTX 4090 Resident (unverified).
+  for (const [hw, gpus] of [["rtx5090", 1], ["rtx5090", 2], ["rtx4090", 1], ["rtx4090", 2]]) {
+    assert.ok(resolve(wan22, { hw, gpus_per_node: gpus, variant: "t2v-14b", placement: "resident" }).builder.errors.length > 0);
+  }
+  const r4090x4Res = resolve(wan22, { hw: "rtx4090", gpus_per_node: 4, variant: "t2v-14b", placement: "resident" });
+  assert.deepEqual(r4090x4Res.builder.errors, []);
+  assert.equal(r4090x4Res.verified, false);
+  assert.ok(r4090x4Res.flags.includes("--tp-size 4") && r4090x4Res.flags.includes("--performance-mode speed"));
+});
+
+test("Qwen-Image 2.1 multi-GPU consumer autoTopology shards weights with TP2", () => {
+  const qwen21 = get("/Qwen-Image/Qwen-Image-2.1.mdx");
+  for (const hw of ["rtx5090", "rtx4090"]) {
+    const two = resolve(qwen21, { hw, gpus_per_node: 2, placement: "resident" });
+    assert.deepEqual(two.builder.errors, []);
+    assert.deepEqual(two.builder.topology, { tp_size: 2, ulysses_degree: 1, ring_degree: 1 });
+    assert.equal(two.verified, false);
+    const four = resolve(qwen21, { hw, gpus_per_node: 4, placement: "resident" });
+    assert.deepEqual(four.builder.errors, []);
+    assert.deepEqual(four.builder.topology, { tp_size: 2, ulysses_degree: 2, ring_degree: 1 });
+    assert.equal(four.verified, false);
+    // Single-GPU verified offload remains intact.
+    assert.equal(resolve(qwen21, { hw, gpus_per_node: 1, placement: "offload" }).verified, true);
   }
 });
