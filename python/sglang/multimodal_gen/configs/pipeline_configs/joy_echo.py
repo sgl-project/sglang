@@ -79,4 +79,7 @@ def register():
                 and "image-edit" not in hf_id.lower()
             ),
         ],
+        pipeline_config_registry_entries={
+            "JoyEchoPipeline": (JoyEchoPipelineConfig, JoyEchoSamplingParams),
+        },
     )

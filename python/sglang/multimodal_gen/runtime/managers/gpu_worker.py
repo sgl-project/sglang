@@ -2395,6 +2395,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
 
     def rollback_auto_residency(self) -> OutputBatch:
         """Undo pending adjustments after calibration or apply failed."""
+        # Discard measurements from the rejected candidate placement before the
+        # restored layout rewarms and initializes the runtime governor. Keep
+        # _auto_residency_last_round_records intact for rewarm probe sizing.
+        self._auto_residency_warmup_records.clear()
         return self._auto_residency.rollback_round()
 
     def _auto_residency_all_gather(self, obj: Any) -> list[Any]:

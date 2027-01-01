@@ -113,26 +113,6 @@ def _resolve_paint_inference_steps(target_steps: int, batch: Req | None) -> int:
     return target_steps
 
 
-def resolve_paint_timesteps(
-    config: Hunyuan3D2PipelineConfig,
-    scheduler: Any,
-    device: torch.device,
-    batch: Req | None = None,
-) -> torch.Tensor:
-    target_steps = 10 if config.paint_turbo_mode else config.paint_num_inference_steps
-    measured_steps = _resolve_paint_inference_steps(target_steps, batch)
-    if not config.paint_turbo_mode:
-        scheduler.set_timesteps(measured_steps, device=device)
-        return scheduler.timesteps
-
-    scheduler.set_timesteps(
-        num_inference_steps=measured_steps,
-        original_inference_steps=30,
-        device=device,
-    )
-    return scheduler.timesteps
-
-
 @dataclass(slots=True)
 class PaintDenoisingInputs:
     timesteps: torch.Tensor
@@ -586,7 +566,22 @@ class Hunyuan3DPaintTexGenStage(PipelineStage):
     def _timesteps(
         self, device: torch.device, batch: Req | None = None
     ) -> torch.Tensor:
-        return resolve_paint_timesteps(self.config, self.scheduler, device, batch)
+        target_steps = (
+            10
+            if self.config.paint_turbo_mode
+            else self.config.paint_num_inference_steps
+        )
+        measured_steps = _resolve_paint_inference_steps(target_steps, batch)
+        if not self.config.paint_turbo_mode:
+            self.scheduler.set_timesteps(measured_steps, device=device)
+            return self.scheduler.timesteps
+
+        self.scheduler.set_timesteps(
+            num_inference_steps=measured_steps,
+            original_inference_steps=30,
+            device=device,
+        )
+        return self.scheduler.timesteps
 
     def _prepare_denoising_inputs(self, batch: Req) -> PaintDenoisingInputs:
         device = self.device

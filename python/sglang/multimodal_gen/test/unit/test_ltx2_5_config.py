@@ -730,6 +730,145 @@ class TestLTX2TwoStageAutoResidency(unittest.TestCase):
                 strategy.finish_request(module, use, state, preferred=True)
             )
 
+    def test_non_graph_two_stage_warmup_and_planner_use_halvable_canvas(self):
+        """Non-graph LTX-2.5 two-stage server warmup and planner workload must
+        resolve the 64-aligned two-stage default canvas (1920x1088) while
+        preserving explicit user dimensions."""
+        from copy import copy
+
+        from sglang.multimodal_gen.configs.sample.ltx_2_5 import LTX25SamplingParams
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+        from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+            resolve_default_workload,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.upsampling import (
+            LTX2HalveResolutionStage,
+        )
+        from sglang.multimodal_gen.runtime.server_args import auto_tune
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
+            build_warmup_reqs,
+        )
+
+        def _make_args(
+            *,
+            pipeline_class_name: str = "LTX2TwoStagePipeline",
+            warmup_sampling_params: dict | None = None,
+        ) -> SimpleNamespace:
+            return SimpleNamespace(
+                model_path="Lightricks/LTX-2.5-Diffusers",
+                model_id=None,
+                backend="sglang",
+                performance_mode="auto",
+                warmup_mode="server",
+                warmup_resolutions=None,
+                warmup_steps=1,
+                warmup_num_frames=None,
+                warmup_sampling_params=warmup_sampling_params,
+                disagg_role=RoleType.MONOLITHIC,
+                enable_breakable_cuda_graph=False,
+                enable_torch_compile=False,
+                enable_cfg_parallel=False,
+                batching_max_size=1,
+                num_gpus=1,
+                dp_size=1,
+                pipeline_class_name=pipeline_class_name,
+                ltx2_two_stage_device_mode="resident",
+                pipeline_config=LTX25PipelineConfig(),
+                is_arg_explicitly_set=lambda _name: False,
+            )
+
+        with (
+            mock.patch.dict(
+                "os.environ",
+                {
+                    "SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY": "0",
+                    "SGLANG_CACHE_DIT_ENABLED": "false",
+                },
+            ),
+            mock.patch.object(
+                auto_tune, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+            ),
+            mock.patch.object(
+                SamplingParams,
+                "from_pretrained",
+                side_effect=lambda *a, **kw: LTX25SamplingParams(),
+            ),
+        ):
+            args = _make_args()
+            self.assertIsNone(auto_tune.auto_residency_args_skip_reason(args))
+
+            workload = resolve_default_workload(args)
+            self.assertEqual((workload.width, workload.height), (1920, 1088))
+            self.assertEqual(workload.width % 64, 0)
+            self.assertEqual(workload.height % 64, 0)
+
+            reqs = build_warmup_reqs(
+                args,
+                warmup_resolutions=None,
+                warmup_input_path="/tmp/fake-warmup.png",
+                server_based_warmup=True,
+            )
+            probes = [
+                req for req in reqs if req.extra.get("auto_residency_full_shape_probe")
+            ]
+            self.assertEqual(len(probes), 1)
+            self.assertEqual((probes[0].width, probes[0].height), (1920, 1088))
+
+            halve_stage = LTX2HalveResolutionStage()
+            for req in reqs:
+                orig_w, orig_h = req.width, req.height
+                self.assertEqual(orig_w % 64, 0)
+                self.assertEqual(orig_h % 64, 0)
+                halved = halve_stage.forward(copy(req), args)
+                self.assertEqual(
+                    (halved.width, halved.height), (orig_w // 2, orig_h // 2)
+                )
+
+            # Explicit user dimensions survive for both planner and full probe.
+            explicit_args = _make_args(
+                warmup_sampling_params={"width": 1280, "height": 704}
+            )
+            explicit_workload = resolve_default_workload(explicit_args)
+            self.assertEqual(
+                (explicit_workload.width, explicit_workload.height), (1280, 704)
+            )
+            explicit_reqs = build_warmup_reqs(
+                explicit_args,
+                warmup_resolutions=None,
+                warmup_input_path="/tmp/fake-warmup.png",
+                server_based_warmup=True,
+            )
+            explicit_probes = [
+                req
+                for req in explicit_reqs
+                if req.extra.get("auto_residency_full_shape_probe")
+            ]
+            self.assertEqual(len(explicit_probes), 1)
+            self.assertEqual(
+                (explicit_probes[0].width, explicit_probes[0].height), (1280, 704)
+            )
+
+            # Non-size override still uses the two-stage default canvas.
+            frames_only_args = _make_args(warmup_sampling_params={"num_frames": 81})
+            frames_only_workload = resolve_default_workload(frames_only_args)
+            self.assertEqual(
+                (
+                    frames_only_workload.width,
+                    frames_only_workload.height,
+                    frames_only_workload.num_frames,
+                ),
+                (1920, 1088, 81),
+            )
+
+            # One-stage LTX-2.5 keeps its 960x544 default.
+            one_stage_workload = resolve_default_workload(
+                _make_args(pipeline_class_name="LTX2Pipeline")
+            )
+            self.assertEqual(
+                (one_stage_workload.width, one_stage_workload.height), (960, 544)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
