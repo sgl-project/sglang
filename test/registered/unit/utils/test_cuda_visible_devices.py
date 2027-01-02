@@ -7,6 +7,7 @@ import torch
 
 from sglang.srt.distributed.device_communicators import custom_all_reduce_utils as caru
 from sglang.srt.utils import cuda_vmm_utils
+from sglang.srt.utils import device as device_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -156,6 +157,118 @@ class TestCudaVisibleDevices(CustomTestCase):
                 [None, None], None, group=group
             )
         self.nvml.nvmlShutdown.assert_not_called()
+
+    def test_mnnvl_fabric_detection_rejects_zero_cluster_uuid_hgx(self):
+        class FabricInfoV3(ctypes.Structure):
+            _fields_ = [
+                ("version", ctypes.c_uint),
+                ("clusterUuid", ctypes.c_ubyte * 16),
+                ("state", ctypes.c_uint),
+                ("cliqueId", ctypes.c_uint),
+            ]
+
+        self.addCleanup(device_utils.is_mnnvl_fabric_device.cache_clear)
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+
+        def set_fabric(cluster_uuid: bytes, state: int = 3, clique_id: int = 0):
+            info = FabricInfoV3(
+                0, (ctypes.c_ubyte * 16)(*cluster_uuid), state, clique_id
+            )
+
+            def _fill(_handle, ptr):
+                ctypes.memmove(ptr, ctypes.byref(info), ctypes.sizeof(FabricInfoV3))
+
+            self.nvml.nvmlDeviceGetGpuFabricInfoV.side_effect = _fill
+
+        with (
+            patch.object(cuda_vmm_utils, "_NVML_GPU_FABRIC_INFO_V3_TYPE", FabricInfoV3),
+            patch.object(cuda_vmm_utils, "_NVML_GPU_FABRIC_INFO_V3_VERSION", 1),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(device_utils, "is_sail", return_value=False),
+        ):
+            # Single-node HGX NVSwitch baseboard: COMPLETED with all-zero clusterUuid.
+            set_fabric(bytes(16), state=3, clique_id=0)
+            self.assertTrue(cuda_vmm_utils.is_gpu_fabric_ready(torch.device("cuda:0")))
+            self.assertFalse(
+                cuda_vmm_utils.is_mnnvl_fabric_ready(torch.device("cuda:0"))
+            )
+            for gpu_name in (
+                "NVIDIA H100 80GB HBM3",
+                "NVIDIA B200",
+                "NVIDIA B300 SXM6 AC",
+            ):
+                with (
+                    self.subTest(hgx_gpu=gpu_name),
+                    patch.object(torch.cuda, "get_device_name", return_value=gpu_name),
+                ):
+                    device_utils.is_mnnvl_fabric_device.cache_clear()
+                    self.assertFalse(device_utils.is_mnnvl_fabric_device())
+
+            # Multi-node HGX B200/B300 (SM100) must enforce intra-node DCP divisibility.
+            with (
+                patch.object(torch.cuda, "get_device_name", return_value="NVIDIA B200"),
+                patch.object(device_utils, "get_platform") as mock_platform,
+            ):
+                mock_platform.return_value.is_sm100 = True
+                device_utils.is_mnnvl_fabric_device.cache_clear()
+                self.assertTrue(
+                    device_utils.is_fi_a2a_supported(
+                        dcp_size=8, tp_size=16, pp_size=1, nnodes=2
+                    )
+                )
+                self.assertFalse(
+                    device_utils.is_fi_a2a_supported(
+                        dcp_size=16, tp_size=16, pp_size=1, nnodes=2
+                    )
+                )
+
+            # Multi-node MNNVL domain (e.g. OEM/SM107) with non-zero clusterUuid.
+            # Keep clique_id=0 and only one non-zero byte to isolate any(clusterUuid).
+            set_fabric(bytes(15) + b"\x01", state=3, clique_id=0)
+            self.assertTrue(
+                cuda_vmm_utils.is_mnnvl_fabric_ready(torch.device("cuda:0"))
+            )
+            with (
+                patch.object(
+                    torch.cuda,
+                    "get_device_name",
+                    return_value="NVIDIA Graphics Device",
+                ),
+                patch.object(device_utils, "get_platform") as mock_platform,
+            ):
+                mock_platform.return_value.is_sm100 = True
+                device_utils.is_mnnvl_fabric_device.cache_clear()
+                self.assertTrue(device_utils.is_mnnvl_fabric_device())
+                self.assertTrue(
+                    device_utils.is_fi_a2a_supported(
+                        dcp_size=16, tp_size=16, pp_size=1, nnodes=2
+                    )
+                )
+
+            # Non-completed fabric state remains False even with non-zero UUID.
+            set_fabric(bytes(15) + b"\x01", state=1, clique_id=0)
+            self.assertFalse(
+                cuda_vmm_utils.is_mnnvl_fabric_ready(torch.device("cuda:0"))
+            )
+
+            # GB200/GB300 name fast path stays True without querying NVML.
+            self.nvml.reset_mock()
+            with patch.object(
+                torch.cuda, "get_device_name", return_value="NVIDIA GB200"
+            ):
+                device_utils.is_mnnvl_fabric_device.cache_clear()
+                self.assertTrue(device_utils.is_mnnvl_fabric_device())
+            self.nvml.nvmlInit.assert_not_called()
+
+            # NVML init failure fails closed to False.
+            self.nvml.nvmlInit.side_effect = RuntimeError("NVML init failed")
+            with patch.object(
+                torch.cuda,
+                "get_device_name",
+                return_value="NVIDIA Graphics Device",
+            ):
+                device_utils.is_mnnvl_fabric_device.cache_clear()
+                self.assertFalse(device_utils.is_mnnvl_fabric_device())
 
 
 if __name__ == "__main__":

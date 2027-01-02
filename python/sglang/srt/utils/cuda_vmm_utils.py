@@ -306,6 +306,22 @@ def is_gpu_fabric_ready(device: torch.device) -> bool:
         return False
 
 
+def is_mnnvl_fabric_ready(device: torch.device) -> bool:
+    """Whether one CUDA GPU has joined a cross-node MNNVL fabric cluster.
+
+    Single-node HGX NVSwitch baseboards (e.g. 8xH100/B200/B300 running
+    ``nvidia-fabricmanager``) report ``NVML_GPU_FABRIC_STATE_COMPLETED`` with
+    an all-zero ``clusterUuid``. Only a non-zero ``clusterUuid`` indicates a
+    multi-node NVLink domain (matching ``is_one_nvlink_clique``).
+    """
+    try:
+        clique = _gpu_fabric_clique(device)
+    except Exception as error:
+        logger.warning("GPU fabric readiness query failed: %r", error)
+        return False
+    return clique is not None and any(clique[0])
+
+
 def allocation_handle_type_name(handle_type: int) -> str:
     """Return a stable display name for a CUDA allocation handle type."""
     drv = _get_cuda_driver()
