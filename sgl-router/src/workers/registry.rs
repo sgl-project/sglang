@@ -6,6 +6,7 @@ use crate::health::circuit_breaker::CircuitBreakerConfig;
 use crate::workers::worker::{EngineProfile, WireProtocol, Worker};
 use dashmap::DashMap;
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 /// Reason a [`WorkerRegistry::add`] call refused the spec.
@@ -32,10 +33,12 @@ pub enum AddWorkerError {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WorkerRegistry {
     by_id: DashMap<WorkerId, Arc<Worker>>,
     by_model: DashMap<ModelId, HashSet<WorkerId>>,
+    /// gRPC connections each worker's client opens to its engine.
+    grpc_connections: NonZeroU32,
     /// Serializes the validate→insert section of `add_with_cb` so the
     /// `MixedPdAndPlain` check is atomic with the subsequent write. Two
     /// concurrent registrations from `manager::register_one` for the
@@ -49,7 +52,24 @@ pub struct WorkerRegistry {
     write: Mutex<()>,
 }
 
+impl Default for WorkerRegistry {
+    fn default() -> Self {
+        Self::with_grpc_connections(NonZeroU32::MIN)
+    }
+}
+
 impl WorkerRegistry {
+    /// A registry whose workers each reach their engine over `connections`
+    /// gRPC connections.
+    pub fn with_grpc_connections(connections: NonZeroU32) -> Self {
+        Self {
+            by_id: DashMap::new(),
+            by_model: DashMap::new(),
+            grpc_connections: connections,
+            write: Mutex::new(()),
+        }
+    }
+
     pub fn add(&self, spec: WorkerSpec) -> Result<(), AddWorkerError> {
         self.add_with_cb(spec, None, WireProtocol::default())
     }
@@ -123,7 +143,7 @@ impl WorkerRegistry {
                 }
             }
         }
-        let mut w = Worker::with_cb_config(spec, cb, profile);
+        let mut w = Worker::with_grpc_connections(spec, cb, profile, self.grpc_connections);
         // An upsert (e.g. bootstrap repair racing the grace expiry) must not reset
         // live state or extend the bootstrap-port grace.
         if let Some(prev) = self.by_id.get(&w.id) {
