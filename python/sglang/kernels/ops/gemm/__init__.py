@@ -542,7 +542,12 @@ register_op(
     spec.CUDA_SM12X,
     target="sglang.kernels.ops.gemm.sm12x_bf16_gemv:b12x_bf16_gemv",
 )
-register_op("gemm.sm12x_bf16_gemv", KernelBackend.TRITON, spec.CUDA_SM12X)
+register_op(
+    "gemm.sm12x_bf16_gemv",
+    KernelBackend.TRITON,
+    spec.CUDA_SM12X
+    | frozenset({CapabilityRequirement.cuda(min_sm=(8, 6), max_sm=(8, 6))}),
+)
 register_op(
     "gemm.sm12x_bf16_gemv_3src",
     KernelBackend.TRITON,
