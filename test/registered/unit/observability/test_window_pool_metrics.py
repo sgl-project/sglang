@@ -96,6 +96,21 @@ def _collector(registry, labels=None):
 
 
 class TestWindowPoolMetrics(CustomTestCase):
+    def test_slo_capacity_registered_on_first_stats_report(self):
+        registry = prometheus_client.CollectorRegistry()
+        collector = _collector(registry)
+        name = "sglang:max_running_requests_under_SLO"
+        self.assertNotIn(name, {family.name for family in registry.collect()})
+
+        for cap in (16, 32):
+            collector.log_stats(SchedulerStats(max_running_requests=cap))
+            self.assertEqual(
+                registry.get_sample_value(
+                    name, {"model_name": "test", "moe_ep_rank": "1"}
+                ),
+                cap,
+            )
+
     def test_three_windows_report_three_label_values(self):
         stats = _three_window_observer().get_pool_stats()
         # The tree's first window comes first, whatever the storage order.

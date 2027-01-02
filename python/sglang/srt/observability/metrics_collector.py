@@ -21,6 +21,7 @@ import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
 import msgspec
@@ -389,6 +390,8 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 labelnames=labels.keys(),
                 multiprocess_mode="mostrecent",
             )
+
+        self._recent_gauge = recent_gauge
 
         def counter(name: str, documentation: str):
             return Counter(
@@ -1271,10 +1274,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["phase"],
             multiprocess_mode="mostrecent",
         )
-        self.max_running_requests_under_SLO = recent_gauge(
-            "sglang:max_running_requests_under_SLO",
-            "The maximum number of running requests under SLO.",
-        )
         self.page_size = recent_gauge(
             "sglang:page_size", "KV cache page size in tokens."
         )
@@ -1673,6 +1672,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         for status in SNAPSHOT_REQUEST_STATUSES:
             self.kv_events_snapshot_requests.labels(**self.labels, status=status)
         self._kv_snapshot_metrics_initialized = True
+
+    @cached_property
+    def max_running_requests_under_SLO(self) -> Gauge:
+        return self._recent_gauge(
+            "sglang:max_running_requests_under_SLO",
+            "The maximum number of running requests under SLO.",
+        )
 
     def log_stats(self, stats: SchedulerStats) -> None:
         # Basics
