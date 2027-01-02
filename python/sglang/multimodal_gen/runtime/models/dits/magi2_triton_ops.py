@@ -20,6 +20,8 @@ precision:
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 
 try:
@@ -565,6 +567,19 @@ def fused_modality_rmsnorm(
     return out
 
 
+# Triton 3.9 uses 112 KiB per CTA for the 128x64 tile with BF16 streams,
+# per-token FP32 norm weights, FP32 phi and OUT_PAD=32.
+_MHC_FP32_WEIGHT_SMEM_BYTES = 112 * 1024
+
+
+@lru_cache(maxsize=None)
+def _mhc_fp32_weight_block_t(device_index: int) -> int:
+    props = torch.cuda.get_device_properties(device_index)
+    if props.shared_memory_per_block_optin < _MHC_FP32_WEIGHT_SMEM_BYTES:
+        return 64
+    return 128
+
+
 def fused_mhc_norm_project(
     streams: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -589,6 +604,13 @@ def fused_mhc_norm_project(
     fused = torch.empty((n_tokens, out_dim), device=streams.device, dtype=torch.float32)
     out_pad = max(16, triton.next_power_of_2(out_dim))
     block_t = 128
+    if (
+        has_mod
+        and not single_mod
+        and norm_weight.dtype == torch.float32
+        and torch.version.cuda is not None
+    ):
+        block_t = _mhc_fp32_weight_block_t(streams.device.index)
     block_k = 64
     _mhc_norm_project_kernel[(triton.cdiv(n_tokens, block_t),)](
         streams,
