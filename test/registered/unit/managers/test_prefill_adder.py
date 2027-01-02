@@ -755,6 +755,123 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     self.assertEqual(req.extend_len, chunk_budget)
 
+    def chunk_lengths(self, req, prompt_len, page_size):
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=page_size, rem_chunk_tokens=16384
+        )
+        _add_req(adder, req)
+        lengths = [req.extend_len]
+        while req.prefix_len + req.extend_len < prompt_len:
+            req.prefix_len += req.extend_len
+            adder = self.create_adder(
+                self.create_running_batch(),
+                page_size=page_size,
+                rem_chunk_tokens=16384,
+            )
+            adder.add_chunked_req(req, adder.chunk_budget(req))
+            lengths.append(req.extend_len)
+        return lengths
+
+    def test_remainder_first_prefills_the_partial_chunk_first(self):
+        # The part of a long prompt that does not fill a whole chunk runs first
+        # (rounded up to the page), the rest as whole chunks; also for
+        # ignore_eos requests without a radix cache.
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 1 << 20
+        cases = (
+            (100052, 1, [1748] + [16384] * 6, [16384] * 6 + [1748]),
+            (100052, 64, [1792] + [16384] * 5 + [16340], [16384] * 6 + [1748]),
+            (98304, 1, [16384] * 6, [16384] * 6),
+            (16000, 1, [16000], [16000]),
+        )
+        for ignore_eos in (False, True):
+            self.mock_tree_cache.disable = ignore_eos
+            for prompt_len, page_size, remainder_first, default in cases:
+                for enabled, expected in ((True, remainder_first), (False, default)):
+                    with (
+                        self.subTest(
+                            ignore_eos=ignore_eos,
+                            prompt_len=prompt_len,
+                            page_size=page_size,
+                            enabled=enabled,
+                        ),
+                        envs.SGLANG_CHUNKED_PREFILL_REMAINDER_FIRST.override(enabled),
+                    ):
+                        req = self.create_shared_req(f"long-{prompt_len}-{page_size}")
+                        req.sampling_params.ignore_eos = ignore_eos
+                        req.full_untruncated_fill_ids = list(range(prompt_len))
+                        req.origin_input_ids = req.full_untruncated_fill_ids
+                        self.assertEqual(
+                            self.chunk_lengths(req, prompt_len, page_size), expected
+                        )
+
+    def test_remainder_first_chunk_shares_the_batch_with_whole_requests(self):
+        # The budget a remainder-first chunk leaves goes to requests that fit
+        # whole; a second request that needs chunking waits for the next batch.
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 1 << 20
+        for ignore_eos in (False, True):
+            self.mock_tree_cache.disable = ignore_eos
+            with (
+                self.subTest(ignore_eos=ignore_eos),
+                envs.SGLANG_CHUNKED_PREFILL_REMAINDER_FIRST.override(True),
+            ):
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=1, rem_chunk_tokens=16384
+                )
+                reqs = {}
+                for rid, length in (
+                    ("long", 100052),
+                    ("short", 4000),
+                    ("second", 20000),
+                ):
+                    reqs[rid] = self.create_shared_req(rid)
+                    reqs[rid].sampling_params.ignore_eos = ignore_eos
+                    reqs[rid].full_untruncated_fill_ids = list(range(length))
+                    reqs[rid].origin_input_ids = reqs[rid].full_untruncated_fill_ids
+                _add_req(adder, reqs["long"])
+                _add_req(adder, reqs["short"])
+                result = _add_req(adder, reqs["second"])
+                self.assertEqual(result, AddReqResult.OTHER)
+                self.assertEqual(adder.can_run_list, [reqs["long"], reqs["short"]])
+                self.assertEqual(
+                    [r.extend_len for r in adder.can_run_list], [1748, 4000]
+                )
+                self.assertIs(adder.new_chunked_req, reqs["long"])
+
+    def test_remainder_first_keeps_branch_and_bidir_cuts(self):
+        """Remainder-first must not move a Mamba branch cut or split a
+        bidirectional prompt: each already fixes where the first chunk ends."""
+        self.mock_token_allocator.available_size.return_value = 1 << 20
+        self.mock_tree_cache.page_size = 1
+        cases = (
+            # 36 tokens past one chunk: cutting them first would lose the branch.
+            (True, 1024, 1060, 1060, 960, 960),
+            # Retraction replays 4000 outputs after an indivisible prompt.
+            (False, 16384, 16000, 20000, None, 16384),
+        )
+        for mamba, chunk, prompt_len, length, branch, expected in cases:
+            self.mock_tree_cache.supports_mamba.return_value = mamba
+            with (
+                self.subTest(branch=branch),
+                envs.SGLANG_CHUNKED_PREFILL_REMAINDER_FIRST.override(True),
+                get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=64,
+                ),
+            ):
+                req = self.create_shared_req("long")
+                req.full_untruncated_fill_ids = list(range(length))
+                req.origin_input_ids = req.full_untruncated_fill_ids[:prompt_len]
+                req.mamba_branching_seqlen = branch
+                if branch is None:
+                    req.bidir_prefix_len = prompt_len
+                adder = self.create_adder(rem_chunk_tokens=chunk)
+                _add_req(adder, req)
+                self.assertEqual(req.extend_len, expected)
+
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
         # off-grid chunk leaves the rest of the prompt uncacheable. Without

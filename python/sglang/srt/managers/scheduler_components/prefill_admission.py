@@ -256,6 +256,13 @@ class PrefillAdder:
         )
 
         self.rem_block_tokens = block_tokens
+        # Prefill a long prompt's partial chunk first, then whole chunks.
+        self.chunk_size = rem_chunk_tokens
+        self.remainder_first = (
+            envs.SGLANG_CHUNKED_PREFILL_REMAINDER_FIRST.get()
+            and rem_chunk_tokens is not None
+            and block_tokens is None
+        )
 
         self.can_run_list: List[Req] = []
         # The requests holding this pass's budget: those it runs and a skipped
@@ -1424,6 +1431,16 @@ class PrefillAdder:
             )
             if not extend_len:
                 return AddReqResult.OTHER
+            # Replayed rows share this chunk and a branch cut picks where it
+            # ends: leave both as admitted.
+            if self.remainder_first and not replay_len and branch_cut is None:
+                extend_len = self.cuts.remainder_first_length(
+                    req,
+                    prefix_len=prefix_len,
+                    length=extend_len,
+                    chunk_size=self.chunk_size,
+                    alignment=truncation_align_size,
+                )
             is_chunked = True
             max_new_tokens = 0
             tile_tokens = extend_len

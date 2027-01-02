@@ -168,6 +168,35 @@ class PrefillCuts(msgspec.Struct, frozen=True, kw_only=True):
             end = end // page_size * page_size
         return 0 if self._splits_prompt(req, end) else max(0, end - prefix_len)
 
+    def remainder_first_length(
+        self,
+        req: Req,
+        *,
+        prefix_len: int,
+        length: int,
+        chunk_size: int,
+        alignment: int | None,
+    ) -> int:
+        """First chunk of a prompt that needs chunking: the part of it that
+        does not fill a whole chunk, rounded up to the cut grid, so that the
+        rest of the prompt runs as whole chunks. ``length`` is the admitted
+        first chunk; it is kept when nothing is left over or a shorter chunk
+        would split a bidirectional prompt.
+
+        A chunk shorter than the chunk size under-fills the attention kernel's
+        grid (a 1748-token chunk is one wave over 37% of the CUs of an MI355X
+        for a 24-head layer). Run first, it attends to the chunk alone; run
+        last, to the whole prompt.
+        """
+        remainder = (len(req.full_untruncated_fill_ids) - prefix_len) % chunk_size
+        if remainder == 0:
+            return length
+        grid = math.lcm(self.page_size, alignment or 1, self.grid)
+        end = -(-(prefix_len + remainder) // grid) * grid
+        if self._splits_prompt(req, end):
+            return length
+        return min(end - prefix_len, length)
+
     def continuation_limit(
         self,
         req: Req,
