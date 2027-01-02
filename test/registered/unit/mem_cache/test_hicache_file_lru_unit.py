@@ -297,6 +297,47 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
             self.assertEqual(b._evictor._total_bytes, 100)
             b._evictor.abort(key_b)
 
+    def test_replacement_retains_charge_until_commit_and_restores_on_abort(self):
+        with self.subTest("aborted shrinking replace restores A and enforces cap"):
+            b = self.make_backend(max_size="64", eviction_ratio=1.0)
+            self.assertTrue(b.set("a", _t(64, fill=1)))
+            key_a = b._get_suffixed_key("a")
+
+            self.assertTrue(b._evictor.reserve(key_a, 32, key="a"))
+            self.assertEqual(b._evictor._total_bytes, 64)
+            b._evictor.abort(key_a)
+
+            self.assertEqual(b._evictor._total_bytes, 64)
+            self.assertEqual(b._evictor._lru.get(key_a), 64)
+            self.assertEqual(len(b._evictor._pending_writes), 0)
+
+            self.assertTrue(b.set("b", _t(64, fill=2)))
+            self.assertFalse(b.exists("a"))
+            self.assertTrue(b.exists("b"))
+            self.assertEqual(b._evictor._total_bytes, 64)
+
+        with self.subTest("shrinking replace releases delta only on commit"):
+            b = self.make_backend(max_size="64", eviction_ratio=1.0)
+            self.assertTrue(b.set("a", _t(64, fill=1)))
+            key_a = b._get_suffixed_key("a")
+
+            self.assertTrue(b._evictor.reserve(key_a, 32, key="a"))
+            self.assertEqual(b._evictor._total_bytes, 64)
+            b._evictor.commit(key_a)
+            self.assertEqual(b._evictor._total_bytes, 32)
+            self.assertEqual(b._evictor._lru.get(key_a), 32)
+
+        with self.subTest("aborted growing replace restores prior charge"):
+            b = self.make_backend(max_size="100", eviction_ratio=1.0)
+            self.assertTrue(b.set("a", _t(40, fill=1)))
+            key_a = b._get_suffixed_key("a")
+
+            self.assertTrue(b._evictor.reserve(key_a, 70, key="a"))
+            self.assertEqual(b._evictor._total_bytes, 70)
+            b._evictor.abort(key_a)
+            self.assertEqual(b._evictor._total_bytes, 40)
+            self.assertEqual(b._evictor._lru.get(key_a), 40)
+
 
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
     def test_scan_seeds_lru_in_mtime_order(self):

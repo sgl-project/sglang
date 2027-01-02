@@ -28,7 +28,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
 from sglang.srt.utils.common import human_readable_int
@@ -89,6 +89,8 @@ class LRUFileEvictor:
         # suffixed_key -> file size in bytes; oldest at front.
         self._lru: OrderedDict[str, int] = OrderedDict()
         self._pending_writes: Set[str] = set()
+        # suffixed_key -> (previously published size or None, target size).
+        self._pending_reservations: Dict[str, Tuple[Optional[int], int]] = {}
         self._total_bytes: int = 0
         self._lock = threading.Lock()
 
@@ -185,14 +187,14 @@ class LRUFileEvictor:
 
         with self._lock:
             existing_bytes = self._lru.get(suffixed_key, 0)
-            net_bytes = value_bytes - existing_bytes
+            growth_bytes = max(0, value_bytes - existing_bytes)
             # Cap-based eviction: evict, then bail if still over cap.
             if (
                 self.max_size_bytes > 0
-                and (self._total_bytes + net_bytes) > self.max_size_bytes
+                and (self._total_bytes + growth_bytes) > self.max_size_bytes
             ):
-                self._evict_locked(net_bytes, skip_key=suffixed_key)
-                if (self._total_bytes + net_bytes) > self.max_size_bytes:
+                self._evict_locked(growth_bytes, skip_key=suffixed_key)
+                if (self._total_bytes + growth_bytes) > self.max_size_bytes:
                     logger.warning(
                         f"HiCacheFile: no evictable space for {value_bytes} B "
                         f"under cap {self.max_size_bytes} B; not caching {key}"
@@ -210,12 +212,18 @@ class LRUFileEvictor:
                 )
                 return False
             # Pre-reserve at MRU so a concurrent evict won't grab this slot.
+            existing_pending = self._pending_reservations.get(suffixed_key)
             prev = self._lru.pop(suffixed_key, None)
             if prev is not None:
                 self._total_bytes -= prev
-            self._lru[suffixed_key] = value_bytes
+            published_prev = (
+                existing_pending[0] if existing_pending is not None else prev
+            )
+            reserved_bytes = max(prev, value_bytes) if prev is not None else value_bytes
+            self._lru[suffixed_key] = reserved_bytes
             self._pending_writes.add(suffixed_key)
-            self._total_bytes += value_bytes
+            self._pending_reservations[suffixed_key] = (published_prev, value_bytes)
+            self._total_bytes += reserved_bytes
         return True
 
     def commit(self, suffixed_key: str) -> None:
@@ -223,17 +231,36 @@ class LRUFileEvictor:
         if not self._eviction_enabled:
             return
         with self._lock:
+            reservation = self._pending_reservations.pop(suffixed_key, None)
             self._pending_writes.discard(suffixed_key)
+            if reservation is not None:
+                _previous, target_bytes = reservation
+                cur = self._lru.pop(suffixed_key, None)
+                if cur is not None:
+                    self._total_bytes -= cur
+                self._lru[suffixed_key] = target_bytes
+                self._total_bytes += target_bytes
 
     def abort(self, suffixed_key: str) -> None:
-        """Release a reservation whose write failed: drop it and refund the bytes."""
+        """Release a reservation whose write failed: restore prior charge or drop it."""
         if not self._eviction_enabled:
             return
         with self._lock:
-            cur = self._lru.pop(suffixed_key, None)
+            reservation = self._pending_reservations.pop(suffixed_key, None)
+            was_pending = suffixed_key in self._pending_writes
             self._pending_writes.discard(suffixed_key)
-            if cur is not None:
-                self._total_bytes -= cur
+            if reservation is not None:
+                previous, _target_bytes = reservation
+                cur = self._lru.pop(suffixed_key, None)
+                if cur is not None:
+                    self._total_bytes -= cur
+                if previous is not None:
+                    self._lru[suffixed_key] = previous
+                    self._total_bytes += previous
+            elif was_pending:
+                cur = self._lru.pop(suffixed_key, None)
+                if cur is not None:
+                    self._total_bytes -= cur
 
     def touch(self, suffixed_key: str, tensor_path: str) -> None:
         """Mark key as MRU, adopting an untracked on-disk file if needed."""
@@ -260,6 +287,7 @@ class LRUFileEvictor:
         with self._lock:
             self._lru.clear()
             self._pending_writes.clear()
+            self._pending_reservations.clear()
             self._total_bytes = 0
 
     def _fs_stats(self) -> Optional[tuple]:

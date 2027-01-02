@@ -117,6 +117,8 @@ class LRUFileEvictor:
         # suffixed_key -> file size in bytes; oldest at the front.
         self._lru: OrderedDict[str, int] = OrderedDict()
         self._pending_writes: set[str] = set()
+        # suffixed_key -> (previously published size or None, target size).
+        self._pending_reservations: dict[str, tuple[Optional[int], int]] = {}
         self._total_bytes = 0
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -248,13 +250,13 @@ class LRUFileEvictor:
 
         with self._lock:
             existing_bytes = self._lru.get(suffixed_key, 0)
-            net_bytes = value_bytes - existing_bytes
+            growth_bytes = max(0, value_bytes - existing_bytes)
             if (
                 self.max_size_bytes > 0
-                and self._total_bytes + net_bytes > self.max_size_bytes
+                and self._total_bytes + growth_bytes > self.max_size_bytes
             ):
-                self._evict_to_fit_locked(net_bytes, skip_key=suffixed_key)
-                if self._total_bytes + net_bytes > self.max_size_bytes:
+                self._evict_to_fit_locked(growth_bytes, skip_key=suffixed_key)
+                if self._total_bytes + growth_bytes > self.max_size_bytes:
                     logger.warning(
                         f"HiCacheFastFile: no evictable space for {value_bytes} B "
                         f"under cap {self.max_size_bytes} B; not caching {key}"
@@ -269,28 +271,58 @@ class LRUFileEvictor:
                     f"{value_bytes} B; refusing {key}."
                 )
                 return False
+            existing_pending = self._pending_reservations.get(suffixed_key)
             previous = self._lru.pop(suffixed_key, None)
             if previous is not None:
                 self._total_bytes -= previous
-            self._lru[suffixed_key] = value_bytes
+            published_previous = (
+                existing_pending[0] if existing_pending is not None else previous
+            )
+            reserved_bytes = (
+                max(previous, value_bytes) if previous is not None else value_bytes
+            )
+            self._lru[suffixed_key] = reserved_bytes
             self._pending_writes.add(suffixed_key)
-            self._total_bytes += value_bytes
+            self._pending_reservations[suffixed_key] = (
+                published_previous,
+                value_bytes,
+            )
+            self._total_bytes += reserved_bytes
         return True
 
     def commit(self, suffixed_key: str) -> None:
         if not self._eviction_enabled:
             return
         with self._lock:
+            reservation = self._pending_reservations.pop(suffixed_key, None)
             self._pending_writes.discard(suffixed_key)
+            if reservation is not None:
+                _previous, target_bytes = reservation
+                current = self._lru.pop(suffixed_key, None)
+                if current is not None:
+                    self._total_bytes -= current
+                self._lru[suffixed_key] = target_bytes
+                self._total_bytes += target_bytes
 
     def abort(self, suffixed_key: str) -> None:
         if not self._eviction_enabled:
             return
         with self._lock:
-            size = self._lru.pop(suffixed_key, None)
+            reservation = self._pending_reservations.pop(suffixed_key, None)
+            was_pending = suffixed_key in self._pending_writes
             self._pending_writes.discard(suffixed_key)
-            if size is not None:
-                self._total_bytes -= size
+            if reservation is not None:
+                previous, _target_bytes = reservation
+                size = self._lru.pop(suffixed_key, None)
+                if size is not None:
+                    self._total_bytes -= size
+                if previous is not None:
+                    self._lru[suffixed_key] = previous
+                    self._total_bytes += previous
+            elif was_pending:
+                size = self._lru.pop(suffixed_key, None)
+                if size is not None:
+                    self._total_bytes -= size
 
     def touch(
         self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None
@@ -312,6 +344,10 @@ class LRUFileEvictor:
             except OSError:
                 return
         with self._lock:
+            if suffixed_key in self._pending_writes:
+                if suffixed_key in self._lru:
+                    self._lru.move_to_end(suffixed_key, last=True)
+                return
             previous = self._lru.pop(suffixed_key, None)
             if previous is not None:
                 self._total_bytes -= previous
@@ -378,6 +414,7 @@ class LRUFileEvictor:
                             pass
             self._lru = remaining
             self._pending_writes.clear()
+            self._pending_reservations.clear()
             self._total_bytes = sum(remaining.values())
             self._draining = False
             self._foreground_evicted_entries = 0
