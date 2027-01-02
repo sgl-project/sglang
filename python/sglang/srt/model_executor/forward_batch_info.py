@@ -726,6 +726,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # dLLM committed positions are immutable, including literal mask-token IDs.
     # None when no request in the batch has a literal mask ID.
     dllm_prompt_mask: Optional[torch.Tensor] = None
+    # Only the overlap consumer can accept a deferred vocabulary projection.
+    dllm_compact_capacity: Optional[int] = None
 
     # For extend
     extend_num_tokens: Optional[int] = None

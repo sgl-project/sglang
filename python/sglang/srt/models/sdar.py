@@ -27,7 +27,7 @@ from sglang.srt.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -437,6 +437,7 @@ class SDARForCausalLM(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        defer_lm_head: bool = False,
     ) -> torch.Tensor:
         hidden_states = self.model(
             input_ids=input_ids,
@@ -446,6 +447,10 @@ class SDARForCausalLM(nn.Module):
             pp_proxy_tensors=pp_proxy_tensors,
         )
         if self.pp_group.is_last_rank:
+            if defer_lm_head:
+                return LogitsProcessorOutput(
+                    next_token_logits=None, hidden_states=hidden_states
+                )
             return self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch
             )
