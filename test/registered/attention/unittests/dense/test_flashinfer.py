@@ -6,16 +6,24 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.attention_unittest import case_checks, dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    DENSE_ATOL,
+    DENSE_RTOL,
     DenseAttentionCase,
     build_dense_attention_fixture,
+    expected_dense_fixture_output,
     make_dense_cases,
     run_dense_attention_case,
+    run_dense_fixture_eager,
 )
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
     run_dense_cuda_graph_decode_case,
@@ -186,6 +194,61 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
                     atol=0.02,
                     rtol=0.02,
                 )
+
+    @torch.no_grad()
+    def test_multimodal_prefill_dispatch(self):
+        # The same image spans the first two chunks and is cached by the third.
+        image = MultimodalInputs(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 5)])]
+        )
+        for prefix, window, cross, text_ragged in (
+            (0, None, False, True),
+            (4, None, False, True),
+            (8, None, False, True),
+            (4, 4, False, False),
+            (4, None, True, False),
+        ):
+            case = DenseAttentionCase(
+                name="multimodal_prefill",
+                backend="flashinfer",
+                forward_mode=ForwardMode.EXTEND,
+                num_heads=4,
+                num_kv_heads=2,
+                page_size=1,
+                prefix_lens=(0, prefix),
+                extend_lens=(4, 4),
+                sliding_window_size=window,
+            )
+            fixture = build_dense_attention_fixture(
+                self, case, head_dim=self.HEAD_DIM, hidden_size=self.HIDDEN_SIZE
+            )
+            self.addCleanup(fixture.runner._server_args_override.restore)
+            config = fixture.runner.model_config
+            config.is_multimodal = True
+            config.is_encoder_decoder = cross
+            config.has_noncausal_attention = False
+            with envs.SGLANG_FLASHINFER_USE_PAGED.override(False):
+                fixture.backend = FlashInferAttnBackend(fixture.runner)
+            batch = fixture.forward_batch
+            if cross:
+                # Mllama still plans both wrappers for a text-only prefix hit.
+                batch.encoder_lens = torch.zeros_like(batch.seq_lens, dtype=torch.int64)
+            expected = expected_dense_fixture_output(fixture)
+            batches = [("text", [None, None], text_ragged)]
+            if text_ragged:
+                batches += [("mixed", [None, image], False), ("text_again", None, True)]
+            for name, mm_inputs, ragged in batches:
+                with self.subTest(
+                    prefix=prefix, window=window, cross=cross, batch=name
+                ):
+                    batch.mm_inputs = mm_inputs
+                    actual = run_dense_fixture_eager(fixture)
+                    meta = fixture.backend.forward_metadata
+                    self.assertEqual(meta.use_ragged, ragged)
+                    self.assertEqual(meta.extend_no_prefix, ragged and prefix == 0)
+                    torch.testing.assert_close(
+                        actual, expected, atol=DENSE_ATOL, rtol=DENSE_RTOL
+                    )
 
     def test_projected_dense_attention_cases(self):
         case_checks.run_cases(

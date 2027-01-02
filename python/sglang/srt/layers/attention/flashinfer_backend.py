@@ -506,6 +506,15 @@ class FlashInferAttnBackend(AttentionBackend):
             self.num_wrappers = 1
             self.dispatch_reason = None
 
+        # Cross-attention plans the whole decoder sequence. Some multimodal
+        # SWA models (Gemma3n) read shared K/V only through the page table.
+        self._allow_ragged_text_prefill = not self.is_multimodal or (
+            self.dispatch_reason is None
+            and model_runner.model_config.is_generation
+            and not model_runner.model_config.has_noncausal_attention
+            and self.flashinfer_kv_cache_dtype == model_runner.dtype
+        )
+
         # Qwen2/Qwen3 models require higher flashinfer workspace size
         if (
             "Qwen2ForCausalLM" in model_runner.model_config.hf_config.architectures
@@ -1284,23 +1293,26 @@ class FlashInferAttnBackend(AttentionBackend):
         else:
             prefix_lens = forward_batch.extend_prefix_lens
 
-            # Disable ragged wrapper and ensure prefix handling for multimodal and multi-item scoring
-            if self.is_multimodal or self.enable_mis:
-                # use_ragged = False: Multi-item scoring requires the paged wrapper because:
-                # 1. Ragged wrapper doesn't support the specialized multi-item parameters
-                #    (prefix_len_ptr, token_pos_in_items_ptr, etc.)
-                # 2. Paged wrapper provides better control over attention masking needed
-                #    for respecting item boundaries in multi-item sequences
-                # 3. Custom masking logic conflicts with ragged wrapper's assumptions
-                use_ragged = False
-                extend_no_prefix = False
-            else:
+            # Only the paged wrapper accepts MIS item boundaries.
+            use_ragged = (
+                self._allow_ragged_text_prefill
+                and not self.enable_mis
+                and not self.enable_deterministic
+                and not self.use_paged
+                and not is_in_tc_piecewise_cuda_graph()
+            )
+            if use_ragged and self.is_multimodal:
+                # TBO children omit mm_inputs, and embedding can consume it.
                 use_ragged = (
-                    not self.enable_deterministic
-                    and not is_in_tc_piecewise_cuda_graph()
-                    and not self.use_paged
+                    forward_batch.forward_mode == ForwardMode.EXTEND
+                    and forward_batch.extend_prefix_lens_cpu is not None
+                    and forward_batch.tbo_parent_token_range is None
+                    and forward_batch.mm_input_embeds is None
+                    and not forward_batch.contains_mm_inputs()
                 )
-                extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
+            extend_no_prefix = use_ragged and not any(
+                forward_batch.extend_prefix_lens_cpu
+            )
 
             # Process multi-item scoring in attention backend instead of ForwardBatch
             multi_item_params = MultiItemScoringParams()
