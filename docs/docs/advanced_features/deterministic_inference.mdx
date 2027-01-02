@@ -199,6 +199,12 @@ This approach ensures that:
 - Results are reproducible for debugging and evaluation
 
 
+### Trainer-exact FP32 logprobs
+
+On CUDA, ROCm, and XPU with `--enable-deterministic-inference` (or inside `set_batch_invariant_mode(True)`), SGLang computes returned logprobs — prefill input logprobs (single-pass and chunked), decode output logprobs (greedy, sampled, pre-watermark, and `SGLANG_RETURN_ORIGINAL_LOGPROB`), speculative-decoding verification logprobs, and prefill-only scoring — in FP32 via the canonical batch-invariant `log_softmax` (`BLOCK_SIZE=1024`, FP32 accumulation).
+
+This matches `torch.nn.functional.log_softmax(logits.float() / temp_tensor, dim=-1)` (and `torch.nn.functional.log_softmax(logits, dim=-1, dtype=torch.float32)` for BF16/FP16 logits) under `batch_invariant_ops` bit for bit, so an RL trainer running the same forward kernels gets zero rollout–trainer logprob mismatch. When dividing by a non-unit temperature on CUDA, pass a CUDA FP32 tensor (`torch.tensor(temperature, dtype=torch.float32, device=logits.device)`) rather than a Python float: PyTorch's CUDA `div` kernel turns CPU-scalar division into reciprocal multiplication (`logits * fp32(1.0 / T)`), which differs by 1 ULP from IEEE FP32 tensor division on non-power-of-two temperatures such as `0.7`. `--rl-on-policy-target` preserves its separate BF16 decode path, and Ascend NPU uses its separate NPU backend.
+
 ## BF16 GEMMs
 
 On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.4 or later, deterministic inference runs BF16 GEMMs (`torch.mm` / `torch.addmm` with bf16 inputs and output, through SGLang's batch-invariant ops) on FlashInfer's batch-invariant `mm_bf16(..., batch_invariant=True)`; other dtypes and inputs it does not take keep the DeepGEMM / Triton persistent kernels. `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` returns BF16 GEMMs to those kernels as well; it is the one switch for all of FlashInfer's batch-invariant kernels under the mode.
