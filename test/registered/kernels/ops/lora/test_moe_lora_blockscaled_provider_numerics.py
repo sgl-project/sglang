@@ -27,7 +27,7 @@ from sglang.srt.lora.moe.quant_info import (
     resolve_nvfp4_activation_recipe,
 )
 from sglang.srt.lora.moe.runner import MoeLoraBatch, MoeLoraRunner
-from sglang.srt.lora.utils import Phase
+from sglang.srt.lora.utils import Phase, architecture_for_capability
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.moe_lora import (
@@ -51,8 +51,11 @@ _VEC = 32
 
 
 def _skip_unless_sm100():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("block-scaled tcgen05 MMA needs SM100")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (
+        10,
+        12,
+    ):
+        pytest.skip("block-scaled MMA needs SM100 or SM120")
 
 
 _W13_GLOBAL = 0.02
@@ -200,8 +203,9 @@ def _adapters(rand, slots: int, rank: int, outer: int = _E) -> tuple:
 
 def _runner(family: str, quant_info, phase: Phase, rank: int, shared_outer=False):
     quant_family, act_scale = _family_and_mode(family)
+    architecture = architecture_for_capability(torch.cuda.get_device_capability()[0])
     selected = resolve_plans(
-        architecture="sm100",
+        architecture=architecture,
         is_shared_outer=shared_outer,
         physical_rank=rank,
         activation=ActivationFn.SILU,

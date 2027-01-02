@@ -143,9 +143,11 @@ def csgmv_segment_grid_size(batch_info: LoRABatchInfo, num_tokens: int) -> int:
 
 
 def architecture_for_capability(major: int) -> str:
-    """Plan-table name for compute capability major: sm90, sm100 (>= 10) or default."""
+    """Plan-table name for compute capability major: sm90, sm100, sm120, or default."""
     if major == 9:
         return "sm90"
+    if major == 12:
+        return "sm120"
     if major >= 10:
         return "sm100"
     return "default"

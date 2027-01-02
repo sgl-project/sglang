@@ -476,8 +476,10 @@ class _CuteDslBlockScaledMaskedProvider(
         from sglang.kernels.ops.lora.moe.cutedsl.api import prepare_masked_blockscaled
 
         self._prepare_gemm = prepare_masked_blockscaled
-        # Token tiles cover half or all of a 128-row scale atom.
-        self._init_tiles(quant_info, drop_narrow_tile=True)
+        # SM120 supports narrow N=8 decode tiles (<= 48 KB SMEM, 2 CTAs/SM) via
+        # direct SFB partitioning; SM100 tcgen05 keeps 64/128-wide token tiles.
+        capability = torch.cuda.get_device_capability(quant_info.w13_weight.device)
+        self._init_tiles(quant_info, drop_narrow_tile=(capability[0] != 12))
 
     @staticmethod
     def _group_rows_arg(row_state: MaskedRowState) -> torch.Tensor:
@@ -524,7 +526,8 @@ class _CuteDslBlockScaledContiguousProvider(
             prepare_contiguous_blockscaled,
             tok_scale_full_tiles=self._TOK_SCALE_FULL_TILES,
         )
-        # Token tiles cover half or all of a 128-row scale atom.
+        # Contiguous segments are prefill-only (M_ALIGNMENT = 128 in sm120/sm100
+        # plans); token tiles cover half or all of a 128-row scale atom.
         self._init_tiles(quant_info, drop_narrow_tile=True)
 
     @staticmethod

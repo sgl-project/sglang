@@ -199,6 +199,8 @@ def _read_table(name: str) -> dict | None:
 @cache
 def load_plans(architecture: str) -> _PlansFileModel | None:
     raw = _read_table(f"{architecture}.plans.json")
+    if raw is None and architecture == "sm120":
+        raw = _read_table("sm100.plans.json")
     if raw is None:
         return None
     table = _PlansFileModel.model_validate(raw)

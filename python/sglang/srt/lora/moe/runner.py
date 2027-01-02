@@ -221,12 +221,11 @@ class MoeLoraRunner:
         if weight_device.type != "cuda":
             raise NotImplementedError("MoE LoRA requires a CUDA layer")
         major, minor = torch.cuda.get_device_capability(weight_device)
-        if major not in (9, 10):
+        if major not in (9, 10, 12):
             raise NotImplementedError(
-                f"MoE LoRA supports SM90 and SM100 only; this device is "
-                f"sm{major}{minor}. Its base GEMMs are WGMMA (SM90) and "
-                "tcgen05 (SM100) kernels, and no other architecture implements "
-                "either -- SM120 included, despite reporting a higher major."
+                f"MoE LoRA supports SM90, SM100, and SM120 only; this device is "
+                f"sm{major}{minor}. Its base GEMMs are WGMMA (SM90), "
+                "tcgen05 (SM100), and warp-level Blackwell (SM120) kernels."
             )
         config = base_layer.moe_runner_config
         activation = ActivationFn.parse(config.activation)

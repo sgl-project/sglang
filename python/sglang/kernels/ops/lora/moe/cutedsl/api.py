@@ -65,17 +65,21 @@ _KERNEL_CLASSES = {
     "bf16": {
         9: ("kernel_sm90_bf16", "GroupedGemmKernelSm90Bf16"),
         10: ("kernel_sm100_bf16", "GroupedGemmKernelSm100Bf16"),
+        12: ("kernel_sm120_bf16", "GroupedGemmKernelSm120Bf16"),
     },
     "fp8": {
         9: ("kernel_sm90_fp8", "GroupedGemmKernelSm90Fp8"),
         10: ("kernel_sm100_fp8", "GroupedGemmKernelSm100Fp8"),
+        12: ("kernel_sm120_fp8", "GroupedGemmKernelSm120Fp8"),
     },
     "fp8_rowwise": {
         9: ("kernel_sm90_fp8", "GroupedGemmKernelSm90Fp8Rowwise"),
         10: ("kernel_sm100_fp8", "GroupedGemmKernelSm100Fp8Rowwise"),
+        12: ("kernel_sm120_fp8", "GroupedGemmKernelSm120Fp8Rowwise"),
     },
     "blockscaled": {
         10: ("kernel_sm100_blockscaled", "GroupedGemmKernelSm100BlockScaled"),
+        12: ("kernel_sm120_blockscaled", "GroupedGemmKernelSm120BlockScaled"),
     },
 }
 
