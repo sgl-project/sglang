@@ -1,5 +1,5 @@
 import math
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Optional
 
 import torch
@@ -10,7 +10,29 @@ import triton.language as tl
 # TileLang imports so discovery does not load TileLang's native CUDA stubs.
 
 
-@lru_cache(2)
+def _default_device_key() -> torch.device:
+    device = torch.get_default_device()
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
+def _lru_cache_skip_meta(fn):
+    cached = lru_cache(2)(lambda *args, _device, **kwargs: fn(*args, **kwargs))
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        device = _default_device_key()
+        if device.type == "meta":
+            return fn(*args, **kwargs)
+        return cached(*args, _device=device, **kwargs)
+
+    wrapper.cache_clear = cached.cache_clear
+    wrapper.cache_info = cached.cache_info
+    return wrapper
+
+
+@_lru_cache_skip_meta
 def precompute_freqs_cis(
     dim,
     seqlen,
@@ -54,7 +76,7 @@ def precompute_freqs_cis(
     return freqs_cis
 
 
-@lru_cache(2)
+@_lru_cache_skip_meta
 def precompute_cos_sin_table(
     dim,
     seqlen,
