@@ -1320,6 +1320,11 @@ class GroupCoordinator:
         )
         input = input.contiguous()
 
+        if self._maybe_custom_reduce_scatter(out_c, input):
+            if out_c is not output:
+                output.copy_(out_c)
+            return output
+
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1338,6 +1343,24 @@ class GroupCoordinator:
         if out_c is not output:
             output.copy_(out_c)
         return output
+
+    def _maybe_custom_reduce_scatter(
+        self, output: torch.Tensor, input: torch.Tensor
+    ) -> bool:
+        if _is_cpu or is_hip():
+            return False
+        ca_comm = self.ca_comm
+        if (
+            ca_comm is None
+            or getattr(ca_comm, "disabled", True)
+            or not hasattr(ca_comm, "should_custom_rs")
+            or not hasattr(ca_comm, "custom_reduce_scatter")
+        ):
+            return False
+        if not ca_comm.should_custom_rs(input):
+            return False
+        ca_comm.custom_reduce_scatter(input, output)
+        return True
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
