@@ -105,7 +105,7 @@ export const config = (() => {
   // matching input mode, quality, duration and cache schedule.
   const verificationFor = (s, nodes, n, tp, sp, ring, quality) => {
     const result = { serve: "unverified", request: "unverified" };
-    if (tp !== 1) return result;
+    if (tp !== 1 || s.distill_lora === "radixark") return result;
 
     if (ring > 1 || nodes > 1) {
       if (s.checkpoint !== "official" || s.hw !== "mi355x" || n !== 8 || ring !== 2) {
@@ -263,6 +263,29 @@ export const config = (() => {
             description: "Prepacked NVFP4 experts (~243 GiB). Skips the BF16 load-time quantization RAM spike.",
             disabled: (s) => !supportsNvfp4(s),
             disableReason: nvfp4Requirement,
+          },
+        ],
+      },
+      {
+        id: "distill_lora",
+        title: "Distillation LoRA",
+        scope: "serve",
+        default: "off",
+        description: "Optional pluggable LoRA adapter (~1.14 GiB) on non-expert layers for low-step inference without re-downloading ~900 GB base weights.",
+        learnMore: "#derivative-checkpoints",
+        options: [
+          {
+            id: "off",
+            label: "None (16-step base)",
+            description: "Run the selected base checkpoint directly with its default 16-step schedule.",
+          },
+          {
+            id: "radixark",
+            label: "MAGI-2-Ludicrous-Preview (LoRA)",
+            subtitle: "RadixArk/MAGI-2-Ludicrous-Preview",
+            description: "Pluggable 1.14 GiB BF16 LoRA adapter for flexible low-step ODE inference (adjustable num_inference_steps per request; e.g., 6 steps for the initial checkpoint). Supports runtime merge/unmerge.",
+            disabled: (s) => s.hw === "ascend950",
+            disableReason: "MAGI-2 LoRA adapters are not enabled on Ascend NPU recipes.",
           },
         ],
       },
@@ -450,27 +473,27 @@ export const config = (() => {
             id: "s5",
             label: "W8-S5 (five skips)",
             description: "Skips video on steps 8, 10, 11, 13 and 14. On NVIDIA and AMD, audio runs every step if the video KV cache fits.",
-            disabled: (s) => s.quality === "exact",
-            disableReason: "Cache-DiT is disabled for exact native parity requests.",
+            disabled: (s) => s.quality === "exact" || s.distill_lora === "radixark",
+            disableReason: "The 16-step Cache-DiT presets are disabled for exact native parity and low-step distilled LoRA requests.",
           },
           {
             id: "s4",
             label: "W9-S4 (four skips)",
             description: "Conservative 4-skip schedule (steps 9, 11, 13, 14) for speech-heavy clips.",
-            disabled: (s) => s.quality === "exact",
-            disableReason: "Cache-DiT is disabled for exact native parity requests.",
+            disabled: (s) => s.quality === "exact" || s.distill_lora === "radixark",
+            disableReason: "The 16-step Cache-DiT presets are disabled for exact native parity and low-step distilled LoRA requests.",
           },
           {
             id: "s6",
             label: "S6 (six skips)",
             description: "Skips video on steps 6, 8, 10, 11, 13, 14; check speech onset on dialogue clips.",
-            disabled: (s) => s.quality === "exact",
-            disableReason: "Cache-DiT is disabled for exact native parity requests.",
+            disabled: (s) => s.quality === "exact" || s.distill_lora === "radixark",
+            disableReason: "The 16-step Cache-DiT presets are disabled for exact native parity and low-step distilled LoRA requests.",
           },
           {
             id: "s6_joint",
             label: "S6 joint (audio + video)",
-            showWhen: jointS6,
+            showWhen: (s) => jointS6(s) && s.distill_lora !== "radixark",
             description: "First-order TaylorSeer skips six steps for both audio and video. Check speech timing and available VRAM.",
           },
         ],
@@ -610,6 +633,14 @@ export const config = (() => {
         if (s.checkpoint === "gptq_int4" && !supportsGptq(s)) {
           errors.push("GPTQ INT4 (RadixArk/MAGI-2-INT4) requires NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).");
         }
+        if (s.distill_lora === "radixark") {
+          if (ascend) {
+            errors.push("MAGI-2 LoRA adapters are not enabled on Ascend NPU recipes.");
+          }
+          if (s.cache !== "off") {
+            errors.push("The magi2_s4/s5/s6 Cache-DiT presets target 16-step sampling; set Cache-DiT to Off when using RadixArk/MAGI-2-Ludicrous-Preview.");
+          }
+        }
         if (s.cache === "s6_joint" && !jointS6(s)) {
           errors.push("S6 joint requires INT4 and Sol + expert prefetch on one RTX PRO 6000 or four RTX 5090s.");
         }
@@ -659,6 +690,7 @@ export const config = (() => {
 
         const flags = [
           "--model-path " + modelPathOf(s.checkpoint),
+          ...(s.distill_lora === "radixark" ? ["--lora-path RadixArk/MAGI-2-Ludicrous-Preview"] : []),
           ...(totalGpus > 1 ? ["--num-gpus " + totalGpus] : []),
           ...(tp > 1 ? ["--tp-size " + tp] : []),
           ...(sp > 1 ? ["--ulysses-degree " + sp] : []),
@@ -790,6 +822,9 @@ export const config = (() => {
         if (amd && (s.mode === "refs" || s.profile === "a8w4")) {
           warnings.push("Repeat this request and compare reference fidelity and speech timing before deployment.");
         }
+        if (s.distill_lora === "radixark") {
+          warnings.push("Adjust num_inference_steps per request to match your MAGI-2-Ludicrous-Preview checkpoint (6 is shown as an example for the initial release; not a fixed default).");
+        }
         if (s.cache === "s6") {
           warnings.push("magi2_s6 skips video at step 6 (speech-onset window); listen carefully to dialogue starts.");
         }
@@ -820,6 +855,7 @@ export const config = (() => {
             topologySummary,
             resolvedSettings: {
               checkpoint: checkpointSummaryOf(s.checkpoint),
+              ...(s.distill_lora === "radixark" ? { lora: "RadixArk/MAGI-2-Ludicrous-Preview" } : {}),
               profile: profileSummaryOf(s.hw, profile) + (rtx ? " + Sol + prefetch" : prefetch ? " + FA + prefetch" : ""),
               quality: s.quality === "auto" ? "Auto (" + q + ")" : q,
             },
@@ -841,19 +877,21 @@ export const config = (() => {
           duration_seconds: s.clip === "smoke" ? 2 : s.clip === "five" ? 5 : s.clip === "long" ? 30 : 10,
         },
         seed: 42,
-        num_inference_steps: 16,
+        num_inference_steps: s.distill_lora === "radixark" ? 6 : 16,
         guidance_scale: 1,
         quality: effectiveQuality(s),
-        enable_cache_dit: s.cache !== "off",
+        enable_cache_dit: s.distill_lora !== "radixark" && s.cache !== "off",
       };
       if (s.clip === "five" && s.mode === "text") {
         payload.prompt = 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.';
         payload.seed = 17;
       }
-      if (s.cache === "s6_joint") {
-        payload.cache_dit_params = { scm_preset: "magi2_s6", audio_never_skip: false, taylorseer_order: 1 };
-      } else if (["s4", "s5", "s6"].includes(s.cache)) {
-        payload.cache_dit_params = { scm_preset: "magi2_" + s.cache };
+      if (s.distill_lora !== "radixark") {
+        if (s.cache === "s6_joint") {
+          payload.cache_dit_params = { scm_preset: "magi2_s6", audio_never_skip: false, taylorseer_order: 1 };
+        } else if (["s4", "s5", "s6"].includes(s.cache)) {
+          payload.cache_dit_params = { scm_preset: "magi2_" + s.cache };
+        }
       }
       if (s.mode === "refs") {
         payload.input_reference = "/data/first-frame.png";

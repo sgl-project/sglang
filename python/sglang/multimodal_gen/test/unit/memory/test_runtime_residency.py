@@ -220,9 +220,8 @@ def _worker(*, governor: RuntimeResidencyGovernor | None = None) -> GPUWorker:
         is_output_rank=True,
         server_args=_args(),
         _auto_residency_warmup_records=[_record(1024, 20.0)],
+        _auto_residency_last_round_records=[],
         _auto_residency_warmup_budget_bytes=_gib(22),
-        _auto_residency_reference_peak_bytes=None,
-        _auto_residency_reference_phase_peaks={},
         _auto_residency_reference_request_duration_ns=None,
         _auto_residency_reference_stage_duration_ns={},
         _auto_residency_reference_component_stages={},
@@ -761,19 +760,16 @@ class TestShrunkenBudgetPlanning:
 
 
 class TestRuntimeResidencyEligibility:
-    def test_route_a_gate_enables_single_gpu_replica_without_startup_calibration(
-        self, monkeypatch
-    ):
+    def test_gates_enable_startup_and_single_gpu_runtime_residency(self, monkeypatch):
         _set_cuda_env(monkeypatch)
         single = _args(num_gpus=1, dp_size=1)
-        assert (
-            auto_residency_args_skip_reason(single) == "residency planner not available"
-        )
+        multi = _args(num_gpus=2, dp_size=1)
+        assert auto_residency_args_skip_reason(single) is None
+        assert auto_residency_args_skip_reason(multi) is None
         assert runtime_residency_args_skip_reason(single) is None
         assert runtime_residency_args_skip_reason(_args(num_gpus=2, dp_size=2)) is None
         assert (
-            runtime_residency_args_skip_reason(_args(num_gpus=2, dp_size=1))
-            == "requires a single-GPU replica"
+            runtime_residency_args_skip_reason(multi) == "requires a single-GPU replica"
         )
 
     def test_runtime_gate_reuses_shared_exclusions(self, monkeypatch):
@@ -795,9 +791,9 @@ class TestRuntimeResidencyEligibility:
             reason = runtime_residency_args_skip_reason(_args(**overrides))
             assert reason is not None and expected in reason
 
-    @pytest.mark.parametrize("num_gpus, expect_metrics", [(1, True), (2, False)])
-    def test_warmup_collects_runtime_metrics_only_for_single_gpu_auto(
-        self, monkeypatch, num_gpus, expect_metrics
+    @pytest.mark.parametrize("num_gpus", [1, 2])
+    def test_warmup_collects_calibration_metrics_for_auto_replicas(
+        self, monkeypatch, num_gpus
     ):
         _set_cuda_env(monkeypatch)
         monkeypatch.setattr(
@@ -811,15 +807,26 @@ class TestRuntimeResidencyEligibility:
                 supported_resolutions=[(1280, 720), (832, 480)],
             ),
         )
-        (req,) = build_warmup_reqs(
+        reqs = build_warmup_reqs(
             _args(num_gpus=num_gpus, dp_size=1),
             warmup_resolutions=None,
             server_based_warmup=True,
         )
-        assert not req.extra.get("auto_residency_full_shape_probe")
-        assert req.num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
-        assert req.metrics.auto_residency_calibration is expect_metrics
-        assert req.metrics.suppress_stage_breakdown is (not expect_metrics)
+        assert [req.num_inference_steps for req in reqs] == [4, 4, 2]
+        assert bool(reqs[1].extra.get("auto_residency_full_shape_probe"))
+        assert all(req.metrics.auto_residency_calibration for req in reqs)
+        assert all(not req.metrics.suppress_stage_breakdown for req in reqs)
+
+        _set_cuda_env(monkeypatch, SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY="1")
+        (disabled_req,) = build_warmup_reqs(
+            _args(num_gpus=num_gpus, dp_size=1),
+            warmup_resolutions=None,
+            server_based_warmup=True,
+        )
+        assert not disabled_req.extra.get("auto_residency_full_shape_probe")
+        assert disabled_req.num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+        assert disabled_req.metrics.auto_residency_calibration is False
+        assert disabled_req.metrics.suppress_stage_breakdown is True
 
 
 class TestRuntimeResidencyWorker:
@@ -1347,3 +1354,162 @@ class TestRuntimeResidencyWorker:
         assert (
             seen_reports[0].estimated_peak_bytes_by_phase["denoise"] == expected_rebased
         )
+
+    def test_rollback_after_rewarm_oom_discards_candidate_records_before_governor_calibration(
+        self, monkeypatch
+    ):
+        """An OOM during candidate rewarm before validate rolls back explicitly
+        and must discard the rejected candidate's measurements before the
+        restored layout rewarms and calibrates the runtime governor."""
+        import asyncio
+
+        from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+            AutoResidencyReq,
+        )
+        from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+            PLACEMENT_STATUS_ADJUSTED,
+            PLACEMENT_STATUS_ROLLED_BACK,
+        )
+        from sglang.multimodal_gen.runtime.warmup import request_builder
+        from sglang.multimodal_gen.runtime.warmup import server as server_warmup
+
+        _set_cuda_env(monkeypatch)
+        monkeypatch.setattr(gw, "peek_global_component_residency_manager", lambda: None)
+        monkeypatch.setattr(
+            gw, "get_replica_group", lambda: SimpleNamespace(world_size=1)
+        )
+        monkeypatch.setattr(
+            request_builder,
+            "get_model_sampling_defaults",
+            lambda _args: SamplingParams(
+                width=1280,
+                height=720,
+                num_frames=81,
+                num_inference_steps=20,
+                adjust_frames=False,
+                supported_resolutions=[(1280, 720), (832, 480)],
+            ),
+        )
+
+        w = _worker(governor=RuntimeResidencyGovernor())
+        w._runtime_residency_initialized = False
+        w.pipeline = SimpleNamespace(
+            modules={"vae": torch.nn.Linear(4, 4, bias=False)},
+            stages=[],
+            component_residency_strategies={},
+        )
+        w.server_args.scheduler_endpoints = ["replica-0"]
+        w.server_args.warmup_sampling_params = None
+        w.server_args.bcg_extra_warmup_sampling_params = None
+        w.server_args.residency_mode = lambda _name: COMPONENT_OFFLOAD
+        w._auto_residency_warmup_records = [
+            _record(
+                832,
+                9.0,
+                height=480,
+                num_frames=17,
+                baseline_gib=1.0,
+                succeeded=True,
+                phase_peaks={"denoise": _gib(9.0)},
+            ),
+            _record(
+                1280,
+                20.0,
+                height=720,
+                num_frames=81,
+                baseline_gib=1.0,
+                succeeded=True,
+                phase_peaks={"denoise": _gib(20.0)},
+            ),
+        ]
+        w._auto_residency = SimpleNamespace(
+            apply_round=lambda _records, *, validate_only: OutputBatch(
+                output={"status": PLACEMENT_STATUS_ADJUSTED}
+            ),
+            rollback_round=lambda: OutputBatch(
+                output={"status": PLACEMENT_STATUS_ROLLED_BACK}
+            ),
+        )
+
+        peak_box = {"allocated": _gib(9.0), "reserved": _gib(10.0)}
+        device = SimpleNamespace(
+            empty_cache=mock.Mock(),
+            synchronize=mock.Mock(),
+            reset_peak_memory_stats=mock.Mock(),
+            max_memory_allocated=lambda: peak_box["allocated"],
+            max_memory_reserved=lambda: peak_box["reserved"],
+            memory_allocated=lambda: _gib(1.0),
+            memory_reserved=lambda: _gib(2.0),
+            mem_get_info=lambda: (_gib(22.0), _gib(24.0)),
+        )
+        monkeypatch.setattr(torch, "get_device_module", lambda: device)
+
+        actions: list[str] = []
+        rewarm_round = {"index": 0}
+        restored_probe_fit_lengths: list[int] = []
+
+        async def forward(req, *, replica=None):
+            del replica
+            if isinstance(req, AutoResidencyReq):
+                actions.append(req.action)
+                if req.action == "apply":
+                    rewarm_round["index"] = 1
+                    return w.apply_auto_residency(validate_only=False)
+                if req.action == "rollback":
+                    rewarm_round["index"] = 2
+                    return w.rollback_auto_residency()
+                return w.apply_auto_residency(validate_only=True)
+
+            is_full = bool(req.extra.get("auto_residency_full_shape_probe"))
+            if rewarm_round["index"] == 1:
+                # Rejected candidate: bounded succeeds, full probe OOMs before validate.
+                peak_box["allocated"] = _gib(23.0 if is_full else 14.0)
+                peak_box["reserved"] = _gib(24.0 if is_full else 15.0)
+                succeeded = not is_full
+            else:
+                # Restored original placement rewarm: prior growth history stays usable.
+                if is_full:
+                    shifted = w._rewarm_probe_fit_records(
+                        req, list(w._auto_residency_warmup_records)
+                    )
+                    restored_probe_fit_lengths.append(len(shifted))
+                peak_box["allocated"] = _gib(20.0 if is_full else 9.0)
+                peak_box["reserved"] = _gib(21.0 if is_full else 10.0)
+                succeeded = True
+            w._record_server_warmup_memory(
+                req=req,
+                workload=(
+                    int(req.width),
+                    int(req.height),
+                    int(req.num_frames),
+                    int(req.num_inference_steps),
+                ),
+                baseline_allocated_bytes=_gib(1.0),
+                baseline_reserved_bytes=_gib(2.0),
+                succeeded=succeeded,
+                budget_bytes=_gib(24.0),
+            )
+            if not succeeded:
+                return OutputBatch(error="CUDA out of memory")
+            return OutputBatch()
+
+        asyncio.run(server_warmup.maybe_apply_auto_residency(w.server_args, forward))
+
+        assert actions == ["apply", "rollback"]
+        assert restored_probe_fit_lengths == [2]
+        assert w._runtime_residency_active() is True
+        gov_records = w._runtime_residency.records
+        assert len(gov_records) == 3
+        assert all(record.succeeded for record in gov_records)
+        assert {record.peak_allocated_bytes for record in gov_records} == {
+            _gib(9.0),
+            _gib(20.0),
+        }
+
+        report = w._build_auto_residency_report(
+            workload=DefaultWorkload(1280, 720, 81, 4),
+            records=list(gov_records),
+            include_candidates=False,
+        )
+        assert report.warmup_oom is False
+        assert report.estimated_peak_bytes == _gib(20.0)

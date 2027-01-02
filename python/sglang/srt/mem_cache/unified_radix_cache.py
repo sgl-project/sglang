@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import bisect
 import json
 import logging
 import threading
@@ -1957,8 +1958,12 @@ class UnifiedRadixCache(BasePrefixCache):
             prompt_end = len(req.origin_input_ids) - boundary_tokens
             end = max(aligned_end, prompt_end // self.page_size * self.page_size)
 
+        hinted = self._hinted_resume_point(req)
+
         def l1_only(position: int) -> bool:
             if not window or end - position < window:
+                return False
+            if hinted is not None and position <= hinted < position + window:
                 return False
             if not interval:
                 return True
@@ -2206,6 +2211,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 f"multiple of {stride} (L1 interval or page size)"
             )
 
+    def _hinted_resume_point(self, req: Req) -> Optional[int]:
+        hint = req.swa_checkpoint_hint
+        if hint is None:
+            return None
+        return (hint - int(self.tree_core.is_eagle)) // self.page_size * self.page_size
+
     def _interior_resume_points(self, req: Req, *, up_to: int) -> list[int]:
         """Positions in ``(cache_protected_len, up_to)`` where a checkpoint keeps
         one sliding window of SWA KV, so a later prompt that diverges inside
@@ -2219,15 +2230,16 @@ class UnifiedRadixCache(BasePrefixCache):
         tombstones one segment at a time and the other points stay usable.
 
         A position qualifies when it is on the ``SGLANG_SWA_L1_CHECKPOINT_INTERVAL``
-        grid, inside the prompt, and the request still holds live SWA rows for
-        the whole window behind it in every window sub-pool. The rows are
-        checked against the request's eviction cursor, so a finished request
+        grid or is the request's page-aligned hint, inside the prompt, and the
+        request still holds live SWA rows for the whole window behind it in every
+        window sub-pool. The rows are checked against the request's eviction cursor, so a finished request
         whose decode already retired its prompt windows yields none, while a PD
         prefill worker's final chunk (no decode ran) yields them all.
         """
         interval = envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.get()
+        hinted = self._hinted_resume_point(req)
         if (
-            interval <= 0
+            (interval <= 0 and hinted is None)
             or self.disable
             or not self.supports_swa()
             or self.is_mamba_enabled
@@ -2245,18 +2257,28 @@ class UnifiedRadixCache(BasePrefixCache):
             assert isinstance(comp, SWAComponent)
             evicted = req.kv.get_evicted_seqlen(comp.window_sub_pool)
             floor = max(floor, evicted + comp.sliding_window_size)
-        first = (floor + interval - 1) // interval * interval
-        live = [p for p in range(max(first, interval), end, interval) if p > start]
-        if not req.kv.retained_windows:
-            return live
-        held = [
-            p
-            for p in range(
-                (start // interval + 1) * interval, min(first, end), interval
-            )
-            if self._window_retained(req, p)
-        ]
-        return held + live
+        points: list[int] = []
+        if interval > 0:
+            first = (floor + interval - 1) // interval * interval
+            if req.kv.retained_windows:
+                points += [
+                    p
+                    for p in range(
+                        (start // interval + 1) * interval, min(first, end), interval
+                    )
+                    if self._window_retained(req, p)
+                ]
+            points += [
+                p for p in range(max(first, interval), end, interval) if p > start
+            ]
+        if (
+            hinted is not None
+            and start < hinted < end
+            and hinted not in points
+            and (hinted >= floor or self._window_retained(req, hinted))
+        ):
+            bisect.insort(points, hinted)
+        return points
 
     def lease_checkpoint_state_slots(self, reqs: Sequence[Req]):
         mamba = self.components.get(ComponentType.MAMBA)
