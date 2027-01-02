@@ -61,16 +61,20 @@ def _per_token_quant_int8(
     tl.store(scale_ptr + row_id, scale_x.to(scale_ptr.dtype.element_ty))
 
 
+def _per_token_quant_int8_cpu(x, scale_dtype, cal_sum):
+    # Not on the CPU hot path (AMX GEMMs quantize activations internally).
+    x_f = x.float()
+    absmax = x_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    x_q = torch.round(x_f * (127.0 / absmax)).to(torch.int8)
+    scales = (absmax / 127.0).to(scale_dtype)
+    if cal_sum:
+        return x_q, scales, x_f.sum(dim=-1).to(x.dtype)
+    return x_q, scales
+
+
 def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
     if _is_cpu:
-        # Not on the CPU hot path (AMX GEMMs quantize activations internally).
-        x_f = x.float()
-        absmax = x_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
-        x_q = torch.round(x_f * (127.0 / absmax)).to(torch.int8)
-        scales = (absmax / 127.0).to(scale_dtype)
-        if cal_sum:
-            return x_q, scales, x_f.sum(dim=-1).to(x.dtype)
-        return x_q, scales
+        return _per_token_quant_int8_cpu(x, scale_dtype, cal_sum)
 
     M = x.numel() // x.shape[-1]
     N = x.shape[-1]
@@ -104,6 +108,87 @@ def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
         return x_q, scales, x_sum
     else:
         return x_q, scales
+
+
+@triton.jit
+def _per_token_quant_int8_with_weight_scales(
+    x,
+    xq,
+    xs,
+    weight_scale,
+    scale_idx,
+    expanded,
+    M,
+    K,
+    N,
+    NUM_SCALES,
+    BLOCK: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+    GENERIC_LIBDEVICE: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid < M:
+        _per_token_quant_int8(
+            x, xq, xs, None, K, K, K, False, BLOCK, GENERIC_LIBDEVICE, USE_INT64_OFFSETS
+        )
+    else:
+        rows = (pid - M) * SCALE_BLOCK + tl.arange(0, SCALE_BLOCK)
+        mask = rows < N
+        idx = tl.load(scale_idx + rows, mask=mask, other=0)
+        valid = (idx >= 0) & (idx < NUM_SCALES)
+        tl.device_assert(valid, "invalid weight scale index")
+        scale = tl.load(weight_scale + idx, mask=mask & valid, other=float("nan"))
+        tl.store(expanded + rows, scale, mask=mask)
+
+
+def per_token_quant_int8_with_weight_scales(
+    x: torch.Tensor, weight_scale: torch.Tensor, scale_idx: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize [M, K] and gather [N, 1] scales using indices in [0, num_scales)."""
+    assert x.ndim == 2 and x.shape[1] > 0 and scale_idx.numel() < 2**31
+    assert x.device == weight_scale.device == scale_idx.device
+    assert scale_idx.dtype in (torch.int32, torch.int64)
+    assert weight_scale.dtype == torch.float32 and weight_scale.numel() > 0
+    assert (
+        x.is_contiguous() and weight_scale.is_contiguous() and scale_idx.is_contiguous()
+    )
+    assert weight_scale.ndim == 1 and scale_idx.ndim == 2 and scale_idx.shape[1] == 1
+    if x.is_cpu:
+        expanded = weight_scale.index_select(0, scale_idx.flatten()).view(-1, 1)
+        return (*_per_token_quant_int8_cpu(x, torch.float32, False), expanded)
+
+    m, k = x.shape
+    n = scale_idx.numel()
+    xq = torch.empty_like(x, dtype=torch.int8)
+    xs = x.new_empty((m, 1), dtype=torch.float32)
+    expanded = weight_scale.new_empty((n, 1))
+    if m == 0 and n == 0:
+        return xq, xs, expanded
+
+    block = triton.next_power_of_2(k)
+    scale_block = 512
+    # Extra programs read current checkpoint scales even on graph replay.
+    grid = (m + triton.cdiv(n, scale_block),)
+    _per_token_quant_int8_with_weight_scales[grid](
+        x,
+        xq,
+        xs,
+        weight_scale,
+        scale_idx,
+        expanded,
+        m,
+        k,
+        n,
+        weight_scale.numel(),
+        BLOCK=block,
+        SCALE_BLOCK=scale_block,
+        GENERIC_LIBDEVICE=_is_hip or _is_xpu,
+        USE_INT64_OFFSETS=x.numel() >= 2**31,
+        num_warps=min(max(block // 256, 1), 8),
+        num_stages=1,
+    )
+    return xq, xs, expanded
 
 
 # Not fp8_kernel._per_token_group_quant_8bit: that kernel multiplies by 1 / scale and
