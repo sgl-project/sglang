@@ -602,9 +602,9 @@ def extract_types_from_schema(schema: Any) -> list[str]:
     elif isinstance(declared, list):
         types.update(t for t in declared if isinstance(t, str))
 
-    enum = schema.get("enum")
-    if isinstance(enum, list):
-        types.update(_enum_value_types(enum))
+    values = [schema["const"]] if "const" in schema else schema.get("enum")
+    if isinstance(values, list):
+        types.update(_enum_value_types(values))
 
     for keyword in ("anyOf", "oneOf", "allOf"):
         branches = schema.get(keyword)
@@ -621,7 +621,7 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
     Supports complex JSON Schema structures including:
     - Direct type field (including type arrays)
     - anyOf/oneOf: parameter can be any of multiple types
-    - enum: parameter must be one of enum values
+    - const/enum: parameter must be one of the listed values
     - allOf: parameter must satisfy all type definitions
     - properties: inferred as object type
     - items: inferred as array type
@@ -671,10 +671,10 @@ def infer_type_from_json_schema(schema: Dict[str, Any]) -> Optional[str]:
                 # Otherwise return first type
                 return types[0]
 
-    # Priority 3: Handle enum (infer type from enum values)
-    enum = schema.get("enum")
-    if isinstance(enum, list):
-        enum_types = set(_enum_value_types(enum))
+    # Priority 3: Handle const/enum (infer type from the allowed values)
+    values = [schema["const"]] if "const" in schema else schema.get("enum")
+    if isinstance(values, list):
+        enum_types = set(_enum_value_types(values))
         return enum_types.pop() if len(enum_types) == 1 else "string"
 
     # Priority 4: Handle allOf (must satisfy all types)
