@@ -209,6 +209,8 @@ def contiguous_units(
 ) -> npt.NDArray[np.uint64]:
     """Rows of (src start, dst start, length), without one Python list per run."""
     src_starts, dst_starts, lengths = contiguous_runs(src_indices, dst_indices)
+    if lengths.size and (src_starts.min() < 0 or dst_starts.min() < 0):
+        raise OverflowError("negative page index in a KV transfer")
     units = np.empty((lengths.size, 3), dtype=np.uint64)
     units[:, 0] = src_starts
     units[:, 1] = dst_starts
