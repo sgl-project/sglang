@@ -164,10 +164,42 @@ class IndexedReqList(ReqList):
         # pass.
         self._items: List[Any] = []
         self._num_left = 0
+        self._priority_bound: Optional[tuple[int, int, int]] = None
 
     def tracked_items(self) -> Optional[set[Req]]:
         """Requests matching ``track_predicate``, or None if untracked."""
         return self._tracked if self._track_predicate is not None else None
+
+    def priority_victim(self, priority: int, *, low_first: bool) -> Optional[Req]:
+        """Return the least preferred request only for a strict priority win."""
+        # Larger scores are worse. Priorities are fixed while queued, so a
+        # removal or reorder cannot raise the maximum.
+        direction = 1 if low_first else -1
+        score = direction * priority
+        bound = self._priority_bound
+        if bound is not None and bound[0] == direction and score >= bound[1]:
+            return None
+
+        # Strict comparison preserves queue order when both fields tie.
+        requests = iter(self)
+        victim = next(requests, None)
+        if victim is None:
+            return None
+        worst = direction * victim.priority
+        latest = victim.time_stats.wait_queue_entry_time
+        slot = 0
+        for i, req in enumerate(requests, 1):
+            current = direction * req.priority
+            if current < worst:
+                continue
+            arrival = req.time_stats.wait_queue_entry_time
+            if current > worst or arrival > latest:
+                victim = req
+                worst = current
+                latest = arrival
+                slot = i
+        self._priority_bound = (direction, worst, slot)
+        return victim if score < worst else None
 
     def set_on_leave(self, callback: Optional[Callable[[List[Req]], None]]) -> None:
         self._on_leave = callback
@@ -182,10 +214,29 @@ class IndexedReqList(ReqList):
     def _join(self, items: Iterable, *, at: Optional[int] = None) -> None:
         """Add the given items in order: at the back, or before position `at`."""
         items = list(items)
+        if self._num_left == 1 and self._priority_bound is not None:
+            # The slot can go stale after a reorder. Only skip the scan
+            # when the recorded slot accounts for the sole departure.
+            _, _, slot = self._priority_bound
+            if (
+                slot < len(self._items)
+                and self._req_of(self._items[slot]).owner_list is not self
+            ):
+                self._items = self._items.copy()
+                self._items.pop(slot)
+                self._num_left = 0
         # Before the adopt: a request rejoining would keep its old item.
         self._compact()
         adopted = [self._req_of(item) for item in items]
         self._adopt(adopted)
+        # A successful priority replacement cannot worsen the bound. Check
+        # other joins too, including re-entry at the front after retraction.
+        if self._priority_bound is not None:
+            direction, worst, _ = self._priority_bound
+            for req in adopted:
+                if req.priority is None or direction * req.priority > worst:
+                    self._priority_bound = None
+                    break
         if self._track_predicate is not None:
             for req in adopted:
                 if self._track_predicate(req):

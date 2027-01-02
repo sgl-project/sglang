@@ -5,6 +5,7 @@ import pathlib
 import re
 import textwrap
 import unittest
+from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -188,6 +189,29 @@ class TestMove(CustomTestCase):
         self.assertEqual(list(dst), [])
         self.assertIs(a.owner_list, held)
         self.assertIsNone(b.owner_list)
+
+    def test_priority_victim_after_reorder_and_reentry(self):
+        """Only strictly better arrivals displace a live request in current order."""
+        a, b = _reqs("ab")
+        for req in (a, b):
+            req.priority = 2
+            req.time_stats = SimpleNamespace(wait_queue_entry_time=1)
+        queue = IndexedReqList(ListKind.WAITING)
+        move([a, b], queue)
+        self.assertIsNone(queue.priority_victim(2, low_first=True))
+        queue.reorder([b, a])
+        self.assertIs(queue.priority_victim(1, low_first=True), b)
+
+        queue._leave([b])
+        self.assertIsNone(queue.priority_victim(3, low_first=True))
+        # The first arrival preserves the bound, but the second breaks it.
+        c = FakeReq(
+            rid="c", priority=1, time_stats=SimpleNamespace(wait_queue_entry_time=2)
+        )
+        b.priority = 4
+        move([c, b], queue)
+        self.assertIs(queue.priority_victim(3, low_first=True), b)
+        self.assertIs(queue.priority_victim(3, low_first=False), c)
 
     def test_a_request_moved_on_reads_as_gone(self):
         a, b = _reqs("ab")
