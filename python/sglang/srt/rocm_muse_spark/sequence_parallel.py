@@ -40,8 +40,8 @@ from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     preshuffle_weight,
     quantize_head_rows_fp8,
     quantize_rows_fp8,
+    refresh_fp8_weight,
 )
-from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -776,14 +776,20 @@ def prepare_ulysses(attention, fp8: bool) -> None:
     o = group.all_gather(attention.o_proj.weight.data.contiguous(), dim=1).contiguous()
     attention.ulysses_qkv_weight = None if fp8 else qkv
     attention.ulysses_o_weight = None if fp8 else o
-    attention.ulysses_qkv_fp8 = _ulysses_fp8_weight(qkv) if fp8 else None
-    attention.ulysses_o_fp8 = _ulysses_fp8_weight(o) if fp8 else None
+    attention.ulysses_qkv_fp8 = (
+        _ulysses_fp8_weight(attention.ulysses_qkv_fp8, qkv) if fp8 else None
+    )
+    attention.ulysses_o_fp8 = (
+        _ulysses_fp8_weight(attention.ulysses_o_fp8, o) if fp8 else None
+    )
     _make_tlx_workspace()
 
 
-def _ulysses_fp8_weight(weight: torch.Tensor):
-    fp8_weight = quantize_weight(weight)
-    return preshuffle_weight(fp8_weight) if _ULYSSES_FP8_PRESHUFFLE else fp8_weight
+def _ulysses_fp8_weight(fp8_weight, weight: torch.Tensor):
+    fp8_weight = refresh_fp8_weight(fp8_weight, weight)
+    if _ULYSSES_FP8_PRESHUFFLE and len(fp8_weight) == 2:
+        fp8_weight = preshuffle_weight(fp8_weight)
+    return fp8_weight
 
 
 def ulysses_prepared(attention) -> bool:

@@ -20,15 +20,21 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
-from sglang.srt.utils import is_gfx95_supported
+from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX, quantize_weight
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
-F8 = torch.float8_e4m3fn
 # Rows from which the CK GEMM (+ the row quantization) beats hipBLASLt, measured cold on MI355X
 # (bench_prefill_fp8_dense.py): the per-rank TP4 / TP8 shapes only from 2048 rows (aiter's default a8w8 config is
 # slower than BF16 at 129..1024 rows, +5..+90 %, -4..-18 % from 4096); the gathered Ulysses QKV / O [18432, 8192] /
 # [8192, 8192] from any SP shard width (-3..-38 % at 256..2048 rows, -24..-39 % above).
 MIN_ROWS = 2048
 _MIN_ROWS = {(18432, 8192): 129, (8192, 8192): 129}
+# gfx942: every width from here runs on hipBLASLt's row-wise FP8 GEMM. On MI300X (cold weights, input written just
+# before, graph replay) it takes 0.50-0.93x of the BF16 GEMM's time at 17-4096 rows of the TP4 shapes, the row
+# quantization included; the CK a8w8 kernel is slower than BF16 at 64-256 rows of most of them.
+GFX942_MIN_ROWS = 17
+# The TP8 O projection is up to 14 % slower than BF16 at 32-64 rows and even at 17-24 and 72.
+_GFX942_MIN_ROWS = {(8192, 1024): 96}
 # K -> (rows per program, warps) for the row quantization; tuned on MI355X at 32768 rows (bench_prefill_fp8_dense.py
 # --tune-quant): 29 / 68 / 135 us for K 2048 / 4096 / 8192, 5.9-6.9 TB/s.
 _ROW_QUANT_CONFIGS = {2048: (1, 2), 4096: (1, 2), 8192: (1, 4)}
@@ -72,6 +78,7 @@ def _quantize_rows_kernel(
     HW: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FP8_MAX: tl.constexpr,
 ):
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, BLOCK_K)
@@ -84,14 +91,14 @@ def _quantize_rows_kernel(
         + (cols % HW)[None, :]
     )
     x = tl.load(src, mask=mask, other=0.0).to(tl.float32)
-    # 448 = e4m3 max; the floor keeps an all-zero row at zeros instead of NaN (same as the boundary kernel).
+    # The floor keeps an all-zero row at zeros instead of NaN (same as the boundary kernel).
     amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-20)
-    f8_max = tl.full(amax.shape, 448.0, tl.float32)
+    f8_max = tl.full(amax.shape, FP8_MAX, tl.float32)
     # Correctly rounded per-row divisions (Triton's `/` is an approximate reciprocal on AMD), then one exact
-    # multiply per element: bit-identical to torch's ``x * (448 / amax)`` and ``amax / 448``.
+    # multiply per element: bit-identical to torch's ``x * (F8_MAX / amax)`` and ``amax / F8_MAX``.
     scale = tl.div_rn(amax, f8_max)
     inv = tl.div_rn(f8_max, amax)
-    xq = (x * inv[:, None]).to(tl.float8e4nv)
+    xq = (x * inv[:, None]).to(XQ.dtype.element_ty)
     tl.store(XQ + rows.to(tl.int64)[:, None] * K + cols[None, :], xq, mask=mask)
     tl.store(XS + rows, scale, mask=rows < M)
 
@@ -112,14 +119,15 @@ def _quantize(x: torch.Tensor, m: int, k: int, hw: int, stride_w: int):
         hw,
         block_m,
         triton.next_power_of_2(k),
+        F8_MAX,
         num_warps=warps,
     )
     return xq, xs
 
 
 def quantize_rows_fp8(x: torch.Tensor):
-    """Per-row FP8 e4m3 copy of the BF16 rows ``x [M, K]`` and their FP32 scales [M]: ``xs = amax / 448`` and
-    ``xq = fp8(x * (448 / amax))`` per row, so ``xq * xs[:, None] ~= x``."""
+    """Per-row FP8 ``F8`` copy of the BF16 rows ``x [M, K]`` and their FP32 scales [M]: ``xs = amax / F8_MAX`` and
+    ``xq = fp8(x * (F8_MAX / amax))`` per row, so ``xq * xs[:, None] ~= x``."""
     assert x.dim() == 2 and x.dtype == torch.bfloat16
     x = x.contiguous()
     return _quantize(x, x.shape[0], x.shape[1], x.shape[1], 0)
@@ -136,6 +144,8 @@ def quantize_head_rows_fp8(x: torch.Tensor):
 
 def min_rows(n: int, k: int) -> int:
     """Rows from which an [N, K] weight's GEMM runs on the FP8 copy."""
+    if is_gfx942_supported():
+        return _GFX942_MIN_ROWS.get((n, k), GFX942_MIN_ROWS)
     return _MIN_ROWS.get((n, k), MIN_ROWS)
 
 
@@ -167,13 +177,17 @@ def _gemm():
 @functools.cache
 def _rowwise_scaled_mm_supported() -> bool:
     # ROCm row-wise FP8 torch._scaled_mm goes through hipBLASLt from torch 2.7 (pytorch/pytorch#144432); the
-    # HIPBLASLT_ROWS widths were measured on gfx950 only.
-    return is_gfx95_supported() and Version(torch.__version__).release >= (2, 7)
+    # HIPBLASLT_ROWS widths were measured on gfx950, every width on gfx942.
+    return (is_gfx95_supported() or is_gfx942_supported()) and Version(
+        torch.__version__
+    ).release >= (2, 7)
 
 
 def on_hipblaslt(m: int, n: int, k: int) -> bool:
     """Whether an [N, K] weight's GEMM at M rows runs on hipBLASLt."""
-    return m in HIPBLASLT_ROWS.get((n, k), ()) and _rowwise_scaled_mm_supported()
+    return _rowwise_scaled_mm_supported() and (
+        is_gfx942_supported() or m in HIPBLASLT_ROWS.get((n, k), ())
+    )
 
 
 def preshuffle_weight(fp8_weight):
@@ -187,6 +201,26 @@ def preshuffle_weight(fp8_weight):
     from aiter.ops.shuffle import shuffle_weight
 
     return shuffle_weight(wq, layout=(16, 16)), ws, config
+
+
+@torch.no_grad()
+def refresh_fp8_weight(fp8_weight, weight: torch.Tensor):
+    """``quantize_weight(weight)`` written into the tensors of ``fp8_weight``, the copy made at an earlier load, so
+    that captured graphs, which read them by address, see the new values. A new copy when there is none to refill."""
+    new = quantize_weight(weight)
+    if fp8_weight is None or new is None:
+        return new
+    if len(fp8_weight) == 3:
+        new = preshuffle_weight(new)
+    pairs = list(zip(fp8_weight[:2], new[:2]))
+    if len(fp8_weight) != len(new) or any(
+        (old.shape, old.dtype, old.device) != (t.shape, t.dtype, t.device)
+        for old, t in pairs
+    ):
+        return new
+    for old, t in pairs:
+        old.copy_(t)
+    return fp8_weight
 
 
 def _preshuffle_gemm():
