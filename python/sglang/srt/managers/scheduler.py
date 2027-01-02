@@ -417,7 +417,11 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    match_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -5896,9 +5900,14 @@ class Scheduler(
         if self.chunked_req is not None:
             req = self.chunked_req
             pending = len(req.full_untruncated_fill_ids) - req.prefix_len
+        # A cache-agnostic policy ranks without matching. Match here then, on every
+        # count: a prefix may be cached after a request is first counted.
+        matched = self.schedule_planner.waiting_queue_prefix_matched(self.waiting_queue)
         for req in self.waiting_queue:
             if pending >= budget:
                 break
+            if not matched:
+                match_kv_cache(req, self.tree_cache, probe_external=False)
             pending += prefill_work(self.tree_cache, req)
         return min(pending, budget)
 
@@ -5958,7 +5967,7 @@ class Scheduler(
             return None, running_batch
 
         if prefill_delayer_single_pass is not None and self.prefill_delayer.coalesce:
-            # After the ranking above, num_matched_prefix_tokens is fresh.
+            # After the ranking above, which matches under a cache-aware policy.
             if not prefill_delayer_single_pass.negotiate_coalesce(
                 local_prefillable=True,
                 pending_tokens=self._coalesce_pending_tokens(),
