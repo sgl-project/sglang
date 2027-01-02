@@ -509,6 +509,9 @@ __device__ __noinline__ void wp32_fst(
 }
 template <int RW, int NT, int NS, int MW, bool SPX = false>
 DEVI void moe_body(const Params& P) {
+  static_assert(RW == 4 || RW == 8, "moe_body: RW must be 4 or 8 (KW = 8 / RW)");
+  static_assert(NT == 4 || NT >= 8, "moe_body: NT must be 4 or >= 8 (MOE_WPA_BUFB / GNEW layout)");
+  static_assert(MW > 0 && (MW & (MW - 1)) == 0, "moe_body: MW must be a power of 2 (wpre binary search)");
   static_assert(!SPX || (RW == 8 && NT >= 8), "SP: NT >= 8 only");
   // Item: RB = 32 RW rows x T = 8 NT tokens of one expert; M <= 32 MW. KW warps split K; HB: 128-row items; WSC:
   // one copy per stage, back to back; IT2K: <= 32 tokens; GNEW: warps 9-11 gather x; BMT: bm word-major; CEPI:
