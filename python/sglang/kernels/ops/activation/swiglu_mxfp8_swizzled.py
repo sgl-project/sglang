@@ -61,7 +61,8 @@ def _silu_mul_mxfp8_kernel(
     p3 = tl.reshape(prod, [BLOCK_R, G, 32])
     amax = tl.max(tl.abs(p3), axis=2)
     if DEEPGEMM:
-        amax = tl.maximum(amax, 1e-10)
+        # Keep a NaN amax so _mx_e8m0_from_amax can emit E8M0 255.
+        amax = tl.maximum(amax, 1e-10, propagate_nan=tl.PropagateNan.ALL)
     sbyte, inv = _mx_e8m0_from_amax(amax)
     q = tl.reshape(p3 * inv[:, :, None], [BLOCK_R, G * 32])
     tl.store(
