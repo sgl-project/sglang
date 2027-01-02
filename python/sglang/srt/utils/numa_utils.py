@@ -202,8 +202,6 @@ def get_numa_node_if_available(server_args: ServerArgs, gpu_id: int) -> Optional
         if len(queried_numa_node) == 0:
             return None
         if len(queried_numa_node) > 1:
-            # get_numa_node_for_gpu could return multiple nodes, we use the first one for now.
-            # I don't think there any hardware configs that would have more than one.
             logger.warning(
                 f"Multiple NUMA nodes found for GPU {gpu_id}: {queried_numa_node}. Using the first one."
             )

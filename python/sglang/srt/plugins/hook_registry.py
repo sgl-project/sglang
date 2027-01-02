@@ -360,7 +360,8 @@ class HookRegistry:
                 )
 
         sources = sorted({_format_source(src) for _, _, src in hooks})
-        logger.debug(
+        logger.log(
+            logging.INFO if has_replace else logging.DEBUG,
             "Applied %d hook(s) to %s (from: %s)",
             len(hooks),
             target,

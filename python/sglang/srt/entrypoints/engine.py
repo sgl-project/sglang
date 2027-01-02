@@ -2104,11 +2104,8 @@ def _set_envs_and_config(server_args: ServerArgs):
     os.environ.setdefault("CUTE_DSL_LOG_TO_CONSOLE", "1")
 
     # FlashInfer's kernel-compile workers are fresh interpreters that take their log level
-    # from the environment; same level as configure_logger sets in SGLang's processes.
-    os.environ.setdefault("FLASHINFER_LOGGING_LEVEL", "error")
-
-    # Triton 3.10 flips this default to off, which would change kernel numerics.
-    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    # from the environment; WARNING drops a line per kernel and keeps download retries.
+    os.environ.setdefault("FLASHINFER_LOGGING_LEVEL", "warning")
 
     # Can also be passed as argument
     os.environ["SGLANG_RUN_ID"] = (
