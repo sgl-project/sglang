@@ -184,7 +184,8 @@ def test_fused_linear_swiglu_fp64_oracle_lossless(m: int, k: int, n: int):
 def test_minimax_h3_mlp_mounts_unmounts_lora_and_cuda_graph():
     device = torch.device("cuda")
     cap = _cuda_capability()
-    min_m = 1024 if cap is not None and cap[0] == 12 else 512
+    # Fill enough waves even for the narrow test projection on Hopper.
+    rows = {9: 16384, 10: 512, 12: 1024}[cap[0]]
     arch = MiniMaxH3DiTArchConfig(
         hidden_size=1024,
         ffn_hidden_size=1024,
@@ -197,7 +198,7 @@ def test_minimax_h3_mlp_mounts_unmounts_lora_and_cuda_graph():
     for p in mlp.parameters():
         p.normal_(mean=0.0, std=0.02)
 
-    x = torch.randn(min_m, 1024, dtype=torch.bfloat16, device=device)
+    x = torch.randn(rows, 1024, dtype=torch.bfloat16, device=device)
 
     # Unmounted (quality="exact"): does not invoke fused_linear_swiglu.
     assert not FUSED_LINEAR_SWIGLU.is_enabled(mlp)
@@ -207,8 +208,10 @@ def test_minimax_h3_mlp_mounts_unmounts_lora_and_cuda_graph():
     ):
         exact_out = mlp(x)
 
-    # Small M fallback (< min_m) and non-contiguous fallback.
-    assert not can_use_linear_swiglu(mlp.fc1, x[: min_m // 2])
+    # Small M and non-contiguous inputs use the unfused path.
+    assert not can_use_linear_swiglu(mlp.fc1, x[:256])
+    if cap[0] == 9:
+        assert not can_use_linear_swiglu(mlp.fc1, x[:1027])
     assert not can_use_linear_swiglu(mlp.fc1, x.t().t()[::2])
 
     # Mounted (quality="lossless"): activates on forward() and fc2_input() and
@@ -231,7 +234,7 @@ def test_minimax_h3_mlp_mounts_unmounts_lora_and_cuda_graph():
             fused_out = mlp(x)
             act = mlp.fc2_input(x)
         assert calls == 2
-        assert act.shape == (min_m, 1024)
+        assert act.shape == (rows, 1024)
         torch.testing.assert_close(fused_out, exact_out, rtol=2e-2, atol=2e-2)
 
         # Forward hook on linear disables fusion safely.
@@ -297,7 +300,8 @@ def test_dit_swiglu_sites_mount_cuda_graph_and_custom_act_bypass(site_kind: str)
     for p in mlp.parameters():
         p.normal_(mean=0.0, std=0.02)
 
-    x = torch.randn(1, 1024, 1024, dtype=torch.bfloat16, device=device)
+    rows = 16384 if _cuda_capability()[0] == 9 else 1024
+    x = torch.randn(1, rows, 1024, dtype=torch.bfloat16, device=device)
 
     # Unmounted (quality="exact"): does not invoke fused_linear_swiglu.
     assert not FUSED_LINEAR_SWIGLU.is_enabled(mlp)

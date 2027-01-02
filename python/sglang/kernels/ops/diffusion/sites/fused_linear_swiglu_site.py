@@ -64,6 +64,21 @@ def _is_supported_swiglu_arch() -> bool:
     return _supported_device_capacity() is not None
 
 
+def _sm90_fills_waves(m: int, n2: int) -> bool:
+    # Each SM runs one 128x192 tile. The two-CTA schedules pad M in pairs.
+    # On H200, fall back above 1/16 row padding or at 10% total overhead
+    # including idle SMs in the last wave.
+    cluster_m = 1 if m < 2048 else 2
+    rows = 128 * cluster_m
+    tiles_m = ((m + rows - 1) // rows) * cluster_m
+    tiles_n = (n2 + 191) // 192
+    if tiles_m * 128 * 16 > m * 17:
+        return False
+    sms = current_arch().props.multi_processor_count
+    waves = (tiles_m * tiles_n + sms - 1) // sms
+    return waves * sms * 128 * 10 < m * tiles_n * 11
+
+
 def _select_sm90_schedule_key(m: int, n2: int) -> str:
     """Select the optimal Hopper SM90 persistent WGMMA tile schedule for ``(M, 2*N)``.
 
@@ -313,6 +328,7 @@ def can_use_linear_swiglu(
     if (
         x.shape[-1] != k
         or m < min_m
+        or (cap == 9 and not _sm90_fills_waves(m, n2))
         or k < _MIN_K
         or n2 < _MIN_N2
         or (k & 15) != 0
