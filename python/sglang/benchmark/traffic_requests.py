@@ -255,8 +255,14 @@ def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
         time.sleep(1)
 
 
-async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"data: "):
-    """Each non-empty line of a streamed response body, without its SSE prefix."""
+async def _stream_payloads(
+    response: aiohttp.ClientResponse, prefix: bytes = b"data: ", *, stream: bool = True
+):
+    """Yield SSE data lines, or the entire body for a non-streaming response."""
+    if not stream:
+        yield await response.read()
+        return
+
     async for line in response.content:
         line = line.strip()
         if line:
@@ -537,7 +543,9 @@ async def async_request_openai_completions(
             ) as response:
                 if response.status == 200:
                     received_frame = False
-                    async for payload_bytes in _stream_payloads(response):
+                    async for payload_bytes in _stream_payloads(
+                        response, stream=payload["stream"]
+                    ):
                         latency = time.perf_counter() - st
                         if payload_bytes == b"[DONE]":
                             continue
