@@ -67,6 +67,7 @@ def _jit_topk_v2_module(
         ("topk_plan", f"{kernel}::plan"),
         ("topk_transform_kpool", f"{kernel}::transform_kpool"),
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
+        ("topk_expand_kpool", f"{kernel}::expand_kpool"),
     ]
     return load_jit(
         make_name("topk_v2"),
@@ -458,6 +459,33 @@ def topk_transform_kpool_ragged_v2(
         out_offsets,
         out,
         page_size,
+        pool_size,
+    )
+
+
+def topk_expand_kpool_v2(
+    pools: torch.Tensor,
+    pool_lens: torch.Tensor,
+    out: torch.Tensor,
+    pool_size: int,
+    *,
+    token_seq_lens: torch.Tensor,
+    page_table: Optional[torch.Tensor] = None,
+    page_table_row_index: Optional[torch.Tensor] = None,
+    out_offsets: Optional[torch.Tensor] = None,
+) -> None:
+    """The expansion of :func:`topk_transform_kpool_ragged_v2` alone, for selected pools:
+    ``pools`` ([rows, topk] int32) as :func:`topk_transform_ragged_v2` writes them with
+    ``out_offsets`` 0. A ``page_table`` needs ``page_table_row_index``.
+    """
+    _jit_topk_v2_module().topk_expand_kpool(
+        pools,
+        pool_lens,
+        token_seq_lens,
+        page_table,
+        page_table_row_index,
+        out_offsets,
+        out,
         pool_size,
     )
 

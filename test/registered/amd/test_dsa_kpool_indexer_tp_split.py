@@ -1,6 +1,7 @@
 """gfx950 k-pool indexer TP split: the ranks' gathered top-k equals the unsplit
-top-k row by row as sets, at TP4 and TP8, for decode and target verify."""
+top-k row by row as sets, at TP4 and TP8, for decode, target verify and prefill."""
 
+import functools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,7 +9,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.attention.dsa import aiter_paged_mqa_logits
-from sglang.srt.layers.attention.dsa import dsa_indexer_kpool
+from sglang.kernels.ops.attention.dsv4 import topk as topk_v2
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa import dsa_indexer_kpool, kpool_fp8_index
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import (
     IndexerKPool,
     _kpool_indexer_tp_split,
@@ -22,17 +25,19 @@ from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 # GLM-5.3-Flash's indexer
 HEADS, D, BLOCK_KV, KPOOL, TOPK = 32, 128, 64, 4, 2048
+HIDDEN = 64  # of this test, see _small_ints
 
 
 class _GatherGroup:
     """Rank ``rank`` of a ``world_size`` group in one process: the all-gather
-    records this rank's block and returns every block recorded so far."""
+    records this rank's block and returns every block recorded so far, the others
+    as -1."""
 
     def __init__(self, world_size: int, blocks: dict):
         self.world_size = world_size
@@ -46,6 +51,8 @@ class _GatherGroup:
         for r, part in enumerate(out.chunk(self.world_size)):
             if r in self.blocks:
                 part.copy_(self.blocks[r])
+            else:
+                part.view(torch.int32).fill_(-1)
 
 
 def _make_inputs(reqs: int, next_n: int, pad: int):
@@ -170,6 +177,83 @@ def _split_topk(x, next_n, metadata, world):
     return outs
 
 
+def _small_ints(*shape, dtype=torch.bfloat16):
+    """Sums of ``HIDDEN`` products of these are exact in bf16, so a row's projections do
+    not depend on the rows projected with it."""
+    return torch.randint(-2, 3, shape, dtype=dtype, device="cuda")
+
+
+def _make_prefill_inputs(pad: int):
+    """One batch of (new, all) tokens per request: a chunk of a long prompt, a single
+    row, rows on both sides of a full top-k and a short turn behind a long prefix."""
+    requests = ((2203, 41000), (1, 9001), (333, 2100), (90, 30011))
+    new_tokens = [new for new, _ in requests]
+    seq_lens = torch.tensor([total for _, total in requests])
+    row_tokens = (
+        torch.cat([torch.arange(total - new, total) + 1 for new, total in requests])
+        .int()
+        .cuda()
+    )
+    row_pools = row_tokens // KPOOL
+    row_request = torch.repeat_interleave(torch.tensor(new_tokens)).cuda()
+    # the pooled keys of a request start on a page of their own
+    pages = (seq_lens // KPOOL + BLOCK_KV - 1) // BLOCK_KV
+    num_keys = int(pages.sum()) * BLOCK_KV
+    starts = ((pages.cumsum(0) - pages) * BLOCK_KV).int().cuda()[row_request]
+    keys = torch.randn(num_keys, D, device="cuda").to(torch.float8_e4m3fn)
+    page_table = torch.stack(
+        [torch.randperm(1 << 20)[: int(seq_lens.max())] for _ in requests]
+    )
+    n_real = len(row_tokens)
+    return SimpleNamespace(
+        n_real=n_real,
+        forward_batch=SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            extend_seq_lens_cpu=new_tokens,
+        ),
+        hidden=_small_ints(n_real + pad, HIDDEN),
+        q_lora=_small_ints(n_real + pad, HIDDEN),
+        attn_metadata=SimpleNamespace(
+            topk_indices_offset=torch.randperm(n_real + pad).int().cuda(),
+            kpool_extend_plan=SimpleNamespace(
+                seq_lens_expanded=row_tokens,
+                pooled_seq_lens_expanded=row_pools,
+                ragged_q_ks=starts,
+                ragged_q_ke=starts + row_pools,
+                ragged_total_k_rows=num_keys,
+                ragged_k_u8=keys.view(torch.uint8),
+                ragged_k_scale=torch.rand(num_keys, device="cuda") + 0.5,
+                ragged_concat_page_table=None,
+                ragged_paged_page_table=page_table.int().cuda(),
+                ragged_paged_page_table_row_index=row_request.int(),
+            ),
+        ),
+    )
+
+
+def _prefill_topk(indexer, x, metadata, world):
+    """The indexer's output on every rank; the second round sees all ranks' blocks."""
+    group = _GatherGroup(world, blocks={})
+    parallel = SimpleNamespace(attn_tp_group=group)
+    backend = SimpleNamespace(get_indexer_metadata=lambda *_: metadata)
+    with (
+        patch.object(dsa_indexer_kpool, "get_parallel", return_value=parallel),
+        patch.object(dsa_indexer_kpool, "get_attn_backend", return_value=backend),
+    ):
+        for _ in range(2):
+            outs = []
+            for rank in range(world):
+                group.rank_in_group = rank
+                outs.append(
+                    indexer(x.hidden, x.q_lora, None, x.forward_batch, layer_id=0)
+                )
+    # a rank alone gathers nothing, several split the rows
+    assert len(group.blocks) == (world if world > 1 else 0)
+    return outs
+
+
 @unittest.skipUnless(
     torch.cuda.is_available()
     and is_gfx95_supported()
@@ -216,6 +300,84 @@ class TestKpoolIndexerTpSplit(CustomTestCase):
                             f"rank {rank}",
                         )
                         self.assertTrue(bool((got[x.n_real :] == -1).all()))
+
+    @torch.no_grad()
+    def test_prefill_split_matches_unsplit_as_sets(self):
+        torch.manual_seed(0)
+        x = _make_prefill_inputs(pad=28)
+        # a row's pools are compared as a set, so ties must not pick different ones
+        deterministic = {
+            name: functools.partial(getattr(topk_v2, name), deterministic=True)
+            for name in ("topk_transform_ragged_v2", "topk_transform_kpool_ragged_v2")
+        }
+        stored_keys = []
+        with (
+            published_topology(),
+            patch.multiple(topk_v2, **deterministic),
+            # the plan holds the gathered keys already
+            patch.object(dsa_indexer_kpool, "get_token_to_kv_pool"),
+            patch.object(kpool_fp8_index, "gather_index_k_scale_prefix_into"),
+            patch.object(
+                IndexerKPool,
+                "_compress_write",
+                lambda self, key, **_: stored_keys.append(key),
+            ),
+        ):
+            indexer = IndexerKPool(
+                hidden_size=HIDDEN,
+                index_n_heads=HEADS,
+                index_head_dim=D,
+                rope_head_dim=0,
+                index_topk=TOPK,
+                q_lora_rank=HIDDEN,
+                max_position_embeddings=65536,
+                rope_theta=10000.0,
+                layer_id=0,
+                scale_fmt="ue8m0",
+                skip_rope=True,
+                config=SimpleNamespace(
+                    index_kpool=KPOOL,
+                    index_kpool_always_select_tail=True,
+                    index_kpool_compress=True,
+                ),
+            ).cuda()
+            for layer, dtype in (
+                (indexer.wq_b, torch.bfloat16),
+                (indexer.wk, torch.bfloat16),
+                (indexer.weights_proj, torch.float32),
+            ):
+                layer.weight.data = _small_ints(*layer.weight.shape, dtype=dtype)
+            for method, fused in (
+                (TopkTransformMethod.PAGED, True),
+                (TopkTransformMethod.RAGGED, True),
+                (TopkTransformMethod.PAGED, False),
+            ):
+                metadata = SimpleNamespace(
+                    force_unfused_topk=not fused,
+                    topk_transform_method=method,
+                    attn_metadata=x.attn_metadata,
+                )
+                (want,) = _prefill_topk(indexer, x, metadata, world=1)
+                for world in (4, 8):
+                    # a budget that cuts the larger TP4 shares into row chunks
+                    with (
+                        self.subTest(method=method, fused=fused, world=world),
+                        envs.SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION.override(1e-4),
+                    ):
+                        outs = _prefill_topk(indexer, x, metadata, world)
+                        for rank, got in enumerate(outs):
+                            self.assertEqual(got.shape, want.shape, f"rank {rank}")
+                            self.assertTrue(
+                                torch.equal(
+                                    got[: x.n_real].sort(dim=1).values,
+                                    want[: x.n_real].sort(dim=1).values,
+                                ),
+                                f"rank {rank}",
+                            )
+                            self.assertTrue(bool((got[x.n_real :] == -1).all()))
+        # every rank stores the keys of all rows
+        for key in stored_keys:
+            self.assertTrue(torch.equal(key, stored_keys[0]))
 
     def test_no_split_below_the_request_floor(self):
         x = SimpleNamespace(n_real=0)
